@@ -5,7 +5,7 @@
 //! The arm64 machine's device tree: what the kernel finds the machine by, as the Devicetree
 //! Specification and Linux's bindings (Documentation/devicetree/bindings) describe each node.
 //! The board is a GICv3 with a GICv2m MSI frame (what Hypervisor.framework emulates), the
-//! architected timers, PSCI over HVC, a 16550, and a generic ECAM PCI host whose devices
+//! architected timers, PSCI (over HVC, or SMC with EL2), a 16550, and a generic ECAM PCI host whose devices
 //! interrupt by MSI-X alone.
 
 use vm_fdt::FdtWriter;
@@ -16,6 +16,7 @@ use super::layout::{
     PCI_MMIO64_SIZE, RAM_ADDR, RTC_ADDR, RTC_SIZE, RTC_SPI, SPI_BASE, TIMER_PPI_HYP,
     TIMER_PPI_PHYS, TIMER_PPI_SECURE_PHYS, TIMER_PPI_VIRT, UART_ADDR, UART_SIZE, UART_SPI,
 };
+use crate::backend::Conduit;
 use crate::error::{Error, Result};
 
 const GIC_PHANDLE: u32 = 1;
@@ -52,7 +53,7 @@ pub(crate) struct Board<'a> {
     /// Entropy for the kernel's RNG before any driver (`/chosen/rng-seed`).
     pub(crate) rng_seed: [u8; 64],
     /// Whether the vCPUs have EL2 (nested virtualization): the GIC then raises its maintenance
-    /// interrupt, which the guest's hypervisor takes.
+    /// interrupt, which the guest's hypervisor takes, and PSCI is over SMC ([`Conduit::of`]).
     pub(crate) el2: bool,
 }
 
@@ -105,7 +106,7 @@ fn build(b: &Board<'_>) -> std::result::Result<Vec<u8>, vm_fdt::Error> {
 
     let psci = fdt.begin_node("psci")?;
     fdt.property_string_list("compatible", vec!["arm,psci-1.0".into(), "arm,psci-0.2".into()])?;
-    fdt.property_string("method", "hvc")?;
+    fdt.property_string("method", Conduit::of(b.el2).method())?;
     fdt.end_node(psci)?;
 
     let timer = fdt.begin_node("timer")?;

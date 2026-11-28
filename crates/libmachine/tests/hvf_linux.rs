@@ -57,10 +57,16 @@ fn config(vcpus: u32) -> MachineConfig {
 /// Boots with `cmdline` and `vcpus` vCPUs, runs to the end (30 s at most), and returns the exit
 /// and the console, its lines ending in "\n".
 fn run(cmdline: &str, vcpus: u32) -> Option<(ExitReason, String)> {
+    run_with(cmdline, config(vcpus))
+}
+
+/// [`run`] of a machine of `config`.
+fn run_with(cmdline: &str, config: MachineConfig) -> Option<(ExitReason, String)> {
     let (kernel, initrd) = guest()?;
     let _one = one_machine();
     let boot = LinuxBoot { kernel, initrd: Some(initrd), cmdline: cmdline.into() };
-    let mut m = Machine::boot_linux(config(vcpus), &boot).expect("boot");
+    let vcpus = config.vcpus;
+    let mut m = Machine::boot_linux(config, &boot).expect("boot");
     let exit = m.run_for(Duration::from_secs(30)).expect("run");
     let console = String::from_utf8_lossy(&m.serial_output()).replace("\r\n", "\n");
     eprintln!("{cmdline:?}, {vcpus} vCPUs: {:?}", m.exit_counts());
@@ -89,7 +95,19 @@ fn a_reboot_ends_the_run_with_a_reset() {
 /// The guest powers its other vCPUs on through PSCI, and they all come online.
 #[test]
 fn every_vcpu_comes_online() {
-    let Some((exit, console)) = run("libmachine_cat=/sys/devices/system/cpu/online", 4) else {
+    every_vcpu_comes_online_in(config(4));
+}
+
+/// So too at EL2, where PSCI is over SMC: over HVC, the guest's own EL2 took its calls and only
+/// the boot vCPU came up (hotbed issue 38).
+#[test]
+fn every_vcpu_comes_online_at_el2() {
+    every_vcpu_comes_online_in(MachineConfig { nested_virtualization: true, ..config(4) });
+}
+
+fn every_vcpu_comes_online_in(config: MachineConfig) {
+    let Some((exit, console)) = run_with("libmachine_cat=/sys/devices/system/cpu/online", config)
+    else {
         return;
     };
     assert_eq!(exit, ExitReason::Poweroff, "console:\n{console}");

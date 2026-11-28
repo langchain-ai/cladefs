@@ -2,9 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! PSCI 1.0 over HVC (Arm DEN 0022), what the guest calls to power vCPUs on and off and the
-//! machine off or reset: the device tree's `/psci` says `method = "hvc"`. SMCCC's calling
-//! convention: the function in w0, arguments in x1 to x3, the result in x0.
+//! PSCI 1.0 (Arm DEN 0022), what the guest calls to power vCPUs on and off and the machine off or
+//! reset, over the [`Conduit`] the device tree's `/psci` names. SMCCC's calling convention: the
+//! function in w0, arguments in x1 to x3, the result in x0.
 
 use std::sync::Arc;
 
@@ -32,7 +32,33 @@ const ALREADY_ON: i64 = -4;
 /// MIGRATE_INFO_TYPE: no Trusted OS, nothing to migrate.
 const NO_TRUSTED_OS: i64 = 2;
 
-/// A guest's HVC: its function and arguments.
+/// The instruction the guest calls PSCI with: the device tree's `/psci` `method`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Conduit {
+    Hvc,
+    Smc,
+}
+
+impl Conduit {
+    /// A machine's: SMC if its vCPUs have EL2, else HVC. A guest at EL2 takes its own HVCs, at
+    /// its own EL2 (Linux's hyp stub, which answers 0xbadca11, `HVC_STUB_ERR`): they never exit to
+    /// the VMM, so PSCI over HVC fails and only the boot vCPU comes up (hotbed issue 38). An SMC
+    /// exits from EL2 too, the framework trapping it as it does from EL1. QEMU's virt board picks
+    /// SMC for its EL2 guests (`virtualization=on`) for the same reason.
+    pub(crate) fn of(el2: bool) -> Self {
+        if el2 { Self::Smc } else { Self::Hvc }
+    }
+
+    /// Its name in the device tree (`/psci` `method`).
+    pub(crate) fn method(self) -> &'static str {
+        match self {
+            Self::Hvc => "hvc",
+            Self::Smc => "smc",
+        }
+    }
+}
+
+/// A guest's PSCI call: its function and arguments.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Call {
     pub(crate) function: u32,

@@ -12,8 +12,8 @@
 //!   signals the queue's event itself ([`PciHost::register_ioeventfd`]) and goes back in;
 //! - **irqfds**: a thread waits on every interrupt event a device signals and sends the MSI its
 //!   route names to the GIC ([`irqfd`]);
-//! - **PSCI**: a guest's HVC calls to power vCPUs on and off, and the machine off or reset
-//!   ([`psci`]);
+//! - **PSCI**: a guest's HVC calls, or SMC calls with EL2, to power vCPUs on and off, and the
+//!   machine off or reset ([`psci`]);
 //! - **WFI**, should it exit: the vCPU's thread sleeps until an interrupt is sent to the GIC or
 //!   its virtual timer would fire. With the framework's GIC it does not (no `wait` exit in a
 //!   boot, measured 2026-11-26 on macOS 27): the framework waits inside `hv_vcpu_run`, where an
@@ -31,6 +31,7 @@ mod ffi;
 pub(crate) mod irqfd;
 pub(crate) mod kick;
 mod psci;
+pub(crate) use psci::Conduit;
 pub(crate) mod ram;
 mod state;
 
@@ -1003,7 +1004,14 @@ impl Vcpu {
                     )))),
                 }
             }
-            EC_HVC64 => {
+            // A PSCI call, by the machine's conduit alone: the other is no call of the device
+            // tree's, so it ends the machine as an unknown exception would.
+            EC_HVC64 | EC_SMC64 if class == psci_class(Conduit::of(self.shared.el2)) => {
+                // A trapped SMC's preferred return address is the SMC itself (the Arm ARM's
+                // trap of SMC to EL2), an HVC's the instruction after it.
+                if class == EC_SMC64 {
+                    advance_pc(id)?;
+                }
                 let x = |i: u32| get_reg(id, HV_REG_X0 + i);
                 let call = psci::Call { function: x(0)? as u32, args: [x(1)?, x(2)?, x(3)?] };
                 match psci::handle(&call, &self.shared.cpus) {
@@ -1124,12 +1132,21 @@ unsafe impl Send for Vcpu {}
 /// The exception classes (ESR_EL2.EC) the backend handles.
 const EC_WFX: u64 = 0x01;
 const EC_HVC64: u64 = 0x16;
+const EC_SMC64: u64 = 0x17;
 const EC_SYSREG: u64 = 0x18;
 const EC_DATA_ABORT_LOWER: u64 = 0x24;
 const EC_INSTRUCTION_ABORT_LOWER: u64 = 0x20;
 /// A data abort's syndrome: its access a write (WnR), a cache maintenance instruction's (CM).
 const ESR_WNR: u64 = 1 << 6;
 const ESR_CM: u64 = 1 << 8;
+
+/// The exception class a PSCI call over `conduit` exits with.
+fn psci_class(conduit: Conduit) -> u64 {
+    match conduit {
+        Conduit::Hvc => EC_HVC64,
+        Conduit::Smc => EC_SMC64,
+    }
+}
 
 /// PSTATE at a kernel's entry: EL1 with SP_EL1 (EL1h), debug, SError, IRQ and FIQ masked.
 const PSTATE_EL1H_MASKED: u64 = 0x3c5;
