@@ -1985,6 +1985,41 @@ mod tests {
     /// A writer's cell outlives its writer while the daemon's work has it: closing, which the
     /// daemon works through, and which the next writer, and the mount, wait for, woken as it
     /// closes ([`CellTable::closed`]); gone, it is nothing, and the next opens its own.
+    /// A writer waits for a cell its departed connection left closing until the close ends
+    /// (`table.closed`), hurrying it (`wanted`, a cut short); but `Open::Closing` is taken for
+    /// closed once its `Weak`'s strong count is 0 (`is_closed`, `live`), which `open_cell::release`
+    /// makes so (`Arc::into_inner`) before `close().await` even begins, uploads, checkpoint and
+    /// head swap still to come: a writer is given the cell at once, nothing hurried, and opens it
+    /// beside the close in flight (and `hold_mounted`, `place`'s `hold_alone` likewise).
+    #[test]
+    #[ignore = "board 14748: a cell whose close is in flight past its last Arc is taken for closed"]
+    fn writers_wait_for_a_close_in_flight_past_its_last_arc() {
+        let table = Table::new();
+        let key = Path::new("cell");
+        let (writer, next) = (connection(false), connection(false));
+        let (held, _) = write(&table, key, &writer).unwrap();
+        let cell = Arc::new("writer's");
+        held.open(&cell).unwrap();
+        let hurried = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hurries = hurried.clone();
+        held.when_wanted(Arc::new(move || {
+            hurries.fetch_add(1, Ordering::Relaxed);
+        }));
+        let working = table.instance(key).unwrap();
+        writer.0.store(true, Ordering::Relaxed);
+        drop((held, cell));
+        // `open_cell::release`: the last Arc taken out, its close still to run.
+        let _closing = Arc::into_inner(working).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let short = Duration::from_millis(10);
+        let refused = runtime.block_on(table.hold_to_write(key, Arc::downgrade(&next), short));
+        assert_eq!(
+            (refused.err(), hurried.load(Ordering::Relaxed)),
+            (Some(Errno::EBUSY), 1),
+            "a writer given a cell whose close is in flight"
+        );
+    }
+
     #[test]
     fn cells_closing_are_waited_for_by_writers() {
         let table = Table::new();

@@ -1309,6 +1309,37 @@ mod tests {
         std::fs::write(&description, named).unwrap();
     }
 
+    /// A version made and dropped before its segment uploaded stays dropped: `drop_versions`
+    /// forgets it in memory alone (`LocalCell::forget_versions`, the writer's `dropped`), its cut
+    /// left in the closed segment's footer on disk; a close cut short (`cut_short`, a writer handing
+    /// over) or a restart before the upload leaves the segment, and the next opening rebuilds the
+    /// cut from it, uploads it, and the head names the version again, its `keep_last` run too:
+    /// `keep_last = 1` drops every version before it, those the caller kept.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 14747: a version dropped before it uploaded comes back after a cut-short close"]
+    async fn versions_dropped_before_their_upload_stay_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell");
+        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "").unrouted());
+        let cell = kept_in(&path, (1 << 30, None), &bucket, idle()).await.unwrap();
+        write(&cell, 1, &pattern(1, BLOCK)).await;
+        cell.commit(Some(b"r1")).await.unwrap();
+        let v1 = cell.make_version(None).await.unwrap();
+        let v2 = cell.make_version(None).await.unwrap();
+        cell.wait_uploaded().await.unwrap();
+        let v3 = cell.make_version(Some(1)).await.unwrap();
+        cell.drop_versions(&std::collections::BTreeSet::from([v3])).await.unwrap();
+        let ids = |versions: Vec<crate::VersionInfo>| -> Vec<u64> {
+            versions.into_iter().map(|version| version.id).collect()
+        };
+        assert_eq!(ids(cell.versions().await), [v1, v2]);
+        (cell.cut_short().unwrap())();
+        cell.close().await;
+        let again = reopened(&path, idle()).await.unwrap();
+        again.wait_uploaded().await.unwrap();
+        assert_eq!(ids(again.versions().await), [v1, v2], "v3 {v3:x} came back");
+    }
+
     /// The cell directory at `path`, opened, its uploader uploading as `keeping` says.
     pub(super) async fn reopened(
         path: impl AsRef<std::path::Path>,

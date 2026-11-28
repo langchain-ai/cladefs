@@ -1868,6 +1868,42 @@ async fn freeing_an_extent_maps_zeros_in_its_place() {
     assert!(window.is_mapped(4 * ps), "an extent not freed was unmapped");
 }
 
+/// A version is made of a cell at rest (`make_version`, `at_rest`'s `is_quiescent`), as of its last
+/// commit; but `is_quiescent` asks only `LocalCell::has_open` (no extent open), not whether changes
+/// are uncommitted: a guest's `FREE` not yet committed passes, and `commit_version` commits it, with
+/// no root (`commit_locked(.., None)`): the version and the live cell both hold the old root, which
+/// names the freed extent, gone. Refused (EBUSY), as with an extent open.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14745: make_version commits a guest's uncommitted FREE under the old root"]
+async fn versions_are_refused_with_frees_uncommitted() {
+    let (cell, _dir) = cell(1 << 20).await;
+    let extent = id(&cell, 1);
+    write(&cell, extent, 0, &pattern(1, BLOCK)).await.unwrap();
+    cell.commit(Some(b"root naming the extent")).await.unwrap();
+    cell.free(extent).unwrap();
+    let made = cell.make_version(None).await.map_err(|err| err.errno());
+    assert_eq!(made, Err(Some(Errno::EBUSY)), "a version made with a FREE uncommitted");
+}
+
+/// A fork of an open cell is of its last commit ("forks the open cell, as of its last commit";
+/// `commit_version`: "A fork's need not [be quiescent]: it holds what the guest committed"), but
+/// `commit_version(.., false)` commits through `commit_locked`, which seals every open extent
+/// (`seal_open`): an extent the guest is still writing is sealed, in the fork and in the cell,
+/// whose next write to it fails EPERM (sealed).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14746: a fork of an open cell seals the extents its guest is still writing"]
+async fn forks_leave_the_extents_their_guest_writes_open() {
+    let (cell, dir) = cell(1 << 20).await;
+    write(&cell, id(&cell, 1), 0, &pattern(1, BLOCK)).await.unwrap();
+    cell.commit(Some(b"committed")).await.unwrap();
+    let open = id(&cell, 2);
+    write(&cell, open, 0, &pattern(2, BLOCK)).await.unwrap();
+    let fork = dir.path().join("fork");
+    cell.fork_to(&fork, host_cell::fork_child(cell.cell())).await.unwrap();
+    let written = write(&cell, open, BLOCK as u64, &pattern(3, BLOCK)).await;
+    assert_eq!(written, Ok(()), "the open extent, sealed by the fork, refuses its guest's write");
+}
+
 /// A guest's `FREE` of an extent between its `MAP`'s lookup of the extent and its install: the
 /// connection runs a guest's requests several at once, and `map_counted` looks the extent up
 /// (`mapped_of`, an await) before it takes the window's lock to install it, holding nothing of the
