@@ -1868,6 +1868,40 @@ async fn freeing_an_extent_maps_zeros_in_its_place() {
     assert!(window.is_mapped(4 * ps), "an extent not freed was unmapped");
 }
 
+/// A guest's `FREE` of an extent between its `MAP`'s lookup of the extent and its install: the
+/// connection runs a guest's requests several at once, and `map_counted` looks the extent up
+/// (`mapped_of`, an await) before it takes the window's lock to install it, holding nothing of the
+/// extent's in between. The free goes through whole there: the cell drops the extent, the cache
+/// lets go of its copy (`ExtentCache::freed`), and `map_zeros_over` finds no mapping of it yet. The
+/// map then installs the copy the cache let go of: the window maps a freed extent (snapshots name it,
+/// and their restores fail ENOENT), and its pages, a copy no cache holds, are out of reach of a
+/// shred's `ExtentCache::forget`, which revokes what the cache holds alone.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14723: a FREE between a MAP's lookup and its install leaves the freed extent mapped"]
+async fn frees_between_a_maps_lookup_and_its_install_leave_no_mapping() {
+    let (cell, _dir) = cell(1 << 20).await;
+    let ps = page_size();
+    let _window = cell.create_dax_window(4 * ps, None).unwrap();
+    let extent = id(&cell, 1);
+    write(&cell, extent, 0, &pattern(0xab, ps as usize)).await.unwrap();
+    cell.commit(None).await.unwrap();
+    // The MAP's lookup, as `map_counted` makes it before it takes the window's lock.
+    let (looked_up, within) = cell.mapped_of(extent, 0, ps, 0).await.unwrap();
+    cell.free(extent).unwrap();
+    // The MAP's install, as `map_counted` makes it after.
+    {
+        let source: Arc<dyn Source> = looked_up;
+        let mut dax = cell.dax.lock(&cell.halt).unwrap();
+        dax.as_mut().unwrap().map(0, &source, 0, within);
+    }
+    let mapped: Vec<_> = (cell.window_mappings().unwrap().into_iter())
+        .filter(|mapping| {
+            matches!(mapping.contents, MappingContents::Extent { extent: named, .. } if named == extent)
+        })
+        .collect();
+    assert_eq!(mapped, Vec::new(), "the window maps a freed extent");
+}
+
 /// TASK-636 (board 2702), TASK-550 (board 2496), TASK-582 (board 2560): every mutating request on
 /// an `OpenCell` passes through `admit(Changing::*)`, so halted (`EIO`), shredded (`EACCES`),
 /// read-only/version (`EROFS`), and fenced (`EROFS`) stores refuse every mutation with the right
