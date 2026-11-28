@@ -1868,6 +1868,49 @@ async fn freeing_an_extent_maps_zeros_in_its_place() {
     assert!(window.is_mapped(4 * ps), "an extent not freed was unmapped");
 }
 
+/// A public base's extent moves to the default arena as the base maps it (TASK-234,
+/// `ExtentCache::cache_now`), taking the tenant copy's holders and rebinding its windows; but
+/// `find_map` takes one tenant arena's copy alone: with two tenants' copies cached, the other stays,
+/// its pages held twice, its windows mapping it, and its cell's FREE, which `held_key` points at the
+/// default arena's copy, maps zeros over nothing of the window that maps the orphan.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14750: public promotion moves one tenant arena's copy of an extent alone"]
+async fn public_bases_extents_move_every_tenants_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let len = ps as usize;
+    let data = pattern(7, len);
+    let (p1, p2, base) = (dir.path().join("p1"), dir.path().join("p2"), dir.path().join("base"));
+    let source = made(&p1, 1 << 24).await;
+    let extent = id(&source, 1);
+    write(&source, extent, 0, &data).await.unwrap();
+    source.commit(None).await.unwrap();
+    source.fork_to(&p2, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    source.fork_to(&base, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    drop(source);
+    let opened = OpenCell::open(&base).await.unwrap();
+    host_fs::may_block(|| opened.make_public().unwrap());
+    drop(opened);
+    let (a1, a2) = (Arena::new().unwrap(), Arena::new().unwrap());
+    let c1 = Opening::here().unwrap().arena(Some(a1.clone())).open(&p1).await.unwrap();
+    let c2 = Opening::here().unwrap().arena(Some(a2.clone())).open(&p2).await.unwrap();
+    let w1 = c1.create_dax_window(ps, None).unwrap();
+    let w2 = c2.create_dax_window(ps, None).unwrap();
+    c1.map(extent, 0, ps, 0).await.unwrap();
+    c2.map(extent, 0, ps, 0).await.unwrap();
+    block_on(w1.fault(0, Access::Read)).unwrap();
+    block_on(w2.fault(0, Access::Read)).unwrap();
+    let public = OpenCell::open(&base).await.unwrap();
+    let _public_window = public.create_dax_window(ps, None).unwrap();
+    public.map(extent, 0, ps, 0).await.unwrap();
+    let cached = |arena| cache::find(arena, extent).is_some();
+    assert_eq!(
+        (cached(ArenaId::DEFAULT), cached(a1.id()), cached(a2.id())),
+        (true, false, false),
+        "a tenant's copy left beside the default arena's"
+    );
+}
+
 /// A version is made of a cell at rest (`make_version`, `at_rest`'s `is_quiescent`), as of its last
 /// commit; but `is_quiescent` asks only `LocalCell::has_open` (no extent open), not whether changes
 /// are uncommitted: a guest's `FREE` not yet committed passes, and `commit_version` commits it, with

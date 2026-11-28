@@ -4595,6 +4595,43 @@ mod tests {
         (cell, child, fork)
     }
 
+    /// A live fork (`fork_to`) cuts a scratch version of its own, unnamed, into the parent's head
+    /// (`fork_at_version`'s `commit_version(.., None, ..)`), forks it, then drops it
+    /// (`fork_through_on`); meanwhile it counts in the head's versions as a named one does. A
+    /// `make_version(Some(2))` while the fork is under way keeps the two newest: the scratch one
+    /// and the new, dropping a version the caller named; the scratch version then goes too, and the
+    /// head keeps one version where two were promised.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 14749: a live fork's scratch version counts in keep_last, dropping a named version"]
+    async fn live_forks_scratch_versions_count_in_no_keep_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
+        let gated = Arc::new(Gated::over(memory));
+        let bucket = Arc::new(ObjectBucket::new(gated.clone(), "").unrouted());
+        let cell = Arc::new(
+            kept_in(dir.path().join("parent"), (1 << 30, None), &bucket, idle()).await.unwrap(),
+        );
+        write(&cell, 1, &pattern(1, BLOCK)).await;
+        cell.commit(Some(b"r1")).await.unwrap();
+        let v1 = cell.make_version(None).await.unwrap();
+        let v2 = cell.make_version(None).await.unwrap();
+        cell.wait_uploaded().await.unwrap();
+        // The fork held as it writes its child's head: its scratch version in the parent's head.
+        let child = crate::host_cell::fork_child(cell.cell());
+        gated.hold.send_replace(Hold::Head(child));
+        let forking = {
+            let (cell, to) = (cell.clone(), dir.path().join("fork"));
+            tokio::spawn(async move { cell.fork_to(to, child).await })
+        };
+        gated.wait_held(1);
+        let v3 = cell.make_version(Some(2)).await.unwrap();
+        cell.wait_uploaded().await.unwrap();
+        gated.hold.send_replace(Hold::Nothing);
+        forking.await.unwrap().unwrap();
+        let ids: Vec<u64> = cell.versions().await.into_iter().map(|version| version.id).collect();
+        assert_eq!(ids, [v2, v3], "v1 {v1:x} v2 {v2:x} v3 {v3:x}");
+    }
+
     /// Why a fork to `child` fails whose parent's writer, giving the child its record, found it
     /// another cell's.
     fn anothers(child: crate::CellId) -> Result<(), String> {
