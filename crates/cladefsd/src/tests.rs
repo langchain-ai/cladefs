@@ -5943,6 +5943,34 @@ fn reads_past_a_messages_payload_are_refused() {
     assert_eq!((info.header.id, info.header.status), (3, 0));
 }
 
+/// What a VM process's refused requests have the daemon log is bounded, as its faults' refusals
+/// are (`count <= 1000 || count.is_power_of_two()`): `Answer::reply` logs a warning for every
+/// request refused EINVAL (and every ENOSPC, after `info()` and `disk_bytes()`), and a guest makes
+/// them as fast as it likes (a WRITE of no bytes: `check_io`'s `Unaligned`, EINVAL): one VM fills
+/// the host's journal and stderr's lock with lines, the daemon serving every tenant.
+#[test]
+#[ignore = "board 14754: every refused EINVAL request logs a warning, unbounded"]
+fn floods_of_refused_requests_log_a_bounded_number_of_lines() {
+    use crate::wire::*;
+    let lines = crate::logging::capture();
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let (sender, mut receiver, _stream, cell) =
+        raw_connection(&socket, &dir.path().join("store"), 1 << 24);
+    let body = WriteBody { cell, sequence: 1, offset: 0, transfer_at: 0, data_len: 0 };
+    for id in 2..5_002 {
+        let reply = call(&sender, &mut receiver, Header::new(WRITE, id).with_body(&body), &[]);
+        assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+    }
+    let logged =
+        lines.lock().unwrap().iter().filter(|line| line.contains("refused with EINVAL")).count();
+    // The first 1,000, then 1,024, 2,048, 4,096.
+    assert_eq!(logged, 1_003, "lines logged of 5,000 refusals");
+}
+
 /// Sends `header` and `payload`, a request, through `sender`, and returns its reply, which
 /// `receiver` receives, the stage operations before it acknowledged, as a VM process makes them.
 fn call(

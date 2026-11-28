@@ -2924,6 +2924,57 @@ mod tests {
         }
     }
 
+    /// An object adopted onto one shard while another, offline, holds a superseded copy of its key
+    /// forgets that copy in memory and puts its unlink off until the offline shard is probed back
+    /// (`pending_forgets`). The cache opened next, after a restart, must not find that copy again:
+    /// it is not the object at its key, and counting it besides the adopted one counts its key
+    /// twice.
+    #[test]
+    #[ignore = "board 14755: superseded JBOD copies put off on an offline shard come back"]
+    fn superseded_copies_on_an_offline_shard_stay_forgotten_across_a_restart() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let wal = tempfile::tempdir().unwrap();
+        let dirs = [dir1.path().to_path_buf(), dir2.path().to_path_buf()];
+        let cache = Cache::open_all(&dirs, 8 * PART).unwrap();
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+        let primary = cache.ranked_shards(OTHER, false)[0];
+        let secondary = 1 - primary;
+        let fail = |shard: usize| {
+            for _ in 0..OFFLINE_ERRORS {
+                cache.shards[shard].health.on_io_error(dirs[shard].as_path(), &eio);
+            }
+            assert!(cache.shards[shard].health.is_offline());
+        };
+
+        // The superseded copy is kept on `secondary`, `primary` offline then.
+        fail(primary);
+        let old = Object::noise(OTHER, PART, 3);
+        old.keep(&cache);
+        assert!(cache.shards[secondary].has_key(OTHER));
+        for _ in 0..RETURNING_SUCCESSES {
+            cache.shards[primary].health.on_io_success();
+        }
+
+        // Adopted onto `primary` with `secondary` offline: its unlink put off.
+        fail(secondary);
+        let new = Object::noise(OTHER, PART, 4);
+        assert!(cache.adopt(OTHER, &new.write_to(wal.path())).unwrap());
+        assert_eq!(cache.shards[secondary].pending_forgets.lock().unwrap().len(), 1);
+        drop(cache);
+
+        let reopened = Cache::open_all(&dirs, 8 * PART).unwrap();
+        reopened.check();
+        assert_eq!(
+            (reopened.shards[secondary].has_key(OTHER), reopened.bytes()),
+            (false, new.len()),
+            "the superseded copy found again beside the adopted one"
+        );
+        // With the adopted copy dropped (a CRC failure), the superseded one is no answer.
+        reopened.shards[primary].forget(OTHER).unwrap();
+        assert_eq!(reopened.tail(OTHER).unwrap().map(|tail| tail.parts.frame), None);
+    }
+
     #[test]
     fn jbod_refuses_duplicate_directories() {
         let dir = tempfile::tempdir().unwrap();
