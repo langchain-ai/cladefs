@@ -2509,6 +2509,79 @@ impl Dir for Counting {
     }
 }
 
+/// A directory on a file system that makes no hard links (`Dir::link`'s default, `Unsupported`),
+/// which a cell's segments are framed in copies on ("By default, unsupported: segments are framed
+/// in copies then").
+#[derive(Clone)]
+struct NoLinks(MemDir);
+
+impl Dir for NoLinks {
+    type File = <MemDir as Dir>::File;
+
+    fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+        self.0.create(path, data)
+    }
+
+    fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+        self.0.open(path, data)
+    }
+
+    fn remove(&self, path: &str) -> std::io::Result<()> {
+        self.0.remove(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.0.rename(from, to)
+    }
+
+    fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.0.replace(path, bytes)
+    }
+
+    fn create_dir(&self, path: &str) -> std::io::Result<()> {
+        self.0.create_dir(path)
+    }
+
+    fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
+        self.0.list(path)
+    }
+
+    fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+        self.0.sync_dir(path)
+    }
+
+    fn barrier(&self) -> std::io::Result<()> {
+        self.0.barrier()
+    }
+}
+
+/// A segment framed where its directory makes no hard links reads back what was written: the
+/// segment's data incompressible, `frame_segment` frames it in place (an `Encryption::Sectors`
+/// tail appended to its raw file), and when `frame_in_place`'s link of the raw file at the frame's
+/// path is `Unsupported` it falls back to a copy, writing `packed` (empty, the data not having been
+/// packed, `sampled`) under that in-place tail: the frame's parts are zeros, by their CRCs corrupt,
+/// and the raw file, the one copy, is removed as the segment closes. The ephemeral branch copies
+/// the raw sectors in that case; this one doesn't.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14726: a segment framed in place where links are unsupported is framed empty"]
+async fn segments_framed_where_links_are_unsupported_read_back() {
+    let dir = NoLinks(MemDir::new());
+    let cell = create(dir.clone(), 1 << 20);
+    let data = noise(7, 4 * BLOCK);
+    cell.write(extent(1), 0, &data).await.unwrap();
+    cell.close_segment().unwrap();
+    cell.commit(None).await.unwrap();
+    cell.wait_framed().await.unwrap();
+    let mut read = vec![0; data.len()];
+    let got = host_fs::may_block(|| cell.read(extent(1), 0, &mut read));
+    assert!(got.is_ok() && read == data, "the segment framed without links reads {got:?}");
+    drop(cell);
+    let cell = LocalCell::open(dir, OPTIONS).unwrap();
+    let mut read = vec![0; data.len()];
+    let got = host_fs::may_block(|| cell.read(extent(1), 0, &mut read));
+    assert!(got.is_ok() && read == data, "reopened, it reads {got:?}");
+}
+
 /// cladefs: a cell opening again reads of the segments of its write-ahead log their tails alone:
 /// each's trailer and footer, which the replay of its footers needs, and its trailer and table,
 /// which say how much data it holds, three blocks; none of their data, their raw files gone, their
