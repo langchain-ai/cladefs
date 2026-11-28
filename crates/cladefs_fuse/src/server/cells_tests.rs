@@ -503,6 +503,39 @@ fn forget_cells_halts_fuse_slot_and_invalidates_kernel_page_cache() {
     block_on(server.unmount()).unwrap();
 }
 
+/// A cell shredded (`forget_cells`: its slot halted, EACCES on every request) while a host process
+/// holds one of its directories open lists that directory still: `Server::readdir` takes the
+/// handle from `dirs` and serves it, checking no halt, and `READDIRPLUS`'s `lookup_in` and `entry`
+/// neither, putting the cell's children back in `looked` and the kernel's dcache for a day.
+#[test]
+#[ignore = "board 14734: directories open as their cell is shredded are listed still"]
+fn directories_open_as_their_cell_is_forgotten_list_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = block_on(Storage::create(&dir.path().join("cell"), STORAGE_SIZE)).unwrap();
+    let cell = storage.cell().expect("image storage exposes its CellId");
+    let fs = block_on(Filesystem::format(storage)).unwrap();
+    block_on(fs.root().create(b"secret", 0o644, OWNER)).unwrap();
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    block_on(server.attach("t/cell", std::future::ready(Ok(fs)))).unwrap();
+    let t = lookup(&server, ROOT_ID, "t").unwrap();
+    let root = lookup(&server, t.nodeid, "cell").unwrap();
+    let opened = send(&server, &request(opcode::OPENDIR, root.nodeid, &[])).unwrap();
+    let OpenOut { fh, .. } = OpenOut::read_from_bytes(&opened).unwrap();
+    super::forget_cells(&|c| c == cell);
+    let read = ReadIn { fh, offset: 0, size: 4096, ..Default::default() };
+    let listed = send(&server, &request(opcode::READDIR, root.nodeid, read.as_bytes()));
+    let listed_plus = send(&server, &request(opcode::READDIRPLUS, root.nodeid, read.as_bytes()));
+    let named = |listing: std::result::Result<Vec<u8>, Errno>| {
+        listing.map(|bytes| bytes.windows(6).any(|name| name == b"secret"))
+    };
+    assert_eq!(
+        (named(listed), named(listed_plus)),
+        (Err(Errno::EACCES), Err(Errno::EACCES)),
+        "a shredded cell's directory listed (Ok(true): its child's name in the listing)"
+    );
+    block_on(server.unmount()).unwrap();
+}
+
 /// An interrupted FUSE reply (where `/dev/fuse` returns `ENOENT` on `write`) never reaches the
 /// kernel, so the kernel never sends `FORGET` for the lookups the reply recorded. `undelivered`
 /// must release both single-entry (`LOOKUP`, `CREATE`, ...) and multi-entry (`READDIRPLUS`)

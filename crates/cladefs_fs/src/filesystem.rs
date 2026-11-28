@@ -1843,6 +1843,52 @@ mod tests {
 
     const OWNER: Owner = Owner { uid: 1000, gid: 100 };
 
+    /// An object whose graveyard entry is `ObjectValue::Trim` is live: its truncate's trimming of
+    /// what lies past its end was left to finish (a failed follow-up commit, which
+    /// `truncate_with_options` logs and carries on past; a crash between its transactions; or an
+    /// image a tenant made, which fsck accepts). `Fxfs::in_graveyard` takes any entry for one no
+    /// name links, and `Inner::unlinked` evicts on it: unlinking one of a hard-linked file's two
+    /// names tombstones the file, its other name left dangling, its data gone.
+    #[test]
+    #[ignore = "board 14733: unlinking one name of a file whose graveyard entry is Trim tombstones the file"]
+    fn unlinking_a_name_of_a_file_left_to_trim_keeps_its_other_name() {
+        use fxfs::object_store::transaction::Options as TxnOptions;
+        use fxfs::object_store::{Mutation, ObjectKey, ObjectValue};
+        block_on(async {
+            let fs = Filesystem::format(Storage::memory(8 << 20)).await.unwrap();
+            let (file, _) = fs.root().create(b"a", 0o644, OWNER).await.unwrap();
+            assert_eq!(file.write(0, b"keep").await, Ok(4));
+            file.link(fs.root(), b"b").await.unwrap();
+            let ino = file.inode().0;
+            drop(file);
+            fs.inner
+                .run(|fxfs| async move {
+                    let store = fxfs.filesystem().object_manager().store(fxfs.volume_id()).unwrap();
+                    let graveyard = store.graveyard_directory_object_id();
+                    let entry = ObjectKey::graveyard_entry(graveyard, ino);
+                    let keys = lock_keys![LockKey::object(store.store_object_id(), ino)];
+                    let mut txn = store.new_transaction(keys, TxnOptions::default()).await.unwrap();
+                    txn.add(
+                        store.store_object_id(),
+                        Mutation::replace_or_insert_object(entry, ObjectValue::Trim),
+                    );
+                    txn.commit().await.unwrap();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            fs.root().unlink(b"a").await.unwrap();
+            fs.root().fsync().await.unwrap();
+            let looked_up = fs.root().lookup(b"b").await;
+            let (remaining, _) = looked_up.expect("the file's other name");
+            let mut read = [0u8; 4];
+            assert_eq!(remaining.read(0, &mut read).await, Ok(4));
+            assert_eq!(&read, b"keep");
+            drop(remaining);
+            fs.close().await.unwrap().check().await.unwrap();
+        });
+    }
+
     #[test]
     fn cell_backed_filesystem_uses_atomic_barriers() {
         block_on(async {

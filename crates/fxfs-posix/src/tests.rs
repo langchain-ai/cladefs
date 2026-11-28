@@ -317,6 +317,31 @@ async fn an_object_freed_in_a_batch_takes_a_trim_left_in_the_graveyard() {
     fs.stop_delayed().await.unwrap();
 }
 
+/// A directory's record read from an image another tenant may have made (a shared version) is
+/// untrusted, and `ObjectValue::is_valid_for` checks nothing of an object's record: `attr_of`'s
+/// `2 + sub_dirs` overflows for a `sub_dirs` near `u64::MAX`, a panic in every build cladefs
+/// makes (`overflow-checks`), the guest kernel's Fxfs included, though it clamps `nlink` to a u32
+/// right after. Answered (clamped) or refused, but no panic.
+#[fuchsia_async::run_singlethreaded(test)]
+#[ignore = "board 14735: a directory record's sub_dirs near u64::MAX overflows attr_of, a panic"]
+async fn directories_of_the_most_subdirectories_are_stated() {
+    use futures::FutureExt as _;
+    let (fs, root) = volume().await;
+    let key = ObjectKey::object(root);
+    let item = fs.volume.tree().find(&key).await.unwrap().expect("the root's record");
+    let ObjectValue::Object { attributes, .. } = item.value else { panic!("{:?}", item.value) };
+    let crafted =
+        ObjectValue::Object { kind: ObjectKind::Directory { sub_dirs: u64::MAX }, attributes };
+    let keys = lock_keys![LockKey::object(fs.volume.store_object_id(), root)];
+    let mut transaction = fs.volume.new_transaction(keys, Options::default()).await.unwrap();
+    transaction.add(fs.volume.store_object_id(), Mutation::replace_or_insert_object(key, crafted));
+    transaction.commit().await.unwrap();
+    let stated = std::panic::AssertUnwindSafe(fs.attr(root)).catch_unwind().await;
+    let stated = stated.map(|attr| attr.map(|attr| attr.nlink).map_err(|e| e.to_string()));
+    assert!(stated.is_ok(), "stating it panicked");
+    fs.stop_delayed().await.unwrap();
+}
+
 fn set_size(size: u64, valid: u32) -> SetAttr {
     SetAttr { valid: SET_SIZE | valid, size, ..SetAttr::default() }
 }
