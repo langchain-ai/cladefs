@@ -530,7 +530,7 @@ fn file_io() {
 /// `Server::write` its write's to `WRITE_KILL_SUIDGID`: a root process's (or any `CAP_FSETID`
 /// one's) truncate or write of a binary with file capabilities leaves them on what replaced it.
 #[test]
-#[ignore = "board : writes and truncates without the kill flag keep security.capability"]
+#[ignore = "board 14736: writes and truncates without the kill flag keep security.capability"]
 fn writes_and_truncations_clear_capabilities_whoever_makes_them() {
     block_on(async {
         let mut client = Client::init_new().await;
