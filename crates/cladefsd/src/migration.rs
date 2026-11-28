@@ -3398,6 +3398,97 @@ pub(super) mod target {
             assert!(cell.exists());
         }
 
+        /// A target's acceptance of a migration is checked as `Host::accepted` says, which takes a
+        /// failed `stat` of `accepted/<migration>` for no acceptance (`host_fs::exists`, which is
+        /// `metadata(path).is_ok()`): a hand-over asked again after its answer was lost is refused,
+        /// `Ok(false)`, and its source takes the cell back while this host holds it, two owners.
+        /// Its reaper and its start (`refuse`, `retire_if_stale`) drop a cell accepted so, its
+        /// source then told it is taken (`noted_taken`): no owner. Each check must fail, not answer.
+        #[test]
+        #[ignore = "board 14722: an acceptance whose stat fails is taken for none"]
+        fn migrations_accepted_are_never_refused_for_a_stat_that_failed() {
+            use std::sync::Barrier;
+            use tonic::Code;
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let (migration, cell) = (0x43, root.join("vm"));
+            let prepared = runtime.block_on(prepare(&daemon, prepare_of(migration, &cell)));
+            let (incarnation, token) = prepared.unwrap();
+            let child = CellId { tenant: 1, id: 7 };
+            let description = format!(
+                "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
+                 ephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            )
+            .into_bytes();
+            let (len, crc) = (description.len() as u64, Some(extent_frame::crc(&description)));
+            let path = local_cell::DESCRIPTION.to_owned();
+            let holes = Vec::new();
+            let bytes = description;
+            let piece = MigrateFileRequest { migration, path, offset: 0, bytes, len, holes };
+            runtime.block_on(file(&daemon, piece)).unwrap();
+            let files = vec![FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc }];
+            let request = MigrateHandOverRequest {
+                migration,
+                incarnation,
+                files,
+                token,
+                #[allow(deprecated)]
+                placement_token: None,
+                #[allow(deprecated)]
+                bucket_backed: false,
+            };
+            let (entered, release) = (Arc::new(Barrier::new(2)), Arc::new(Barrier::new(2)));
+            let (entering, releasing) = (entered.clone(), release.clone());
+            fail::cfg_callback("migration::accepting", move || {
+                entering.wait();
+                releasing.wait();
+            })
+            .unwrap();
+            fail::cfg("migration::noting_taken", "1*return").unwrap();
+            let d = Arc::clone(&daemon);
+            let req = request.clone();
+            let handing = runtime.spawn(async move { hand_over(&d, req).await });
+            entered.wait();
+            let d = Arc::clone(&daemon);
+            let aborting =
+                runtime.spawn(async move { abort(&d, MigrateAbortRequest { migration }).await });
+            until("the abort never waited behind the hand-over", || holders(&daemon) == 3);
+            fail::remove("migration::accepting");
+            release.wait();
+            let handed = runtime.block_on(handing).unwrap().map_err(|status| status.code());
+            let aborted = runtime.block_on(aborting).unwrap().map_err(|status| status.code());
+            fail::remove("migration::noting_taken");
+            assert_eq!(handed, Err(Code::Internal), "its noting of the cell taken failing");
+            assert_eq!(aborted, Ok(()));
+            assert!(host.accepted(migration));
+            assert!(cell.exists(), "the cell accepted, given up");
+            let noted = host.entry(child).unwrap();
+            assert!(matches!(noted, Some(Entry { migrating: None, .. })), "{noted:?}");
+            let again = runtime
+                .block_on(hand_over(&daemon, request.clone()))
+                .map_err(|status| status.code());
+            assert_eq!(again, Ok(true));
+            assert!(cell.exists());
+            // Its source asks again, its answer lost: the acceptance's `stat` fails (ELOOP here,
+            // EIO or ENOMEM on a failing disk), which `host_fs::exists` takes for none, and
+            // `Host::accepted` with it: the migration is refused, `Ok(false)`, its source serving
+            // the cell again while this host holds it too. A check that can't tell must fail.
+            let accepted = root.join("ephemeral").join("accepted");
+            std::fs::rename(&accepted, root.join("ephemeral").join("accepted.real")).unwrap();
+            std::os::unix::fs::symlink("accepted", &accepted).unwrap();
+            let refused = runtime.block_on(hand_over(&daemon, request.clone()));
+            let refused = refused.map_err(|status| status.code());
+            assert!(
+                matches!(refused, Err(_)),
+                "an acceptance unreadable taken for none: {refused:?}"
+            );
+            assert!(cell.exists());
+        }
+
         /// Board 5374: a hand-over naming a file outside its staging directory lacks it, as named,
         /// rather than reading what is there: `/dev/zero` of 0 bytes, read to its end, had no end.
         #[test]
