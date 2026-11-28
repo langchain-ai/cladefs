@@ -521,6 +521,36 @@ fn file_io() {
 /// size. With HANDLE_KILLPRIV_V2 negotiated, the server clears setuid, setgid (when group-execute
 /// is set), and `security.capability` on truncations/chowns with `FATTR_KILL_SUIDGID`, writes with
 /// `FUSE_WRITE_KILL_SUIDGID`, and non-root `FALLOCATE`; directories keep setgid across chown.
+/// Under `FUSE_HANDLE_KILLPRIV_V2`, which the server negotiates (and with it the kernel's
+/// `SB_NOSEC`: the VFS leaves `security.capability` to the server), a write and a truncation clear
+/// `security.capability` whoever makes them, as Linux's own filesystems do
+/// (`cap_inode_need_killpriv` asks nothing of `CAP_FSETID`); suid and sgid alone go only with
+/// `FATTR_KILL_SUIDGID` / `FUSE_WRITE_KILL_SUIDGID`, which the kernel sets for callers without
+/// `CAP_FSETID`. `Server::setattr` ties `kill_security_cap` to the kill flag (or a chown) and
+/// `Server::write` its write's to `WRITE_KILL_SUIDGID`: a root process's (or any `CAP_FSETID`
+/// one's) truncate or write of a binary with file capabilities leaves them on what replaced it.
+#[test]
+#[ignore = "board : writes and truncates without the kill flag keep security.capability"]
+fn writes_and_truncations_clear_capabilities_whoever_makes_them() {
+    block_on(async {
+        let mut client = Client::init_new().await;
+        let (file, _) = client.create(ROOT, b"bin", 0o755).await;
+        client.write(file, 0, b"original", 0).await.ok();
+        let set_cap =
+            Body::default().u32(4).u32(0).name(b"security.capability").bytes(&[1, 0, 0, 2]);
+        let get_cap = Body::default().u32(64).u32(0).name(b"security.capability");
+        // A truncation without FATTR_KILL_SUIDGID: a caller holding CAP_FSETID.
+        assert_eq!(client.call(SETXATTR, file, set_cap.clone()).await.ok(), b"");
+        client.setattr(file, 8, SetattrFields::default()).await;
+        let truncated = client.call(GETXATTR, file, get_cap.clone()).await.error;
+        // A write without FUSE_WRITE_KILL_SUIDGID: likewise.
+        assert_eq!(client.call(SETXATTR, file, set_cap).await.ok(), b"");
+        client.write(file, 0, b"replaced", 0).await.ok();
+        let written = client.call(GETXATTR, file, get_cap).await.error;
+        assert_eq!((truncated, written), (ENODATA, ENODATA), "capabilities kept (0: still there)");
+    });
+}
+
 #[test]
 fn truncating_and_killing_privileges() {
     block_on(async {
