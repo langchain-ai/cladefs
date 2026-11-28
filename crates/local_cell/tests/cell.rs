@@ -3178,6 +3178,37 @@ async fn writes_reserve_room_until_done() {
     error_is(cell.write(extent(5), 0, &[5; BLOCK]).await, NoSpace);
 }
 
+/// A capacity set while a write is in progress in a full segment leaves that write's bytes as it
+/// writes them: `set_capacity` commits (`committed`, which closes the full segments, `close_full`)
+/// holding the cell's state as `writable` gives it, without waiting for writes in progress as a
+/// commit does (`between_writes`, rule `commit_waits_for_writes`). The full segment is framed with
+/// the write's room in it unwritten (`seal_off` frames a copy, not quiet), and the write, finished
+/// after, is read from the frame: what the raw file held before it, not what it wrote.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14725: set_capacity frames full segments with writes in progress in them"]
+async fn capacities_set_amid_writes_leave_their_bytes() {
+    let dir = MemDir::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 8 << 20, cell: CELL };
+    let made = || LocalCell::create(dir.clone(), description, SMALL_SEGMENTS).unwrap();
+    let cell = host_fs::may_block(made);
+    let first = cell.begin_write(extent(1), 0, BLOCK as u64).await.unwrap();
+    // Segment 0 filled past its limit (`SEGMENT_LIMIT`), the next opened: it is full, its write in
+    // progress.
+    for sequence in 2..14 {
+        let data = pattern(sequence as u8, 0, 16 << 10);
+        cell.write(extent(sequence), 0, &data).await.unwrap();
+    }
+    cell.set_capacity(16 << 20).await.unwrap();
+    cell.wait_framed().await.unwrap();
+    let framed = dir.list(&of("segments", CELL.id)).unwrap();
+    assert_eq!(framed, ["0000000000000", "0000000000001"], "segment 0 framed, its write going on");
+    first.write(&[0xab; BLOCK], 0).unwrap();
+    first.finish();
+    assert!(read(&cell, extent(1), 0, BLOCK) == vec![0xab; BLOCK], "the write's bytes are lost");
+    cell.commit(None).await.unwrap();
+    assert!(read(&cell, extent(1), 0, BLOCK) == vec![0xab; BLOCK], "lost once committed");
+}
+
 /// Begins a write of `data` at `offset` in `extent`, and writes it to its file, unfinished: a
 /// write in flight, which a free may race (TASK-79.1).
 async fn in_flight<'a>(
