@@ -2964,6 +2964,50 @@ mod tests {
         super::taking(bucket, kms, cell, head::read(bucket, cell).await.unwrap(), taking).await
     }
 
+    /// A tenant's keys forgotten (`ForgetTenantKeys`, a `TenantShredded` event, a revocation heard)
+    /// between a fork's `inheriting` and its `fork_version_keyed`: `CachingKms::forget` revokes the
+    /// source ring in place (`Ring::revoke`: its DEKs and `encrypting` cleared), and the fork goes
+    /// on with it. `Inheriting::spend` checks no revocation (the child's head made inheriting
+    /// nothing), and `checkpoint_at` seals the version's checkpoint with `keys.encrypting()`, which
+    /// panics on a revoked ring ("a writer's ring, which encrypts"), the daemon's task with it, the
+    /// child left a `Forking` head; where the checkpoint was there already, the fork answers `Ok`,
+    /// and the child never opens (`Error::Inherited`). Refused, `Error::Kms`.
+    #[test]
+    #[ignore = "board 14744: a tenant's keys forgotten amid a fork panic checkpoint_at or make an unopenable child"]
+    fn forks_whose_tenant_is_forgotten_midway_are_refused() {
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        let extent = storage_device::ExtentId::new(TEST_CELL.id, 1);
+        let (_writer, origin) =
+            block_on(crate::testing::versioned(&bucket, TEST_CELL, vec![(extent, vec![7; 4096])]));
+        // The source ring under the host's KMS, which the forget below revokes in place.
+        let kms = testing::host_kms();
+        let head = block_on(head::get(&*bucket, TEST_CELL)).unwrap().unwrap();
+        let keys = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let source = block_on(ring(&*bucket, &keys, TEST_CELL, &head, false)).unwrap();
+        let child = CellId { tenant: TEST_CELL.tenant, id: 90 };
+        let mut inheriting =
+            block_on(inheriting(&kms, &source, crate::layout::Child { cell: child, owner: 0 }))
+                .unwrap();
+        kms.forget(Scope::Tenant(TEST_CELL.tenant), "revoked");
+        let forked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            block_on(lifecycle::fork_version_keyed(
+                &*bucket,
+                child,
+                crate::testing::VERSION,
+                origin,
+                (0, Some(&mut inheriting)),
+                Parents::Held(&source),
+            ))
+        }));
+        let forked = forked.map_err(|panic| {
+            panic
+                .downcast_ref::<String>()
+                .cloned()
+                .or(panic.downcast_ref::<&str>().map(|s| s.to_string()))
+        });
+        assert!(matches!(forked, Ok(Err(Error::Kms(_)))), "{forked:?}");
+    }
+
     /// A host's KMS over `counted`, unwrapping anew.
     fn kms_over(counted: &Arc<Counted<LocalKms>>) -> ((), Arc<CachingKms>) {
         let shared: kms::Shared = counted.clone();
