@@ -1586,6 +1586,38 @@ mod tests {
         }
     }
 
+    /// A host forgetting one tenant (a revocation heard, a shred, a forget through the control
+    /// API, or `unwrap`'s own `forget` on a changed KEK ID) fails no other tenant's KEK read in
+    /// flight: board 10555's fix bumps one generation for the whole host (`forget`'s
+    /// `held.generation += 1`), and any read begun before it returns `Io(Interrupted)`, which nothing
+    /// retries: the other tenant's open or create fails EACCES (`Error::Kms`), over and over on a
+    /// host serving a destroyed tenant whose cells are asked for.
+    #[test]
+    #[ignore = "board 14742: forgetting one tenant fails other tenants' KEK reads in flight"]
+    fn forgetting_a_tenant_fails_no_other_tenants_kek_read() {
+        use crate::testing::Fault;
+        use std::task::{Context, Poll};
+        let sim = SimBucket::new();
+        let master = Secret::random();
+        let key = Secret::random();
+        let writer = host(&sim, &[&master]);
+        let wrapped = sim.served(writer.wrap(7, &key)).0.unwrap();
+        let reader = host(&sim, &[&master]);
+        reader.identify(0);
+        let mut reading = std::pin::pin!(reader.unwrap(7, &wrapped));
+        let mut context = Context::from_waker(futures::task::noop_waker_ref());
+        assert!(reading.as_mut().poll(&mut context).is_pending());
+        assert_eq!(sim.describe(0), format!("get {}", layout::kek(7)));
+        sim.complete(0, Fault::None);
+        // Another tenant forgotten while tenant 7's read is in flight.
+        reader.forget(8);
+        let Poll::Ready(read) = reading.as_mut().poll(&mut context) else { panic!("pending") };
+        assert_eq!(
+            read.map(|key| key.expose().to_vec()).map_err(|e| e.to_string()),
+            Ok(key.expose().to_vec())
+        );
+    }
+
     /// AC #2, #5: a host given a new master key before an old one wraps new KEK objects under the
     /// new, and unwraps those of the old; its wraps under a KEK made before stay under it, its
     /// object untouched. Until the rotation, a host given the new key alone can't open the old
