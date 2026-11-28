@@ -536,6 +536,26 @@ fn directories_open_as_their_cell_is_forgotten_list_nothing() {
     block_on(server.unmount()).unwrap();
 }
 
+/// An OPENDIR whose reply never reached the kernel (its process killed first: `/dev/fuse`'s write
+/// fails ENOENT, and `answer_async` calls `undelivered`) leaves no handle open: the kernel, never
+/// told the handle, sends no RELEASEDIR for it. `undelivered` has no OPENDIR arm, so the handle,
+/// its `Node` hold and its cursor's buffered entries stay in `dirs` for the mount's life, the
+/// directory pinned (an rmdir'd one never freed) through every detach.
+#[test]
+#[ignore = "board 14738: an OPENDIR reply undelivered leaks its directory handle"]
+fn opendirs_undelivered_leave_no_handle_open() {
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    block_on(server.attach("t/cell", filesystem())).unwrap();
+    let t = lookup(&server, ROOT_ID, "t").unwrap();
+    let root = lookup(&server, t.nodeid, "cell").unwrap();
+    let open_req = request(opcode::OPENDIR, root.nodeid, &[]);
+    let open_reply = block_on(server.handle(&open_req)).unwrap().unwrap();
+    server.undelivered(&open_req, &open_reply);
+    let open = server.dirs.lock().unwrap().open.len();
+    assert_eq!(open, 0, "an OPENDIR undelivered left its handle open");
+    block_on(server.unmount()).unwrap();
+}
+
 /// An interrupted FUSE reply (where `/dev/fuse` returns `ENOENT` on `write`) never reaches the
 /// kernel, so the kernel never sends `FORGET` for the lookups the reply recorded. `undelivered`
 /// must release both single-entry (`LOOKUP`, `CREATE`, ...) and multi-entry (`READDIRPLUS`)
