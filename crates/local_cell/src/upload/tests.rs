@@ -470,6 +470,49 @@ async fn a_disk_under_pressure_has_its_cells_uploaded_at_once() {
     assert_eq!(cell.closed(usize::MAX).await.unwrap().len(), 0, "its segments left unuploaded");
 }
 
+/// A commit made after an idle interval is uploaded at the next interval, unasked (doc-12: a
+/// segment's age bounds the lag): `Shared::upload` re-arms the interval only when `!close`, and an
+/// interval sets `close`, which a gather that closes nothing (no commits since the segment
+/// opened, or the guest filling) leaves set: one idle interval and the timer is gone for good,
+/// the uploader woken only by asks, a segment filled, pressure or the lag bound (ea51cfc89). A
+/// guest's few fsyncs (ordered, local) then wait unuploaded indefinitely, lost with the host.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14752: one idle interval stops the uploader's interval for good"]
+async fn commits_after_an_idle_interval_are_uploaded_unasked() {
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let dir = MemDir::new();
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///idle"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let options = Options {
+        interval: Duration::from_millis(50),
+        ack_coalesce: Duration::ZERO,
+        ..Options::default()
+    };
+    let recovering = LocalCell::recover_unmade(dir).unwrap();
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
+            .await
+            .unwrap();
+    cell.made().unwrap();
+    // Intervals run out with nothing to close.
+    std::thread::sleep(Duration::from_millis(300));
+    cell.write(ExtentId::new(CELL.id, 1), 0, &[1; 4096]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    let epoch = cell.last_commit().unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while uploader.last_uploaded() < epoch {
+        assert!(std::time::Instant::now() < deadline, "a commit not uploaded within 100 intervals");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 /// TASK-539.12: the cell's disk refusing the record of an acknowledgement, as a full one does,
 /// fails neither the cell nor its uploader: the record before it whole, the cell writes and
 /// commits on, its segments wait in it, and the uploader records them once it can, which lets
