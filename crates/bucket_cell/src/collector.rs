@@ -2954,6 +2954,52 @@ mod tests {
         }
     }
 
+    /// A shredded cell's versions can never be forked into new cells, even on a host never told
+    /// of the shred (TASK-545, board 2486, board 2704): `fork_version_keyed` and `finish_fork`
+    /// refuse a head `shredded`, but `lifecycle::fork_ephemeral` checks only that the version is
+    /// named (and shared, across tenants), and the shred keeps the versions in the head
+    /// (`keys::shred`: `keks` emptied, `shredded` set). A host holding the version's keys still (it
+    /// has the version open, its events poller not yet caught up, ~20 s) forks an ephemeral cell
+    /// of it, which takes the shredded cell's DEKs, rewrapped under its own KEK, for good: the
+    /// host's later `forget(Scope::Cell)` revokes only the shredded cell's own rings.
+    #[test]
+    #[ignore = "board 14739: an ephemeral fork of a shredded cell's version is never refused"]
+    fn ephemeral_forks_of_a_shredded_cells_versions_are_refused() {
+        block_on(async {
+            let objects: Arc<InMemory> = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
+            let cell = test_cell(1);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), cell, 10, 0).await.unwrap();
+            let extent = ExtentId::new(1, writer.chain().next_sequence());
+            commit(
+                &writer,
+                Commit { tag: 1, extents: vec![(extent, b"held".to_vec())], ..Commit::default() },
+            )
+            .await;
+            let cut = layout::NewVersion { id: 0xa, keep_last: None };
+            let cutting = SegmentBuilder::from(Commit { tag: 2, ..Commit::default() });
+            let at = writer
+                .add_segment(
+                    cutting.cut(cut, &mut writer.chain()).frame(writer.keys().encrypting()),
+                )
+                .unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            let origin = Origin { parent: cell, at, epoch: writer.epoch() };
+            let keys = crate::keys::Parents::Held(writer.keys());
+            let first =
+                lifecycle::fork_ephemeral(&*bucket, test_cell(9), 0xa, origin, (0x2a, keys));
+            first.await.unwrap();
+            crate::keys::shred(&*bucket, cell).await.unwrap();
+            // A host that holds the version's keys still, not yet told of the shred.
+            let keys = crate::keys::Parents::Held(writer.keys());
+            let forked =
+                lifecycle::fork_ephemeral(&*bucket, test_cell(8), 0xa, origin, (0x2a, keys));
+            assert_eq!(forked.await, Err(crate::keys::shredded(cell)));
+        });
+    }
+
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Unreferred {
         No,
