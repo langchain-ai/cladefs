@@ -98,6 +98,7 @@ const (
 	Cladefsd_ImportImage_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/ImportImage"
 	Cladefsd_ImportMemory_FullMethodName            = "/cladefs.cladefsd.v1.Cladefsd/ImportMemory"
 	Cladefsd_ForkCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/ForkCell"
+	Cladefsd_ServeMemory_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/ServeMemory"
 	Cladefsd_DeleteCell_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
 	Cladefsd_DropCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/DropCell"
 	Cladefsd_ResizeCell_FullMethodName              = "/cladefs.cladefsd.v1.Cladefsd/ResizeCell"
@@ -158,6 +159,21 @@ type CladefsdClient interface {
 	// made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
 	// full, as CreateCell.
 	ForkCell(ctx context.Context, in *ForkCellRequest, opts ...grpc.CallOption) (*ForkCellResponse, error)
+	// cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
+	// listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
+	// takes the one VM process that connects; and serves its memory from the memory cell
+	// `(tenant, cell)` on a disk of the daemon's, its writer until the VM process goes or the daemon
+	// drains (FAILED_PRECONDITION, EBUSY, while another writer has it, or the daemon drains). A
+	// boot's memory cell is a new one (CreateCell, CELL_KIND_MEMORY); a restore's a fork of the
+	// snapshot's version (ForkCell). A snapshot's `/snapshot/create` answers what its persist made:
+	// `{tenant, cell, version, ephemeral}`, or `{error}`. Returns once listening.
+	//
+	// `socket` must not exist (ALREADY_EXISTS), nor its directory be missing (NOT_FOUND). It goes
+	// once the VM process connects, or none did in time: a listening given up on, or a VM process
+	// whose handshake fails, lets the cell go, which another ServeMemory may serve then. A tenant
+	// other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
+	// otherwise). ENOTSUP outside Linux.
+	ServeMemory(ctx context.Context, in *ServeMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
 	// Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
 	// other cells share of it, which stays until the last of them goes. What was forked from it
 	// lives on.
@@ -404,6 +420,16 @@ func (c *cladefsdClient) ForkCell(ctx context.Context, in *ForkCellRequest, opts
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ForkCellResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_ForkCell_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) ServeMemory(ctx context.Context, in *ServeMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ServeMemoryResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ServeMemory_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -792,6 +818,21 @@ type CladefsdServer interface {
 	// made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
 	// full, as CreateCell.
 	ForkCell(context.Context, *ForkCellRequest) (*ForkCellResponse, error)
+	// cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
+	// listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
+	// takes the one VM process that connects; and serves its memory from the memory cell
+	// `(tenant, cell)` on a disk of the daemon's, its writer until the VM process goes or the daemon
+	// drains (FAILED_PRECONDITION, EBUSY, while another writer has it, or the daemon drains). A
+	// boot's memory cell is a new one (CreateCell, CELL_KIND_MEMORY); a restore's a fork of the
+	// snapshot's version (ForkCell). A snapshot's `/snapshot/create` answers what its persist made:
+	// `{tenant, cell, version, ephemeral}`, or `{error}`. Returns once listening.
+	//
+	// `socket` must not exist (ALREADY_EXISTS), nor its directory be missing (NOT_FOUND). It goes
+	// once the VM process connects, or none did in time: a listening given up on, or a VM process
+	// whose handshake fails, lets the cell go, which another ServeMemory may serve then. A tenant
+	// other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
+	// otherwise). ENOTSUP outside Linux.
+	ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error)
 	// Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
 	// other cells share of it, which stays until the last of them goes. What was forked from it
 	// lives on.
@@ -1016,6 +1057,9 @@ func (UnimplementedCladefsdServer) ImportMemory(context.Context, *ImportMemoryRe
 func (UnimplementedCladefsdServer) ForkCell(context.Context, *ForkCellRequest) (*ForkCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ForkCell not implemented")
 }
+func (UnimplementedCladefsdServer) ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ServeMemory not implemented")
+}
 func (UnimplementedCladefsdServer) DeleteCell(context.Context, *DeleteCellRequest) (*DeleteCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteCell not implemented")
 }
@@ -1213,6 +1257,24 @@ func _Cladefsd_ForkCell_Handler(srv interface{}, ctx context.Context, dec func(i
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).ForkCell(ctx, req.(*ForkCellRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_ServeMemory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ServeMemoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ServeMemory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ServeMemory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ServeMemory(ctx, req.(*ServeMemoryRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1887,6 +1949,10 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ForkCell",
 			Handler:    _Cladefsd_ForkCell_Handler,
+		},
+		{
+			MethodName: "ServeMemory",
+			Handler:    _Cladefsd_ServeMemory_Handler,
 		},
 		{
 			MethodName: "DeleteCell",

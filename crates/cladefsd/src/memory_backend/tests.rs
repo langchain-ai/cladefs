@@ -338,7 +338,12 @@ impl Versions {
         let backend = self.dir.path().join(format!("{name}.sock"));
         let listener = UnixListener::bind(&backend).unwrap();
         let tenant = default_tenant().unwrap();
-        (backend, super::serve(listener, tenant, path, persist_deadline))
+        let arena = tenant.memory_arena().clone();
+        let embed = crate::embedded::embed_at(tenant.daemon(), &path, arena);
+        let cell = tenant.daemon().runtime().handle().block_on(embed).unwrap();
+        let listening = super::Listening { listener, socket: backend.clone() };
+        let limits = super::Limits { persist: persist_deadline, ..super::Limits::default() };
+        (backend, super::serve(listening, tenant, cell, limits))
     }
 }
 
@@ -506,7 +511,8 @@ fn persists_keep_what_guests_stored_shared_again() {
 
     let result = a.persist(&persisted);
     let version: cladefs_core::CellVersion =
-        serde_json::from_value(result["version"].clone()).unwrap_or_else(|_| panic!("{result}"));
+        serde_json::from_value(result.clone()).unwrap_or_else(|_| panic!("{result}"));
+    assert_eq!(result["ephemeral"], false, "{result}");
     assert!(a.read(0, size) == expected, "the VM persisted reads what it stored");
     for page in [5, 210, 399] {
         assert!(maps_file_page(a.addr(page * ps)), "page {page} is private still");
@@ -649,8 +655,7 @@ fn persists_asked_as_a_map_waits_are_served_after_it() {
     let persisted = vmm.serve_maps();
     assert_eq!(touched.join().unwrap(), [image[0]]);
     let result = persisted.recv().unwrap();
-    let version: Result<cladefs_core::CellVersion, _> =
-        serde_json::from_value(result["version"].clone());
+    let version: Result<cladefs_core::CellVersion, _> = serde_json::from_value(result.clone());
     assert!(version.is_ok(), "{result}");
 }
 
@@ -673,4 +678,50 @@ fn peers_gone_are_refused() {
     assert_eq!(peer.pagemap().map(drop).map_err(errno), Err(Some(libc::ENOENT)));
     assert_eq!(peer.check().map_err(errno), Err(Some(libc::ESRCH)));
     assert_eq!(peer.kill().map_err(errno), Err(Some(libc::ESRCH)));
+}
+
+/// A listening no VM process comes to lets its memory cell go past its connect deadline, which
+/// another may serve then, and its socket.
+#[test]
+fn listenings_no_vm_comes_to_let_their_cells_go() {
+    let versions = Versions::of(&pattern(2, (16 * page_size()) as usize), 0..0);
+    let path = versions.dir.path().join("one");
+    MemoryCell::open_forked(&versions.socket, &path, versions.version, versions.size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let tenant = default_tenant().unwrap();
+    let embed = || {
+        let arena = tenant.memory_arena().clone();
+        let embedding = crate::embedded::embed_at(tenant.daemon(), &path, arena);
+        tenant.daemon().runtime().handle().block_on(embedding)
+    };
+    let backend = versions.dir.path().join("one.sock");
+    let listening = super::Listening {
+        listener: UnixListener::bind(&backend).unwrap(),
+        socket: backend.clone(),
+    };
+    let connect = std::time::Duration::from_secs(1);
+    let limits = super::Limits { connect, ..super::Limits::default() };
+    let serving = super::serve(listening, tenant.clone(), embed().unwrap(), limits);
+    let ended = joined_within(serving, 30 * connect);
+    assert_eq!(ended, Err("no VM process connected within 1s".to_owned()));
+    assert!(!backend.exists(), "its socket is there still");
+    embed().expect("the cell, let go, served again");
+}
+
+/// A drain ends a VM's memory backend, which lets its memory cell go, and shuts its socket: the
+/// VM process sees it gone.
+#[test]
+fn drains_end_memory_backends() {
+    let versions = Versions::of(&pattern(3, (16 * page_size()) as usize), 0..0);
+    let (vmm, serving) = versions.restore("one");
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon().clone();
+    let within = std::time::Duration::from_secs(30);
+    let drained = daemon.runtime().handle().block_on(crate::drain::drain_daemon(&daemon, within));
+    assert_eq!(drained.map_err(|left| format!("{left:?}")), Ok(()));
+    assert_eq!(joined_within(serving, within), Err("the daemon drains".to_owned()));
+    let after = protocol::recv::<ToVmm>(&vmm.stream);
+    assert!(matches!(after, Err(protocol::FrameError::Gone)), "{after:?}");
 }

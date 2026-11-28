@@ -81,8 +81,17 @@ pub(super) enum Next {
 pub(super) struct Uffd(File);
 
 impl Uffd {
-    pub fn new(file: File) -> Self {
-        Self(file)
+    /// `file`, checked to be a userfaultfd: its anonymous inode's.
+    pub fn new(file: File) -> std::io::Result<Self> {
+        let fd = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let is = std::fs::read_link(fd)?;
+        if is.as_os_str() != "anon_inode:[userfaultfd]" {
+            return Err(std::io::Error::other(format!(
+                "{} in place of a userfaultfd",
+                is.display()
+            )));
+        }
+        Ok(Self(file))
     }
 
     /// The next page fault, waiting up to `timeout_ms` for one, or for `also` to be readable,

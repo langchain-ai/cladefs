@@ -612,6 +612,63 @@ fn reply<T>(done: Result<T, Errno>) -> Result<Response<T>, Status> {
     done.map(Response::new).map_err(status)
 }
 
+/// cladefs: how a VM's memory is served (`ServeMemory`): at `socket`, given to `owner`'s uid and
+/// gid; its VM process connecting within `connect_deadline`, its persists taking
+/// `persist_deadline` at most, or the memory backend's defaults of each.
+#[cfg_attr(
+    not(all(target_os = "linux", not(madsim))),
+    allow(dead_code, reason = "no VM's memory is served there")
+)]
+struct MemoryServed {
+    socket: PathBuf,
+    owner: (Option<u32>, Option<u32>),
+    connect_deadline: Option<std::time::Duration>,
+    persist_deadline: Option<std::time::Duration>,
+}
+
+/// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
+/// connects as `served` says (`ServeMemory`, board 14698): held as its writer, then listened for.
+#[cfg(all(target_os = "linux", not(madsim)))]
+async fn serve_memory(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    cell_dir: &Path,
+    served: MemoryServed,
+) -> Result<ServeMemoryResponse, Errno> {
+    let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline } = served;
+    let owner = match tenant {
+        cladefs_core::host_cell::DEFAULT_TENANT => crate::server::default_tenant_on(daemon)?,
+        _ => memory::tenant_on(daemon, tenant).ok_or(Errno::EPERM)?,
+    };
+    let arena = owner.memory_arena().clone();
+    let embedded = crate::embedded::embed_at(daemon, cell_dir, arena).await?;
+    // Its owner and group alone connect, as to a tenant's socket.
+    let listener = crate::bind_given(&socket, 0o660, uid, gid).map_err(|err| {
+        log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
+        err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
+    })?;
+    let defaults = crate::memory_backend::Limits::default();
+    let limits = crate::memory_backend::Limits {
+        connect: connect_deadline.unwrap_or(defaults.connect),
+        persist: persist_deadline.unwrap_or(defaults.persist),
+    };
+    // It serves until the VM process goes, and says how that went.
+    let listening = crate::memory_backend::Listening { listener, socket };
+    drop(crate::memory_backend::serve(listening, owner, embedded, limits));
+    Ok(ServeMemoryResponse {})
+}
+
+/// cladefs: no VM's memory is served outside Linux, nor in the simulation.
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+async fn serve_memory(
+    _: &Arc<Daemon>,
+    _: u64,
+    _: &std::path::Path,
+    _: MemoryServed,
+) -> Result<ServeMemoryResponse, Errno> {
+    Err(Errno::ENOTSUP)
+}
+
 /// A non-empty host path (used for input image/memory files on import, never cell directories).
 fn input_path(path: String) -> Result<PathBuf, Status> {
     if path.is_empty() {
@@ -1173,6 +1230,31 @@ impl Cladefsd for Control {
         };
         let listed = listed.await.map_err(status)?;
         bounded("ListEphemeralHosts", listed, "decommission hosts gone for good")
+    }
+
+    async fn serve_memory(
+        &self,
+        request: Request<ServeMemoryRequest>,
+    ) -> Result<Response<ServeMemoryResponse>, Status> {
+        let ServeMemoryRequest {
+            tenant,
+            cell,
+            socket,
+            persist_deadline_ms,
+            uid,
+            gid,
+            connect_deadline_ms,
+        } = request.into_inner();
+        let socket = input_path(socket)?;
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let millis = |ms: u64| Some(ms).filter(|&ms| ms > 0).map(std::time::Duration::from_millis);
+        let served = MemoryServed {
+            socket,
+            owner: (uid, gid),
+            connect_deadline: millis(connect_deadline_ms),
+            persist_deadline: millis(persist_deadline_ms),
+        };
+        reply(serve_memory(&self.daemon, tenant, &cell_dir, served).await)
     }
 
     async fn delete_cell(

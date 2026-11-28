@@ -98,6 +98,21 @@ service Cladefsd {
   // made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
   // full, as CreateCell.
   rpc ForkCell(ForkCellRequest) returns (ForkCellResponse);
+  // cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
+  // listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
+  // takes the one VM process that connects; and serves its memory from the memory cell
+  // `(tenant, cell)` on a disk of the daemon's, its writer until the VM process goes or the daemon
+  // drains (FAILED_PRECONDITION, EBUSY, while another writer has it, or the daemon drains). A
+  // boot's memory cell is a new one (CreateCell, CELL_KIND_MEMORY); a restore's a fork of the
+  // snapshot's version (ForkCell). A snapshot's `/snapshot/create` answers what its persist made:
+  // `{tenant, cell, version, ephemeral}`, or `{error}`. Returns once listening.
+  //
+  // `socket` must not exist (ALREADY_EXISTS), nor its directory be missing (NOT_FOUND). It goes
+  // once the VM process connects, or none did in time: a listening given up on, or a VM process
+  // whose handshake fails, lets the cell go, which another ServeMemory may serve then. A tenant
+  // other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
+  // otherwise). ENOTSUP outside Linux.
+  rpc ServeMemory(ServeMemoryRequest) returns (ServeMemoryResponse);
   // Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
   // other cells share of it, which stays until the last of them goes. What was forked from it
   // lives on.
@@ -644,6 +659,30 @@ message ForkCellRequest {
   // (INVALID_ARGUMENT otherwise); refused by a daemon keeping no ephemeral cells (ENOTSUP).
   optional bool persistent = 11;
 }
+
+// Serves a VM's guest memory (ServeMemory).
+message ServeMemoryRequest {
+  // The memory cell's tenant (0 for the default tenant): one of the daemon's tenants, whose arena
+  // its pages are of.
+  uint64 tenant = 1;
+  // The memory cell's ID.
+  uint64 cell = 2;
+  // The path to listen at, which the daemon makes: in a directory the VM process reaches.
+  string socket = 3;
+  // How long a persist may take, in milliseconds, before the VM process is killed; 0 for the
+  // daemon's default.
+  uint64 persist_deadline_ms = 4;
+  // Whom the socket is given to, connectable by its owner and group alone (0660), as a tenant's
+  // socket is (Grant): the VM process's jail's uid and gid; unset, the daemon's own.
+  optional uint32 uid = 5;
+  optional uint32 gid = 6;
+  // How long to wait for the VM process to connect, in milliseconds, before letting the cell go;
+  // 0 for the daemon's default.
+  uint64 connect_deadline_ms = 7;
+}
+
+// Listening.
+message ServeMemoryResponse {}
 
 // The fork made.
 message ForkCellResponse {

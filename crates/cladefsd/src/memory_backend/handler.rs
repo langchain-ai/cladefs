@@ -9,6 +9,7 @@ use super::pagemap;
 use super::peer::Peer;
 use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
 use super::uffd::{Fault, Next, Uffd};
+use crate::embedded::EmbeddedCell;
 use crate::server::Tenant;
 use block_device::{BlockDevice, Contents};
 use cladefs_core::cache::CachedExtent;
@@ -23,7 +24,6 @@ use std::ops::Range;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -32,26 +32,49 @@ use std::time::Duration;
 /// How long a map waits for Firecracker's answer before the VM is taken for gone.
 const ANSWER: Duration = Duration::from_secs(30);
 
+/// How long a VM's memory backend waits for its VM process, and how long a persist may take:
+/// past the first, the backend lets its memory cell go; past the second, the VM process is
+/// killed, its snapshot failing, rather than held paused for ever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub connect: Duration,
+    pub persist: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self { connect: Duration::from_secs(60), persist: Duration::from_secs(120) }
+    }
+}
+
 /// How much of a VM's private memory a persist reads at a time.
 const PERSIST_CHUNK: usize = 1 << 20;
 
-/// Serves the memory of the one VM process that connects to `listener`, its tenant `tenant`'s,
-/// from the memory cell at `path`, on a thread of its own, until the VM process goes: what the
-/// thread came to. A persist past `persist_deadline` kills the VM process: its snapshot then
-/// fails, rather than hold it paused for ever.
+/// A socket listened at for a VM process: its listener, and the path it is at, which goes once the
+/// VM process connects.
+pub struct Listening {
+    pub listener: UnixListener,
+    pub socket: std::path::PathBuf,
+}
+
+/// Serves the memory of the one VM process that connects to `listening`, its tenant `tenant`'s,
+/// from `cell`, a memory cell the daemon holds as its writer (`embedded::embed_at`), on a thread
+/// of its own, until the VM process goes, or the daemon drains: what the thread came to. It waits
+/// for its VM process, and its persists take, as `limits` say.
 pub fn serve(
-    listener: UnixListener,
+    listening: Listening,
     tenant: Arc<Tenant>,
-    path: PathBuf,
-    persist_deadline: Duration,
+    cell: Arc<EmbeddedCell>,
+    limits: Limits,
 ) -> std::thread::JoinHandle<Result<(), String>> {
     std::thread::Builder::new()
         .name("cladefsd memory".into())
         .spawn(move || {
-            let connected = Vm::connect(listener, tenant, &path, persist_deadline);
+            let id = cell.id();
+            let connected = Vm::connect(listening, tenant, cell, limits);
             let served = connected.and_then(|vm| vm.run());
             if let Err(err) = &served {
-                log::error!("cladefsd: serving the memory of {}: {err}", path.display());
+                log::error!("cladefsd: serving the memory of cell {id}: {err}");
             }
             served
         })
@@ -177,13 +200,20 @@ impl Vm {
     /// Takes the VM process that connects to `listener`: its handshake, its userfaultfd, its
     /// memory cell opened, its regions listed lazy, and it told it may start.
     fn connect(
-        listener: UnixListener,
+        listening: Listening,
         tenant: Arc<Tenant>,
-        path: &Path,
-        persist_deadline: Duration,
+        embedded: Arc<EmbeddedCell>,
+        limits: Limits,
     ) -> Result<Self, String> {
-        let (stream, _) = listener.accept().map_err(|err| format!("accepting: {err}"))?;
+        let Listening { listener, socket } = listening;
+        let accepted = accept_within(&listener, limits.connect, tenant.daemon());
+        if accepted.is_err() {
+            remove_socket(&socket);
+        }
+        let stream = accepted?;
+        // One connection a socket: its path goes with its listener.
         drop(listener);
+        remove_socket(&socket);
         let peer = Peer::of(&stream).map_err(|err| format!("the VM process connected: {err}"))?;
         let (handshake, mut fds) =
             protocol::recv::<FromVmm>(&stream).map_err(|err| err.to_string())?;
@@ -193,7 +223,7 @@ impl Vm {
         if fds.len() != 1 {
             return Err(format!("{} descriptors with the handshake, not a userfaultfd", fds.len()));
         }
-        let uffd = Uffd::new(fds.remove(0));
+        let uffd = Uffd::new(fds.remove(0)).map_err(|err| format!("its userfaultfd: {err}"))?;
         let ps = page_size();
         for region in &regions {
             let aligned = |n: u64| n.is_multiple_of(ps);
@@ -209,12 +239,6 @@ impl Vm {
             }
         }
         let runtime = tenant.daemon().runtime().handle().clone();
-        // Its writer, in the daemon's table, as a VM process's connection would be: what waits
-        // for a writer going to let it go, and keeps any other from opening it meanwhile.
-        let arena = tenant.memory_arena().clone();
-        let embedded = runtime
-            .block_on(crate::embedded::embed_at(tenant.daemon(), path, arena))
-            .map_err(|errno| format!("opening its memory cell: {errno:?}"))?;
         let cell = embedded.open_cell().clone();
         let device =
             embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
@@ -223,6 +247,11 @@ impl Vm {
             block_device::Options::default(),
         )
         .map_err(|err| format!("its memory cell's image: {err:#}"))?;
+        let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
+        let mut ram = regions.iter().filter(|r| r.pmem_id.is_none());
+        if let Some(past) = ram.find(|r| r.offset + r.size as u64 > image) {
+            return Err(format!("{past:?} is past its image, of {image} bytes"));
+        }
         let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
         let mut vm = Self {
             tenant,
@@ -243,7 +272,7 @@ impl Vm {
             next_id: 0,
             gone: Arc::default(),
             peer,
-            persist_deadline,
+            persist_deadline: limits.persist,
             runtime,
         };
         // Its regions listed before anything reads its socket but this thread: guest memory's
@@ -273,9 +302,13 @@ impl Vm {
         self.next_id
     }
 
-    /// Serves its faults, and its persists, until the VM process goes.
+    /// Serves its faults, and its persists, until the VM process goes, or the daemon drains, which
+    /// lets its memory cell go: its socket shut as it goes, the VM process goes too.
     fn run(mut self) -> Result<(), String> {
         while !self.gone.load(Ordering::Acquire) {
+            if crate::drain::draining(self.tenant.daemon()) {
+                return Err("the daemon drains".into());
+            }
             if std::mem::take(&mut self.persist_due) {
                 self.persist()?;
                 continue;
@@ -522,23 +555,27 @@ impl Vm {
     }
 
     /// A version of its memory cell, made now; of an ephemeral cell, a checkpoint: what a persist
-    /// answers.
+    /// answers, which `/snapshot/create` returns. Its cell, and the version (`CellVersion`'s
+    /// fields), or 0 and what the checkpoint committed, ephemeral, as a memory cell's snapshot
+    /// was answered before (`memory_cell`).
     fn version(&self) -> Result<serde_json::Value, String> {
         let cell = self.cell.cell();
         if self.cell.is_ephemeral() {
             let committed = (self.runtime)
                 .block_on(Box::pin(self.cell.quiesce_ephemeral()))
                 .map_err(|err| format!("checkpointing its memory cell: {err:#}"))?;
-            let checkpoint = serde_json::json!({
-                "tenant": cell.tenant, "cell": cell.id, "committed": committed
-            });
-            return Ok(serde_json::json!({ "ephemeral": checkpoint }));
+            return Ok(serde_json::json!({
+                "tenant": cell.tenant, "cell": cell.id, "version": 0,
+                "committed": committed, "ephemeral": true,
+            }));
         }
         let version = (self.runtime)
             .block_on(Box::pin(self.cell.make_version(None)))
             .map_err(|err| format!("making a version of its memory cell: {err:#}"))?;
         let version = CellVersion { tenant: cell.tenant, cell: cell.id, version };
-        Ok(serde_json::json!({ "version": version }))
+        let mut result = serde_json::to_value(version).expect("a version as JSON");
+        result["ephemeral"] = false.into();
+        Ok(result)
     }
 
     /// Installs the `len` bytes at region `index`'s `offset`, of the pieces mapped there: each
@@ -699,6 +736,40 @@ fn keep_private_pages(
     }
     blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
     Ok(touched)
+}
+
+/// The connection of the VM process `listener` listens for, which must come within `within`, the
+/// daemon not draining meanwhile: so that a listening no VM process came to holds its memory cell
+/// no longer.
+fn accept_within(
+    listener: &UnixListener,
+    within: Duration,
+    daemon: &crate::Daemon,
+) -> Result<UnixStream, String> {
+    let deadline = std::time::Instant::now() + within;
+    let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    loop {
+        if crate::drain::draining(daemon) {
+            return Err("the daemon drains".into());
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(format!("no VM process connected within {within:?}"));
+        }
+        let wait = left.min(Duration::from_millis(100)).as_millis() as i32;
+        // SAFETY: Polls the listener's descriptor, which it holds.
+        if unsafe { libc::poll(&mut poll, 1, wait) } > 0 {
+            let (stream, _) = listener.accept().map_err(|err| format!("accepting: {err}"))?;
+            return Ok(stream);
+        }
+    }
+}
+
+/// Removes `socket`, a VM's memory socket, connected to, or given up on.
+fn remove_socket(socket: &std::path::Path) {
+    if let Err(err) = std::fs::remove_file(socket) {
+        log::warn!("cladefsd: removing {}, a VM's memory socket: {err}", socket.display());
+    }
 }
 
 /// Writes `bytes`, whole pages of `ps` bytes, at `offset` in `blocks`: runs of all-zero pages

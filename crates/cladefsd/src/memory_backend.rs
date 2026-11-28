@@ -31,7 +31,7 @@ mod peer;
 mod protocol;
 mod uffd;
 
-pub use handler::serve;
+pub use handler::{Limits, Listening, serve};
 
 #[cfg(test)]
 mod tests;
