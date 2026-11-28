@@ -2189,6 +2189,35 @@ mod tests {
         }
     }
 
+    /// A cell's kept plaintext forgotten (`forget_kept`, as a shred or a revocation does) while a
+    /// demand read's part GET is in flight stays forgotten: `put_bucket_at_gen` refuses a part
+    /// read before a forget, but `Fetching::part` takes the forget generation after the GET's await
+    /// (where `data()` takes it before), and opens the part with its flight's own tail, whose keys
+    /// are already opened: the shredded cell's part goes back into the host's memory, unpacked,
+    /// after `forget_kept` returned (the class of TASK-630 and board 5544).
+    #[test]
+    #[ignore = "board 14751: a part GET in flight across forget_kept puts its plaintext back in memory"]
+    fn parts_in_flight_as_their_cell_is_forgotten_stay_forgotten() {
+        let data = noise(2 * PART);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 16 * PART).unwrap());
+        let held = memory();
+        let fetcher = Rc::new(Fetcher::new(bucket.clone(), limits(8), held.clone(), Some(cache)));
+        let mut reads = Reads::new();
+        let read = reads.read(&fetcher, location(2 * PART), 0, 1, Priority::Demand);
+        // The tail's GET answered; the part's waits.
+        assert_eq!(bucket.describe(0), format!("get {KEY} last {TAIL}"));
+        bucket.complete(0, Fault::None);
+        reads.run();
+        assert_eq!(bucket.describe(0), format!("get {KEY} 0..{PART}"));
+        held.forget_kept(keys::Scope::Cell(test_cell(1)));
+        bucket.complete(0, Fault::None);
+        reads.run();
+        assert_eq!(reads.result(read), Some(Ok(data[..1].to_vec())));
+        assert_eq!(held.recent_bytes(), 0, "the forgotten cell's part kept, unpacked");
+    }
+
     /// TASK-702.3: parts fetched ahead go as many at once as the budget lets them, behind reads
     /// that wait for their data, into the cache; a part it holds is not fetched again.
     #[test]
