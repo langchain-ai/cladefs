@@ -1990,6 +1990,43 @@ mod tests {
     /// entries, each its location's key a string of its own, as a checkpoint decodes them, changed
     /// every 3rd to every 16,384th entry, by turns removed, placed anew and joined by a new one
     /// after it; in one block of an eighth of them; and grown by as many new at its end.
+
+    /// A segment's footer is decoded with nothing of what it names checked (`Footer::decode`,
+    /// bincode alone), and replayed so (`State::apply_contents`): a footer freeing an extent of the
+    /// last sequence panics the replay (`Spent::insert`'s "no extent is of the last sequence"), as
+    /// a run ending past a u64 or a segment number of `u64::MAX` overflow where they are summed or
+    /// followed (`Holding::of`, `Chain::follow`). A cell's recovery decodes its segments read back
+    /// from its disk with their CRCs alone (`wal::recover`, `NoKeys`), and the keyless collector
+    /// the bucket's, before any MAC: what one who can write the disk or the bucket, holding no key,
+    /// halts. AGENTS.md: the decoder refuses "an extent of the last sequence".
+    #[test]
+    #[ignore = "board 14727: segment footers are decoded unchecked; a free of the last sequence panics replay"]
+    fn footers_naming_the_last_sequence_are_refused_as_decoded() {
+        let cell = test_cell(1);
+        let footer = layout::Footer {
+            cell,
+            segment: 0,
+            epoch: 1,
+            contents: layout::Contents {
+                commits: vec![layout::tag(1, 1)],
+                frees: vec![ExtentId::new(cell.id, u64::MAX)],
+                ..layout::Contents::default()
+            },
+        };
+        let decoded = layout::decode_segment_footer(&layout::encode_segment_footer(&footer));
+        let replayed = decoded.as_ref().ok().map(|footer| {
+            let footer = footer.clone();
+            std::panic::catch_unwind(move || {
+                State::new(cell).apply_contents(footer.segment, footer.epoch, &footer.contents)
+            })
+            .is_err()
+        });
+        assert!(
+            matches!(decoded, Err(_)),
+            "a footer freeing an extent of the last sequence decoded; its replay panicked: {replayed:?}"
+        );
+    }
+
     #[test]
     fn changes_bound_what_maps_made_of_others_copy() {
         let cell = test_cell(1);
