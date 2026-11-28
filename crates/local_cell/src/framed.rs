@@ -720,4 +720,54 @@ mod tests {
         files.insert(5, framed(5));
         assert_eq!(open(&files), [4, 5]);
     }
+
+    /// A framed file read back from the host's disk is untrusted (AGENTS.md, "Trust boundaries"),
+    /// its trailer above all, which says how long its tail is: `read_frame` reads the tail whole
+    /// (`read_aligned(file, frame.stored_len, size - stored_len)`) before it checks a CRC or MAC, so a
+    /// sparse file of 2 GiB, its trailer claiming a footer of all of it, has a cell's recovery
+    /// (`wal::whole_footer`) allocate and read 2 GiB, a TiB as readily: the daemon of every tenant
+    /// aborted. Board 9316 bounded the reads of descriptions, logs and local checkpoints
+    /// (`dir::read_file`), not these. The file here refuses any read past a few MiB.
+    #[test]
+    #[ignore = "board 14728: read_frame allocates and reads a tail as long as a framed file's trailer says"]
+    fn tails_read_back_are_bounded_before_they_are_read() {
+        const SIZE: u64 = 2 << 30;
+        let real = extent_frame::framed(
+            &[],
+            &[],
+            bucket_cell::testing::encrypting(bucket_cell::layout::test_cell(1)),
+        );
+        let mut trailer = real[real.len() - TRAILER as usize..].to_vec();
+        // Its footer's length (the trailer's third u64): the whole file but its trailer.
+        trailer[16..24].copy_from_slice(&(SIZE - TRAILER).to_le_bytes());
+        struct Sparse(Vec<u8>);
+        impl File for Sparse {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+                assert!(buf.len() <= 4 << 20, "asked to read {} bytes at {offset}", buf.len());
+                buf.fill(0);
+                let at = SIZE - self.0.len() as u64;
+                if offset + buf.len() as u64 == SIZE && offset <= at {
+                    let from = (at - offset) as usize;
+                    buf[from..].copy_from_slice(&self.0);
+                }
+                Ok(())
+            }
+            fn write_at(&self, _: &[u8], _: u64) -> io::Result<()> {
+                unreachable!()
+            }
+            fn sync(&self) -> io::Result<()> {
+                Ok(())
+            }
+            fn size(&self) -> io::Result<u64> {
+                Ok(SIZE)
+            }
+        }
+        let read = std::panic::catch_unwind(|| {
+            read_frame(&Sparse(trailer), &extent_frame::NoKeys).map(drop).map_err(|e| e.to_string())
+        });
+        let read = read.map_err(|panic| {
+            panic.downcast_ref::<String>().cloned().unwrap_or_else(|| "a panic".to_owned())
+        });
+        assert!(read.is_ok(), "{read:?}");
+    }
 }
