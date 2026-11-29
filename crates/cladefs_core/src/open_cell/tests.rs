@@ -1954,7 +1954,6 @@ async fn forks_leave_the_extents_their_guest_writes_open() {
 /// and their restores fail ENOENT), and its pages, a copy no cache holds, are out of reach of a
 /// shred's `ExtentCache::forget`, which revokes what the cache holds alone.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14723: a FREE between a MAP's lookup and its install leaves the freed extent mapped"]
 async fn frees_between_a_maps_lookup_and_its_install_leave_no_mapping() {
     let (cell, _dir) = cell(1 << 20).await;
     let ps = page_size();

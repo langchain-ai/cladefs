@@ -774,7 +774,8 @@ impl ExtentCache {
     }
 
     /// Lets go of the cached `extent` of `arena`, which `local` frees, unless another cell that
-    /// asked for it holds it still.
+    /// asked for it holds it still: retired then ([`Source::is_retired`]), before the caller maps
+    /// zeros over the windows' mappings of it, so that no `MAP` in flight installs it after.
     pub fn freed(
         &self,
         local: &Arc<LocalCell<HostDir>>,
@@ -790,8 +791,15 @@ impl ExtentCache {
         };
         if !holders.another_holds(local, extent) {
             let mut extents = self.extents.with(Mutex::lock);
-            let same = extents.get(&key).is_some_and(|now| Arc::ptr_eq(&now.extent, &cached));
+            // Asked again under the cache's lock, which another cell asking for it takes to
+            // become a holder (`cache_now`): one that did meanwhile maps it, which retiring it
+            // would have map zeros (Codex's review, hotbed review 212).
+            let same = extents.get(&key).is_some_and(|now| Arc::ptr_eq(&now.extent, &cached))
+                && !holders.another_holds(local, extent);
             let removed = same.then(|| extents.remove(&key));
+            if same {
+                cached.retired.store(true, Ordering::Release);
+            }
             drop(extents);
             drop(removed);
         }
@@ -1520,6 +1528,9 @@ pub struct CachedExtent {
     used: AtomicU64,
     /// Notified as parts come in, fail to, or go.
     changed: event_listener::Event,
+    /// cladefs: freed, and let go of by the cache for good ([`ExtentCache::freed`]): no window maps
+    /// it any more ([`Source::is_retired`], board 14723).
+    retired: AtomicBool,
 }
 
 impl Drop for CachedExtent {
@@ -1567,6 +1578,7 @@ impl CachedExtent {
             mapped: AtomicBool::new(false),
             used: AtomicU64::new(0),
             changed: event_listener::Event::new(),
+            retired: AtomicBool::new(false),
         }
     }
 
@@ -2288,6 +2300,10 @@ impl CachedExtent {
 impl Source for CachedExtent {
     fn is_revoked(&self) -> bool {
         self.parts.with(Mutex::lock).revoked
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {

@@ -300,6 +300,14 @@ pub trait Source: Send + Sync {
     fn is_revoked(&self) -> bool {
         false
     }
+
+    /// cladefs: whether its pages are a freed extent's the cache let go of for good: no window maps
+    /// it from then on, as a mapping of it maps zeros, as [`Dax::map_zeros_over`] maps over those
+    /// before (board 14723). A `MAP` that looked it up before the free and installs it after then
+    /// installs zeros, rather than a copy no cache holds, out of a shred's reach.
+    fn is_retired(&self) -> bool {
+        false
+    }
 }
 
 /// What a [`Source`]'s pages are.
@@ -2166,8 +2174,14 @@ impl Dax {
 
     /// Maps `len` bytes of `source` at `source_offset` into the window at `offset`, read-only:
     /// the guest's `MAP`, which ends the private pages there.
+    ///
+    /// A source retired ([`Source::is_retired`]) maps zeros: checked under the window's lock, which
+    /// the free's [`Dax::map_zeros_over`] takes after retiring it.
     pub fn map(&mut self, offset: u64, source: &Arc<dyn Source>, source_offset: u64, len: u64) {
-        self.window.map_as(offset, source, source_offset, len, Private::End);
+        match source.is_retired() {
+            true => self.map_zeros(offset, len),
+            false => self.window.map_as(offset, source, source_offset, len, Private::End),
+        }
     }
 
     /// Maps zeros, read-only, at `len` bytes of the window at `offset`, as [`Dax::map`] does.
@@ -2182,8 +2196,9 @@ impl Dax {
         let zeros = &self.zeros;
         let pieces = mappings.iter().map(|DaxMapping { offset, len, source }| {
             let (source, source_offset) = match source {
-                Some((source, from)) => (source, *from),
-                None => (zeros, 0),
+                // A retired source maps zeros, as [`Dax::map`] says.
+                Some((source, from)) if !source.is_retired() => (source, *from),
+                _ => (zeros, 0),
             };
             Piece { offset: *offset, len: *len, source, source_offset }
         });

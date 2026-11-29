@@ -1513,6 +1513,9 @@ impl OpenCell {
         let source: Arc<dyn Source> = cached;
         let mut dax = self.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
+        // Held still, as of the window's lock, which a free takes after its cell lets the extent
+        // go: one freed since it was looked up maps not (board 14723).
+        self.held_sealed(extent)?;
         if within > 0 {
             dax.map(window_offset, &source, offset, within);
         }
@@ -1520,6 +1523,17 @@ impl OpenCell {
             dax.map_zeros(window_offset + within, len - within);
         }
         Ok(())
+    }
+
+    /// cladefs: `Ok` if the cell holds `extent` sealed, `ENOENT` if not: what a `MAP` checks again
+    /// under the window's lock, after its lookup's awaits, which a guest's `FREE` of the extent may
+    /// have gone through whole between (board 14723).
+    fn held_sealed(&self, extent: ExtentId) -> Result<()> {
+        match self.local.extent(extent).map_err(errno)? {
+            Some((_, false)) => Ok(()),
+            Some((_, true)) => Err(refuse_open_map(extent)),
+            None => Err(Errno::ENOENT),
+        }
     }
 
     /// What a `MAP` of `len` bytes at `offset` in `extent` into the window at `window_offset`
@@ -1582,8 +1596,11 @@ impl OpenCell {
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
         let mut pieces = Vec::with_capacity(mappings.len());
+        // Where each mapping's pieces begin in `pieces`.
+        let mut starts = Vec::with_capacity(mappings.len());
         let mut failed = None;
         for (at, mapping) in mappings.iter().enumerate() {
+            starts.push(pieces.len());
             let WindowMapping { window_offset, len, contents } = *mapping;
             let mapped = match contents {
                 MappingContents::Extent { extent, offset } => {
@@ -1621,7 +1638,24 @@ impl OpenCell {
                 break;
             }
         }
-        self.dax.lock(&self.halt)?.as_mut().ok_or(Errno::ENOSYS)?.map_many(&pieces);
+        {
+            let mut dax = self.dax.lock(&self.halt)?;
+            let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
+            // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723): the
+            // first freed since it was looked up fails there, as its lookup would have.
+            let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
+            let mut kept = pieces.len();
+            for (at, mapping) in mappings[..looked_up].iter().enumerate() {
+                if let MappingContents::Extent { extent, .. } = mapping.contents
+                    && let Err(errno) = self.held_sealed(extent)
+                {
+                    failed = Some((at, errno));
+                    kept = starts[at];
+                    break;
+                }
+            }
+            dax.map_many(&pieces[..kept]);
+        }
         // Each recorded as its own MAP would have it, the one that failed too, but zeros'. When no
         // refused accesses wait to be matched, only the tail of `WindowChanges::MOST` entries can
         // remain in the ring buffer (avoiding millions of wasted `Instant::now()` calls on a large
