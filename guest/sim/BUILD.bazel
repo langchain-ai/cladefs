@@ -232,6 +232,14 @@ _OTHER_TESTS = [
     "failures",
 ]
 
+# Known-bug reproducers: kept out of guest/sim/tests/*.c (so check.sh stays green) and marked manual
+# here so `bazel test //guest/sim/...` stays green while each reproducer runs via
+# `bazel test //guest/sim:<name>_test`.
+_KNOWN_BUG_TESTS = [
+    "zero_part_window_full",  # board 15091
+    "unmount_igrab_race",  # board 15092
+]
+
 [
     sim_binary(
         name = t,
@@ -247,11 +255,34 @@ _OTHER_TESTS = [
 ]
 
 [
+    sim_binary(
+        name = t,
+        src = "tests/known/" + t + ".c",
+        copts = _SAN_FLAGS,
+        extra_headers = _SHIM_HEADERS,
+        headers = ":headers",
+        linkopts = _SAN_FLAGS,
+        target_compatible_with = ["@platforms//os:linux"],
+        deps = _COMMON_LINK_OBJS,
+    )
+    for t in _KNOWN_BUG_TESTS
+]
+
+[
     sim_test(
         name = t + "_test",
         binary = ":" + t,
     )
     for t in _ONE_RUN_TESTS
+]
+
+[
+    sim_test(
+        name = t + "_test",
+        binary = ":" + t,
+        tags = ["manual"],
+    )
+    for t in _KNOWN_BUG_TESTS
 ]
 
 sim_test(

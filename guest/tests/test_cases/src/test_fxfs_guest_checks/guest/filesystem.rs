@@ -621,3 +621,92 @@ pub(super) fn test_enospc() {
     assert!(fs::read(path("after-full")).unwrap() == again, "read back after full");
     fs::remove_file(path("after-full")).unwrap();
 }
+
+/// cladefs board 15172: `Filesystem::freeze()` in `guest/rust/cladefs-linux/src/fs.rs` calls
+/// `journal.pause_compactions().await` before `self.filesystem.graveyard().flush().await`.
+/// Graveyard tombstones commit transactions with `skip_journal_checks: false`, so when flushing
+/// queued tombstones reaches `reclaim_size` (8 MiB), the graveyard blocks permanently in
+/// `Journal::check_journal_space()` waiting for a compaction that `freeze()` itself paused,
+/// deadlocking `FIFREEZE` in D-state forever.
+pub(super) fn test_freeze_deadlocks_on_graveyard_journal_space() {
+    use std::os::unix::fs::FileExt;
+
+    /// `FICLONE`: `_IOW(0x94, 9, int)`.
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    const EXTENTS: usize = 1536;
+    const CLONES: usize = 600;
+    const PAGE: usize = 4096;
+
+    let dir = path("freeze-graveyard-deadlock");
+    fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(String);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = freeze_at(MNT, FITHAW);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+
+    // Build one source file with EXTENTS non-contiguous 4 KiB extents (6 MiB on disk).
+    let src_path = format!("{dir}/src");
+    let src = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(&src_path)
+        .unwrap();
+    let page = [0x42u8; PAGE];
+    for i in 0..EXTENTS {
+        src.write_all_at(&page, (2 * i * PAGE) as u64).unwrap();
+    }
+    src.sync_all().unwrap();
+
+    // Reflink it CLONES times (sharing the same 6 MiB of data, but duplicating all EXTENTS extent
+    // records per clone), keep all FDs open, and unlink all paths so tombstones are deferred until
+    // close.
+    let mut clones = Vec::with_capacity(CLONES);
+    for i in 0..CLONES {
+        let p = format!("{dir}/c{i}");
+        let dst = fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&p)
+            .unwrap();
+        // SAFETY: FICLONE takes the source fd by value.
+        let ret = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+        assert_eq!(ret, 0, "FICLONE {i}: {}", std::io::Error::last_os_error());
+        fs::remove_file(&p).unwrap();
+        clones.push(dst);
+    }
+
+    // Split clones into a small head batch (50) and a large tail batch (550).
+    // Dropping the head batch right before FIFREEZE causes Linux freeze_super()'s
+    // sync_filesystem() -> fxfs_posix::sync() -> graveyard().flush() to enqueue a Message::Flush
+    // behind the first 50 tombstones. While sync_filesystem() is draining those 50, a helper
+    // thread drops the remaining 550 open unlinked FDs (close() -> evict_inode() does NOT block
+    // on SB_FREEZE_WRITE), queueing ~550 * 1536 extent tombstones (>> 8 MiB reclaim_size) BEHIND
+    // sync_filesystem()'s Flush. When freeze_super() then enters cladefs_vfs_freeze_fs() ->
+    // Filesystem::freeze(), it calls journal.pause_compactions().await BEFORE
+    // graveyard().flush().await, deadlocking permanently in Journal::check_journal_space().
+    let tail = clones.split_off(50);
+    drop(clones);
+
+    let closer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        eprintln!(
+            "freeze_deadlocks_on_graveyard_journal_space: dropping {} tail clones while FIFREEZE runs",
+            tail.len()
+        );
+        drop(tail);
+    });
+
+    eprintln!("freeze_deadlocks_on_graveyard_journal_space: calling FIFREEZE");
+    freeze_at(MNT, FIFREEZE).expect("FIFREEZE");
+    eprintln!("freeze_deadlocks_on_graveyard_journal_space: FIFREEZE returned");
+    closer.join().unwrap();
+    freeze_at(MNT, FITHAW).expect("FITHAW");
+}
