@@ -2313,6 +2313,33 @@ fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
     drop(client);
 }
 
+/// A restore (`OPEN_FORK`) is of the capacity it asks for (`Opening::ForkOf`'s "of `capacity`
+/// bytes", `CellClient::connect_forked`'s): a VM restored onto a larger disk than its snapshot's
+/// sees the larger one, its fresh cell's and its `INFO`'s, rather than its version's cell's.
+/// (Hotbed question 631: honour it.)
+#[test]
+#[ignore = "board 14805: a restore ignores the capacity it asks for, taking its version's cell's"]
+fn restores_are_of_the_capacity_they_ask_for() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+
+    let client = CellClient::connect(&socket, dir.path().join("store"), 1 << 24).unwrap();
+    client.commit(Some(b"root")).unwrap();
+    let version = client.make_version().unwrap();
+    let restored =
+        CellClient::connect_forked(&socket, dir.path().join("restored"), version, 1 << 25)
+            .unwrap();
+    assert_eq!(
+        (restored.capacity(), restored.info().unwrap().capacity),
+        (1 << 25, 1 << 25),
+        "a restore asking for 32 MiB of a 16 MiB cell's version"
+    );
+    drop((restored, client));
+}
+
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
 /// a snapshot of it does: its connection lets it go once its commits are durable.
 #[test]
