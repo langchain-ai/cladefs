@@ -283,10 +283,16 @@ struct Shard {
     /// cladefs: beside its files, on their filesystem, the cells at versions its host opens of its
     /// own ([`Cache::versions`], board 6589).
     versions: PathBuf,
+    /// cladefs: beside its files, the keys of objects it adopted while other shards held earlier
+    /// copies of them ([`SUPERSEDING`]): what makes those copies' removal outlive a restart.
+    superseding: PathBuf,
     /// Runtime disk health state for JBOD failover.
     health: ShardHealthState,
-    /// Keys dropped from the in-memory index while this shard was `Offline` (so healthy-disk
-    /// adoptions never block on an offline disk's unlink); drained once the shard recovers.
+    /// The keys of the copies it held that other shards' adoptions superseded, dropped from its
+    /// index but whose files are not yet unlinked: put off on an offline disk (so a healthy disk's
+    /// adoption never blocks on its unlink), or failed. Each stays `removing` in its index, so
+    /// nothing is kept at its key here, until a drain unlinks it ([`Shard::drain_superseded`]);
+    /// the adopting shard's marker ([`SUPERSEDING`]) keeps it durable meanwhile (board 14755).
     pending_forgets: Mutex<Vec<String>>,
     /// The directory, locked, so that no other cache opens it while this one has it.
     _lock: host_fs::Flock,
@@ -531,6 +537,34 @@ const FILES: &str = "cladefs-parts";
 /// own are ([`Cache::versions`]).
 const VERSIONS: &str = "cladefs-versions";
 
+/// cladefs: where, under the directory it is given, a shard marks each key it adopted an object at
+/// while other shards held earlier copies of it, an empty file named for the key in hex, until
+/// every such copy's file is gone. Their removal is put off on an offline disk, or fails; the
+/// marker, written before the adoption, makes the next opening drop them rather than find them
+/// again beside the adopted object (board 14755). A marker found makes every other shard's copy of
+/// its key go: one left stale costs a refetch, never a superseded object served.
+const SUPERSEDING: &str = "cladefs-superseding";
+
+/// The name of the marker of `key` in [`SUPERSEDING`]: its bytes in hex, keys holding `/`.
+fn marker_name(key: &str) -> String {
+    key.bytes().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// The key a marker's name, [`marker_name`]'s, is of, if it is one: a name that isn't hex, nor a
+/// key's UTF-8, is no marker's, which its caller removes.
+fn marker_key(name: &str) -> Option<String> {
+    if name.len() % 2 != 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(name.len() / 2);
+    for at in (0..name.len()).step_by(2) {
+        let Ok(byte) = u8::from_str_radix(name.get(at..at + 2)?, 16) else { return None };
+        bytes.push(byte);
+    }
+    let Ok(key) = String::from_utf8(bytes) else { return None };
+    Some(key)
+}
+
 /// The blocks of the filesystems the cache's files are on, as the parts in them are aligned to:
 /// what punching a hole frees whole, and all macOS punches ([`punch`]).
 #[cfg(target_os = "macos")]
@@ -628,8 +662,10 @@ fn apportion(total: u64, weights: &[u64]) -> Vec<u64> {
 impl Shard {
     fn open_on(host: &crate::Host, dir: &Path, budget: u64) -> io::Result<Self> {
         let versions = dir.join(VERSIONS);
+        let superseding = dir.join(SUPERSEDING);
         let parts_dir = dir.join(FILES);
         host_fs::create_dir_all(&parts_dir)?;
+        host_fs::create_dir_all(&superseding)?;
         let lock = lock(&parts_dir)?;
         let disk_id = load_or_create_disk_id(dir)?;
         // What an earlier cache's host left of its cells at versions, which it alone had: they
@@ -657,6 +693,7 @@ impl Shard {
             governed: AtomicU64::new(u64::MAX),
             kept: Mutex::new(kept),
             versions,
+            superseding,
             health: ShardHealthState::new(),
             pending_forgets: Mutex::new(Vec::new()),
             _lock: lock,
@@ -696,11 +733,13 @@ impl Shard {
         res
     }
 
-    fn probe(&self) {
+    /// Probes its disk, if it isn't online. Returns whether the probe found it back (no longer
+    /// offline), so that what was put off on it can be done ([`Cache::drain`]).
+    fn probe(&self) -> bool {
         if self.health.is_online() {
-            return;
+            return false;
         }
-        let Some(root) = self.files.dir.parent() else { return };
+        let Some(root) = self.files.dir.parent() else { return false };
         let path = root.join(PROBE_FILE);
         let res = (|| -> io::Result<()> {
             let block = crate::direct::DIRECT_BLOCK as usize;
@@ -736,9 +775,7 @@ impl Shard {
         match res {
             Ok(()) => {
                 self.health.on_io_success();
-                if !self.health.is_offline() {
-                    self.drain_pending_forgets();
-                }
+                !self.health.is_offline()
             }
             Err(err) => {
                 self.health.on_probe_error(&self.files.dir, &err);
@@ -746,33 +783,113 @@ impl Shard {
                     "cladefs: part cache shard {} health probe failed: {err}",
                     root.display()
                 );
+                false
             }
         }
     }
 
-    fn forget_in_memory(&self, key: &str) {
-        let gone = {
+    /// Drops its copy of the object at `key`, which another shard's adoption superseded: from its
+    /// index at once, and its file now, unless `defer` (an offline disk's unlink never blocks a
+    /// healthy disk's adoption). One put off, or whose unlink fails, or busy (its file goes once
+    /// done), stays `removing` and pending until a drain ([`Shard::drain_superseded`]). Returns
+    /// whether nothing of it is left to do.
+    fn drop_superseded(&self, key: &str, defer: bool) -> bool {
+        let (unlink, busy) = {
             let mut kept = self.kept.lock().unwrap();
-            let gone = kept.forget(key);
-            if let Some(Evicted::Remove(k)) = &gone {
-                kept.removing.remove(k);
-            }
-            gone
+            let unlink = kept.forget(key).is_some();
+            (unlink, kept.objects.contains_key(key))
         };
-        if let Some(Evicted::Remove(k)) = gone {
-            self.pending_forgets.lock().unwrap().push(k);
+        if unlink && !defer {
+            match self.files.remove_durably(key) {
+                Err(err) => {
+                    self.health.on_io_error(&self.files.dir, &err);
+                    log::warn!("cladefs: removing the superseded copy of {key}: {err}");
+                }
+                Ok(()) => {
+                    self.kept.lock().unwrap().removing.remove(key);
+                    return true;
+                }
+            }
+        } else if !unlink && !busy {
+            return true;
+        }
+        self.pending_forgets.lock().unwrap().push(key.to_owned());
+        false
+    }
+
+    /// Unlinks the files of the superseded copies pending ([`Shard::drop_superseded`]) that it can:
+    /// those still busy, or whose unlink fails, stay pending. Returns the keys of those gone.
+    fn drain_superseded(&self) -> Vec<String> {
+        let pending = std::mem::take(&mut *self.pending_forgets.lock().unwrap());
+        let (mut gone, mut left) = (Vec::new(), Vec::new());
+        for key in pending {
+            {
+                let mut kept = self.kept.lock().unwrap();
+                // Busy: forgotten, its file goes once done (`Index::release`); or kept anew, once
+                // it was. Either way its marker stays until a later drain, or the next opening.
+                if kept.objects.contains_key(&key) {
+                    left.push(key);
+                    continue;
+                }
+                kept.removing.insert(key.clone());
+            }
+            match self.files.remove_durably(&key) {
+                Err(err) => {
+                    self.health.on_io_error(&self.files.dir, &err);
+                    log::warn!("cladefs: removing the superseded copy of {key}: {err}");
+                    left.push(key);
+                }
+                Ok(()) => {
+                    self.kept.lock().unwrap().removing.remove(&key);
+                    gone.push(key);
+                }
+            }
+        }
+        self.pending_forgets.lock().unwrap().extend(left);
+        gone
+    }
+
+    /// Whether the superseded copy at `key` is pending here.
+    fn pending(&self, key: &str) -> bool {
+        self.pending_forgets.lock().unwrap().iter().any(|pending| pending == key)
+    }
+
+    /// Marks, durably, that the object it is adopting at `key` supersedes other shards' copies.
+    fn mark_superseding(&self, key: &str) -> io::Result<()> {
+        let path = self.superseding.join(marker_name(key));
+        let marked = (|| {
+            let file = host_fs::OpenOptions::new().write(true).create(true).open(&path)?;
+            file.sync_all()?;
+            host_fs::sync_dir(&self.superseding)
+        })();
+        self.record_io(marked)
+    }
+
+    /// Removes its marker of `key`, if it has one: what a stale one costs is a refetch.
+    fn unmark_superseding(&self, key: &str) {
+        let path = self.superseding.join(marker_name(key));
+        if let Err(err) = host_fs::remove_file(&path)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            log::warn!("cladefs: removing {}: {err}", path.display());
         }
     }
 
-    fn drain_pending_forgets(&self) {
-        let pending = std::mem::take(&mut *self.pending_forgets.lock().unwrap());
-        for key in pending {
-            if let Err(err) = self.files.remove(&key)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                log::warn!("cladefs: removing deferred stale copy of {key}: {err}");
+    /// The keys it marked superseding ([`Shard::mark_superseding`]), those of names no marker's
+    /// removed.
+    fn superseding(&self) -> io::Result<Vec<String>> {
+        let mut keys = Vec::new();
+        for entry in host_fs::read_dir(&self.superseding)? {
+            let entry = entry?;
+            match entry.file_name().to_str().and_then(marker_key) {
+                Some(key) => keys.push(key),
+                None => {
+                    log::warn!("cladefs: removing {}: no marker", entry.path().display());
+                    host_fs::remove_file(entry.path())?;
+                }
             }
         }
+        Ok(keys)
     }
 
     fn has_key(&self, key: &str) -> bool {
@@ -1136,10 +1253,48 @@ impl Cache {
         let weights: Vec<u64> =
             shards.iter().map(|s| s.disk_size.load(Ordering::Relaxed)).collect();
         let budgets = apportion(budget, &weights);
-        for (shard, shard_budget) in shards.iter().zip(budgets) {
+        let cache = Self { shards, total_budget: budget, versions_rr: AtomicUsize::new(0) };
+        cache.drop_superseded_found()?;
+        for (shard, shard_budget) in cache.shards.iter().zip(budgets) {
             shard.set_budget(shard_budget)?;
         }
-        Ok(Self { shards, total_budget: budget, versions_rr: AtomicUsize::new(0) })
+        Ok(cache)
+    }
+
+    /// Drops the copies that adoptions superseded, as their shards' markers say, which an earlier
+    /// cache put off or failed to remove: its restart finds their files, indexed anew, beside the
+    /// adopted objects (board 14755).
+    fn drop_superseded_found(&self) -> io::Result<()> {
+        for (at, shard) in self.shards.iter().enumerate() {
+            for key in shard.superseding()? {
+                for (other_at, other) in self.shards.iter().enumerate() {
+                    if other_at != at && other.has_key(&key) {
+                        other.drop_superseded(&key, false);
+                    }
+                }
+                self.settle_superseding(&key);
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the markers of `key` ([`SUPERSEDING`]) once no shard has a copy it superseded
+    /// pending, on the shards not offline (an offline disk's stale marker costs a refetch).
+    fn settle_superseding(&self, key: &str) {
+        if self.shards.iter().any(|shard| shard.pending(key)) {
+            return;
+        }
+        for shard in self.shards.iter().filter(|shard| !shard.health.is_offline()) {
+            shard.unmark_superseding(key);
+        }
+    }
+
+    /// Unlinks what was put off on shard `at` ([`Shard::drain_superseded`]), and settles the
+    /// markers of what that leaves nothing pending of.
+    fn drain(&self, at: usize) {
+        for key in self.shards[at].drain_superseded() {
+            self.settle_superseding(&key);
+        }
     }
 
     /// Ranks shard indices for `key` by weighted rendezvous score (highest first), skipping
@@ -1230,6 +1385,12 @@ impl Cache {
 
         let now = Instant::now();
         for idx in 0..self.shards.len() {
+            // An online disk whose unlink of a superseded copy failed: retried as it is governed.
+            if self.shards[idx].health.is_online()
+                && !self.shards[idx].pending_forgets.lock().unwrap().is_empty()
+            {
+                host_fs::may_block(|| self.drain(idx));
+            }
             if !self.shards[idx].health.try_begin_probe(now) {
                 continue;
             }
@@ -1240,7 +1401,9 @@ impl Cache {
                     .name(format!("cache shard probe {idx}"))
                     .spawn(move || {
                         let _guard = ProbeGuard(&cache.shards[idx].health);
-                        cache.shards[idx].probe();
+                        if cache.shards[idx].probe() {
+                            cache.drain(idx);
+                        }
                     });
                 if let Err(err) = spawned {
                     self.shards[idx].health.finish_probe();
@@ -1250,7 +1413,9 @@ impl Cache {
             #[cfg(madsim)]
             {
                 let _guard = ProbeGuard(&self.shards[idx].health);
-                host_fs::may_block(|| self.shards[idx].probe());
+                if host_fs::may_block(|| self.shards[idx].probe()) {
+                    host_fs::may_block(|| self.drain(idx));
+                }
             }
         }
     }
@@ -1460,20 +1625,24 @@ impl Cache {
             sb.total_cmp(&sa).then_with(|| a.cmp(&b))
         });
         let target = candidates[0];
+        // The copies the adoption supersedes go durably: marked before it, so that a restart
+        // before their files are gone drops them rather than finding them again (board 14755).
+        let holders: Vec<usize> = (0..self.shards.len())
+            .filter(|&i| i != target && self.shards[i].has_key(key))
+            .collect();
+        if !holders.is_empty() {
+            self.shards[target].mark_superseding(key)?;
+        }
         let adopted = self.shards[target].adopt(key, from)?;
         if adopted {
-            for (i, shard) in self.shards.iter().enumerate() {
-                if i != target && shard.has_key(key) {
-                    if shard.health.is_offline() {
-                        // Never block a healthy disk's WAL adoption on an offline disk's unlink:
-                        // drop the superseded entry from memory immediately and defer unlinking
-                        // until the shard passes health probes.
-                        shard.forget_in_memory(key);
-                    } else if let Err(err) = shard.forget(key) {
-                        log::warn!("cladefs: forgetting superseded copy of {key}: {err}");
-                    }
-                }
+            for &i in &holders {
+                // Never block a healthy disk's WAL adoption on an offline disk's unlink: put off
+                // until the shard passes health probes.
+                self.shards[i].drop_superseded(key, self.shards[i].health.is_offline());
             }
+        }
+        if !holders.is_empty() {
+            self.settle_superseding(key);
         }
         Ok(adopted)
     }
@@ -1767,6 +1936,18 @@ impl Files {
             true => host_fs::remove_file(self.path(key)),
             false => Ok(()),
         }
+    }
+
+    /// cladefs: removes the file of the object at `key`, if there, durably: its directory synced,
+    /// so that a marker settled after ([`SUPERSEDING`]) goes no sooner than it on another disk
+    /// (Codex's review, hotbed review 212).
+    fn remove_durably(&self, key: &str) -> io::Result<()> {
+        match self.remove(key) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            removed => removed?,
+        }
+        let path = self.path(key);
+        host_fs::sync_dir(path.parent().unwrap_or(&self.dir))
     }
 
     /// Moves the file at `from` to be that of the object at `key`, replacing any there.
@@ -2930,7 +3111,6 @@ mod tests {
     /// it is not the object at its key, and counting it besides the adopted one counts its key
     /// twice.
     #[test]
-    #[ignore = "board 14755: superseded JBOD copies put off on an offline shard come back"]
     fn superseded_copies_on_an_offline_shard_stay_forgotten_across_a_restart() {
         let dir1 = tempfile::tempdir().unwrap();
         let dir2 = tempfile::tempdir().unwrap();
