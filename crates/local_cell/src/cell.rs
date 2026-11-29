@@ -2348,7 +2348,18 @@ impl<D: Dir> LocalCell<D> {
     /// to. New ones wait for it, checked again after (TASK-83).
     async fn between_writes(
         &self,
+        committing: &AsyncMutexGuard<'_, ()>,
+    ) -> Result<Writable<'_, D::File>, Error> {
+        self.between_writes_if(committing, |_| true).await
+    }
+
+    /// The state, to change, as [`LocalCell::between_writes`] gives it, but waiting for the writes
+    /// in progress only if `waits` says so of the state, looked at with new writes held back:
+    /// otherwise with those in progress going on (`LocalCell::set_capacity`, board 14725).
+    async fn between_writes_if(
+        &self,
         _committing: &AsyncMutexGuard<'_, ()>,
+        waits: impl Fn(&State<D::File>) -> bool,
     ) -> Result<Writable<'_, D::File>, Error> {
         Ok(match rules().commit_waits_for_writes {
             true => {
@@ -2357,7 +2368,7 @@ impl<D: Dir> LocalCell<D> {
                 let writing = {
                     let mut locked = self.writable()?.into_locked();
                     locked.gate.hold();
-                    locked.gate.is_writing()
+                    locked.gate.is_writing() && waits(&locked)
                 };
                 let mut locked = match writing {
                     true => self.lock_holding_writes(|state| state.gate.is_writing()).await,
@@ -3978,11 +3989,16 @@ impl<D: Dir> LocalCell<D> {
     /// which seals nothing, and takes none of what changed since the last commit, the next's, so
     /// that the extents a guest has open stay open (TASK-165.9); ordered with the others, as its
     /// segment's footer says (TASK-165.3). It may grow it, or shrink it no lower than what the
-    /// extents hold, with what writes in progress may add ([`TooSmall`]).
+    /// extents hold, with what writes in progress may add ([`TooSmall`]). Its commit closes the
+    /// segments filled since the last: while a write is in progress in one, it waits for the writes
+    /// in progress, as every commit does ([`LocalCell::between_writes`]), as a segment framed
+    /// before its write lands is read without the write's bytes (board 14725); otherwise it takes
+    /// what writes are in progress as they are, closing none they write to.
     pub async fn set_capacity(&self, capacity: u64) -> Result<(), Error> {
         let committing = self.committing.lock().await;
         {
-            let mut state = self.writable()?;
+            let full_written_to = |state: &State<D::File>| state.segments.full_written_to();
+            let mut state = self.between_writes_if(&committing, full_written_to).await?;
             let block_size = self.block_size as u64;
             ensure!(capacity >= block_size, "a capacity of {capacity} is less than a block");
             state.space.check_capacity(capacity)?;

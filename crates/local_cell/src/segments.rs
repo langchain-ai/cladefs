@@ -702,6 +702,13 @@ impl<F: File> Segments<F> {
         !self.full.is_empty()
     }
 
+    /// cladefs: whether a write is in progress in a segment filled since the last commit, which the
+    /// next commit closes ([`Segments::close_full`]): a commit that doesn't wait for the writes in
+    /// progress would frame it without that write's bytes (board 14725).
+    pub fn full_written_to(&self) -> bool {
+        self.full.iter().any(|number| self.tracked[number].writers > 0)
+    }
+
     /// cladefs: whether the guest is filling the segment a closing between commits would close
     /// (TASK-92.41, hotbed question 534): one filled since the last commit, the open one past
     /// [`FILLING`] written since the last commit, or the open one past [`FILLING_BURST`] total

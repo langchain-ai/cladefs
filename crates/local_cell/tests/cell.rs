@@ -3254,13 +3254,13 @@ async fn writes_reserve_room_until_done() {
 }
 
 /// A capacity set while a write is in progress in a full segment leaves that write's bytes as it
-/// writes them: `set_capacity` commits (`committed`, which closes the full segments, `close_full`)
-/// holding the cell's state as `writable` gives it, without waiting for writes in progress as a
-/// commit does (`between_writes`, rule `commit_waits_for_writes`). The full segment is framed with
-/// the write's room in it unwritten (`seal_off` frames a copy, not quiet), and the write, finished
-/// after, is read from the frame: what the raw file held before it, not what it wrote.
+/// writes them: `set_capacity` commits (`committed`, which closes the full segments, `close_full`),
+/// so it waits for the writes in progress as every commit does (`between_writes`, rule
+/// `commit_waits_for_writes`). Not waiting, it framed the full segment with the write's room in it
+/// unwritten (`seal_off` framed a copy, not quiet), and the write, finished after, was read from
+/// the frame: what the raw file held before it, not what it wrote (board 14725). The capacity's
+/// commit is begun, polled once, before the write lands: not waiting, it framed the segment then.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14725: set_capacity frames full segments with writes in progress in them"]
 async fn capacities_set_amid_writes_leave_their_bytes() {
     let dir = MemDir::new();
     let description = Description { block_size: BLOCK as u32, capacity: 8 << 20, cell: CELL };
@@ -3273,12 +3273,15 @@ async fn capacities_set_amid_writes_leave_their_bytes() {
         let data = pattern(sequence as u8, 0, 16 << 10);
         cell.write(extent(sequence), 0, &data).await.unwrap();
     }
-    cell.set_capacity(16 << 20).await.unwrap();
-    cell.wait_framed().await.unwrap();
-    let framed = dir.list(&of("segments", CELL.id)).unwrap();
-    assert_eq!(framed, ["0000000000000", "0000000000001"], "segment 0 framed, its write going on");
+    let mut capacity = std::pin::pin!(futures::future::maybe_done(cell.set_capacity(16 << 20)));
+    let _ = futures::poll!(capacity.as_mut());
     first.write(&[0xab; BLOCK], 0).unwrap();
     first.finish();
+    capacity.as_mut().await;
+    capacity.as_mut().take_output().unwrap().unwrap();
+    cell.wait_framed().await.unwrap();
+    let framed = dir.list(&of("segments", CELL.id)).unwrap();
+    assert_eq!(framed, ["0000000000000", "0000000000001"], "segment 0 framed, its write done");
     assert!(read(&cell, extent(1), 0, BLOCK) == vec![0xab; BLOCK], "the write's bytes are lost");
     cell.commit(None).await.unwrap();
     assert!(read(&cell, extent(1), 0, BLOCK) == vec![0xab; BLOCK], "lost once committed");
