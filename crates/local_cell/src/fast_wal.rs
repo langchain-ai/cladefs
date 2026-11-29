@@ -135,10 +135,13 @@ const RECORD_MAGIC: [u8; 4] = *b"CFWR";
 /// reuse with concurrent writer appends).
 const FENCE_MAGIC: [u8; 4] = *b"CFWF";
 
-/// How many times in a row a take's fence may be refused at a segment's end, nobody appending,
-/// before the take gives up on it as at its appends' limit ([`fence_and_recover`]): an object
-/// store's backoff between them (50 ms doubling to 5 s on `ObjectBucket`) outlasts any write in
-/// progress that S3 refuses a conflicting one for (409).
+/// How many times in a row a write to a segment may be refused at its end, the segment unchanged
+/// and nobody else appending, before it is taken for lasting: a take's fence ([`fence_and_recover`]),
+/// which gives up on the segment as at its appends' limit, and a writer's own append
+/// ([`FastWalWriter`], board 14712), which takes it for a fence. An object store's backoff between
+/// them (50 ms doubling to 5 s on `ObjectBucket`) outlasts any write in progress that S3 refuses a
+/// conflicting one for (409, `Precondition`): one of the writer's own that timed out on the client
+/// while the service still ran it, among them.
 const FENCE_REFUSALS: u32 = 8;
 
 /// Concurrent cold-bucket PUTs for large extents within one batch.
@@ -1002,6 +1005,10 @@ pub struct FastWalWriter<C: Bucket, F: Bucket> {
     /// What lingers and back-offs wait on: the uploader's clock, the host runtime's sleep in
     /// production and the world's in the simulation (board 14433).
     clock: Clock,
+    /// Whether it dropped a batch the cold head doesn't cover, its sink stopped: it appends nothing
+    /// after, which a take would replay over the gap, nor tells anything after durable
+    /// (`walContiguous`, specs/fast-wal's `NoGaps`; board 14710). The cold drain covers the rest.
+    halted: bool,
 }
 
 impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
@@ -1030,6 +1037,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             reclaim_failures: 0,
             reclaim_wait: None,
             clock,
+            halted: false,
         }
     }
 
@@ -1046,6 +1054,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             }
             if let Err(err) = self.flush_batch(batch).await {
                 self.sink.fail(err);
+                break;
+            }
+            if self.halted {
                 break;
             }
         }
@@ -1197,9 +1208,12 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                 let notified = self.sink.wake_writer.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                if self.sink.head_acked.load(Ordering::Acquire) >= last_epoch
-                    || self.sink.state.lock().unwrap().stopped
-                {
+                if self.sink.head_acked.load(Ordering::Acquire) >= last_epoch {
+                    return Ok(());
+                }
+                if self.sink.state.lock().unwrap().stopped {
+                    // Dropped, uncovered: nothing after it goes (board 14710).
+                    self.halted = true;
                     return Ok(());
                 }
                 notified.await;
@@ -1215,6 +1229,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                     > self.max_segment_bytes;
             if hit_parts || hit_bytes {
                 self.roll_current_segment().await?;
+                if self.halted {
+                    return Ok(());
+                }
             }
         }
 
@@ -1270,6 +1287,8 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
         let open = self.open.as_mut().expect("open segment");
         let key = layout::wal(self.cell, self.epoch, open.segment);
         let mut transient_failures = 0u32;
+        // Refusals in a row at the segment's end, unchanged and unfenced: a write in progress.
+        let mut in_progress = 0u32;
 
         // Mint a strictly monotonic `seq` BEFORE sealing so a timed-out append abandoned after
         // cold-head acknowledgement can NEVER share an AES-GCM nonce or sequence with a later
@@ -1334,12 +1353,23 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                                     open.max_commit_epoch = open.max_commit_epoch.max(last_epoch);
                                     return Ok(true);
                                 }
+                                let rolled =
+                                    recs.iter().any(|(_, r)| matches!(r, WalRecord::Rolled));
+                                // Unchanged at the offset appended at, unfenced: a write in
+                                // progress refused it (S3's 409), an earlier timed-out attempt of
+                                // this one's perhaps, which ends: tried again, backing off, as a
+                                // take's fence is (board 14712).
+                                if !rolled && obj.bytes.len() as u64 == offset {
+                                    in_progress += 1;
+                                    if in_progress < FENCE_REFUSALS {
+                                        self.fast_bucket.pause(in_progress).await;
+                                        continue;
+                                    }
+                                }
                                 // If the segment is not rolled (and not fenced), an earlier
                                 // timed-out batch of our own epoch landed late. Reconcile our
                                 // cursor and retry with a fresh monotonic sequence number!
-                                if !recs.iter().any(|(_, r)| matches!(r, WalRecord::Rolled))
-                                    && (obj.bytes.len() as u64) > offset
-                                {
+                                if !rolled && (obj.bytes.len() as u64) > offset {
                                     open.offset = obj.bytes.len() as u64;
                                     open.appends = open.appends.max(recs.len() as u32);
                                     let max_seen = recs.iter().map(|(s, _)| *s).max().unwrap_or(0);
@@ -1358,6 +1388,11 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                                 }
                             }
                             return Err(bucket_cell::Error::Fenced.into());
+                        }
+                        // Its making refused, a making in progress (S3's 409) as above.
+                        Ok(None) if offset == 0 && in_progress + 1 < FENCE_REFUSALS => {
+                            in_progress += 1;
+                            self.fast_bucket.pause(in_progress).await;
                         }
                         Ok(None) => return Err(bucket_cell::Error::Fenced.into()),
                         Err(refused) => return Err(refused.into()),
@@ -1385,6 +1420,8 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                         return Ok(false);
                     }
                     if self.sink.state.lock().unwrap().stopped {
+                        // Dropped, uncovered: nothing after it goes (board 14710).
+                        self.halted = true;
                         return Ok(false);
                     }
                     self.fast_bucket.pause(transient_failures).await;
@@ -2777,7 +2814,6 @@ mod tests {
     /// `wal_contiguous` rule mutates only the first condition, so the simulation's rule search
     /// never reaches this exit; the TLA+ model has no stopping writer.
     #[test]
-    #[ignore = "board 14710: a stopped fast WAL writer drops an unacknowledged batch and appends the next"]
     fn a_stopped_writer_never_appends_past_a_batch_it_dropped() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
@@ -2857,7 +2893,6 @@ mod tests {
     /// tombstone, no fence and no record of its own, and takes it for a fence (`Err(Fenced)`),
     /// failing the cell's fast WAL, and every commit waiting on it, with no taker anywhere.
     #[test]
-    #[ignore = "board 14712: a fast WAL writer takes S3's transient 409 on its own append for a fence"]
     fn a_writers_append_refused_by_a_write_in_progress_is_tried_again() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
