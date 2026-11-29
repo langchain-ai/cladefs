@@ -6400,6 +6400,99 @@ async fn frozen_vm_processes_hold_no_other_tenants_memory() {
     acking.join().unwrap();
 }
 
+/// Board 14806: once a governor look's shrinks have waited [`super::memory::PARKED_WAIT`] for a
+/// frozen VM process's quarantined pages, the look evicts other extents' pages to make up for
+/// them, as PARKED_WAIT says; but it waits for no VM process's acknowledgements from then on, a
+/// live one's neither, while its deficit (`arenas_bytes_in_use`) counts what each eviction
+/// quarantines until they come: so it evicts again at once, round after round, until a live VM
+/// process's acknowledgement lands or nothing is left to evict. Of a tenant's two VM processes,
+/// one frozen with an unmap unacknowledged, its extent of a slab used longest ago, and one live,
+/// mapping four such extents and acknowledging each unmap 5 ms after it comes, a `Mapped` look
+/// allowed to shrink by a slab evicts the frozen one's extent, held, and one of the live one's
+/// to make up for it: not all four.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 14813: past PARKED_WAIT a governor look evicts live VMs' extents without waiting"]
+async fn governor_looks_past_their_parked_wait_still_wait_for_live_vm_processes() {
+    use crate::governor::ReclaimMode;
+    use crate::wire::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    const EXTENT: u64 = cladefs_core::slabs::SLAB;
+    const LIVE: u64 = 4;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = serve_tenant_at(dir.path(), 1);
+    crate::server::UNKILLABLE.store(true, Ordering::Relaxed);
+    let mut frozen = HandVm::open(&socket, &dir.path().join("1").join("frozen"));
+    crate::server::UNKILLABLE.store(false, Ordering::Relaxed);
+    let its = frozen.write_an_extent(EXTENT);
+    frozen.map_an_extent(its, EXTENT);
+    frozen.freeze_with_an_unmap(its, EXTENT);
+
+    let mut live = HandVm::open(&socket, &dir.path().join("1").join("live"));
+    let cell = live.cell;
+    for sequence in 1..=LIVE {
+        let body = WriteBody { cell, sequence, data_len: EXTENT, ..Default::default() };
+        live.call(WRITE, &body, &pattern(sequence as u8, EXTENT as usize), true);
+    }
+    live.call(COMMIT, &(), &[], true);
+    for sequence in 1..=LIVE {
+        let body = ReadBody { cell, sequence, offset: 0, len: EXTENT, transfer_at: 0 };
+        live.call(READ, &body, &[], true);
+    }
+    let window = WindowBody { size: LIVE * EXTENT, budget: 0 };
+    live.call_flagged(WINDOW, WINDOW_COPYING, &window, &[], true);
+    let mappings: Vec<_> = (1..=LIVE)
+        .map(|sequence| cladefs_core::WindowMapping {
+            window_offset: (sequence - 1) * EXTENT,
+            len: EXTENT,
+            contents: cladefs_core::MappingContents::Extent {
+                extent: ExtentId { cell, sequence },
+                offset: 0,
+            },
+        })
+        .collect();
+    live.call(MAP, &(), &crate::codec::mappings_payload(&mappings), true);
+
+    let daemon = crate::Daemon::process();
+    // Whatever no window maps evicted first, and growth capped: the look below takes mapped
+    // extents alone.
+    crate::memory::govern_with_on(daemon, EXTENT, ReclaimMode::IdleOnly).await;
+    let in_use = cladefs_core::slabs::arenas_bytes_in_use();
+    // It acknowledges each operation taking access away 5 ms after it comes, as a live VM process
+    // makes them, until the test is done with it.
+    let stream = live.stream.try_clone().unwrap();
+    let acknowledged = Arc::new(AtomicU64::new(0));
+    let acking = std::thread::spawn({
+        let acknowledged = Arc::clone(&acknowledged);
+        move || {
+            while let Ok(Some(message)) = live.receiver.receive(|| 0) {
+                if message.header.flags & STAGE_ACK != 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    live.ack(message.header.id);
+                    acknowledged.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    crate::memory::govern_with_on(daemon, EXTENT, ReclaimMode::Mapped { max_shrink_bytes: EXTENT })
+        .await;
+    // What the live VM process was sent, acknowledged and freed: the frozen one's held alone.
+    let settled = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while cladefs_core::slabs::quarantined_bytes() != EXTENT && std::time::Instant::now() < settled
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(cladefs_core::slabs::quarantined_bytes(), EXTENT, "the frozen one's, held still");
+    assert_eq!(
+        (cladefs_core::slabs::arenas_bytes_in_use(), acknowledged.load(Ordering::SeqCst)),
+        (in_use - EXTENT, 1),
+        "in use after the look, and the live VM process's unmaps: one extent of its evicted"
+    );
+    stream.shutdown(std::net::Shutdown::Both).unwrap();
+    acking.join().unwrap();
+}
+
 /// Board 6208 (doc-26, spec rules waitsForStaged, scopedWaits): a public base's slab, of the
 /// default arena, which two tenants' VM processes map, evicted, waits for both to acknowledge what
 /// took it away, one after the other, and for no third, frozen with an unmap unacknowledged: free
