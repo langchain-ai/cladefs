@@ -669,3 +669,80 @@ fn cells_attached_as_cells_are_forgotten_are_halted_if_forgotten_alone() {
     }
     block_on(server.unmount()).unwrap();
 }
+
+/// Reproducer: `Server::detach(name, force = true)` removes `slot` from `nodes.halted` and
+/// `self.cells`, while leaving open directory handles (`self.dirs.open`) with populated
+/// `DirCursor.buffered` entries alive. After shredding a cell (`forget_cells`) and force-detaching
+/// it, subsequent `READDIR` on the open directory handle bypasses the halt check and leaks the
+/// shredded cell's buffered filenames and inodes; furthermore, once `nodes.looked` for that slot
+/// are forgotten, `Server::reserve` reuses the same slot for a different tenant while the old
+/// `OpenDir` handle still points at that slot.
+#[test]
+#[ignore = "board 15090: force-detaching a shredded cell un-halts open directory handles and leaks buffered entries"]
+fn force_detach_after_shred_does_not_leak_buffered_entries_or_reuse_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = block_on(Storage::create(&dir.path().join("cell"), STORAGE_SIZE)).unwrap();
+    let cell = storage.cell().expect("image storage exposes its CellId");
+    let fs = block_on(Filesystem::format(storage)).unwrap();
+    for name in ["alpha", "secret_one", "secret_two", "secret_three"] {
+        block_on(fs.root().create(name.as_bytes(), 0o644, OWNER)).unwrap();
+    }
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    block_on(server.attach("tenant-a/cell", std::future::ready(Ok(fs)))).unwrap();
+    let tenant_a = lookup(&server, ROOT_ID, "tenant-a").unwrap();
+    let root = lookup(&server, tenant_a.nodeid, "cell").unwrap();
+
+    // Open the directory and perform a small READDIR so `.`, `..`, and `alpha` are returned while
+    // `secret_one`, `secret_two`, `secret_three` remain buffered inside `DirCursor.buffered`.
+    let opened = send(&server, &request(opcode::OPENDIR, root.nodeid, &[])).unwrap();
+    let OpenOut { fh, .. } = OpenOut::read_from_bytes(&opened).unwrap();
+    // Size for `.` (32) + `..` (32) + `alpha` (32) = 96 bytes; leaves `secret_*` in `buffered`.
+    let first = send(
+        &server,
+        &request(
+            opcode::READDIR,
+            root.nodeid,
+            ReadIn { fh, offset: 0, size: 96, ..Default::default() }.as_bytes(),
+        ),
+    )
+    .unwrap();
+    assert!(first.windows(5).any(|w| w == b"alpha"), "expected first entry in initial page");
+    assert!(
+        !first.windows(10).any(|w| w == b"secret_one"),
+        "expected secret_one to remain buffered for the next READDIR"
+    );
+
+    // Shred the cell: READDIR on the open handle is refused with EACCES.
+    super::forget_cells(&|c| c == cell);
+    let after_shred = send(
+        &server,
+        &request(
+            opcode::READDIR,
+            root.nodeid,
+            ReadIn { fh, offset: 3, size: 4096, ..Default::default() }.as_bytes(),
+        ),
+    );
+    assert_eq!(after_shred.unwrap_err(), Errno::EACCES);
+
+    // Force-detach the shredded cell. `detach(force = true)` clears `nodes.halted.remove(&slot)`
+    // without closing or invalidating `self.dirs.open`, so the next READDIR serves the shredded
+    // cell's buffered filenames!
+    block_on(server.detach("tenant-a/cell", true)).unwrap();
+    let after_detach = send(
+        &server,
+        &request(
+            opcode::READDIR,
+            root.nodeid,
+            ReadIn { fh, offset: 3, size: 4096, ..Default::default() }.as_bytes(),
+        ),
+    );
+    let leaked_secret =
+        after_detach.as_ref().is_ok_and(|bytes| bytes.windows(10).any(|w| w == b"secret_one"));
+    assert!(
+        after_detach.is_err(),
+        "force-detaching shredded cell un-halted open dir handle and leaked buffered entries \
+         (leaked_secret={leaked_secret}, len={})",
+        after_detach.as_ref().map_or(0, Vec::len)
+    );
+    block_on(server.unmount()).unwrap();
+}

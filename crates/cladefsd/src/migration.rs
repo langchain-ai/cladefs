@@ -3807,5 +3807,187 @@ pub(super) mod target {
                 );
             });
         }
+
+        /// Creates a real standalone ephemeral cell at `src`, prepares `migration` of it to `to`
+        /// with `epoch`, stages all of its files via `file()`, and returns its `CellId` and the
+        /// corresponding `MigrateHandOverRequest`.
+        fn stage_real_ephemeral(
+            daemon: &Arc<Daemon>,
+            runtime: &tokio::runtime::Runtime,
+            src: &Path,
+            migration: u64,
+            to: &Path,
+            epoch: u64,
+        ) -> (CellId, MigrateHandOverRequest) {
+            let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+            let child = runtime
+                .block_on(cladefs_core::OpenCell::create_ephemeral_closed_on(
+                    &daemon.host,
+                    src,
+                    1 << 20,
+                    1,
+                    bucket_cell::cell::Kind::Fxfs,
+                    &keeping,
+                ))
+                .unwrap();
+            let req = MigratePrepareRequest {
+                tenant: child.tenant,
+                cell: child.id,
+                epoch,
+                ..prepare_of(migration, to)
+            };
+            let (incarnation, token) = runtime.block_on(prepare(daemon, req)).unwrap();
+            for subdir in dirs(src).unwrap() {
+                let piece = MigrateFileRequest {
+                    migration,
+                    path: format!("{subdir}/"),
+                    offset: 0,
+                    bytes: Vec::new(),
+                    len: 0,
+                    holes: Vec::new(),
+                };
+                runtime.block_on(file(daemon, piece)).unwrap();
+            }
+            let digests = named(src).unwrap();
+            for digest in &digests {
+                let bytes = std::fs::read(src.join(&digest.path)).unwrap();
+                let piece = MigrateFileRequest {
+                    migration,
+                    path: digest.path.clone(),
+                    offset: 0,
+                    bytes,
+                    len: digest.len,
+                    holes: Vec::new(),
+                };
+                runtime.block_on(file(daemon, piece)).unwrap();
+            }
+            let hand_over_req = MigrateHandOverRequest {
+                migration,
+                incarnation,
+                files: digests,
+                token,
+                #[allow(deprecated)]
+                placement_token: None,
+                #[allow(deprecated)]
+                bucket_backed: false,
+            };
+            (child, hand_over_req)
+        }
+
+        /// Reproducer: `target::take` supersedes an accepted migration whose `host.note(&taken)`
+        /// failed without checking `host.accepted(*older)`, calling `supersede` -> `host.drop_moved`
+        /// and permanently deleting the accepted cell directory on disk while a retry of the first
+        /// hand-over still answers `Ok(true)` (causing the source to delete its copy too).
+        #[test]
+        #[ignore = "board 15088: target::take supersedes an accepted migration whose noting failed and deletes the cell"]
+        fn superseded_prepare_does_not_drop_an_accepted_migration() {
+            use tonic::Code;
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            let (m1, m2) = (0x51, 0x52);
+            let cell = root.join("vm");
+            let (child, hand_over_m1) =
+                stage_real_ephemeral(&daemon, &runtime, &root.join("src"), m1, &cell, 1);
+
+            // Hand-over accepts M1 durably (`host.accept`) and then fails `host.note(&taken)`,
+            // leaving `entry.migrating = Some(Migrating::Receiving { id: m1, .. })` while
+            // `host.accepted(m1) == true` and `cell` holds the accepted cell directory.
+            fail::cfg("migration::noting_taken", "1*return").unwrap();
+            let handed = runtime.block_on(hand_over(&daemon, hand_over_m1.clone()));
+            fail::remove("migration::noting_taken");
+            assert_eq!(handed.map_err(|s| s.code()), Err(Code::Internal));
+            assert!(host.accepted(m1).unwrap(), "M1 must be durably accepted");
+            let entry = host.entry(child).unwrap().expect("journal entry present");
+            assert!(entry.receiving().is_some(), "entry still Receiving after noting_taken failed");
+            assert!(host.holds(&entry).unwrap(), "target must hold the moved cell directory");
+
+            // A superseding MigratePrepare for the same cell with higher epoch arrives before
+            // M1's retry notes the cell taken. It must NOT delete the already-accepted cell.
+            let prepare_m2 = MigratePrepareRequest {
+                tenant: child.tenant,
+                cell: child.id,
+                epoch: 2,
+                ..prepare_of(m2, &root.join("vm2"))
+            };
+            let superseded = runtime.block_on(prepare(&daemon, prepare_m2));
+            let retry_m1 = runtime.block_on(hand_over(&daemon, hand_over_m1));
+            assert!(
+                cell.exists(),
+                "accepted cell directory at {} was deleted by superseding prepare (prepare={:?}, \
+                 retry_m1={:?})",
+                cell.display(),
+                superseded.as_ref().map_err(|s| s.code()),
+                retry_m1.as_ref().map_err(|s| s.code()),
+            );
+            assert_eq!(
+                superseded.map_err(|s| s.code()),
+                Err(Code::AlreadyExists),
+                "prepare of M2 must be refused because M1 was already accepted"
+            );
+            assert_eq!(retry_m1.map_err(|s| s.code()), Ok(true));
+        }
+
+        /// Reproducer: `target::take_over` renames `staged` into `entry.path` with no `migrating`
+        /// marker before `host.accept()`. If hand-over fails before `host.accept()` (or while it
+        /// is in flight), `Opening::open` opens the unaccepted `Receiving` cell without checking
+        /// `ephemeral_host`, accepts committed writes on the target, and then `abort` calls
+        /// `host.drop_moved`, silently destroying the target's committed writes while the source
+        /// retains ownership (split-brain + dirty data loss).
+        #[test]
+        #[ignore = "board 15089: Opening::open succeeds on an unaccepted Receiving cell moved before accept, then abort wipes committed writes"]
+        fn unaccepted_receiving_cell_cannot_be_opened_and_wiped_on_abort() {
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            let m1 = 0x53;
+            let cell = root.join("vm");
+            let (child, hand_over_m1) =
+                stage_real_ephemeral(&daemon, &runtime, &root.join("src"), m1, &cell, 1);
+
+            // Fail right before `host.accept()` after `staged` has already been renamed into
+            // `cell` (`root.join("vm")`) with no `migrating` marker.
+            fail::cfg("migration::accepting", "1*panic").unwrap();
+            let handed = runtime.block_on(hand_over(&daemon, hand_over_m1));
+            fail::remove("migration::accepting");
+            assert!(handed.is_err(), "hand-over must fail before acceptance");
+            assert!(!host.accepted(m1).unwrap(), "M1 must NOT be accepted");
+            let entry = host.entry(child).unwrap().expect("journal entry present");
+            assert!(entry.receiving().is_some(), "entry must still be Migrating::Receiving");
+            assert!(cell.exists(), "cell directory was already moved into place before accept");
+
+            // Opening the unaccepted `Receiving` cell directory on the target MUST be refused
+            // with EBUSY. Currently `Opening::open` succeeds, commits new data, and then
+            // `abort(M1)` calls `drop_moved`, deleting the cell and its committed data.
+            let opened = runtime
+                .block_on(cladefs_core::Opening::here_on(daemon.host.clone()).unwrap().open(&cell));
+            match opened {
+                Ok(open_cell) => {
+                    runtime.block_on(async {
+                        open_cell.commit(Some(b"committed-on-target")).await.unwrap();
+                        open_cell.close().await;
+                    });
+                    runtime
+                        .block_on(abort(&daemon, MigrateAbortRequest { migration: m1 }))
+                        .unwrap();
+                    panic!(
+                        "Opening::open succeeded on unaccepted Receiving cell {child}, committed \
+                         writes, and subsequent abort deleted cell (exists={})",
+                        cell.exists()
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(
+                        err.errno(),
+                        Some(Errno::EBUSY),
+                        "unaccepted Receiving cell must be refused with EBUSY, got: {err:#}"
+                    );
+                }
+            }
+        }
     }
 }
