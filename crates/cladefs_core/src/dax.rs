@@ -3205,4 +3205,144 @@ pub mod tests {
             );
         }
     }
+
+    /// `Window::rebind` publishes `to` into `state.mappings` and `state.by_source`, then drops
+    /// `self.state` before calling `from.unmapped(self)` and `to.mapped(self)`. A concurrent fault
+    /// on the window can resolve against `to` and stage `to`'s slab into the second stage before
+    /// `to.mapped(self)` registers the window; if `to` is then evicted, it has no record of the
+    /// window and frees its slab without unmapping it from the window or VM second stage.
+    #[test]
+    #[ignore = "board 15068: Window::rebind drops state lock before calling to.mapped, allowing eviction to free a staged slab"]
+    fn rebind_registers_new_source_before_faults_can_stage_it() {
+        use std::sync::{Weak, mpsc};
+
+        struct TrackedSource {
+            extent: ExtentId,
+            slab: std::sync::Mutex<Option<PartSlab>>,
+            windows: std::sync::Mutex<Vec<Weak<Window>>>,
+        }
+
+        impl TrackedSource {
+            fn new(byte: u8) -> Arc<Self> {
+                let slab =
+                    crate::slabs::alloc(ArenaId::DEFAULT, 1, crate::slabs::Wait::No).unwrap();
+                slab.write(0, &vec![byte; page_size() as usize]).unwrap();
+                Arc::new(Self {
+                    extent: ExtentId { cell: 7, sequence: 1 },
+                    slab: std::sync::Mutex::new(Some(slab)),
+                    windows: std::sync::Mutex::new(Vec::new()),
+                })
+            }
+
+            fn evict(self: &Arc<Self>) -> PhysLocation {
+                let slab = self.slab.lock().unwrap().take().expect("slab present");
+                let at = slab.location();
+                let windows: Vec<Arc<Window>> =
+                    self.windows.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+                for window in windows {
+                    window.unmap_pages_of(source_identity(self), &|loc| loc == at);
+                }
+                drop(slab);
+                at
+            }
+        }
+
+        impl Source for TrackedSource {
+            fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
+                let guard = self.slab.lock().unwrap();
+                if let Some(slab) = guard.as_ref()
+                    && pages.contains(&0)
+                {
+                    found(Present { page: 0, count: 1, at: slab.location(), slab: Some(slab) });
+                }
+            }
+
+            fn bring_in(self: Arc<Self>, _: u64) -> BoxFuture<'static, Result<bool>> {
+                Box::pin(std::future::ready(Ok(false)))
+            }
+
+            fn mapped(&self, window: &Arc<Window>) {
+                let mut windows = self.windows.lock().unwrap();
+                if !windows.iter().any(|w| Weak::ptr_eq(w, &Arc::downgrade(window))) {
+                    windows.push(Arc::downgrade(window));
+                }
+            }
+
+            fn unmapped(&self, window: &Window) {
+                let target = std::ptr::from_ref(window) as usize;
+                self.windows
+                    .lock()
+                    .unwrap()
+                    .retain(|w| w.upgrade().is_some_and(|w| Arc::as_ptr(&w) as usize != target));
+            }
+
+            fn origin(&self) -> Origin {
+                Origin::Extent(self.extent)
+            }
+        }
+
+        struct HookedFrom {
+            inner: Arc<TestSource>,
+            on_unmapped: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        }
+
+        impl Source for HookedFrom {
+            fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
+                self.inner.each_present(pages, found);
+            }
+
+            fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+                self.inner.clone().bring_in(page)
+            }
+
+            fn unmapped(&self, _: &Window) {
+                if let Some(hook) = self.on_unmapped.lock().unwrap().take() {
+                    hook();
+                }
+            }
+
+            fn origin(&self) -> Origin {
+                self.inner.origin()
+            }
+        }
+
+        let ps = page_size();
+        let stage = Arc::new(Recorded::default());
+        let (mut dax, window) = Dax::new(ps, Some(stage.clone())).unwrap();
+        let to = TrackedSource::new(0x22);
+
+        let (start_tx, start_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let worker_window = window.clone();
+        let worker_to = to.clone();
+        let worker = std::thread::spawn(move || {
+            start_rx.recv().unwrap();
+            futures::executor::block_on(worker_window.fault(0, Access::Read)).unwrap();
+            worker_to.evict();
+            let _ = done_tx.send(());
+        });
+
+        let from: Arc<dyn Source> = Arc::new(HookedFrom {
+            inner: TestSource::filled(1, 0x11),
+            on_unmapped: std::sync::Mutex::new(Some(Box::new(move || {
+                start_tx.send(()).unwrap();
+                // Wait briefly so if `state` was dropped before `to.mapped`, the fault + eviction
+                // completes in the window before `to.mapped`; if `from.unmapped` runs under
+                // `state`, the timeout avoids deadlocking and the worker proceeds once `rebind`
+                // drops `state`.
+                let _ = done_rx.recv_timeout(std::time::Duration::from_millis(50));
+            }))),
+        });
+
+        dax.map(0, &from, 0, ps);
+        dax.window.rebind(&from, to.clone());
+        worker.join().unwrap();
+
+        assert!(
+            stage.pages().is_empty(),
+            "evicted slab remained staged in second stage after rebind: {:?}",
+            stage.pages()
+        );
+        assert!(!window.maps_pages(), "window still holds PTE to evicted slab after rebind");
+    }
 }

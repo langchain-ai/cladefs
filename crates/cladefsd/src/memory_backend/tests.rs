@@ -1428,3 +1428,75 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
         "duplicate pmem_id handshake must be refused before mapping; first={first:?}, joined={joined:?}"
     );
 }
+
+/// Regression test (review 242 finding 1261, commit 9d8c93e6a): a failed `Persist` (for example,
+/// failing mid-scan in `keep_private_pages`) returns an error JSON and keeps the VM running, and
+/// must discard uncommitted writes in `self.blocks`. When a page written during the failed persist
+/// later reverts to the clean shared image (e.g. via `MADV_DONTNEED`), a subsequent successful
+/// `Persist` must not flush those stale bytes into the new version.
+#[test]
+fn failed_persist_does_not_leak_uncommitted_writes_into_later_snapshot() {
+    let ps = page_size();
+    let image = pattern(0x11, (8 * ps) as usize);
+    let versions = Versions::of(&image, 0..0);
+    let (vmm, _serving) = versions.restore("leak");
+    let persisted = vmm.serve_maps();
+
+    // Dirty page 0 and page 2 (two separate runs).
+    let stale_page0 = vec![0xAAu8; ps as usize];
+    let dirty_page2 = vec![0xBBu8; ps as usize];
+    vmm.store(0, &stale_page0);
+    vmm.store(2 * ps, &dirty_page2);
+
+    // Make page 2 unreadable so `keep_private_pages` writes page 0 into `self.blocks` and then
+    // fails with EFAULT on page 2.
+    // SAFETY: `vmm`'s own guest memory mapping.
+    assert_eq!(
+        unsafe {
+            libc::mprotect(vmm.addr(2 * ps) as *mut libc::c_void, ps as usize, libc::PROT_NONE)
+        },
+        0
+    );
+    let first = vmm.persist(&persisted);
+    assert!(first.get("error").is_some(), "expected first persist to fail, got {first}");
+
+    // Restore page 2 permissions and discard page 0's private copy so live guest memory at page 0
+    // reverts to the clean shared image (`image[..ps]`).
+    // SAFETY: `vmm`'s own guest memory mapping.
+    assert_eq!(
+        unsafe {
+            libc::mprotect(
+                vmm.addr(2 * ps) as *mut libc::c_void,
+                ps as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        },
+        0
+    );
+    // SAFETY: Discards private COW page 0 so it re-faults clean image bytes.
+    assert_eq!(
+        unsafe {
+            libc::madvise(vmm.addr(0) as *mut libc::c_void, ps as usize, libc::MADV_DONTNEED)
+        },
+        0
+    );
+    assert_eq!(
+        vmm.read(0, ps),
+        image[..ps as usize],
+        "live VM page 0 must hold original clean image bytes before second persist"
+    );
+
+    // Second persist succeeds; restored VM must match the live VM's clean page 0, not the stale
+    // 0xAA bytes left uncommitted in `self.blocks` by the failed first persist.
+    let second = vmm.persist(&persisted);
+    let version: cladefs_core::CellVersion =
+        serde_json::from_value(second.clone()).unwrap_or_else(|_| panic!("{second}"));
+    let (restored, _restored_serving) = versions.restore_from(version, "restored");
+    restored.serve_maps();
+    assert_eq!(
+        restored.read(0, ps),
+        image[..ps as usize],
+        "restored page 0 was corrupted by stale uncommitted bytes from earlier failed persist"
+    );
+    assert_eq!(restored.read(2 * ps, 3 * ps), dirty_page2);
+}

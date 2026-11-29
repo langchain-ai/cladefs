@@ -2309,4 +2309,67 @@ mod tests {
             drop(fs);
         });
     }
+
+    /// `Fxfs::allocate_impl` reads `attr = self.attr(ino)` without holding the object lock, decides
+    /// `set.size = range.end`, and then calls `setattr` -> `truncate_with_options(range.end)`. If
+    /// a concurrent `write` extends the file past `range.end` while `allocate` waits for the
+    /// object's transaction lock, `allocate` truncates the file back down to `range.end`, silently
+    /// destroying committed data past `range.end`.
+    #[test]
+    #[ignore = "board 15072: concurrent allocate truncates file and destroys data written by an extending write"]
+    fn concurrent_allocate_does_not_truncate_extending_write() {
+        use fxfs::object_handle::ObjectHandle;
+        use fxfs::object_store::{AttributeId, HandleOptions, ObjectStore};
+
+        block_on(async {
+            let fs = Filesystem::format(Storage::memory(8 << 20)).await.unwrap();
+            let (file, _) = fs.root().create(b"file", 0o644, OWNER).await.unwrap();
+            let ino = file.inode().0;
+            let inner = Arc::clone(&fs.inner);
+
+            // Simulate a concurrent extending write holding the object's transaction locks while
+            // writing 8192 bytes (before committing the new size).
+            let fxfs = inner.fxfs().unwrap();
+            let store = fxfs.filesystem().object_manager().store(fxfs.volume_id()).unwrap();
+            drop(fxfs);
+            let (locked, held) = oneshot::channel();
+            let (release, released) = oneshot::channel::<()>();
+            let writer = inner.runtime.spawn(async move {
+                let handle =
+                    ObjectStore::open_object(&store, ino, HandleOptions::default()).await.unwrap();
+                let keys = lock_keys![
+                    LockKey::object_attribute(store.store_object_id(), ino, AttributeId::DATA),
+                    LockKey::object(store.store_object_id(), ino),
+                ];
+                let mut txn = store.new_transaction(keys, Default::default()).await.unwrap();
+                let _ = locked.send(());
+                let _ = released.await;
+                let mut buf = handle.allocate_buffer(8192).await;
+                buf.as_mut_slice().fill(0xAB);
+                handle.txn_write(&mut txn, 0, buf.as_ref()).await.unwrap();
+                txn.commit().await.unwrap();
+            });
+            held.await.unwrap();
+
+            // `allocate(0, 4096)` reads size == 0, decides `SET_SIZE = 4096`, and blocks on the
+            // object transaction lock held by the extending write.
+            let mut alloc = Box::pin(file.allocate(0, 4096));
+            assert!(futures::poll!(&mut alloc).is_pending());
+
+            // Let the extending write commit 8192 bytes of 0xAB, then let `allocate` complete.
+            release.send(()).unwrap();
+            writer.await.unwrap();
+            alloc.await.unwrap();
+
+            let attr = file.getattr().await.unwrap();
+            assert_eq!(
+                attr.size, 8192,
+                "allocate(0, 4096) truncated file written concurrently to 8192 bytes down to {}",
+                attr.size
+            );
+            assert_eq!(file.read_vec(0, 8192).await.unwrap(), vec![0xAB; 8192]);
+            drop((file, inner));
+            fs.close().await.unwrap().check().await.unwrap();
+        });
+    }
 }

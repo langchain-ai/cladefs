@@ -816,4 +816,55 @@ mod tests {
         drop(slab2);
         held.lock().unwrap().clear();
     }
+
+    /// When arena A starves at `Starved::Total` and relief frees 0 bytes, `relieved_total` sets
+    /// `arena_a.state.relief.exhausted = true` in addition to `node.total_exhausted = true`.
+    /// When arena B later frees its slabs, `node.total_exhausted` is cleared, but
+    /// `arena_a.state.relief.exhausted` stays permanently `true`. Subsequent `alloc(Wait::Yes)`
+    /// calls on arena A that hit arena A's own cap immediately fail with `NoMemory` without ever
+    /// invoking relief, even though arena A holds evictable slabs.
+    #[test]
+    #[ignore = "board 15069: relieved_total permanently poisons per-arena relief.exhausted when another arena frees slabs"]
+    fn total_exhaustion_in_other_arena_does_not_poison_arena_relief() {
+        let whole = (SLAB / page_size()) as u16;
+        let slabs = HostSlabs::new();
+        slabs.set_total_cap(Some(2 * SLAB));
+        let arena_a = slabs.create_arena().unwrap();
+        let arena_b = slabs.create_arena().unwrap();
+        slabs.set_arena_cap(arena_a, Some(SLAB));
+
+        let evictable: Arc<Mutex<Vec<crate::slabs::PartSlab>>> = Arc::new(Mutex::new(Vec::new()));
+        let evictable_cb = Arc::clone(&evictable);
+        slabs
+            .relieve_with(move |_, _| {
+                evictable_cb.lock().unwrap().pop().map_or(0, |slab| slab.len())
+            })
+            .unwrap();
+
+        // Fill total cap with two pinned (non-evictable) slabs in arena_b.
+        let b1 = slabs.alloc(arena_b, u64::from(whole), Wait::No).unwrap();
+        let b2 = slabs.alloc(arena_b, u64::from(whole), Wait::No).unwrap();
+
+        // arena_a starves at Starved::Total with nothing evictable -> fails NoMemory, setting
+        // both node.total_exhausted and arena_a.state.relief.exhausted.
+        assert_eq!(
+            slabs.alloc(arena_a, u64::from(whole), Wait::Yes).err(),
+            Some(crate::slabs::NoMemory)
+        );
+
+        // arena_b frees both slabs (clearing node.total_exhausted, but NOT arena_a's exhausted).
+        drop((b1, b2));
+
+        // arena_a now allocates an evictable slab up to its own arena cap (1 * SLAB).
+        let a1 = slabs.alloc(arena_a, u64::from(whole), Wait::No).unwrap();
+        evictable.lock().unwrap().push(a1);
+
+        // Requesting another slab in arena_a hits Starved::Arena; relief can evict `a1` and
+        // satisfy the allocation, so Wait::Yes must succeed rather than failing NoMemory.
+        let a2 = slabs
+            .alloc(arena_a, u64::from(whole), Wait::Yes)
+            .expect("arena_a relief should evict its own slab instead of staying poisoned");
+        drop(a2);
+        evictable.lock().unwrap().clear();
+    }
 }
