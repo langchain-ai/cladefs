@@ -146,11 +146,13 @@ class FirecrackerCargoTest(unittest.TestCase):
 
 
 class FirecrackerLockHookTest(unittest.TestCase):
-    """Board 10216: scripts/hooks/pre-commit refuses a commit touching Cargo.lock or a workspace
-    manifest while vendor/firecracker.lock is stale or unstaged, and stays fast (no cargo call)
-    when no dependency file is staged."""
+    """Board 10216: scripts/hooks/pre-commit refuses a commit touching Cargo.lock, a workspace
+    manifest or the guest harness's while vendor/firecracker.lock or guest/tests/Cargo.lock is stale
+    or unstaged, and stays fast (no cargo call) when no dependency file is staged. The guest
+    harness's lock is checked offline first, then online (a66c5b81e, board 14999)."""
 
     HOOK = SCRIPTS / "hooks" / "pre-commit"
+    FIRECRACKER_CHECK = "firecracker-cargo.sh --check"
 
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
@@ -167,22 +169,36 @@ class FirecrackerLockHookTest(unittest.TestCase):
         script = self.repo / "scripts" / "firecracker-cargo.sh"
         script.write_text(
             "#!/usr/bin/env bash\n"
-            'echo "$*" >> "$HOOK_CALLS"\n'
+            'echo "firecracker-cargo.sh $*" >> "$HOOK_CALLS"\n'
             'if [[ -n ${STALE:-} ]]; then\n'
             '    echo "vendor/firecracker.lock is not as Cargo resolves the tree" >&2\n'
             "    exit 1\n"
             "fi\n"
         )
         script.chmod(0o755)
+        # Fake cargo: records every call and fails `metadata --locked` when $GUEST_STALE is set.
+        bin_ = Path(scratch.name) / "bin"
+        bin_.mkdir()
+        (bin_ / "cargo").write_text(
+            '#!/usr/bin/env bash\necho "cargo $*" >> "$HOOK_CALLS"\n'
+            '[[ -z ${GUEST_STALE:-} || "$*" != "metadata --locked"* ]]\n')
+        (bin_ / "cargo").chmod(0o755)
         self.write("Cargo.toml", "[workspace]\n")
         self.write("Cargo.lock", "v1\n")
         self.write("crates/cladefs/Cargo.toml", '[package]\nname = "cladefs"\n')
         self.write("crates/cladefs/src/lib.rs", "pub fn ok() {}\n")
         self.write("vendor/firecracker.lock", "fc-v1\n")
+        self.write("guest/tests/Cargo.toml", "[workspace]\n")
+        self.write("guest/tests/Cargo.lock", "guest-v1\n")
         self.git("add", "-A")
         self.git("commit", "-q", "--no-verify", "-m", "base")
-        self.env = {**os.environ, "HOOK_CALLS": str(self.calls)}
+        self.env = {**os.environ, "HOOK_CALLS": str(self.calls),
+                    "PATH": f"{bin_}:{os.environ['PATH']}"}
         self.env.pop("STALE", None)
+        self.env.pop("GUEST_STALE", None)
+        guest = self.repo / "guest/tests/Cargo.toml"
+        self.guest_checks = [f"cargo metadata --locked --offline --format-version 1 --manifest-path {guest}",
+                             f"cargo metadata --locked --format-version 1 --manifest-path {guest}"]
 
     def git(self, *args):
         return subprocess.run(["git", "-C", self.repo, *args], check=True, capture_output=True,
@@ -222,28 +238,55 @@ class FirecrackerLockHookTest(unittest.TestCase):
                 self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
                 self.assertIn("vendor/firecracker.lock is not as Cargo resolves the tree",
                               done.stderr)
-                self.assertEqual(self.hook_calls(), ["--check"])
+                self.assertEqual(self.hook_calls(), [self.FIRECRACKER_CHECK])
                 self.calls.unlink()
                 self.git("reset", "-q", "HEAD", "--", path)
                 self.git("checkout", "--", path)
 
-    def test_unstaged_firecracker_lock_is_refused(self):
-        self.write("Cargo.lock", "v2\n")
-        self.git("add", "Cargo.lock")
-        # Refreshed on disk, forgotten in git add: must be refused before running --check.
-        self.write("vendor/firecracker.lock", "fc-v2\n")
-        done = self.commit("forgot to stage firecracker.lock")
-        self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
-        self.assertIn("vendor/firecracker.lock has unstaged changes", done.stderr)
-        self.assertEqual(self.hook_calls(), [])
+    def test_stale_guest_lock_refuses_manifest_commit(self):
+        for path, content in [
+            ("Cargo.lock", "v2\n"),
+            ("guest/tests/Cargo.toml", '[workspace]\nmembers = ["harness"]\n'),
+        ]:
+            with self.subTest(path=path):
+                self.write(path, content)
+                self.git("add", path)
+                done = self.commit(f"update {path}", GUEST_STALE="1")
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(
+                    done.stderr,
+                    "pre-commit: guest/tests/Cargo.lock is not as Cargo resolves the guest harness: "
+                    "run cargo metadata --manifest-path guest/tests/Cargo.toml and stage it\n")
+                self.assertEqual(self.hook_calls(), [self.FIRECRACKER_CHECK, *self.guest_checks])
+                self.calls.unlink()
+                self.git("reset", "-q", "HEAD", "--", path)
+                self.git("checkout", "--", path)
 
-    def test_fresh_staged_firecracker_lock_is_allowed(self):
+    def test_unstaged_lock_is_refused(self):
+        for lock in ["vendor/firecracker.lock", "guest/tests/Cargo.lock"]:
+            with self.subTest(lock=lock):
+                self.write("Cargo.lock", "v2\n")
+                self.git("add", "Cargo.lock")
+                # Refreshed on disk, forgotten in git add: refused before any check runs.
+                self.write(lock, "v2\n")
+                done = self.commit(f"forgot to stage {lock}")
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertEqual(
+                    done.stderr,
+                    "pre-commit: vendor/firecracker.lock or guest/tests/Cargo.lock has unstaged "
+                    "changes; stage it before committing\n")
+                self.assertEqual(self.hook_calls(), [])
+                self.git("reset", "-q", "HEAD", "--", "Cargo.lock")
+                self.git("checkout", "--", "Cargo.lock", lock)
+
+    def test_fresh_staged_locks_are_allowed(self):
         self.write("Cargo.lock", "v2\n")
         self.write("vendor/firecracker.lock", "fc-v2\n")
-        self.git("add", "Cargo.lock", "vendor/firecracker.lock")
+        self.write("guest/tests/Cargo.lock", "guest-v2\n")
+        self.git("add", "Cargo.lock", "vendor/firecracker.lock", "guest/tests/Cargo.lock")
         done = self.commit("update lockfiles together")
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertEqual(self.hook_calls(), ["--check"])
+        self.assertEqual(self.hook_calls(), [self.FIRECRACKER_CHECK, self.guest_checks[0]])
 
 
 if __name__ == "__main__":

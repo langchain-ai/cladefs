@@ -28,7 +28,7 @@ TEST_SH = ROOT / "scripts" / "test.sh"
 # tests run (test_cocci_guest.py); mkfs.xfs, which the guest tests' own do; musl-tools, which the
 # go part's static musl cladefsd build needs; libclang, which the VMM's build needs
 # (userfaultfd-sys's bindgen).
-OWN = {"coccinelle": {"clippy scripts"}, "xfsprogs": {"guest"}, "musl-tools": {"go"}, "libclang-dev": {"firecracker"}}
+OWN = {"coccinelle": {"scripts"}, "xfsprogs": {"guest"}, "musl-tools": {"go"}, "libclang-dev": {"firecracker"}}
 
 
 def job():
@@ -63,7 +63,7 @@ class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
         self.assertEqual(sorted(installed), sorted(["workspace", "sim", "madsim", "shuttle",
-                                                    "clippy scripts", "guest", "go",
+                                                    "clippy", "scripts", "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
             self.assertEqual({part for part, has in installed.items() if package in has}, users,
@@ -90,11 +90,12 @@ class Ci(unittest.TestCase):
 
     def test_each_part_is_one_test_sh_runs(self):
         """Each part of the matrix is one scripts/test.sh runs (`part NAME`): a part it hasn't runs
-        nothing, and passes."""
+        nothing, and passes. One a job: test.sh stops at a part's first failure, so a part sharing
+        a job runs only while those before it pass (clippy hid the scripts' tests, board 14999)."""
         script = TEST_SH.read_text()
         for part in parts():
-            for name in part.split():
-                self.assertIn(f"if part {name}; then", script, part)
+            self.assertRegex(part, r"^[a-z]+$")
+            self.assertIn(f"if part {part}; then", script, part)
 
     def test_the_worker_part_runs_what_the_worker_runs(self):
         """Board 14524: the worker part builds gc_wasm for wasm32 as the Worker deploys it and runs
@@ -177,7 +178,10 @@ class Ci(unittest.TestCase):
         self.assertIn("'vendor/firecracker.lock'", job())
         e2e = (ROOT / "scripts" / "test-e2e.sh").read_text()
         self.assertIn('test_parts="guest firecracker"', e2e)
-        self.assertIn('CLADEFS_TEST_PARTS=$test_parts "$root/scripts/test.sh"', e2e)
+        # Quoted, as env takes it: unquoted, it split "guest firecracker" and env ran
+        # `firecracker` (board 14548).
+        self.assertIn('env -u CLADEFS_SEED -u CLADEFS_RANDOM_OPS_DROP '
+                      '"CLADEFS_TEST_PARTS=$test_parts" "$root/scripts/test.sh"\n', e2e)
 
     def test_guest_sim_runs_whole_when_what_it_tests_changed_and_nightly(self):
         """The user's decision (2026-11-08): guest/sim's jobs, keeping their names, run whole in CI

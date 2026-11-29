@@ -70,15 +70,18 @@ jobs:
         # on hosts of guests alone and broke unseen there (TASK-220); the build under madsim, the
         # daemon's simulation, a build of its own, which no other part made (TASK-685.12); the
         # rest, minutes; the Cloudflare Worker collector, its wasm build and its own checks and
-        # tests, which no other part runs (board 14524).
-        parts: [workspace, sim, madsim, shuttle, clippy scripts, guest, go, firecracker, worker]
+        # tests, which no other part runs (board 14524). One part a job: scripts/test.sh stops at a
+        # part's first failure, so a part sharing a job with another runs only while that one
+        # passes. Clippy, first in a job of clippy and scripts, failed on main for days, and the
+        # scripts' tests it hid went red unseen (board 14999).
+        parts: [workspace, sim, madsim, shuttle, clippy, scripts, guest, go, firecracker, worker]
         # What a part's tests run beyond what every part builds with: Coccinelle, whose rules the
         # scripts' tests check; xfsprogs, for the guest tests' own of reflinks; libclang, which the
         # VMM's userfaultfd-sys builds its bindings with (bindgen). Coccinelle and its
         # OCaml are three quarters of the downloads: every part fetching them, a slow mirror (57
         # kB/s) took 40 minutes of the workspace's 90 (run 42089880804, TASK-172).
         include:
-          - parts: clippy scripts
+          - parts: scripts
             packages: coccinelle
           - parts: guest
             packages: xfsprogs
