@@ -299,6 +299,9 @@ impl WritableBuffer {
 }
 
 #[cfg(test)]
+mod hostile_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::devices::virtio::test_driver::Driver;

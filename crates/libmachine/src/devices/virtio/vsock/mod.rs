@@ -374,6 +374,9 @@ impl Drop for VsockDevice {
 }
 
 #[cfg(test)]
+mod hostile_tests;
+
+#[cfg(test)]
 mod tests {
     use std::io::{self, Read, Write};
     use std::time::Duration;

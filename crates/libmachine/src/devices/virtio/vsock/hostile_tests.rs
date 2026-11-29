@@ -1,0 +1,62 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! A hostile guest's rx buffers: what the device holds of them stays bounded by its queue.
+
+use std::io::Write;
+use std::time::Duration;
+
+use super::packet::{Op, TYPE_STREAM};
+use super::state::HOST_CID;
+use super::*;
+use crate::devices::virtio::test_driver::Driver;
+
+/// While data is owed, a guest posts rx buffers with room for a header only, which the device
+/// holds for a packet without data (board 13149), over and over, reusing the descriptors of the
+/// buffers the device holds, as a broken or hostile driver may. The device holds no more buffers
+/// than its queue has entries: a driver has no more to give. Holding every one, its held buffers
+/// grow by a ring's worth each time the guest notifies, without end (each up to 64 Ki segments
+/// through an indirect table).
+#[test]
+#[ignore = "board 14779: vsock holds rx buffers past its queue size, unbounded"]
+fn held_rx_buffers_stay_within_the_queue() {
+    let (mut dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
+    dev.activate(0);
+    let mut d = Driver::new(3, false);
+    let listener = vsock.listen(7000).unwrap();
+    let request = Header {
+        src_cid: GUEST_CID,
+        dst_cid: HOST_CID,
+        src_port: 4000,
+        dst_port: 7000,
+        len: 0,
+        socket_type: TYPE_STREAM,
+        op: Op::Request,
+        flags: 0,
+        buf_alloc: 256 << 10,
+        fwd_cnt: 0,
+    };
+    d.post(TX, &[(request.encode().to_vec(), false)]);
+    dev.process_queue(TX, &mut d.queues, &d.mem);
+    let s = listener.accept(Some(Duration::from_secs(1))).unwrap();
+    // The response, in a buffer of 4 KiB.
+    d.post(RX, &[(vec![0; 4096], true)]);
+    dev.process_queue(RX, &mut d.queues, &d.mem);
+    assert_eq!(d.used(RX).len(), 1);
+    // Data owed, which no buffer of a header's room takes.
+    (&s).write_all(b"data").unwrap();
+    for _ in 0..4 {
+        for _ in 0..Driver::SIZE {
+            d.post(RX, &[(vec![0; HEADER_LEN], true)]);
+        }
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+    }
+    assert!(d.used(RX).is_empty());
+    assert!(
+        dev.held.len() <= usize::from(Driver::SIZE),
+        "{} buffers held on a queue of {}",
+        dev.held.len(),
+        Driver::SIZE
+    );
+}
