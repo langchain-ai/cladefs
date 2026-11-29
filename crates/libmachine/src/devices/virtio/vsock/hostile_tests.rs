@@ -60,3 +60,38 @@ fn held_rx_buffers_stay_within_the_queue() {
         Driver::SIZE
     );
 }
+
+/// `Vsock::listen(u32::MAX)` must reject `VMADDR_PORT_ANY` (`u32::MAX`) instead of silently
+/// registering the internal `PORT_ANY` wildcard listener, which otherwise accepts guest
+/// connections to arbitrary unlisted host ports and bypasses `GuestPorts::Listed` /
+/// `vsock_listen_ports`.
+#[test]
+#[ignore = "board 15120: Vsock::listen(u32::MAX) registers PORT_ANY wildcard listener"]
+fn listen_port_any_is_refused_and_never_acts_as_wildcard() {
+    let (mut dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
+    dev.activate(0);
+    let mut d = Driver::new(3, false);
+    let res = vsock.listen(u32::MAX);
+    if let Ok(listener) = &res {
+        let request = Header {
+            src_cid: GUEST_CID,
+            dst_cid: HOST_CID,
+            src_port: 4000,
+            dst_port: 1234, // unlisted port
+            len: 0,
+            socket_type: TYPE_STREAM,
+            op: Op::Request,
+            flags: 0,
+            buf_alloc: 256 << 10,
+            fwd_cnt: 0,
+        };
+        d.post(TX, &[(request.encode().to_vec(), false)]);
+        dev.process_queue(TX, &mut d.queues, &d.mem);
+        let accepted = listener.accept(Some(Duration::from_millis(10)));
+        assert!(
+            accepted.is_err(),
+            "Vsock::listen(u32::MAX) accepted a guest connection to unlisted port 1234: {accepted:?}"
+        );
+    }
+    assert!(res.is_err(), "Vsock::listen(u32::MAX) must refuse VMADDR_PORT_ANY");
+}

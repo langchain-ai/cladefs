@@ -709,4 +709,34 @@ mod tests {
         let empty = Ports::from(10..=1);
         assert!(!(0..=u16::MAX).any(|p| empty.contains(p)));
     }
+
+    #[test]
+    #[ignore = "board 15118: IPv4-mapped IPv6 CIDR rules never match and is_global allows non-global IPv6 prefixes"]
+    fn ipv4_mapped_cidr_and_non_global_ipv6_are_enforced() {
+        // An explicit deny rule on an IPv4-mapped IPv6 CIDR must match both the mapped address
+        // and its canonical IPv4 form (just as HostPattern::Ip does).
+        let p = EgressPolicy::deny_all()
+            .deny("::ffff:10.0.0.0/104".parse::<HostPattern>().unwrap(), Ports::ANY)
+            .allow("0.0.0.0/0".parse::<HostPattern>().unwrap(), Ports::ANY)
+            .allow("::/0".parse::<HostPattern>().unwrap(), Ports::ANY);
+        assert_eq!(check(&p, "::ffff:10.0.0.1", 80, &[]), Verdict::Deny, "::ffff:10.0.0.1");
+        assert_eq!(check(&p, "10.0.0.1", 80, &[]), Verdict::Deny, "10.0.0.1");
+
+        // Non-global / SSRF-capable IPv6 prefixes must be refused by allow_all() / is_global().
+        let allow_all = EgressPolicy::allow_all();
+        for addr in [
+            "64:ff9b::169.254.169.254", // RFC 6052 Well-Known NAT64 prefix
+            "64:ff9b::127.0.0.1",       // RFC 6052 Well-Known NAT64 loopback
+            "::127.0.0.1",              // deprecated IPv4-compatible IPv6
+            "::169.254.169.254",        // deprecated IPv4-compatible metadata
+            "::ffff:0:127.0.0.1",       // RFC 2765 IPv4-translated
+            "fec0::1",                  // deprecated site-local
+        ] {
+            assert_eq!(
+                check(&allow_all, addr, 80, &[]),
+                Verdict::Deny,
+                "non-global IPv6 {addr} must not match allow_all"
+            );
+        }
+    }
 }

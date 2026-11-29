@@ -490,3 +490,42 @@ impl virtio_extent::WindowVm for ExtentVm {
         self.vm.unmap_window(guest_addr, len);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extent::ExtentCell;
+
+    struct DummyWindowVm;
+
+    impl virtio_extent::WindowVm for DummyWindowVm {
+        fn reserve(&self, _len: u64, _at: Option<u64>) -> std::result::Result<u64, BoxError> {
+            Err("unused".into())
+        }
+        fn release(&self, _start: u64, _len: u64) {}
+        unsafe fn map(&self, _guest_addr: u64, _host: std::ptr::NonNull<u8>, _len: u64, _w: bool) {}
+        fn unmap(&self, _guest_addr: u64, _len: u64) {}
+    }
+
+    #[test]
+    #[ignore = "board 15121: ExtentDevice::new panics on next_power_of_two for dax_window_size > 1 << 63"]
+    fn dax_window_size_past_half_u64_is_rejected_without_panic() {
+        let mut store = ExtentStore::new("root", ExtentCell::New { tenant: 1 }, 0);
+        store.dax_window_size = Some((1u64 << 63) + (2 << 20));
+        let daemon = ExtentDaemon::at_socket("/nonexistent-cladefsd.sock");
+        let mut bars = BarAllocator::new();
+        let stop = Arc::new(StopShared::default());
+        let res = ExtentDevice::new(
+            &store,
+            &daemon,
+            1,
+            &mut bars,
+            |_| Arc::new(DummyWindowVm),
+            None,
+            Failing::new(&stop),
+            None,
+            None,
+        );
+        assert!(matches!(res, Err(Error::InvalidConfig(_))), "expected InvalidConfig");
+    }
+}

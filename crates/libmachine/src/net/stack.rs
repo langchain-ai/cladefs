@@ -1951,4 +1951,83 @@ mod tests {
         assert_eq!(shared.counters.snapshot().connections_open, 0);
         s.check_invariants();
     }
+
+    #[test]
+    #[ignore = "board 15116: Phy::receive hands out unchecked TxToken, allowing unbounded phy.tx growth to OOM"]
+    fn phy_tx_stays_bounded_when_guest_stops_draining_rx() {
+        let mut g = Guest::new();
+        let mut s = Stack::new(
+            policy(EgressPolicy::deny_all()),
+            FakeHost::default(),
+            1,
+            Options::default(),
+            g.now,
+        );
+        s.guest_frame(arp_request());
+        s.poll(g.tick());
+        s.take_frame();
+        let payload = vec![0xab; 1024];
+        for seq in 0..(OUT_FRAMES * 4) as u16 {
+            s.guest_frame(frames::icmp(
+                GUEST_ADDR,
+                GATEWAY_ADDR,
+                Icmpv4Repr::EchoRequest { ident: 1, seq_no: seq, data: &payload },
+            ));
+            if seq % 32 == 31 {
+                s.poll(g.tick());
+            }
+        }
+        s.poll(g.tick());
+        assert!(
+            s.phy.tx.len() <= OUT_FRAMES,
+            "phy.tx grew to {} frames (limit OUT_FRAMES={OUT_FRAMES}) while guest stopped draining",
+            s.phy.tx.len()
+        );
+    }
+
+    #[test]
+    #[ignore = "board 15117: denied SYN hijacks listening socket when allowed SYN is dropped by smoltcp"]
+    fn denied_syn_cannot_hijack_listening_socket_of_malformed_allowed_syn() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shared = policy(EgressPolicy::deny_all().allow(Ipv4Addr::LOCALHOST, port));
+        let mut g = Guest::new();
+        let mut s =
+            Stack::new(shared.clone(), RealStreams::default(), 1, Options::default(), g.now);
+        s.guest_frame(arp_request());
+        s.poll(g.tick());
+        s.take_frame();
+
+        // SYN 1 (guest port 40001) has a bad IPv4 header checksum: inspect() only verifies the
+        // TCP checksum, so it starts a real host connection while smoltcp will drop the replayed
+        // SYN, leaving the newly created listening socket in State::Listen.
+        let mut bad_ip_syn = syn(40001, GATEWAY_ADDR, port);
+        bad_ip_syn[14 + 10] ^= 0xff;
+        s.guest_frame(bad_ip_syn);
+        s.poll(g.tick());
+        let (_peer, _) = listener.accept().unwrap();
+
+        // Tighten policy to deny everything before the denied SYN arrives.
+        *shared.policy.write().unwrap() = EgressPolicy::deny_all();
+
+        // Host connection completes -> listening socket added for GATEWAY_ADDR:port and SYN 1
+        // pushed to phy.rx.front.
+        let id = s.connection_ids()[0];
+        s.host_event(id, Ready { readable: true, writable: true, closed: false });
+
+        // SYN 2 (guest port 40002) is denied by the updated policy; refuse() logs Verdict::Deny
+        // and pushes SYN 2 to phy.rx.back expecting no socket to listen for it.
+        s.guest_frame(syn(40002, GATEWAY_ADDR, port));
+        assert_eq!(shared.counters.snapshot().connections_denied, 1);
+
+        s.poll(g.tick());
+        let out = tcp_out(&mut s);
+        let for_denied: Vec<TcpControl> =
+            out.iter().filter(|(r, _)| r.dst_port == 40002).map(|(r, _)| r.control).collect();
+        assert_eq!(
+            for_denied,
+            vec![TcpControl::Rst],
+            "denied connection on guest port 40002 must get RST, not SYN-ACK: {out:?}"
+        );
+    }
 }

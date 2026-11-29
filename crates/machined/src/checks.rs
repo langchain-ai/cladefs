@@ -299,4 +299,28 @@ mod tests {
             assert_eq!(image(&images, "kernel", bad).unwrap_err().code(), code, "{bad:?}");
         }
     }
+
+    #[test]
+    #[ignore = "board 15120: vsock_ports accepts u32::MAX (PORT_ANY), bypassing port allowlist"]
+    fn vsock_ports_rejects_port_any() {
+        let err = vsock_ports(&[u32::MAX]).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[test]
+    #[ignore = "board 15121: checks::plan accepts root_dax_window_bytes > 1<<63 which panics ExtentDevice::new"]
+    fn plan_rejects_overflowing_dax_window_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let images = dir.path().join("images");
+        std::fs::create_dir(&images).unwrap();
+        std::fs::write(images.join("vmlinux"), b"k").unwrap();
+        let spec = proto::MachineSpec {
+            boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
+            root: Some(proto::Cell { tenant: 1, cell: 1 }),
+            root_dax_window_bytes: (1u64 << 63) + (2 << 20),
+            ..Default::default()
+        };
+        let err = plan(&images, &spec).unwrap_err();
+        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+    }
 }

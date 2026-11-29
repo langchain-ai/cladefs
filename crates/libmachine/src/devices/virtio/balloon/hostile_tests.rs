@@ -71,3 +71,27 @@ fn an_inflate_chain_is_not_gathered_whole() {
     assert_eq!(d.used(INFLATE).len(), 1);
     assert!(grew_mib < 16, "grew by {grew_mib} MiB");
 }
+
+/// A hostile guest reporting a free-page descriptor at `u64::MAX` with length 0 causes
+/// `discard()` to call `from.next_multiple_of(page)` before checking `from >= to`, panicking on
+/// overflow in debug builds and wrapping `from` to 0 in release builds (discarding the entire RAM
+/// region if it starts at 0).
+#[test]
+#[ignore = "board 15119: balloon::discard panics/wraps on next_multiple_of overflow for addr near u64::MAX"]
+fn reporting_descriptor_near_u64_max_does_not_panic_or_discard_ram() {
+    const DESC_F_WRITE: u16 = 2;
+    let (mut device, balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let mut d = Driver::new(3, false);
+    let table = Driver::ring_base(REPORTING);
+    let mut desc = Vec::new();
+    desc.extend_from_slice(&u64::MAX.to_le_bytes());
+    desc.extend_from_slice(&0u32.to_le_bytes());
+    desc.extend_from_slice(&DESC_F_WRITE.to_le_bytes());
+    desc.extend_from_slice(&0u16.to_le_bytes());
+    d.mem.write_slice(&desc, GuestAddress(table)).unwrap();
+    d.mem.write_obj(0u16, GuestAddress(table + 0x1000 + 4)).unwrap();
+    d.mem.write_obj(1u16, GuestAddress(table + 0x1000 + 2)).unwrap();
+    device.process_queue(REPORTING, &mut d.queues, &d.mem);
+    assert_eq!(d.used(REPORTING).len(), 1);
+    assert_eq!(balloon.discarded(), 0);
+}

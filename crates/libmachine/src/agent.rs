@@ -2015,4 +2015,141 @@ mod tests {
         assert!(r.env.is_empty());
         assert_eq!(r.cwd.as_deref(), Some(&b"/tmp"[..]));
     }
+
+    /// A `Link` whose writes block once `block_after` bytes have been written until either a
+    /// write timeout is set via `set_timeout` (matching `VsockStream::write`) or the test's
+    /// cleanup flag is raised.
+    struct StallingWriteLink {
+        bytes: Vec<u8>,
+        pos: Mutex<usize>,
+        block_after: usize,
+        written: Mutex<usize>,
+        state: Mutex<(Option<Duration>, bool)>,
+        changed: Condvar,
+    }
+
+    impl Link for StallingWriteLink {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            let mut pos = self.pos.lock().unwrap();
+            if *pos == self.bytes.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.bytes.len() - *pos);
+            buf[..n].copy_from_slice(&self.bytes[*pos..*pos + n]);
+            *pos += n;
+            Ok(n)
+        }
+
+        fn write(&self, buf: &[u8]) -> io::Result<usize> {
+            let mut written = self.written.lock().unwrap();
+            if *written < self.block_after {
+                *written += buf.len();
+                return Ok(buf.len());
+            }
+            drop(written);
+            let mut st = self.state.lock().unwrap();
+            loop {
+                if st.1 {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                if let Some(t) = st.0 {
+                    let (guard, res) = self.changed.wait_timeout(st, t).unwrap();
+                    st = guard;
+                    if res.timed_out() {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                } else {
+                    st = self.changed.wait(st).unwrap();
+                }
+            }
+        }
+
+        fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.state.lock().unwrap().0 = timeout;
+            self.changed.notify_all();
+            Ok(())
+        }
+    }
+
+    struct StallingDial {
+        first: Mutex<Option<Box<dyn Link>>>,
+        second: Mutex<Option<Arc<StallingWriteLink>>>,
+    }
+
+    struct ArcLink(Arc<StallingWriteLink>);
+
+    impl Link for ArcLink {
+        fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+        fn write(&self, buf: &[u8]) -> io::Result<usize> {
+            self.0.write(buf)
+        }
+        fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+            self.0.set_timeout(timeout)
+        }
+    }
+
+    impl Dial for StallingDial {
+        fn dial(&self, _: u32, _: Duration) -> io::Result<Box<dyn Link>> {
+            if let Some(first) = self.first.lock().unwrap().take() {
+                return Ok(first);
+            }
+            let Some(second) = self.second.lock().unwrap().take() else {
+                return Err(io::ErrorKind::NotConnected.into());
+            };
+            Ok(Box::new(ArcLink(second)))
+        }
+    }
+
+    #[test]
+    #[ignore = "board 15122: Process::drop deadlocks waiting for stalled Replay before setting release timeout"]
+    fn dropping_process_during_stalled_replay_does_not_deadlock() {
+        let conn0 = FakeLink {
+            bytes: says(&[Frame::Started { pid: 7 }]),
+            pos: Mutex::new(0),
+            then: Some(reset),
+            writable: None,
+            written: Arc::new(Mutex::new(Vec::new())),
+            gate: None,
+            was_read: Condvar::new(),
+        };
+        // Connection 1 accepts preamble (8 bytes) + Attach frame (29 bytes), then blocks on
+        // the replayed Stdin frame until a timeout is set (just as VsockStream blocks on 0 credit).
+        let conn1 = Arc::new(StallingWriteLink {
+            bytes: says(&[Frame::Attached { stdin: 0, signals: 0 }, Frame::Stdout(b"hi".to_vec())]),
+            pos: Mutex::new(0),
+            block_after: 8 + Frame::Attach { id: 0, stdout: 0, stderr: 0 }.encode().len(),
+            written: Mutex::new(0),
+            state: Mutex::new((None, false)),
+            changed: Condvar::new(),
+        });
+        let dial = Arc::new(StallingDial {
+            first: Mutex::new(Some(Box::new(conn0))),
+            second: Mutex::new(Some(conn1.clone())),
+        });
+        let a = Agent::with_dial(dial);
+        let p = a.spawn(&Command::new("cat")).unwrap();
+        p.write_stdin(b"hello").unwrap();
+        // Triggers reconnect (conn0 resets), starts Replay on conn1, and returns Stdout("hi")
+        // while the replay thread is blocked writing Stdin("hello") on conn1.
+        assert_eq!(p.next_event().unwrap(), Some(Event::Stdout(b"hi".to_vec())));
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let dropper = std::thread::spawn(move || {
+            drop(p);
+            let _ = done_tx.send(());
+        });
+        let dropped_in_time = done_rx.recv_timeout(Duration::from_millis(1500)).is_ok();
+        if !dropped_in_time {
+            // Unblock so the test process exits cleanly before failing.
+            conn1.state.lock().unwrap().1 = true;
+            conn1.changed.notify_all();
+            let _ = dropper.join();
+        }
+        assert!(
+            dropped_in_time,
+            "Process::drop deadlocked waiting for stalled Replay before setting release timeout"
+        );
+    }
 }
