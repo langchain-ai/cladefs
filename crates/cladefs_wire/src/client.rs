@@ -50,6 +50,10 @@ pub struct CellClient {
     memories: Vec<(cladefs_core::pages::ArenaId, OwnedFd)>,
     /// The thread serving the guest's faults on the window, once it is created.
     faults: Mutex<Option<FaultThread>>,
+    /// cladefs: worker thread serving daemon-forwarded `Told::MakePrivate` operations for the
+    /// window off the receiving thread so `stage.make_private` can await `FAULT` replies without
+    /// deadlocking (board 15014).
+    make_private_thread: Mutex<Option<cladefs_core::thread::Thread<()>>>,
     /// cladefs: what resolves the window's faults through the daemon, once the window is created,
     /// which a `PRIVATE` reads its pages in with too ([`CellClient::make_private`], doc-26).
     window_faults: std::sync::OnceLock<Arc<DaemonFaults>>,
@@ -162,6 +166,7 @@ impl CellClient {
         let transfer = LazyTransfer::new();
         let copying = std::sync::atomic::AtomicBool::new(false);
         let (faults, window_faults) = (Mutex::new(None), std::sync::OnceLock::new());
+        let make_private_thread = Mutex::new(None);
         Ok(Self {
             client,
             cell,
@@ -169,6 +174,7 @@ impl CellClient {
             ephemeral,
             memories,
             faults,
+            make_private_thread,
             window_faults,
             transfer,
             copying,
@@ -182,6 +188,16 @@ impl CellClient {
     /// Once: a second would be called never, and panics.
     pub fn on_capacity(&self, changed: impl Fn(u64, bool) + Send + Sync + 'static) {
         assert!(self.client.capacity.set(Box::new(changed)).is_ok(), "on_capacity is called once");
+    }
+
+    /// cladefs: calls `answered` when the daemon reports that the guest answered a shrink ask on
+    /// its stream ([`Told::Resized`], board 15014): clears the pending ask and updates the
+    /// configured capacity without raising a configuration interrupt. Once.
+    pub fn on_resized(&self, answered: impl Fn(u64, bool) + Send + Sync + 'static) {
+        assert!(
+            self.client.resized_told.set(Box::new(answered)).is_ok(),
+            "on_resized is called once"
+        );
     }
 
     /// Answers the daemon's asking the guest to shrink to `capacity` bytes: whether it took it.
@@ -238,13 +254,14 @@ impl CellClient {
     pub fn guest_stream(
         &self,
         ordered_only: bool,
+        frozen: bool,
         token: [u8; STREAM_TOKEN_LEN],
         window: Option<&str>,
         disk: bool,
         listener: BorrowedFd<'_>,
     ) -> Result<()> {
         let listener = crate::codec::Area(listener);
-        let request = Request::GuestStream { ordered_only, token, window, disk, listener };
+        let request = Request::GuestStream { ordered_only, frozen, token, window, disk, listener };
         let reply = self.client.request_blocking(&request)?;
         match reply.fds.is_empty() {
             true => Ok(()),
@@ -474,13 +491,23 @@ impl CellClient {
     /// or quiesces and checkpoints a host-local ephemeral cell at its latest commit (`EBUSY` while
     /// an extent is open or the window holds private pages).
     pub fn snapshot_cell(&self) -> Result<CellSnapshot> {
+        self.snapshot_cell_with(false)
+    }
+
+    /// [`CellClient::snapshot_cell`], also requiring the guest's filesystem to be frozen on the
+    /// connection's stream (`FORK_FROZEN`, returning `EPERM` when unfrozen, board 15014).
+    pub fn snapshot_cell_frozen(&self) -> Result<CellSnapshot> {
+        self.snapshot_cell_with(true)
+    }
+
+    fn snapshot_cell_with(&self, require_frozen: bool) -> Result<CellSnapshot> {
         // cladefs: not while its window holds private pages, whose bytes no extent holds: a VM
         // restored from the snapshot would read their sources' old bytes (TASK-203). This process
         // alone knows of them (doc-26).
         if self.private_pages() > 0 {
             return Err(Errno::EBUSY);
         }
-        let reply = self.client.request_blocking(&Request::Version)?;
+        let reply = self.client.request_blocking(&Request::Version { require_frozen })?;
         let Forked { version, tenant, committed, ephemeral } =
             Forked::decode(&reply.header).map_err(|_| Errno::EIO)?;
         if ephemeral {
@@ -525,9 +552,23 @@ impl CellClient {
     /// used when snapshotting or releasing a paused VM's cell for live migration without making a
     /// version.
     pub fn window_mappings_quiescent(&self) -> Result<Vec<WindowMapping>> {
-        let payload = self.client.request_blocking(&Request::Mappings { quiescent: true })?.payload;
-        // A reply the daemon malformed.
-        crate::codec::mappings(&payload).map_err(|_| Errno::EIO)
+        Ok(self.window_mappings_quiescent_with_frozen()?.0)
+    }
+
+    /// [`CellClient::window_mappings_quiescent`], also returning whether the guest's filesystem is
+    /// frozen on the connection's stream (`MAPPINGS_FROZEN`, board 15014).
+    pub fn window_mappings_quiescent_with_frozen(&self) -> Result<(Vec<WindowMapping>, bool)> {
+        let reply = self.client.request_blocking(&Request::Mappings { quiescent: true })?;
+        let frozen = reply.header.flags & MAPPINGS_FROZEN != 0;
+        let mappings = crate::codec::mappings(&reply.payload).map_err(|_| Errno::EIO)?;
+        Ok((mappings, frozen))
+    }
+
+    /// Whether the guest's filesystem is frozen on the connection's stream (`MAPPINGS_FROZEN`,
+    /// board 15014).
+    pub fn stream_frozen(&self) -> Result<bool> {
+        let reply = self.client.request_blocking(&Request::Mappings { quiescent: false })?;
+        Ok(reply.header.flags & MAPPINGS_FROZEN != 0)
     }
 
     /// cladefs: maps `mappings`, each at its offset in the window, its extent's bytes or zeros, in
@@ -799,7 +840,48 @@ impl CellClient {
         self.copying.store(true, Ordering::Release);
         let faults_of = Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped });
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        *faults = Some(stage.serve(faults_of)?);
+        let fault_thread = stage.serve(faults_of.clone())?;
+        self.start_window_worker(stage, faults_of)?;
+        *faults = Some(fault_thread);
+        Ok(())
+    }
+
+    /// Spawns the dedicated worker that runs `stage.make_private` and `stage.prefault` for
+    /// daemon-forwarded [`Told::MakePrivate`] and [`Told::Prefault`] operations off the receiving
+    /// thread (board 15014).
+    fn start_window_worker(
+        &self,
+        stage: Arc<WindowStage>,
+        faults: Arc<DaemonFaults>,
+    ) -> Result<(), Error> {
+        let (tx, rx) = std::sync::mpsc::channel::<WindowWork>();
+        let client = self.client.clone();
+        let thread = cladefs_core::thread::spawn("cladefs window_work", move || {
+            while let Ok(work) = rx.recv() {
+                match work {
+                    WindowWork::MakePrivate { id, offset, len } => {
+                        let start = std::time::Instant::now();
+                        let status = blocking(stage.make_private(faults.as_ref(), offset, len));
+                        client.stage_counts.private_request_since(start);
+                        let (header, payload) = Made::PrivateAck { id, status }.encode();
+                        if let Err(err) = client.sender.send(header, &payload, &[]) {
+                            if !client.closing.load(Ordering::Acquire) && !client.lost.happened() {
+                                log::error!(
+                                    "acknowledging make_private to the extent daemon: {err}"
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    WindowWork::Prefault { offset, len } => {
+                        stage.prefault(offset, len);
+                    }
+                }
+            }
+        })
+        .map_err(Error::new)?;
+        *self.client.window_work.lock().unwrap() = Some(tx);
+        *self.make_private_thread.lock().unwrap() = Some(thread);
         Ok(())
     }
 }
@@ -880,11 +962,13 @@ impl CellClient {
         let faults_of =
             Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        *faults = Some(match &*stage {
-            WindowStage::Window(window) => window.serve(faults_of)?,
+        let fault_thread = match &*stage {
+            WindowStage::Window(window) => window.serve(faults_of.clone())?,
             // Its faults are the VMM's to serve, every page there before the guest runs.
             WindowStage::Ram(_) => FaultThread,
-        });
+        };
+        self.start_window_worker(stage, faults_of)?;
+        *faults = Some(fault_thread);
         Ok(())
     }
 }
@@ -903,6 +987,9 @@ impl Drop for CellClient {
         // cladefs: what the window's changes cost, all of it, which the daemon counts (TASK-91.16).
         self.client.tell_stage_counts();
         self.client.close();
+        if let Some(thread) = self.make_private_thread.get_mut().unwrap().take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1149,6 +1236,13 @@ struct CapacityState {
     pending_shrink: Option<u64>,
 }
 
+/// Daemon-forwarded window operations run off the receiving thread (`Client::window_work`,
+/// board 15014).
+enum WindowWork {
+    MakePrivate { id: u64, offset: u64, len: u64 },
+    Prefault { offset: u64, len: u64 },
+}
+
 /// The connection, its requests waiting for replies, and the window's second stage, which the
 /// thread receiving from the daemon makes its changes to.
 struct Client {
@@ -1171,8 +1265,15 @@ struct Client {
     /// What the daemon's changes of the cell's capacity go to
     /// ([`CellClient::on_capacity`]).
     capacity: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
+    /// cladefs: what the daemon's notices of a stream `RESIZED` answer go to
+    /// ([`CellClient::on_resized`], board 15014).
+    resized_told: OnceLock<Box<dyn Fn(u64, bool) + Send + Sync>>,
     /// cladefs: what the daemon's asks for stats go to ([`CellClient::on_stats_asked`]).
     stats_asked: OnceLock<Box<dyn Fn(u64) -> bool + Send + Sync>>,
+    /// cladefs: where daemon-forwarded [`Told::MakePrivate`] and [`Told::Prefault`] operations
+    /// are sent so the receiving thread never blocks awaiting `FAULT` replies or hypervisor
+    /// prefaults (board 15014).
+    window_work: Mutex<Option<std::sync::mpsc::Sender<WindowWork>>>,
     /// Whether the VM process is closing the connection itself ([`Client::close`]).
     closing: std::sync::atomic::AtomicBool,
     /// Whether the daemon went, closing the connection, and what is told of it
@@ -1193,7 +1294,9 @@ impl Client {
             telling: Mutex::new(()),
             capacity_state: Mutex::new(CapacityState::default()),
             capacity: OnceLock::new(),
+            resized_told: OnceLock::new(),
             stats_asked: OnceLock::new(),
+            window_work: Mutex::new(None),
             closing: Default::default(),
             lost: Occurrence::new(),
         });
@@ -1208,6 +1311,7 @@ impl Client {
     /// Closes the connection itself: its end is no daemon's going.
     fn close(&self) {
         self.closing.store(true, Ordering::Release);
+        self.window_work.lock().unwrap().take();
         self.sender.shutdown();
     }
 
@@ -1397,10 +1501,64 @@ impl Client {
                     }
                     continue;
                 }
-                // cladefs: no guest asked, it answers with none (TASK-111.4).
+                // cladefs: flush the VMM's stage/private counts before raising the guest interrupt
+                // (whose answer now comes directly on the guest stream) or answering with no guest
+                // (TASK-111.4, board 15014, hotbed review 247).
                 Ok(Told::Stats { ask }) => {
+                    if let Err(err) = self.tell_counts() {
+                        log::warn!("telling the extent daemon the window's counts: {err}");
+                    }
                     if !self.stats_asked.get().is_some_and(|asked| asked(ask)) {
-                        drop(self.answer_stats(ask, None));
+                        drop(self.request(&Request::Stats { ask, guest: None }));
+                    }
+                    continue;
+                }
+                // cladefs: the guest answered a shrink ask on its stream (board 15014): clear the
+                // pending ask in VMM config space and acknowledge synchronously before the daemon
+                // replies on the guest stream (hotbed review 247).
+                Ok(Told::Resized { id, capacity, took }) => {
+                    if capacity != 0 {
+                        {
+                            let mut state = self.capacity_state.lock().unwrap();
+                            if state.pending_shrink == Some(capacity) {
+                                state.pending_shrink = None;
+                                if took {
+                                    state.current = Some(capacity);
+                                }
+                            }
+                        }
+                        if let Some(answered) = self.resized_told.get() {
+                            answered(capacity, took);
+                        }
+                    }
+                    let (header, payload) = Made::ResizedAck { id }.encode();
+                    if let Err(err) = self.sender.send(header, &payload, &[]) {
+                        log::error!("acknowledging resized to the extent daemon: {err}");
+                        break;
+                    }
+                    continue;
+                }
+                // cladefs: guest stream `PRIVATE` forwarded to the VM process's second stage
+                // (board 15014).
+                Ok(Told::MakePrivate { id, offset, len }) => {
+                    let sent = self.window_work.lock().unwrap().as_ref().is_some_and(|tx| {
+                        tx.send(WindowWork::MakePrivate { id, offset, len }).is_ok()
+                    });
+                    if !sent {
+                        let (header, payload) =
+                            Made::PrivateAck { id, status: Err(Errno::EINVAL) }.encode();
+                        if let Err(err) = self.sender.send(header, &payload, &[]) {
+                            log::error!("refusing make_private to the extent daemon: {err}");
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                // cladefs: guest stream `MAP_PREFAULT` hint forwarded to install and
+                // hypervisor-prefault the window's pages (board 15014, hotbed review 247).
+                Ok(Told::Prefault { offset, len }) => {
+                    if let Some(tx) = self.window_work.lock().unwrap().as_ref() {
+                        let _ = tx.send(WindowWork::Prefault { offset, len });
                     }
                     continue;
                 }
@@ -1460,6 +1618,7 @@ impl Client {
             self.lost.happen();
         }
         // The requests waiting fail, as do those made from now on.
+        self.window_work.lock().unwrap().take();
         self.waiting.lock().unwrap().take();
         self.room.notify_all();
         // cladefs: and a send under way, waiting for room in the socket, fails too: its end shut

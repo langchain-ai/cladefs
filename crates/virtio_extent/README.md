@@ -15,22 +15,13 @@ adapter) and libmachine (`crates/libmachine`, board 13067).
   validation and the features it makes.
 - **The device** (`Device`, Linux and macOS): opens its cell in cladefs's extent daemon (at its
   configuration's socket, `Device::new`, or over a connection the VMM made, `Device::connected`:
-  libmachine's, in memory, to the daemon of its own process, libcladefs, board 13553), builds and
-  reads
-  its configuration space, hears the daemon's notices (capacity, asks for
-  the guest's stats) and has the VMM raise a configuration change interrupt for them, makes and
-  creates the DAX window (on macOS the VMM maps its pages into the guest as cladefs's stage says,
+  libmachine's, in memory, to the daemon of its own process, libcladefs, board 13553), binds the
+  vsock stream listener through which the daemon serves every guest request (board 15014), builds
+  and reads its configuration space, hears the daemon's notices (capacity, asks for the guest's
+  stats) and has the VMM raise a configuration change interrupt for them, makes and creates the DAX
+  window (on macOS the VMM maps its pages into the guest as cladefs's stage says,
   `cladefs::HvfSecondStage`, and hands it the guest's faults through `window_fault`, board
   13069), and takes snapshots of the store and restores from them.
-- **Requests** (`Buffers`, `handle`, `Requests`, `Workers`): a request's buffers, built from its
-  descriptors' guest memory in their order, served over any `Backend` (cladefs's
-  `CellClient` on Linux, a fake in tests), what doc-4 calls out of range refused first,
-  `EINVAL`, within the device's `protocol::Bounds` (TASK-470); `Requests` serves a queue's on the
-  threads receiving the daemon's replies, counting those in flight and what each type took;
-  `Workers`, a thread each queue, take them off the VMM's `RequestQueue`s as the driver notifies
-  them, waiting on each queue's event, an eventfd or a pipe's read end (macOS has no eventfd),
-  with epoll on Linux (the calls Firecracker's VMM seccomp filter allows) and poll(2) elsewhere,
-  so they build and run on Linux and macOS.
 - **vCPUs** (`vcpu`, Linux; `kvm`, x86-64 Linux): a vCPU's retries of a guest's accesses that fail
   as cladefs changes the window's memory, and what it tells of one that keeps failing
   (`FailingAccesses`); KVM's `KVM_PRE_FAULT_MEMORY` on a vCPU descriptor the VMM made
@@ -39,38 +30,24 @@ adapter) and libmachine (`crates/libmachine`, board 13067).
   freeze, version and fork protocol (`Device::take_snapshot`, `Device::restore`).
 
 Nothing in its public API is Firecracker's, and nothing KVM's but `vcpu`'s and `kvm`'s, which
-every VMM on KVM needs alike; it depends on no VMM's crates, nor on vm-memory: guest memory
-reaches it as host addresses and lengths.
+every VMM on KVM needs alike; it depends on no VMM's crates, nor on vm-memory.
 
 ## What a VMM's adapter does
 
-Its transport and queues:
+Its transport:
 
 - Offers the device as a virtio-PCI device of type `0x4658` (MMIO can't describe the window),
-  with a request queue of `QUEUE_SIZE` per vCPU, each with an MSI-X vector of its own, and
-  features `VIRTIO_F_VERSION_1`, its own transport's (`VIRTIO_RING_F_EVENT_IDX` if its queues
-  suppress notifications) and `Device::features`. A driver must take every one offered:
+  with **zero request queues** (one MSI-X vector for configuration-change interrupts) and features
+  `VIRTIO_F_VERSION_1` and `Device::features`. Every request travels over the device's vsock
+  stream directly to `cladefsd` (board 15014). A driver must take every feature offered:
   `check_acked` refuses its activation otherwise.
 - Reads the configuration space with `Device::read_config`; ignores the driver's writes to it.
-- As the driver activates the device: checks the features, sets up the queues the driver made
-  ready, calls `Device::activate` with a `ConfigInterrupt` that raises the transport's
-  configuration change interrupt, then `Device::start_workers` with each ready queue: a
-  `RequestQueue` of its transport's, the event the driver notifies it through (an eventfd, or a
-  pipe's read end), and a
-  `QueueInterrupt` (its MSI-X vector).
-- Its `RequestQueue` pops the chains the driver made available (re-enabling notifications, with
-  event idx, before it finds none) and turns each into `Buffers` (`push_readable` and
-  `push_writable`, in descriptor order, marking writable guest memory dirty if it tracks it); and
-  returns a request to the used ring, saying whether the driver is to be interrupted. The crate's
-  workers, a thread each queue, take the requests and serve them, several at once, each returned on
-  the thread receiving the daemon's reply.
-- To pause for a snapshot: `Workers::stop`, which waits for the requests in flight and gives the
-  queues back as they were left, for the VMM to save; `Device::start_workers` again as the VM
-  resumes.
-- On a reset: `Workers::stop`, then `Device::reset`.
-- Sets `cladefs::thread`'s spawner, which starts the workers, the daemon's client threads and those
-  serving the window's faults, if they are to run confined (Firecracker's start under its VMM
-  thread's seccomp filter); and does the activation and the reset on such a thread, not a vCPU's.
+- As the driver activates the device: checks the features and calls `Device::activate` with a
+  `ConfigInterrupt` that raises the transport's configuration change interrupt.
+- On a reset: calls `Device::reset`.
+- Sets `cladefs::thread`'s spawner, which starts the daemon's client threads and those serving the
+  window's faults, if they are to run confined (Firecracker's start under its VMM thread's seccomp
+  filter); and does the activation and the reset on such a thread, not a vCPU's.
 
 The DAX window:
 
@@ -100,13 +77,12 @@ Its vCPUs:
 Snapshots:
 
 - To snapshot, with the VM paused and the guest's filesystem frozen: `Device::take_snapshot`,
-  whose callback stops the workers once their requests are served; then saves
-  `VIRTIO_EXTENT_VERSION`, its transport's state and `Device::state` in its own format.
+  then saves `VIRTIO_EXTENT_VERSION`, its transport's state and `Device::state` in its own format.
 - To restore: refuses a snapshot whose version `check_version` refuses, restores its transport's
   state, and makes the device with `Device::restore`, whose window is where the snapshot had it.
 
 ## Tests
 
-`cargo nextest run -p virtio_extent`: the protocol, configuration, notices and request handling
-over a fake cell in fake guest memory, and the workers on pipe events, everywhere; on Linux, `tests/daemon.rs` serves requests
-from a daemon of the test's, and makes, activates, snapshots and restores devices over one.
+`cargo nextest run -p virtio_extent`: the protocol, configuration and notices everywhere; on Linux,
+`tests/daemon.rs` serves requests over the stream from a daemon of the test's, and makes,
+activates, snapshots and restores devices over one.

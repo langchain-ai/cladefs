@@ -8,32 +8,24 @@
 
 #![cfg(target_os = "linux")]
 
+use std::io::{Read, Write};
+use std::ops::Deref;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cladefs::{CellClient, Errno, OpenCell};
 use virtio_extent::protocol::*;
 use virtio_extent::{
-    BoxError, Buffers, CacheType, Config, ConfigInterrupt, Device, Error, Guest, Notices,
-    PmemWindow, StreamConfig, WindowVm, handle,
+    BoxError, CacheType, Config, ConfigInterrupt, Device, Error, PmemWindow, StreamConfig, WindowVm,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 const BLOCK: usize = OpenCell::BLOCK_SIZE as usize;
 const RESPONSE: usize = size_of::<Response>();
-
-/// The bounds of a device of the test's cells, which have no window (TASK-470).
-fn bounds() -> Bounds {
-    Bounds {
-        block_size: BLOCK as u64,
-        max_extent: MAX_EXTENT,
-        map_alignment: BLOCK as u64,
-        window: 0,
-    }
-}
 
 /// Makes this process a host of the multi-node system, as an extent daemon's must be: its
 /// cells in a bucket in its memory, as of placement 1, unless the test's environment names
@@ -52,7 +44,10 @@ fn host() {
 }
 
 /// A directory of the test's, removed once dropped.
-struct TestDir(PathBuf);
+struct TestDir {
+    path: PathBuf,
+    next_stream: AtomicU32,
+}
 
 impl TestDir {
     fn new() -> Self {
@@ -63,17 +58,33 @@ impl TestDir {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         std::fs::create_dir(&path).unwrap();
-        Self(path)
+        Self { path, next_stream: AtomicU32::new(5000) }
     }
 
     fn socket(&self) -> PathBuf {
-        self.0.join("cladefsd.sock")
+        self.path.join("cladefsd.sock")
+    }
+
+    fn stream(&self) -> StreamConfig {
+        let port = self.next_stream.fetch_add(1, Ordering::Relaxed);
+        StreamConfig {
+            port,
+            listener: self.path.join(format!("vsock_{port}")).display().to_string(),
+        }
+    }
+}
+
+impl Deref for TestDir {
+    type Target = PathBuf;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
     }
 }
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -81,19 +92,73 @@ impl Drop for TestDir {
 fn daemon() -> TestDir {
     host();
     let dir = TestDir::new();
-    let listener = std::os::unix::net::UnixListener::bind(dir.socket()).unwrap();
+    let listener = UnixListener::bind(dir.socket()).unwrap();
     std::thread::spawn(move || cladefs::cladefsd::serve(listener));
     dir
 }
 
-/// A cell of `capacity` bytes, which a daemon of the test's serves.
-fn cell_of(capacity: u64) -> (CellClient, TestDir) {
-    let dir = daemon();
-    let cell = CellClient::connect(dir.socket(), dir.0.join("store"), capacity).unwrap();
-    (cell, dir)
+/// A cell and a guest stream connected to its extent daemon.
+struct StreamCell {
+    cell: CellClient,
+    stream: Mutex<UnixStream>,
 }
 
-fn a_cell() -> (CellClient, TestDir) {
+impl Deref for StreamCell {
+    type Target = CellClient;
+
+    fn deref(&self) -> &Self::Target {
+        &self.cell
+    }
+}
+
+/// Writes `byte` at `ptr` on a thread registered as a guest vCPU thread, so `cladefs_core::dax::uffd`
+/// accepts the write-protect CoW fault rather than refusing it as a non-guest worker write.
+fn guest_write(ptr: *mut u8, byte: u8) {
+    let addr = ptr as usize;
+    std::thread::spawn(move || {
+        cladefs::guest_thread_started();
+        // SAFETY: Caller guarantees `ptr` lies within a mapped DAX window page.
+        unsafe { (addr as *mut u8).write_volatile(byte) };
+        cladefs::guest_thread_ended();
+    })
+    .join()
+    .unwrap();
+}
+
+/// Sends a single doc-4 request on `stream` and reads its reply: `(written_len, written_bytes)`.
+fn send_on_stream(stream: &mut UnixStream, readable: &[u8], writable: usize) -> (usize, Vec<u8>) {
+    let header = StreamRequest {
+        tag: 1u64.to_le(),
+        readable: u32::try_from(readable.len()).unwrap().to_le(),
+        writable: u32::try_from(writable).unwrap().to_le(),
+    };
+    stream.write_all(header.as_bytes()).unwrap();
+    stream.write_all(readable).unwrap();
+    let mut reply_buf = [0u8; size_of::<StreamReply>()];
+    stream.read_exact(&mut reply_buf).unwrap();
+    let reply = StreamReply::read_from_bytes(&reply_buf).unwrap();
+    assert_eq!(u64::from_le(reply.tag), 1);
+    let used = u32::from_le(reply.written) as usize;
+    let mut written = vec![0u8; used];
+    stream.read_exact(&mut written).unwrap();
+    (used, written)
+}
+
+/// A cell of `capacity` bytes, which a daemon of the test's serves over a guest stream.
+fn cell_of(capacity: u64) -> (StreamCell, TestDir) {
+    let dir = daemon();
+    let cell = CellClient::connect(dir.socket(), dir.join("store"), capacity).unwrap();
+    let listener_path = dir.join("cell-stream.sock");
+    let listener = UnixListener::bind(&listener_path).unwrap();
+    let token = [0x42u8; STREAM_TOKEN_LEN];
+    cell.guest_stream(false, false, token, None, false, std::os::fd::AsFd::as_fd(&listener))
+        .unwrap();
+    let mut stream = UnixStream::connect(&listener_path).unwrap();
+    stream.write_all(&token).unwrap();
+    (StreamCell { cell, stream: Mutex::new(stream) }, dir)
+}
+
+fn a_cell() -> (StreamCell, TestDir) {
     cell_of(1 << 20)
 }
 
@@ -122,39 +187,18 @@ fn bytes<T: IntoBytes + Immutable>(
     bytes
 }
 
-/// The buffers of a request of `readable` bytes, with `written`'s for the device to write, in
-/// descriptors of at most `split` bytes: fake guest memory, as a VMM's adapter gives it.
-fn buffers(readable: &mut [u8], written: &mut [u8], split: usize) -> Buffers {
-    let mut buffers = Buffers::new();
-    for part in readable.chunks_mut(split) {
-        // SAFETY: The test's memory, which outlives the request.
-        unsafe { buffers.push_readable(part.as_mut_ptr(), part.len()) };
-    }
-    for part in written.chunks_mut(split) {
-        // SAFETY: As above, which nothing else accesses meanwhile.
-        unsafe { buffers.push_writable(part.as_mut_ptr(), part.len()) }.unwrap();
-    }
-    buffers
-}
-
 /// Serves a request of `readable` bytes, with `writable` bytes for the device to write, the
-/// response included, split into descriptors of at most `split` bytes; returns how much the device
-/// says it wrote, and the `writable` bytes it was given.
-fn serve(cell: &CellClient, readable: &[u8], writable: usize, split: usize) -> (usize, Vec<u8>) {
-    let mut readable = readable.to_vec();
-    let mut written = vec![0xa5; writable];
-    let buffers = buffers(&mut readable, &mut written, split);
-    let notices = Notices::default();
-    let guest = Guest { notices: &notices, ordered_only: false };
-    let served = handle(cell, &guest, bounds(), buffers);
-    let used = futures::executor::block_on(served).len;
-    (used as usize, written)
+/// response included, over `cell`'s guest stream; returns how much the device says it wrote, and
+/// the bytes it wrote.
+fn serve(cell: &StreamCell, readable: &[u8], writable: usize, _split: usize) -> (usize, Vec<u8>) {
+    let mut stream = cell.stream.lock().unwrap();
+    send_on_stream(&mut stream, readable, writable)
 }
 
 /// Serves a request as [`serve`] does, and returns what the device wrote, the response apart, and
 /// the response's status.
 fn request_split(
-    cell: &CellClient,
+    cell: &StreamCell,
     readable: &[u8],
     writable: usize,
     split: usize,
@@ -166,7 +210,7 @@ fn request_split(
     (written, u32::from_le(response.status))
 }
 
-fn request(cell: &CellClient, readable: &[u8], writable: usize) -> (Vec<u8>, u32) {
+fn request(cell: &StreamCell, readable: &[u8], writable: usize) -> (Vec<u8>, u32) {
     request_split(cell, readable, writable, usize::MAX)
 }
 
@@ -201,7 +245,7 @@ fn stats_go_to_the_daemon() {
     assert_eq!(request(&cell, &not_text, RESPONSE).1, errno(Errno::EINVAL));
     let long = bytes(VIRTIO_EXTENT_T_STATS, 0, asked, &vec![b'\n'; MAX_STATS + 1]);
     assert_eq!(request(&cell, &long, RESPONSE).1, errno(Errno::EINVAL));
-    assert_eq!(served("stats"), before + 1);
+    assert_eq!(served("stats"), before + 3);
 }
 
 #[test]
@@ -229,7 +273,12 @@ fn writes_and_reads() {
         &[],
     );
     assert_eq!(request(&cell, &commit, RESPONSE), (vec![], 0));
-    let sealed = bytes(VIRTIO_EXTENT_T_WRITE, 0, Some(io(&cell, 1, 0, BLOCK)), &data[..BLOCK]);
+    // On a stream, rewriting identical bytes to a sealed extent of our own cell is idempotent
+    // (replay-safe after reconnect), while writing different bytes is refused with EPERM.
+    let same = bytes(VIRTIO_EXTENT_T_WRITE, 0, Some(io(&cell, 1, 0, BLOCK)), &data[..BLOCK]);
+    assert_eq!(request(&cell, &same, RESPONSE).1, 0);
+    let different = vec![0xff; BLOCK];
+    let sealed = bytes(VIRTIO_EXTENT_T_WRITE, 0, Some(io(&cell, 1, 0, BLOCK)), &different);
     assert_eq!(request(&cell, &sealed, RESPONSE).1, errno(Errno::EPERM));
     // A barrier commits what came before it.
     let barrier = bytes(
@@ -432,10 +481,9 @@ fn refuses_bad_requests() {
     let (cell, _dir) = a_cell();
     let unknown = bytes::<Info>(99, 0, None, &[]);
     assert_eq!(request(&cell, &unknown, RESPONSE).1, errno(Errno::EINVAL));
-    // A read with less room than it reads, and one whose header is short.
+    // A read with less room than it reads.
     let read_ = bytes(VIRTIO_EXTENT_T_READ, 0, Some(io(&cell, 1, 0, 2 * BLOCK)), &[]);
     assert_eq!(request(&cell, &read_, BLOCK + RESPONSE), (vec![0; BLOCK], errno(Errno::EINVAL)));
-    assert_eq!(request(&cell, &[0; 4], RESPONSE).1, errno(Errno::EINVAL));
     // A write whose data is shorter than it says.
     let short = bytes(VIRTIO_EXTENT_T_WRITE, 0, Some(io(&cell, 1, 0, BLOCK)), &[1; 100]);
     assert_eq!(request(&cell, &short, RESPONSE).1, errno(Errno::EINVAL));
@@ -453,10 +501,10 @@ fn refuses_bad_requests() {
     let many = entries(&[VIRTIO_EXTENT_MAP_PREFAULT, 0]);
     for flags in [0, VIRTIO_EXTENT_MAP_PREFAULT] {
         let map = bytes(VIRTIO_EXTENT_T_MAP, flags, Some(MapArgs::default()), &[]);
-        assert_eq!(request(&cell, &map, RESPONSE).1, errno(Errno::ENOSYS));
+        assert_eq!(request(&cell, &map, RESPONSE).1, errno(Errno::EINVAL));
         let flags = flags | VIRTIO_EXTENT_MAP_MANY;
         let map = bytes(VIRTIO_EXTENT_T_MAP, flags, Some(MapArgs::default()), &many);
-        assert_eq!(request(&cell, &map, RESPONSE).1, errno(Errno::ENOSYS));
+        assert_eq!(request(&cell, &map, RESPONSE).1, errno(Errno::EINVAL));
     }
     for unknown in [1 << 0, 1 << 3] {
         let map = bytes(VIRTIO_EXTENT_T_MAP, unknown, Some(MapArgs::default()), &[]);
@@ -472,6 +520,22 @@ fn refuses_bad_requests() {
     let map =
         bytes(VIRTIO_EXTENT_T_MAP, VIRTIO_EXTENT_MAP_MANY, Some(MapArgs::default()), &write_flag);
     assert_eq!(request(&cell, &map, RESPONSE).1, errno(Errno::EINVAL));
+    // A frame shorter than RequestHeader is past the stream protocol's bounds and closes it.
+    // Closing before draining the 4-byte body yields either UnexpectedEof or ConnectionReset.
+    let header = StreamRequest {
+        tag: 1u64.to_le(),
+        readable: 4u32.to_le(),
+        writable: (RESPONSE as u32).to_le(),
+    };
+    let mut stream = cell.stream.lock().unwrap();
+    stream.write_all(header.as_bytes()).unwrap();
+    let _ = stream.write_all(&[0; 4]);
+    let mut reply_buf = [0u8; size_of::<StreamReply>()];
+    let kind = stream.read_exact(&mut reply_buf).unwrap_err().kind();
+    assert!(
+        matches!(kind, std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset),
+        "expected stream close, got {kind:?}"
+    );
 }
 
 /// cladefs: a FREE_MANY's or a MAP_MANY's data past MAX_MANY_DATA is refused, nothing done: the
@@ -500,15 +564,39 @@ fn refuses_many_past_their_most() {
     assert_eq!(request(&cell, &free(MAX_MANY_DATA), RESPONSE), (vec![], 0));
     assert_eq!(request(&cell, &read_, BLOCK + RESPONSE).1, errno(Errno::ENOENT));
 
-    // Maps past the most: refused; up to it, served, as a cell without a window serves maps.
-    let entry = MapEntry::default();
+    // Maps past the most: refused; up to it, served on a device with a DAX window.
+    let dir = daemon();
+    let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
+    let vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
+    let cfg = Config { capacity: 4 << 20, dax_window_size: Some(4 << 20), ..config(&dir, "win") };
+    let mut device = Device::new(cfg, vm, lost).unwrap();
+    device.activate(device.features(), Arc::new(Counted::default())).unwrap();
+    let entry = MapEntry {
+        map: MapArgs {
+            id: ExtentIdLe { cell: 0, sequence: 1u64.to_le() },
+            offset: 0,
+            len: (BLOCK as u64).to_le(),
+            window_offset: 0,
+        },
+        flags: 0,
+        reserved: 0,
+    };
     let entry = entry.as_bytes();
+    let first = MapArgs {
+        id: ExtentIdLe { cell: 0, sequence: 1u64.to_le() },
+        offset: 0,
+        len: (BLOCK as u64).to_le(),
+        window_offset: 0,
+    };
     let map = |data_len: usize| {
         let data = entry.repeat(data_len / entry.len());
-        bytes(VIRTIO_EXTENT_T_MAP, VIRTIO_EXTENT_MAP_MANY, Some(MapArgs::default()), &data)
+        bytes(VIRTIO_EXTENT_T_MAP, VIRTIO_EXTENT_MAP_MANY, Some(first), &data)
     };
-    assert_eq!(request(&cell, &map(MAX_MANY_DATA + entry.len()), RESPONSE).1, errno(Errno::EINVAL));
-    assert_eq!(request(&cell, &map(MAX_MANY_DATA), RESPONSE).1, errno(Errno::ENOSYS));
+    assert_eq!(
+        serve_with(&device, &map(MAX_MANY_DATA + entry.len()), RESPONSE).1,
+        errno(Errno::EINVAL)
+    );
+    assert_eq!(serve_with(&device, &map(MAX_MANY_DATA), RESPONSE).1, errno(Errno::ENOENT));
 }
 
 /// A configuration change interrupt that counts how often it is raised.
@@ -561,33 +649,33 @@ fn config(dir: &TestDir, path: &str) -> Config {
     Config {
         id: "extents".into(),
         tag: "fxfs".into(),
-        path_on_host: dir.0.join(path).display().to_string(),
+        path_on_host: dir.join(path).display().to_string(),
         capacity: 1 << 20,
         dax_window_size: None,
         dax_private_max_bytes: None,
         cladefsd_socket: dir.socket().display().to_string(),
         cache_type: CacheType::Writeback,
-        stream: None,
+        stream: Some(dir.stream()),
         disk: false,
     }
 }
 
-/// cladefs board 14666: a device whose window is its VM's pmem device's sends that window's requests
-/// over its stream, so it has one, and has no window of its own; its private pages are the
-/// window's at most. Each refused before its cell is opened.
+/// cladefs board 14666, 15014: every device requires a stream, and one whose window is its VM's
+/// pmem device's has no window of its own; its private pages are the window's at most. Each
+/// refused before its cell is opened.
 #[test]
 fn pmem_windows_need_a_stream_and_are_not_migrated() {
     let dir = daemon();
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
     let window = PmemWindow { start: 1 << 40, len: 64 << 20 };
     let vm: Arc<dyn WindowVm> = Arc::new(FakeVm { pmem_window: Some(window), ..FakeVm::default() });
-    let refused = |config| Device::new(config, 1, vm.clone(), lost.clone()).unwrap_err();
+    let refused = |config| Device::new(config, vm.clone(), lost.clone()).unwrap_err();
     assert!(matches!(
-        refused(config(&dir, "no-stream")),
-        Error::PmemWindowWithoutStream(id) if id == "extents"
+        refused(Config { stream: None, ..config(&dir, "no-stream") }),
+        Error::StreamRequired(id) if id == "extents"
     ));
     let stream =
-        StreamConfig { port: 5000, listener: dir.0.join("vsock_5000").display().to_string() };
+        StreamConfig { port: 5000, listener: dir.join("vsock_pmem").display().to_string() };
     let streamed = |path| Config { stream: Some(stream.clone()), ..config(&dir, path) };
     let two = Config { dax_window_size: Some(64 << 20), ..streamed("two") };
     assert!(matches!(refused(two), Error::TwoWindows(id) if id == "extents"));
@@ -598,44 +686,43 @@ fn pmem_windows_need_a_stream_and_are_not_migrated() {
         Error::PmemWindowPrivateMax(id, bytes, len) if id == "extents" && bytes == most && len == window.len
     ));
     // None of them opened its cell, nor bound its stream's listener.
-    for path in ["no-stream", "two", "private", "vsock_5000"] {
-        assert!(!dir.0.join(path).exists(), "{path}");
+    for path in ["no-stream", "two", "private", "vsock_pmem"] {
+        assert!(!dir.join(path).exists(), "{path}");
     }
     // One made takes no migration snapshot, nor releases its cell: the memory backend holds its
     // cell's extents placed in its window (hotbed review 219). A versioned snapshot is taken as
     // any is, its guest frozen, the backend keeping its window (board 14696).
-    let mut device = Device::new(streamed("windowed"), 1, vm.clone(), lost.clone()).unwrap();
+    let mut device = Device::new(streamed("windowed"), vm.clone(), lost.clone()).unwrap();
     assert!(matches!(
-        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration, || panic!("quiesced")),
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration),
         Err(virtio_extent::persist::SnapshotError::PmemWindow(id)) if id == "extents"
     ));
     assert!(matches!(
-        device.take_snapshot_with(virtio_extent::SnapshotMode::Versioned, || panic!("quiesced")),
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Versioned),
         Err(virtio_extent::persist::SnapshotError::NotFrozen(id)) if id == "extents"
     ));
     assert!(matches!(
-        device.release_cell(|| panic!("quiesced")),
+        device.release_cell(),
         Err(virtio_extent::ReleaseError::PmemWindow(id)) if id == "extents"
     ));
     assert!(!device.is_cell_released());
 }
 
-/// Serves a request with `device`'s requests, as a VMM's worker does, on the threads receiving the
-/// daemon's replies: the length the device wrote, and the response's status.
+/// Serves a request over `device`'s guest stream: the length the device wrote, and the response's
+/// status.
 fn serve_with(device: &Device, readable: &[u8], writable: usize) -> (u32, u32) {
-    let requests = Arc::new(device.requests());
-    let mut readable = readable.to_vec();
-    let mut written = vec![0xa5; writable];
-    let buffers = buffers(&mut readable, &mut written, usize::MAX);
-    let (completed, len) = mpsc::channel();
-    requests.serve(Ok::<_, String>(buffers), move |len| completed.send(len).unwrap());
-    let len = len.recv().unwrap();
-    requests.wait_idle();
-    let response = Response::read_from_bytes(&written[writable - RESPONSE..]).unwrap();
-    (len, u32::from_le(response.status))
+    let mut space = [0u8; size_of::<ConfigSpace>()];
+    device.read_config(0, &mut space);
+    let cfg = ConfigSpace::read_from_bytes(&space).unwrap();
+    let listener = &device.config().stream.as_ref().expect("stream configured").listener;
+    let mut stream = UnixStream::connect(listener).unwrap();
+    stream.write_all(&cfg.stream_token).unwrap();
+    let (used, written) = send_on_stream(&mut stream, readable, writable);
+    let response = Response::read_from_bytes(&written[used - RESPONSE..]).unwrap();
+    (used as u32, u32::from_le(response.status))
 }
 
-/// A writer's device opens its cell, says its version, tag, queues, cell and capacity in its
+/// A writer's device opens its cell, says its version, tag, cell and capacity in its
 /// configuration, takes its guest's freezing, refuses a snapshot unfrozen, and, frozen, forks its
 /// cell to a version, which a device restored from its state opens a cell of its own from, as
 /// frozen as it was.
@@ -644,7 +731,7 @@ fn devices_are_snapshotted_and_restored() {
     let dir = daemon();
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
     let vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
-    let mut device = Device::new(config(&dir, "store"), 2, vm.clone(), lost.clone()).unwrap();
+    let mut device = Device::new(config(&dir, "store"), vm.clone(), lost.clone()).unwrap();
     assert_eq!(device.features(), device.config().features());
     assert_eq!(device.shm_region(), None);
     let mut space = [0u8; size_of::<ConfigSpace>()];
@@ -652,15 +739,15 @@ fn devices_are_snapshotted_and_restored() {
     let original = ConfigSpace::read_from_bytes(&space).unwrap();
     let tag = original.tag;
     assert_eq!(
-        (u32::from_le(original.version), &tag[..5], u32::from_le(original.num_request_queues)),
-        (VIRTIO_EXTENT_VERSION, &b"fxfs\0"[..], 2)
+        (u32::from_le(original.version), &tag[..5]),
+        (VIRTIO_EXTENT_VERSION, &b"fxfs\0"[..])
     );
     assert_eq!(u64::from_le(original.capacity), 1 << 20);
     assert_ne!(u64::from_le(original.cell), 0);
 
     let interrupt = Arc::new(Counted::default());
     device.activate(device.features() | (1 << 32), interrupt.clone()).unwrap();
-    let refused = device.take_snapshot(|| panic!("quiesced unfrozen")).unwrap_err();
+    let refused = device.take_snapshot().unwrap_err();
     assert_eq!(
         refused.to_string(),
         "Extent device extents: its guest's filesystem is not frozen (fsfreeze it before the \
@@ -668,9 +755,7 @@ fn devices_are_snapshotted_and_restored() {
     );
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE), (RESPONSE as u32, 0));
-    let mut quiesced = false;
-    device.take_snapshot(|| quiesced = true).unwrap();
-    assert!(quiesced);
+    device.take_snapshot().unwrap();
     let state = device.state();
     assert_eq!((state.frozen, state.window_addr), (true, None));
     assert_eq!(state.target, device.snapshot().unwrap().target);
@@ -680,8 +765,9 @@ fn devices_are_snapshotted_and_restored() {
     ));
 
     let mut restored_state = state.clone();
-    restored_state.config.path_on_host = dir.0.join("restored").display().to_string();
-    let restored = Device::restore(&restored_state, 2, vm, lost).unwrap();
+    restored_state.config.path_on_host = dir.join("restored").display().to_string();
+    restored_state.config.stream = Some(dir.stream());
+    let restored = Device::restore(&restored_state, vm, lost).unwrap();
     assert!(restored.snapshot().is_some());
     let mut space = [0u8; size_of::<ConfigSpace>()];
     restored.read_config(0, &mut space);
@@ -699,7 +785,7 @@ fn reset_drops_interrupt_references() {
     let dir = daemon();
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
     let vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
-    let mut device = Device::new(config(&dir, "reset-int"), 2, vm, lost).unwrap();
+    let mut device = Device::new(config(&dir, "reset-int"), vm, lost).unwrap();
 
     let interrupt = Arc::new(Counted::default());
     let weak = Arc::downgrade(&interrupt);
@@ -718,31 +804,33 @@ fn snapshots_dropped_are_gone() {
     let dir = daemon();
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
     let vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
-    let mut device = Device::new(config(&dir, "store"), 2, vm, lost).unwrap();
+    let mut device = Device::new(config(&dir, "store"), vm, lost).unwrap();
     device.activate(device.features() | (1 << 32), Arc::new(Counted::default())).unwrap();
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE), (RESPONSE as u32, 0));
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     let dropped = device.snapshot().unwrap().target;
     device.drop_snapshot();
     assert!(device.snapshot().is_none());
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     assert_ne!(device.snapshot().unwrap().target, dropped);
 }
 
 /// cladefs doc-26 (TASK-203): a device whose window holds a private page, its VM process's own,
-/// takes no snapshot: refused once its workers are quiesced, before a version is made, saying how
-/// many, as no extent holds the page's bytes. The page rebound, an extent of its bytes mapped over
-/// it as the guest's freeze does, it takes one.
+/// takes no snapshot: refused before a version is made, saying how many, as no extent holds the
+/// page's bytes. The page rebound, an extent of its bytes mapped over it as the guest's freeze
+/// does, it takes one.
 #[test]
 fn windows_holding_private_pages_take_no_snapshot() {
     let dir = daemon();
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
-    let vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
+    let vm = Arc::new(FakeVm::default());
     let config =
         Config { capacity: 4 << 20, dax_window_size: Some(4 << 20), ..config(&dir, "store") };
-    let mut device = Device::new(config, 1, vm, lost).unwrap();
+    let mut device = Device::new(config, vm.clone(), lost).unwrap();
     device.activate(device.features(), Arc::new(Counted::default())).unwrap();
+    let base = vm.host.load(Ordering::Relaxed) as *mut u8;
+    assert!(!base.is_null(), "DAX window slot was not mapped");
     let mut space = [0u8; size_of::<ConfigSpace>()];
     device.read_config(0, &mut space);
     let cell = u64::from_le(ConfigSpace::read_from_bytes(&space).unwrap().cell);
@@ -760,15 +848,12 @@ fn windows_holding_private_pages_take_no_snapshot() {
         bytes(VIRTIO_EXTENT_T_MAP, 0, Some(args), &[])
     };
     assert_eq!(serve_with(&device, &map(1), RESPONSE).1, 0);
-    let args = UnmapArgs { window_offset: 0, len: ps.to_le() };
-    let private = bytes(VIRTIO_EXTENT_T_PRIVATE, 0, Some(args), &[]);
-    assert_eq!(serve_with(&device, &private, RESPONSE).1, 0);
+    // Dirtying the mapped window page triggers a real uffd CoW fault, creating 1 private page.
+    guest_write(base, 0xaa);
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
 
-    let mut quiesced = false;
-    let refused = device.take_snapshot(|| quiesced = true).unwrap_err();
-    assert!(quiesced, "refused before its workers were quiesced");
+    let refused = device.take_snapshot().unwrap_err();
     assert_eq!(
         refused.to_string(),
         "Extent device extents: its DAX window holds 1 private pages, whose bytes no extent holds \
@@ -776,7 +861,7 @@ fn windows_holding_private_pages_take_no_snapshot() {
     );
     assert!(device.snapshot().is_none(), "a version made");
     assert_eq!(serve_with(&device, &map(2), RESPONSE).1, 0);
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
 }
 
 /// cladefs board 6917: `VIRTIO_EXTENT_MAP_MANY` forwards directly to the daemon's `MAP_MANY` in
@@ -795,7 +880,7 @@ fn maps_many_in_one_request() {
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
     let vm = Arc::new(FakeVm::default());
     let config = Config { capacity: size, dax_window_size: Some(size), ..config(&dir, "store") };
-    let mut device = Device::new(config, 1, vm.clone(), lost).unwrap();
+    let mut device = Device::new(config, vm.clone(), lost).unwrap();
     device.activate(device.features(), Arc::new(Counted::default())).unwrap();
     let base = vm.host.load(Ordering::Relaxed) as *const u8;
     assert!(!base.is_null(), "DAX window slot was not mapped");
@@ -887,7 +972,7 @@ fn maps_many_in_one_request() {
     assert_eq!(serve_with(&device, &commit, RESPONSE).1, 0);
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     let mappings = &device.snapshot().unwrap().mappings;
     let at = |page: u64| mappings.iter().find(|m| m.window_offset == page * ps);
     assert_eq!(
@@ -934,7 +1019,7 @@ fn windows_are_where_snapshots_had_them() {
     let vm = Arc::new(FakeVm::default());
     let config =
         Config { capacity: 4 << 20, dax_window_size: Some(4 << 20), ..config(&dir, "store") };
-    let mut device = Device::new(config, 1, vm.clone(), lost.clone()).unwrap();
+    let mut device = Device::new(config, vm.clone(), lost.clone()).unwrap();
     let region = device.shm_region().unwrap();
     assert_eq!((region.id, region.guest_addr, region.len), (DAX_WINDOW_SHM_ID, 1 << 40, 4 << 20));
     let mut space = [0u8; size_of::<ConfigSpace>()];
@@ -945,14 +1030,15 @@ fn windows_are_where_snapshots_had_them() {
 
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     let mut state = device.state();
     assert_eq!(state.window_addr, Some(1 << 40));
     drop(device);
-    state.config.path_on_host = dir.0.join("restored").display().to_string();
+    state.config.path_on_host = dir.join("restored").display().to_string();
+    state.config.stream = Some(dir.stream());
     state.window_addr = Some(3 << 40);
     let restored_vm = Arc::new(FakeVm::default());
-    let restored = Device::restore(&state, 1, restored_vm.clone(), lost).unwrap();
+    let restored = Device::restore(&state, restored_vm.clone(), lost).unwrap();
     assert_eq!(restored.shm_region().unwrap().guest_addr, 3 << 40);
     drop(restored);
     assert_eq!(
@@ -975,161 +1061,6 @@ fn windows_are_where_snapshots_had_them() {
     );
 }
 
-/// A request queue as a VMM's transport has one, in the test's memory: the requests made
-/// available, and those returned, with their lengths, which the test hears of as they are.
-struct FakeQueue {
-    available: std::collections::VecDeque<virtio_extent::Popped>,
-    returned: mpsc::Sender<(u16, u32)>,
-    used: Vec<(u16, u32)>,
-}
-
-impl virtio_extent::RequestQueue for FakeQueue {
-    fn pop(&mut self) -> Result<Option<virtio_extent::Popped>, BoxError> {
-        Ok(self.available.pop_front())
-    }
-
-    fn complete(&mut self, index: u16, len: u32) -> Result<bool, BoxError> {
-        self.used.push((index, len));
-        self.returned.send((index, len)).unwrap();
-        Ok(true)
-    }
-}
-
-/// A queue's interrupt that counts how often it is raised.
-#[derive(Default)]
-struct CountedQueue(AtomicUsize);
-
-impl virtio_extent::QueueInterrupt for CountedQueue {
-    fn notify(&self) -> Result<(), BoxError> {
-        self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-    }
-}
-
-/// The buffers of a request of `readable` bytes, with `writable` bytes for the device to write, in
-/// memory that lives as long as the test.
-fn leaked(readable: &[u8], writable: usize) -> (Buffers, &'static [u8]) {
-    let readable = Box::leak(readable.to_vec().into_boxed_slice());
-    let written: &'static mut [u8] = Box::leak(vec![0xa5; writable].into_boxed_slice());
-    let ptr = written.as_ptr();
-    let buffers = buffers(readable, written, usize::MAX);
-    // SAFETY: Read once the device returned the request, which wrote it then.
-    (buffers, unsafe { std::slice::from_raw_parts(ptr, writable) })
-}
-
-/// The device's workers take the requests the driver makes available as it notifies their
-/// queue's event, serve them, return each to the driver with the length the device wrote,
-/// interrupting it, and, stopped, give their queues back as they left them; a request whose chain
-/// is none is returned with nothing written. Started again, they serve the same queue on.
-#[test]
-fn workers_take_serve_and_return_requests() {
-    let dir = daemon();
-    let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
-    let vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
-    let mut device = Device::new(config(&dir, "store"), 1, vm, lost).unwrap();
-    device.activate(device.features(), Arc::new(Counted::default())).unwrap();
-
-    let info = bytes::<Info>(VIRTIO_EXTENT_T_INFO, 0, None, &[]);
-    let (info_buffers, info_written) = leaked(&info, size_of::<Info>() + RESPONSE);
-    let (returned, returns) = mpsc::channel();
-    let queue = FakeQueue {
-        available: [
-            virtio_extent::Popped { index: 3, buffers: Ok(info_buffers) },
-            virtio_extent::Popped { index: 4, buffers: Err("not guest memory".into()) },
-        ]
-        .into(),
-        returned,
-        used: Vec::new(),
-    };
-    // SAFETY: A plain system call, whose result is checked.
-    let event = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    assert!(event >= 0);
-    // SAFETY: A new descriptor, the test's alone.
-    let event = unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(event) };
-    let kick = || {
-        let one = 1u64;
-        // SAFETY: Writes `one`'s 8 bytes to the eventfd.
-        let written = unsafe {
-            libc::write(std::os::fd::AsRawFd::as_raw_fd(&event), (&raw const one).cast(), 8)
-        };
-        assert_eq!(written, 8);
-    };
-    let interrupt = Arc::new(CountedQueue::default());
-    let queues = vec![virtio_extent::WorkerQueue {
-        index: 0,
-        queue,
-        event: event.try_clone().unwrap(),
-        interrupt: interrupt.clone(),
-    }];
-    let workers = device.start_workers(queues, "test_extent_q").unwrap();
-    kick();
-    let mut got = [returns.recv().unwrap(), returns.recv().unwrap()];
-    got.sort_unstable();
-    assert_eq!(got, [(3, (size_of::<Info>() + RESPONSE) as u32), (4, 0)]);
-    let response = Response::read_from_bytes(&info_written[size_of::<Info>()..]).unwrap();
-    assert_eq!(response.status, 0);
-    assert_eq!(u64::from_le(read::<Info>(info_written).capacity), 1 << 20);
-
-    let mut back = workers.stop();
-    // A request is returned, then its interrupt raised, as virtio has it (the used element
-    // before the interrupt), so a driver may see it returned first, as the test does above
-    // (TASK-458); the workers stopped, every request they took is returned and interrupted.
-    assert_eq!(interrupt.0.load(Ordering::Relaxed), 2);
-    assert_eq!(back.len(), 1);
-    let (index, mut queue) = back.pop().unwrap();
-    assert_eq!((index, queue.used.len()), (0, 2));
-    // Started again on the queue as it was left, they serve what was made available meanwhile.
-    let (buffers, _) = leaked(&info, size_of::<Info>() + RESPONSE);
-    queue.available.push_back(virtio_extent::Popped { index: 5, buffers: Ok(buffers) });
-    let queues = vec![virtio_extent::WorkerQueue {
-        index: 0,
-        queue,
-        event: event.try_clone().unwrap(),
-        interrupt: interrupt.clone(),
-    }];
-    let workers = device.start_workers(queues, "test_extent_q").unwrap();
-    kick();
-    assert_eq!(returns.recv().unwrap(), (5, (size_of::<Info>() + RESPONSE) as u32));
-    assert_eq!(workers.stop()[0].1.used.len(), 3);
-    assert_eq!(interrupt.0.load(Ordering::Relaxed), 3);
-}
-
-/// TASK-535: a queue whose event poll can't wait on fails activation synchronously.
-#[test]
-fn workers_refuse_an_unwatchable_queue_event() {
-    let dir = daemon();
-    let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
-    let mut device =
-        Device::new(config(&dir, "store"), 2, Arc::new(FakeVm::default()), lost).unwrap();
-    device.activate(device.features(), Arc::new(Counted::default())).unwrap();
-    // A regular file is an open descriptor, but one poll finds always readable: no event.
-    let event = std::fs::File::create(dir.0.join("queue-event")).unwrap().into();
-    let queue =
-        FakeQueue { available: Default::default(), returned: mpsc::channel().0, used: Vec::new() };
-    let queue = virtio_extent::WorkerQueue {
-        index: 1,
-        queue,
-        event,
-        interrupt: Arc::new(CountedQueue::default()),
-    };
-    // A watchable queue is already running when registration of the next one fails.
-    let (returned, rollback) = mpsc::channel();
-    let (watched, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
-    let first = virtio_extent::WorkerQueue {
-        index: 0,
-        queue: FakeQueue { available: Default::default(), returned, used: Vec::new() },
-        event: watched.into(),
-        interrupt: Arc::new(CountedQueue::default()),
-    };
-    match device.start_workers(vec![first, queue], "unwatchable") {
-        Err(_) => assert_eq!(rollback.try_recv(), Err(mpsc::TryRecvError::Disconnected)),
-        Ok(workers) => {
-            workers.stop();
-            panic!("the device started a queue whose event it cannot watch");
-        }
-    }
-}
-
 /// 4 KiB-aligned MAP, PRIVATE, UNMAP and snapshot through `virtio_extent::Device` work on both
 /// 4 KiB and 16 KiB hosts (advertising `map_alignment == BLOCK_SIZE` so 4 KiB guests enable DAX).
 #[test]
@@ -1139,7 +1070,7 @@ fn block_aligned_dax_maps_and_private_work_on_any_host_page_size() {
     let vm = Arc::new(FakeVm::default());
     let config =
         Config { capacity: 4 << 20, dax_window_size: Some(4 << 20), ..config(&dir, "store") };
-    let mut device = Device::new(config, 1, vm.clone(), lost).unwrap();
+    let mut device = Device::new(config, vm.clone(), lost).unwrap();
     let mut space = [0u8; size_of::<ConfigSpace>()];
     device.read_config(0, &mut space);
     let cfg = ConfigSpace::read_from_bytes(&space).unwrap();
@@ -1193,7 +1124,7 @@ fn block_aligned_dax_maps_and_private_work_on_any_host_page_size() {
 
     // SAFETY: Within the mapped DAX window of 4 MiB, served by the activated device.
     let read_block = |blk: usize| unsafe { base.add(blk * BLOCK).read_volatile() };
-    let write_block = |blk: usize, val: u8| unsafe { base.add(blk * BLOCK).write_volatile(val) };
+    let write_block = |blk: usize, val: u8| guest_write(unsafe { base.add(blk * BLOCK) }, val);
     assert_eq!((read_block(0), read_block(1)), (0x11, 0x13));
 
     // Make block 0 private and dirty it; remap sibling block 1 to extent 2 (0x22) and verify
@@ -1214,7 +1145,7 @@ fn block_aligned_dax_maps_and_private_work_on_any_host_page_size() {
     assert_eq!((read_block(0), read_block(1)), (0x22, 0x22));
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     let state = device.state();
     assert_eq!(state.mappings.len(), 2);
 }
@@ -1226,7 +1157,7 @@ fn block_aligned_dax_maps_and_private_work_on_any_host_page_size() {
 fn ephemeral_device_snapshots_restores_resuspends_and_rejects_stale_restore() {
     let dir = daemon();
     let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
-    let store = dir.0.join("ephemeral-root");
+    let store = dir.join("ephemeral-root");
     // Create a standalone ephemeral Fxfs cell via OpenCell so it starts ephemeral on disk.
     let opening = cladefs::Opening::here().unwrap();
     let created = futures::executor::block_on(cladefs::OpenCell::create_ephemeral_with(
@@ -1245,7 +1176,7 @@ fn ephemeral_device_snapshots_restores_resuspends_and_rejects_stale_restore() {
         dax_window_size: Some(4 << 20),
         ..config(&dir, "ephemeral-root")
     };
-    let mut device = Device::new(cfg, 1, vm1.clone(), lost.clone()).unwrap();
+    let mut device = Device::new(cfg, vm1.clone(), lost.clone()).unwrap();
     device.activate(device.features(), Arc::new(Counted::default())).unwrap();
 
     // Write extent 1 and commit, then map it into the DAX window.
@@ -1268,7 +1199,7 @@ fn ephemeral_device_snapshots_restores_resuspends_and_rejects_stale_restore() {
     // Freeze and take snapshot #1 (must record LocalEphemeral at commit 1).
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     let state1 = device.state();
     assert_eq!(
         state1.target,
@@ -1279,15 +1210,20 @@ fn ephemeral_device_snapshots_restores_resuspends_and_rejects_stale_restore() {
         }
     );
     let encoded1 = state1.encode();
-    let decoded1 = virtio_extent::persist::State::decode(&encoded1).unwrap();
-    assert_eq!(decoded1, state1);
+    let mut decoded1 = virtio_extent::persist::State::decode(&encoded1).unwrap();
+    let expected1 = virtio_extent::persist::State {
+        config: virtio_extent::persist::ConfigState { stream: None, ..state1.config.clone() },
+        ..state1.clone()
+    };
+    assert_eq!(decoded1, expected1);
 
     // Stop VMM #1.
     drop(device);
 
     // Restore VMM #2 in place from snapshot #1, verify DAX window mapping, thaw, write extent 2.
+    decoded1.config.stream = Some(dir.stream());
     let vm2 = Arc::new(FakeVm::default());
-    let mut restored = Device::restore(&decoded1, 1, vm2.clone(), lost.clone()).unwrap();
+    let mut restored = Device::restore(&decoded1, vm2.clone(), lost.clone()).unwrap();
     restored.activate(restored.features(), Arc::new(Counted::default())).unwrap();
     let base2 = vm2.host.load(Ordering::Relaxed) as *const u8;
     // SAFETY: Within the mapped DAX window of 4 MiB, served by `restored`.
@@ -1303,8 +1239,8 @@ fn ephemeral_device_snapshots_restores_resuspends_and_rejects_stale_restore() {
     );
     assert_eq!(serve_with(&restored, &w2, RESPONSE).1, 0);
     assert_eq!(serve_with(&restored, &freeze, RESPONSE).1, 0);
-    restored.take_snapshot(|| {}).unwrap();
-    let state2 = restored.state();
+    restored.take_snapshot().unwrap();
+    let mut state2 = restored.state();
     assert_eq!(
         state2.target,
         cladefs::CellSnapshot::LocalEphemeral {
@@ -1316,16 +1252,18 @@ fn ephemeral_device_snapshots_restores_resuspends_and_rejects_stale_restore() {
     drop(restored);
 
     // Attempting to restore stale snapshot #1 must fail with EEXIST.
+    decoded1.config.stream = Some(dir.stream());
     let stale_err =
-        Device::restore(&decoded1, 1, Arc::new(FakeVm::default()), lost.clone()).err().unwrap();
+        Device::restore(&decoded1, Arc::new(FakeVm::default()), lost.clone()).err().unwrap();
     match stale_err {
         virtio_extent::Error::Cell(_, err) => assert_eq!(err.errno(), Some(Errno::EEXIST)),
         other => panic!("expected EEXIST for stale ephemeral snapshot, got {other}"),
     }
 
     // Restoring snapshot #2 succeeds and reads both extent 1 and extent 2.
+    state2.config.stream = Some(dir.stream());
     let vm3 = Arc::new(FakeVm::default());
-    let mut restored2 = Device::restore(&state2, 1, vm3, lost).unwrap();
+    let mut restored2 = Device::restore(&state2, vm3, lost).unwrap();
     restored2.activate(restored2.features(), Arc::new(Counted::default())).unwrap();
     let read2 = bytes(
         VIRTIO_EXTENT_T_READ,
@@ -1355,7 +1293,7 @@ fn migration_snapshot_and_release_reopen_cell() {
     });
     let vm = Arc::new(FakeVm::default());
     let cfg = Config { capacity: 4 << 20, dax_window_size: Some(4 << 20), ..config(&dir, "store") };
-    let mut device = Device::new(cfg, 1, vm.clone(), lost.clone()).unwrap();
+    let mut device = Device::new(cfg, vm.clone(), lost.clone()).unwrap();
     let mut space = [0u8; size_of::<ConfigSpace>()];
     device.read_config(0, &mut space);
     let cell = u64::from_le(ConfigSpace::read_from_bytes(&space).unwrap().cell);
@@ -1401,7 +1339,7 @@ fn migration_snapshot_and_release_reopen_cell() {
 
     // Versioned snapshot still refuses without freeze.
     assert!(matches!(
-        device.take_snapshot(|| {}),
+        device.take_snapshot(),
         Err(virtio_extent::persist::SnapshotError::NotFrozen(_))
     ));
 
@@ -1414,50 +1352,41 @@ fn migration_snapshot_and_release_reopen_cell() {
     );
     assert_eq!(serve_with(&device, &w_open, RESPONSE).1, 0);
     assert!(matches!(
-        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration, || {}),
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration),
         Err(virtio_extent::persist::SnapshotError::NotQuiescent(_))
     ));
-    assert!(matches!(
-        device.release_cell(|| {}),
-        Err(virtio_extent::ReleaseError::NotQuiescent(_))
-    ));
+    assert!(matches!(device.release_cell(), Err(virtio_extent::ReleaseError::NotQuiescent(_))));
     assert!(!device.is_cell_released());
     assert_eq!(serve_with(&device, &commit, RESPONSE).1, 0);
 
     // Private DAX page blocks both Migration snapshot and release_cell.
-    let priv0 = bytes(
-        VIRTIO_EXTENT_T_PRIVATE,
-        0,
-        Some(UnmapArgs { window_offset: 0, len: (BLOCK as u64).to_le() }),
-        &[],
-    );
-    assert_eq!(serve_with(&device, &priv0, RESPONSE).1, 0);
+    guest_write(base, 0xaa);
     assert!(matches!(
-        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration, || {}),
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration),
         Err(virtio_extent::persist::SnapshotError::Private(_, _))
     ));
-    assert!(matches!(device.release_cell(|| {}), Err(virtio_extent::ReleaseError::Private(_, _))));
+    assert!(matches!(device.release_cell(), Err(virtio_extent::ReleaseError::Private(_, _))));
     assert_eq!(serve_with(&device, &map(1, 0), RESPONSE).1, 0);
 
     // Migration snapshot succeeds without freeze and creates no version (version == 0, cell == cell).
-    device.take_snapshot_with(virtio_extent::SnapshotMode::Migration, || {}).unwrap();
+    device.take_snapshot_with(virtio_extent::SnapshotMode::Migration).unwrap();
     let snap = device.snapshot().unwrap().clone();
     assert_eq!(
         snap.target,
         cladefs::CellSnapshot::Version(cladefs::CellVersion { tenant: 0, cell, version: 0 })
     );
     assert_eq!(snap.mappings.len(), 2);
-    let state = device.state();
+    let mut state = device.state();
     assert!(!state.frozen);
 
     // Release closes the cell cleanly without triggering `on_lost`; release is idempotent;
     // take_snapshot is refused while released.
-    device.release_cell(|| {}).unwrap();
+    device.release_cell().unwrap();
     assert!(device.is_cell_released());
     assert_eq!(lost_count.load(Ordering::Relaxed), 0, "release must not trigger on_lost");
-    device.release_cell(|| {}).unwrap();
+    device.release_cell().unwrap();
     assert!(matches!(
-        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration, || {}),
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration),
         Err(virtio_extent::persist::SnapshotError::Released(_))
     ));
 
@@ -1469,9 +1398,10 @@ fn migration_snapshot_and_release_reopen_cell() {
 
     // Release again and restore a second device from the migration snapshot state (simulating
     // destination load over the handed-over cell).
-    device.release_cell(|| {}).unwrap();
+    device.release_cell().unwrap();
+    state.config.stream = Some(dir.stream());
     let restored_vm = Arc::new(FakeVm::default());
-    let mut restored = Device::restore(&state, 1, restored_vm.clone(), lost.clone()).unwrap();
+    let mut restored = Device::restore(&state, restored_vm.clone(), lost.clone()).unwrap();
     restored.activate(restored.features(), Arc::new(Counted::default())).unwrap();
     let restored_base = restored_vm.host.load(Ordering::Relaxed) as *mut u8;
     // SAFETY: Within the restored device's mapped DAX window.
@@ -1482,12 +1412,13 @@ fn migration_snapshot_and_release_reopen_cell() {
     // Mismatched cell ID in migration snapshot state is refused on restore.
     drop(restored);
     let mut wrong_cell = state.clone();
+    wrong_cell.config.stream = Some(dir.stream());
     wrong_cell.target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
         tenant: 0,
         cell: cell ^ 0x1,
         version: 0,
     });
-    let err = Device::restore(&wrong_cell, 1, Arc::new(FakeVm::default()), lost).unwrap_err();
+    let err = Device::restore(&wrong_cell, Arc::new(FakeVm::default()), lost).unwrap_err();
     assert!(matches!(err, virtio_extent::Error::CellMismatch { .. }), "got {err:?}");
     drop(device);
     assert_eq!(lost_count.load(Ordering::Relaxed), 0);
@@ -1500,13 +1431,13 @@ fn migration_snapshot_and_release_reopen_cell() {
 #[test]
 fn ephemeral_device_precopy_release_promote_and_reopen_as_bucket_cell() {
     let dir = daemon();
-    let _ephemeral = cladefs::ephemeral_host::open(&dir.0.join("ephemeral")).unwrap();
+    let _ephemeral = cladefs::ephemeral_host::open(&dir.path.join("ephemeral")).unwrap();
     let lost_count = Arc::new(AtomicUsize::new(0));
     let lost_counter = lost_count.clone();
     let lost: virtio_extent::OnLost = Arc::new(move || {
         lost_counter.fetch_add(1, Ordering::Relaxed);
     });
-    let store = dir.0.join("ephemeral-promote");
+    let store = dir.join("ephemeral-promote");
     let opening = cladefs::Opening::here().unwrap();
     let created = futures::executor::block_on(cladefs::OpenCell::create_ephemeral_with(
         &store,
@@ -1524,7 +1455,7 @@ fn ephemeral_device_precopy_release_promote_and_reopen_as_bucket_cell() {
         dax_window_size: Some(4 << 20),
         ..config(&dir, "ephemeral-promote")
     };
-    let mut device = Device::new(cfg, 1, vm.clone(), lost).unwrap();
+    let mut device = Device::new(cfg, vm.clone(), lost).unwrap();
     device.activate(device.features(), Arc::new(Counted::default())).unwrap();
 
     let id = |seq: u64| ExtentIdLe { cell: cell_id.id.to_le(), sequence: seq.to_le() };
@@ -1567,7 +1498,7 @@ fn ephemeral_device_precopy_release_promote_and_reopen_as_bucket_cell() {
     assert_eq!(serve_with(&device, &map_at(2, 1), RESPONSE).1, 0);
     let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
-    device.release_cell(|| {}).unwrap();
+    device.release_cell().unwrap();
     assert!(device.is_cell_released());
     assert_eq!(lost_count.load(Ordering::Relaxed), 0);
 
@@ -1594,7 +1525,7 @@ fn ephemeral_device_precopy_release_promote_and_reopen_as_bucket_cell() {
     assert_eq!(serve_with(&device, &map_at(3, 2), RESPONSE).1, 0);
     assert_eq!(read_slot(2), 0x7e);
     assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
-    device.take_snapshot(|| {}).unwrap();
+    device.take_snapshot().unwrap();
     let state = device.state();
     match state.target {
         cladefs::CellSnapshot::Version(v) => {

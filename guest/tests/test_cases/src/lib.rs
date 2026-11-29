@@ -928,22 +928,6 @@ pub fn test_cases() -> Vec<TestCase> {
                 refusal: "max_transfer: the device says 2048, less than a block",
             }),
         ),
-        TestCase::new(
-            "extent-guest-bad-max-segments",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestExtentGuestBadConfig {
-                fault: "max_segments=1",
-                refusal: "max_segments: the device says 1, fewer than a block takes, unaligned",
-            }),
-        ),
-        TestCase::new(
-            "extent-guest-bad-ring",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestExtentGuestBadConfig {
-                fault: "ring=5",
-                refusal: "ring: the request queues' rings hold 5 descriptors, fewer than a request of 2 data segments takes, 6",
-            }),
-        ),
         #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new(
             "bench-fs-ext4-guest-kernel",

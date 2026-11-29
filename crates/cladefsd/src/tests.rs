@@ -3863,7 +3863,7 @@ async fn forks_to_cells_there_already_fail_with_eexist() {
 /// it makes, naming the cell, what that holds stays unreadable to it.
 #[tokio::test(flavor = "multi_thread")]
 async fn requests_attach_nothing() {
-    use crate::wire::{ACK, Header, REPLY, STAGE_COUNTS};
+    use crate::wire::{ACK, Header, PRIVATE_ACK, REPLY, RESIZED_ACK, STAGE_COUNTS};
     use std::os::unix::ffi::OsStrExt;
     host();
     let dir = tempfile::tempdir().unwrap();
@@ -3878,7 +3878,9 @@ async fn requests_attach_nothing() {
     drop(open_cell);
     let vm = CellClient::connect(&socket, dir.path().join("vm"), 1 << 20).unwrap();
     // But those nothing replies to.
-    for kind in (0..REPLY).filter(|kind| ![ACK, STAGE_COUNTS].contains(kind)) {
+    for kind in
+        (0..REPLY).filter(|kind| ![ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK].contains(kind))
+    {
         for (cell, sequence) in [(extent.cell, 1), (0, 0)] {
             let header = Header::new(kind, 0).with_body(&[cell, sequence, 0u64, 4096]);
             // cladefs: named in a payload where its kind has one: past what a kind holds, the

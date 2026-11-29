@@ -1727,7 +1727,7 @@ fn run_hostile(
     // is the stage operation's.
     let send =
         |header: Header, payload: &[u8], fd: Option<OwnedFd>| -> Result<u64, std::io::Error> {
-            if ![ACK, STAGE_COUNTS].contains(&header.kind) {
+            if ![ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK].contains(&header.kind) {
                 shared.sent.lock().unwrap().insert(header.id, header);
             }
             // What an `OPEN` names, before a restore's NUL.
@@ -2801,7 +2801,8 @@ fn payloads_of_kinds_that_carry_none_end_their_connections() {
     let (cells, socket, mallory) = served_tenant(dir.path(), "mallory", MALLORY);
     let at_once = Duration::from_secs(2);
     assert!(at_once < STALL);
-    let kinds = [ACK, STAGE_COUNTS, 33, INFO, READ, 0xffff].map(|kind| (kind, 0));
+    let kinds =
+        [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK, 33, INFO, READ, 0xffff].map(|kind| (kind, 0));
     // And a root past the most a root holds, which a commit's payload is.
     let kinds = kinds.into_iter().chain([(COMMIT, COMMIT_ROOT)]);
     for (n, (kind, flags)) in kinds.enumerate() {

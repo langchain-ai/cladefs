@@ -31,7 +31,7 @@ use crate::sys::{EFD_NONBLOCK, EventFd};
 use vm_memory::GuestMemoryMmap;
 
 use super::queue::DeviceQueue;
-use super::{DeviceState, OwnQueues, VIRTIO_F_VERSION_1, VIRTIO_RING_F_EVENT_IDX, VirtioDevice};
+use super::{DeviceState, VIRTIO_F_VERSION_1, VIRTIO_RING_F_EVENT_IDX, VirtioDevice};
 use crate::devices::pci::config::{Bar, ConfigSpace, Header, overlaps};
 use crate::devices::pci::msix::{self, Msix};
 use crate::devices::pci::{BarAllocator, PciFunction, PciHost};
@@ -188,15 +188,11 @@ pub(crate) struct VirtioPci {
     queue_vectors: Vec<u16>,
     isr: u8,
     activated: bool,
-    /// The device's own queue threads are stopped for a snapshot ([`VirtioPci::prepare_snapshot`]),
-    /// to start again once it is taken.
-    paused: bool,
     /// The device took something of its own for the snapshot being taken, which a failed one
     /// drops.
     took_snapshot: bool,
     /// Whether its device let go of what it serves the guest from, the machine paused: an extent
-    /// store device's cell, for a live migration's hand-over ([`Self::release_cell`]). Its queues
-    /// are paused until it takes it back ([`Self::reopen_cell`]).
+    /// store device's cell, for a live migration's hand-over ([`Self::release_cell`]).
     released: bool,
     /// Bumped each time the device's configuration changes on its own (the balloon's target), so
     /// that a driver reading it reads it whole (virtio 1.2, section 4.1.4.3).
@@ -314,7 +310,9 @@ impl VirtioPci {
             CAPABILITY_BAR,
             0,
             NOTIFY_OFFSET as u32,
-            queue_count as u32 * NOTIFY_OFF_MULTIPLIER,
+            // Linux's virtio-pci driver refuses a NOTIFY_CFG capability of length 0 even for a
+            // device with zero virtqueues (board 15014).
+            queue_count.max(1) as u32 * NOTIFY_OFF_MULTIPLIER,
             &NOTIFY_OFF_MULTIPLIER.to_le_bytes(),
         );
         config.add_capability(&notify, &[]);
@@ -352,8 +350,8 @@ impl VirtioPci {
                 })
             })
             .collect::<Result<_>>()?;
-        let device_features =
-            device.features() | 1 << VIRTIO_F_VERSION_1 | 1 << VIRTIO_RING_F_EVENT_IDX;
+        let event_idx = if queue_count > 0 { 1 << VIRTIO_RING_F_EVENT_IDX } else { 0 };
+        let device_features = device.features() | 1 << VIRTIO_F_VERSION_1 | event_idx;
         let mut this = Self {
             config,
             msix,
@@ -373,7 +371,6 @@ impl VirtioPci {
             isr: 0,
             config_generation: 0,
             activated: false,
-            paused: false,
             took_snapshot: false,
             released: false,
             notify,
@@ -397,13 +394,8 @@ impl VirtioPci {
         self.stats
     }
 
-    /// Each queue's notification eventfd, for the device thread to wait on: none of a device
-    /// that serves its own queues ([`VirtioDevice::serves_its_queues`]), whose threads wait on
-    /// them.
+    /// Each queue's notification eventfd, for the device thread to wait on.
     pub(crate) fn notify_fds(&self) -> Result<Vec<EventFd>> {
-        if self.device.serves_its_queues() {
-            return Ok(Vec::new());
-        }
         self.notify
             .iter()
             .map(|evt| {
@@ -698,31 +690,17 @@ impl VirtioPci {
         true
     }
 
-    /// Activates the device with the features the driver accepted: one that serves its own
-    /// queues is handed them ([`OwnQueues`]), and may refuse.
+    /// Activates the device with the features the driver accepted and its configuration change
+    /// MSI-X vector eventfd (if any).
     fn start_device(&mut self) -> bool {
-        if !self.device.serves_its_queues() {
-            self.device.activate(self.driver_features);
-            return true;
-        }
-        let vector = |v: u16| match v {
+        let config_vector = match self.config_vector {
             NO_VECTOR => Ok(None),
             v => self.msix.vector_event(v).transpose(),
         };
-        let vectors = self.queue_vectors.iter().map(|&v| vector(v)).collect();
-        let (queue_vectors, config_vector) = match (vectors, vector(self.config_vector)) {
-            (Ok(queues), Ok(config)) => (queues, config),
-            // No eventfd to interrupt with: the activation fails as the device's would.
-            _ => return false,
+        let Ok(config_vector) = config_vector else {
+            return false;
         };
-        let own = OwnQueues {
-            queues: &self.queues,
-            mem: &self.mem,
-            notify: &self.notify,
-            queue_vectors,
-            config_vector,
-        };
-        self.device.activate_queues(self.driver_features, own).is_ok()
+        self.device.activate_with_config(self.driver_features, config_vector).is_ok()
     }
 
     fn reset(&mut self) {
@@ -785,88 +763,46 @@ impl VirtioPci {
         Ok(())
     }
 
-    /// Readies the device for a snapshot of the machine, as `mode` says: the threads of one that
-    /// serves its own queues stopped, its queues where they left them, then what it takes of its
-    /// own ([`VirtioDevice::take_snapshot`]). [`snapshot_done`](Self::snapshot_done) follows,
-    /// whether or not this succeeded.
+    /// Readies the device for a snapshot of the machine, as `mode` says: what it takes of its own
+    /// ([`VirtioDevice::take_snapshot`]). [`snapshot_done`](Self::snapshot_done) follows, whether
+    /// or not this succeeded.
     pub(crate) fn prepare_snapshot(
         &mut self,
         mode: virtio_extent::SnapshotMode,
     ) -> Result<Option<virtio_extent::persist::State>> {
-        if !self.released && self.pause_queues() {
-            self.paused = true;
-        }
         let taken = self.device.take_snapshot(mode);
         self.took_snapshot = matches!(taken, Ok(Some(_)));
         taken
     }
 
     /// After a snapshot of the machine, `kept` or failed: what the device took for it dropped if
-    /// it failed, and its own queue threads started again where they stopped.
+    /// it failed.
     pub(crate) fn snapshot_done(&mut self, kept: bool) {
         // Only what this snapshot took: an earlier one's, kept, is its file's.
         if std::mem::take(&mut self.took_snapshot) && !kept {
             self.device.drop_snapshot();
         }
-        if std::mem::take(&mut self.paused) {
-            self.restart_device();
-        }
     }
 
-    /// Pauses the device's own queue threads, if it runs any, its queues back in the transport:
-    /// whether it did.
-    fn pause_queues(&mut self) -> bool {
-        if !(self.activated && self.device.serves_its_queues()) || self.paused {
-            return false;
-        }
-        for (index, queue) in self.device.pause_queues() {
-            self.queues[index] = queue;
-        }
-        true
-    }
-
-    /// Starts the device on its queues again where they stopped, as an activation that fails if
-    /// it can't: the device says why, and stops the machine if it can't go on (the extent store
-    /// device does).
-    fn restart_device(&mut self) {
-        if !self.start_device() {
-            self.status |= STATUS_DEVICE_NEEDS_RESET;
-        }
-    }
-
-    /// Has the device let go of what it serves the guest from, its queues paused meanwhile, the
-    /// machine paused: an extent store device's cell, for a live migration's hand-over
-    /// (`virtio_extent::Device::release_cell`). Refused, the device going on, if it can't.
+    /// Has the device let go of what it serves the guest from, the machine paused: an extent store
+    /// device's cell, for a live migration's hand-over (`virtio_extent::Device::release_cell`).
     pub(crate) fn release_cell(&mut self) -> Result<()> {
         if self.released {
             return Ok(());
         }
-        let paused = self.pause_queues();
-        match self.device.release_cell() {
-            Ok(()) => {
-                self.released = true;
-                Ok(())
-            }
-            Err(e) => {
-                if paused {
-                    self.restart_device();
-                }
-                Err(e)
-            }
-        }
+        self.device.release_cell()?;
+        self.released = true;
+        Ok(())
     }
 
-    /// Takes back what [`release_cell`](Self::release_cell) let go of, its queues started again:
-    /// a live migration aborted. Refused, the device still released, if it can't.
+    /// Takes back what [`release_cell`](Self::release_cell) let go of: a live migration aborted.
+    /// Refused, the device still released, if it can't.
     pub(crate) fn reopen_cell(&mut self) -> Result<()> {
         if !self.released {
             return Ok(());
         }
         self.device.reopen_cell()?;
         self.released = false;
-        if self.activated && self.device.serves_its_queues() {
-            self.restart_device();
-        }
         Ok(())
     }
 

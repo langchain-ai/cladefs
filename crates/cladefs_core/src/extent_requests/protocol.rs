@@ -20,13 +20,15 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// version moves. Its driver's is `VIRTIO_EXTENT_VERSION`
 /// (guest/linux/include/linux/virtio_extent.h).
 /// cladefs: version 2 dropped the followers' `F_READ_ONLY`, `ADVANCE`, `LET_GO`, `PIN`, `UNPIN`
-/// and the configuration's `committed` (board 8237). Version 3 added [`VIRTIO_EXTENT_F_STREAM`]
-/// and the configuration's `stream_port` (board 14663); version 4 its `stream_token`, which a
-/// stream's first bytes are (hotbed review 210); version 5 [`VIRTIO_EXTENT_F_PMEM_WINDOW`] and the
-/// configuration's `window_start` and `window_len` (boards 14666, 14804), and
-/// [`VIRTIO_EXTENT_F_STREAM_WINDOW`]; version 6 [`VIRTIO_EXTENT_F_GRANT`] and
-/// [`VIRTIO_EXTENT_T_RESERVE`] (board 14982); version 7 [`VIRTIO_EXTENT_F_DISK`] (board 14870).
-pub const VIRTIO_EXTENT_VERSION: u32 = 7;
+/// and the configuration's `committed` (board 8237). Version 3 added `F_STREAM` and the
+/// configuration's `stream_port` (board 14663); version 4 its `stream_token`, which a stream's
+/// first bytes are (hotbed review 210); version 5 [`VIRTIO_EXTENT_F_PMEM_WINDOW`] and the
+/// configuration's `window_start` and `window_len` (boards 14666, 14804), and `F_STREAM_WINDOW`;
+/// version 6 [`VIRTIO_EXTENT_F_GRANT`] and [`VIRTIO_EXTENT_T_RESERVE`] (board 14982); version 7
+/// [`VIRTIO_EXTENT_F_DISK`] (board 14870); version 8 dropped the request queues altogether (every
+/// request travels over the vsock stream), retiring `F_STREAM` (12), `F_STREAM_WINDOW` (14),
+/// `num_request_queues` and `max_segments` (board 15014).
+pub const VIRTIO_EXTENT_VERSION: u32 = 8;
 
 /// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
 pub const STREAM_TOKEN_LEN: usize = 16;
@@ -70,33 +72,19 @@ pub const VIRTIO_EXTENT_F_MAP_PREFAULT: u32 = 8;
 /// telling it with a configuration change; the guest answers with `STATS`, its stats as text: what
 /// the extent daemon's snapshots report (TASK-111.4).
 pub const VIRTIO_EXTENT_F_STATS: u32 = 11;
-/// cladefs: the guest sends its data requests, `READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT` and
-/// `INFO`, over a vsock stream to the host's port `stream_port` (the configuration's), doc-4's
-/// stream transport ([`StreamRequest`], [`StreamReply`]), which the extent daemon serves itself,
-/// rather than on the device's queues, which its VMM serves (board 14663).
-pub const VIRTIO_EXTENT_F_STREAM: u32 = 12;
+// cladefs: bit 12 (`F_STREAM`, board 14663) is retired in version 8 (board 15014): every extent
+// device has no request queues and serves every request over the vsock stream to `stream_port`.
 /// cladefs: the device's DAX window is a virtio-pmem device's memory, not its shared memory region
 /// 0: the `window_len` bytes of guest physical memory at `window_start` (the configuration's),
-/// whose memory the extent daemon serves through its VMM's memory backend, and the guest's `MAP`,
-/// `UNMAP` and `PRIVATE` go over the stream with its data requests (boards 14666, 14804). Offered
-/// with [`VIRTIO_EXTENT_F_STREAM`], and never with [`VIRTIO_EXTENT_F_DAX`], whose window it is
-/// otherwise as.
+/// whose memory the extent daemon serves through its VMM's memory backend (boards 14666, 14804).
+/// Never offered with [`VIRTIO_EXTENT_F_DAX`], whose window it is otherwise as.
 pub const VIRTIO_EXTENT_F_PMEM_WINDOW: u32 = 13;
-/// cladefs: with [`VIRTIO_EXTENT_F_DAX`] and [`VIRTIO_EXTENT_F_STREAM`], the guest's `MAP`, `UNMAP`
-/// and `PRIVATE` go over the stream with its data requests, as a pmem window's do: the extent
-/// daemon, whose window the device's is, changes it itself, and the VMM's second stage follows,
-/// as it follows a change its queues asked. `PRIVATE` is a hint there: a page is made private as
-/// the guest first writes it; `MAP_PREFAULT`'s pages the daemon faults in ahead, into the VMM's
-/// stage, which maps them for the guest. Offered by a device with a window of its own and a
-/// stream whose VMM's stage maps the pages the daemon's faults do: libmachine's (Hypervisor.
-/// framework's, the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would
-/// go round (hotbed review 225).
-pub const VIRTIO_EXTENT_F_STREAM_WINDOW: u32 = 14;
+// cladefs: bit 14 (`F_STREAM_WINDOW`) is retired in version 8 (board 15014): both `F_DAX` and
+// `F_PMEM_WINDOW` serve their window requests over the stream.
 /// cladefs: the guest holds a grant of the host's before it writes (board 14982): the most bytes its
 /// cell may hold, as `INFO`'s `used` counts them, which its filesystem budgets against and raises,
 /// or lowers, with `RESERVE`; the host refuses none of its writes within it for room, which a full
-/// host disk refused before, its filesystem's journal's among them. Offered with
-/// [`VIRTIO_EXTENT_F_STREAM`], which `RESERVE` goes on.
+/// host disk refused before, its filesystem's journal's among them.
 pub const VIRTIO_EXTENT_F_GRANT: u32 = 15;
 /// cladefs: the DAX window is the cell's block device, byte for byte (`block_device::BlockDevice`),
 /// which the guest reads and writes in place, as a disk (board 14870): `INFO`'s capacity is its
@@ -181,12 +169,6 @@ const _: () = {
             == 0
     );
 };
-
-/// The size of each of the device's queues. Its request queues are interchangeable, which a driver
-/// may use one per CPU of (cladefs TASK-26.18.5): a VMM gives the device as many as its VM has
-/// vCPUs, each with an interrupt of its own, so that no two of the guest's CPUs share one
-/// (TASK-276).
-pub const QUEUE_SIZE: u16 = 256;
 
 /// The ID of the DAX window's shared memory region.
 pub const DAX_WINDOW_SHM_ID: u8 = 0;
@@ -536,11 +518,9 @@ pub struct ConfigSpace {
     pub version: u32,
     /// The filesystem's name, NUL-padded: the mount's source.
     pub tag: [u8; MAX_TAG_LEN],
-    pub num_request_queues: u32,
     pub block_size: u32,
     pub map_alignment: u32,
     pub max_transfer: u32,
-    pub max_segments: u32,
     pub max_root: u32,
     pub cell: u64,
     pub max_extent: u64,
@@ -548,13 +528,13 @@ pub struct ConfigSpace {
     /// (`VIRTIO_EXTENT_F_RESIZE`).
     pub capacity: u64,
     pub asked: u64,
-    /// cladefs: the most private pages the window holds (`VIRTIO_EXTENT_F_DAX`, backlog doc-13).
+    /// cladefs: the most private pages the window holds (`VIRTIO_EXTENT_F_DAX` or
+    /// `VIRTIO_EXTENT_F_PMEM_WINDOW`, backlog doc-13).
     pub private_max: u64,
     /// cladefs: the latest of the extent daemon's asks for the guest's stats, 0 before the first
     /// (`VIRTIO_EXTENT_F_STATS`, TASK-111.4).
     pub stats_asked: u64,
-    /// cladefs: the host's vsock port the guest's data requests go to (`VIRTIO_EXTENT_F_STREAM`,
-    /// board 14663), or 0.
+    /// cladefs: the host's vsock port the guest's requests go to (board 14663, 15014).
     pub stream_port: u32,
     pub reserved: u32,
     /// cladefs: what the guest's driver sends first on each stream it connects, which the extent
@@ -641,7 +621,7 @@ mod tests {
     fn the_configuration_says_its_version_first() {
         assert_eq!(std::mem::offset_of!(ConfigSpace, version), 0);
         assert_eq!(std::mem::offset_of!(ConfigSpace, tag), 4);
-        assert_eq!(std::mem::size_of::<ConfigSpace>(), 152);
+        assert_eq!(std::mem::size_of::<ConfigSpace>(), 144);
     }
 
     /// The wire structures' sizes, as the driver's header has them.
@@ -701,12 +681,12 @@ mod tests {
     fn configurations_read_past_their_end_as_zeros() {
         let mut config = ConfigSpace::new_zeroed();
         config.version = VIRTIO_EXTENT_VERSION.to_le();
-        config.stats_asked = 0x1122_3344_5566_7788u64.to_le();
+        config.window_len = 0x1122_3344_5566_7788u64.to_le();
         let mut data = [0xa5; 4];
         config.read(0, &mut data);
         assert_eq!(data, VIRTIO_EXTENT_VERSION.to_le_bytes());
         let mut data = [0xa5; 12];
-        config.read(104, &mut data);
+        config.read(std::mem::offset_of!(ConfigSpace, window_len) as u64, &mut data);
         assert_eq!(data[..8], 0x1122_3344_5566_7788u64.to_le_bytes());
         assert_eq!(data[8..], [0; 4]);
         let mut data = [0xa5; 4];

@@ -634,6 +634,7 @@ fn plan(config: &Value) -> Result<Plan, String> {
             Some("Unsafe") => ExtentCache::Unsafe,
             _ => ExtentCache::Writeback,
         };
+        store.stream_port = device["stream"]["port"].as_u64().and_then(|p| u32::try_from(p).ok());
         stores.push(store);
     }
 

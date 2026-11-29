@@ -450,24 +450,52 @@ struct ExtentStreams {
 }
 
 impl ExtentStreams {
-    /// The streams of `config`'s extent store devices that name a port: none if none does;
-    /// refused if two name one port.
+    /// The first default vsock port assigned to extent store devices whose `stream_port` is
+    /// `None` (ASCII "FX" << 16).
+    const DEFAULT_PORT: u32 = 0x4658_0000;
+
+    /// The streams of every extent store device in `config`: none if there are no extent stores;
+    /// refused if two devices name the same port. Devices with `stream_port: None` receive
+    /// deterministic unused ports starting at [`Self::DEFAULT_PORT`].
     fn of(config: &MachineConfig) -> Result<Option<Self>> {
-        let ports: Vec<u32> = config.extent_stores.iter().filter_map(|s| s.stream_port).collect();
-        if ports.is_empty() {
+        if config.extent_stores.is_empty() {
             return Ok(None);
         }
-        if let Some(port) =
-            (1..ports.len()).find_map(|i| ports[..i].contains(&ports[i]).then_some(ports[i]))
+        let explicit: Vec<u32> =
+            config.extent_stores.iter().filter_map(|s| s.stream_port).collect();
+        if let Some(port) = (1..explicit.len())
+            .find_map(|i| explicit[..i].contains(&explicit[i]).then_some(explicit[i]))
         {
             return Err(Error::InvalidConfig(format!(
                 "two extent store devices' streams are on vsock port {port}"
             )));
         }
-        let dir =
-            tempfile::Builder::new().prefix("libmachine-extent-").tempdir().map_err(|err| {
-                Error::InvalidConfig(format!("a directory for extent streams: {err}"))
-            })?;
+        let mut next = Self::DEFAULT_PORT;
+        let mut ports = Vec::with_capacity(config.extent_stores.len());
+        for store in &config.extent_stores {
+            let port = match store.stream_port {
+                Some(port) => port,
+                None => {
+                    while explicit.contains(&next) || ports.contains(&next) {
+                        next += 1;
+                    }
+                    let assigned = next;
+                    next += 1;
+                    assigned
+                }
+            };
+            ports.push(port);
+        }
+        // Unix domain socket paths are capped at SUN_LEN (104 bytes on macOS); fall back to /tmp
+        // when TMPDIR is too long to fit `<dir>/extent_<port>`.
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("lm-ext-");
+        let dir = if std::env::temp_dir().as_os_str().len() <= 60 {
+            builder.tempdir()
+        } else {
+            builder.tempdir_in("/tmp")
+        }
+        .map_err(|err| Error::InvalidConfig(format!("a directory for extent streams: {err}")))?;
         let stopped = Arc::default();
         Ok(Some(Self { dir, ports, stopped }))
     }
@@ -477,8 +505,9 @@ impl ExtentStreams {
         self.dir.path().join("extent")
     }
 
-    /// The stream of the device on `port`, its daemon listening at `<base>_<port>`.
-    fn config(&self, port: u32) -> virtio_extent::StreamConfig {
+    /// The stream of the `index`-th extent store device, its daemon listening at `<base>_<port>`.
+    fn config(&self, index: usize) -> virtio_extent::StreamConfig {
+        let port = self.ports[index];
         let listener = format!("{}_{port}", self.base().display());
         virtio_extent::StreamConfig { port, listener }
     }
@@ -528,7 +557,7 @@ fn extent_devices(
     let Some(daemon) = extent_daemon(config)? else {
         return Ok(Vec::new());
     };
-    let queues = u16::try_from(config.vcpus).expect("check_vcpus bounds them");
+    let streams = streams.expect("ExtentStreams::of creates streams for every extent store");
     config
         .extent_stores
         .iter()
@@ -537,13 +566,12 @@ fn extent_devices(
             let device = ExtentDevice::new(
                 store,
                 daemon,
-                queues,
                 bars,
                 |at| Arc::new(ExtentVm { vm: vm.shared().clone(), at }),
                 None,
                 Failing::new(stop),
                 saved.get(i),
-                store.stream_port.zip(streams).map(|(port, streams)| streams.config(port)),
+                streams.config(i),
             )?;
             Ok(Box::new(device) as Box<dyn crate::devices::virtio::VirtioDevice>)
         })

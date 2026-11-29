@@ -35,10 +35,11 @@
 //! cell, and answers it with nothing written, as an unanswered request is.
 
 use super::{Connection, Turn, Work, serve_future};
+use crate::codec::Told;
 #[cfg(target_os = "linux")]
 use crate::memory_backend::WindowEntry;
 use crate::reads::Kind;
-use crate::wire::{COMMIT, FREE, Header, INFO, READ, ROOT, WRITE};
+use crate::wire::{COMMIT, FREE, Header, INFO, MAP, READ, RESIZED, ROOT, STATS, UNMAP, WRITE};
 use bucket_cell::trace;
 use cladefs_core::extent_requests::protocol::{
     self, Bounds, MAX_EXTENT, MAX_READABLE, MAX_WRITABLE, RequestHeader, Response,
@@ -66,8 +67,8 @@ const BOUNDS: Bounds = Bounds {
 };
 
 /// The most requests a stream has in flight, from its reading to its reply's writing: its reading
-/// waits for one to be done past them. A VMM's device's queue's worth (`QUEUE_SIZE`).
-const STREAM_REQUESTS: usize = protocol::QUEUE_SIZE as usize;
+/// waits for one to be done past them.
+const STREAM_REQUESTS: usize = 256;
 
 /// The most bytes a stream's requests in flight hold, what the device reads and writes of each,
 /// beside the tenant's bytes in flight that their serving holds too: its reading waits for room
@@ -144,6 +145,10 @@ pub(super) enum GuestStream {
     Unstarted,
     Listening {
         listener: Arc<OwnedFd>,
+        /// Write end of the wakeup pipe polled alongside `listener`; dropping it wakes
+        /// `accept_streams` on macOS too, where `shutdown()` on a listening Unix socket returns
+        /// `ENOTCONN` without waking `poll()`.
+        _stop: OwnedFd,
         streams: Streams,
     },
     Stopped,
@@ -428,7 +433,8 @@ impl Drop for Slot {
     }
 }
 
-/// The requests a guest sends on a stream: doc-4's data requests (`F_STREAM`).
+/// The requests a guest sends on a stream: doc-4's data requests and device-state requests
+/// (`F_STREAM`, board 14663, board 15014).
 fn on_stream(type_: u32) -> bool {
     matches!(
         type_,
@@ -439,6 +445,9 @@ fn on_stream(type_: u32) -> bool {
             | protocol::VIRTIO_EXTENT_T_ROOT
             | protocol::VIRTIO_EXTENT_T_INFO
             | protocol::VIRTIO_EXTENT_T_RESERVE
+            | protocol::VIRTIO_EXTENT_T_RESIZED
+            | protocol::VIRTIO_EXTENT_T_FREEZE
+            | protocol::VIRTIO_EXTENT_T_STATS
     )
 }
 
@@ -465,21 +474,25 @@ fn of_disk(type_: u32) -> Option<bool> {
 }
 
 /// A [`crate::wire::GUEST_STREAM`]: its streams' uploaded commits answered once ordered if
-/// `ordered_only`, each stream beginning with `token`; its guest's window the VM's pmem device
-/// `window`, if it named one, its cell's block device if `disk` (board 14870).
+/// `ordered_only`, its filesystem already frozen if `frozen` (board 15014), each stream beginning
+/// with `token`; its guest's window the VM's pmem device `window`, if it named one, its cell's
+/// block device if `disk` (board 14870).
 pub(super) struct Started<'a> {
     pub ordered_only: bool,
+    pub frozen: bool,
     pub token: [u8; STREAM_TOKEN_LEN],
     pub window: Option<&'a str>,
     pub disk: bool,
 }
 
-/// What a guest tells its device beside its cell's requests goes to its VMM's device, on its
-/// queues: never on a stream, which refuses those requests before they are served ([`on_stream`]).
-struct OnItsQueues;
-
-impl GuestNotices for OnItsQueues {
-    fn set_frozen(&self, _: bool) {}
+/// What a guest tells its device beside its cell's requests (`FREEZE`, `RESIZED`), served on the
+/// stream (board 15014): `frozen` lives authoritatively on [`Connection`], while `RESIZED` is
+/// pushed synchronously to the VM process in [`Connection::resized`] (`Told::Resized` /
+/// `Made::ResizedAck`) before settling `shrinking` and replying to the guest (hotbed review 247).
+impl GuestNotices for Connection {
+    fn set_frozen(&self, frozen: bool) {
+        self.frozen.store(frozen, Ordering::Release);
+    }
 
     fn resize_answered(&self, _: u64, _: bool) {}
 }
@@ -494,7 +507,7 @@ impl Connection {
         listener: OwnedFd,
         answer: super::Answer,
     ) {
-        let Started { ordered_only, token, window, disk } = started;
+        let Started { ordered_only, frozen, token, window, disk } = started;
         let named = window.is_some();
         let reply = answer.reply_header();
         let started = self.serving().and_then(|_| {
@@ -508,11 +521,16 @@ impl Connection {
                 GuestStream::Listening { .. } => return Err(Errno::EEXIST),
                 GuestStream::Stopped => return Err(Errno::EBADF),
             }
+            self.frozen.store(frozen, Ordering::Release);
             if let Some(window) = window {
                 // Unstarted until now, so never named before.
                 let _ = self.stream_window.set(window.into());
                 self.stream_disk.store(disk, Ordering::Release);
             }
+            let (stop_read, stop_write) = make_stop_pipe().map_err(|err| {
+                log::error!("cladefsd: creating guest stream stop pipe: {err}");
+                Errno::EMFILE
+            })?;
             let streams = Arc::new(Mutex::new(Vec::new()));
             let (connection, accepting, accepted) =
                 (self.clone(), listener.clone(), streams.clone());
@@ -520,13 +538,19 @@ impl Connection {
             std::thread::Builder::new()
                 .name("cladefsd stream accept".into())
                 .spawn(move || {
-                    connection.accept_streams(&accepting, &accepted, ordered_only, token)
+                    connection.accept_streams(
+                        &accepting,
+                        &stop_read,
+                        &accepted,
+                        ordered_only,
+                        token,
+                    )
                 })
                 .map_err(|err| {
                     log::error!("cladefsd: accepting a guest's streams: {err}");
                     Errno::EAGAIN
                 })?;
-            *state = GuestStream::Listening { listener, streams };
+            *state = GuestStream::Listening { listener, _stop: stop_write, streams };
             Ok(())
         });
         // Its window, restored, maps what it did before the guest runs (board 14696); a disk's
@@ -569,12 +593,13 @@ impl Connection {
 
     /// Accepts its guest's streams on `listener`, recording each in `streams`, and serves each on
     /// threads of its own: any connection from another process closed, until the connection's stop
-    /// shuts the listener down, or it fails permanently. Transient resource exhaustion
-    /// (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) backs off and retries (board 14983, matching
-    /// `server::serve_as`).
+    /// closes `stop_read`'s peer (or shuts the listener down), or it fails permanently. Transient
+    /// resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) backs off and retries (board
+    /// 14983, matching `server::serve_as`).
     fn accept_streams(
         self: Arc<Self>,
         listener: &OwnedFd,
+        stop_read: &OwnedFd,
         streams: &Streams,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
@@ -588,11 +613,14 @@ impl Connection {
         let mut failing = false;
         loop {
             // Waited for here, not in the accept, which the VM process may make return at once
-            // (`O_NONBLOCK`, the listener's file its too), which would spin; woken by a shutdown.
-            let mut poll =
-                libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
-            // SAFETY: Polls one descriptor this holds.
-            if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
+            // (`O_NONBLOCK`, the listener's file its too), which would spin; woken by `stop_read`
+            // closing on stop (portable across Linux and macOS) or by a shutdown.
+            let mut polls = [
+                libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: stop_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            // SAFETY: Polls two descriptors this holds.
+            if unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, -1) } < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
                     continue;
@@ -607,6 +635,11 @@ impl Connection {
                     continue;
                 }
                 log::error!("cladefsd: waiting for a guest's stream: {err}");
+                return;
+            }
+            if polls[1].revents != 0 {
+                // SAFETY: Shuts down a listener this holds.
+                unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
                 return;
             }
             let accepted = accept(listener);
@@ -823,8 +856,10 @@ impl Connection {
             let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *state, GuestStream::Stopped)
         };
-        if let GuestStream::Listening { listener, streams } = stopped {
-            // SAFETY: Shuts down a listener this holds: its accepting thread woken, which ends.
+        if let GuestStream::Listening { listener, _stop, streams } = stopped {
+            // Drop `_stop` first so `accept_streams` wakes immediately on both Linux and macOS.
+            drop(_stop);
+            // SAFETY: Shuts down a listener this holds.
             unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
             for stream in streams.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
                 let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -885,12 +920,29 @@ impl Connection {
         };
         // cladefs: its bytes held in its tenant's bytes in flight, as a socket's request's data is
         // (TASK-149.35): answered with nothing written if the connection ends waiting for room.
-        let bytes = (readable.len() + writable) as u64;
-        if self.take_in_flight(bytes).await.is_err() {
-            return;
+        // Tiny fixed-size control requests that wait on the VM wire (`PRIVATE`, `UNMAP`, `RESIZED`)
+        // hold no tenant in-flight credit (matching their 0-byte VM-wire equivalents and bounded by
+        // `replies.credit`) so they can never deadlock against an oversized `MAPPINGS` reservation
+        // blocking the VM-wire receiver (hotbed review 247).
+        let skips_in_flight = match type_ {
+            protocol::VIRTIO_EXTENT_T_PRIVATE | protocol::VIRTIO_EXTENT_T_UNMAP => {
+                readable.len() == size_of::<RequestHeader>() + size_of::<protocol::UnmapArgs>()
+                    && writable == size_of::<Response>()
+            }
+            protocol::VIRTIO_EXTENT_T_RESIZED => {
+                readable.len() == size_of::<RequestHeader>() + size_of::<protocol::ResizedArgs>()
+                    && writable == size_of::<Response>()
+            }
+            _ => false,
+        };
+        if !skips_in_flight {
+            let bytes = (readable.len() + writable) as u64;
+            if self.take_in_flight(bytes).await.is_err() {
+                return;
+            }
+            // Held until its reply is written, as its bytes are.
+            answer.hold(InFlight { connection: self.clone(), bytes });
         }
-        // Held until its reply is written, as its bytes are.
-        answer.hold(InFlight { connection: self.clone(), bytes });
         let mut buffers = Buffers::new();
         // SAFETY: The future's own bytes, which outlive the request's serving, below, and which
         // nothing else accesses meanwhile.
@@ -898,7 +950,7 @@ impl Connection {
             buffers.push_readable(readable.as_mut_ptr(), readable.len());
             buffers.push_writable(written.as_mut_ptr(), writable).expect("within MAX_WRITABLE");
         }
-        let dialect = Guest { notices: &OnItsQueues, ordered_only };
+        let dialect = Guest { notices: &*self, ordered_only };
         let parent = answer.span.parent();
         let served = handle(&*self, &dialect, bounds, buffers);
         let handled = cladefs_core::request::within(guest_request, parent.around(served)).await;
@@ -1210,9 +1262,13 @@ fn kind_of(type_: u32) -> Option<u32> {
         protocol::VIRTIO_EXTENT_T_READ => READ,
         protocol::VIRTIO_EXTENT_T_WRITE => WRITE,
         protocol::VIRTIO_EXTENT_T_FREE => FREE,
+        protocol::VIRTIO_EXTENT_T_MAP => MAP,
+        protocol::VIRTIO_EXTENT_T_UNMAP => UNMAP,
         protocol::VIRTIO_EXTENT_T_COMMIT => COMMIT,
         protocol::VIRTIO_EXTENT_T_ROOT => ROOT,
         protocol::VIRTIO_EXTENT_T_INFO => INFO,
+        protocol::VIRTIO_EXTENT_T_RESIZED => RESIZED,
+        protocol::VIRTIO_EXTENT_T_STATS => STATS,
         _ => return None,
     })
 }
@@ -1508,15 +1564,28 @@ impl Connection {
         }
         let done = Done(self.prefaulting.clone());
         let page_ins = self.page_ins.clone();
+        let peer = self.peer.clone();
         let unit = cladefs_core::dax::map_unit();
+        let end = at.saturating_add(len);
         drop(tokio::spawn(async move {
             let _done = done;
-            for offset in (at..at.saturating_add(len)).step_by(unit as usize) {
+            let mut faulted_end = at;
+            for offset in (at..end).step_by(unit as usize) {
                 let Ok(_turn) = page_ins.acquire().await else {
-                    return;
+                    break;
                 };
                 if window.fault(offset, cladefs_core::Access::Read).await.is_err() {
-                    return;
+                    break;
+                }
+                faulted_end = offset.saturating_add(unit).min(end);
+            }
+            let faulted_len = faulted_end.saturating_sub(at);
+            if faulted_len > 0
+                && cladefs_core::protocol::check_window_range(at, faulted_len).is_ok()
+            {
+                let (header, payload) = Told::Prefault { offset: at, len: faulted_len }.encode();
+                if let Err(err) = peer.sender.send(header, payload, &[]) {
+                    log::debug!("cladefsd: telling a VM process to prefault its window: {err}");
                 }
             }
         }));
@@ -1538,20 +1607,62 @@ impl GuestBackend for Connection {
         }
     }
 
-    async fn make_private(&self, _: u64, _: u64) -> Result<(), Errno> {
+    async fn make_private(&self, window_offset: u64, len: u64) -> Result<(), Errno> {
+        cladefs_core::protocol::check_window_range(window_offset, len)?;
+        if self.stream_window.get().is_some() {
+            return Ok(());
+        }
+        if self.window.with(Mutex::lock).is_none() {
+            return Err(Errno::EINVAL);
+        }
+        self.request_make_private(window_offset, len).await
+    }
+
+    async fn answer_stats(&self, ask: u64, guest: Option<&str>) -> Result<(), Errno> {
+        self.report.answered(ask, guest)
+    }
+
+    async fn resized(&self, capacity: u64, took: bool) -> Result<(), Errno> {
+        if capacity != 0 {
+            self.request_resized(capacity, took).await?;
+        }
+        self.shrinking.answered(capacity, took);
         Ok(())
-    }
-
-    async fn answer_stats(&self, _: u64, _: Option<&str>) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
-    }
-
-    async fn resized(&self, _: u64, _: bool) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
     }
 
     /// cladefs: the grant its guest's filesystem budgets against, its cell's (board 14982).
     async fn grant(&self, ceiling: u64) -> Result<(), Errno> {
         self.serving()?.grant(ceiling)
+    }
+}
+
+/// Creates a close-on-exec wakeup pipe `(read_end, write_end)` so `stop_guest_stream` wakes
+/// `accept_streams` portably on both Linux and macOS.
+fn make_stop_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as libc::c_int; 2];
+    #[cfg(not(target_os = "linux"))]
+    {
+        // SAFETY: `fds` points to 2 valid `c_int` slots.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: Both descriptors were just created by `pipe`.
+        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&r, &w] {
+            // SAFETY: Valid descriptor owned by `r`/`w`.
+            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok((r, w))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `fds` points to 2 valid `c_int` slots.
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: Both descriptors were just created by `pipe2`.
+        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
     }
 }

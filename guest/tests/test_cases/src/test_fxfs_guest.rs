@@ -1638,18 +1638,6 @@ mod guest {
         fs::remove_dir(&dir).unwrap();
     }
 
-    /// How many requests each of the device's request queues has taken.
-    fn queue_requests() -> Vec<u64> {
-        let devices: Vec<_> = fs::read_dir("/sys/bus/virtio/drivers/virtio_extent")
-            .unwrap()
-            .map(|entry| entry.unwrap().path().join("queues"))
-            .filter(|path| path.exists())
-            .collect();
-        assert_eq!(devices.len(), 1, "{devices:?}");
-        let counts = fs::read_to_string(&devices[0]).unwrap();
-        counts.lines().map(|count| count.parse().unwrap()).collect()
-    }
-
     /// The kernel's text is where vmlinux links it, unrandomized: Firecracker boots the ELF at its
     /// 64-bit entry, past the decompressor, which alone randomizes it (KASLR, RANDOMIZE_BASE), so
     /// that the symbols the build's vmlinux has symbolize host profiles of the guest and its stacks
@@ -1681,17 +1669,13 @@ mod guest {
         assert!(commit.bytes().all(|byte| byte.is_ascii_hexdigit()), "{build:?}");
     }
 
-    /// The driver uses a request queue per CPU, of the device's four (cladefs TASK-26.18.5): a
-    /// writer on each CPU fsyncs a file, through its CPU's queue. cladefs board 14663: or, its
-    /// data requests going over vsock (`F_STREAM`, CLADEFS_EXTENT_STREAM), each writer's writes and
-    /// commits through the stream, which replies to each.
+    /// Concurrent writers pinned across CPUs each fsync a file over the extent stream (boards
+    /// 14663, 15014): each writer's writes and commits go through the stream, which replies to
+    /// each.
     fn queue_per_cpu() {
-        let cpus = std::thread::available_parallelism().unwrap().get();
-        let before = queue_requests();
-        assert_eq!(before.len(), cpus.min(4), "the driver's queues");
-        let streamed = device_has_feature(12);
-        let stream_before = stream_requests();
-        let writers: Vec<_> = (0..before.len())
+        let cpus = std::thread::available_parallelism().unwrap().get().min(4);
+        let (sent_before, replies_before) = stream_requests();
+        let writers: Vec<_> = (0..cpus)
             .map(|cpu| {
                 std::thread::spawn(move || {
                     let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -1711,23 +1695,15 @@ mod guest {
         for writer in writers {
             writer.join().unwrap();
         }
-        if streamed {
-            // A write and a commit at least each, sent and replied to, the writers' every request
-            // done: others, the filesystem's own in the background, may be in flight still.
-            let (sent, replies) = stream_requests();
-            let writers = before.len() as u64;
-            let (sent_before, replies_before) = stream_before;
-            assert!(sent >= sent_before + 2 * writers, "{sent} sent, {sent_before} before");
-            assert!(
-                replies >= replies_before + 2 * writers,
-                "{replies} replies, {replies_before} before"
-            );
-            return;
-        }
-        let after = queue_requests();
-        for (queue, (before, after)) in before.iter().zip(&after).enumerate() {
-            assert!(after > before, "queue {queue} took no request: {after} of {before}");
-        }
+        // A write and a commit at least each, sent and replied to, the writers' every request
+        // done: others, the filesystem's own in the background, may be in flight still.
+        let (sent, replies) = stream_requests();
+        let writers = cpus as u64;
+        assert!(sent >= sent_before + 2 * writers, "{sent} sent, {sent_before} before");
+        assert!(
+            replies >= replies_before + 2 * writers,
+            "{replies} replies, {replies_before} before"
+        );
     }
 
     /// The extent-store device's directory in sysfs, its driver's one.
@@ -1735,16 +1711,10 @@ mod guest {
         let devices: Vec<_> = fs::read_dir("/sys/bus/virtio/drivers/virtio_extent")
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.join("queues").exists())
+            .filter(|path| path.join("stream").exists())
             .collect();
         assert_eq!(devices.len(), 1, "{devices:?}");
         devices[0].clone()
-    }
-
-    /// Whether the extent-store device and its driver took feature `bit` (virtio's `features`).
-    fn device_has_feature(bit: usize) -> bool {
-        let features = fs::read_to_string(device_dir().join("features")).unwrap();
-        features.as_bytes().get(bit) == Some(&b'1')
     }
 
     /// The requests the extent-store device's stream sent, and the replies it read (board 14663).

@@ -419,7 +419,7 @@ impl Filesystem {
             }
             return resizer.answer(asked, took).await;
         }
-        if capacity > current {
+        if asked == 0 && capacity > current {
             allocator.set_device_size(capacity)?;
             resizer.set_capacity(capacity);
         }

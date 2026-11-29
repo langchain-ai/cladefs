@@ -626,6 +626,7 @@ impl Snapshot {
         let snapshot: Vec<ExtentStore> = m.extent_stores.iter().map(extent_store).collect();
         let unplaced = |store: &ExtentStore| ExtentStore {
             cell: ExtentCell::Directory(PathBuf::new()),
+            stream_port: None,
             ..store.clone()
         };
         if config.extent_stores.iter().map(unplaced).ne(snapshot.iter().map(unplaced)) {

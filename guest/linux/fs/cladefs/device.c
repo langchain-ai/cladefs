@@ -91,8 +91,7 @@ struct cladefs_device *cladefs_device_find(const char *tag, size_t len, struct c
 	spin_lock_init(&dev->lock);
 	init_waitqueue_head(&dev->wait);
 	config = virtio_extent_config(vext);
-	/* Memory not aligned to pages spans one more page than its length needs. */
-	max_io = min_t(u64, config->max_transfer, (u64)(config->max_segments - 1) * PAGE_SIZE);
+	max_io = config->max_transfer;
 	*info = (struct cladefs_device_info) {
 		.block_size = config->block_size,
 		.max_io = rounddown(max_io, config->block_size),

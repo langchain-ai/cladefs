@@ -113,7 +113,9 @@ impl Resizing {
     /// told the capacity it kept, changes nothing.
     pub fn answered(&self, capacity: u64, took: bool) {
         let _changing = self.changing.lock().expect("Poisoned lock");
-        if self.asked.load(Ordering::Acquire) != capacity {
+        // `asked == 0` encodes no pending shrink ask: refuse a zero-capacity answer so it never
+        // matches the sentinel and overwrites the advertised capacity (hotbed review 247).
+        if capacity == 0 || self.asked.load(Ordering::Acquire) != capacity {
             return;
         }
         self.asked.store(0, Ordering::Release);
@@ -190,18 +192,6 @@ impl Notices {
     /// The guest's filesystem is frozen, if `frozen`, or thawed.
     pub(crate) fn set_frozen(&self, frozen: bool) {
         self.frozen.store(frozen, Ordering::Release);
-    }
-}
-
-/// What the guest tells its device beside its requests, as the guest's dialect serves them
-/// (`cladefs::extent_requests::Guest`).
-impl cladefs::extent_requests::GuestNotices for Notices {
-    fn set_frozen(&self, frozen: bool) {
-        Notices::set_frozen(self, frozen);
-    }
-
-    fn resize_answered(&self, capacity: u64, took: bool) {
-        self.resizing.answered(capacity, took);
     }
 }
 

@@ -20,14 +20,9 @@
 //! - [`Config`]: a device's configuration, as a VMM's user gives it.
 //! - [`Device`]: a device's cell, configuration space, notices, DAX window (on macOS mapped by
 //!   the VMM as cladefs's stage says, [`window_fault`] taking the guest's faults, board 13069) and
-//!   snapshots, which a VMM's adapter holds beside its transport's state.
-//! - [`Buffers`], [`handle`], [`Guest`] and [`Requests`]: serving a request whose buffers the
-//!   adapter took off a queue, over any [`GuestBackend`], with the interpreter every transport of
-//!   doc-4's requests shares, in the guest's [`Dialect`]; [`Workers`], a thread each queue, taking
-//!   requests off a [`RequestQueue`] of the VMM's transport as its event (an eventfd, or a pipe on
-//!   macOS) is notified, and returning them.
-//! - [`RequestQueue`], [`QueueInterrupt`], [`ConfigInterrupt`], [`WindowVm`] and
-//!   [`PrefaultGuestMemory`]: what only the VMM can do,
+//!   snapshots, which a VMM's adapter holds beside its transport's state. All guest requests travel
+//!   over the device's vsock stream directly to the extent daemon (board 15014).
+//! - [`ConfigInterrupt`], [`WindowVm`] and [`PrefaultGuestMemory`]: what only the VMM can do,
 //!   which its adapter implements.
 //! - [`persist`]: the device in a snapshot of its VM, as plain values.
 //! - [`vcpu`] (Linux): a VMM's vCPUs' retries of a guest's accesses failing as the window changes,
@@ -44,12 +39,10 @@ mod device;
 pub mod kvm;
 mod notices;
 pub mod persist;
-mod requests;
 mod sync;
 #[cfg(target_os = "linux")]
 pub mod vcpu;
 mod window;
-mod workers;
 
 pub use config::{CacheType, Config, ConfigError, PRIVATE_MAX_DEFAULT, StreamConfig, private_max};
 pub use device::{ActivateError, Device, Error, OnLost, ReleaseError, ShmRegion};
@@ -60,13 +53,11 @@ pub use persist::SnapshotMode;
 pub use cladefs::extent_requests::{
     Backend, Buffers, BuffersError, Dialect, Guest, GuestBackend, GuestNotices, handle, protocol,
 };
-pub use requests::{Requests, Served};
 #[cfg(target_os = "linux")]
 pub use window::dax_window_at;
 pub use window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowVm};
 #[cfg(not(target_os = "linux"))]
 pub use window::{is_window, window_fault};
-pub use workers::{Popped, QueueInterrupt, RequestQueue, WorkerQueue, Workers};
 
 /// An error of the VMM's, which the device passes on.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

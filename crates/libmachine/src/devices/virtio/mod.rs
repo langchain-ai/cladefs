@@ -61,20 +61,6 @@ pub(crate) struct PlacedShm {
     pub(crate) bar_size: u64,
 }
 
-/// What a device whose own threads serve its queues ([`VirtioDevice::serves_its_queues`]) is
-/// given as the driver activates it: the queues the driver set up, guest memory, each queue's
-/// notification event, and the eventfds of the MSI-X vectors the driver chose for each queue and
-/// for configuration changes, which interrupt the guest when signalled, from any thread, without
-/// the transport (whose lock a reset holds while the device's threads finish).
-pub(crate) struct OwnQueues<'a> {
-    pub(crate) queues: &'a [DeviceQueue],
-    pub(crate) mem: &'a GuestMemoryMmap,
-    pub(crate) notify: &'a [EventFd],
-    /// Each queue's vector's eventfd: none for a queue with no vector.
-    pub(crate) queue_vectors: Vec<Option<EventFd>>,
-    pub(crate) config_vector: Option<EventFd>,
-}
-
 /// A device's own state in a snapshot: what it keeps outside guest memory
 /// and the transport, with a version of the device's choosing. A device
 /// refuses a version it did not write (no conversions: AGENTS.md).
@@ -128,24 +114,18 @@ pub(crate) trait VirtioDevice: Send {
     fn placed_shm(&self) -> Option<PlacedShm> {
         None
     }
-    /// Whether threads of its own serve its queues, rather than the device thread through
-    /// [`process_queue`](Self::process_queue): the device thread then leaves its queues'
-    /// notification events alone, and the driver's DRIVER_OK reaches it as
-    /// [`activate_queues`](Self::activate_queues).
-    fn serves_its_queues(&self) -> bool {
-        false
-    }
     /// The driver set DRIVER_OK having accepted `features`.
     fn activate(&mut self, _features: u64) {}
-    /// The driver set DRIVER_OK having accepted `features`, for a device that
-    /// [serves its queues](Self::serves_its_queues): it starts serving `own`'s, copies of the
-    /// transport's, until the driver resets it. An error refuses the activation: the device
-    /// needs a reset (DEVICE_NEEDS_RESET); telling of it is the device's.
-    fn activate_queues(&mut self, _features: u64, _own: OwnQueues<'_>) -> crate::error::Result<()> {
-        Err(crate::error::Error::InvalidConfig(format!(
-            "virtio device type {:#x} does not serve its own queues",
-            self.device_type()
-        )))
+    /// The driver set DRIVER_OK having accepted `features`, with the eventfd of its MSI-X
+    /// configuration change vector (`config_vector`, if any). An error refuses the activation:
+    /// the device needs a reset (DEVICE_NEEDS_RESET).
+    fn activate_with_config(
+        &mut self,
+        features: u64,
+        _config_vector: Option<EventFd>,
+    ) -> crate::error::Result<()> {
+        self.activate(features);
+        Ok(())
     }
     /// The driver reset the device.
     fn reset(&mut self) {}
@@ -169,19 +149,9 @@ pub(crate) trait VirtioDevice: Send {
         false
     }
 
-    /// Stops the threads of a device that serves its own queues
-    /// ([`serves_its_queues`](Self::serves_its_queues)), once what they took is served, and gives
-    /// back each queue they served, by index, as they left it: for a snapshot, which saves the
-    /// queues where they are. The transport starts the device on them again after it
-    /// ([`activate_queues`](Self::activate_queues)). Nothing by default.
-    fn pause_queues(&mut self) -> Vec<(usize, DeviceQueue)> {
-        Vec::new()
-    }
-
     /// Takes what a snapshot of the machine needs of the device besides its
-    /// [`save`](Self::save), as `mode` says, its queues paused: an extent store device's
-    /// version of its cell (or a migration's mappings), the state a restore makes the device
-    /// from again. None by default.
+    /// [`save`](Self::save), as `mode` says: an extent store device's version of its cell (or a
+    /// migration's mappings), the state a restore makes the device from again. None by default.
     fn take_snapshot(
         &mut self,
         _mode: virtio_extent::SnapshotMode,

@@ -309,7 +309,8 @@ pub struct ExtentBody {
     pub sequence: u64,
 }
 
-/// Inline body of [`UNMAP`], [`STAGE_UNMAP`] and [`STAGE_MAPPED`].
+/// Inline body of [`UNMAP`], [`STAGE_UNMAP`], [`STAGE_MAPPED`], [`MAKE_PRIVATE`] and
+/// [`PREFAULT`].
 #[repr(C)]
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
@@ -600,7 +601,15 @@ const _: () = {
 /// Version 28: a [`GUEST_STREAM`] names its guest's pmem window after its token, whose `MAP`,
 /// `UNMAP` and `PRIVATE` come on its streams then (board 14804).
 /// Version 29: [`GUEST_STREAM_DISK`], a window that is the cell's block device (board 14870).
-pub const VERSION: u64 = 29;
+/// Version 30: guest state requests (`FREEZE`, `RESIZED`, `STATS`) travel over the guest stream
+/// (board 15014): [`GUEST_STREAM_FROZEN`] initializes the stream's frozen state on restore/reopen,
+/// [`FORK_FROZEN`] requires it on a versioned snapshot (`EPERM` when unfrozen),
+/// [`MAPPINGS_FROZEN`] reports it in a [`MAPPINGS`] reply's flags, [`RESIZED_TOLD`]/[`RESIZED_ACK`]
+/// synchronously push a stream `RESIZED` answer back to the VM process without a configuration
+/// interrupt, [`MAKE_PRIVATE`]/[`PRIVATE_ACK`] forward stream `PRIVATE` requests for a cell's own
+/// DAX window to the VM process's second stage, and [`PREFAULT`] asks the VM process to install
+/// and hypervisor-prefault pages mapped for a stream `MAP_PREFAULT`.
+pub const VERSION: u64 = 30;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -757,6 +766,14 @@ pub const MAX_STATS: usize = cladefs_core::protocol::MAX_STATS;
 /// `ENOTSUP` where the daemon serves none (not Linux, or under madsim). The reply, of no
 /// descriptor, says it listens.
 pub const GUEST_STREAM: u32 = 35;
+/// cladefs: the VM process's answer to a daemon's [`MAKE_PRIVATE`] request `id` (board 15014):
+/// `status` is 0 or a negative Linux errno (`EINVAL`, `ENOMEM`, `EIO`), with no payload, flags,
+/// or descriptors. Nothing replies.
+pub const PRIVATE_ACK: u32 = 36;
+/// cladefs: the VM process's acknowledgement that it applied a daemon's [`RESIZED_TOLD`] `id`
+/// to its device configuration space (board 15014): `id` is non-zero, `status` is 0, with no
+/// payload, flags, or descriptors. Nothing replies.
+pub const RESIZED_ACK: u32 = 37;
 /// cladefs: a [`GUEST_STREAM`]'s guest's cache is `Unsafe`.
 pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
 /// cladefs: a [`GUEST_STREAM`]'s window, the pmem device it names, is the cell's block device,
@@ -764,6 +781,9 @@ pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
 /// image, a `COMMIT` writing what the guest wrote in the window into the image, an `UNMAP`
 /// discarding. With a window named alone.
 pub const GUEST_STREAM_DISK: u32 = 1 << 1;
+/// cladefs: a [`GUEST_STREAM`]'s guest's filesystem is already frozen (restored from a frozen
+/// snapshot or reopened after a frozen migration abort, board 15014).
+pub const GUEST_STREAM_FROZEN: u32 = 1 << 2;
 /// cladefs: the most bytes of the pmem device's ID a [`GUEST_STREAM`] names (board 14804).
 pub const GUEST_STREAM_WINDOW_MAX: usize = 64;
 /// cladefs: the bytes of a [`GUEST_STREAM`]'s token.
@@ -796,9 +816,15 @@ pub const FORKED_EPHEMERAL: u32 = 1 << 0;
 pub const FORK_QUIESCENT: u32 = 1 << 0;
 /// cladefs: a [`FORK`] that drops a version the connection made (TASK-575).
 pub const FORK_DROP: u32 = 1 << 1;
+/// cladefs: with [`FORK_QUIESCENT`], refuses with `EPERM` unless the guest's filesystem is frozen
+/// on the connection's stream (board 15014).
+pub const FORK_FROZEN: u32 = 1 << 2;
 /// cladefs: a [`MAPPINGS`] that fails with `EBUSY` if any extent is open (`!is_quiescent`), used
 /// when taking a live-migration snapshot or releasing a paused VM's cell without `make_version`.
 pub const MAPPINGS_QUIESCENT: u32 = 1 << 0;
+/// cladefs: set in a [`MAPPINGS`] reply's `Header::flags` when the guest's filesystem is frozen on
+/// the connection's stream (board 15014).
+pub const MAPPINGS_FROZEN: u32 = 1 << 0;
 /// cladefs: a [`MAP`] that warms each mapped extent range in the daemon's extent cache before
 /// installing the mappings, so lazy memory-cell node maps prefault without a throwaway `READ` IPC
 /// copy (board 11681, board 11697).
@@ -863,6 +889,19 @@ pub const CAPACITY_ASK: u32 = 1 << 0;
 /// cladefs: asks the VM process for its stats and its guest's, as of now: ask `args[0]`, which its
 /// [`STATS`] answers, those asked before it among them (TASK-111.4).
 pub const STATS_ASK: u32 = 109;
+/// cladefs: tells the VM process that its guest answered a shrink ask on its stream (board 15014):
+/// `id` is non-zero and echoed back in [`RESIZED_ACK`], [`CapacityBody`] carries the asked
+/// capacity, and [`RESIZED_TOLD_TOOK`] says whether the guest took it, clearing the pending ask
+/// in configuration space without raising a config interrupt.
+pub const RESIZED_TOLD: u32 = 111;
+pub const RESIZED_TOLD_TOOK: u32 = 1 << 0;
+/// cladefs: asks the VM process to make [`RangeBody`] (`offset`, `len`) of its DAX window private
+/// on its second stage for a guest stream `PRIVATE` request (board 15014): `id` is non-zero and
+/// echoed back in [`PRIVATE_ACK`].
+pub const MAKE_PRIVATE: u32 = 112;
+/// cladefs: asks the VM process to install and hypervisor-prefault [`RangeBody`] (`offset`, `len`)
+/// of its DAX window for a guest stream `MAP_PREFAULT` hint (board 15014). Nothing replies.
+pub const PREFAULT: u32 = 113;
 // 107 asked the guest to seal, writable DAX's (TASK-153.15), not reused.
 /// A stage operation the daemon waits for the VM process to acknowledge ([`ACK`]), as it must for
 /// one that takes access to a page away, before it frees the page or shares it.

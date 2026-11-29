@@ -172,7 +172,6 @@ mod host {
             let mut vm = Vm::new(2, 512)?;
             vm.guest_kernel()?;
             vm.cell_id_served("extents", cell, CAPACITY, 0, &tenant_socket);
-            vm.stream();
 
             // Short, as Unix sockets' paths must be: the test's directory may be deep. Record the
             // bound socket path in `test_setup.tmp_dir` so `Test::check` in the parent runner

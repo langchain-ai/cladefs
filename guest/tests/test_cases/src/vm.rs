@@ -73,9 +73,6 @@ pub struct Vm {
     /// cladefs: the extent daemon whose memory backend its memory is, and whether the new memory
     /// cell is ephemeral ([`Vm::memory_backend`], [`Vm::memory_backend_ephemeral`]).
     memory_backend: Option<(PathBuf, bool)>,
-    /// cladefs: send extent-store requests over vsock (`VIRTIO_EXTENT_F_STREAM` + `F_GRANT`)
-    /// regardless of `CLADEFS_EXTENT_STREAM` ([`Vm::stream`], board 14982).
-    force_stream: bool,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -107,19 +104,8 @@ fn balloon() -> anyhow::Result<bool> {
     }
 }
 
-/// cladefs: whether every extent-store device's guest sends its data requests over vsock to the
-/// extent daemon, which serves them itself (doc-4's stream transport, board 14663), rather than on
-/// the device's queues: CLADEFS_EXTENT_STREAM=1, what an A/B against the queues turns on. Off unset.
-fn extent_stream() -> anyhow::Result<bool> {
-    match std::env::var("CLADEFS_EXTENT_STREAM").as_deref() {
-        Ok("0") | Err(_) => Ok(false),
-        Ok("1") => Ok(true),
-        Ok(other) => anyhow::bail!("CLADEFS_EXTENT_STREAM is 0, 1 or unset, not {other:?}"),
-    }
-}
-
-/// cladefs: the vsock port of the first extent-store device's stream, the others' after it
-/// ([`extent_stream`]): "FX", clear of the ports the tests' guests connect to.
+/// cladefs: the vsock port of the first extent-store device's stream, the others' after it:
+/// "FX", clear of the ports the tests' guests connect to.
 const STREAM_PORT: u32 = 0x4658_0000;
 
 impl Vm {
@@ -157,7 +143,6 @@ impl Vm {
             kill_instead: None,
             loops: Vec::new(),
             memory_backend: None,
-            force_stream: false,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_backend(Path::new(&cladefsd));
@@ -305,9 +290,7 @@ impl Vm {
 
     /// cladefs: makes the DAX window of the extent-store device added last, which has none of its
     /// own, a pmem device of its ID, of `window` bytes, whose memory the VM's memory backend serves
-    /// (doc-4's `F_PMEM_WINDOW`, board 14666): the VM's memory is one ([`Vm::memory_backend`]),
-    /// and the device's guest sends its requests over its stream, which it is given as the VM
-    /// boots, whatever CLADEFS_EXTENT_STREAM says.
+    /// (doc-4's `F_PMEM_WINDOW`, board 14666): the VM's memory is one ([`Vm::memory_backend`]).
     pub fn pmem_window(&mut self, window: u64) {
         let devices = self.config["cladefs"].as_array_mut().expect("an array");
         let device = devices.last_mut().expect("a device added");
@@ -324,17 +307,6 @@ impl Vm {
         let devices = self.config["cladefs"].as_array_mut().expect("an array");
         devices.last_mut().expect("a device added")["disk"] = true.into();
     }
-
-    /// cladefs: whether an extent-store device's window is a pmem device's ([`Vm::pmem_window`]).
-    fn has_pmem_window(&self) -> bool {
-        let backed = (self.config["pmem"].as_array().into_iter().flatten())
-            .filter(|device| device.get("size_mib").is_some())
-            .map(|device| &device["id"])
-            .collect::<Vec<_>>();
-        (self.config["cladefs"].as_array().into_iter().flatten())
-            .any(|device| backed.contains(&&device["id"]))
-    }
-
     /// Adds a writable virtio-pmem device on `image`, and returns its device in the guest.
     pub fn pmem(&mut self, id: &str, image: &Path) -> anyhow::Result<String> {
         let device = format!("/dev/pmem{}", self.pmems);
@@ -579,36 +551,25 @@ impl Vm {
         boot_args.push_str(" -- ");
         boot_args.push_str(test_case);
         self.config["boot-source"]["boot_args"] = boot_args.into();
-        if self.force_stream || extent_stream()? || self.has_pmem_window() {
+        if !self.config["cladefs"].as_array().expect("an array").is_empty() {
             self.stream_extents();
         }
         Ok(self.config)
     }
 
-    /// cladefs: forces the stream transport (`F_STREAM` and `F_GRANT`) on every extent-store
-    /// device of this VM regardless of `CLADEFS_EXTENT_STREAM` (board 14982).
-    pub fn stream(&mut self) {
-        self.force_stream = true;
-    }
-
     /// cladefs: `overrides`, a snapshot load's `cladefs_overrides`, with each of the extent-store
-    /// devices `ids` (in the order the VM added them) given its stream, if CLADEFS_EXTENT_STREAM
-    /// sends their data requests over vsock (board 14663): a snapshot holds none, the restored VM's
-    /// vsock device, at `uds`, connecting them where its own path says.
+    /// devices `ids` (in the order the VM added them) given its stream (boards 14663, 15014): a
+    /// snapshot holds none, the restored VM's vsock device, at `uds`, connecting them where its
+    /// own path says.
     pub fn stream_overrides(
         overrides: serde_json::Value,
         ids: &[&str],
         uds: &Path,
     ) -> anyhow::Result<serde_json::Value> {
-        if !extent_stream()? {
-            return Ok(overrides);
-        }
         Self::streamed_overrides(overrides, ids, uds)
     }
 
-    /// cladefs: `overrides`, as [`Vm::stream_overrides`] has them, each of `ids` given its stream
-    /// whatever CLADEFS_EXTENT_STREAM says: a pmem window's device, whose window's requests go on
-    /// none else ([`Vm::pmem_window`]).
+    /// cladefs: `overrides`, as [`Vm::stream_overrides`] has them, each of `ids` given its stream.
     pub fn streamed_overrides(
         mut overrides: serde_json::Value,
         ids: &[&str],
@@ -629,10 +590,9 @@ impl Vm {
         Ok(overrides)
     }
 
-    /// cladefs: has each extent-store device's guest send its data requests over vsock
-    /// ([`extent_stream`], board 14663): the VM's vsock device, given one if it has none, connects
-    /// them to `<uds_path>_<port>`, where the device binds the listener the extent daemon accepts
-    /// them on.
+    /// cladefs: gives each extent-store device its vsock stream (boards 14663, 15014): the VM's
+    /// vsock device, given one if it has none, connects them to `<uds_path>_<port>`, where the
+    /// device binds the listener the extent daemon accepts them on.
     fn stream_extents(&mut self) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static STREAMED: AtomicUsize = AtomicUsize::new(0);

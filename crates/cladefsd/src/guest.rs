@@ -155,7 +155,8 @@ impl Guest {
     /// version, as `CellClient::make_version` reads it, not its first argument, the cell's
     /// (TASK-698.5 found it so).
     pub async fn make_version(&self) -> Result<u64, Errno> {
-        Ok(Forked::decode(&self.call(&Request::Version).await?.header)?.version)
+        Ok(Forked::decode(&self.call(&Request::Version { require_frozen: false }).await?.header)?
+            .version)
     }
 
     /// Closes its connection, as a VM process that exits does: the daemon lets its cell go once
@@ -193,7 +194,22 @@ async fn receive(mut receiver: AsyncReceiver, sender: Arc<AsyncSender>, waiting:
             Ok(Told::Capacity { capacity, ask: true }) => {
                 Request::Resized { capacity, took: false }
             }
-            Ok(Told::Capacity { ask: false, .. }) => continue,
+            Ok(Told::Capacity { ask: false, .. } | Told::Prefault { .. }) => continue,
+            Ok(Told::Resized { id, .. }) => {
+                let (header, payload) = crate::codec::Made::ResizedAck { id }.encode();
+                if sender.send(header, payload, &[]).is_err() {
+                    break;
+                }
+                continue;
+            }
+            Ok(Told::MakePrivate { id, .. }) => {
+                let (header, payload) =
+                    crate::codec::Made::PrivateAck { id, status: Err(Errno::EINVAL) }.encode();
+                if sender.send(header, payload, &[]).is_err() {
+                    break;
+                }
+                continue;
+            }
             Ok(Told::Stage(stage)) => {
                 log::error!(
                     "a simulated guest, with no window, told of a stage operation: {stage:?}"

@@ -13,27 +13,23 @@ use cladefs::{CellClient, DaemonConnection, WindowMapping};
 use log::{error, info};
 use zerocopy::FromZeros;
 
-use crate::config::{Config, private_max};
+use crate::config::{Config, StreamConfig, private_max};
 use crate::notices::{ConfigInterrupt, Notices};
 use crate::persist::{ConfigState, MappingState, Snapshot, SnapshotError, SnapshotMode, State};
 use crate::protocol::{
-    Bounds, ConfigSpace, DAX_WINDOW_SHM_ID, MAX_EXTENT, MAX_ROOT, MAX_TAG_LEN, MAX_TRANSFER,
-    QUEUE_SIZE, STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
-    VIRTIO_EXTENT_F_PMEM_WINDOW, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_F_STREAM_WINDOW,
-    VIRTIO_EXTENT_VERSION,
+    ConfigSpace, DAX_WINDOW_SHM_ID, MAX_EXTENT, MAX_ROOT, MAX_TAG_LEN, MAX_TRANSFER,
+    STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
+    VIRTIO_EXTENT_F_PMEM_WINDOW, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_VERSION,
 };
-use crate::requests::Requests;
 use crate::window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowMemory, WindowVm};
-use crate::workers::{RequestQueue, WorkerQueue, Workers};
 
 /// What the VMM does as a device's extent daemon goes: stops the VM, the guest's disk gone,
 /// rather than going on with every request failing (TASK-50.2). Firecracker exits, saying why.
 pub type OnLost = Arc<dyn Fn() + Send + Sync>;
 
 /// `Ok` if a device `config` describes may have `window`, a pmem device's its VMM placed (board
-/// 14666): its guest's window requests go over its stream, so it has one; it has no window of its
-/// own; and its private pages are the window's at most. A disk's window is a pmem device's alone
-/// (board 14870).
+/// 14666): it has no window of its own, and its private pages are the window's at most. A disk's
+/// window is a pmem device's alone (board 14870).
 fn check_pmem_window(config: &Config, window: Option<PmemWindow>) -> Result<(), Error> {
     let Some(window) = window else {
         if config.disk {
@@ -41,9 +37,6 @@ fn check_pmem_window(config: &Config, window: Option<PmemWindow>) -> Result<(), 
         }
         return Ok(());
     };
-    if config.stream.is_none() {
-        return Err(Error::PmemWindowWithoutStream(config.id.clone()));
-    }
     if config.dax_window_size.is_some() {
         return Err(Error::TwoWindows(config.id.clone()));
     }
@@ -84,10 +77,10 @@ pub enum Error {
     #[error("Extent device {0}: the extent daemon serving its guest's stream: {1}")]
     Stream(String, cladefs::Errno),
     #[error(
-        "Extent device {0}: its DAX window is its VM's pmem device {0}, whose requests go over a \
-         stream, which it has none of"
+        "Extent device {0}: every extent device serves its guest over a vsock stream, which it \
+         has none configured"
     )]
-    PmemWindowWithoutStream(String),
+    StreamRequired(String),
     #[error(
         "Extent device {0} is a disk, whose window is its VM's pmem device of its ID: it has none \
          (a memory backend's pmem device of `size_mib`)"
@@ -105,19 +98,20 @@ pub enum Error {
     PmemWindowPrivateMax(String, u64, u64),
 }
 
-/// cladefs: has the extent daemon serve the guest's data requests over vsock, if `config` sends
-/// them so (board 14663), with `cell`: it accepts them on a listener bound where the VM's vsock
-/// device connects them, a restored or reopened device's bound again, its guest connecting again.
-/// Its streams begin with the token returned, a new one each time, which only the guest's kernel
-/// reads, the configuration's (`stream_token`, hotbed review 210): so that no process of the
-/// guest's, connecting to the port, is served. cladefs board 14804: with `pmem_window`, its
-/// window's requests come on the stream too, the daemon mapping its VM's pmem device of its ID.
+/// cladefs: has the extent daemon serve the guest's requests over vsock (board 14663, 15014), with
+/// `cell`: it accepts them on a listener bound where the VM's vsock device connects them, a
+/// restored or reopened device's bound again, its guest connecting again. Its streams begin with
+/// the token returned, a new one each time, which only the guest's kernel reads, the
+/// configuration's (`stream_token`, hotbed review 210): so that no process of the guest's,
+/// connecting to the port, is served. cladefs board 14804: with `pmem_window`, its window's
+/// requests map its VM's pmem device of its ID.
 fn start_stream(
     config: &Config,
+    stream: &StreamConfig,
     cell: &CellClient,
     pmem_window: Option<PmemWindow>,
-) -> Result<Option<[u8; STREAM_TOKEN_LEN]>, Error> {
-    let Some(stream) = &config.stream else { return Ok(None) };
+    frozen: bool,
+) -> Result<[u8; STREAM_TOKEN_LEN], Error> {
     let listener = bind_listener(&stream.listener)
         .map_err(|err| Error::StreamListener(config.id.clone(), stream.listener.clone(), err))?;
     let token = random_token()
@@ -125,9 +119,16 @@ fn start_stream(
     let ordered_only = config.cache_type.ordered_only();
     let window = pmem_window.map(|_| config.id.as_str());
     let disk = config.disk;
-    (cell.guest_stream(ordered_only, token, window, disk, std::os::fd::AsFd::as_fd(&listener)))
-        .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
-    Ok(Some(token))
+    cell.guest_stream(
+        ordered_only,
+        frozen,
+        token,
+        window,
+        disk,
+        std::os::fd::AsFd::as_fd(&listener),
+    )
+    .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
+    Ok(token)
 }
 
 /// A token of the kernel's randomness (`getrandom`).
@@ -235,7 +236,7 @@ pub struct ShmRegion {
 /// snapshot had it in guest memory.
 enum Making<'a> {
     Boot,
-    Restore { snapshot: &'a Snapshot, window_addr: Option<u64> },
+    Restore { snapshot: &'a Snapshot, window_addr: Option<u64>, frozen: bool },
 }
 
 /// A virtio extent-store device's VMM-independent half, on an extent store that cladefs's extent
@@ -255,9 +256,6 @@ pub struct Device {
     /// cladefs: its window, if the VMM placed it as a pmem device's, which the daemon serves
     /// (board 14666): it has no `window` of its own then.
     pmem_window: Option<PmemWindow>,
-    /// Whether its window's requests go over its stream, as its VMM has them
-    /// ([`WindowVm::window_requests_on_stream`]).
-    window_on_stream: bool,
     /// Whether the cell's window is created, which it is on the first activation.
     window_created: bool,
     /// Maps the window's pages for the guest as the cell maps them.
@@ -286,17 +284,11 @@ impl std::fmt::Debug for Device {
 }
 
 impl Device {
-    /// A device as `config` describes, with `queues` request queues, as its VM boots: opens its
-    /// cell, creating it if it doesn't exist, in the extent daemon listening at its
-    /// `cladefsd_socket`, and maps its DAX window, if it has one, into `vm`'s guest. `on_lost` stops
-    /// the VM as the daemon goes.
-    pub fn new(
-        config: Config,
-        queues: u16,
-        vm: Arc<dyn WindowVm>,
-        on_lost: OnLost,
-    ) -> Result<Self, Error> {
-        Self::make(config, Daemon::Socket, queues, Making::Boot, vm, on_lost)
+    /// A device as `config` describes, as its VM boots: opens its cell, creating it if it doesn't
+    /// exist, in the extent daemon listening at its `cladefsd_socket`, and maps its DAX window,
+    /// if it has one, into `vm`'s guest. `on_lost` stops the VM as the daemon goes.
+    pub fn new(config: Config, vm: Arc<dyn WindowVm>, on_lost: OnLost) -> Result<Self, Error> {
+        Self::make(config, Daemon::Socket, Making::Boot, vm, on_lost)
     }
 
     /// [`Device::new`], its cell opened over `daemon`, a connection the VMM made, rather than at
@@ -306,26 +298,19 @@ impl Device {
     pub fn connected(
         config: Config,
         daemon: DaemonConnection,
-        queues: u16,
         vm: Arc<dyn WindowVm>,
         on_lost: OnLost,
     ) -> Result<Self, Error> {
-        Self::make(config, Daemon::Connected(daemon), queues, Making::Boot, vm, on_lost)
+        Self::make(config, Daemon::Connected(daemon), Making::Boot, vm, on_lost)
     }
 
-    /// The device a snapshot's `state` holds, with `queues` request queues, as many as it had: its
-    /// cell opened, or forked from the snapshot's version if it doesn't exist; its window in guest
-    /// memory where the snapshot had it; the guest's filesystem frozen as it was, and its window's
-    /// mappings mapped again as the driver activates it, as it was. The VMM checks the
-    /// snapshot's protocol version first ([`check_version`](crate::protocol::check_version)), and
-    /// restores its transport's state.
-    pub fn restore(
-        state: &State,
-        queues: u16,
-        vm: Arc<dyn WindowVm>,
-        on_lost: OnLost,
-    ) -> Result<Self, Error> {
-        Self::restoring(state, Daemon::Socket, queues, vm, on_lost)
+    /// The device a snapshot's `state` holds: its cell opened, or forked from the snapshot's
+    /// version if it doesn't exist; its window in guest memory where the snapshot had it; the
+    /// guest's filesystem frozen as it was, and its window's mappings mapped again as the driver
+    /// activates it, as it was. The VMM checks the snapshot's protocol version first
+    /// ([`check_version`](crate::protocol::check_version)), and restores its transport's state.
+    pub fn restore(state: &State, vm: Arc<dyn WindowVm>, on_lost: OnLost) -> Result<Self, Error> {
+        Self::restoring(state, Daemon::Socket, vm, on_lost)
     }
 
     /// [`Device::restore`], over `daemon`, as [`Device::connected`]: libmachine's, restoring a
@@ -333,47 +318,49 @@ impl Device {
     pub fn restore_connected(
         state: &State,
         daemon: DaemonConnection,
-        queues: u16,
         vm: Arc<dyn WindowVm>,
         on_lost: OnLost,
     ) -> Result<Self, Error> {
-        Self::restoring(state, Daemon::Connected(daemon), queues, vm, on_lost)
+        Self::restoring(state, Daemon::Connected(daemon), vm, on_lost)
     }
 
     fn restoring(
         state: &State,
         daemon: Daemon,
-        queues: u16,
         vm: Arc<dyn WindowVm>,
         on_lost: OnLost,
     ) -> Result<Self, Error> {
         let snapshot = Snapshot::from(state);
-        let making = Making::Restore { snapshot: &snapshot, window_addr: state.window_addr };
+        let making = Making::Restore {
+            snapshot: &snapshot,
+            window_addr: state.window_addr,
+            frozen: state.frozen,
+        };
         let config = Config::from(&state.config);
-        let mut device = Self::make(config, daemon, queues, making, vm, on_lost)?;
+        let mut device = Self::make(config, daemon, making, vm, on_lost)?;
         device.notices.set_frozen(state.frozen);
         device.mappings.clone_from(&snapshot.mappings);
         device.snapshot = Some(snapshot);
         Ok(device)
     }
 
-    /// A device as `config` describes, with `queues` request queues, made as `making` says, on
-    /// `daemon`: its cell opened, or, restored from a snapshot, forked from the snapshot's version
-    /// if it doesn't exist; its window in guest memory where the snapshot had it.
+    /// A device as `config` describes, made as `making` says, on `daemon`: its cell opened, or,
+    /// restored from a snapshot, forked from the snapshot's version if it doesn't exist; its
+    /// window in guest memory where the snapshot had it.
     fn make(
         config: Config,
         daemon: Daemon,
-        queues: u16,
         making: Making<'_>,
         vm: Arc<dyn WindowVm>,
         on_lost: OnLost,
     ) -> Result<Self, Error> {
+        let Some(stream) = config.stream.clone() else {
+            return Err(Error::StreamRequired(config.id.clone()));
+        };
         let pmem_window = vm.pmem_window();
-        let window_on_stream = vm.window_requests_on_stream();
         check_pmem_window(&config, pmem_window)?;
         let mut config_space = ConfigSpace::new_zeroed();
         config_space.version = VIRTIO_EXTENT_VERSION.to_le();
-        config_space.num_request_queues = u32::from(queues).to_le();
         config_space.block_size = cladefs::OpenCell::BLOCK_SIZE.to_le();
         // cladefs: MAP, UNMAP and PRIVATE accept cell-block-aligned (4 KiB) ranges even on hosts
         // with larger pages (such as 16 KiB arm64), where the daemon composes unaligned host pages
@@ -389,7 +376,6 @@ impl Device {
                 private_max(window.len, config.dax_private_max_bytes).to_le();
         }
         config_space.max_transfer = MAX_TRANSFER.to_le();
-        config_space.max_segments = (u32::from(QUEUE_SIZE) - 2).to_le();
         config_space.max_root = MAX_ROOT.to_le();
         config_space.max_extent = MAX_EXTENT.to_le();
         let tag = config.tag.as_bytes();
@@ -454,17 +440,19 @@ impl Device {
             });
         }
         config_space.cell = cell.cell().to_le();
-        // cladefs board 14663: the guest's data requests go over vsock to the daemon.
-        if let Some(token) = start_stream(&config, &cell, pmem_window)? {
-            config_space.stream_token = token;
-        }
-        if let Some(stream) = &config.stream {
-            config_space.stream_port = stream.port.to_le();
-        }
+        // cladefs board 14663, 15014: the guest's requests go over vsock to the daemon.
+        let frozen = match making {
+            Making::Boot => false,
+            Making::Restore { frozen, .. } => frozen,
+        };
+        config_space.stream_token = start_stream(&config, &stream, &cell, pmem_window, frozen)?;
+        config_space.stream_port = stream.port.to_le();
         let notices = Arc::new(Notices::default());
         notices.resizing.opened(cell.capacity());
         let changes = notices.clone();
         cell.on_capacity(move |capacity, ask| changes.resizing.changed(capacity, ask));
+        let answered = notices.clone();
+        cell.on_resized(move |capacity, took| answered.resizing.answered(capacity, took));
         hear_stats_asks(&cell, &notices);
 
         let window = match config.dax_window_size {
@@ -493,7 +481,6 @@ impl Device {
             on_lost,
             window,
             pmem_window,
-            window_on_stream,
             window_created: false,
             prefault: None,
             config_space,
@@ -518,10 +505,6 @@ impl Device {
     /// The device's own features ([`Config::features`]): the VMM offers its transport's beside
     /// them, and refuses a driver that takes fewer than every one
     /// ([`check_acked`](crate::protocol::check_acked)).
-    ///
-    /// A device with a window of its own and a stream offers its window's requests on the stream
-    /// (`F_STREAM_WINDOW`) if its VMM takes them so ([`WindowVm::window_requests_on_stream`]),
-    /// which the extent daemon serves on the window it keeps, the VMM's second stage following.
     pub fn features(&self) -> u64 {
         let pmem_window = match self.pmem_window {
             None => 0,
@@ -535,11 +518,7 @@ impl Device {
                     | (1 << VIRTIO_EXTENT_F_MAP_PREFAULT)
             }
         };
-        let stream_window = match (&self.config.stream, self.config.dax_window_size) {
-            (Some(_), Some(_)) if self.window_on_stream => 1 << VIRTIO_EXTENT_F_STREAM_WINDOW,
-            _ => 0,
-        };
-        self.config.features() | pmem_window | stream_window
+        self.config.features() | pmem_window
     }
 
     /// The DAX window, as the transport describes it to the driver, if the device has one.
@@ -576,32 +555,11 @@ impl Device {
         self.cell.is_none()
     }
 
-    /// The requests of one of its queues, served with its cell, while the device is activated:
-    /// for a worker taking them off the queue, as [`Device::start_workers`]'s do.
-    pub fn requests(&self) -> Requests {
-        let window = self.window.as_ref().map_or(0, WindowMemory::len);
-        let bounds = Bounds::of(&self.config_space, window);
-        Requests::new(self.cell().clone(), self.notices.clone(), self.config.cache_type, bounds)
-    }
-
-    /// Starts the workers serving `queues`, those the driver set up, the device activated
-    /// ([`Device::activate`]): a thread each, named `name` and its queue's index, all of them or
-    /// none. As the VM is paused for a snapshot, or the device reset, the VMM stops them
-    /// ([`Workers::stop`]), and takes their queues back; it starts them again as the VM resumes.
-    pub fn start_workers<Q: RequestQueue>(
-        &self,
-        queues: Vec<WorkerQueue<Q>>,
-        name: &str,
-    ) -> std::io::Result<Workers<Q>> {
-        Workers::start(queues, name, || Arc::new(self.requests()))
-    }
-
-    /// Activates the device, the driver having taken features `acked`, every one offered, and its
-    /// transport set up the queues: makes the DAX window, maps again the mappings of the snapshot it was restored from, and has
-    /// `interrupt` tell the guest of the daemon's notices. The VMM's workers then serve the queues
-    /// ([`Device::requests`]). On a thread under the VMM's seccomp filter, rather than the vCPU's
-    /// whose write activates the device: its work, opening the DAX window's userfaultfd and the
-    /// like, is the VMM's, not a vCPU's (TASK-50.1).
+    /// Activates the device, the driver having taken features `acked`, every one offered: makes
+    /// the DAX window, maps again the mappings of the snapshot it was restored from, and has
+    /// `interrupt` tell the guest of the daemon's notices. On a thread under the VMM's seccomp
+    /// filter, rather than the vCPU's whose write activates the device: its work, opening the DAX
+    /// window's userfaultfd and the like, is the VMM's, not a vCPU's (TASK-50.1).
     pub fn activate(
         &mut self,
         acked: u64,
@@ -667,23 +625,18 @@ impl Device {
     }
 
     /// cladefs: takes a versioned snapshot of the device's cell ([`SnapshotMode::Versioned`]).
-    pub fn take_snapshot(&mut self, quiesce: impl FnOnce()) -> Result<(), SnapshotError> {
-        self.take_snapshot_with(SnapshotMode::Versioned, quiesce)
+    pub fn take_snapshot(&mut self) -> Result<(), SnapshotError> {
+        self.take_snapshot_with(SnapshotMode::Versioned)
     }
 
     /// cladefs: takes a snapshot of the device's cell according to `mode`:
-    /// - [`SnapshotMode::Versioned`]: requires the guest's filesystem to be frozen, stops workers
-    ///   via `quiesce`, verifies no private DAX pages exist, makes a cell version, and records the
-    ///   window's mappings.
+    /// - [`SnapshotMode::Versioned`]: requires the guest's filesystem to be frozen, verifies no
+    ///   private DAX pages exist, makes a cell version, and records the window's mappings.
     /// - [`SnapshotMode::Migration`]: skips the guest frozen check and makes no cell version
-    ///   (`version.version == 0`, recording `version.cell` for restore verification), stops workers
-    ///   via `quiesce`, verifies no private DAX pages and no uncommitted open extents exist, and
-    ///   records the window's mappings for a cell moved whole via `HandOverCell`.
-    pub fn take_snapshot_with(
-        &mut self,
-        mode: SnapshotMode,
-        quiesce: impl FnOnce(),
-    ) -> Result<(), SnapshotError> {
+    ///   (`version.version == 0`, recording `version.cell` for restore verification), verifies no
+    ///   private DAX pages and no uncommitted open extents exist, and records the window's
+    ///   mappings for a cell moved whole via `HandOverCell`.
+    pub fn take_snapshot_with(&mut self, mode: SnapshotMode) -> Result<(), SnapshotError> {
         let id = self.config.id.clone();
         if self.cell.is_none() {
             return Err(SnapshotError::Released(id));
@@ -700,13 +653,12 @@ impl Device {
         if self.config.disk {
             return Err(SnapshotError::Disk(id));
         }
-        if mode == SnapshotMode::Versioned && !self.notices.frozen() {
-            return Err(SnapshotError::NotFrozen(id));
-        }
-        quiesce();
         if self.pmem_window.is_some() {
-            let target = (self.cell().snapshot_cell())
-                .map_err(|errno| SnapshotError::Version(id.clone(), errno))?;
+            let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
+                cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
+                errno => SnapshotError::Version(id.clone(), errno),
+            })?;
+            self.notices.set_frozen(true);
             self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
             return Ok(());
         }
@@ -716,10 +668,11 @@ impl Device {
         }
         match mode {
             SnapshotMode::Versioned => {
-                let target = self
-                    .cell()
-                    .snapshot_cell()
-                    .map_err(|errno| SnapshotError::Version(id.clone(), errno))?;
+                let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
+                    cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
+                    errno => SnapshotError::Version(id.clone(), errno),
+                })?;
+                self.notices.set_frozen(true);
                 let mappings = match self.cell().window_mappings() {
                     Ok(mappings) => mappings,
                     Err(errno) => {
@@ -732,13 +685,15 @@ impl Device {
                 self.snapshot = Some(Snapshot { target, mappings });
             }
             SnapshotMode::Migration => {
-                let mappings = self.cell().window_mappings_quiescent().map_err(|errno| {
-                    if errno == cladefs::Errno::EBUSY {
-                        SnapshotError::NotQuiescent(id.clone())
-                    } else {
-                        SnapshotError::Mappings(id.clone(), errno)
-                    }
-                })?;
+                let (mappings, frozen) =
+                    self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
+                        if errno == cladefs::Errno::EBUSY {
+                            SnapshotError::NotQuiescent(id.clone())
+                        } else {
+                            SnapshotError::Mappings(id.clone(), errno)
+                        }
+                    })?;
+                self.notices.set_frozen(frozen);
                 let target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
                     tenant: self.cell().tenant(),
                     cell: self.cell().cell(),
@@ -755,7 +710,7 @@ impl Device {
     /// [`Device::reopen_cell`] can take the cell back if migration aborts. Idempotent if already
     /// released. Refuses if private DAX pages or uncommitted open extents exist, or if its window is
     /// a pmem device's memory.
-    pub fn release_cell(&mut self, quiesce: impl FnOnce()) -> Result<(), ReleaseError> {
+    pub fn release_cell(&mut self) -> Result<(), ReleaseError> {
         if self.cell.is_none() {
             return Ok(());
         }
@@ -765,26 +720,26 @@ impl Device {
         if self.pmem_window.is_some() {
             return Err(ReleaseError::PmemWindow(self.config.id.clone()));
         }
-        quiesce();
         let id = self.config.id.clone();
         let private = self.cell().private_pages();
         if private > 0 {
             return Err(ReleaseError::Private(id, private));
         }
-        let mappings = self.cell().window_mappings_quiescent().map_err(|errno| {
-            if errno == cladefs::Errno::EBUSY {
-                ReleaseError::NotQuiescent(id.clone())
-            } else {
-                ReleaseError::Mappings(id.clone(), errno)
-            }
-        })?;
+        let (mappings, frozen) =
+            self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
+                if errno == cladefs::Errno::EBUSY {
+                    ReleaseError::NotQuiescent(id.clone())
+                } else {
+                    ReleaseError::Mappings(id.clone(), errno)
+                }
+            })?;
+        self.notices.set_frozen(frozen);
         if self.window_created {
             self.released_mappings = Some(mappings);
             self.window_created = false;
         }
-        // Drops the last `Arc<CellClient>` (workers were stopped by `quiesce`), synchronously
-        // releasing the uffd stage, joining the fault thread, and shutting down the daemon socket
-        // without firing `on_lost`.
+        // Drops the last `Arc<CellClient>`, synchronously releasing the uffd stage, joining the
+        // fault thread, and shutting down the daemon socket without firing `on_lost`.
         drop(self.cell.take());
         Ok(())
     }
@@ -820,13 +775,19 @@ impl Device {
         self.notices.resizing.opened(cell.capacity());
         let changes = self.notices.clone();
         cell.on_capacity(move |capacity, ask| changes.resizing.changed(capacity, ask));
+        let answered = self.notices.clone();
+        cell.on_resized(move |capacity, took| answered.resizing.answered(capacity, took));
         hear_stats_asks(&cell, &self.notices);
-        // cladefs board 14663: its guest's stream ended with the released cell's connection; its
-        // guest connects again, to a listener bound again, with the new token, which its driver
+        let stream = self
+            .config
+            .stream
+            .as_ref()
+            .ok_or_else(|| Error::StreamRequired(self.config.id.clone()))?;
+        // cladefs board 14663, 15014: its guest's stream ended with the released cell's connection;
+        // its guest connects again, to a listener bound again, with the new token, which its driver
         // reads as it connects.
-        if let Some(token) = start_stream(&self.config, &cell, self.pmem_window)? {
-            self.config_space.stream_token = token;
-        }
+        self.config_space.stream_token =
+            start_stream(&self.config, stream, &cell, self.pmem_window, self.notices.frozen())?;
         self.cell = Some(Arc::new(cell));
         if let Some(mappings) = self.released_mappings.take() {
             let result = self

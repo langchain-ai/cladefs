@@ -20,10 +20,17 @@ memory (`ENOMEM`) and its asks that guests seal (`SEAL`, `seal_asked`, `SEALED`)
 (dead-ends/writable-dax.md).
 
 *Revised 2026-11-29 (boards 14666, 14804):* the window may be a stock virtio-pmem device's memory,
-which the extent daemon serves through its VMM's memory backend (`F_PMEM_WINDOW`), its `MAP`,
-`UNMAP` and `PRIVATE` going over the stream with the data requests, so that the window needs nothing
-of the VMM's own. Such a `MAP` may fail with `ENOMEM`, as the host's mappings are bounded; and
-`PRIVATE` and `MAP_PREFAULT` are hints its host may ignore.
+which the extent daemon serves through its VMM's memory backend (`F_PMEM_WINDOW`), so that the
+window needs nothing of the VMM's own. Such a `MAP` may fail with `ENOMEM`, as the host's mappings
+are bounded; and `PRIVATE` and `MAP_PREFAULT` are hints its host may ignore.
+
+*Revised 2026-11-29 (board 15014):* the device has no request queues (protocol version 6). Every
+request — data (`READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT`, `INFO`), window (`MAP`, `UNMAP`,
+`PRIVATE`), and device state (`RESIZED`, `FREEZE`, `STATS`) — goes over the vsock stream transport
+served directly by the extent daemon. The virtio-PCI device carries only the configuration space,
+configuration-change interrupts (for `F_RESIZE` and `F_STATS`), and optionally the shared memory
+BAR (`F_DAX`). Feature bits 12 (`F_STREAM`) and 14 (`F_STREAM_WINDOW`) and configuration fields
+`num_request_queues` and `max_segments` are retired.
 
 ## Purpose
 
@@ -92,15 +99,15 @@ Settled in a design review on 2026-10-13:
 ### Version
 
 The configuration's first field, `version`, is the device's protocol version, `VIRTIO_EXTENT_VERSION`,
-6 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
+8 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
 4 since its `stream_token`, hotbed review 210; 5 since pmem windows, boards 14666 and 14804; 6 since
-grants, board 14982). A change to any request, flag, feature,
-configuration field or what it means makes a new one: cladefs migrates nothing (AGENTS.md), so a
-driver and a device of different versions refuse each other rather than serve with what both happen
-to know. The driver reads `version` first, as it
-probes, and refuses a device of another, naming both (`-EPROTONOSUPPORT`). No version moves it.
-A VMM restoring a snapshot refuses one whose device was of another version: its guest's driver goes
-on as of that one.
+grants, board 14982; 7 since DAX disks, board 14870; 8 since the request queues went and every
+request moved to the stream, board 15014). A change to any request, flag, feature, configuration
+field or what it means makes a new one: cladefs migrates nothing (AGENTS.md), so a driver and a
+device of different versions refuse each other rather than serve with what both happen to know. The
+driver reads `version` first, as it probes, and refuses a device of another, naming both
+(`-EPROTONOSUPPORT`). No version moves it. A VMM restoring a snapshot refuses one whose device was
+of another version: its guest's driver goes on as of that one.
 
 ### Features
 
@@ -119,29 +126,26 @@ its probe on seeing so after `DRIVER_OK`.
 | 7 | `VIRTIO_EXTENT_F_MAP_MANY` | `MAP` takes `MAP_MANY`: its data holds more maps (TASK-91.4). Needs `DAX` or `PMEM_WINDOW`. |
 | 8 | `VIRTIO_EXTENT_F_MAP_PREFAULT` | `MAP`, and each of its further maps, takes `MAP_PREFAULT`: the guest accesses the pages next (TASK-112.1). Needs `DAX` or `PMEM_WINDOW`. |
 | 11 | `VIRTIO_EXTENT_F_STATS` | The configuration holds `stats_asked`, which changes while the device runs: the host asks for the guest's stats, which it answers with `STATS` (Stats, TASK-111.4). |
-| 12 | `VIRTIO_EXTENT_F_STREAM` | The guest sends its data requests, `READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT` and `INFO`, over a vsock stream to the host's port `stream_port`, not on the queues (Stream transport, board 14663). |
-| 13 | `VIRTIO_EXTENT_F_PMEM_WINDOW` | The DAX window is a virtio-pmem device's memory, the `window_len` bytes at `window_start`, not shared memory region 0, and is otherwise as `DAX`'s; its `MAP`, `UNMAP` and `PRIVATE` go over the stream (The window, boards 14666 and 14804). Offered with `STREAM`, never with `DAX`. |
-| 14 | `VIRTIO_EXTENT_F_STREAM_WINDOW` | With `DAX` and `STREAM`: the shared memory window's `MAP`, `UNMAP` and `PRIVATE` go over the stream too; the daemon changes the window itself and the VMM's second stage follows, as for a change the queues asked. `PRIVATE` is a hint there: a page becomes private as the guest first writes it; `MAP_PREFAULT`'s pages the daemon faults in ahead, into the VMM's stage, and a `MAP` or `UNMAP` is answered once the VMM has made what took access away. Offered where the VMM's stage maps what the daemon's faults do: libmachine's (the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would go round (hotbed review 225). |
-| 15 | `VIRTIO_EXTENT_F_GRANT` | The guest holds a grant of the host's before it writes, which `RESERVE` asks for; the host refuses none of its writes within it for room (The grant, board 14982). Offered with `STREAM`. |
+| 13 | `VIRTIO_EXTENT_F_PMEM_WINDOW` | The DAX window is a virtio-pmem device's memory, the `window_len` bytes at `window_start`, not shared memory region 0, and is otherwise as `DAX`'s (The window, boards 14666 and 14804). Never offered with `DAX`. |
+| 15 | `VIRTIO_EXTENT_F_GRANT` | The guest holds a grant of the host's before it writes, which `RESERVE` asks for; the host refuses none of its writes within it for room (The grant, board 14982). |
 | 16 | `VIRTIO_EXTENT_F_DISK` | The window is the cell's block device, byte for byte, which the guest reads and writes in place as a disk (The disk, board 14870): `INFO`'s `capacity` is its bytes, `COMMIT` of no root commits it, `UNMAP` discards; `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE` are refused. Offered with `PMEM_WINDOW`. |
-| 29 | `VIRTIO_RING_F_EVENT_IDX` | The ring's notification suppression: the device offers it, so that a guest's requests queued while it takes them, and its completions while the driver takes them, cost no exit each. |
 | 32 | `VIRTIO_F_VERSION_1` | Required. |
 
 Bits 1, 9 and 10 were `DAX_WRITE`, `SEAL` and `DAX_COW` (copy on write beside writable mappings,
 2026-11-04), which went as copying on write became the only DAX. Bit 5 was `READ_ONLY`, a live
-follower's device (doc-8), which went with followers (2026-11-22, board 8237). None is reused.
+follower's device (doc-8), which went with followers (2026-11-22, board 8237). Bits 12 (`F_STREAM`)
+and 14 (`F_STREAM_WINDOW`) were retired in protocol version 8 (2026-11-29, board 15014) when the
+request queues went and every request moved to the stream. None is reused.
 
 ### Configuration space
 
 ```c
 struct virtio_extent_config {
-	le32 version;             /* VIRTIO_EXTENT_VERSION, 2: first in every version (Version) */
+	le32 version;             /* VIRTIO_EXTENT_VERSION, 8: first in every version (Version) */
 	u8 tag[36];               /* the filesystem's name, NUL-padded: the mount's source */
-	le32 num_request_queues;  /* at least 1 */
 	le32 block_size;          /* 4096: the alignment of offsets and lengths */
 	le32 map_alignment;       /* the host's page size: the alignment of MAP and UNMAP */
 	le32 max_transfer;        /* the most bytes one READ or WRITE moves */
-	le32 max_segments;        /* the most data descriptors one request carries */
 	le32 max_root;            /* the most bytes the root holds: at least 512 */
 	le64 branch;              /* the branch's ID: the first half of every extent the guest mints */
 	le64 max_extent;          /* the most bytes one extent holds: at least 64 MiB */
@@ -150,9 +154,9 @@ struct virtio_extent_config {
 	le64 private_max;         /* F_DAX or F_PMEM_WINDOW: the most private pages the window
 	                             holds at once, in pages of map_alignment */
 	le64 stats_asked;         /* F_STATS: the host's latest ask for the guest's stats, or 0 */
-	le32 stream_port;         /* F_STREAM: the host's vsock port the data requests go to */
+	le32 stream_port;         /* the host's vsock port the guest's requests go to */
 	le32 reserved;
-	u8 stream_token[16];      /* F_STREAM: what each of the stream's connections begins with */
+	u8 stream_token[16];      /* what each of the stream's connections begins with */
 	le64 window_start;        /* F_PMEM_WINDOW: where the window is in guest physical memory */
 	le64 window_len;          /* F_PMEM_WINDOW: its bytes */
 };
@@ -191,30 +195,16 @@ mounted answers with no text. The host waits for the answer a while (2 s by defa
 the guest as not having answered past it. The device asks only once the driver acked `F_STATS`, and
 until it resets; otherwise the VM process answers itself, with no guest's stats.
 
-### Virtqueues
-
-Queues `0` to `num_request_queues - 1` are request queues, interchangeable. A driver may use one per
-CPU. Each request is one descriptor chain:
-
-1. the header, which the device reads;
-2. the request's arguments, which the device reads;
-3. for `WRITE`, and for a `COMMIT` that sets the root, the data, which the device reads;
-4. for `READ` and `ROOT`, the buffer for the data, which the device writes;
-5. the response, which the device writes.
-
-The driver may have as many requests in flight as the queues hold.
-
 ### Stream transport
 
-*Added 2026-11-28 (board 14663).* With `VIRTIO_EXTENT_F_STREAM`, the guest sends its data requests,
-`READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT` and `INFO`, over a vsock stream it connects to the host
-(CID 2) at `stream_port`; with `F_PMEM_WINDOW`, its window's, `MAP`, `UNMAP` and `PRIVATE`, too
-(board 14804), and with `F_STREAM_WINDOW` a shared memory window's. Those of the device's state
-(`RESIZED`, `FREEZE`, `STATS`), and a shared memory window's without `F_STREAM_WINDOW`, stay on
-the queues. cladefs's extent
-daemon serves the stream itself, the VMM's stock vsock device copying it between guest memory and
-the daemon, so the data requests need nothing of the VMM's own. A request is a chain's bytes in
-order, framed, after the connection's first 16 bytes, the configuration's `stream_token`:
+*Added 2026-11-28 (board 14663); the sole request transport since protocol version 6 (2026-11-29,
+board 15014).* The virtio device has no request queues (0 virtqueues; the transport allocates one
+MSI-X vector for configuration-change interrupts). The guest sends every request — data (`READ`,
+`WRITE`, `FREE`, `COMMIT`, `ROOT`, `INFO`), window (`MAP`, `UNMAP`, `PRIVATE`), and device state
+(`RESIZED`, `FREEZE`, `STATS`) — over a vsock stream it connects to the host (CID 2) at
+`stream_port`. cladefs's extent daemon serves the stream itself, the VMM's stock vsock device
+copying it between guest memory and the daemon, so requests need no virtqueues in the VMM. Each
+request is framed, after the connection's first 16 bytes, the configuration's `stream_token`:
 
 ```c
 struct virtio_extent_stream_req {
@@ -232,9 +222,8 @@ struct virtio_extent_stream_reply {
 
 Replies come in any order. A reply of nothing written fails its request with `EIO`. A request past
 the protocol's bounds (more to read than any request has, more to write than any returns, or no room
-for a response) closes the stream: nothing after it could be read in step. Barriers order the
-stream's requests and the queues' alike, by completion: a `MAP` of an extent goes on its queue once
-the `COMMIT` that sealed it completed on the stream.
+for a response) closes the stream: nothing after it could be read in step. Barriers order requests
+by completion.
 
 The guest's processes can connect to the host's ports too: the daemon serves only a connection that
 begins with the token, a new random one each time the device's VMM makes the device or reopens its
@@ -250,19 +239,19 @@ A stream whose connection is lost, as a vsock device resets every connection whe
 restored from a snapshot, connects again (tried for a second, as a vsock device that reset refuses
 connections until its guest heard of the reset), and the driver sends every request in flight
 again, each whole. Every request on the stream may be sent twice: a `COMMIT`, `FREE`, `READ`,
-`ROOT`, `INFO`, `MAP`, `UNMAP` or `PRIVATE` again changes nothing more, as the guest never has two
-window requests over the same pages in flight; a `WRITE` again writes the same bytes to an extent still open, as
-the guest sends a barrier only once the writes it orders completed. A `WRITE` whose first send
-sealed its extent (`WRITE_COMMIT`), or that another's `WRITE_BARRIER` sent again sealed, would fail
-`EPERM` sent again: on a stream, a `WRITE` of the bytes a sealed extent of the guest's own branch
-already holds at its offset succeeds, changing nothing, and its commit, if it carries one, is made
-(another branch's extent, or a public base's, is refused whatever it holds). A request cut short as a
-connection ends is not answered, so that its guest sends it again. One whose connection is lost again before any
-reply, or that can't connect, fails every request in flight, and the driver every one after, `EIO`,
-as when the host's daemon goes (When the host's daemon goes). A snapshot holds no stream, whose
-listener's path is each VM's own: its restore gives it (cladefs's Firecracker: the load's
-`cladefs_overrides`, `stream`), and a guest that sent its requests so, restored without one,
-refuses its device, whose features lack `F_STREAM`.
+`ROOT`, `INFO`, `MAP`, `UNMAP`, `PRIVATE`, `RESIZED`, `FREEZE` or `STATS` again changes nothing
+more, as the guest never has two window requests over the same pages in flight; a `WRITE` again
+writes the same bytes to an extent still open, as the guest sends a barrier only once the writes it
+orders completed. A `WRITE` whose first send sealed its extent (`WRITE_COMMIT`), or that another's
+`WRITE_BARRIER` sent again sealed, would fail `EPERM` sent again: on a stream, a `WRITE` of the
+bytes a sealed extent of the guest's own branch already holds at its offset succeeds, changing
+nothing, and its commit, if it carries one, is made (another branch's extent, or a public base's,
+is refused whatever it holds). A request cut short as a connection ends is not answered, so that its
+guest sends it again. One whose connection is lost again before any reply, or that can't connect,
+fails every request in flight, and the driver every one after, `EIO`, as when the host's daemon
+goes (When the host's daemon goes). A snapshot holds no stream, whose listener's path is each VM's
+own: its restore gives it (cladefs's Firecracker: the load's `cladefs_overrides`, `stream`), and a
+restore without one is refused.
 
 ### The window
 
@@ -585,7 +574,7 @@ its own count and the floor there may be 2^40 numbers.
 
 ## Ordering and durability
 
-Requests on all queues are applied in any order, except across barriers. `COMMIT`s, and the
+Requests on the stream are applied in any order, except across barriers. `COMMIT`s, and the
 barriers of `WRITE_BARRIER`s and `WRITE_COMMIT`s, divide the requests into **intervals**:
 
 - A request completed before a barrier was submitted belongs to an interval before it.

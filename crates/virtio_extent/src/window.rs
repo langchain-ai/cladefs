@@ -45,16 +45,6 @@ pub trait WindowVm: Send + Sync {
         None
     }
 
-    /// Whether the guest's `MAP`, `UNMAP` and `PRIVATE` of a window of the device's own go to the
-    /// extent daemon over its stream (`F_STREAM_WINDOW`), whose changes of the window its second
-    /// stage follows, each page mapped as the daemon maps it: a VMM whose hypervisor's mappings
-    /// the daemon's faults make (libmachine's, Hypervisor.framework's). Not one that maps pages
-    /// for the guest as its queues' `MAP_PREFAULT`s ask (Firecracker's, KVM's), which the stream
-    /// would go round (cladefs hotbed review 225).
-    fn window_requests_on_stream(&self) -> bool {
-        false
-    }
-
     /// Reserves guest physical addresses for a window of `len` bytes, a multiple of
     /// [`DAX_WINDOW_ALIGNMENT`]: where they start, aligned to it at least. At `at`, if given:
     /// where a snapshot the VM is restored from had the window, which the VMM's restored state

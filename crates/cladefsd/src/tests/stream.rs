@@ -45,12 +45,16 @@ impl Rig {
 
     /// Its guest's window the VM's pmem device `window`, if given (board 14804).
     fn windowed(window: Option<&str>) -> Self {
+        Self::configured(window, false)
+    }
+
+    fn configured(window: Option<&str>, frozen: bool) -> Self {
         host();
         let dir = tempfile::tempdir().unwrap();
         let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
         let listener = dir.path().join("vsock.sock_5000");
         let bound = UnixListener::bind(&listener).unwrap();
-        cell.guest_stream(false, TOKEN, window, false, bound.as_fd()).unwrap();
+        cell.guest_stream(false, frozen, TOKEN, window, false, bound.as_fd()).unwrap();
         // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
         drop(bound);
         Self { cell, served, listener, _dir: dir }
@@ -205,8 +209,7 @@ fn a_guests_data_requests_are_served_on_its_stream() {
     tags.sort_unstable();
     assert_eq!(tags, (100..100 + IN_FLIGHT).collect::<Vec<_>>());
 
-    // The window's, the device's state's and no type's requests refused: its VMM's device serves
-    // the first two on its queues.
+    // A window request with no window, and an unknown type, are refused; the stream serves on.
     let map = bytes(
         doc4::VIRTIO_EXTENT_T_MAP,
         0,
@@ -218,16 +221,8 @@ fn a_guests_data_requests_are_served_on_its_stream() {
         }),
         &[],
     );
-    let freeze =
-        bytes::<()>(doc4::VIRTIO_EXTENT_T_FREEZE, doc4::VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
-    let resized = bytes(
-        doc4::VIRTIO_EXTENT_T_RESIZED,
-        0,
-        Some(doc4::ResizedArgs { capacity: (32u64 << 20).to_le() }),
-        &[],
-    );
     let unknown = bytes::<()>(99, 0, None, &[]);
-    for refused in [map, freeze, resized, unknown] {
+    for refused in [map, unknown] {
         assert_eq!(request(&mut stream, &refused, RESPONSE), (vec![], errno(Errno::EINVAL)));
     }
     // Served on still.
@@ -439,20 +434,20 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     // Neither listening, nor a stream's.
     let (unconnected, _) = UnixStream::pair().unwrap();
     assert_eq!(
-        cell.guest_stream(false, TOKEN, None, false, unconnected.as_fd()).err(),
+        cell.guest_stream(false, false, TOKEN, None, false, unconnected.as_fd()).err(),
         Some(Errno::EINVAL)
     );
     let datagram = std::os::unix::net::UnixDatagram::unbound().unwrap();
     assert_eq!(
-        cell.guest_stream(false, TOKEN, None, false, datagram.as_fd()).err(),
+        cell.guest_stream(false, false, TOKEN, None, false, datagram.as_fd()).err(),
         Some(Errno::EINVAL)
     );
     let path = dir.path().join("vsock.sock_5000");
     let bound = UnixListener::bind(&path).unwrap();
-    cell.guest_stream(true, TOKEN, None, false, bound.as_fd()).unwrap();
+    cell.guest_stream(true, false, TOKEN, None, false, bound.as_fd()).unwrap();
     let again = UnixListener::bind(dir.path().join("again")).unwrap();
     assert_eq!(
-        cell.guest_stream(false, TOKEN, None, false, again.as_fd()).err(),
+        cell.guest_stream(false, false, TOKEN, None, false, again.as_fd()).err(),
         Some(Errno::EEXIST)
     );
     drop(bound);
@@ -618,7 +613,7 @@ fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
     .unwrap();
     let listener = mallory_dir.join("vsock.sock_5000");
     let bound = UnixListener::bind(&listener).unwrap();
-    mallory_cell.guest_stream(false, TOKEN, None, false, bound.as_fd()).unwrap();
+    mallory_cell.guest_stream(false, false, TOKEN, None, false, bound.as_fd()).unwrap();
     drop(bound);
 
     let (alice_sock, alice_srv) = UnixStream::pair().unwrap();
@@ -689,4 +684,155 @@ fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
         )
     });
     assert_eq!(alice_res, Ok(()));
+}
+
+/// cladefs board 15014: device-state requests (`FREEZE`, `RESIZED`, `STATS`) travel over the
+/// stream: `FREEZE` gates `snapshot_cell_frozen` (`FORK_FROZEN`) and reports through
+/// `stream_frozen` (`MAPPINGS_FROZEN`), `GUEST_STREAM_FROZEN` initializes it for restored VMs,
+/// `RESIZED` notifies `CellClient::on_resized`, and `STATS` validates and records guest stats.
+#[test]
+fn device_state_requests_are_served_on_the_stream() {
+    let rig = Rig::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    rig.cell.on_resized(move |capacity, took| {
+        let _ = tx.send((capacity, took));
+    });
+    let mut stream = rig.stream();
+
+    // Unfrozen initially: frozen snapshot refused with EPERM, stream_frozen is false.
+    assert!(!rig.cell.stream_frozen().unwrap());
+    assert_eq!(rig.cell.snapshot_cell_frozen().err(), Some(Errno::EPERM));
+
+    // FREEZE(frozen): stream_frozen is true and snapshot_cell_frozen succeeds.
+    let freeze =
+        bytes::<()>(doc4::VIRTIO_EXTENT_T_FREEZE, doc4::VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
+    assert_eq!(request(&mut stream, &freeze, RESPONSE), (vec![], 0));
+    assert!(rig.cell.stream_frozen().unwrap());
+    rig.cell.snapshot_cell_frozen().unwrap();
+
+    // FREEZE(thaw): back to unfrozen.
+    let thaw = bytes::<()>(doc4::VIRTIO_EXTENT_T_FREEZE, 0, None, &[]);
+    assert_eq!(request(&mut stream, &thaw, RESPONSE), (vec![], 0));
+    assert!(!rig.cell.stream_frozen().unwrap());
+    assert_eq!(rig.cell.snapshot_cell_frozen().err(), Some(Errno::EPERM));
+
+    // RESIZED over the stream synchronously delivers Told::Resized and awaits Made::ResizedAck
+    // before replying on the stream, so the VMM callback has already fired on return (hotbed
+    // review 247).
+    let resized = bytes(
+        doc4::VIRTIO_EXTENT_T_RESIZED,
+        doc4::VIRTIO_EXTENT_RESIZED_TOOK,
+        Some(doc4::ResizedArgs { capacity: (32u64 << 20).to_le() }),
+        &[],
+    );
+    assert_eq!(request(&mut stream, &resized, RESPONSE), (vec![], 0));
+    assert_eq!(rx.try_recv().unwrap(), (32u64 << 20, true));
+
+    // Zero-capacity RESIZED never fires on_resized or matches the asked==0 sentinel (hotbed
+    // review 247).
+    let zero_resized = bytes(
+        doc4::VIRTIO_EXTENT_T_RESIZED,
+        doc4::VIRTIO_EXTENT_RESIZED_TOOK,
+        Some(doc4::ResizedArgs { capacity: 0 }),
+        &[],
+    );
+    assert_eq!(request(&mut stream, &zero_resized, RESPONSE), (vec![], 0));
+    assert!(rx.try_recv().is_err());
+
+    // STATS over the stream accepts valid UTF-8 text and refuses invalid bytes.
+    let asked = Some(doc4::StatsArgs { asked: 1u64.to_le() });
+    let stats = bytes(doc4::VIRTIO_EXTENT_T_STATS, 0, asked, b"seals 1\ncommit abc\n");
+    assert_eq!(request(&mut stream, &stats, RESPONSE), (vec![], 0));
+    let invalid = bytes(doc4::VIRTIO_EXTENT_T_STATS, 0, asked, b"seals \xff\n");
+    assert_eq!(request(&mut stream, &invalid, RESPONSE), (vec![], errno(Errno::EINVAL)));
+
+    rig.finish();
+
+    // GUEST_STREAM_FROZEN initializes frozen=true without needing a FREEZE message first.
+    let restored = Rig::configured(None, true);
+    assert!(restored.cell.stream_frozen().unwrap());
+    restored.cell.snapshot_cell_frozen().unwrap();
+    restored.finish();
+}
+
+/// cladefs board 15014: `PRIVATE` over the guest stream for a cell's own DAX window forwards to
+/// the VM process's second stage (`Told::MakePrivate`/`Made::PrivateAck`), updating its private
+/// page count and propagating `ENOMEM`/`EINVAL` back to the guest.
+#[cfg(target_os = "linux")]
+#[test]
+fn private_on_stream_makes_dax_pages_private() {
+    struct PrefaultSpy(std::sync::mpsc::Sender<(u64, u64)>);
+    impl cladefs_core::Prefault for PrefaultSpy {
+        fn prefault(&self, offset: u64, len: u64) {
+            let _ = self.0.send((offset, len));
+        }
+    }
+
+    let rig = Rig::new();
+    let ps = cladefs_core::pages::page_size();
+    let window_size = 8 * ps;
+    // SAFETY: Anonymous private mapping of `window_size` bytes for the cell's DAX window.
+    let addr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            window_size as usize,
+            libc::PROT_NONE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(addr, libc::MAP_FAILED);
+    let base = std::ptr::NonNull::new(addr.cast::<u8>()).unwrap();
+    let (prefault_tx, prefault_rx) = std::sync::mpsc::channel();
+    let spy = std::sync::Arc::new(PrefaultSpy(prefault_tx));
+    // SAFETY: `base` is a dedicated page-aligned mapping outliving `rig`.
+    unsafe { rig.cell.create_dax_window_in_host_memory(base, window_size, Some(spy), 2).unwrap() };
+
+    let mut stream = rig.stream();
+    let map = bytes(
+        doc4::VIRTIO_EXTENT_T_MAP,
+        doc4::VIRTIO_EXTENT_MAP_ZEROS | doc4::VIRTIO_EXTENT_MAP_PREFAULT,
+        Some(doc4::MapArgs {
+            id: ExtentIdLe { cell: 0, sequence: 0 },
+            offset: 0,
+            len: (3 * ps).to_le(),
+            window_offset: 0,
+        }),
+        &[],
+    );
+    assert_eq!(request(&mut stream, &map, RESPONSE), (vec![], 0));
+    // `MAP_PREFAULT` over the stream forwards `Told::Prefault` to the VMM's `Prefault` hook
+    // (hotbed review 247).
+    let (pf_off, pf_len) = prefault_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!((pf_off, pf_len), (0, 3 * ps));
+
+    let make_private = |offset: u64, len: u64| {
+        bytes(
+            doc4::VIRTIO_EXTENT_T_PRIVATE,
+            0,
+            Some(doc4::UnmapArgs { window_offset: offset.to_le(), len: len.to_le() }),
+            &[],
+        )
+    };
+    // Privatize 2 mapped pages: succeeds within `private_max = 2`.
+    assert_eq!(request(&mut stream, &make_private(0, 2 * ps), RESPONSE), (vec![], 0));
+    assert_eq!(rig.cell.private_pages(), 2);
+
+    // 3rd mapped page exceeds `private_max`: returns ENOMEM.
+    assert_eq!(
+        request(&mut stream, &make_private(2 * ps, ps), RESPONSE),
+        (vec![], errno(Errno::ENOMEM))
+    );
+    assert_eq!(rig.cell.private_pages(), 2);
+
+    // Unmapped page returns EINVAL.
+    assert_eq!(
+        request(&mut stream, &make_private(4 * ps, ps), RESPONSE),
+        (vec![], errno(Errno::EINVAL))
+    );
+
+    rig.finish();
+    // SAFETY: Unmaps the window created above after `rig` dropped the cell.
+    assert_eq!(unsafe { libc::munmap(addr, window_size as usize) }, 0);
 }

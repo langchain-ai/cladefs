@@ -11,7 +11,7 @@ use crate::protocol::{
     DAX_WINDOW_ALIGNMENT, MAX_TAG_LEN, VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_FREE_MANY,
     VIRTIO_EXTENT_F_FREEZE, VIRTIO_EXTENT_F_GRANT, VIRTIO_EXTENT_F_MAP_MANY,
     VIRTIO_EXTENT_F_MAP_PREFAULT, VIRTIO_EXTENT_F_RESIZE, VIRTIO_EXTENT_F_STATS,
-    VIRTIO_EXTENT_F_STREAM, VIRTIO_EXTENT_F_WRITE_COMMIT,
+    VIRTIO_EXTENT_F_WRITE_COMMIT,
 };
 
 /// cladefs: what the device does with the guest's asks for uploaded commits, as a block device's
@@ -148,10 +148,10 @@ impl Config {
         Ok(())
     }
 
-    /// The device's own features, as configured; its transport's (`VIRTIO_F_VERSION_1`,
-    /// `VIRTIO_RING_F_EVENT_IDX`) are the VMM's to add. The daemon asks the guest for its stats
-    /// (TASK-111.4); a window's MAP may carry a chunk's pieces (`MAP_MANY`, TASK-91.4) and say the
-    /// guest reads them next (`MAP_PREFAULT`, TASK-112.1).
+    /// The device's own features, as configured; its transport's (`VIRTIO_F_VERSION_1`) is the
+    /// VMM's to add. The daemon asks the guest for its stats (TASK-111.4); a window's MAP may
+    /// carry a chunk's pieces (`MAP_MANY`, TASK-91.4) and say the guest reads them next
+    /// (`MAP_PREFAULT`, TASK-112.1).
     pub fn features(&self) -> u64 {
         let mut features = (1 << VIRTIO_EXTENT_F_WRITE_COMMIT)
             | (1 << VIRTIO_EXTENT_F_RESIZE)
@@ -163,11 +163,9 @@ impl Config {
                 | (1 << VIRTIO_EXTENT_F_MAP_MANY)
                 | (1 << VIRTIO_EXTENT_F_MAP_PREFAULT);
         }
-        // cladefs: and a grant, whose RESERVE goes on the stream, holding room for its guest's
-        // writes, its filesystem's journal's among them (board 14982).
-        if self.stream.is_some() {
-            features |= (1 << VIRTIO_EXTENT_F_STREAM) | (1 << VIRTIO_EXTENT_F_GRANT);
-        }
+        // cladefs: a grant, whose RESERVE goes on the stream, holding room for its guest's writes,
+        // its filesystem's journal's among them (board 14982).
+        features |= 1 << VIRTIO_EXTENT_F_GRANT;
         features
     }
 }
@@ -269,9 +267,7 @@ mod tests {
         for port in [0, u32::MAX] {
             assert_eq!(stream(port).validate(), Err(ConfigError::InvalidStreamPort(port)));
         }
-        let streamed = (1 << VIRTIO_EXTENT_F_STREAM) | (1 << VIRTIO_EXTENT_F_GRANT);
-        assert_eq!(stream(5000).features() & streamed, streamed);
-        assert_eq!(config("a").features() & streamed, 0);
+        assert_ne!(stream(5000).features() & (1 << VIRTIO_EXTENT_F_GRANT), 0);
     }
 
     /// cladefs TASK-227: a writer's window holds 1 GiB of private pages at most unless configured

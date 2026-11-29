@@ -3,23 +3,21 @@
 /*
  * The virtio extent-store device's driver (cladefs's backlog doc-4; include/linux/virtio_extent.h).
  *
- * Requests go to the device's request queues as descriptor chains, each CPU's to its own: the
- * header and arguments, the data the device reads, the data it writes, and the response. Many may
- * be in flight; the queue's interrupt, on the CPUs whose queue it is, completes them, calling each
- * one's `done`. A submitter waits for room when
- * the queue is full. The DAX window, if the device has one, is memremapped, so that the guest's
- * Fxfs reads extents mapped into it in place: as pages of a dax_device, with FS_DAX, as
- * virtio_fs_setup_dax makes its cache window, which files map (fs/cladefs/dax.c). cladefs: without
- * FS_DAX, the driver takes no window: nothing would map it. cladefs: a window is the device's shared
- * memory region (F_DAX), or a virtio-pmem device's memory (F_PMEM_WINDOW, board 14666), which
- * pmem.c claims, and whose MAP, UNMAP and PRIVATE go on the stream.
+ * Every request goes over a vsock stream to the host's extent daemon (doc-4's stream transport,
+ * boards 14663, 15014): the virtio-PCI device itself has no request queues, carrying only the
+ * configuration space, configuration-change interrupts (for resize and stats), and optionally the
+ * DAX window's shared memory BAR. The DAX window, if the device has one, is memremapped, so that
+ * the guest's Fxfs reads extents mapped into it in place: as pages of a dax_device, with FS_DAX,
+ * as virtio_fs_setup_dax makes its cache window, which files map (fs/cladefs/dax.c). cladefs:
+ * without FS_DAX, the driver takes no window: nothing would map it. cladefs: a window is the
+ * device's shared memory region (F_DAX), or a virtio-pmem device's memory (F_PMEM_WINDOW, board
+ * 14666), which pmem.c claims.
  */
 
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dax.h>
 #include <linux/device/driver.h>
-#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/kthread.h>
 #include <linux/memremap.h>
@@ -28,7 +26,6 @@
 #include <linux/mutex.h>
 #include <linux/net.h>
 #include <linux/sched.h>
-#include <linux/sched/clock.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
@@ -45,39 +42,6 @@
 #include "disk.h"
 #include "pmem.h"
 #include "selftest.h"
-
-/* A request queue (cladefs TASK-26.18.5). */
-struct vext_queue {
-	struct virtqueue *vq;
-	/* Serializes the queue's use. */
-	spinlock_t lock;
-	/*
-	 * cladefs: whether it takes no requests, as the device resets (vext_reset): set, and read
-	 * before a request is added, under `lock`, so that none is added to a queue the reset goes on
-	 * to let go of (TASK-201).
-	 */
-	bool closed;
-	/* Woken as the device completes requests, making room in the queue. */
-	wait_queue_head_t room;
-	/* The requests it has taken. */
-	atomic64_t requests;
-	/*
-	 * cladefs: the callers polling it for their requests, while it has any of which the device
-	 * signals no completions (vext_wait). Guarded by `lock`.
-	 */
-	unsigned int pollers;
-	/*
-	 * cladefs: its interrupts, and the requests it completed, which those callers did without one:
-	 * each interrupt costs exits to read and acknowledge it (TASK-91.15).
-	 */
-	atomic64_t interrupts, polled;
-	/*
-	 * cladefs: the requests completed on a CPU other than the one they were queued on: each wakes
-	 * its caller with an interrupt between CPUs, and finds its request in another's cache
-	 * (TASK-276).
-	 */
-	atomic64_t cross;
-} ____cacheline_aligned_in_smp;
 
 /*
  * cladefs: the device's DAX window, its shared memory region, as the pages of a dax_device, which
@@ -179,21 +143,10 @@ struct vext_stream {
 
 struct virtio_extent {
 	struct virtio_device *vdev;
-	/*
-	 * Its request queues: one per CPU, up to as many as the device has (num_request_queues), each
-	 * CPU's requests going to its own, so that CPUs don't contend for one.
-	 */
-	struct vext_queue *queues;
-	unsigned int nr_queues;
-	/*
-	 * cladefs: the queue each CPU's requests go to, by CPU: the one whose interrupt the transport
-	 * made affine to it, so that they complete on it (vext_map_queues, TASK-276).
-	 */
-	unsigned int *cpu_queue;
 	struct vext_config config;
-	/* cladefs: its DAX window, if it has one (F_DAX, with FS_DAX). */
+	/* cladefs: its DAX window, if it has one (F_DAX or F_PMEM_WINDOW, with FS_DAX). */
 	struct vext_window window;
-	/* cladefs: its data requests' stream, if it has one (F_STREAM, board 14663). */
+	/* cladefs: its requests' vsock stream (boards 14663, 15014). */
 	struct vext_stream stream;
 	/*
 	 * cladefs: its disk, if its window is its cell's block device (F_DISK, board 14870), which
@@ -210,18 +163,12 @@ struct virtio_extent {
 	/*
 	 * cladefs: the time it has had a request in flight, all told (busy_ns): the guest waiting for
 	 * the host, which its checks' budgets leave out (TASK-263). The requests taken and not yet
-	 * completed, since when it has had one, and the time it had one before, under `busy_lock`,
-	 * which a queue's lock is taken before.
+	 * completed, since when it has had one, and the time it had one before, under `busy_lock`.
 	 */
 	spinlock_t busy_lock;
 	unsigned int in_flight;
 	u64 busy_since;
 	u64 busy_ns;
-	/*
-	 * cladefs: the time recent requests of each type took, a moving average, to wait for one on
-	 * the CPU only if it takes less than that is worth (vext_wait).
-	 */
-	u64 recent_ns[VIRTIO_EXTENT_T_LAST + 1];
 	/* What its configuration's changes go to (virtio_extent_set_config_changed). */
 	spinlock_t changed_lock;
 	vext_config_changed_t changed;
@@ -381,36 +328,6 @@ EXPORT_SYMBOL_GPL(virtio_extent_map_prefault);
 static bool vext_stats_asked(struct virtio_extent *vext)
 {
 	return virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STATS);
-}
-
-/* Describes `len` bytes of `buf`, kmalloc'd or vmalloc'd, in `sgt`, a page at a time if need be. */
-static int vext_map_data(struct sg_table *sgt, void *buf, size_t len)
-{
-	struct scatterlist *sg;
-	unsigned int pages, i;
-	size_t offset;
-	int err;
-
-	if (!is_vmalloc_addr(buf)) {
-		err = sg_alloc_table(sgt, 1, GFP_KERNEL);
-		if (!err)
-			sg_init_one(sgt->sgl, buf, len);
-		return err;
-	}
-	offset = offset_in_page(buf);
-	pages = DIV_ROUND_UP(offset + len, PAGE_SIZE);
-	err = sg_alloc_table(sgt, pages, GFP_KERNEL);
-	if (err)
-		return err;
-	for_each_sg(sgt->sgl, sg, pages, i) {
-		size_t chunk = min_t(size_t, PAGE_SIZE - offset, len);
-
-		sg_set_page(sg, vmalloc_to_page(buf), chunk, offset);
-		buf += chunk;
-		len -= chunk;
-		offset = 0;
-	}
-	return 0;
 }
 
 static struct virtio_extent_id vext_wire_id(struct vext_id id)
@@ -580,44 +497,16 @@ static bool vext_has(const struct vext_request *req, u32 flag)
 #define VEXT_STREAM_CONNECT_TRIES 50
 #define VEXT_STREAM_CONNECT_WAIT_MS 20
 
-/*
- * cladefs: whether `req` goes on the stream (F_STREAM): a data request, of a device with one; and a
- * window's, of a pmem window's (F_PMEM_WINDOW, board 14804), which the daemon maps itself, or of a
- * window of the device's own whose requests the stream takes (F_STREAM_WINDOW).
- */
-static bool vext_on_stream(struct virtio_extent *vext, const struct vext_request *req)
-{
-	if (!virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STREAM))
-		return false;
-	switch (req->type) {
-	case VIRTIO_EXTENT_T_READ:
-	case VIRTIO_EXTENT_T_WRITE:
-	case VIRTIO_EXTENT_T_FREE:
-	case VIRTIO_EXTENT_T_COMMIT:
-	case VIRTIO_EXTENT_T_ROOT:
-	case VIRTIO_EXTENT_T_INFO:
-	case VIRTIO_EXTENT_T_RESERVE:
-		return true;
-	case VIRTIO_EXTENT_T_MAP:
-	case VIRTIO_EXTENT_T_UNMAP:
-	case VIRTIO_EXTENT_T_PRIVATE:
-		return virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_PMEM_WINDOW) ||
-		       virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STREAM_WINDOW);
-	default:
-		return false;
-	}
-}
-
-/* cladefs: completes `req`, sent on the stream, with `status`, as vext_reap a queue's. */
+/* cladefs: completes `req`, sent on the stream, with `status`. */
 static void vext_stream_complete(struct virtio_extent *vext, struct vext_request *req, int status)
 {
-	u64 took = ktime_get_ns() - req->queued_ns, *recent;
+	u64 took = ktime_get_ns() - req->queued_ns;
 
 	atomic64_add(took, &vext->request_ns[req->type]);
-	recent = &vext->recent_ns[req->type];
-	WRITE_ONCE(*recent, READ_ONCE(*recent) - (READ_ONCE(*recent) >> 3) + (took >> 3));
 	if (req->type == VIRTIO_EXTENT_T_RESERVE && !status)
 		atomic64_set(&vext->stream.last_grant, le64_to_cpu(req->args.reserve.grant));
+	else if (req->type == VIRTIO_EXTENT_T_FREEZE && !status)
+		atomic64_set(&vext->stream.last_grant, 0);
 	req->status = status;
 	vext_busy_end(vext);
 	req->done(req);
@@ -1324,9 +1213,7 @@ static int vext_stream_submit(struct virtio_extent *vext, struct vext_request *r
 		.readable = cpu_to_le32(sizeof(req->hdr) + args_len + req->out_len + root_len),
 		.writable = cpu_to_le32(req->in_len + sizeof(req->resp)),
 	};
-	req->queue = NULL;
 	req->queued_ns = ktime_get_ns();
-	req->cpu = raw_smp_processor_id();
 	spin_lock_irqsave(&stream->lock, flags);
 	err = stream->error;
 	if (!err) {
@@ -1362,7 +1249,7 @@ static int vext_stream_submit(struct virtio_extent *vext, struct vext_request *r
 	return 0;
 }
 
-/* cladefs: starts the stream's sender, if the device has a stream: 0, or a -errno. */
+/* cladefs: starts the stream's sender: 0, or a -errno. */
 static int vext_stream_start(struct virtio_extent *vext)
 {
 	struct vext_stream *stream = &vext->stream;
@@ -1377,8 +1264,6 @@ static int vext_stream_start(struct virtio_extent *vext)
 	stream->sending = U64_MAX;
 	atomic64_set(&stream->last_grant, 0);
 	xa_init_flags(&stream->in_flight, XA_FLAGS_ALLOC);
-	if (!virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STREAM))
-		return 0;
 	sender = kthread_create(vext_stream_sender, vext, "vext-send/%s", vext->config.tag);
 	if (IS_ERR(sender))
 		return PTR_ERR(sender);
@@ -1423,24 +1308,10 @@ static void vext_stream_close(struct virtio_extent *vext)
 	xa_destroy(&stream->in_flight);
 }
 
-/*
- * cladefs: the most scatterlists a request has besides its data's pages: its header, arguments,
- * root and response, a descriptor each (virtio_extent_submit). A queue's ring holds them and
- * max_segments data pages (vext_check_rings). Before, 3, the root uncounted: a WRITE with its root
- * over max_segments unaligned pages needed a descriptor more than the ring has, which
- * virtqueue_add_sgs refused for good, and its writer waited for room that never came (board 10314).
- */
-#define VEXT_FIXED_SGS 4
-
 int virtio_extent_submit(struct virtio_extent *vext, struct vext_request *req)
 {
 	const struct vext_type *type = vext_type(req);
-	struct scatterlist hdr, args, root, resp, *sgs[VEXT_FIXED_SGS + 1];
-	unsigned int out_sgs = 0, in_sgs = 0, descs;
 	u32 args_len, data_len, root_len;
-	struct vext_queue *queue;
-	unsigned long flags;
-	int err;
 
 	if (!type)
 		return -EINVAL;
@@ -1458,201 +1329,13 @@ int virtio_extent_submit(struct virtio_extent *vext, struct vext_request *req)
 		.unique = cpu_to_le64(atomic64_inc_return(&vext->unique)),
 	};
 	req->resp.status = 0;
-	memset(&req->data_sgt, 0, sizeof(req->data_sgt));
-	/* cladefs: a data request of a device with a stream goes on it (board 14663). */
-	if (vext_on_stream(vext, req))
-		return vext_stream_submit(vext, req, type, args_len, data_len, root_len);
-	if (data_len) {
-		err = vext_map_data(&req->data_sgt, req->data, data_len);
-		if (err)
-			return err;
-	}
-
-	/* What the device reads: the header, arguments, data and root; then what it writes. */
-	sg_init_one(&hdr, &req->hdr, sizeof(req->hdr));
-	sgs[out_sgs++] = &hdr;
-	if (args_len) {
-		sg_init_one(&args, &req->args, args_len);
-		sgs[out_sgs++] = &args;
-	}
-	if (data_len && type->data == VEXT_OUT)
-		sgs[out_sgs++] = req->data_sgt.sgl;
-	if (root_len) {
-		sg_init_one(&root, req->root, root_len);
-		sgs[out_sgs++] = &root;
-	}
-	if (data_len && type->data == VEXT_IN)
-		sgs[out_sgs + in_sgs++] = req->data_sgt.sgl;
-	sg_init_one(&resp, &req->resp, sizeof(req->resp));
-	sgs[out_sgs + in_sgs++] = &resp;
-
-	/* A descriptor per scatterlist entry: the queue has no indirect ones. */
-	descs = out_sgs + in_sgs + (req->data_sgt.nents ? req->data_sgt.nents - 1 : 0);
-	if (req->data_sgt.nents > vext->config.max_segments) {
-		sg_free_table(&req->data_sgt);
-		return -EINVAL;
-	}
-
-	/*
-	 * The queue of the CPU it runs on, whose interrupt completes it there: if it moves meanwhile,
-	 * another's, which is as good.
-	 */
-	queue = &vext->queues[READ_ONCE(vext->cpu_queue[raw_smp_processor_id()])];
-	for (;;) {
-		req->queued_ns = ktime_get_ns();
-		req->cpu = raw_smp_processor_id();
-		spin_lock_irqsave(&queue->lock, flags);
-		/*
-		 * cladefs: closed, as the device resets, it has no queues, or will not once this is
-		 * added: looked at once, without the lock, before, a request added after
-		 * went to a queue let go of, or that a reset device never completed (TASK-201).
-		 */
-		err = queue->closed ? -ESHUTDOWN :
-			virtqueue_add_sgs(queue->vq, sgs, out_sgs, in_sgs, req, GFP_ATOMIC);
-		if (!err) {
-			bool notify = virtqueue_kick_prepare(queue->vq);
-
-			atomic64_inc(&vext->requests[req->type]);
-			atomic64_inc(&queue->requests);
-			/* Under the queue's lock, which reaps it: before it can end. */
-			vext_busy_begin(vext);
-			req->queue = queue;
-			spin_unlock_irqrestore(&queue->lock, flags);
-			if (notify)
-				virtqueue_notify(queue->vq);
-			return 0;
-		}
-		spin_unlock_irqrestore(&queue->lock, flags);
-		if (err != -ENOSPC) {
-			sg_free_table(&req->data_sgt);
-			return err;
-		}
-		/* The queue is full: wait for the device to complete a request, or the queue to close. */
-		wait_event(queue->room,
-			   READ_ONCE(queue->closed) || READ_ONCE(queue->vq->num_free) >= descs);
-	}
+	return vext_stream_submit(vext, req, type, args_len, data_len, root_len);
 }
 EXPORT_SYMBOL_GPL(virtio_extent_submit);
 
 static void vext_call_done(struct vext_request *req)
 {
 	complete(req->private);
-}
-
-/*
- * Completes the requests the device has done of `queue`, with its lock held: how many there were.
- * The time each took goes to its type's average (vext_wait).
- */
-static unsigned int vext_reap(struct virtio_extent *vext, struct vext_queue *queue)
-{
-	struct vext_request *req;
-	unsigned int len, reaped = 0;
-	u64 took, *recent;
-
-	while ((req = virtqueue_get_buf(queue->vq, &len))) {
-		took = ktime_get_ns() - req->queued_ns;
-		atomic64_add(took, &vext->request_ns[req->type]);
-		/* An eighth of the latest, as TCP's smoothed round trip time. */
-		recent = &vext->recent_ns[req->type];
-		WRITE_ONCE(*recent, READ_ONCE(*recent) - (READ_ONCE(*recent) >> 3) + (took >> 3));
-		req->status = -(int)le32_to_cpu(req->resp.status);
-		if (req->type == VIRTIO_EXTENT_T_FREEZE && !req->status)
-			atomic64_set(&vext->stream.last_grant, 0);
-		if (req->cpu != raw_smp_processor_id())
-			atomic64_inc(&queue->cross);
-		vext_busy_end(vext);
-		sg_free_table(&req->data_sgt);
-		req->done(req);
-		reaped++;
-	}
-	return reaped;
-}
-
-/*
- * Has the device signal `queue`'s completions again, unless callers poll it, completing those it
- * did meanwhile: with its lock held. How many there were.
- */
-static unsigned int vext_signal(struct virtio_extent *vext, struct vext_queue *queue)
-{
-	unsigned int reaped = 0;
-
-	while (!queue->pollers && !virtqueue_enable_cb(queue->vq)) {
-		virtqueue_disable_cb(queue->vq);
-		reaped += vext_reap(vext, queue);
-	}
-	return reaped;
-}
-
-/*
- * How long a caller waits for its request on the CPU before sleeping: a request's reply comes
- * back in tens to hundreds of microseconds, and sleeping costs halting the vCPU, which in a nested
- * VM exits to the outer host, and an interrupt to wake it. cladefs: only for requests of a type
- * that recently took less (TASK-91.13): MAPs taking 260-490 us spun their 100 us for nothing,
- * a quarter to half of the guest's time.
- */
-#define VEXT_SPIN_NS (100 * NSEC_PER_USEC)
-/*
- * cladefs: how long a caller spins, and how recent requests must have taken for it to: nested
- * virtualization takes a device's requests past VEXT_SPIN_NS, so none spins, and each pays a halt
- * and a wakeup (TASK-146.1).
- */
-static unsigned long vext_spin_ns = VEXT_SPIN_NS;
-module_param_named(spin_ns, vext_spin_ns, ulong, 0644);
-MODULE_PARM_DESC(spin_ns, "How long a caller polls for its request before it sleeps, in ns");
-
-/*
- * Waits for `req`, whose completion is `done`: on the CPU first, if requests of its type
- * recently took less than vext_spin_ns, and no other task wants the CPU. cladefs: polling its
- * queue meanwhile, of which the device signals no completions: each interrupt costs exits to
- * read and acknowledge it, which a request done in time saves (TASK-91.15).
- */
-static void vext_wait(struct virtio_extent *vext, struct vext_request *req, struct completion *done)
-{
-	struct vext_queue *queue = req->queue;
-	u64 spin_ns = READ_ONCE(vext_spin_ns);
-	u64 deadline = local_clock() + spin_ns;
-	unsigned int spins = 0, reaped;
-	unsigned long flags;
-	bool completed;
-
-	/* cladefs: on the stream, its receiver completes it: no queue to poll (board 14663). */
-	if (!queue || READ_ONCE(vext->recent_ns[req->type]) >= spin_ns) {
-		wait_for_completion(done);
-		return;
-	}
-	/* Not preempted while the device signals no completions of the queue, which it polls. */
-	preempt_disable();
-	spin_lock_irqsave(&queue->lock, flags);
-	if (!queue->pollers++)
-		virtqueue_disable_cb(queue->vq);
-	spin_unlock_irqrestore(&queue->lock, flags);
-	/* Taken here, the completion isn't there for wait_for_completion. */
-	while (!(completed = try_wait_for_completion(done))) {
-		/* The clock, a paravirtual one, is costly to read: every 64 spins. */
-		if (need_resched() || (++spins % 64 == 0 && local_clock() > deadline))
-			break;
-		/* The used ring, in the guest's memory, every 16. */
-		if (spins % 16 == 0 && spin_trylock_irqsave(&queue->lock, flags)) {
-			reaped = vext_reap(vext, queue);
-			spin_unlock_irqrestore(&queue->lock, flags);
-			if (reaped) {
-				atomic64_add(reaped, &queue->polled);
-				wake_up_all(&queue->room);
-			}
-		}
-		cpu_relax();
-	}
-	spin_lock_irqsave(&queue->lock, flags);
-	queue->pollers--;
-	reaped = vext_signal(vext, queue);
-	spin_unlock_irqrestore(&queue->lock, flags);
-	preempt_enable();
-	if (reaped) {
-		atomic64_add(reaped, &queue->polled);
-		wake_up_all(&queue->room);
-	}
-	if (!completed)
-		wait_for_completion(done);
 }
 
 int virtio_extent_call(struct virtio_extent *vext, struct vext_request *req)
@@ -1665,63 +1348,27 @@ int virtio_extent_call(struct virtio_extent *vext, struct vext_request *req)
 	err = virtio_extent_submit(vext, req);
 	if (err)
 		return err;
-	vext_wait(vext, req, &done);
+	wait_for_completion(&done);
 	return req->status;
 }
 EXPORT_SYMBOL_GPL(virtio_extent_call);
 
 /*
- * A queue's interrupt: completes the requests the device has of it. cladefs: and has the device
- * signal it again, unless callers poll it (vext_wait).
- */
-static void vext_done(struct virtqueue *vq)
-{
-	struct virtio_extent *vext = vq->vdev->priv;
-	struct vext_queue *queue = &vext->queues[vq->index];
-	unsigned long flags;
-
-	atomic64_inc(&queue->interrupts);
-	spin_lock_irqsave(&queue->lock, flags);
-	virtqueue_disable_cb(vq);
-	vext_reap(vext, queue);
-	vext_signal(vext, queue);
-	spin_unlock_irqrestore(&queue->lock, flags);
-	wake_up_all(&queue->room);
-}
-
-/*
- * cladefs: whether the queues' interrupts are spread over the CPUs, each queue's affine to the CPUs
- * whose requests go to it (vext_map_queues), and how many queues the driver uses at most, 0 for
- * as many as the device has: what an A/B of the queues' parallelism turns off, interleaved in one
- * build (TASK-276). Read as a device's queues are found.
- */
-static bool vext_affine = true;
-module_param_named(affine, vext_affine, bool, 0444);
-MODULE_PARM_DESC(affine, "Whether each CPU's requests go to a queue whose interrupt is affine to it");
-static unsigned int vext_max_queues;
-module_param_named(max_queues, vext_max_queues, uint, 0444);
-MODULE_PARM_DESC(max_queues, "The most request queues the driver uses, 0 for the device's all");
-
-/*
  * cladefs: for tests (board 8557): `FIELD=N` has the driver take FIELD of the device's
- * configuration, or the size of its queues' rings (`ring`), as N, whatever the device says: what a
- * VMM's bug would offer, which the driver refuses (vext_read_config, vext_check_rings).
+ * configuration as N, whatever the device says: what a VMM's bug would offer, which the driver
+ * refuses (vext_read_config).
  */
 enum vext_fault_field {
 	VEXT_FAULT_NONE,
 	VEXT_FAULT_BLOCK_SIZE,
 	VEXT_FAULT_MAP_ALIGNMENT,
 	VEXT_FAULT_MAX_TRANSFER,
-	VEXT_FAULT_MAX_SEGMENTS,
-	VEXT_FAULT_RING,
 };
 
 static const char *const vext_fault_fields[] = {
 	[VEXT_FAULT_BLOCK_SIZE] = "block_size",
 	[VEXT_FAULT_MAP_ALIGNMENT] = "map_alignment",
 	[VEXT_FAULT_MAX_TRANSFER] = "max_transfer",
-	[VEXT_FAULT_MAX_SEGMENTS] = "max_segments",
-	[VEXT_FAULT_RING] = "ring",
 };
 
 static struct {
@@ -1758,142 +1405,12 @@ static int vext_config_fault_set(const char *val, const struct kernel_param *kp)
 static const struct kernel_param_ops vext_config_fault_ops = { .set = vext_config_fault_set };
 /* Set on the kernel's command line alone: no file in sysfs. */
 module_param_cb(config_fault, &vext_config_fault_ops, NULL, 0);
-MODULE_PARM_DESC(config_fault, "`FIELD=N`: take the device's FIELD (block_size, map_alignment, max_transfer, max_segments, ring) as N: for tests alone");
+MODULE_PARM_DESC(config_fault, "`FIELD=N`: take the device's FIELD (block_size, map_alignment, max_transfer) as N: for tests alone");
 
 /* `value`, what the device said of `field`, or what virtio_extent.config_fault says instead. */
 static u32 vext_faulted(enum vext_fault_field field, u32 value)
 {
 	return vext_config_fault.field == field ? vext_config_fault.value : value;
-}
-
-/*
- * cladefs: the fewest data segments a request of one block takes: memory not aligned to pages
- * spans one more page than its length needs (cladefs_device_find's max_io).
- */
-static u32 vext_min_segments(const struct vext_config *config)
-{
-	return 1 + DIV_ROUND_UP(config->block_size, PAGE_SIZE);
-}
-
-/*
- * cladefs: 0 if each of the `n` queues' rings holds a request of max_segments data pages and
- * VEXT_FIXED_SGS more, max_segments lowered to fit them when the device is probed (`probing`) but
- * never as its queues are found again, the filesystem's requests sized by it. Else -EINVAL,
- * logged: with a ring too small for a request of one block, a request would wait for room that
- * never comes (board 8557), and before, the ring's size less 3 wrapped below 3 entries.
- */
-static int vext_check_rings(struct virtio_extent *vext, struct virtqueue **vqs, unsigned int n,
-			    bool probing)
-{
-	struct vext_config *config = &vext->config;
-	u32 ring = U32_MAX, fits, needs;
-	unsigned int i;
-
-	for (i = 0; i < n; i++)
-		ring = min(ring, virtqueue_get_vring_size(vqs[i]));
-	ring = vext_faulted(VEXT_FAULT_RING, ring);
-	fits = ring > VEXT_FIXED_SGS ? ring - VEXT_FIXED_SGS : 0;
-	needs = probing ? vext_min_segments(config) : config->max_segments;
-	if (fits < needs) {
-		dev_err(&vext->vdev->dev,
-			"ring: the request queues' rings hold %u descriptors, fewer than a request of %u data segments takes, %u: refused\n",
-			ring, needs, needs + VEXT_FIXED_SGS);
-		return -EINVAL;
-	}
-	config->max_segments = min(config->max_segments, fits);
-	return 0;
-}
-
-/*
- * cladefs: maps each CPU to the queue whose interrupt the transport made affine to it, as
- * blk_mq_virtio_map_queues does (TASK-276): a request then completes on the CPU that queued it,
- * whose caller is woken there, rather than by an interrupt between CPUs, and finds its request in
- * its cache. Where the transport says no affinity of some queue (vectors shared, or none), the CPUs
- * go round the queues, as they did before.
- */
-static void vext_map_queues(struct virtio_extent *vext)
-{
-	struct virtio_device *vdev = vext->vdev;
-	const struct cpumask *mask;
-	unsigned int i, cpu;
-
-	for (i = 0; vext_affine && vdev->config->get_vq_affinity && i < vext->nr_queues; i++) {
-		if (!vdev->config->get_vq_affinity(vdev, i))
-			break;
-	}
-	if (!vext_affine || !vdev->config->get_vq_affinity || i < vext->nr_queues) {
-		for_each_possible_cpu(cpu)
-			WRITE_ONCE(vext->cpu_queue[cpu], cpu % vext->nr_queues);
-		return;
-	}
-	for (i = 0; i < vext->nr_queues; i++) {
-		mask = vdev->config->get_vq_affinity(vdev, i);
-		for_each_cpu(cpu, mask)
-			WRITE_ONCE(vext->cpu_queue[cpu], i);
-	}
-}
-
-/*
- * Finds the device's request queues, one for each CPU, up to as many as it has: one, if it says
- * none (num_request_queues is 1 at least). cladefs: their interrupts spread over the CPUs, each
- * queue's affine to those its requests come from (vext_map_queues), the configuration's apart, as
- * virtio_blk has its queues' (TASK-276).
- */
-static int vext_find_queues(struct virtio_extent *vext)
-{
-	struct virtio_device *vdev = vext->vdev;
-	/* The transport counts the configuration's vector among those before the queues'. */
-	struct irq_affinity affinity = { 0 };
-	struct virtqueue_info *infos;
-	struct virtqueue **vqs;
-	unsigned int i, offered;
-	bool probing = !vext->queues;
-	int err;
-
-	virtio_cread_le(vdev, struct virtio_extent_config, num_request_queues, &offered);
-	vext->nr_queues = clamp(offered, 1U, nr_cpu_ids);
-	if (vext_max_queues)
-		vext->nr_queues = min(vext->nr_queues, vext_max_queues);
-	vext->queues = devm_kcalloc(&vdev->dev, vext->nr_queues, sizeof(*vext->queues), GFP_KERNEL);
-	if (!vext->queues)
-		return -ENOMEM;
-	for (i = 0; i < vext->nr_queues; i++) {
-		spin_lock_init(&vext->queues[i].lock);
-		init_waitqueue_head(&vext->queues[i].room);
-	}
-	/* Every CPU's, the first queue's until they are found: none is found unmapped. */
-	vext->cpu_queue = devm_kcalloc(&vdev->dev, nr_cpu_ids, sizeof(*vext->cpu_queue), GFP_KERNEL);
-	if (!vext->cpu_queue)
-		return -ENOMEM;
-	infos = kcalloc(vext->nr_queues, sizeof(*infos), GFP_KERNEL);
-	vqs = kcalloc(vext->nr_queues, sizeof(*vqs), GFP_KERNEL);
-	err = -ENOMEM;
-	if (!infos || !vqs)
-		goto out;
-	for (i = 0; i < vext->nr_queues; i++)
-		infos[i] = (struct virtqueue_info){ "requests", vext_done };
-	err = virtio_find_vqs(vdev, vext->nr_queues, vqs, infos, vext_affine ? &affinity : NULL);
-	if (err)
-		goto out;
-	/* Before any is open to requests: one that wouldn't fit them is let go of unused. */
-	err = vext_check_rings(vext, vqs, vext->nr_queues, probing);
-	if (err) {
-		virtio_reset_device(vdev);
-		vdev->config->del_vqs(vdev);
-		goto out;
-	}
-	vext_map_queues(vext);
-	for (i = 0; i < vext->nr_queues; i++) {
-		struct vext_queue *queue = &vext->queues[i];
-
-		spin_lock_irq(&queue->lock);
-		queue->vq = vqs[i];
-		spin_unlock_irq(&queue->lock);
-	}
-out:
-	kfree(infos);
-	kfree(vqs);
-	return err;
 }
 
 /*
@@ -1948,22 +1465,9 @@ static ssize_t busy_ns_show(struct device *dev, struct device_attribute *attr, c
 }
 static DEVICE_ATTR_RO(busy_ns);
 
-/* The `queues` attribute: how many requests each request queue has taken, a line each. */
-static ssize_t queues_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct virtio_extent *vext = dev_to_virtio(dev)->priv;
-	ssize_t len = 0;
-	unsigned int i;
-
-	for (i = 0; i < vext->nr_queues; i++)
-		len += sysfs_emit_at(buf, len, "%lld\n", atomic64_read(&vext->queues[i].requests));
-	return len;
-}
-static DEVICE_ATTR_RO(queues);
-
 /*
  * cladefs: the requests its stream sent, the replies it read, and the requests it sent again on a
- * new connection, on a line: 0 0 0 without one (F_STREAM, board 14663).
+ * new connection, on a line (boards 14663, 15014).
  */
 static ssize_t stream_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
@@ -1973,27 +1477,6 @@ static ssize_t stream_show(struct device *dev, struct device_attribute *attr, ch
 			  atomic64_read(&vext->stream.replies), atomic64_read(&vext->stream.resent));
 }
 static DEVICE_ATTR_RO(stream);
-
-/*
- * cladefs: the `completions` attribute: the queues' interrupts, and the requests their callers
- * completed polling them, without one (vext_wait), all told; and the requests completed on a CPU
- * other than their own (TASK-276).
- */
-static ssize_t completions_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct virtio_extent *vext = dev_to_virtio(dev)->priv;
-	s64 interrupts = 0, polled = 0, cross = 0;
-	unsigned int i;
-
-	for (i = 0; i < vext->nr_queues; i++) {
-		interrupts += atomic64_read(&vext->queues[i].interrupts);
-		polled += atomic64_read(&vext->queues[i].polled);
-		cross += atomic64_read(&vext->queues[i].cross);
-	}
-	return sysfs_emit(buf, "interrupts %lld\npolled %lld\ncross %lld\n", interrupts, polled,
-			  cross);
-}
-static DEVICE_ATTR_RO(completions);
 
 /*
  * cladefs: the `window` attribute: the DAX window's length, 0 if the device has none, how much of it
@@ -2013,9 +1496,7 @@ static struct attribute *vext_attrs[] = {
 	&dev_attr_requests.attr,
 	&dev_attr_request_ns.attr,
 	&dev_attr_busy_ns.attr,
-	&dev_attr_queues.attr,
 	&dev_attr_stream.attr,
-	&dev_attr_completions.attr,
 	&dev_attr_window.attr,
 	NULL,
 };
@@ -2073,7 +1554,6 @@ static int vext_read_config(struct virtio_extent *vext)
 	virtio_cread_le(vdev, struct virtio_extent_config, block_size, &config->block_size);
 	virtio_cread_le(vdev, struct virtio_extent_config, map_alignment, &config->map_alignment);
 	virtio_cread_le(vdev, struct virtio_extent_config, max_transfer, &config->max_transfer);
-	virtio_cread_le(vdev, struct virtio_extent_config, max_segments, &config->max_segments);
 	virtio_cread_le(vdev, struct virtio_extent_config, max_root, &config->max_root);
 	virtio_cread_le(vdev, struct virtio_extent_config, cell, &config->cell);
 	virtio_cread_le(vdev, struct virtio_extent_config, max_extent, &config->max_extent);
@@ -2082,19 +1562,15 @@ static int vext_read_config(struct virtio_extent *vext)
 	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX) ||
 	    virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW))
 		virtio_cread_le(vdev, struct virtio_extent_config, private_max, &config->private_max);
-	/* cladefs: board 14663. */
-	config->stream_port = 0;
-	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_STREAM)) {
-		virtio_cread_le(vdev, struct virtio_extent_config, stream_port, &config->stream_port);
-		if (!config->stream_port || config->stream_port == VMADDR_PORT_ANY)
-			return vext_refuse(vdev, "stream_port", config->stream_port,
-					   "not a port to connect to");
-	}
+	/* cladefs: every request goes over the vsock stream (boards 14663, 15014). */
+	virtio_cread_le(vdev, struct virtio_extent_config, stream_port, &config->stream_port);
+	if (!config->stream_port || config->stream_port == VMADDR_PORT_ANY)
+		return vext_refuse(vdev, "stream_port", config->stream_port,
+				   "not a port to connect to");
 
 	config->block_size = vext_faulted(VEXT_FAULT_BLOCK_SIZE, config->block_size);
 	config->map_alignment = vext_faulted(VEXT_FAULT_MAP_ALIGNMENT, config->map_alignment);
 	config->max_transfer = vext_faulted(VEXT_FAULT_MAX_TRANSFER, config->max_transfer);
-	config->max_segments = vext_faulted(VEXT_FAULT_MAX_SEGMENTS, config->max_segments);
 	if (!is_power_of_2(config->block_size))
 		return vext_refuse(vdev, "block_size", config->block_size, "not a power of two");
 	/* What a MAP's length is aligned to (the self-test's ALIGN), and DAX's pages counted in. */
@@ -2103,9 +1579,6 @@ static int vext_read_config(struct virtio_extent *vext)
 	if (config->max_transfer < config->block_size)
 		return vext_refuse(vdev, "max_transfer", config->max_transfer,
 				   "less than a block");
-	if (config->max_segments < vext_min_segments(config))
-		return vext_refuse(vdev, "max_segments", config->max_segments,
-				   "fewer than a block takes, unaligned");
 	return 0;
 }
 
@@ -2339,10 +1812,14 @@ static int vext_probe(struct virtio_device *vdev)
 	if (err)
 		return err;
 #endif
-	err = vext_find_queues(vext);
+	/*
+	 * cladefs: no request queues, yet the transport sets up the configuration-change MSI-X
+	 * interrupt (for resize and stats) inside find_vqs (board 15014).
+	 */
+	err = virtio_find_vqs(vdev, 0, NULL, NULL, NULL);
 	if (err)
 		return err;
-	/* cladefs: its data requests' stream, if it has one (board 14663). */
+	/* cladefs: its requests' stream (boards 14663, 15014). */
 	err = vext_stream_start(vext);
 	if (err) {
 		vdev->config->del_vqs(vdev);
@@ -2377,11 +1854,9 @@ static int vext_probe(struct virtio_device *vdev)
 	if (vext_booted && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
 		schedule_work(&vext->disk_work);
 	mutex_unlock(&devices_lock);
-	dev_info(&vdev->dev, "extent store \"%s\", cell %llx, %u request queue%s%s%s\n",
-		 vext->config.tag, vext->config.cell, vext->nr_queues,
-		 vext->nr_queues == 1 ? "" : "s",
-		 vext->window.dax ? ", with a DAX window copying on write" : "",
-		 vext->stream.sender ? ", its data requests over vsock" : "");
+	dev_info(&vdev->dev, "extent store \"%s\", cell %llx, requests over vsock port %u%s\n",
+		 vext->config.tag, vext->config.cell, vext->config.stream_port,
+		 vext->window.dax ? ", with a DAX window copying on write" : "");
 	return 0;
 }
 
@@ -2511,58 +1986,19 @@ static void vext_config_changed(struct virtio_device *vdev)
 }
 
 /*
- * cladefs: closes its queues to requests, under each one's lock, which a request is added under
- * (virtio_extent_submit): none is added after, and those waiting for room find them closed.
- */
-static void vext_close_queues(struct virtio_extent *vext)
-{
-	unsigned int i;
-
-	for (i = 0; i < vext->nr_queues; i++) {
-		struct vext_queue *queue = &vext->queues[i];
-
-		spin_lock_irq(&queue->lock);
-		queue->closed = true;
-		spin_unlock_irq(&queue->lock);
-		wake_up_all(&queue->room);
-	}
-}
-
-/*
- * cladefs: resets the device, and lets its queues go, as it unbinds (vext_remove). Its queues
- * closed first, then the stats work, which asks of the device whenever the host asks for stats,
- * done: its request in flight answered by the device, live still, and any after refused
- * (-ESHUTDOWN). Then the reset, which nothing adds to a queue after: a request the stats work
- * added once the reset had let go of the queues was a use after free, or, added once it had
- * completed those queued, it waited for ever (TASK-201).
+ * cladefs: resets the device as it unbinds (vext_remove). Its stream closes first so every request
+ * in flight fails and any after is refused (-ESHUTDOWN), then stats work is flushed before the
+ * device resets and its config interrupt vector is released (TASK-201, board 15014).
  */
 static void vext_reset(struct virtio_device *vdev)
 {
 	struct virtio_extent *vext = vdev->priv;
-	struct vext_request *req;
-	unsigned int i;
 
-	vext_close_queues(vext);
-	flush_work(&vext->stats_work);
-	/* cladefs: its stream's requests failed, none taken after (board 14663). */
 	vext_stream_close(vext);
+	flush_work(&vext->stats_work);
 	virtio_reset_device(vdev);
-	for (i = 0; i < vext->nr_queues; i++) {
-		struct vext_queue *queue = &vext->queues[i];
-
-		for (;;) {
-			spin_lock_irq(&queue->lock);
-			req = virtqueue_detach_unused_buf(queue->vq);
-			spin_unlock_irq(&queue->lock);
-			if (!req)
-				break;
-			req->status = -EIO;
-			vext_busy_end(vext);
-			sg_free_table(&req->data_sgt);
-			req->done(req);
-		}
-	}
 	vdev->config->del_vqs(vdev);
+	cancel_work_sync(&vext->stats_work);
 }
 
 
@@ -2597,7 +2033,6 @@ static const unsigned int vext_features[] = {
 #if IS_ENABLED(CONFIG_FS_DAX)
 	VIRTIO_EXTENT_F_DAX,
 	VIRTIO_EXTENT_F_PMEM_WINDOW,
-	VIRTIO_EXTENT_F_STREAM_WINDOW,
 #endif
 	VIRTIO_EXTENT_F_WRITE_COMMIT,
 	VIRTIO_EXTENT_F_RESIZE,
@@ -2606,7 +2041,6 @@ static const unsigned int vext_features[] = {
 	VIRTIO_EXTENT_F_MAP_MANY,
 	VIRTIO_EXTENT_F_MAP_PREFAULT,
 	VIRTIO_EXTENT_F_STATS,
-	VIRTIO_EXTENT_F_STREAM,
 	VIRTIO_EXTENT_F_GRANT,
 #if IS_ENABLED(CONFIG_FS_DAX)
 	VIRTIO_EXTENT_F_DISK,

@@ -20,9 +20,7 @@ use libmachine::{
     ExitReason, ExtentCell, ExtentDaemon, ExtentDaemonConfig, ExtentStore, LinuxBoot, Machine,
     MachineConfig,
 };
-use virtio_extent::protocol::{
-    VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_STREAM, VIRTIO_EXTENT_F_STREAM_WINDOW,
-};
+use virtio_extent::protocol::VIRTIO_EXTENT_F_DAX;
 
 fn guest_dir() -> PathBuf {
     std::env::var_os("LIBMACHINE_GUEST_DIR").map_or_else(
@@ -142,7 +140,7 @@ fn check_smoke(seen: &Seen) {
     assert!(matches!(seen.exit, Ok(ExitReason::Stopped)), "{:?}; console:\n{console}", seen.exit);
 }
 
-/// Without a DAX window, every read and write a request.
+/// Without a DAX window, every read and write goes over the stream.
 #[test]
 fn a_guest_mounts_fxfs_from_the_embedded_daemon() {
     let Some(seen) = mount_and_check(None, None) else {
@@ -150,38 +148,23 @@ fn a_guest_mounts_fxfs_from_the_embedded_daemon() {
     };
     check_smoke(&seen);
     assert_eq!(&seen.features[VIRTIO_EXTENT_F_DAX as usize..][..1], "0", "{}", seen.features);
+    let sent: u64 = seen.stream_sent.parse().unwrap_or_else(|_| panic!("{:?}", seen.stream_sent));
+    assert!(sent > 0, "no request went over the stream");
     assert_eq!(seen.counts.access_retried, 0, "{:?}", seen.counts);
 }
 
-/// With a DAX window (board 13069): the driver takes DAX, and the guest's reads fault the window's
-/// pages in, which libmachine maps from the daemon's cache as cladefs's stage says; its writes make
-/// them private.
-#[test]
-fn a_guest_reads_and_writes_through_a_dax_window() {
-    let Some(seen) = mount_and_check(Some(64 << 20), None) else {
-        return;
-    };
-    check_smoke(&seen);
-    assert_eq!(&seen.features[VIRTIO_EXTENT_F_DAX as usize..][..1], "1", "{}", seen.features);
-    assert!(seen.counts.access_retried > 0, "no window fault: {:?}", seen.counts);
-    eprintln!("{:?}", seen.counts);
-}
-
-/// With a DAX window and a stream (doc-4's `F_STREAM` and `F_STREAM_WINDOW`, the Mac port): the
-/// driver takes both, and sends its data requests and its window's over the stream, which the
-/// embedded daemon serves itself, its changes to the window followed by libmachine's stage. The
-/// pages its reads' `MAP_PREFAULT`s name the daemon maps into that stage ahead of them, so that the
-/// guest's reads fault on none.
+/// With a DAX window over its stream (doc-4 v6, board 15014): the driver takes DAX and sends all
+/// data, window, and device-state requests over the vsock stream, which the embedded daemon serves
+/// itself, its changes to the window followed by libmachine's stage. The pages its reads'
+/// `MAP_PREFAULT`s name the daemon maps into that stage ahead of them, so that the guest's reads
+/// fault on none.
 #[test]
 fn a_guest_reads_and_writes_through_a_dax_window_over_its_stream() {
     let Some(seen) = mount_and_check(Some(64 << 20), Some(5100)) else {
         return;
     };
     check_smoke(&seen);
-    let feature = |bit: u32| &seen.features[bit as usize..][..1];
-    for bit in [VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_STREAM, VIRTIO_EXTENT_F_STREAM_WINDOW] {
-        assert_eq!(feature(bit), "1", "feature {bit}: {}", seen.features);
-    }
+    assert_eq!(&seen.features[VIRTIO_EXTENT_F_DAX as usize..][..1], "1", "{}", seen.features);
     let sent: u64 = seen.stream_sent.parse().unwrap_or_else(|_| panic!("{:?}", seen.stream_sent));
     assert!(sent > 0, "no request went over the stream");
     let stage_maps = cladefs_core::stats::stats().stage_maps;
@@ -291,7 +274,10 @@ fn a_snapshot_forks_the_cell() {
 
     // Not frozen: refused, and the machine carries on with its device.
     let mut m = running.stop();
-    assert!(m.exit_counts().access_retried > 0, "the guest touched no page of its DAX window");
+    assert!(
+        cladefs_core::stats::stats().stage_maps > 0,
+        "the daemon mapped nothing into the guest's DAX window"
+    );
     let refused = m.snapshot(&path).expect_err("an unfrozen guest's snapshot").to_string();
     assert!(refused.contains("not frozen"), "{refused}");
     let running = Running::start(m);

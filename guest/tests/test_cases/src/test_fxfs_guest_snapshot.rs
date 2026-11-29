@@ -894,11 +894,6 @@ mod guest {
     const MNT: &str = "/mnt/fxfs";
     /// The volume a mount naming none mounts (fs/cladefs's CLADEFS_DEFAULT_VOLUME).
     const FXFS_DEFAULT: &str = "default";
-    /// cladefs board 14663: whether the extent-store device's guest sends its data requests over
-    /// vsock (`F_STREAM`, bit 12 of virtio's `features`).
-    fn stream_device() -> bool {
-        fs::read_to_string(device_dir().join("features")).unwrap().as_bytes().get(12) == Some(&b'1')
-    }
 
     /// The extent-store device's directory in sysfs: the one there is.
     fn device_dir() -> std::path::PathBuf {
@@ -1196,7 +1191,7 @@ mod guest {
             let counts = || (stat("dax_private_pages"), stat("dax_dirty_pages"));
             eprintln!("before the freeze: (private, dirty) pages {:?}", counts());
             freeze(volumes, FIFREEZE);
-            let resent = stream_device().then(stream_resent);
+            let resent_before = stream_resent();
             let reading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
             // Reads the file over and over, each past the page cache, until told to stop, and
             // once more: a read begun after the restore, whole (hotbed review 210).
@@ -1242,21 +1237,19 @@ mod guest {
             reading.store(false, std::sync::atomic::Ordering::Release);
             let reads = reader.join().unwrap();
             eprintln!("{name}: {reads} reads of the in-flight file across the snapshot");
-            // cladefs board 14663: a stream's connection, which the vsock device reset, made
-            // again, and the reads after it served on the new one. Whether a read was in flight
-            // as the snapshot was taken, and sent again, is chance, which the count of requests
-            // sent again says: this case asserts the reconnection, not a replay (hotbed review
-            // 210).
-            if let Some(resent_before) = resent {
-                let records = crate::kernel_log::records();
-                assert!(
-                    records.iter().any(|record| record.contains("connection lost")
-                        && record.contains("connecting again")),
-                    "{name}: no stream connected again"
-                );
-                let resent = stream_resent() - resent_before;
-                eprintln!("{name}: {resent} requests sent again on the new connection");
-            }
+            // cladefs boards 14663, 15014: the stream's connection, which the vsock device reset,
+            // is made again, and the reads after it served on the new one. Whether a read was in
+            // flight as the snapshot was taken, and sent again, is chance, which the count of
+            // requests sent again says: this case asserts the reconnection, not a replay (hotbed
+            // review 210).
+            let records = crate::kernel_log::records();
+            assert!(
+                records.iter().any(|record| record.contains("connection lost")
+                    && record.contains("connecting again")),
+                "{name}: no stream connected again"
+            );
+            let resent = stream_resent() - resent_before;
+            eprintln!("{name}: {resent} requests sent again on the new connection");
             eprintln!("{name}: thawing");
             freeze(volumes, FITHAW);
             match self.read_only {

@@ -19,9 +19,12 @@ use cladefs_core::cell_table::{Shrinking, Writer};
 use cladefs_core::{Commit, MappingContents, VolatileSlice, VolatileSliceMut, WindowMapping};
 use cladefs_core::{DaxWindow, Errno, OpenCell, SecondStage};
 use local_cell::shared::SharedLock;
+use std::collections::HashMap;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 
@@ -901,6 +904,11 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         window: SharedLock::new("connection window", Mutex::new(None)),
         behind: SharedLock::new("connection behind", Mutex::new(None)),
         shrinking: Shrinking::new(),
+        privates: SharedLock::new("connection privates", Mutex::new(Some(HashMap::new()))),
+        resized_acks: SharedLock::new("connection resized_acks", Mutex::new(Some(HashMap::new()))),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        next_vmm_ack: AtomicU64::new(1),
+        frozen: AtomicBool::new(false),
         transfer: OnceLock::new(),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         guest_stream: Mutex::default(),
@@ -986,6 +994,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
     // A resize waiting for its guest's answer, which none will give, stops waiting, and holds the
     // connection no more (TASK-79.34).
     connection.shrinking.stop();
+    connection.privates.with(Mutex::lock).take();
+    connection.resized_acks.with(Mutex::lock).take();
     // Its requests received are served still, as they were before it went.
     loop {
         let drained = connection.drained.listen();
@@ -1045,7 +1055,10 @@ fn receive(
                 // cladefs: what the stage operations cost, counted before what waits for them goes
                 // on (TASK-91.16). What says so malformed, nothing replies to: it is dropped, as
                 // what isn't said (TASK-160.9).
-                Ok(Some((message, _))) if [ACK, STAGE_COUNTS].contains(&message.header.kind) => {
+                Ok(Some((message, _)))
+                    if [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK]
+                        .contains(&message.header.kind) =>
+                {
                     match Made::decode(&message) {
                         Ok(Made::Ack { id, counts }) => {
                             connection.report.stage_counted(counts);
@@ -1063,11 +1076,33 @@ fn receive(
                             connection.report.stage_counted(stage);
                             connection.report.private_counted(private);
                         }
+                        Ok(Made::PrivateAck { id, status }) => {
+                            if let Some(reply) = connection
+                                .privates
+                                .with(Mutex::lock)
+                                .as_mut()
+                                .and_then(|privates| privates.remove(&id))
+                            {
+                                let _ = reply.send(status);
+                            }
+                        }
+                        Ok(Made::ResizedAck { id }) => {
+                            if let Some(reply) = connection
+                                .resized_acks
+                                .with(Mutex::lock)
+                                .as_mut()
+                                .and_then(|acks| acks.remove(&id))
+                            {
+                                let _ = reply.send(());
+                            }
+                        }
                         Err(errno) => log::warn!(
                             "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
                             match message.header.kind {
                                 ACK => "ACK",
-                                _ => "STAGE_COUNTS",
+                                STAGE_COUNTS => "STAGE_COUNTS",
+                                PRIVATE_ACK => "PRIVATE_ACK",
+                                _ => "RESIZED_ACK",
                             },
                             message.header,
                         ),
@@ -1581,6 +1616,18 @@ pub(super) struct Connection {
     behind: SharedLock<Mutex<Option<Behind>>>,
     /// The shrink the guest was asked to take, and where its answer goes ([`RESIZED`]).
     shrinking: Shrinking,
+    /// cladefs: guest stream `PRIVATE` requests waiting for the VM process's [`PRIVATE_ACK`]
+    /// (board 15014); `None` once the connection stops receiving.
+    privates:
+        SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<Result<(), Errno>>>>>>,
+    /// cladefs: guest stream `RESIZED` requests waiting for the VM process's [`RESIZED_ACK`]
+    /// (board 15014, hotbed review 247); `None` once the connection stops receiving.
+    resized_acks: SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<()>>>>>,
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    next_vmm_ack: AtomicU64,
+    /// cladefs: whether the guest's filesystem is frozen as reported over its stream
+    /// (`VIRTIO_EXTENT_T_FREEZE` or [`GUEST_STREAM_FROZEN`], board 15014).
+    frozen: AtomicBool,
     /// Its transfer area, once its VM process gives it one ([`TRANSFER`]).
     transfer: OnceLock<TransferArea>,
     /// cladefs: its guest's stream, once its VM process gives its listener ([`GUEST_STREAM`],
@@ -1815,7 +1862,7 @@ impl Connection {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
         }
         // cladefs: nor what its stage operations cost, which it says unasked (TASK-91.16).
-        if [ACK, STAGE_COUNTS].contains(&header.kind) {
+        if [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK].contains(&header.kind) {
             return Ok(Charge::none(&self));
         }
         // cladefs: one `MAPPINGS` at a time, the next waiting for the last's reply, as the credit
@@ -1901,6 +1948,75 @@ impl Connection {
     fn end_receiving(&self) {
         self.ended.store(true, Ordering::Release);
         self.ending.notify(usize::MAX);
+        self.privates.with(Mutex::lock).take();
+        self.resized_acks.with(Mutex::lock).take();
+    }
+
+    /// cladefs: forwards a guest stream `PRIVATE` request for a cell's own DAX window to the VM
+    /// process ([`Told::MakePrivate`]) and awaits its [`Made::PrivateAck`] (board 15014).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(super) async fn request_make_private(&self, offset: u64, len: u64) -> Result<(), Errno> {
+        struct Pending<'a> {
+            connection: &'a Connection,
+            id: u64,
+        }
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(privates) = self.connection.privates.with(Mutex::lock).as_mut() {
+                    privates.remove(&self.id);
+                }
+            }
+        }
+        let id = self.next_vmm_ack.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut privates = self.privates.with(Mutex::lock);
+            let Some(privates) = privates.as_mut() else {
+                return Err(Errno::EIO);
+            };
+            privates.insert(id, tx);
+        }
+        let _pending = Pending { connection: self, id };
+        let (header, payload) = Told::MakePrivate { id, offset, len }.encode();
+        if let Err(err) = self.peer.sender.send(header, payload, &[]) {
+            log::warn!("cladefsd: asking a VM process to make pages private: {err}");
+            return Err(Errno::EIO);
+        }
+        rx.await.unwrap_or(Err(Errno::EIO))
+    }
+
+    /// cladefs: pushes a guest stream `RESIZED` answer to the VM process ([`Told::Resized`]) and
+    /// awaits [`Made::ResizedAck`] so its virtio configuration space clears the pending ask before
+    /// `shrinking` settles or the guest stream reply returns (board 15014, hotbed review 247).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(super) async fn request_resized(&self, capacity: u64, took: bool) -> Result<(), Errno> {
+        struct Pending<'a> {
+            connection: &'a Connection,
+            id: u64,
+        }
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(acks) = self.connection.resized_acks.with(Mutex::lock).as_mut() {
+                    acks.remove(&self.id);
+                }
+            }
+        }
+        let id = self.next_vmm_ack.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut acks = self.resized_acks.with(Mutex::lock);
+            let Some(acks) = acks.as_mut() else {
+                return Err(Errno::EIO);
+            };
+            acks.insert(id, tx);
+        }
+        let _pending = Pending { connection: self, id };
+        let (header, payload) = Told::Resized { id, capacity, took }.encode();
+        if let Err(err) = self.peer.sender.send(header, payload, &[]) {
+            log::warn!("cladefsd: telling a VM process its resize answer: {err}");
+            return Err(Errno::EIO);
+        }
+        rx.await.map_err(|_| Errno::EIO)
     }
 
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
@@ -1991,10 +2107,10 @@ impl Connection {
             Err(errno) => refuse(answer, errno),
             Ok(Request::Fault(fault)) => self.clone().fault(fault, answer).await,
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-            Ok(Request::GuestStream { ordered_only, token, window, disk, listener }) => {
+            Ok(Request::GuestStream { ordered_only, frozen, token, window, disk, listener }) => {
                 match listener.0.try_clone_to_owned() {
                     Ok(listener) => {
-                        let stream = stream::Started { ordered_only, token, window, disk };
+                        let stream = stream::Started { ordered_only, frozen, token, window, disk };
                         self.serve_guest_stream(stream, listener, answer).await
                     }
                     Err(err) => {
@@ -2191,6 +2307,9 @@ impl Connection {
                 if *quiescent && !open_cell.is_quiescent()? {
                     return Err(Errno::EBUSY);
                 }
+                if self.frozen.load(Ordering::Acquire) {
+                    reply.flags |= MAPPINGS_FROZEN;
+                }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
                 Ok(())
             }
@@ -2201,7 +2320,10 @@ impl Connection {
                 open_cell.commit_ordered(*root).await
             }
             Request::Root => open_cell.root().map(|root| *payload = root),
-            Request::Version => {
+            Request::Version { require_frozen } => {
+                if *require_frozen && !self.frozen.load(Ordering::Acquire) {
+                    return Err(Errno::EPERM);
+                }
                 // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
                 // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window
                 // holds private pages, whose bytes no extent holds (TASK-203). Each refusal says

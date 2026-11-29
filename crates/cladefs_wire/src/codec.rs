@@ -69,8 +69,10 @@ pub enum Request<'a> {
     Window { size: u64, copying: bool, budget: u64 },
     /// [`FAULT`].
     Fault(Fault),
-    /// [`FORK`] with [`FORK_QUIESCENT`]: a version of the cell, a VM snapshot's.
-    Version,
+    /// [`FORK`] with [`FORK_QUIESCENT`]: a version of the cell, a VM snapshot's; with
+    /// [`FORK_FROZEN`], refuses with `EPERM` unless the guest's filesystem is frozen on the
+    /// connection's stream (board 15014).
+    Version { require_frozen: bool },
     /// cladefs: [`FORK`] with [`FORK_DROP`]: drops the version `version`, one the connection made.
     DropVersion { version: u64 },
     /// [`RESIZED`]: the guest's answer to a shrink to `capacity` bytes.
@@ -85,11 +87,13 @@ pub enum Request<'a> {
     Stats { ask: u64, guest: Option<&'a str> },
     /// cladefs: [`GUEST_STREAM`]: the guest's doc-4 requests come to `listener`, each stream
     /// beginning with `token`, its uploaded commits answered once ordered if `ordered_only`
-    /// ([`GUEST_STREAM_UNSAFE`], board 14663); cladefs: its window the VM's pmem device `window`,
+    /// ([`GUEST_STREAM_UNSAFE`], board 14663), its filesystem already frozen if `frozen`
+    /// ([`GUEST_STREAM_FROZEN`], board 15014); cladefs: its window the VM's pmem device `window`,
     /// if it has one so, of [`GUEST_STREAM_WINDOW_MAX`] bytes at most (board 14804), the cell's
     /// block device if `disk` ([`GUEST_STREAM_DISK`], board 14870).
     GuestStream {
         ordered_only: bool,
+        frozen: bool,
         token: [u8; STREAM_TOKEN_LEN],
         window: Option<&'a str>,
         disk: bool,
@@ -214,11 +218,11 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
         COMMIT => cladefs_core::protocol::COMMIT_SHARED_FLAGS | COMMIT_LOCAL,
         FAULT => FAULT_PROBE,
         WINDOW => WINDOW_COPYING,
-        FORK => FORK_QUIESCENT | FORK_DROP,
+        FORK => FORK_QUIESCENT | FORK_DROP | FORK_FROZEN,
         MAPPINGS => MAPPINGS_QUIESCENT,
         MAP => MAP_WARM,
         STATS => STATS_GUEST,
-        GUEST_STREAM => GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK,
+        GUEST_STREAM => GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK | GUEST_STREAM_FROZEN,
         FREE | UNMAP | ROOT | INFO | RESIZED | TRANSFER => 0,
         _ => return Err(Errno::EINVAL),
     })
@@ -254,7 +258,7 @@ impl<'a> Request<'a> {
             Request::Info => INFO,
             Request::Window { .. } => WINDOW,
             Request::Fault(_) => FAULT,
-            Request::Version | Request::DropVersion { .. } => FORK,
+            Request::Version { .. } | Request::DropVersion { .. } => FORK,
             Request::Resized { .. } => RESIZED,
             Request::Mappings { .. } => MAPPINGS,
             Request::Transfer { .. } => TRANSFER,
@@ -429,7 +433,9 @@ impl<'a> Request<'a> {
             Request::Fault(Fault { offset, probe }) => {
                 Encoded::with_body(FAULT, flag(*probe, FAULT_PROBE), &FaultBody { offset: *offset })
             }
-            Request::Version => Encoded::empty(FORK, FORK_QUIESCENT),
+            Request::Version { require_frozen } => {
+                Encoded::empty(FORK, FORK_QUIESCENT | flag(*require_frozen, FORK_FROZEN))
+            }
             Request::DropVersion { version } => {
                 Encoded::with_body(FORK, FORK_DROP, &DropVersionBody { version: *version })
             }
@@ -447,12 +453,16 @@ impl<'a> Request<'a> {
                 &StatsBody { ask: *ask },
             )
             .carrying(guest.unwrap_or_default().as_bytes()),
-            Request::GuestStream { ordered_only, token, window, disk, listener } => Encoded {
-                fd: Some(listener.0),
-                ..Encoded::empty(
-                    GUEST_STREAM,
-                    flag(*ordered_only, GUEST_STREAM_UNSAFE) | flag(*disk, GUEST_STREAM_DISK),
-                )
+            Request::GuestStream { ordered_only, frozen, token, window, disk, listener } => {
+                Encoded {
+                    fd: Some(listener.0),
+                    ..Encoded::empty(
+                        GUEST_STREAM,
+                        flag(*ordered_only, GUEST_STREAM_UNSAFE)
+                            | flag(*disk, GUEST_STREAM_DISK)
+                            | flag(*frozen, GUEST_STREAM_FROZEN),
+                    )
+                }
             }
             .carrying(&token[..])
             .followed_by(window.unwrap_or_default().as_bytes()),
@@ -653,10 +663,11 @@ impl<'a> Request<'a> {
                 Request::Fault(Fault { offset: body.offset, probe: has(FAULT_PROBE) })
             }
             FORK if has(FORK_QUIESCENT) && has(FORK_DROP) => return Err(Errno::EINVAL),
+            FORK if has(FORK_DROP) && has(FORK_FROZEN) => return Err(Errno::EINVAL),
             FORK if has(FORK_QUIESCENT) => {
                 nothing()?;
                 header.decode_empty()?;
-                Request::Version
+                Request::Version { require_frozen: has(FORK_FROZEN) }
             }
             FORK if has(FORK_DROP) => {
                 nothing()?;
@@ -701,12 +712,13 @@ impl<'a> Request<'a> {
                 let window = Some(window).filter(|window| !window.is_empty());
                 let listener = Area(fd.ok_or(Errno::EINVAL)?);
                 let ordered_only = has(GUEST_STREAM_UNSAFE);
+                let frozen = has(GUEST_STREAM_FROZEN);
                 // A disk is a window's.
                 let disk = has(GUEST_STREAM_DISK);
                 if disk && window.is_none() {
                     return Err(Errno::EINVAL);
                 }
-                Request::GuestStream { ordered_only, token: *token, window, disk, listener }
+                Request::GuestStream { ordered_only, frozen, token: *token, window, disk, listener }
             }
             _ => return Err(Errno::EINVAL),
         })
@@ -852,6 +864,11 @@ pub enum Made {
     /// cladefs: [`STAGE_COUNTS`] (TASK-91.16, TASK-164.10, board 11697): its stage operations and
     /// its runs of private pages and `PRIVATE` requests carried in its 40-byte payload.
     Counts { stage: StageCounts, private: PrivateCosts },
+    /// cladefs: [`PRIVATE_ACK`] (board 15014): result of [`Told::MakePrivate`] operation `id`.
+    PrivateAck { id: u64, status: Result<(), Errno> },
+    /// cladefs: [`RESIZED_ACK`] (board 15014): VM process applied [`Told::Resized`] `id` to its
+    /// configuration space.
+    ResizedAck { id: u64 },
 }
 
 /// cladefs: what a VM process says of its window's second stage, as [`STAGE_COUNTS`] says it.
@@ -915,25 +932,38 @@ impl Made {
                 header.len = payload.len() as u64;
                 (header, payload)
             }
+            Made::PrivateAck { id, status } => {
+                let status = match status {
+                    Ok(()) => 0,
+                    Err(errno) => -errno.raw(),
+                };
+                (Header { status, ..Header::new(PRIVATE_ACK, id) }, Vec::new())
+            }
+            Made::ResizedAck { id } => (Header::new(RESIZED_ACK, id), Vec::new()),
         }
     }
 
-    /// What `message` says: `EINVAL` unless it is an [`ACK`] (no payload) or a [`STAGE_COUNTS`]
-    /// (carrying [`PrivateCountsBody`] as its payload), of no flags or descriptors.
+    /// What `message` says: `EINVAL` unless it is an [`ACK`] (no payload), a [`STAGE_COUNTS`]
+    /// (carrying [`PrivateCountsBody`] as its payload), a [`PRIVATE_ACK`] (no payload, non-zero
+    /// `id`, non-positive `status`), or a [`RESIZED_ACK`] (no payload, non-zero `id`, `status == 0`),
+    /// of no flags or descriptors.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(message: &Message) -> Result<Self, Errno> {
         let Header { kind, flags, id, status, .. } = message.header;
-        if flags != 0 || status != 0 || !message.fds.is_empty() {
+        if flags != 0 || !message.fds.is_empty() {
             return Err(Errno::EINVAL);
         }
         match kind {
             ACK => {
-                if !message.payload.is_empty() {
+                if status != 0 || !message.payload.is_empty() {
                     return Err(Errno::EINVAL);
                 }
                 Ok(Made::Ack { id, counts: StageCounts::from_body(message.header.decode_body()?) })
             }
             STAGE_COUNTS => {
+                if status != 0 {
+                    return Err(Errno::EINVAL);
+                }
                 let stage = StageCounts::from_body(message.header.decode_body()?);
                 let PrivateCountsBody { runs, pages, ns, requests, request_ns } =
                     PrivateCountsBody::read_from_bytes(&message.payload)
@@ -942,6 +972,28 @@ impl Made {
                     stage: StageCounts { budget: id, ..stage },
                     private: [runs, pages, ns, requests, request_ns],
                 })
+            }
+            PRIVATE_ACK => {
+                if id == 0 || !message.payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                message.header.decode_empty()?;
+                let status = match status {
+                    0 => Ok(()),
+                    neg if neg < 0 => {
+                        let raw = neg.checked_neg().ok_or(Errno::EINVAL)?;
+                        Err(Errno::from_raw(raw))
+                    }
+                    _ => return Err(Errno::EINVAL),
+                };
+                Ok(Made::PrivateAck { id, status })
+            }
+            RESIZED_ACK => {
+                if id == 0 || status != 0 || !message.payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                message.header.decode_empty()?;
+                Ok(Made::ResizedAck { id })
             }
             _ => Err(Errno::EINVAL),
         }
@@ -959,6 +1011,15 @@ pub enum Told {
     Capacity { capacity: u64, ask: bool },
     /// cladefs: [`STATS_ASK`].
     Stats { ask: u64 },
+    /// cladefs: [`RESIZED_TOLD`]: the guest answered a shrink ask on its stream (board 15014);
+    /// acknowledged with [`Made::ResizedAck`] for `id`.
+    Resized { id: u64, capacity: u64, took: bool },
+    /// cladefs: [`MAKE_PRIVATE`]: make `len` bytes of the DAX window at `offset` private on the VM
+    /// process's second stage, answering with [`Made::PrivateAck`] for `id` (board 15014).
+    MakePrivate { id: u64, offset: u64, len: u64 },
+    /// cladefs: [`PREFAULT`]: install and hypervisor-prefault `len` bytes of the DAX window at
+    /// `offset` for a guest stream `MAP_PREFAULT` hint (board 15014).
+    Prefault { offset: u64, len: u64 },
 }
 
 impl Told {
@@ -974,6 +1035,20 @@ impl Told {
             Told::Stats { ask } => {
                 (Header::new(STATS_ASK, 0).with_body(&StatsBody { ask: *ask }), Vec::new())
             }
+            Told::Resized { id, capacity, took } => (
+                Header::new(RESIZED_TOLD, *id)
+                    .with_flags(if *took { RESIZED_TOLD_TOOK } else { 0 })
+                    .with_body(&CapacityBody { capacity: *capacity }),
+                Vec::new(),
+            ),
+            Told::MakePrivate { id, offset, len } => (
+                Header::new(MAKE_PRIVATE, *id).with_body(&RangeBody { offset: *offset, len: *len }),
+                Vec::new(),
+            ),
+            Told::Prefault { offset, len } => (
+                Header::new(PREFAULT, 0).with_body(&RangeBody { offset: *offset, len: *len }),
+                Vec::new(),
+            ),
         }
     }
 
@@ -981,7 +1056,7 @@ impl Told {
     /// allows.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(header: &Header, payload: &[u8]) -> Result<Self, Errno> {
-        let Header { kind, flags, status, fds, len, .. } = *header;
+        let Header { kind, flags, id, status, fds, len, .. } = *header;
         if status != 0 || fds != 0 || len != payload.len() as u64 {
             return Err(Errno::EINVAL);
         }
@@ -1002,6 +1077,36 @@ impl Told {
                 known(0)?;
                 let body: StatsBody = header.decode_body()?;
                 Ok(Told::Stats { ask: body.ask })
+            }
+            RESIZED_TOLD => {
+                if id == 0 || !payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                known(RESIZED_TOLD_TOOK)?;
+                let body: CapacityBody = header.decode_body()?;
+                Ok(Told::Resized {
+                    id,
+                    capacity: body.capacity,
+                    took: flags & RESIZED_TOLD_TOOK != 0,
+                })
+            }
+            MAKE_PRIVATE => {
+                if id == 0 || !payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                known(0)?;
+                let body: RangeBody = header.decode_body()?;
+                check_window_range(body.offset, body.len)?;
+                Ok(Told::MakePrivate { id, offset: body.offset, len: body.len })
+            }
+            PREFAULT => {
+                if id != 0 || !payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                known(0)?;
+                let body: RangeBody = header.decode_body()?;
+                check_window_range(body.offset, body.len)?;
+                Ok(Told::Prefault { offset: body.offset, len: body.len })
             }
             _ => Stage::decode(header, payload).map(Told::Stage),
         }
@@ -1637,7 +1742,8 @@ mod tests {
             Request::Window { size: MAX_WINDOW, copying: true, budget: d },
             Request::Fault(Fault { offset: a, probe: false }),
             Request::Fault(Fault { offset: a, probe: true }),
-            Request::Version,
+            Request::Version { require_frozen: false },
+            Request::Version { require_frozen: true },
             Request::DropVersion { version: a },
             Request::Resized { capacity: a, took: one },
             Request::Mappings { quiescent: false },
@@ -1647,6 +1753,7 @@ mod tests {
             Request::Stats { ask: b, guest: Some(&fields.stats) },
             Request::GuestStream {
                 ordered_only: one,
+                frozen: false,
                 token: [a as u8; STREAM_TOKEN_LEN],
                 window: None,
                 disk: false,
@@ -1654,6 +1761,7 @@ mod tests {
             },
             Request::GuestStream {
                 ordered_only: one,
+                frozen: true,
                 token: [b as u8; STREAM_TOKEN_LEN],
                 window: Some("extents"),
                 disk: one,
@@ -1824,6 +1932,7 @@ mod tests {
         let longest = "w".repeat(GUEST_STREAM_WINDOW_MAX);
         let stream = |window| Request::GuestStream {
             ordered_only: false,
+            frozen: false,
             token: [3; STREAM_TOKEN_LEN],
             window,
             disk: false,
@@ -1989,9 +2098,9 @@ mod tests {
                 COMMIT => 0b111,
                 FAULT => 0b100,
                 WINDOW => 0b1,
-                FORK => 0b11,
+                FORK => 0b111,
                 STATS => 0b1,
-                GUEST_STREAM => 0b1,
+                GUEST_STREAM => 0b111,
                 MAPPINGS => 0b1,
                 MAP => 0b1,
                 _ => 0,
@@ -2044,6 +2153,8 @@ mod tests {
         refused(FORK, 0, b"");
         refused(FORK, 0, b"store");
         refused(FORK, FORK_QUIESCENT | FORK_DROP, b"");
+        refused(FORK, FORK_DROP | FORK_FROZEN, b"");
+        refused(FORK, FORK_FROZEN, b"");
         let phys = PhysLocation { arena: ArenaId::DEFAULT, offset: 0 };
         let ops = [
             StageOp::Map { offset: 0, phys, len: 4096 },
@@ -2066,16 +2177,20 @@ mod tests {
                 anew: vec![cladefs_core::dax::Anew::Mapped { offset: 0, len: 4096 }],
             },
         ];
-        let told = ops
-            .into_iter()
-            .map(|op| Told::Stage(Stage { id: 1, op }))
-            .chain([Told::Capacity { capacity: 4096, ask: false }, Told::Stats { ask: 1 }]);
+        let told = ops.into_iter().map(|op| Told::Stage(Stage { id: 1, op })).chain([
+            Told::Capacity { capacity: 4096, ask: false },
+            Told::Stats { ask: 1 },
+            Told::Resized { id: 1, capacity: 4096, took: false },
+            Told::MakePrivate { id: 1, offset: 4096, len: 8192 },
+            Told::Prefault { offset: 4096, len: 8192 },
+        ]);
         for told in told {
             let (header, payload) = told.encode();
             assert_eq!(Told::decode(&header, &payload), Ok(told.clone()));
             for bit in (0..32).map(|bit| 1u32 << bit) {
                 let flipped = Header { flags: header.flags ^ bit, ..header };
                 let known = matches!(told, Told::Capacity { .. }) && bit == CAPACITY_ASK
+                    || matches!(told, Told::Resized { .. }) && bit == RESIZED_TOLD_TOOK
                     || matches!(
                         told,
                         Told::Stage(Stage {
@@ -2091,9 +2206,12 @@ mod tests {
             }
         }
         for bit in (0..32).map(|bit| 1u32 << bit) {
-            let header = Header::new(ACK, 1).with_flags(bit);
-            let made = Message { header, payload: vec![], fds: vec![] };
-            assert_eq!(Made::decode(&made).err(), Some(Errno::EINVAL), "{bit:#x}");
+            for header in
+                [Header::new(ACK, 1), Header::new(PRIVATE_ACK, 1), Header::new(RESIZED_ACK, 1)]
+            {
+                let made = Message { header: header.with_flags(bit), payload: vec![], fds: vec![] };
+                assert_eq!(Made::decode(&made).err(), Some(Errno::EINVAL), "{bit:#x}");
+            }
         }
     }
 
@@ -2346,7 +2464,16 @@ mod tests {
                 Header::new(FAULT, 0).with_flags(FAULT_PROBE).with_body(&FaultBody { offset: 5 }),
                 vec![],
             ),
-            (Request::Version, Header::new(FORK, 0).with_flags(FORK_QUIESCENT), vec![]),
+            (
+                Request::Version { require_frozen: false },
+                Header::new(FORK, 0).with_flags(FORK_QUIESCENT),
+                vec![],
+            ),
+            (
+                Request::Version { require_frozen: true },
+                Header::new(FORK, 0).with_flags(FORK_QUIESCENT | FORK_FROZEN),
+                vec![],
+            ),
             (
                 Request::DropVersion { version: 5 },
                 Header::new(FORK, 0)
@@ -2389,6 +2516,7 @@ mod tests {
             (
                 Request::GuestStream {
                     ordered_only: true,
+                    frozen: false,
                     token: [7; STREAM_TOKEN_LEN],
                     window: None,
                     disk: false,
@@ -2397,22 +2525,24 @@ mod tests {
                 Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_UNSAFE),
                 vec![7; STREAM_TOKEN_LEN],
             ),
-            // cladefs board 14804: its window's pmem device's ID after the token.
+            // cladefs board 14804, 15014: its window's pmem device's ID after the token, and frozen.
             (
                 Request::GuestStream {
                     ordered_only: false,
+                    frozen: true,
                     token: [7; STREAM_TOKEN_LEN],
                     window: Some("extents"),
                     disk: false,
                     listener: Area(area.as_fd()),
                 },
-                Header::new(GUEST_STREAM, 0),
+                Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_FROZEN),
                 [&[7; STREAM_TOKEN_LEN][..], b"extents"].concat(),
             ),
             // cladefs board 14870: a window that is the cell's disk.
             (
                 Request::GuestStream {
                     ordered_only: false,
+                    frozen: false,
                     token: [7; STREAM_TOKEN_LEN],
                     window: Some("disk"),
                     disk: true,
@@ -2491,6 +2621,84 @@ mod tests {
         let (asked, asked_payload) = Told::Stats { ask: 6 }.encode();
         assert!(asked_payload.is_empty());
         assert_eq!(asked, Header::new(STATS_ASK, 0).with_body(&StatsBody { ask: 6 }));
+        let (resized, resized_payload) =
+            Told::Resized { id: 7, capacity: 4096, took: true }.encode();
+        assert!(resized_payload.is_empty());
+        assert_eq!(
+            resized,
+            Header::new(RESIZED_TOLD, 7)
+                .with_flags(RESIZED_TOLD_TOOK)
+                .with_body(&CapacityBody { capacity: 4096 })
+        );
+        assert_eq!(
+            Told::decode(
+                &Header::new(RESIZED_TOLD, 0).with_body(&CapacityBody { capacity: 4096 }),
+                &[]
+            ),
+            Err(Errno::EINVAL)
+        );
+        let (priv_req, priv_payload) =
+            Told::MakePrivate { id: 9, offset: 4096, len: 8192 }.encode();
+        assert!(priv_payload.is_empty());
+        assert_eq!(
+            priv_req,
+            Header::new(MAKE_PRIVATE, 9).with_body(&RangeBody { offset: 4096, len: 8192 })
+        );
+        assert_eq!(
+            Told::decode(
+                &Header::new(MAKE_PRIVATE, 0).with_body(&RangeBody { offset: 0, len: 4096 }),
+                &[]
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            Told::decode(
+                &Header::new(MAKE_PRIVATE, 1)
+                    .with_body(&RangeBody { offset: MAX_WINDOW, len: 4096 }),
+                &[]
+            ),
+            Err(Errno::EINVAL)
+        );
+        let (prefault, prefault_payload) = Told::Prefault { offset: 4096, len: 8192 }.encode();
+        assert!(prefault_payload.is_empty());
+        assert_eq!(
+            prefault,
+            Header::new(PREFAULT, 0).with_body(&RangeBody { offset: 4096, len: 8192 })
+        );
+        assert_eq!(
+            Told::decode(
+                &Header::new(PREFAULT, 1).with_body(&RangeBody { offset: 0, len: 4096 }),
+                &[]
+            ),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            Told::decode(
+                &Header::new(PREFAULT, 0).with_body(&RangeBody { offset: MAX_WINDOW, len: 4096 }),
+                &[]
+            ),
+            Err(Errno::EINVAL)
+        );
+        let (priv_ack, priv_ack_payload) =
+            Made::PrivateAck { id: 9, status: Err(Errno::ENOMEM) }.encode();
+        assert!(priv_ack_payload.is_empty());
+        assert_eq!(
+            priv_ack,
+            Header { status: -Errno::ENOMEM.raw(), ..Header::new(PRIVATE_ACK, 9) }
+        );
+        let (resized_ack, resized_ack_payload) = Made::ResizedAck { id: 7 }.encode();
+        assert!(resized_ack_payload.is_empty());
+        assert_eq!(resized_ack, Header::new(RESIZED_ACK, 7));
+        for bad in [
+            Header::new(PRIVATE_ACK, 0),
+            Header { status: 1, ..Header::new(PRIVATE_ACK, 1) },
+            Header { status: i32::MIN, ..Header::new(PRIVATE_ACK, 1) },
+            Header::new(RESIZED_ACK, 0),
+            Header { status: -1, ..Header::new(RESIZED_ACK, 1) },
+        ] {
+            let msg = Message { header: bad, payload: vec![], fds: vec![] };
+            assert_eq!(Made::decode(&msg), Err(Errno::EINVAL));
+        }
     }
 
     proptest! {
@@ -2509,9 +2717,14 @@ mod tests {
                 StageOp::Unmap { offset: a, len: b, keep_private: ask },
                 StageOp::Mapped { offset: a, len: b },
             ];
+            let (priv_offset, priv_len) = windowed(a, b);
+            let nonzero_id = id.max(1);
             let told = stages.into_iter().map(|op| Told::Stage(Stage { id, op })).chain([
                 Told::Capacity { capacity: a, ask },
                 Told::Stats { ask: b },
+                Told::Resized { id: nonzero_id, capacity: a, took: ask },
+                Told::MakePrivate { id: nonzero_id, offset: priv_offset, len: priv_len },
+                Told::Prefault { offset: priv_offset, len: priv_len },
             ]);
             for told in told {
                 let (h, p) = told.encode();
@@ -2525,6 +2738,11 @@ mod tests {
             let made = [
                 Made::Ack { id, counts },
                 Made::Counts { stage: other, private: [a, b, c, d, e] },
+                Made::PrivateAck {
+                    id: nonzero_id,
+                    status: if ask { Ok(()) } else { Err(Errno::ENOMEM) },
+                },
+                Made::ResizedAck { id: nonzero_id },
             ];
             for made in made {
                 let (header, payload) = made.encode();
@@ -2740,7 +2958,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (29, 0xb58a_6291_0eda_b4d2);
+        const WIRE: (u64, u64) = (30, 0x9934_e52c_adf4_2a42);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),
@@ -2807,7 +3025,13 @@ mod tests {
         ]
         .into_iter()
         .map(|op| Told::Stage(Stage { id: 2, op }))
-        .chain([Told::Capacity { capacity: 1 << 30, ask: true }, Told::Stats { ask: 6 }]);
+        .chain([
+            Told::Capacity { capacity: 1 << 30, ask: true },
+            Told::Stats { ask: 6 },
+            Told::Resized { id: 4, capacity: 1 << 29, took: true },
+            Told::MakePrivate { id: 3, offset: 4096, len: 8192 },
+            Told::Prefault { offset: 4096, len: 8192 },
+        ]);
         for told in told {
             let (h, p) = told.encode();
             header(&mut hashed, h);
@@ -2817,9 +3041,12 @@ mod tests {
             StageCounts { costs: [1, 2, 3, 4], installed: 5, private: 6, budget: 0 },
             StageCounts { costs: [5, 6, 7, 8], installed: 9, private: 10, budget: 11 },
         );
-        for made in
-            [Made::Ack { id: 2, counts }, Made::Counts { stage: other, private: [1, 64, 5, 2, 9] }]
-        {
+        for made in [
+            Made::Ack { id: 2, counts },
+            Made::Counts { stage: other, private: [1, 64, 5, 2, 9] },
+            Made::PrivateAck { id: 3, status: Err(Errno::ENOMEM) },
+            Made::ResizedAck { id: 4 },
+        ] {
             let (h, p) = made.encode();
             header(&mut hashed, h);
             hashed(&p);

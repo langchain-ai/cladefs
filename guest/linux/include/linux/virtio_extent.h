@@ -25,9 +25,11 @@
 /*
  * cladefs: 3 added F_STREAM and the configuration's stream_port (board 14663); 4 its stream_token
  * (hotbed review 210); 5 F_PMEM_WINDOW and the configuration's window_start and window_len (boards
- * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982); 7 F_DISK (board 14870).
+ * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982); 7 F_DISK (board 14870);
+ * 8 deleted the request queues so every request goes over the stream, retiring F_STREAM (12),
+ * F_STREAM_WINDOW (14), num_request_queues and max_segments (board 15014).
  */
-#define VIRTIO_EXTENT_VERSION 7
+#define VIRTIO_EXTENT_VERSION 8
 
 /* cladefs: the bytes of the configuration's stream_token. */
 #define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
@@ -76,30 +78,22 @@
  */
 #define VIRTIO_EXTENT_F_STATS 11
 /*
- * cladefs: the guest sends its data requests, READ, WRITE, FREE, COMMIT, ROOT and INFO, over a
- * vsock stream to the host's port `stream_port`, doc-4's stream transport, which the extent daemon
- * serves itself, rather than on the device's queues (struct virtio_extent_stream_req, board 14663).
+ * Bit 12 was F_STREAM (board 14663); retired in version 8, when every request moved to the stream.
  */
-#define VIRTIO_EXTENT_F_STREAM 12
 /*
  * cladefs: the DAX window is a virtio-pmem device's memory, not the device's shared memory region:
  * the configuration's window_len bytes of guest physical memory at window_start, the pmem device's
  * configuration's start, which this driver claims rather than virtio_pmem (the kernel's command
- * line lists it: virtio_extent.windows). Its MAP, UNMAP and PRIVATE go over the stream with the data
- * requests. Offered with F_STREAM, never with F_DAX (boards 14666, 14804).
+ * line lists it: virtio_extent.windows). Never offered with F_DAX (boards 14666, 14804).
  */
 #define VIRTIO_EXTENT_F_PMEM_WINDOW 13
 /*
- * cladefs: with F_DAX and F_STREAM, the window's MAP, UNMAP and PRIVATE go over the stream with the
- * data requests, as a pmem window's do: the extent daemon changes the window itself, the VMM's
- * second stage following; PRIVATE is a hint there (libmachine's Mac port, 2026-11-29).
+ * Bit 14 was F_STREAM_WINDOW; retired in version 8, when every request moved to the stream.
  */
-#define VIRTIO_EXTENT_F_STREAM_WINDOW 14
 /*
  * cladefs: the guest holds a grant of the host's before it writes: the most bytes its cell may
  * hold, as INFO's used counts them, which its filesystem budgets against and raises, or lowers,
- * with RESERVE; the host refuses none of its writes within it for room. Offered with F_STREAM,
- * which RESERVE goes on (board 14982).
+ * with RESERVE; the host refuses none of its writes within it for room (board 14982).
  */
 #define VIRTIO_EXTENT_F_GRANT 15
 /*
@@ -178,11 +172,9 @@ struct virtio_extent_config {
 	/* cladefs: VIRTIO_EXTENT_VERSION, first in every version. */
 	__le32 version;
 	__u8 tag[36];
-	__le32 num_request_queues;
 	__le32 block_size;
 	__le32 map_alignment;
 	__le32 max_transfer;
-	__le32 max_segments;
 	__le32 max_root;
 	__le64 cell;
 	__le64 max_extent;
@@ -193,11 +185,11 @@ struct virtio_extent_config {
 	__le64 private_max;
 	/* F_STATS: the host's latest ask for the guest's stats, or 0 before the first. */
 	__le64 stats_asked;
-	/* F_STREAM: the host's vsock port the guest's data requests go to, or 0. */
+	/* The host's vsock port the guest's requests go to. */
 	__le32 stream_port;
 	__le32 reserved;
 	/*
-	 * F_STREAM: what each of its connections begins with, before its first request: the device
+	 * What each of the stream's connections begins with, before its first request: the device
 	 * serves no other, so that no process of the guest's is served. Both it and stream_port may
 	 * change as the VM is restored: the driver reads them again as it connects.
 	 */
@@ -208,10 +200,9 @@ struct virtio_extent_config {
 } __packed;
 
 /*
- * cladefs: a request on doc-4's stream transport (F_STREAM), as a descriptor chain is on a queue:
- * `readable` bytes follow, the request's header, arguments and data; and it has `writable` bytes
- * for the device to write, its data and its response, which its reply carries. `tag` names the
- * reply: unique among the requests in flight.
+ * cladefs: a request on doc-4's stream transport: `readable` bytes follow, the request's header,
+ * arguments and data; and it has `writable` bytes for the device to write, its data and its
+ * response, which its reply carries. `tag` names the reply: unique among the requests in flight.
  */
 struct virtio_extent_stream_req {
 	__le64 tag;
@@ -316,7 +307,7 @@ struct virtio_extent_info {
 
 #ifdef __KERNEL__
 
-#include <linux/scatterlist.h>
+#include <linux/list.h>
 
 /* A bound device. */
 struct virtio_extent;
@@ -334,24 +325,19 @@ struct vext_config {
 	u32 block_size;
 	u32 map_alignment;
 	u32 max_transfer;
-	/* The most pages one request's data spans: the device's limit, or the queue's. */
-	u32 max_segments;
 	u32 max_root;
 	u64 cell;
 	u64 max_extent;
 	/* F_DAX or F_PMEM_WINDOW: the most private pages the window holds at once, or 0 without one. */
 	u64 private_max;
-	/* cladefs: F_STREAM: the host's vsock port the data requests go to, or 0 (board 14663). */
+	/* cladefs: the host's vsock port the requests go to (board 14663, 15014). */
 	u32 stream_port;
 };
 
 /*
  * A request. The caller fills in the request's part, and the device's part is the driver's.
- * Requests and their data must be memory the device can address: kmalloc'd, or vmalloc'd for
- * data, not on the stack.
+ * Requests and their data must outlive the request until `done` is called.
  */
-struct vext_queue;
-
 struct vext_request {
 	/* The request: one of VIRTIO_EXTENT_T_*, and its flags. */
 	u32 type;
@@ -378,7 +364,7 @@ struct vext_request {
 	/* WRITE with VIRTIO_EXTENT_WRITE_ROOT: the root its commit sets, kmalloc'd, as it is small. */
 	void *root;
 	u32 root_len;
-	/* Called once the device completes the request, from its interrupt: it must not sleep. */
+	/* Called once the device completes the request, from the stream receiver: it must not sleep. */
 	void (*done)(struct vext_request *req);
 	void *private;
 	/* 0, or the device's -errno, once done. */
@@ -388,10 +374,6 @@ struct vext_request {
 	struct virtio_extent_req hdr;
 	/* When it was queued, for the device's `request_ns`. */
 	u64 queued_ns;
-	/* cladefs: the queue it went to, which its caller may poll for it (virtio_extent_call). */
-	struct vext_queue *queue;
-	/* cladefs: the CPU it was queued on, which its completion's is compared with (TASK-276). */
-	int cpu;
 	union {
 		struct virtio_extent_io io;
 		struct virtio_extent_id id;
@@ -404,10 +386,9 @@ struct vext_request {
 		struct virtio_extent_reserve reserve;
 	} args;
 	struct virtio_extent_resp resp;
-	struct sg_table data_sgt;
 	/*
-	 * cladefs: on doc-4's stream transport (F_STREAM, board 14663): its frame's header, the lengths
-	 * of its arguments, data and root, and its place in the requests waiting to be sent.
+	 * cladefs: on doc-4's stream transport (boards 14663, 15014): its frame's header, the
+	 * lengths of its arguments, data and root, and its place in the requests waiting to be sent.
 	 */
 	struct virtio_extent_stream_req stream_hdr;
 	u32 args_len, out_len, in_len, root_out;
@@ -425,9 +406,8 @@ void virtio_extent_put(struct virtio_extent *vext);
 const struct vext_config *virtio_extent_config(struct virtio_extent *vext);
 
 /*
- * Submits `req`, whose `done` the driver calls once the device completes it. Waits for room in
- * the queue if it is full. Returns 0, or a -errno if it couldn't submit it, when it doesn't call
- * `done`: -EINVAL if its data spans more than max_segments pages.
+ * Submits `req`, whose `done` the driver calls once the device completes it. Returns 0, or a
+ * -errno if it couldn't submit it, when it doesn't call `done`.
  * Sleeps, so it is called from a task's context.
  */
 int virtio_extent_submit(struct virtio_extent *vext, struct vext_request *req);
