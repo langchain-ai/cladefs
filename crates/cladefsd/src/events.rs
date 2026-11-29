@@ -532,4 +532,57 @@ mod tests {
             assert_eq!(daemon.host.bucket_host().ratchet().snapshot(), formats::Gates::current());
         });
     }
+
+    /// Reproducer: once GC removes a shredded+deleted root cell's `Head` object (`Head::removable`
+    /// returns true even when `shredded`), a daemon reconciling after a trimmed `events` gap sees
+    /// `head::get == Ok(None)`, clears `reconcile_pending` without calling `forget_on`, and leaves
+    /// the shredded cell unfenced with its live handles and DEKs intact.
+    #[test]
+    #[ignore = "board 15202: post-gap reconcile fails to fence shredded cell once GC removes its Head"]
+    fn post_gap_reconcile_forgets_shredded_cell_after_gc_removes_head() {
+        let daemon = Daemon::new();
+        daemon.block_on(async {
+            let routed = Arc::new(
+                ObjectBucket::new(
+                    Arc::new(object_store::memory::InMemory::new()),
+                    "events-shred-gc-home",
+                )
+                .unrouted(),
+            );
+            let home = routed.own();
+            bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+
+            let cell = cladefs_core::CellId { tenant: 0, id: (1u64 << 48) | 1 };
+            bucket_cell::lifecycle::create(&*home, cell, 1).await.unwrap();
+            let halt = cladefs_core::halt::Halt::new_on(
+                &daemon.host,
+                std::path::Path::new("/tmp/shred-gc-cell"),
+                cell,
+            );
+
+            // Shred and delete the cell, then let GC remove the dead head before this daemon
+            // finishes catching up after a trimmed `events` gap.
+            bucket_cell::keys::shred(&*home, cell).await.unwrap();
+            bucket_cell::lifecycle::delete_existing(&*home, cell, 1, u64::MAX).await.unwrap();
+            bucket_cell::collector::Collector::new().collect_cell(&*home, cell, 1).await.unwrap();
+            assert!(
+                bucket_cell::head::get(&*home, cell).await.unwrap().is_none(),
+                "GC removed the shredded cell's head"
+            );
+
+            let mut state = Applied::default();
+            let gap = Update {
+                log: bucket_cell::events::EventLog::default(),
+                new_events: Vec::new(),
+                skipped: true,
+            };
+            state.apply(&daemon, &routed, gap, 1).await;
+            assert!(
+                halt.is_halted(),
+                "post-gap reconciliation must fence a shredded cell even after GC removed its head"
+            );
+        });
+    }
 }

@@ -1227,4 +1227,164 @@ mod tests {
             Err(crate::Error::Decommissioned(incarnation))
         );
     }
+
+    /// Wraps `Scripted` and panics if `pause` is called more than twice, catching unbounded
+    /// retry loops on permanent errors without relying on wall-clock timers.
+    struct FailOnSpin(Scripted);
+
+    impl Bucket for FailOnSpin {
+        async fn get(&self, key: &str) -> Result<Object, Error> {
+            self.0.get(key).await
+        }
+        async fn get_range(&self, key: &str, range: ByteRange) -> Result<Vec<u8>, Error> {
+            self.0.get_range(key, range).await
+        }
+        async fn head(&self, key: &str) -> Result<Meta, Error> {
+            self.0.head(key).await
+        }
+        async fn list(&self, prefix: &str) -> Result<Vec<Meta>, Error> {
+            self.0.list(prefix).await
+        }
+        async fn list_delimited(&self, prefix: &str, page: Page<'_>) -> Result<Listing, Error> {
+            self.0.list_delimited(prefix, page).await
+        }
+        async fn put(
+            &self,
+            key: &str,
+            bytes: crate::Bytes,
+            mode: PutMode,
+        ) -> Result<Version, Error> {
+            self.0.put(key, bytes, mode).await
+        }
+        async fn delete(&self, key: &str) -> Result<(), Error> {
+            self.0.delete(key).await
+        }
+        fn now(&self) -> u64 {
+            self.0.now()
+        }
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.0.ratchet()
+        }
+        fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
+            async move {
+                assert!(
+                    failures < 3,
+                    "storage_for spun {failures} times retrying permanent bucket-resolution error"
+                );
+            }
+        }
+    }
+
+    struct MissingMember;
+
+    impl Resolve<FailOnSpin> for MissingMember {
+        fn open<'a>(
+            &'a self,
+            _: &'a FailOnSpin,
+            number: u16,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<FailOnSpin>, crate::Error>> {
+            Box::pin(std::future::ready(Err(crate::Error::NoBucket(number))))
+        }
+    }
+
+    /// Reproducer: `RoutedBucket::storage_for` loops forever on permanent member-resolution errors
+    /// (such as `Error::NoBucket`) because `self.member(&key)` collapses all resolution errors into
+    /// `Error::Unavailable`, which `storage_for` retries forever.
+    #[test]
+    #[ignore = "board 15199: RoutedBucket::storage_for loops forever on permanent NoBucket resolution error"]
+    fn storage_for_fails_fast_on_unknown_member_bucket() {
+        let home = Arc::new(FailOnSpin(Scripted::new("")));
+        block_on(crate::identity::format(&home.0.objects, &Default::default())).unwrap();
+        let routed = RoutedBucket::new(home, Arc::new(MissingMember));
+        let unknown = layout::CellId { tenant: 1, id: (99u64 << 48) | 1 };
+        let res = block_on(routed.storage_for(unknown));
+        assert!(res.is_err(), "expected fast error for unrecorded member bucket 99, got {res:?}");
+    }
+
+    /// Reproducer: cross-bucket writes (`lifecycle::fork_version` -> `refer`, `lifecycle::retire`
+    /// -> `mark_retired`, `evidence::write`) routed from a storage-2 home bucket to a storage-1
+    /// member bucket encode v36 objects using `home.ratchet()` instead of the target member's
+    /// `storage_for(parent)` gate.
+    #[test]
+    #[ignore = "board 15200: cross-bucket refer/retire/evidence bypass target member storage ratchet"]
+    fn cross_bucket_refer_retire_and_evidence_respect_member_storage_gate() {
+        let home = Arc::new(Scripted::new(""));
+        let member = Arc::new(Scripted::new(""));
+        let child_in_1 = layout::CellId { tenant: 1, id: (1u64 << 48) | 7 };
+        block_on(async {
+            crate::identity::format(&home.objects, &Default::default()).await.unwrap();
+            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            crate::bucket::create(&member.objects, layout::FORMATS, v1_gates.encode())
+                .await
+                .unwrap();
+
+            let routed = RoutedBucket::new(
+                home.clone(),
+                Arc::new(Members(BTreeMap::from([(2, member.clone())]))),
+            );
+            assert_eq!(routed.ratchet().storage(), 2, "home bucket must be on storage 2");
+            assert_eq!(
+                routed.storage_for(PARENT).await.unwrap(),
+                1,
+                "member bucket 2 must be gated at storage 1"
+            );
+
+            let (writer, origin) = crate::testing::versioned(
+                &member,
+                PARENT,
+                vec![(storage_device::ExtentId::new(PARENT.id, 1), b"data".to_vec())],
+            )
+            .await;
+
+            // 1. Cross-bucket fork writes `Reference` into member bucket 2.
+            crate::testing::fork_version(&routed, child_in_1, crate::testing::VERSION, origin, 42)
+                .await
+                .unwrap();
+            let ref_key = layout::reference(PARENT, origin.at, child_in_1);
+            let ref_obj =
+                member.objects.get(&ref_key).await.expect("reference written in bucket 2");
+            let ref_ver: u32 = layout::decode(&ref_obj.bytes[..4]).unwrap();
+            assert_eq!(
+                ref_ver,
+                layout::FORMAT_STORAGE_V1,
+                "cross-bucket Reference in storage-1 member bucket must be v35, got v{ref_ver}"
+            );
+
+            // 2. Cross-bucket evidence writes `Evidence` into member bucket 2.
+            let ev_key = crate::evidence::write(
+                &routed,
+                crate::evidence::Of { origin, tenant: PARENT.tenant },
+                &[crate::evidence::Unit {
+                    extent: storage_device::ExtentId::new(PARENT.id, 1),
+                    mib: 0,
+                    first: 0,
+                }],
+                writer.keys().encrypting(),
+            )
+            .await
+            .unwrap();
+            let ev_obj = member.objects.get(&ev_key).await.expect("evidence written in bucket 2");
+            let footer_bytes =
+                extent_frame::footer(&ev_obj.bytes, &writer.keys().of(PARENT.id)).unwrap();
+            let ev_footer = crate::evidence::Footer::decode(footer_bytes).unwrap();
+            assert_eq!(
+                ev_footer.format,
+                layout::FORMAT_STORAGE_V1,
+                "cross-bucket Evidence in storage-1 member bucket must be v35, got v{}",
+                ev_footer.format
+            );
+
+            // 3. Cross-bucket retire writes `Retired` mark into member bucket 2.
+            crate::lifecycle::retire(&routed, &[ref_key.as_str()]).await.unwrap();
+            let mark_key = layout::retired_of(&ref_key).unwrap();
+            let mark_obj =
+                member.objects.get(&mark_key).await.expect("retired mark written in bucket 2");
+            let mark_ver: u32 = layout::decode(&mark_obj.bytes[..4]).unwrap();
+            assert_eq!(
+                mark_ver,
+                layout::FORMAT_STORAGE_V1,
+                "cross-bucket Retired mark in storage-1 member bucket must be v35, got v{mark_ver}"
+            );
+        });
+    }
 }

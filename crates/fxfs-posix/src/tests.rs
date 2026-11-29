@@ -1338,3 +1338,213 @@ async fn a_grant_gives_room_back_after_freeing() {
     assert!(after < 128 * MIB && after < peak, "grant did not shrink: peak={peak}, after={after}");
     fs.stop_delayed().await.unwrap();
 }
+
+/// Reproducer: `Allocator::give_back` lowers `self.granted = target` BEFORE calling
+/// `device.grant(target).await` and discards any error. If `device.grant` fails transiently
+/// (e.g. stream reconnect), the host retains the old high standing grant while the guest believes
+/// `self.granted == target`, so subsequent flushes never retry and leak host disk quota until
+/// unmount.
+#[fuchsia_async::run_singlethreaded(test)]
+#[ignore = "board 15201: failed Allocator::give_back updates self.granted before RPC and permanently leaks host grant"]
+async fn failed_give_back_retries_and_does_not_leak_host_grant() {
+    use anyhow::anyhow;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
+    use storage_device::fake_device::Grants;
+    use storage_device::{Device, ExtentId, WriteOptions};
+
+    struct FailGrantDevice {
+        inner: FakeDevice,
+        fail_next_grant: Arc<AtomicBool>,
+    }
+
+    impl Device for FailGrantDevice {
+        fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+            self.inner.allocate_buffer(size)
+        }
+        fn block_size(&self) -> u32 {
+            self.inner.block_size()
+        }
+        fn block_count(&self) -> u64 {
+            self.inner.block_count()
+        }
+        fn read<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+            offset: u64,
+            buffer: MutableBufferRef<'life1>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.read(extent, offset, buffer)
+        }
+        fn write_with_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+            offset: u64,
+            buffer: BufferRef<'life1>,
+            write_opts: WriteOptions<'life2>,
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.write_with_opts(extent, offset, buffer, write_opts)
+        }
+        fn cell(&self) -> u64 {
+            self.inner.cell()
+        }
+        fn next_sequence<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<u64, anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.next_sequence()
+        }
+        fn free<'life0, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.free(extent)
+        }
+        fn is_open(&self, extent: ExtentId) -> bool {
+            self.inner.is_open(extent)
+        }
+        fn opened(&self, extent: ExtentId) {
+            self.inner.opened(extent)
+        }
+        fn root<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.root()
+        }
+        fn commit_root<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            root: &'life1 [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.commit_root(root)
+        }
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.close()
+        }
+        fn flush<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.inner.flush()
+        }
+        fn reopen(&self, read_only: bool) {
+            self.inner.reopen(read_only)
+        }
+        fn is_read_only(&self) -> bool {
+            self.inner.is_read_only()
+        }
+        fn grants(&self) -> bool {
+            self.inner.grants()
+        }
+        fn grant<'life0, 'async_trait>(
+            &'life0 self,
+            ceiling: u64,
+        ) -> Pin<Box<dyn Future<Output = Result<(), anyhow::Error>> + Send + 'async_trait>>
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            if self.fail_next_grant.swap(false, Ordering::AcqRel) {
+                return Box::pin(async { Err(anyhow!("transient grant RPC failure")) });
+            }
+            self.inner.grant(ceiling)
+        }
+    }
+
+    const MIB: u64 = 1 << 20;
+    let grants = Arc::new(Grants::default());
+    grants.room.store(u64::MAX, Ordering::Release);
+    grants.granted.store(u64::MAX, Ordering::Release);
+    let fail_next_grant = Arc::new(AtomicBool::new(false));
+    let device = DeviceHolder::new(FailGrantDevice {
+        inner: FakeDevice::new(65536, 4096).with_grants(grants.clone()),
+        fail_next_grant: fail_next_grant.clone(),
+    });
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    drop(root);
+    filesystem.close().await.expect("closing");
+    let device = filesystem.take_device().await;
+    device.reopen(false);
+
+    grants.granted.store(0, Ordering::Release);
+    let filesystem = FxFilesystem::open(device).await.expect("opening");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.volume("test").await.unwrap();
+    let dir = volume.root_directory_object_id();
+    let fs = Fxfs::new((*filesystem).clone(), volume, false, Tested);
+    let ino = fs.new_file(dir, b"big").await;
+    let chunk = vec![0x77; (8 * MIB) as usize];
+    for i in 0..20u64 {
+        fs.write(ino, i * 8 * MIB, &chunk).await.expect("writing");
+    }
+    fs.fsync().await.expect("fsyncing big file");
+    let peak = grants.granted.load(Ordering::Acquire);
+    assert!(peak >= 160 * MIB, "peak grant {peak}");
+
+    // Free the large file, but fail the first `give_back` RPC transiently.
+    fs.unlink(dir, b"big", ino).await.expect("unlinking big");
+    fs.evict(ino, true);
+    fail_next_grant.store(true, Ordering::Release);
+    fs.sync().await.expect("syncing after unlink");
+    filesystem.allocator().freed().await.expect("first give_back fails transiently");
+    assert!(
+        !fail_next_grant.load(Ordering::Acquire),
+        "expected transient failure to be injected on give_back"
+    );
+
+    // Subsequent normal activity & flushes (with RPC healthy again) must retry and shrink the host
+    // grant rather than leaking `peak` indefinitely.
+    let small = fs.new_file(dir, b"small").await;
+    fs.write(small, 0, &[0x11; 4096]).await.expect("writing small");
+    fs.fsync().await.expect("fsyncing small");
+    fs.unlink(dir, b"small", small).await.expect("unlinking small");
+    fs.evict(small, true);
+    fs.sync().await.expect("syncing after small unlink");
+    filesystem.allocator().freed().await.expect("retry give_back after transient failure");
+
+    let after = grants.granted.load(Ordering::Acquire);
+    assert!(
+        after < 128 * MIB && after < peak,
+        "host grant leaked permanently after one transient give_back error: peak={peak}, after={after}"
+    );
+    fs.stop_delayed().await.unwrap();
+}
