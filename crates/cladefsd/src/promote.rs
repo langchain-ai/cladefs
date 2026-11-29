@@ -407,7 +407,8 @@ fn check_storage_gate(bucket: &RoutedBucket, context: &str) -> Result<(), Status
 
 /// Conservative upload-budget reservation for one staged promotion segment: accounts for raw
 /// extents, segment footer metadata (extents, frees, spent set, root, framing overhead), and the
-/// concurrent `Body::read()` copy held during the bucket PUT (board 15048, review 241 #1252).
+/// 3x concurrent memory peak during encrypted framing (`extent_frame::pack_parts` + output copy;
+/// board 15048 #1252, board 15127 / review 243 #1276).
 fn segment_budget_bytes(
     raw_extent_bytes: u64,
     extents: usize,
@@ -421,7 +422,7 @@ fn segment_budget_bytes(
         .saturating_add((spent_runs as u64).saturating_mul(24))
         .saturating_add(root_len as u64)
         .saturating_add(4096);
-    raw_extent_bytes.saturating_add(footer_est).saturating_mul(2).max(1)
+    raw_extent_bytes.saturating_add(footer_est).saturating_mul(3).max(1)
 }
 
 fn spawn_mirror_if_needed(
@@ -454,7 +455,7 @@ pub async fn prepare_on(
 ) -> Result<CellId, Status> {
     let path = crate::cells::cell_dir_key(&path);
     // Serialize against outgoing peer migrations.
-    let _mig_guard = crate::migration::guard_delete(daemon, &path).map_err(control_errno)?;
+    let mig_guard = crate::migration::guard_delete(daemon, &path).map_err(control_errno)?;
     let slot = SlotGuard::new(daemon, path.clone(), Entry::Preparing).map_err(control_errno)?;
     let _token = resolve_token(requested_token)?;
 
@@ -486,14 +487,15 @@ pub async fn prepare_on(
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
 
-    // Mark promote-prepared (and persist any explicit `requested_token`) before creating the
-    // bucket Head so deleting after an abort always knows to end any unpromoted Head and a
-    // subsequent default-token cutover publishes the prepared token even across restarts
-    // (board 14975, board 15005 / review 236 finding 1224).
+    // Mark promote-prepared (and persist any explicit `requested_token`) under `blocking_guarded`
+    // before creating the bucket Head so deleting after an abort always knows to end any unpromoted
+    // Head, a subsequent default-token cutover publishes the prepared token even across restarts,
+    // and cancelling this RPC cannot release `_mig_guard`/`slot` while the blocking marker replace
+    // is still in flight (board 14975, board 15005 #1224, board 15127 / review 243 #1274).
     let mark_path = path.clone();
     let local = Arc::clone(daemon.host.local());
     let persisted_token = (requested_token != 0).then_some(requested_token);
-    crate::cells::blocking(move || {
+    let ((_mig_guard, slot), ()) = blocking_guarded((mig_guard, slot), move || {
         local_cell::mark_promote_prepared_on(&local, &mark_path, persisted_token).map_err(|err| {
             log::warn!("cladefsd: marking promote-prepared on {}: {err:#}", mark_path.display());
             Errno::EIO
@@ -616,7 +618,7 @@ async fn precopy_round(
         return Ok(());
     }
 
-    let segment_limit = PROMOTE_SEGMENT_BYTES.min((writer.budget().limits().bytes / 2).max(1));
+    let segment_limit = PROMOTE_SEGMENT_BYTES.min((writer.budget().limits().bytes / 3).max(1));
     let mut chunks: Vec<Vec<(ExtentId, u64)>> = Vec::new();
     let mut cur: Vec<(ExtentId, u64)> = Vec::new();
     let mut cur_bytes = 0u64;
@@ -989,7 +991,7 @@ async fn promote_inner(
             // last is an intermediate `Continued` segment; the last chunk (even if empty) ends
             // `commit_tag` with `final_frees`, `root`, `capacity`, and `next_sequence`.
             let segment_limit =
-                PROMOTE_SEGMENT_BYTES.min((writer.budget().limits().bytes / 2).max(1));
+                PROMOTE_SEGMENT_BYTES.min((writer.budget().limits().bytes / 3).max(1));
             let mut chunks: Vec<Vec<(ExtentId, u64)>> = Vec::new();
             let mut cur: Vec<(ExtentId, u64)> = Vec::new();
             let mut cur_bytes = 0u64;
@@ -1253,22 +1255,21 @@ async fn retire_if_noted(daemon: &Daemon, cell: CellId) -> Result<bool, Status> 
     Ok(true)
 }
 
-/// Cancels an in-progress `PrepareEphemeralPromotion` on `path` while the ephemeral cell keeps
-/// running ephemerally (`AbortEphemeralPromotion`, board 14975).
-/// Runs blocking filesystem work while transferring ownership of `guard` into the blocking closure,
-/// so cancelling the awaiting RPC future can never drop a `SlotGuard` / `DeleteGuard` before the
-/// blocking write finishes (review 231 #1173, review 241 #1257, board 15048).
+/// Runs blocking filesystem work while transferring ownership of `guard` into the blocking closure
+/// and returning it on completion, so cancelling the awaiting RPC future can never drop a
+/// `SlotGuard` / `DeleteGuard` before the blocking write finishes (review 231 #1173, review 241
+/// #1257, board 15127 / review 243 #1274).
 async fn blocking_guarded<G, T>(
     guard: G,
     work: impl FnOnce() -> Result<T, Errno> + Send + 'static,
-) -> Result<T, Errno>
+) -> Result<(G, T), Errno>
 where
     G: Send + 'static,
     T: Send + 'static,
 {
     crate::cells::blocking(move || {
-        let _guard = guard;
-        work()
+        let res = work();
+        res.map(|value| (guard, value))
     })
     .await
 }
@@ -1303,7 +1304,7 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
     }
     let reset_path = path.clone();
     let local = Arc::clone(daemon.host.local());
-    blocking_guarded(slot, move || {
+    let (_slot, ()) = blocking_guarded(slot, move || {
         if had_active {
             // Clear any persisted prepare token while keeping `promote-prepared` on disk so
             // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted
@@ -1408,16 +1409,17 @@ pub(crate) async fn clear_active_for_test(daemon: &Daemon, path: &Path) {
 mod unit_tests {
     use super::segment_budget_bytes;
 
-    /// Review 241 finding 1252: memory budget grant covers framing + PUT copy (2x) and
-    /// non-trivial final-segment metadata (frees/spent/root) even with 0 raw extent bytes.
+    /// Review 241 #1252 & review 243 #1276: memory budget grant covers 3x peak during encrypted
+    /// framing (`pack_parts` + output copy) and non-trivial final-segment metadata even with 0 raw
+    /// extent bytes.
     #[test]
     fn segment_budget_bytes_accounts_for_copies_and_metadata() {
         let raw = 1 << 20;
         let with_extents = segment_budget_bytes(raw, 16, 0, 0, 0);
-        assert!(with_extents > raw * 2, "must cover 2x raw bytes plus footer overhead");
+        assert!(with_extents > raw * 3, "must cover 3x raw bytes plus footer overhead (#1276)");
         let frees_only = segment_budget_bytes(0, 0, 10_000, 100, 512);
         assert!(
-            frees_only >= 10_000 * 64,
+            frees_only >= 10_000 * 96,
             "final segment with 10k frees and 0 new extents must reserve proportional footer budget"
         );
     }

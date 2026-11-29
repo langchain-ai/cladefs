@@ -2554,6 +2554,22 @@ pub(super) mod target {
                 return Err(Status::unavailable(format!("referring to {origin:?} timed out")));
             }
         }
+        // If the source previously prepared (and aborted) promotion for `child`, transfer the
+        // staged head's `Head::promoting` ownership to this destination incarnation BEFORE
+        // accepting hand-over so decommissioning the source cannot cause child GC to permanently
+        // retire this live migrated cell (board 15127, review 243 finding 1272).
+        let transferring =
+            bucket_cell::lifecycle::transfer_promotion(&*bucket, child, host.incarnation());
+        match tokio::time::timeout(BUCKET_BOUND, transferring).await {
+            Ok(transferred) => {
+                transferred.map_err(|err| status("transferring staged promotion", err))?
+            }
+            Err(_) => {
+                return Err(Status::unavailable(format!(
+                    "transferring staged promotion for {child} timed out"
+                )));
+            }
+        }
         off(move || {
             fail::fail_point!("migration::accepting");
             host.accept(migration, taken.child)

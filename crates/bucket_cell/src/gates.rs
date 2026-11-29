@@ -39,12 +39,18 @@ async fn get_versioned(bucket: &impl Bucket) -> Result<Option<(Gates, Version)>,
     }
 }
 
-/// Ensures [`layout::FORMATS`] exists in `bucket`, creating it (create-only) with
-/// [`Gates::current()`] if absent. Validates and returns the resulting [`Gates`].
+/// Ensures [`layout::FORMATS`] exists in a brand-new empty `bucket`, creating it (create-only)
+/// with [`Gates::current()`] if absent. For an already non-empty pre-ratchet bucket that lacks
+/// `formats`, returns `pre_ratchet_gates()` WITHOUT writing `formats` so rolling upgrades never
+/// silently ratchet an existing bucket forward without operator action (board 15127, review 243
+/// finding 1267). Validates and returns the resulting [`Gates`].
 pub async fn ensure_formatted(bucket: &impl Bucket) -> Result<Gates, Error> {
     if let Some(found) = get(bucket).await? {
         found.validate()?;
         return Ok(found);
+    }
+    if has_objects(bucket).await? {
+        return Ok(pre_ratchet_gates());
     }
     let initial = Gates::current();
     match bucket::create(bucket, layout::FORMATS, initial.encode()).await? {

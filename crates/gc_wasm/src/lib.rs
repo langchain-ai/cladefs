@@ -490,7 +490,13 @@ mod wasm_api {
             None => None,
         };
         let bucket = JsBucket::new(bridge);
-        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
+        if bucket_cell::gates::load_for_host(&bucket, bucket.ratchet())
+            .await
+            .map_err(err_to_js)?
+            .is_none()
+        {
+            bucket.ratchet().load(bucket_cell::gates::Gates::oldest()).map_err(err_to_js)?;
+        }
         let holding = Holding { lease: lease_ms as u64, since };
         let shared = Arc::new(bucket_cell::gc_metrics::Shared::<SweepReport>::default());
         let collector =

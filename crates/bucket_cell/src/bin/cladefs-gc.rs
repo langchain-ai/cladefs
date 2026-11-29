@@ -565,6 +565,10 @@ async fn collect(
     let own = bucket.own();
     let mut sweeps = 0;
     loop {
+        // Reload the bucket's storage format ratchet before every sweep so a bucket formatted at
+        // storage 1 after `cladefs-gc --every` started (or ratcheted forward later) is always
+        // respected (board 15127, review 243 finding 1268).
+        load_gc_gates(&*own).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collect_aggregates = run.metrics.is_some() || run.report.is_some();
         let shared_report = collect_aggregates.then(|| Arc::new(Shared::<SweepReport>::default()));
@@ -826,9 +830,27 @@ async fn delete_tenant(
 }
 
 /// Deletes `cell` of `bucket`, whichever placement took it last, as an operator does.
+/// Loads and validates `own`'s format ratchet before GC writes; when `formats` is absent (even on
+/// a currently empty bucket that a storage-1 formatter may initialize next), pins the collector to
+/// `Gates::oldest()` so it never writes v36 until `formats` actually authorizes it (board 15127,
+/// review 243 finding 1268).
+async fn load_gc_gates(own: &impl Bucket) -> Result<(), String> {
+    if bucket_cell::gates::load_for_host(own, own.ratchet())
+        .await
+        .map_err(|err| format!("loading bucket format gates: {err}"))?
+        .is_none()
+    {
+        own.ratchet()
+            .load(bucket_cell::gates::Gates::oldest())
+            .map_err(|err| format!("pinning bucket format gates: {err}"))?;
+    }
+    Ok(())
+}
+
 async fn delete_cell(bucket: &impl Bucket, cell: layout::CellId) -> Result<(), String> {
-    // Whichever placement took it last: u64::MAX is no lower than any's token.
-    let deleted = lifecycle::delete(bucket, cell, rand::random(), u64::MAX);
+    // Explicit operator deletion overrides fencing tokens and stranded `Head::promoting`
+    // reservations (board 15127, review 243 finding 1273).
+    let deleted = lifecycle::force_delete(bucket, cell, rand::random());
     deleted.await.map_err(|err| format!("deleting cell {cell}: {err}"))
 }
 
@@ -1537,11 +1559,9 @@ fn main() -> Result<(), String> {
         }
         // Load and validate the bucket's storage format ratchet before writing leases, deletions,
         // or updated registries so a storage-1 or pre-ratchet bucket stays compatible with older
-        // builds (doc-28, board 15048 / review 241 findings 1243, 1245, 1246).
+        // builds (doc-28, board 15048 / review 241 findings 1243, 1245, 1246; board 15127 #1268).
         if !matches!(command, Command::Cells { .. } | Command::Usage { .. }) {
-            bucket_cell::gates::load_for_host(&*own, own.ratchet())
-                .await
-                .map_err(|err| format!("loading bucket format gates: {err}"))?;
+            load_gc_gates(&*own).await?;
         }
         // Read-only commands write nothing, and rely on no condition of a write's (board 8367).
         if !matches!(

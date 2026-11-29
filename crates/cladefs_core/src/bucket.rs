@@ -851,8 +851,20 @@ pub fn shred_tenant_bucket(
 /// daemon: strips wrapped KEKs from `cell`'s head and publishes `CellShredded` to `events`.
 #[cfg(not(madsim))]
 pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate::Error> {
+    use bucket_cell::Bucket as _;
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(async move { shred_cell_in_bucket(&bucket, cell).await })
+    on_buckets(async move {
+        // Load the target bucket's storage format ratchet before rewriting `cell`'s head so a
+        // storage-1 or pre-ratchet bucket never gets upgraded to v36 (board 15127, review 243
+        // finding 1269).
+        let own = bucket.own();
+        if bucket_cell::gates::load_for_host(&*own, own.ratchet()).await?.is_none() {
+            own.ratchet()
+                .load(bucket_cell::gates::Gates::oldest())
+                .map_err(bucket_cell::Error::from)?;
+        }
+        shred_cell_in_bucket(&bucket, cell).await
+    })
 }
 
 /// cladefs: publishes a bucket-wide peer list update for the bucket at `url` to the root bucket's

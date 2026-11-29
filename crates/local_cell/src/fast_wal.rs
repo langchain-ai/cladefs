@@ -3280,6 +3280,10 @@ mod tests {
         fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
             self.inner.pause(failures)
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
+        }
     }
 
     /// When the fast bucket becomes `Unavailable` right as a segment must roll, `FastWalWriter`
@@ -3526,5 +3530,85 @@ mod tests {
                 _ => Err(format!("no case {case}")),
             }
         }
+    }
+
+    /// Board 15127 (review 241 #1239, review 243 #1281): real `fence_and_recover` on a storage-1
+    /// cold bucket must frame recovered cold segments with bucket layout version 35 (readable by
+    /// v35 builds).
+    #[test]
+    fn fast_wal_recovery_respects_storage_v1_ratchet() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let v1_ratchet = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: 1,
+                    fxfs: formats::gates::CURRENT_FXFS,
+                })
+                .unwrap(),
+            );
+            let cold = Arc::new(
+                ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+                    .with_ratchet(v1_ratchet),
+            );
+            let fast = memory_bucket();
+            let cell = layout::test_cell(21);
+            lifecycle::create(&*cold, cell, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
+            let active1 = ActiveWal { epoch: w1.epoch(), bucket: "memory:///fast".into() };
+            w1.activate_fast_wal(Some(FastWal {
+                fsync: Fsync::FastWal,
+                active: Some(active1.clone()),
+            }))
+            .await
+            .unwrap();
+            let sink = FastWalSink::new(
+                "memory:///fast".into(),
+                0,
+                Arc::new(Event::new()),
+                Arc::new(|| {}),
+                None,
+            );
+            let mut writer = FastWalWriter::new(
+                w1.clone(),
+                fast.clone(),
+                sink,
+                16,
+                DEFAULT_MAX_SEGMENT_BYTES,
+                tokio_clock(),
+            );
+            writer.open = Some(OpenSegment::new(cell, w1.epoch(), 0, w1.keys()).unwrap());
+            let seq = w1.chain().next_sequence();
+            let batch = WalRecord::Batch(vec![FastWalCommit {
+                epoch: 1,
+                tag: layout::tag(w1.epoch(), 1),
+                inline_extents: vec![(ExtentId::new(cell.id, seq), b"v1-replay".to_vec())],
+                large_refs: Vec::new(),
+                frees: Vec::new(),
+                root: Some(b"root-v1".to_vec()),
+                capacity: Some(1 << 20),
+                next_sequence: seq + 1,
+                versions: Vec::new(),
+            }]);
+            assert!(writer.append_record(&batch, 1).await.unwrap());
+
+            let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
+            let active2 = ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() };
+            let target = Some(FastWal { fsync: Fsync::FastWal, active: Some(active2) });
+            let recovered = fence_and_recover(&w2, &cold, &fast, &active1, target).await.unwrap();
+            assert_eq!(recovered, 1);
+
+            let head = w2.head().await;
+            assert_eq!(head.format, layout::FORMAT_STORAGE_V1, "head must stay v35 at storage 1");
+            assert!(head.end > 0, "recovery must publish at least one cold segment");
+            let seg_key = layout::segment(cell, 0, w2.epoch());
+            let seg_obj = bucket::get(&*cold, &seg_key).await.unwrap().unwrap();
+            let footer_raw = extent_frame::footer(&seg_obj.bytes, &w2.keys().of(cell.id)).unwrap();
+            let footer_ver: u32 = layout::decode(&footer_raw[..4]).unwrap();
+            assert_eq!(
+                footer_ver,
+                layout::FORMAT_STORAGE_V1,
+                "Fast WAL recovery segment footer must be v35 at storage 1 (#1239, #1281)"
+            );
+        });
     }
 }

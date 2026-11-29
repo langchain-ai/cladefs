@@ -141,8 +141,10 @@ mod alloc {
             if let Some(number) = *self.number.lock().unwrap() {
                 return Ok(number);
             }
-            let details = identity::Details::default();
-            let number = identity::format(bucket, &details).await?.number;
+            let number = match identity::get(bucket).await? {
+                Some(found) => found.number,
+                None => identity::format(bucket, &identity::Details::default()).await?.number,
+            };
             *self.number.lock().unwrap() = Some(number);
             Ok(number)
         }

@@ -342,7 +342,9 @@ pub async fn add(
     match bucket::create(new, layout::IDENTITY, layout::encode(&identity)).await? {
         Created::Created(_) => Ok((identity, registry)),
         Created::Exists(object) => match decode::<Identity>(&object.bytes)? {
-            found if found == identity => Ok((identity, registry)),
+            found if (found.number, found.id) == (identity.number, identity.id) => {
+                Ok((found, registry))
+            }
             found => Err(Error::Formatted(found.number)),
         },
     }
@@ -412,9 +414,20 @@ pub fn verified(entry: &Entry, found: Option<Identity>) -> Result<Identity, Erro
 }
 
 /// Copies `registry` to `bucket`'s root, unless it holds one as new or newer: no copy goes back.
+/// Encodes using `bucket`'s own `formats` gate so a member bucket still lagging at storage 1 after
+/// an interrupted cluster ratchet never receives a v36 registry (board 15127, review 243 #1270).
 #[cfg(feature = "full")]
 pub async fn spread(registry: &Registry, bucket: &impl Bucket) -> Result<(), Error> {
-    let bytes = layout::encode(registry);
+    let dest_storage = match crate::gates::get(bucket).await? {
+        Some(gates) => {
+            gates.validate()?;
+            gates.storage
+        }
+        None => formats::gates::OLDEST_STORAGE,
+    };
+    let mut encoded = registry.clone();
+    encoded.format = layout::format_for_storage(dest_storage);
+    let bytes = layout::encode(&encoded);
     loop {
         match registry_versioned(bucket).await? {
             Some((copy, _)) if copy.version >= registry.version => return Ok(()),
@@ -669,7 +682,12 @@ mod tests {
                 add(&root, &Details::default(), &third, at("memory:///3", "x")).await.unwrap();
             spread(&newer, &copy).await.unwrap();
             spread(&older, &copy).await.unwrap();
-            assert_eq!(registry(&copy).await, Ok(Some(newer)));
+            // `copy` has no `formats` object, so `spread` encodes it at v35 (pre-ratchet safe,
+            // board 15127 #1270) while never regressing `version`.
+            assert_eq!(
+                registry(&copy).await,
+                Ok(Some(Registry { format: layout::FORMAT_STORAGE_V1, ..newer }))
+            );
         });
     }
 

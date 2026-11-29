@@ -404,11 +404,20 @@ impl<B: Bucket> Writer<B> {
         span: &trace::Span,
         pregranted: bool,
     ) -> Result<(), Error> {
-        let Some((footer, framed, own)) = self.inner().pending.get(&segment).and_then(|pending| {
-            let (framed, own) = pending.objects.clone()?;
-            Some((pending.footer.clone(), framed, own))
-        }) else {
-            return Ok(());
+        let (footer, framed, own) = {
+            let inner = self.inner();
+            // Always surface a stored permanent error instead of reporting `Ok(())` for pending
+            // segments whose bodies `Writer::stop` discarded (board 15127, review 243 #1278).
+            if let Some(error) = &inner.stopped {
+                return Err(error.clone());
+            }
+            let Some((footer, framed, own)) = inner.pending.get(&segment).and_then(|pending| {
+                let (framed, own) = pending.objects.clone()?;
+                Some((pending.footer.clone(), framed, own))
+            }) else {
+                return Ok(());
+            };
+            (footer, framed, own)
         };
         // Upload own-extents via `create_own_once`, which coordinates with concurrent Fast WAL
         // pre-uploads in either order (fast-WAL-first or cold-first) so each key is created once.
@@ -656,6 +665,31 @@ impl<B: Bucket> Writer<B> {
         let Some(Naming { through, .. }) = self.naming()? else {
             return Ok(self.inner().state.through);
         };
+        // Reserve an upload budget grant BEFORE cloning state, encoding the checkpoint, and
+        // issuing the bucket PUT so concurrent promotions cannot hold unbounded checkpoint bytes
+        // uncharged (board 15127, review 243 finding 1277).
+        let est_bytes = {
+            let inner = self.inner();
+            let pending_extents: usize =
+                inner.pending.range(..=through).map(|(_, p)| p.footer.contents.extents.len()).sum();
+            let pending_root: usize = inner
+                .pending
+                .range(..=through)
+                .filter_map(|(_, p)| p.footer.contents.root.as_ref().map(Vec::len))
+                .max()
+                .unwrap_or(0);
+            let extents = inner.state.extents.len().saturating_add(pending_extents) as u64;
+            let spent_runs = (inner.state.spent.runs().count() + extra_spent.runs().count()) as u64;
+            let root_len = inner.state.root.as_ref().map_or(0, Vec::len).max(pending_root) as u64;
+            extents
+                .saturating_mul(96)
+                .saturating_add(spent_runs.saturating_mul(32))
+                .saturating_add(root_len)
+                .saturating_add(8192)
+                .saturating_mul(3)
+                .max(1)
+        };
+        let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
         let (state, checkpoint_bytes) = {
             let inner = self.inner();
             let mut state = inner.state.clone();
@@ -673,6 +707,7 @@ impl<B: Bucket> Writer<B> {
         };
         let key = layout::checkpoint(self.cell, through, self.epoch);
         bucket::create(&*self.bucket, &key, checkpoint_bytes).await?;
+        drop(_checkpoint_grant);
         failpoint!("writer::acknowledge");
         self.bucket.rewritable(&layout::head(self.cell)).await;
         {
