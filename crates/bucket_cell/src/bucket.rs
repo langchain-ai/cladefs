@@ -422,6 +422,18 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
     /// `Watched`) must explicitly delegate or load their ratchet rather than silently falling back
     /// to `Ratchet::default_current()`.
     fn ratchet(&self) -> &formats::Ratchet;
+
+    /// cladefs: returns the active storage gate version for the physical bucket that owns `cell`
+    /// (board 15163, review 246 findings 1320 & 1325). Single-bucket handles return
+    /// `self.ratchet().storage()`; routed multi-bucket handles ([`crate::routed::RoutedBucket`])
+    /// consult the destination member bucket's own `formats` gate when `cell` routes off `home`.
+    fn storage_for(
+        &self,
+        _cell: crate::layout::CellId,
+    ) -> impl Future<Output = Result<u32, crate::Error>> + BucketSend {
+        let storage = self.ratchet().storage();
+        async move { Ok(storage) }
+    }
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].
@@ -1060,6 +1072,13 @@ macro_rules! delegate_bucket_methods {
         fn ratchet(&self) -> &formats::Ratchet {
             self.$inner.ratchet()
         }
+
+        fn storage_for(
+            &self,
+            cell: crate::layout::CellId,
+        ) -> impl std::future::Future<Output = Result<u32, crate::Error>> + Send {
+            self.$inner.storage_for(cell)
+        }
     };
     (except_put $inner:tt) => {
         fn get(
@@ -1112,6 +1131,13 @@ macro_rules! delegate_bucket_methods {
 
         fn ratchet(&self) -> &formats::Ratchet {
             self.$inner.ratchet()
+        }
+
+        fn storage_for(
+            &self,
+            cell: crate::layout::CellId,
+        ) -> impl std::future::Future<Output = Result<u32, crate::Error>> + Send {
+            self.$inner.storage_for(cell)
         }
     };
 }

@@ -264,7 +264,7 @@ MigrateHost ==
     /\ inc' = inc + 1
     /\ eref_inc' = IF eref THEN inc + 1 ELSE 0
     /\ head_inc' = IF head = "ready" /\ On("transferHeadOnMigrate") THEN inc + 1 ELSE head_inc
-    /\ transferred' = (transferred \/ head = "ready")
+    /\ transferred' = (transferred \/ (head = "ready" /\ head_inc' = inc + 1))
     /\ lst' = "ephemeral"
     /\ UNCHANGED <<named, data, eref, cref, decomm, phase, llog, told,
                    head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
@@ -330,5 +330,5 @@ LivePromotionNotDeleted ==
 \* Reachability checks (violated in ReachesPromotedAfterDrop / ReachesTransferAndDecomm mutations).
 NoPromotedAfterDrop == ~(lst = "bucket" /\ ~named /\ ~eref /\ data)
 NoTransferredReadyAfterDecomm ==
-    ~(transferred /\ head = "ready" /\ head_inc = 2 /\ 1 \in decomm /\ lst \in {"ephemeral", "head_created", "ref_written"})
+    ~(transferred /\ head = "ready" /\ head_inc = 2 /\ 1 \in decomm /\ lst = "ephemeral")
 =============================================================================

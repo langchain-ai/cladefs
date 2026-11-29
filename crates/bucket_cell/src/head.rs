@@ -298,8 +298,8 @@ async fn write(
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
     let swaps = found.head.as_ref().ok().and_then(Option::as_ref).map_or(0, |head| head.swaps + 1);
     let mut next = Head { swaps, ..next };
-    let (format, bytes) =
-        next.encode_for_storage(bucket.ratchet().storage()).map_err(Unwritten::FormatGated)?;
+    let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let (format, bytes) = next.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
     next.format = format;
     let key = layout::head(cell);
     let version = match rules().head_swap {
@@ -325,8 +325,8 @@ pub(crate) async fn birth(
     head: Head,
 ) -> Result<Held, Unwritten> {
     let mut head = Head { swaps: 0, ..head };
-    let (format, bytes) =
-        head.encode_for_storage(bucket.ratchet().storage()).map_err(Unwritten::FormatGated)?;
+    let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
+    let (format, bytes) = head.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
     head.format = format;
     match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held { head, version }),

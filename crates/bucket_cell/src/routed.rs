@@ -335,6 +335,33 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         self.home.ratchet()
     }
 
+    async fn storage_for(&self, cell: layout::CellId) -> Result<u32, crate::Error> {
+        let key = layout::head(cell);
+        let mut failures = 0;
+        let member = loop {
+            match self.member(&key).await {
+                Ok(member) => break member,
+                Err(Error::Refused(refusal)) => {
+                    return Err(crate::bucket::Refused { key, refusal }.into());
+                }
+                Err(_) => {
+                    failures += 1;
+                    self.home.pause(failures).await;
+                }
+            }
+        };
+        match member {
+            Some(member) => match crate::gates::get(&*member).await? {
+                Some(gates) => {
+                    gates.validate()?;
+                    Ok(gates.storage)
+                }
+                None => Ok(formats::gates::OLDEST_STORAGE),
+            },
+            None => Ok(self.home.ratchet().storage()),
+        }
+    }
+
     async fn get(&self, key: &str) -> Result<Object, Error> {
         // cladefs: the cell's bucket asked only where the mirror copied not what is asked, never
         // as this bucket fails (board 8547): its failure is the read's, asked again as it is.

@@ -1455,6 +1455,23 @@ async fn abandon(
         if !gone {
             return Ok(());
         }
+        // For a forked ephemeral cell, verify no OTHER non-decommissioned host incarnation still
+        // holds a live ephemeral reference for `cell` under `origin.parent` before abandoning the
+        // staged head (protects a live migrated fork even against delayed create-only Head PUTs
+        // from a crashed pre-migration host; board 15163, review 246 findings 1318-1319).
+        if let Some(origin) = head.origin() {
+            let prefix = layout::origin(origin.parent, origin.at);
+            for meta in bucket::list(bucket, &prefix).await? {
+                if let Kind::Ephemeral { parent, at, incarnation: live_inc, child } =
+                    layout::kind(&meta.key)
+                    && (parent, at, child) == (origin.parent, origin.at, cell)
+                    && live_inc != incarnation
+                    && !lifecycle::decommissioned(bucket, live_inc, origin.parent).await?
+                {
+                    return Ok(());
+                }
+            }
+        }
         let abandoned = match writes {
             Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?,
             Writes::None => {

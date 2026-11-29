@@ -101,8 +101,8 @@ mod alloc {
     /// Gives object IDs out of blocks it takes in its bucket, each once. One a process has for each
     /// bucket, as every one it makes, at once, takes a block of its own.
     pub struct Allocator {
-        /// Its bucket's number, once learned.
-        number: Mutex<Option<u16>>,
+        /// Its bucket's number and validated storage gate, once learned.
+        number: Mutex<Option<(u16, u32)>>,
         /// Its block, if it took one, and the number in it of the next ID it gives.
         pub(super) block: Mutex<Option<(u64, u64)>>,
     }
@@ -126,7 +126,8 @@ mod alloc {
                 if let Some(id) = self.given() {
                     return Ok(id);
                 }
-                let taken = take(bucket, self.number(bucket).await?).await?;
+                let (number, storage) = self.number_and_storage(bucket).await?;
+                let taken = take_for_storage(bucket, number, storage).await?;
                 let mut block = self.block.lock().unwrap();
                 // Another call's taking may have come first, its block given out by now or not: this
                 // one's is given out next, its own wasted otherwise, which no ID of is given.
@@ -136,17 +137,20 @@ mod alloc {
             }
         }
 
-        /// Its bucket's number: learned once, the bucket formatted, a root of its own, if it has none.
-        async fn number(&self, bucket: &impl Bucket) -> Result<u16, Error> {
-            if let Some(number) = *self.number.lock().unwrap() {
-                return Ok(number);
+        /// Its bucket's number and validated storage gate: learned once, formatting a new root (or
+        /// finishing an interrupted root format's missing registry) and validating any persisted
+        /// `formats` gate without silently ratcheting a pre-ratchet bucket (board 15127 #1267,
+        /// board 15163 / review 246 findings 1321-1322).
+        async fn number_and_storage(&self, bucket: &impl Bucket) -> Result<(u16, u32), Error> {
+            if let Some(pair) = *self.number.lock().unwrap() {
+                return Ok(pair);
             }
-            let number = match identity::get(bucket).await? {
-                Some(found) => found.number,
-                None => identity::format(bucket, &identity::Details::default()).await?.number,
-            };
-            *self.number.lock().unwrap() = Some(number);
-            Ok(number)
+            let details = identity::Details::default();
+            let number = identity::format(bucket, &details).await?.number;
+            let gates = crate::gates::ensure_formatted(bucket).await?;
+            let pair = (number, gates.storage);
+            *self.number.lock().unwrap() = Some(pair);
+            Ok(pair)
         }
 
         /// The next ID of its block, if it has one with any left.
@@ -160,14 +164,15 @@ mod alloc {
         }
     }
 
-    /// Takes a block of the bucket numbered `number`, `bucket`, that no allocator took, at random, and
-    /// returns it.
-    pub(super) async fn take(
+    /// Takes a block of the bucket numbered `number`, `bucket`, encoded for `storage`, that no
+    /// allocator took, at random, and returns it.
+    pub(super) async fn take_for_storage(
         bucket: &impl Bucket,
         number: u16,
+        storage: u32,
     ) -> Result<u64, crate::bucket::Refused> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
-        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let format = layout::format_for_storage(storage);
         let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
@@ -177,6 +182,16 @@ mod alloc {
                 Created::Exists(_) => {}
             }
         }
+    }
+
+    /// Takes a block of the bucket numbered `number`, `bucket`, that no allocator took, at random, and
+    /// returns it.
+    #[cfg(test)]
+    pub(super) async fn take(
+        bucket: &impl Bucket,
+        number: u16,
+    ) -> Result<u64, crate::bucket::Refused> {
+        take_for_storage(bucket, number, bucket.ratchet().storage()).await
     }
 }
 

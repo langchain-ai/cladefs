@@ -3572,43 +3572,86 @@ mod tests {
                 w1.clone(),
                 fast.clone(),
                 sink,
-                16,
+                64,
                 DEFAULT_MAX_SEGMENT_BYTES,
                 tokio_clock(),
             );
             writer.open = Some(OpenSegment::new(cell, w1.epoch(), 0, w1.keys()).unwrap());
-            let seq = w1.chain().next_sequence();
-            let batch = WalRecord::Batch(vec![FastWalCommit {
-                epoch: 1,
-                tag: layout::tag(w1.epoch(), 1),
-                inline_extents: vec![(ExtentId::new(cell.id, seq), b"v1-replay".to_vec())],
+            let mut seq = w1.chain().next_sequence();
+            let mut epoch = 1u64;
+            // 1. Trigger size rollover (`builder_bytes + inline_bytes > RECOVERY_SEGMENT_BYTES`):
+            //    33 x 1 MiB zeroed commits compress to a few KiB in the WAL while exceeding 32 MiB
+            //    uncompressed, forcing the mid-loop `builder.close().frame_as(...)` flush (seg 0).
+            let one_mib = vec![0u8; 1 << 20];
+            for _ in 0..33 {
+                let batch = WalRecord::Batch(vec![FastWalCommit {
+                    epoch,
+                    tag: layout::tag(w1.epoch(), epoch),
+                    inline_extents: vec![(ExtentId::new(cell.id, seq), one_mib.clone())],
+                    large_refs: Vec::new(),
+                    frees: Vec::new(),
+                    root: None,
+                    capacity: Some(64 << 20),
+                    next_sequence: seq + 1,
+                    versions: Vec::new(),
+                }]);
+                assert!(writer.append_record(&batch, epoch).await.unwrap());
+                seq += 1;
+                epoch += 1;
+            }
+            // 2. Trigger the version-cut branch (`close_with_versions().frame_as(...)`, seg 1).
+            let cut_batch = WalRecord::Batch(vec![FastWalCommit {
+                epoch,
+                tag: layout::tag(w1.epoch(), epoch),
+                inline_extents: vec![(ExtentId::new(cell.id, seq), b"v1-cut".to_vec())],
+                large_refs: Vec::new(),
+                frees: Vec::new(),
+                root: Some(b"root-cut".to_vec()),
+                capacity: Some(64 << 20),
+                next_sequence: seq + 1,
+                versions: vec![layout::NewVersion { id: 1, keep_last: None }],
+            }]);
+            assert!(writer.append_record(&cut_batch, epoch).await.unwrap());
+            seq += 1;
+            epoch += 1;
+            // 3. Trigger the final flush branch (`builder.close().frame_as(...)`, seg 2).
+            let tail_batch = WalRecord::Batch(vec![FastWalCommit {
+                epoch,
+                tag: layout::tag(w1.epoch(), epoch),
+                inline_extents: vec![(ExtentId::new(cell.id, seq), b"v1-tail".to_vec())],
                 large_refs: Vec::new(),
                 frees: Vec::new(),
                 root: Some(b"root-v1".to_vec()),
-                capacity: Some(1 << 20),
+                capacity: Some(64 << 20),
                 next_sequence: seq + 1,
                 versions: Vec::new(),
             }]);
-            assert!(writer.append_record(&batch, 1).await.unwrap());
+            assert!(writer.append_record(&tail_batch, epoch).await.unwrap());
 
             let w2 = Arc::new(Writer::open(cold.clone(), cell, 20, 2).await.unwrap());
             let active2 = ActiveWal { epoch: w2.epoch(), bucket: "memory:///fast".into() };
             let target = Some(FastWal { fsync: Fsync::FastWal, active: Some(active2) });
             let recovered = fence_and_recover(&w2, &cold, &fast, &active1, target).await.unwrap();
-            assert_eq!(recovered, 1);
+            assert_eq!(recovered, 35);
 
             let head = w2.head().await;
             assert_eq!(head.format, layout::FORMAT_STORAGE_V1, "head must stay v35 at storage 1");
-            assert!(head.end > 0, "recovery must publish at least one cold segment");
-            let seg_key = layout::segment(cell, 0, w2.epoch());
-            let seg_obj = bucket::get(&*cold, &seg_key).await.unwrap().unwrap();
-            let footer_raw = extent_frame::footer(&seg_obj.bytes, &w2.keys().of(cell.id)).unwrap();
-            let footer_ver: u32 = layout::decode(&footer_raw[..4]).unwrap();
             assert_eq!(
-                footer_ver,
-                layout::FORMAT_STORAGE_V1,
-                "Fast WAL recovery segment footer must be v35 at storage 1 (#1239, #1281)"
+                head.end, 3,
+                "recovery must emit 3 segments covering rollover, version-cut, and final flush (#1327)"
             );
+            for seg_num in 0..head.end {
+                let seg_key = layout::segment(cell, seg_num, w2.epoch());
+                let seg_obj = bucket::get(&*cold, &seg_key).await.unwrap().unwrap();
+                let footer_raw =
+                    extent_frame::footer(&seg_obj.bytes, &w2.keys().of(cell.id)).unwrap();
+                let footer_ver: u32 = layout::decode(&footer_raw[..4]).unwrap();
+                assert_eq!(
+                    footer_ver,
+                    layout::FORMAT_STORAGE_V1,
+                    "Fast WAL recovery segment {seg_num} footer must be v35 at storage 1 (#1239, #1327)"
+                );
+            }
         });
     }
 }

@@ -1797,15 +1797,15 @@ pub(super) mod target {
         daemon: &Arc<Daemon>,
         host: &ephemeral_host::Host,
         migration: u64,
-    ) -> Result<(), Status> {
+    ) -> Result<Option<Entry>, Status> {
         let Some(child) =
             local_cell::upload::blocking(|| host.accepted_cell(migration)).map_err(journal)?
         else {
-            return Ok(());
+            return Ok(None);
         };
         let _taking = taking(daemon, child).await;
-        local_cell::upload::blocking(|| -> Result<(), Status> {
-            let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(()) };
+        local_cell::upload::blocking(|| -> Result<Option<Entry>, Status> {
+            let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(None) };
             let its = match entry.migrating {
                 None => true,
                 Some(Migrating::Receiving { id, .. }) => id == migration,
@@ -1814,8 +1814,9 @@ pub(super) mod target {
             if its {
                 let taken = Entry { migrating: None, ..entry };
                 host.note(&taken).map_err(|err| status("noting the cell", err))?;
+                return Ok(Some(taken));
             }
-            Ok(())
+            Ok(None)
         })
     }
 
@@ -2478,7 +2479,28 @@ pub(super) mod target {
                 }
                 Ok(())
             })?;
-            noted_taken(&daemon, &host, migration).await?;
+            if let Some(taken) = noted_taken(&daemon, &host, migration).await? {
+                // Complete staged-promotion ownership transfer on retry if an earlier attempt
+                // crashed or timed out after `host.accept` (board 15163, review 246 #1318).
+                let bucket = cladefs_core::host_cell::bucket_on(&daemon.host, &taken.bucket)
+                    .map_err(|err| status("its bucket", err))?;
+                let transferring = bucket_cell::lifecycle::transfer_promotion(
+                    &*bucket,
+                    taken.child,
+                    host.incarnation(),
+                );
+                match tokio::time::timeout(BUCKET_BOUND, transferring).await {
+                    Ok(transferred) => {
+                        transferred.map_err(|err| status("transferring staged promotion", err))?
+                    }
+                    Err(_) => {
+                        return Err(Status::unavailable(format!(
+                            "transferring staged promotion for {} timed out",
+                            taken.child
+                        )));
+                    }
+                }
+            }
             return Ok(true);
         }
         let Some((_taking, entry)) = held(&daemon, &host, migration).await? else {
@@ -2554,22 +2576,7 @@ pub(super) mod target {
                 return Err(Status::unavailable(format!("referring to {origin:?} timed out")));
             }
         }
-        // If the source previously prepared (and aborted) promotion for `child`, transfer the
-        // staged head's `Head::promoting` ownership to this destination incarnation BEFORE
-        // accepting hand-over so decommissioning the source cannot cause child GC to permanently
-        // retire this live migrated cell (board 15127, review 243 finding 1272).
-        let transferring =
-            bucket_cell::lifecycle::transfer_promotion(&*bucket, child, host.incarnation());
-        match tokio::time::timeout(BUCKET_BOUND, transferring).await {
-            Ok(transferred) => {
-                transferred.map_err(|err| status("transferring staged promotion", err))?
-            }
-            Err(_) => {
-                return Err(Status::unavailable(format!(
-                    "transferring staged promotion for {child} timed out"
-                )));
-            }
-        }
+        let incarnation = host.incarnation();
         off(move || {
             fail::fail_point!("migration::accepting");
             host.accept(migration, taken.child)
@@ -2580,6 +2587,21 @@ pub(super) mod target {
             host.note(&taken).map_err(|err| status("noting the cell", err))
         })
         .await?;
+        // Transfer any staged `Head::promoting` ownership ONLY AFTER `host.accept` succeeds so a
+        // refused or failed acceptance never leaves the destination owning a live source cell's
+        // staged head; retries after a post-accept timeout finish transfer in the `accepted_before`
+        // branch above (board 15127 #1272, board 15163 / review 246 finding 1318).
+        let transferring = bucket_cell::lifecycle::transfer_promotion(&*bucket, child, incarnation);
+        match tokio::time::timeout(BUCKET_BOUND, transferring).await {
+            Ok(transferred) => {
+                transferred.map_err(|err| status("transferring staged promotion", err))?
+            }
+            Err(_) => {
+                return Err(Status::unavailable(format!(
+                    "transferring staged promotion for {child} timed out"
+                )));
+            }
+        }
         if let Some(pool) = daemon.disk_pool() {
             pool.register_cell(child, into);
         }

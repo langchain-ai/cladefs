@@ -666,12 +666,20 @@ impl<B: Bucket> Writer<B> {
             return Ok(self.inner().state.through);
         };
         // Reserve an upload budget grant BEFORE cloning state, encoding the checkpoint, and
-        // issuing the bucket PUT so concurrent promotions cannot hold unbounded checkpoint bytes
-        // uncharged (board 15127, review 243 finding 1277).
+        // issuing the bucket PUT, and keep it held through `head::swap` until `inner.state` takes
+        // ownership so concurrent promotions cannot hold unbounded checkpoint/state bytes uncharged
+        // (board 15127 #1277, board 15163 / review 246 findings 1323-1324).
         let est_bytes = {
             let inner = self.inner();
-            let pending_extents: usize =
-                inner.pending.range(..=through).map(|(_, p)| p.footer.contents.extents.len()).sum();
+            let pending_extents: usize = inner
+                .pending
+                .range(..=through)
+                .map(|(_, p)| {
+                    p.footer.contents.extents.len().saturating_add(
+                        p.footer.contents.continued.as_ref().map_or(0, |c| c.extents.len()),
+                    )
+                })
+                .sum();
             let pending_root: usize = inner
                 .pending
                 .range(..=through)
@@ -707,7 +715,6 @@ impl<B: Bucket> Writer<B> {
         };
         let key = layout::checkpoint(self.cell, through, self.epoch);
         bucket::create(&*self.bucket, &key, checkpoint_bytes).await?;
-        drop(_checkpoint_grant);
         failpoint!("writer::acknowledge");
         self.bucket.rewritable(&layout::head(self.cell)).await;
         {

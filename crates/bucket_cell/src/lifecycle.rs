@@ -180,7 +180,11 @@ async fn refer_in_parent(
     owner: u64,
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
-    let format = layout::format_for_storage(bucket.ratchet().storage());
+    // Use `origin.parent`'s bucket gate rather than `child`'s home bucket gate so cross-bucket
+    // promotion into a storage-2 child never writes a v36 reference into a storage-1 parent bucket
+    // (board 15163, review 246 finding 1325).
+    let storage = bucket.storage_for(origin.parent).await?;
+    let format = layout::format_for_storage(storage);
     let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
     Ok(())
@@ -495,19 +499,20 @@ mod full_ops {
         Ok(promoted)
     }
 
-    /// cladefs: ends `child`'s head if and only if it belongs to `owner` and is still an unpromoted
-    /// ephemeral-promotion head (`head.promoting.is_some()`) (board 14975, board 15005). Used when
-    /// deleting an ephemeral cell that previously prepared and aborted a promotion, so `cladefs-gc`
-    /// reclaims any pre-copied segments and retires its clone reference without creating a head
-    /// when none exists.
+    /// cladefs: ends `child`'s head if it belongs to `owner` and is still an unpromoted
+    /// ephemeral-promotion head (`head.promoting.is_some()`), or creates a `Made::Own` deleted
+    /// tombstone when no head is visible yet so a delayed create-only Head PUT from a crashed
+    /// `prepare` cannot resurrect a deleted cell (board 14975, board 15005, board 15163 / review
+    /// 246 finding 1319).
     pub async fn delete_unpromoted(
         bucket: &impl Bucket,
         child: CellId,
         owner: u64,
         holder: u64,
     ) -> Result<bool, Error> {
+        let none = ended(Head::of(Made::Own, owner), holder);
         change(bucket, child, Start::Read, |found| match found {
-            None => Ok(Step::Stop(false)),
+            None => Ok(Step::Write(none.clone(), true)),
             Some(found) if found.deleted() || found.end != 0 => Ok(Step::Stop(false)),
             Some(found)
                 if found.owner != owner
@@ -2460,11 +2465,45 @@ mod tests {
             };
             bucket::create(&pre_root, layout::BUCKETS, layout::encode(&v35_reg)).await.unwrap();
             let allocator = crate::objectid::Allocator::new();
-            let _allocated = allocator.next(&pre_root).await.unwrap();
+            let allocated = allocator.next(&pre_root).await.unwrap();
             assert_eq!(
                 crate::gates::get(&pre_root).await.unwrap(),
                 None,
                 "ID allocation on pre-ratchet root must not silently create formats (#1267)"
+            );
+            // Finding 1321: the permanent objectid block object on a pre-ratchet root must be
+            // encoded as v35 even from a default-ratchet handle.
+            let block = allocated / crate::objectid::ID_BLOCK;
+            let block_obj =
+                bucket::get(&pre_root, &layout::objectid_block(block)).await.unwrap().unwrap();
+            let block_ver: u32 = layout::decode(&block_obj.bytes[..4]).unwrap();
+            assert_eq!(
+                block_ver,
+                layout::FORMAT_STORAGE_V1,
+                "objectid block on pre-ratchet root must be v35 (#1321)"
+            );
+            // Finding 1321: an existing readable identity with an incompatible future `formats`
+            // gate must refuse ID allocation.
+            let future_root = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            bucket::create(&future_root, layout::IDENTITY, layout::encode(&v35_id)).await.unwrap();
+            let future_gates = formats::Gates {
+                storage: formats::gates::CURRENT_STORAGE + 1,
+                fxfs: formats::gates::CURRENT_FXFS,
+            };
+            bucket::create(&future_root, layout::FORMATS, future_gates.encode()).await.unwrap();
+            let err = crate::objectid::Allocator::new().next(&future_root).await.unwrap_err();
+            assert!(
+                matches!(err, Error::Gates(formats::GateError::IncompatibleGate { .. })),
+                "allocator must refuse incompatible persisted formats gate (#1321): {err:?}"
+            );
+            // Finding 1322: an interrupted root format (identity present, buckets missing) must
+            // finish creating the buckets registry on first allocation.
+            let half_root = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            bucket::create(&half_root, layout::IDENTITY, layout::encode(&v35_id)).await.unwrap();
+            let _ = crate::objectid::Allocator::new().next(&half_root).await.unwrap();
+            assert!(
+                crate::identity::registry(&half_root).await.unwrap().is_some(),
+                "first allocation must recover missing root registry after interrupted format (#1322)"
             );
 
             // 2. Findings 1270 & 1271: add member at storage 1, ratchet root to 2 (leaving member
@@ -2645,6 +2684,44 @@ mod tests {
                 w78.upload(s78_b).await.is_err(),
                 "stopped writer must return Err for discarded second segment, not Ok(()) (#1278)"
             );
+
+            // 7. Findings 1318 & 1319: even if a staged promoting fork head still names a
+            // decommissioned source incarnation (e.g. delayed Head PUT), child GC must NOT retire
+            // it while another non-decommissioned host incarnation holds a live ephemeral
+            // reference; and `delete_unpromoted` when no head exists yet writes a `Made::Own`
+            // tombstone fencing any delayed create-only Head PUT.
+            let c19 = test_cell(79);
+            let (ks19, kek19) = crate::keys::new_cell_kek(&kms, c19).await.unwrap();
+            let dek19 = crate::keys::wrap_dek(
+                (&ks19, kek19.generation),
+                c19,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let inh19 = crate::keys::inherit(pw75.keys(), c19, (&ks19, kek19.generation));
+            let pk19 =
+                PromoteKeys { owner: 0x79, kek: Some(kek19), deks: vec![dek19], inherited: inh19 };
+            // Destination incarnation 404 holds a live ephemeral reference on p75.
+            refer_ephemeral(&*bucket, origin75, 404, c19).await.unwrap();
+            // Source incarnation 101 (already decommissioned above!) lands a staged promoting head.
+            let mut late_head = Head::of(Made::Clone(origin75), 0x79);
+            late_head.kind = Some(Kind::Fxfs);
+            late_head.promoting = Some(101);
+            late_head.keks = pk19.kek.clone().into_iter().collect();
+            late_head.deks = pk19.deks.clone();
+            late_head.inherited = pk19.inherited.clone();
+            let (_, late_bytes) = late_head.encode_for_storage(2).unwrap();
+            bucket::create(&*bucket, &layout::head(c19), late_bytes).await.unwrap();
+            Collector::new().collect_cell(&*bucket, c19, 12).await.unwrap();
+            assert!(
+                !head::get(&*bucket, c19).await.unwrap().unwrap().deleted(),
+                "GC must not retire promoting fork while live destination holds ephemeral ref (#1318/#1319)"
+            );
+            // `delete_unpromoted` on a cell with no visible head yet creates a deleted tombstone
+            // so a delayed `promote_ephemeral` create-only PUT is fenced as `Error::Deleted`.
+            let c20 = test_cell(80);
+            assert!(delete_unpromoted(&*bucket, c20, 0x80, 99).await.unwrap());
+            assert!(head::get(&*bucket, c20).await.unwrap().unwrap().deleted());
         });
     }
 }

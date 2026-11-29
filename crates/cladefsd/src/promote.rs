@@ -447,12 +447,31 @@ fn spawn_mirror_if_needed(
 }
 
 /// Begins background pre-copy promotion of the ephemeral disk cell at `path` into its home bucket
-/// while the VM may continue running (`PrepareEphemeralPromotion`, board 14975).
+/// while the VM may continue running (`PrepareEphemeralPromotion`, board 14975). Runs to
+/// completion in a detached daemon task so cancelling the gRPC caller never drops `mig_guard` or
+/// `slot` while `mark_promote_prepared_on` or `lifecycle::promote_ephemeral` is still in flight
+/// (board 15163, review 246 finding 1319).
 pub async fn prepare_on(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     requested_token: u64,
 ) -> Result<CellId, Status> {
+    let work = bucket_cell::trace::Parent::current().around(prepare_inner(
+        Arc::clone(daemon),
+        path,
+        requested_token,
+    ));
+    daemon.spawn(work).await.map_err(|err| {
+        saying(Errno::EIO, format!("prepare promotion task ended unexpectedly: {err}"))
+    })?
+}
+
+async fn prepare_inner(
+    daemon: Arc<Daemon>,
+    path: PathBuf,
+    requested_token: u64,
+) -> Result<CellId, Status> {
+    let daemon = &daemon;
     let path = crate::cells::cell_dir_key(&path);
     // Serialize against outgoing peer migrations.
     let mig_guard = crate::migration::guard_delete(daemon, &path).map_err(control_errno)?;
