@@ -70,9 +70,9 @@ pub struct Vm {
     kill_instead: Option<u32>,
     /// cladefs: the loop devices its disks are on, held until the VM is done ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
-    /// cladefs: the extent daemon whose memory backend its memory is, if it is
-    /// ([`Vm::memory_backend`]).
-    memory_backend: Option<PathBuf>,
+    /// cladefs: the extent daemon whose memory backend its memory is, and whether the new memory
+    /// cell is ephemeral ([`Vm::memory_backend`], [`Vm::memory_backend_ephemeral`]).
+    memory_backend: Option<(PathBuf, bool)>,
     /// cladefs: send extent-store requests over vsock (`VIRTIO_EXTENT_F_STREAM` + `F_GRANT`)
     /// regardless of `CLADEFS_EXTENT_STREAM` ([`Vm::stream`], board 14982).
     force_stream: bool,
@@ -123,8 +123,8 @@ fn extent_stream() -> anyhow::Result<bool> {
 const STREAM_PORT: u32 = 0x4658_0000;
 
 impl Vm {
-    /// A VM of `cpus` vCPUs and `ram_mib` MiB of memory: a new memory cell's window, `0/0` on the
-    /// extent daemon at CLADEFSD, if it is set ([`Vm::memory_cell`]).
+    /// A VM of `cpus` vCPUs and `ram_mib` MiB of memory: served by the extent daemon at CLADEFSD
+    /// as a `Mappings` memory backend if CLADEFSD is set ([`Vm::memory_backend`]).
     pub fn new(cpus: u8, ram_mib: u32) -> anyhow::Result<Self> {
         let mut config = serde_json::json!({
             "machine-config": {
@@ -160,45 +160,36 @@ impl Vm {
             force_stream: false,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
-            vm.memory_cell(Path::new("0/0"), Path::new(&cladefsd), false);
+            vm.memory_backend(Path::new(&cladefsd));
         }
         Ok(vm)
     }
 
-    /// cladefs: makes the VM's memory a new memory cell's window, at `path` (`0/0`, a new cell of
-    /// the daemon's placing; or, `ephemeral`, a directory), on the extent daemon at `cladefsd`, as
-    /// every VM's memory is in place of anonymous memory (board 14415): the one a VM's snapshot
-    /// into a memory cell (`memory_cell: {}`) writes its private pages into. On Linux, where the
-    /// VMM is cladefs's Firecracker; on macOS, libmachine-firecracker boots on anonymous RAM still,
-    /// a fresh boot's memory cell board 13994's to do, and takes none.
-    pub fn memory_cell(&mut self, path: &Path, cladefsd: &Path, ephemeral: bool) {
-        if cfg!(target_os = "linux") {
-            self.config["memory-cell"] = serde_json::json!({
-                "path_on_host": path,
-                "cladefsd_socket": cladefsd,
-                "ephemeral": ephemeral,
-            });
-        }
+    /// cladefs: makes the VM's memory a new memory cell of the extent daemon at `cladefsd`, which
+    /// serves it as Firecracker's `Mappings` memory backend (board 14698, board 14631): the cell
+    /// made as it boots, and served then.
+    pub fn memory_backend(&mut self, cladefsd: &Path) {
+        self.memory_backend = Some((cladefsd.to_owned(), false));
     }
 
-    /// cladefs: makes the VM's memory a new memory cell of the extent daemon at `cladefsd`, which
-    /// serves it as Firecracker's `Mappings` memory backend (board 14698), in place of a memory
-    /// cell's window ([`Vm::memory_cell`]): the cell made as it boots, and served then.
-    pub fn memory_backend(&mut self, cladefsd: &Path) {
-        if let Some(config) = self.config.as_object_mut() {
-            config.remove("memory-cell");
-        }
-        self.memory_backend = Some(cladefsd.to_owned());
+    /// cladefs: makes the VM's memory a new ephemeral memory cell of the extent daemon at
+    /// `cladefsd`, served as Firecracker's `Mappings` memory backend (board 14631).
+    pub fn memory_backend_ephemeral(&mut self, cladefsd: &Path) {
+        self.memory_backend = Some((cladefsd.to_owned(), true));
     }
 
     /// cladefs: its memory cell made and served, as VM `name`'s memory backend, if its memory is
     /// one ([`Vm::memory_backend`]): the cell.
     fn serve_memory(&mut self, name: &str) -> anyhow::Result<Option<cladefs::CellId>> {
-        let Some(cladefsd) = self.memory_backend.clone() else { return Ok(None) };
+        let Some((cladefsd, ephemeral)) = self.memory_backend.clone() else { return Ok(None) };
         let mib = self.config["machine-config"]["mem_size_mib"].as_u64();
         let size = mib.context("its memory's size")? << 20;
         let socket = crate::common::memory_socket(name);
-        let cell = crate::common::serve_new_memory(&cladefsd, size, &socket)?;
+        let cell = if ephemeral {
+            crate::common::serve_new_ephemeral_memory(&cladefsd, size, &socket)?
+        } else {
+            crate::common::serve_new_memory(&cladefsd, size, &socket)?
+        };
         self.config["memory-backend"] =
             serde_json::json!({ "backend_type": "Mappings", "backend_path": socket });
         Ok(Some(cell))
@@ -550,11 +541,9 @@ impl Vm {
             "Firecracker boots cladefs's guest kernel only"
         );
         ensure!(
-            cfg!(not(target_os = "linux"))
-                || self.config["memory-cell"].is_object()
-                || self.config["memory-backend"].is_object(),
-            "Firecracker boots a VM whose memory is a memory cell's only: set CLADEFSD, or \
-             Vm::memory_cell, or Vm::memory_backend"
+            cfg!(not(target_os = "linux")) || self.config["memory-backend"].is_object(),
+            "Firecracker boots a VM whose memory is served by a memory backend: set CLADEFSD or \
+             Vm::memory_backend"
         );
         let mut boot_args = match &self.fxfs_root {
             // Not a block device's: the kernel mounts it by its source, the device's tag.

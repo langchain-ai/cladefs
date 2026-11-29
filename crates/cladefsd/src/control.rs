@@ -627,6 +627,7 @@ struct MemoryServed {
     owner: (Option<u32>, Option<u32>),
     connect_deadline: Option<std::time::Duration>,
     persist_deadline: Option<std::time::Duration>,
+    diff_files: Vec<PathBuf>,
 }
 
 /// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
@@ -638,13 +639,21 @@ async fn serve_memory(
     cell_dir: &Path,
     served: MemoryServed,
 ) -> Result<ServeMemoryResponse, Errno> {
-    let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline } = served;
+    let MemoryServed { socket, owner: (uid, gid), connect_deadline, persist_deadline, diff_files } =
+        served;
     let owner = match tenant {
         cladefs_core::host_cell::DEFAULT_TENANT => crate::server::default_tenant_on(daemon)?,
         _ => memory::tenant_on(daemon, tenant).ok_or(Errno::EPERM)?,
     };
     let arena = owner.memory_arena().clone();
     let embedded = crate::embedded::embed_at(daemon, cell_dir, arena).await?;
+    let diffs = if diff_files.is_empty() {
+        None
+    } else {
+        let target = embedded.clone();
+        cells::blocking(move || crate::memory_backend::open_diff_files(&target, &diff_files))
+            .await?
+    };
     // Its owner and group alone connect, as to a tenant's socket.
     let listener = crate::bind_given(&socket, 0o660, uid, gid).map_err(|err| {
         log::warn!("cladefsd: listening for a VM's memory at {}: {err}", socket.display());
@@ -658,7 +667,7 @@ async fn serve_memory(
     };
     // It serves until the VM process goes, and says how that went.
     let listening = crate::memory_backend::Listening { listener, socket };
-    drop(crate::memory_backend::serve(listening, owner, embedded, limits));
+    drop(crate::memory_backend::serve_with_diffs(listening, owner, embedded, limits, diffs));
     Ok(ServeMemoryResponse {})
 }
 
@@ -1284,8 +1293,11 @@ impl Cladefsd for Control {
             uid,
             gid,
             connect_deadline_ms,
+            diff_files,
         } = request.into_inner();
         let socket = input_path(socket)?;
+        let diff_files: Vec<PathBuf> =
+            diff_files.into_iter().map(input_path).collect::<Result<_, _>>()?;
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         let millis = |ms: u64| Some(ms).filter(|&ms| ms > 0).map(std::time::Duration::from_millis);
         let served = MemoryServed {
@@ -1293,6 +1305,7 @@ impl Cladefsd for Control {
             owner: (uid, gid),
             connect_deadline: millis(connect_deadline_ms),
             persist_deadline: millis(persist_deadline_ms),
+            diff_files,
         };
         reply(serve_memory(&self.daemon, tenant, &cell_dir, served).await)
     }
@@ -2069,6 +2082,7 @@ mod tests {
                 uid: None,
                 gid: None,
                 connect_deadline_ms: 50,
+                diff_files: vec![],
             }),
         )
         .await;

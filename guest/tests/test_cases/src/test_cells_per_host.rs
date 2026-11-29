@@ -525,7 +525,7 @@ mod host {
     /// cell's version.
     struct Zygote {
         snapshot: PathBuf,
-        memory: cladefs::CellVersion,
+        memory: crate::common::PersistedMemory,
     }
 
     /// A VM of the ramp, started: its name, its process, the socket its guest connects to, and,
@@ -588,6 +588,7 @@ mod host {
             let listening = Listening::new(&name)?;
             let mut machine = Vm::new(1, self.settings.vm_mib)?;
             machine.guest_kernel()?;
+            machine.memory_backend(&self.socket);
             machine.cell_id_served("root", fork, CAPACITY, self.window, &self.socket);
             machine.fxfs_root("root");
             machine.vsock(&listening.uds);
@@ -602,19 +603,16 @@ mod host {
         fn restore(&self, name: String, zygote: &Zygote) -> anyhow::Result<Started> {
             let listening = Listening::new(&name)?;
             let api = Vm::api_socket(&name);
+            let mem_socket = crate::common::memory_socket(&name);
+            let _fork =
+                crate::common::serve_forked_memory(&self.socket, zygote.memory, &mem_socket)
+                    .with_context(|| format!("serving forked memory for {name}"))?;
             let firecracker = Firecracker::spawn(self.vm_dir()?, &name, &api, None, &[])?;
-            let version = zygote.memory;
             let load = serde_json::json!({
                 "snapshot_path": zygote.snapshot,
                 "mem_backend": {
-                    "backend_type": "Cell",
-                    "backend_path": "0/0",
-                },
-                "memory_cell": {
-                    "tenant": version.tenant,
-                    "cell": version.cell,
-                    "version": version.version,
-                    "cladefsd_socket": self.socket,
+                    "backend_type": "Mappings",
+                    "backend_path": mem_socket,
                 },
                 "resume_vm": true,
                 "vsock_override": { "uds_path": listening.uds },
@@ -646,24 +644,14 @@ mod host {
             BufReader::new(&stream).read_line(&mut said)?;
             ensure!(said == "frozen\n", "the zygote's guest said {said:?}");
             let dir = &self.test_setup.tmp_dir;
-            let (snapshot, memory) = (dir.join("zygote.snapshot"), dir.join("zygote.memory"));
+            let snapshot = dir.join("zygote.snapshot");
             firecracker.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-            firecracker.request(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snapshot,
-                    "mem_file_path": memory,
-                }),
-            )?;
+            let version = firecracker.persist_memory(&snapshot)?;
             // Its guest waits on `stream` until it goes: it never reads it reset, as the VMs
             // restored from it do.
             firecracker.kill()?;
             drop(stream);
             std::fs::remove_file(Vm::api_socket(&name))?;
-            let version = crate::common::memory_version(&self.socket, &memory)?;
-            std::fs::remove_file(&memory)?;
             eprintln!("cells-per-host: made the zygote in {:.1?}", made.elapsed());
             Ok(Zygote { snapshot, memory: version })
         }

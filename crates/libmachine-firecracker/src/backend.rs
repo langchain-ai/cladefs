@@ -20,12 +20,14 @@
 //! pages to holes), makes a version, and maps the RAM there anew from it, shared again, before it
 //! answers.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::net::Shutdown;
 use std::ops::Range;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -34,6 +36,7 @@ use cladefs::memory_backend::{
 };
 use libmachine::{Backing, GuestRam};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// Tracks which ranges of guest RAM are currently backed by arena files (`Entry::File`) and which
 /// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265).
@@ -70,6 +73,9 @@ pub(crate) struct BackendMemory {
     tracked: Arc<Mutex<Tracked>>,
     lost: Arc<AtomicBool>,
     persisted: mpsc::Receiver<Value>,
+    /// Per-page digests of private/ballooned pages as of the last snapshot, for `Diff` snapshots
+    /// on Hypervisor.framework (which has no dirty-page log).
+    diffs: Diffs,
 }
 
 impl BackendMemory {
@@ -173,7 +179,7 @@ impl BackendMemory {
             })
             .map_err(|e| format!("spawning memory backend reader: {e}"))?;
 
-        Ok(Self { ram, writer, tracked, lost, persisted: persisted_rx })
+        Ok(Self { ram, writer, tracked, lost, persisted: persisted_rx, diffs: Diffs::default() })
     }
 
     /// Its RAM.
@@ -186,16 +192,22 @@ impl BackendMemory {
         self.lost.load(Ordering::Acquire)
     }
 
+    /// Runs of private pages merged with any previously file-backed ranges discarded by the
+    /// balloon since the last remap.
+    fn modified_runs(&self) -> Vec<Range<u64>> {
+        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
+        merge_ranges(self.ram.private_runs(), given_back)
+    }
+
     /// Persists the memory, the microVM paused, its devices held: its private pages (and any
     /// previously file-backed pages discarded by the balloon) sent, and the RAM mapped anew as
     /// the backend lists it, until it answers what it made, as Firecracker answers
     /// `/snapshot/create` of a `Mappings` backend.
-    pub(crate) fn persist(&self) -> Result<Value, String> {
+    pub(crate) fn persist(&mut self) -> Result<Value, String> {
         if self.is_lost() {
             return Err("the memory backend went".into());
         }
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
-        let runs = merge_ranges(self.ram.private_runs(), given_back);
+        let runs = self.modified_runs();
         let file = private_file()?;
         let host = self.ram.host().as_ptr();
         let page = cladefs::pages::page_size();
@@ -231,7 +243,129 @@ impl BackendMemory {
             return Err(format!("the memory backend's persist failed: {result}"));
         }
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
+        // All private pages were persisted and remapped shared; reset diff baseline.
+        self.diffs.digests.clear();
         Ok(result)
+    }
+
+    /// Records the current private/ballooned page digests after a `Full` file snapshot so later
+    /// `Diff` snapshots contain only pages modified afterwards.
+    ///
+    /// # Safety
+    ///
+    /// The microVM is paused and its devices held; `base` is this backend's RAM.
+    pub(crate) unsafe fn snapshotted(&mut self, base: NonNull<u8>) {
+        let runs = self.modified_runs();
+        // SAFETY: As the caller promises.
+        let (_, digests) = unsafe { self.diffs.dirty(&runs, base) };
+        self.diffs.digests = digests;
+    }
+
+    /// Writes what the guest wrote since the last snapshot to a sparse file at `path` of the
+    /// memory's size, at its offsets, as Firecracker's `Diff` snapshot writes it.
+    ///
+    /// # Safety
+    ///
+    /// The microVM is paused and its devices held; `base` is this backend's RAM.
+    pub(crate) unsafe fn write_diff(
+        &mut self,
+        base: NonNull<u8>,
+        path: &Path,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::FileExt as _;
+        let runs = self.modified_runs();
+        // SAFETY: As the caller promises.
+        let (dirty, digests) = unsafe { self.diffs.dirty(&runs, base) };
+        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
+        let file = File::create(path).map_err(io)?;
+        let size = self.ram.size() as u64;
+        file.set_len(size).map_err(io)?;
+        let mut written = 0;
+        for run in dirty {
+            // SAFETY: Within the RAM, which the paused microVM doesn't change.
+            let bytes = unsafe {
+                std::slice::from_raw_parts(
+                    base.as_ptr().add(run.start as usize),
+                    (run.end - run.start) as usize,
+                )
+            };
+            file.write_all_at(bytes, run.start).map_err(io)?;
+            punch_hole(&file, written, run.start - written).map_err(io)?;
+            written = run.end;
+        }
+        punch_hole(&file, written, size - written).map_err(io)?;
+        file.sync_all().map_err(io)?;
+        self.diffs.digests = digests;
+        Ok(())
+    }
+}
+
+/// Makes the `len` bytes at `offset` of `file` a hole (`F_PUNCHHOLE`) so APFS does not report
+/// gaps between written diff runs as allocated zero pages via `SEEK_DATA`.
+fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd as _;
+    if len == 0 {
+        return Ok(());
+    }
+    let hole = libc::fpunchhole_t {
+        fp_flags: 0,
+        reserved: 0,
+        fp_offset: offset as libc::off_t,
+        fp_length: len as libc::off_t,
+    };
+    // SAFETY: A plain system call on an open descriptor, with a struct of its own.
+    match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &hole) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// Per-host-page digests of modified RAM as of the last snapshot, used to compute `Diff` runs on
+/// Hypervisor.framework.
+#[derive(Default)]
+struct Diffs {
+    digests: HashMap<u64, [u8; 16]>,
+}
+
+impl Diffs {
+    /// Returns the page runs whose contents changed since (or were not modified at) the last
+    /// snapshot, together with the updated digest table to commit once the snapshot is durable.
+    ///
+    /// Also re-checks any page present in `self.digests` that disappeared from `runs` (for
+    /// example an initially-zero anonymous page that was dirtied, snapshotted, then replaced with
+    /// a fresh zero mapping by the balloon), so the next diff records the cleared zero page
+    /// instead of inheriting stale bytes from an earlier diff (hotbed review 259 finding 1413).
+    ///
+    /// # Safety
+    ///
+    /// `base` is the RAM's host mapping, which nothing mutates meanwhile.
+    unsafe fn dirty(
+        &self,
+        runs: &[Range<u64>],
+        base: NonNull<u8>,
+    ) -> (Vec<Range<u64>>, HashMap<u64, [u8; 16]>) {
+        let page = cladefs::pages::page_size();
+        let prev_pages: Vec<Range<u64>> = self.digests.keys().map(|&at| at..at + page).collect();
+        let scan = merge_ranges(runs.to_vec(), prev_pages);
+        let mut digests = HashMap::with_capacity(self.digests.len());
+        let mut dirty: Vec<Range<u64>> = Vec::new();
+        for run in scan {
+            for at in (run.start..run.end).step_by(page as usize) {
+                // SAFETY: A whole host page within the RAM, as the caller promises.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(base.as_ptr().add(at as usize), page as usize)
+                };
+                let digest: [u8; 16] = Sha256::digest(bytes)[..16].try_into().expect("16 bytes");
+                if self.digests.get(&at) != Some(&digest) {
+                    match dirty.last_mut() {
+                        Some(last) if last.end == at => last.end += page,
+                        _ => dirty.push(at..at + page),
+                    }
+                }
+                digests.insert(at, digest);
+            }
+        }
+        (dirty, digests)
     }
 }
 
@@ -436,5 +570,99 @@ mod tests {
             res.is_err(),
             "apply mapped a {page}-byte Entry::File over a 0-byte file without error: {res:?}"
         );
+    }
+
+    /// If `BackendMemory::write_diff` fails after computing dirty digests (e.g. creating, writing,
+    /// or syncing the diff file fails), `self.diffs.digests` must NOT be updated; otherwise
+    /// retrying `write_diff` silently drops all dirty pages from the failed attempt (board 15105).
+    #[test]
+    fn write_diff_failure_must_not_lose_dirty_pages_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let size: usize = 1 << 20;
+        let ram = GuestRam::reserve(size).unwrap();
+        let base = ram.host();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram,
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+
+        // Simulate guest writing a dirty page to guest RAM.
+        // SAFETY: Within the reserved guest RAM window; no vCPU is running.
+        unsafe { std::ptr::write_bytes(base.as_ptr(), 0x42, p) };
+
+        // First diff attempt fails (non-existent parent directory).
+        let bad_path = root.join("no-such-dir/diff1.mem");
+        assert!(
+            // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
+            unsafe { mem.write_diff(base, &bad_path) }.is_err(),
+            "first write_diff to nonexistent dir must fail"
+        );
+
+        // Retry to a valid path: must still contain the dirty page written before the failure.
+        let retry_path = root.join("diff2.mem");
+        // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
+        unsafe { mem.write_diff(base, &retry_path) }.expect("retry write_diff succeeds");
+        let bytes = std::fs::read(&retry_path).unwrap();
+        assert_eq!(
+            &bytes[..16],
+            &[0x42u8; 16],
+            "retry diff silently lost guest dirty page after failed write_diff"
+        );
+    }
+
+    /// A page initially mapped as anonymous zeros that is dirtied, captured in Diff 1, and then
+    /// replaced with fresh untouched zeros by the balloon must be emitted as an explicit zero page
+    /// in Diff 2 so layering Diff 1 + Diff 2 does not inherit stale bytes (review 259 finding 1413).
+    #[test]
+    fn write_diff_records_zero_page_after_balloon_replaces_anon_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let size: usize = 1 << 20;
+        let ram = GuestRam::reserve(size).unwrap();
+        let base = ram.host();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+
+        // Guest writes 0x42 to page 0, then takes Diff 1.
+        // SAFETY: Within the reserved guest RAM window; no vCPU is running.
+        unsafe { std::ptr::write_bytes(base.as_ptr(), 0x42, p) };
+        let diff1 = root.join("diff1.mem");
+        // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
+        unsafe { mem.write_diff(base, &diff1) }.unwrap();
+
+        // Balloon replaces page 0 with a fresh untouched zero mapping.
+        // SAFETY: No vCPU is running; `0..p` is within the reserved RAM.
+        unsafe { ram.map(0, p as u64, Backing::Zeros) }.unwrap();
+        mem.tracked.lock().unwrap().give_back(0..p as u64);
+
+        // Diff 2 must explicitly include page 0 (allocated, all zeros) rather than leaving a hole.
+        let diff2 = root.join("diff2.mem");
+        // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
+        unsafe { mem.write_diff(base, &diff2) }.unwrap();
+        let f2 = File::open(&diff2).unwrap();
+        // SAFETY: Plain `lseek(SEEK_DATA)` on an open file descriptor owned by `f2`.
+        let first_data =
+            unsafe { libc::lseek(std::os::fd::AsRawFd::as_raw_fd(&f2), 0, libc::SEEK_DATA) };
+        assert_eq!(first_data, 0, "diff2 left a hole at page 0 after balloon cleared anon page");
+        let mut page0 = vec![0xffu8; p];
+        std::os::unix::fs::FileExt::read_exact_at(&f2, &mut page0, 0).unwrap();
+        assert!(page0.iter().all(|&b| b == 0), "diff2 page 0 must be explicit zeros");
     }
 }

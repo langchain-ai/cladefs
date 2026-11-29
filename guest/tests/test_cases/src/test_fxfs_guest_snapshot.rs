@@ -228,12 +228,14 @@ fn pieces_stored() -> Vec<u8> {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, setup_rootfs};
+    use crate::common::{
+        cladefs_guest_should_run, memory_socket, serve_forked_memory, setup_rootfs,
+    };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::Context;
     use cladefs::cladefsd::control::proto::{
-        GetStatsRequest, GrantRequest, ListCellsRequest, ListVersionsRequest, ResizeCellRequest,
+        GrantRequest, ListCellsRequest, ListVersionsRequest, ResizeCellRequest,
         ShrinkMemoryRequest, StatCellRequest,
     };
     use cladefs::{Filesystem, Storage};
@@ -241,15 +243,6 @@ mod host {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-
-    /// The memory cell's version a snapshot into a memory cell made, as `PUT /snapshot/create`
-    /// answers.
-    #[derive(Clone, Copy, Debug, serde::Deserialize)]
-    struct MemoryCellSnapshot {
-        tenant: u64,
-        cell: u64,
-        version: u64,
-    }
 
     /// A short path for a vsock's socket, which Unix sockets' 107 bytes hold: the test's
     /// directory may be deep.
@@ -270,36 +263,40 @@ mod host {
         UnixListener::bind(&path).with_context(|| format!("binding {path}"))
     }
 
-    /// The bytes of host memory the private pages of the VM process `pid` hold, of its memory of
-    /// `size` bytes, a memory cell's window: its window's private memory's blocks, the one memory
-    /// object of the process so named of that size (the DAX window's is of another).
+    /// The bytes of host memory the private pages of the VM process `pid` hold (`Private_Dirty` in
+    /// `/proc/<pid>/smaps_rollup` on Linux; `ri_phys_footprint` on macOS).
     #[cfg(target_os = "linux")]
-    fn private_memory_held(pid: u32, size: u64) -> anyhow::Result<u64> {
-        use std::os::unix::fs::MetadataExt as _;
-        let mut held = Vec::new();
-        for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
-            let path = entry?.path();
-            // A descriptor closed since it was listed: not the private memory's, which stays.
-            let Ok(link) = std::fs::read_link(&path) else { continue };
-            if !link.to_string_lossy().starts_with("/memfd:cladefs-private-pages") {
-                continue;
-            }
-            let metadata = std::fs::metadata(&path)?;
-            if metadata.len() == size {
-                held.push(metadata.blocks() * 512);
-            }
-        }
-        anyhow::ensure!(held.len() == 1, "the memory's private memory: {held:?}");
-        Ok(held[0])
+    fn private_memory_held(pid: u32, _size: u64) -> anyhow::Result<u64> {
+        let rollup = crate::measure::rollup(pid)?;
+        Ok(rollup.get("Private_Dirty").copied().unwrap_or(0))
     }
 
     /// macOS's: the VM process's footprint (`ri_phys_footprint`), which holds the private pages of
-    /// its memory, restored from a memory cell: the guest's RAM's anonymous ones, the guest's
-    /// writes and the kernel's copies of the daemon's pages there (`dax::hvf::ram`, board 13994),
-    /// with the rest of what the process holds of its own.
+    /// its memory (board 15017).
     #[cfg(target_os = "macos")]
     fn private_memory_held(pid: u32, _size: u64) -> anyhow::Result<u64> {
         Ok(crate::common::usage(pid)?.ri_phys_footprint)
+    }
+
+    /// Arena-backed (untouched memfd/shmem) and private (anonymous/COW) bytes of the VM process
+    /// `pid`. Uses `Pss_Shmem` vs `Pss_Anon` rather than `Shared_*` because this test runs
+    /// restored VMs sequentially (so arena pages have mapcount 1 while only one VM maps them,
+    /// which Linux counts under `Private_Clean` even though they are untouched arena pages).
+    #[cfg(target_os = "linux")]
+    fn shared_and_private_bytes(pid: u32) -> anyhow::Result<(u64, u64)> {
+        let rollup = crate::measure::rollup(pid)?;
+        let get = |name: &str| rollup.get(name).copied().unwrap_or(0);
+        Ok((get("Pss_Shmem"), get("Pss_Anon")))
+    }
+
+    /// Shared and private resident bytes of the VM process `pid` on macOS.
+    #[cfg(target_os = "macos")]
+    fn shared_and_private_bytes(pid: u32) -> anyhow::Result<(u64, u64)> {
+        let usage = crate::common::usage(pid)?;
+        Ok((
+            usage.ri_resident_size.saturating_sub(usage.ri_phys_footprint),
+            usage.ri_phys_footprint,
+        ))
     }
 
     /// The guest of `firecracker`, `name`, its memory of `size` bytes a memory cell's window,
@@ -483,6 +480,7 @@ mod host {
                 }
                 let mut vm = Vm::new(2, RAM_MIB as u32)?;
                 vm.guest_kernel()?;
+                vm.memory_backend(&cladefsd);
                 // A balloon inflated over a memory cell's private pages, which free page
                 // reporting would give back before it (board 8497).
                 if self.memory == Memory::Cell {
@@ -530,15 +528,7 @@ mod host {
                     )?,
                     Memory::Cell => {
                         let start = std::time::Instant::now();
-                        let version: MemoryCellSnapshot = source.request_json(
-                            "PUT",
-                            "/snapshot/create",
-                            &serde_json::json!({
-                                "snapshot_type": "Full",
-                                "snapshot_path": snapshot,
-                                "memory_cell": {},
-                            }),
-                        )?;
+                        let version = source.persist_memory(&snapshot)?;
                         eprintln!("memory: a version of its memory cell in {:?}", start.elapsed());
                         memory_version = Some(version);
                     }
@@ -622,26 +612,13 @@ mod host {
                     gives_back = Some(listen_on(&uds, BALLOON_PORT)?);
                 }
                 let firecracker = Firecracker::spawn(dir, name, &Vm::api_socket(name), None, &[])?;
-                let mut load = serde_json::json!({
+                let load = serde_json::json!({
                     "snapshot_path": snapshot,
                     "mem_backend": { "backend_type": "File", "backend_path": memory },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds },
                     "cladefs_overrides": overrides,
                 });
-                if self.memory == Memory::Cell {
-                    load["mem_backend"] = serde_json::json!({
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    });
-                    let version = memory_version.context("the memory cell made no version")?;
-                    load["memory_cell"] = serde_json::json!({
-                        "tenant": version.tenant,
-                        "cell": version.cell,
-                        "version": version.version,
-                        "cladefsd_socket": cladefsd,
-                    });
-                }
                 loads.push(load);
                 // Each connection the guest makes, as one reset by the restore is made again.
                 std::thread::spawn(move || -> std::io::Result<()> {
@@ -655,8 +632,10 @@ mod host {
             // From a memory cell, one after the other, each run to its end: the second takes
             // almost none of the daemon's memory the first did not, the daemon's pages of the
             // snapshot's memory shared, the second's memory the first's but what each wrote
-            // (TASK-456.3). What the daemon holds, a shrink to no less than it says (`u64::MAX`).
+            // (TASK-456.3, board 14631). What the daemon holds, a shrink to no less than it says
+            // (`u64::MAX`).
             if self.memory == Memory::Cell {
+                let version = memory_version.context("the memory cell made no version")?;
                 let control = crate::common::control(&cladefsd)?;
                 let held = || {
                     control
@@ -671,39 +650,36 @@ mod host {
                         .map(|response| response.bytes)
                 };
                 let mut grew = Vec::new();
-                for ((mut firecracker, load), name) in
-                    restored.into_iter().zip(&loads).zip(self.restores(phase))
+                for ((mut firecracker, mut load), name) in
+                    restored.into_iter().zip(loads).zip(self.restores(phase))
                 {
                     let before = held()?;
-                    // The windows' pages and private pages while the VM runs, at most: of its
-                    // memory's window, and its disk's, a few.
+                    let mem_socket = memory_socket(name);
+                    let _fork = serve_forked_memory(&cladefsd, version, &mem_socket)?;
+                    load["mem_backend"] = serde_json::json!({
+                        "backend_type": "Mappings",
+                        "backend_path": mem_socket,
+                    });
+                    let pid = firecracker.pid();
                     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
                     let sampling = {
-                        let (stop, cladefsd) = (stop.clone(), cladefsd.clone());
-                        std::thread::spawn(move || -> anyhow::Result<(u64, u64)> {
-                            let control = crate::common::control(&cladefsd)?;
-                            let mut most = (0, 0);
+                        let stop = stop.clone();
+                        std::thread::spawn(move || -> (u64, u64) {
+                            let mut peak = (0u64, 0u64);
                             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                                let gauges = control
-                                    .call(async |client| {
-                                        client
-                                            .get_stats(GetStatsRequest {
-                                                wait_ms: 1,
-                                                ..Default::default()
-                                            })
-                                            .await
-                                    })?
-                                    .gauges;
-                                let gauge = |name: &str| gauges.get(name).copied().unwrap_or(0);
-                                most.0 = most.0.max(gauge("window_pages"));
-                                most.1 = most.1.max(gauge("window_private_pages"));
+                                if let Ok((shared, private)) = shared_and_private_bytes(pid)
+                                    && shared.saturating_add(private)
+                                        > peak.0.saturating_add(peak.1)
+                                {
+                                    peak = (shared, private);
+                                }
                                 std::thread::sleep(std::time::Duration::from_millis(20));
                             }
-                            Ok(most)
+                            peak
                         })
                     };
                     let start = std::time::Instant::now();
-                    firecracker.request("PUT", "/snapshot/load", load)?;
+                    firecracker.request("PUT", "/snapshot/load", &load)?;
                     eprintln!("{name}: restored in {:?}", start.elapsed());
                     if *name == GIVES_BACK {
                         let listener = gives_back.as_ref().context("no balloon port")?;
@@ -716,20 +692,31 @@ mod host {
                     }
                     let (status, console) = firecracker.wait()?;
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let (pages, private) = sampling.join().expect("the sampling")?;
+                    let (shared, private) = sampling.join().expect("the sampling");
                     eprintln!(
-                        "{name}: its windows mapped {pages} pages at most, {private} private"
+                        "{name}: at peak resident mapped {shared} bytes shared, {private} bytes \
+                         private"
                     );
-                    // The first restore's window shares more than half of what it maps: its
-                    // private pages are its guest's writes, a third or so of its pages, the
-                    // case's files read into its page cache among them. Its loads, of pages its
-                    // window installs ahead, take none: with no pages installed ahead, x86 KVM's
-                    // asynchronous page fault worker made nine in ten private (TASK-456.3,
-                    // docs/research/kvm-async-pf-and-shared-guest-memory.md).
-                    anyhow::ensure!(
-                        *name != "a" || private * 2 < pages,
-                        "{name}: {private} of {pages} pages private: its memory isn't shared"
-                    );
+                    // On Linux (4 KiB pages), at peak resident memory the first restore shares
+                    // more than half of what it maps (catches KVM async-pf making ~90% private).
+                    // On macOS (16 KiB pages, where `ri_phys_footprint` includes VMM heap/stacks),
+                    // verify both substantial shared residency and bounded private residency at
+                    // that same sample (exact buffer sharing is checked by
+                    // `fxfs-guest-memory-backend`).
+                    if *name == "a" {
+                        #[cfg(target_os = "linux")]
+                        anyhow::ensure!(
+                            shared >= 16 << 20 && private < shared,
+                            "{name}: {private} bytes private vs {shared} bytes shared: its memory \
+                             isn't shared"
+                        );
+                        #[cfg(target_os = "macos")]
+                        anyhow::ensure!(
+                            shared >= 16 << 20 && private < shared.saturating_mul(2),
+                            "{name}: {shared} bytes shared vs {private} bytes private: its memory \
+                             isn't shared"
+                        );
+                    }
                     crate::vm::split_console(std::fs::File::open(&console)?)?;
                     anyhow::ensure!(status.success(), "a restored VM exited {status}");
                     let after = held()?;

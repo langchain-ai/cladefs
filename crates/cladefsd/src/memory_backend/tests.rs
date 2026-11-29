@@ -856,6 +856,177 @@ fn failed_eager_persist_does_not_leak_staged_writes() {
     assert!(b.read(0, size) == expected, "failed persist leaked writes into later snapshot");
 }
 
+/// `apply_diff_files` overlays sparse diff files onto a forked memory cell before serving: later
+/// diffs overwrite earlier ones, zero pages become holes, unallocated diff holes keep base bytes,
+/// and wrong-sized diffs are refused before mutating the cell (board 14631).
+#[test]
+fn apply_diff_files_overlays_sparse_diffs_before_serving() {
+    use std::os::unix::fs::FileExt as _;
+    let ps = page_size();
+    const PAGES: u64 = 8;
+    let size = PAGES * ps;
+    let mut base = Vec::with_capacity(size as usize);
+    for page in 0..PAGES {
+        base.extend(pattern(page as u8 + 1, ps as usize));
+    }
+    let versions = Versions::of(&base, 6..7);
+    base[(6 * ps) as usize..(7 * ps) as usize].fill(0);
+
+    let dir = tempfile::tempdir().unwrap();
+    let diff1 = dir.path().join("diff1.mem");
+    let diff2 = dir.path().join("diff2.mem");
+    let bad = dir.path().join("bad.mem");
+
+    // diff1 writes pages 1 (0xaa), 2 (0xbb), and 6 (0xcc, over a base hole).
+    {
+        let f = File::create(&diff1).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(&pattern(0xaa, ps as usize), ps).unwrap();
+        f.write_all_at(&pattern(0xbb, ps as usize), 2 * ps).unwrap();
+        f.write_all_at(&pattern(0xcc, ps as usize), 6 * ps).unwrap();
+    }
+    // diff2 overwrites page 2 with 0xdd and zeroes page 3 (must become a hole).
+    {
+        let f = File::create(&diff2).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(&pattern(0xdd, ps as usize), 2 * ps).unwrap();
+        f.write_all_at(&vec![0u8; ps as usize], 3 * ps).unwrap();
+    }
+    {
+        let f = File::create(&bad).unwrap();
+        f.set_len(size / 2).unwrap();
+    }
+
+    let fork = versions.dir.path().join("diffs");
+    MemoryCell::open_forked(&versions.socket, &fork, versions.version, size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let tenant = default_tenant().unwrap();
+    let arena = tenant.memory_arena().clone();
+    let embedded = tenant
+        .daemon()
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(tenant.daemon(), &fork, arena))
+        .unwrap();
+    // Refused before mutating when any diff file has a mismatched size or is a FIFO (non-blocking).
+    assert_eq!(
+        super::open_diff_files(&embedded, &[diff1.clone(), bad]).unwrap_err(),
+        cladefs_core::Errno::EINVAL
+    );
+    let fifo = dir.path().join("diff.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: Valid NUL-terminated path in a temporary test directory.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        super::open_diff_files(&embedded, &[fifo]).unwrap_err(),
+        cladefs_core::Errno::EINVAL,
+        "FIFO diff path must be rejected immediately without blocking"
+    );
+    let diffs = super::open_diff_files(&embedded, &[diff1, diff2]).unwrap();
+    assert!(diffs.is_some());
+
+    let socket = versions.dir.path().join("diffs.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let listening = super::Listening { listener, socket: socket.clone() };
+    let serving =
+        super::serve_with_diffs(listening, tenant, embedded, super::Limits::default(), diffs);
+    let vmm = std::sync::Arc::new(FakeVmm::start(&socket, size));
+    let _maps = vmm.serve_maps();
+
+    let mut expected = base;
+    expected[ps as usize..(2 * ps) as usize].copy_from_slice(&pattern(0xaa, ps as usize));
+    expected[(2 * ps) as usize..(3 * ps) as usize].copy_from_slice(&pattern(0xdd, ps as usize));
+    expected[(3 * ps) as usize..(4 * ps) as usize].fill(0);
+    expected[(6 * ps) as usize..(7 * ps) as usize].copy_from_slice(&pattern(0xcc, ps as usize));
+    assert!(vmm.read(0, size) == expected, "diff overlay bytes mismatch");
+    // Page 3 was explicitly zeroed by diff2, so it maps anonymous zeros (not arena file).
+    assert_eq!(mapped_from(vmm.addr(3 * ps)).0, "00:00 0", "zeroed diff page isn't a hole");
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm);
+    assert_eq!(serving.join().unwrap(), Ok(()));
+
+    // A RAM-sized diff onto an image with trailing pmem window + record bytes (image_size > ram_len)
+    // must NOT write anything before handshake validation; a mismatched handshake leaves the cell
+    // completely untouched, and a matching handshake overlays RAM while preserving trailing bytes
+    // (hotbed review 259 finding 1411).
+    let ram_len = 4 * ps;
+    let ram_diff = dir.path().join("ram-only.mem");
+    {
+        let f = File::create(&ram_diff).unwrap();
+        f.set_len(ram_len).unwrap();
+        f.write_all_at(&pattern(0xee, ps as usize), ps).unwrap();
+    }
+    let win_fork = versions.dir.path().join("diffs-win");
+    MemoryCell::open_forked(&versions.socket, &win_fork, versions.version, size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let tenant2 = default_tenant().unwrap();
+    let embedded2 = tenant2
+        .daemon()
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(
+            tenant2.daemon(),
+            &win_fork,
+            tenant2.memory_arena().clone(),
+        ))
+        .unwrap();
+    let diffs2 = super::open_diff_files(&embedded2, &[ram_diff.clone()]).unwrap();
+    assert!(diffs2.is_some());
+    // Handshake with wrong RAM length (`size` instead of `ram_len`) must be refused BEFORE writing.
+    let bad_sock = versions.dir.path().join("diffs-bad-ram.sock");
+    let bad_listener = UnixListener::bind(&bad_sock).unwrap();
+    let bad_serving = super::serve_with_diffs(
+        super::Listening { listener: bad_listener, socket: bad_sock.clone() },
+        tenant2.clone(),
+        embedded2.clone(),
+        super::Limits::default(),
+        diffs2,
+    );
+    let bad_stream = UnixStream::connect(&bad_sock).unwrap();
+    let bad_handshake = FromVmm::Handshake {
+        regions: vec![GuestRegion {
+            base_host_virt_addr: ps,
+            size: size as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        }],
+    };
+    protocol::send(&bad_stream, &bad_handshake, &[]).unwrap();
+    drop(bad_stream);
+    assert!(bad_serving.join().unwrap().is_err(), "wrong RAM len handshake must fail");
+    // Cell must remain untouched (page 1 still has base pattern(2), not 0xee).
+    let blocks2 = super::handler::open_blocks(&embedded2).unwrap();
+    let mut p1 = vec![0u8; ps as usize];
+    blocks2.read(ps, &mut p1).unwrap();
+    assert_eq!(p1, pattern(2, ps as usize), "rejected handshake must not mutate cell");
+
+    // Matching RAM-length handshake applies the diff to [0, ram_len) and preserves trailing pages.
+    let diffs3 = super::open_diff_files(&embedded2, &[ram_diff]).unwrap();
+    let ok_sock = versions.dir.path().join("diffs-ok-ram.sock");
+    let ok_listener = UnixListener::bind(&ok_sock).unwrap();
+    let ok_serving = super::serve_with_diffs(
+        super::Listening { listener: ok_listener, socket: ok_sock.clone() },
+        tenant2,
+        embedded2.clone(),
+        super::Limits::default(),
+        diffs3,
+    );
+    let vmm2 = std::sync::Arc::new(FakeVmm::start(&ok_sock, ram_len));
+    let _maps2 = vmm2.serve_maps();
+    assert_eq!(vmm2.read(ps, 2 * ps), pattern(0xee, ps as usize));
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm2);
+    assert_eq!(ok_serving.join().unwrap(), Ok(()));
+    let mut p5 = vec![0u8; ps as usize];
+    blocks2.read(5 * ps, &mut p5).unwrap();
+    assert_eq!(p5, pattern(6, ps as usize));
+}
+
 /// This process's pidfd, as a stream's server takes its VM process's (`SO_PEERPIDFD`).
 fn own_pidfd() -> std::os::fd::OwnedFd {
     // SAFETY: pidfd_open of this process, whose descriptor this process owns at once.

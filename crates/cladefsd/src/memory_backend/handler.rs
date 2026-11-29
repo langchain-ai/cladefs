@@ -99,12 +99,24 @@ pub fn serve(
     cell: Arc<EmbeddedCell>,
     limits: Limits,
 ) -> std::thread::JoinHandle<Result<(), String>> {
+    serve_with_diffs(listening, tenant, cell, limits, None)
+}
+
+/// [`serve`], overlaying `diffs` onto guest RAM inside `Vm::connect` only after the VM's
+/// handshake RAM length is verified against `diffs` (hotbed review 259 finding 1411).
+pub fn serve_with_diffs(
+    listening: Listening,
+    tenant: Arc<Tenant>,
+    cell: Arc<EmbeddedCell>,
+    limits: Limits,
+    diffs: Option<DiffOverlay>,
+) -> std::thread::JoinHandle<Result<(), String>> {
     // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory".into())
         .spawn(move || {
             let id = cell.id();
-            let connected = Vm::connect(listening, tenant, cell, limits);
+            let connected = Vm::connect(listening, tenant, cell, limits, diffs);
             let served = connected.and_then(|vm| vm.run());
             if let Err(err) = &served {
                 log::error!("cladefsd: serving the memory of cell {id}: {err}");
@@ -611,6 +623,10 @@ struct Vm {
     commit_bell: Arc<Bell>,
     /// A persist that came as a map waited for its answer: served after.
     persist_due: Option<PersistAsked>,
+    /// Faults read from `uffd` while waiting for a live `Map` answer (`UFFD_FEATURE_EVENT_REMAP`):
+    /// served as soon as the map completes.
+    #[cfg(target_os = "linux")]
+    pending_faults: std::collections::VecDeque<Fault>,
     next_id: u64,
     /// Whether the VM process went, which the reader says.
     gone: Arc<AtomicBool>,
@@ -634,6 +650,7 @@ impl Vm {
         tenant: Arc<Tenant>,
         embedded: Arc<EmbeddedCell>,
         limits: Limits,
+        diffs: Option<DiffOverlay>,
     ) -> Result<Self, String> {
         let Listening { listener, socket } = listening;
         let accepted = accept_within(&listener, limits.connect, tenant.daemon());
@@ -693,6 +710,14 @@ impl Vm {
                 "handshake guest RAM ends at {end:#x}, past the limit of {MAX_HANDSHAKE_RAM_BYTES:#x}"
             ));
         }
+        if let Some(overlay) = &diffs
+            && end != overlay.len
+        {
+            return Err(format!(
+                "handshake guest RAM ends at {end:#x}, expected {:#x} from diff_files",
+                overlay.len
+            ));
+        }
         let runtime = tenant.daemon().runtime().handle().clone();
         let cell = embedded.open_cell().clone();
         let blocks = open_blocks(&embedded)?;
@@ -704,6 +729,10 @@ impl Vm {
             blocks.flush().map_err(|err| format!("its image made {end} bytes: {err:#}"))?;
         } else if let Some(past) = ram().find(|r| r.offset + r.size as u64 > image) {
             return Err(format!("{past:?} is past its image, of {image} bytes"));
+        }
+        if let Some(overlay) = diffs {
+            apply_diff_overlay(&blocks, &overlay)
+                .map_err(|errno| format!("applying diff_files: {errno:?}"))?;
         }
         let record = match regions.iter().any(|r| r.pmem_id.is_some()) {
             true => read_record(&blocks, &regions)?,
@@ -729,6 +758,8 @@ impl Vm {
             bell: Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?),
             commit_bell: Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?),
             persist_due: None,
+            #[cfg(target_os = "linux")]
+            pending_faults: std::collections::VecDeque::new(),
             next_id: 0,
             gone: Arc::default(),
             peer,
@@ -1194,6 +1225,11 @@ impl Vm {
             if crate::drain::draining(self.tenant.daemon()) {
                 return Err("the daemon drains".into());
             }
+            #[cfg(target_os = "linux")]
+            if let Some(fault) = self.pending_faults.pop_front() {
+                self.fault(fault)?;
+                continue;
+            }
             if let Some(asked) = self.persist_due.take() {
                 self.persist(asked)?;
                 continue;
@@ -1600,19 +1636,71 @@ impl Vm {
         Ok(Ok(()))
     }
 
-    /// Waits for Firecracker's answer to map `id`.
+    /// Waits for Firecracker's answer to map `id`. On Linux, drains the userfaultfd while waiting:
+    /// an atomic `mremap` with `UFFD_FEATURE_EVENT_REMAP` blocks in Firecracker until its
+    /// `UFFD_EVENT_REMAP` is read, and any concurrent page faults are queued in `pending_faults`
+    /// up to `MAX_PENDING_FAULTS`.
     fn answered(&mut self, id: u64) -> Result<(), String> {
+        #[cfg(target_os = "linux")]
+        const MAX_PENDING_FAULTS: usize = 4096;
+
+        let deadline = std::time::Instant::now() + ANSWER;
         loop {
-            // One map at a time: the next answer is this one's.
-            match self.events.recv_timeout(ANSWER) {
+            let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return Err(format!("no answer to map {id}"));
+            };
+            match self.events.try_recv() {
                 Ok(Event::Answer(answered, result)) if answered == id => return result,
                 Ok(Event::Answer(answered, _)) => {
                     return Err(format!("an answer to map {answered}, waiting for {id}'s"));
                 }
-                // Served once this map is done.
-                Ok(Event::Persist(asked)) => self.persist_due = Some(asked),
-                Err(RecvTimeoutError::Timeout) => return Err(format!("no answer to map {id}")),
-                Err(RecvTimeoutError::Disconnected) => return Err("the VM process went".into()),
+                // Served once this map is done; a second concurrent persist is a protocol violation.
+                Ok(Event::Persist(asked)) => {
+                    if self.persist_due.is_some() {
+                        return Err("a second persist while one is already pending".into());
+                    }
+                    self.persist_due = Some(asked);
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return Err("the VM process went".into()),
+                Err(TryRecvError::Empty) => {}
+            }
+            match &self.filling {
+                #[cfg(target_os = "linux")]
+                Filling::Faults(uffd) => {
+                    let wait_ms = (left.as_millis().min(50) as i32).max(1);
+                    match uffd
+                        .next(wait_ms, Some(self.bell.fd()))
+                        .map_err(|e| format!("its faults while waiting for map {id}: {e}"))?
+                    {
+                        Next::Fault(fault) => {
+                            if self.pending_faults.len() >= MAX_PENDING_FAULTS {
+                                return Err(format!(
+                                    "too many pending faults ({MAX_PENDING_FAULTS}) while waiting for map {id}"
+                                ));
+                            }
+                            self.pending_faults.push_back(fault);
+                        }
+                        Next::Also => self.bell.answer(),
+                        Next::Nothing => {}
+                    }
+                }
+                Filling::Eager => match self.events.recv_timeout(left) {
+                    Ok(Event::Answer(answered, result)) if answered == id => return result,
+                    Ok(Event::Answer(answered, _)) => {
+                        return Err(format!("an answer to map {answered}, waiting for {id}'s"));
+                    }
+                    Ok(Event::Persist(asked)) => {
+                        if self.persist_due.is_some() {
+                            return Err("a second persist while one is already pending".into());
+                        }
+                        self.persist_due = Some(asked);
+                    }
+                    Err(RecvTimeoutError::Timeout) => return Err(format!("no answer to map {id}")),
+                    Err(RecvTimeoutError::Disconnected) => {
+                        return Err("the VM process went".into());
+                    }
+                },
             }
         }
     }
@@ -1931,7 +2019,7 @@ impl Drop for Vm {
 /// is read, so that a VM process sending what was never asked holds up its own socket, not the
 /// daemon's memory.
 fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiver<Event> {
-    let (events, passed) = mpsc::sync_channel(0);
+    let (events, passed) = mpsc::sync_channel(4);
     // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory reader".into())
@@ -1961,10 +2049,10 @@ fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiv
                         break;
                     }
                 };
-                bell.ring();
                 if events.send(event).is_err() {
                     break;
                 }
+                bell.ring();
             }
             gone.store(true, Ordering::Release);
             bell.ring();
@@ -2026,9 +2114,230 @@ fn keep_private_pages(
     Ok(kept)
 }
 
+/// Maximum number of diff files accepted in a single `ServeMemory` request.
+const MAX_DIFF_FILES: usize = 64;
+
+/// Window size for streaming `apply_diff_files` overlays: bounds both the per-window span map and
+/// `BlockDevice`'s uncommitted dirty block heap to ~16 MiB before flushing (hotbed review 254
+/// finding 1376).
+const DIFF_WINDOW: u64 = 16 << 20;
+
+/// Validated sparse memory diff files opened in `ServeMemory` and applied inside `Vm::connect`
+/// only after the VM's handshake guest RAM layout matches `len` (hotbed review 259 finding 1411).
+#[derive(Debug)]
+pub struct DiffOverlay {
+    files: Vec<std::fs::File>,
+    len: u64,
+}
+
+/// Opens and validates sparse memory diff files `diff_files` (oldest first, each matching the VM's
+/// guest RAM length, up to the memory cell's image size) without mutating `embedded` (board 14631,
+/// hotbed review 259 finding 1411).
+///
+/// Opens files with `O_NONBLOCK` before verifying `is_file()` so a FIFO never blocks `ServeMemory`,
+/// and probes `SEEK_DATA` upfront so a filesystem rejecting sparse seeks fails with `ENOTSUP`.
+pub fn open_diff_files(
+    embedded: &Arc<EmbeddedCell>,
+    diff_files: &[std::path::PathBuf],
+) -> Result<Option<DiffOverlay>, Errno> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    if diff_files.is_empty() {
+        return Ok(None);
+    }
+    if diff_files.len() > MAX_DIFF_FILES {
+        log::warn!("cladefsd: {} diff_files exceeds limit {MAX_DIFF_FILES}", diff_files.len());
+        return Err(Errno::EINVAL);
+    }
+    let blocks = open_blocks(embedded).map_err(|err| {
+        log::error!("cladefsd: opening memory cell for diff_files: {err}");
+        Errno::EIO
+    })?;
+    let ps = page_size();
+    let image_size = blocks.size().map_err(|err| {
+        log::error!("cladefsd: sizing memory cell for diff_files: {err:#}");
+        Errno::EIO
+    })?;
+    if image_size == 0 || !image_size.is_multiple_of(ps) {
+        log::warn!("cladefsd: diff_files on memory image of {image_size} bytes");
+        return Err(Errno::EINVAL);
+    }
+    // Validate every diff file up front before writing anything to the cell.
+    let mut files = Vec::with_capacity(diff_files.len());
+    let mut diff_len: Option<u64> = None;
+    for path in diff_files {
+        // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO (hotbed review 254
+        // finding 1377).
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+            .map_err(|err| {
+                log::warn!("cladefsd: opening diff file {}: {err}", path.display());
+                err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
+            })?;
+        let meta = file
+            .metadata()
+            .map_err(|err| err.raw_os_error().map_or(Errno::EIO, Errno::from_raw))?;
+        let len = meta.len();
+        if !meta.is_file() || len == 0 || !len.is_multiple_of(ps) || len > image_size {
+            log::warn!(
+                "cladefsd: diff file {} is {len} bytes (file={}), image is {image_size}",
+                path.display(),
+                meta.is_file()
+            );
+            return Err(Errno::EINVAL);
+        }
+        if let Some(prev) = diff_len
+            && prev != len
+        {
+            log::warn!(
+                "cladefsd: diff file {} is {len} bytes, expected {prev} like earlier diffs",
+                path.display()
+            );
+            return Err(Errno::EINVAL);
+        }
+        diff_len = Some(len);
+        // Probe `SEEK_DATA` upfront so a filesystem without sparse seek support fails before we
+        // mutate the cell (hotbed review 254 finding 1375).
+        match sparse_seek(&file, 0, libc::SEEK_DATA) {
+            Ok(_) => {}
+            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {}
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                log::warn!(
+                    "cladefsd: diff file {} filesystem does not support SEEK_DATA: {err}",
+                    path.display()
+                );
+                return Err(Errno::ENOTSUP);
+            }
+            Err(err) => {
+                log::warn!("cladefsd: probing SEEK_DATA on {}: {err}", path.display());
+                return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+            }
+        }
+        files.push(file);
+    }
+    Ok(Some(DiffOverlay { files, len: diff_len.expect("non-empty diff_files") }))
+}
+
+/// Overlays a validated [`DiffOverlay`] onto `[0, overlay.len)` of `blocks` in bounded
+/// `DIFF_WINDOW` slices after handshake RAM-length validation.
+fn apply_diff_overlay(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(), Errno> {
+    use std::os::unix::fs::FileExt as _;
+    let ps = page_size();
+    let diff_len = overlay.len;
+    // Stream in `DIFF_WINDOW` slices so both `spans` and `BlockDevice`'s uncommitted dirty map
+    // stay bounded regardless of guest RAM size (hotbed review 254 finding 1376).
+    let mut buf = vec![0u8; PERSIST_CHUNK];
+    let mut win_start = 0u64;
+    while win_start < diff_len {
+        let win_end = win_start.saturating_add(DIFF_WINDOW).min(diff_len);
+        let mut spans: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
+        for (idx, file) in overlay.files.iter().enumerate() {
+            for range in sparse_data_ranges_in(file, win_start, win_end)? {
+                let start = ((range.start / ps) * ps).max(win_start);
+                let end = range.end.next_multiple_of(ps).min(win_end);
+                if start >= end {
+                    continue;
+                }
+                cut_span(&mut spans, start, end);
+                spans.insert(start, (end - start, idx));
+            }
+        }
+        if !spans.is_empty() {
+            for (start, (len, idx)) in spans {
+                let file = &overlay.files[idx];
+                let mut at = start;
+                let end = start + len;
+                while at < end {
+                    let chunk = &mut buf[..(end - at).min(PERSIST_CHUNK as u64) as usize];
+                    file.read_exact_at(chunk, at).map_err(|err| {
+                        log::error!("cladefsd: reading diff file at {at:#x}: {err}");
+                        err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)
+                    })?;
+                    write_pages(blocks, at, chunk, ps).map_err(|err| {
+                        log::error!("cladefsd: writing diff pages at {at:#x}: {err}");
+                        Errno::EIO
+                    })?;
+                    at += chunk.len() as u64;
+                }
+            }
+            blocks.flush().map_err(|err| {
+                log::error!("cladefsd: flushing diff_files window at {win_start:#x}: {err:#}");
+                Errno::EIO
+            })?;
+        }
+        win_start = win_end;
+    }
+    Ok(())
+}
+
+fn sparse_seek(file: &std::fs::File, at: u64, whence: libc::c_int) -> std::io::Result<u64> {
+    let offset =
+        libc::off_t::try_from(at).map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
+    // SAFETY: Plain `lseek` on an open file descriptor owned by `file`.
+    match unsafe { libc::lseek(file.as_raw_fd(), offset, whence) } {
+        -1 => Err(std::io::Error::last_os_error()),
+        found => Ok(found as u64),
+    }
+}
+
+/// Allocated data ranges of `file` intersecting `[start, end)`, using `SEEK_DATA`/`SEEK_HOLE`
+/// without falling back to `start..end` on `EINVAL`/`EOPNOTSUPP`.
+fn sparse_data_ranges_in(
+    file: &std::fs::File,
+    start: u64,
+    end: u64,
+) -> Result<Vec<Range<u64>>, Errno> {
+    let mut ranges = Vec::new();
+    let mut at = start;
+    while at < end {
+        let data_start = match sparse_seek(file, at, libc::SEEK_DATA) {
+            Ok(pos) if pos >= end => break,
+            Ok(pos) => pos,
+            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => break,
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                return Err(Errno::ENOTSUP);
+            }
+            Err(err) => return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)),
+        };
+        let data_end = match sparse_seek(file, data_start, libc::SEEK_HOLE) {
+            Ok(pos) => pos.min(end),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                return Err(Errno::ENOTSUP);
+            }
+            Err(err) => return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw)),
+        };
+        if data_end <= data_start {
+            break;
+        }
+        ranges.push(data_start..data_end);
+        at = data_end;
+    }
+    Ok(ranges)
+}
+
+/// Removes `start..end` from `spans`, splitting any overlapping span around it.
+fn cut_span(spans: &mut BTreeMap<u64, (u64, usize)>, start: u64, end: u64) {
+    let first = spans.range(..=start).next_back().map_or(start, |(&at, _)| at);
+    let overlapping: Vec<(u64, u64, usize)> = spans
+        .range(first..end)
+        .filter(|&(&at, &(len, _))| at + len > start)
+        .map(|(&at, &(len, idx))| (at, len, idx))
+        .collect();
+    for (at, len, idx) in overlapping {
+        spans.remove(&at);
+        if at < start {
+            spans.insert(at, (start - at, idx));
+        }
+        if at + len > end {
+            spans.insert(end, (at + len - end, idx));
+        }
+    }
+}
+
 /// Opens a fresh [`BlockDevice`] view over `embedded`'s cell, discarding any uncommitted writes
 /// from an earlier handle.
-fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
+pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
     let device =
         embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
     BlockDevice::open(storage_device::DeviceHolder::new(device), block_device::Options::default())

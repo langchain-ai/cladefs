@@ -10,7 +10,7 @@ license.workspace = true
 publish = false
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
-# cladefs's memory cells (`cladefs::memory_cell`), a restored microVM's memory (board 13994).
+# cladefs's memory backend protocol (`cladefs::memory_backend`) and page size (board 15017).
 cladefs = { path = "../cladefs" }
 libc.workspace = true
 libmachine.workspace = true

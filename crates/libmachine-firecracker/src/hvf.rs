@@ -17,7 +17,6 @@ use libmachine::{
 use serde_json::{Value, json};
 
 use crate::backend::BackendMemory;
-use crate::memory::CellMemory;
 
 /// Firecracker's exit code once its extent daemon goes (`FcExitCode::CladefsdLost`).
 const CLADEFSD_LOST: i32 = 158;
@@ -160,13 +159,9 @@ struct Create {
 enum MemoryTo {
     /// All of it, as Firecracker's memory file holds it (libmachine's RAM file of its own).
     File(PathBuf),
-    /// What the guest wrote since the last snapshot, a memory cell's window's, at its offsets in
-    /// a sparse file of the memory's size, as Firecracker's `Diff` snapshot writes it.
+    /// What the guest wrote since the last snapshot, at its offsets in a sparse file of the
+    /// memory's size, as Firecracker's `Diff` snapshot writes it.
     Diff(PathBuf),
-    /// cladefs's `memory_cell` (TASK-456.4): into a memory cell, its window's own if the microVM
-    /// was restored from one, else a new one at `path_on_host` of the daemon at
-    /// `cladefsd_socket`.
-    Cell { path_on_host: Option<PathBuf>, cladefsd_socket: Option<PathBuf>, ephemeral: bool },
     /// Persisted by its memory backend (`Mappings`, board 15017), as no memory file is named.
     Backend,
 }
@@ -186,9 +181,6 @@ struct Load {
 enum MemoryFrom {
     /// A memory file, mapped privately.
     File(PathBuf),
-    /// cladefs's `Cell` memory backend (TASK-456.3): a memory cell, at the backend's path, the
-    /// guest's RAM its window.
-    Cell(crate::memory::LoadCell),
     /// cladefsd's memory backend listening at the path (`Mappings`, board 15017).
     Backend(PathBuf),
 }
@@ -238,14 +230,12 @@ struct Kept {
 }
 
 /// The VMM's microVM: its machine, and what serves it. The machine goes first, its VM with it,
-/// then its memory's cell, if any, whose window lets go of the RAM.
+/// then its memory backend, if any.
 struct Vmm {
     machine: Machine,
     kept: Kept,
     _vsock: Option<Server>,
     paused: bool,
-    /// Its memory as a memory cell's window, if it was restored from one.
-    memory: Option<CellMemory>,
     /// Its memory as cladefsd's memory backend serves it, if it does (board 15017).
     backend: Option<BackendMemory>,
     /// Whether its extent store devices' cells are let go of: it stays paused until they are
@@ -299,22 +289,20 @@ impl Vmm {
         }
         .map_err(|e| ending("booting", e))?;
         let kept = Kept { vsock: plan.vsock, cladefsd_socket: plan.cladefsd_socket };
-        Ok(Self::serving(machine, kept, false, None, backend)?)
+        Ok(Self::serving(machine, kept, false, backend)?)
     }
 
     /// The microVM around `machine`: its console on standard output (a file, as the tests give
-    /// it), its vsock served, paused if `paused`, its memory `memory`'s window if given, or what
-    /// `backend` serves.
+    /// it), its vsock served, paused if `paused`, its memory served by `backend` if given.
     fn serving(
         mut machine: Machine,
         kept: Kept,
         paused: bool,
-        memory: Option<CellMemory>,
         backend: Option<BackendMemory>,
     ) -> Result<Self, String> {
         machine.set_console(std::io::stdout());
         let vsock = kept.vsock.as_deref().map(|path| serve_vsock(&machine, path)).transpose()?;
-        Ok(Self { machine, kept, _vsock: vsock, paused, memory, backend, released: false })
+        Ok(Self { machine, kept, _vsock: vsock, paused, backend, released: false })
     }
 
     /// Waits for the API's `PUT /snapshot/load`, refusing every other request meanwhile, and
@@ -349,9 +337,7 @@ impl Vmm {
     fn load(load: Load, interrupt: &Interrupt) -> Result<Self, Ending> {
         let snapshot = match &load.memory {
             MemoryFrom::File(memory) => Snapshot::open_split(&load.snapshot, memory),
-            MemoryFrom::Cell(_) | MemoryFrom::Backend(_) => {
-                Snapshot::open_without_ram(&load.snapshot)
-            }
+            MemoryFrom::Backend(_) => Snapshot::open_without_ram(&load.snapshot),
         }
         .map_err(|e| format!("opening the snapshot: {e}"))?;
         let mut kept: Kept = serde_json::from_slice(snapshot.caller_data()).map_err(|e| {
@@ -382,26 +368,18 @@ impl Vmm {
         if let Some(vsock) = load.vsock {
             kept.vsock = Some(vsock);
         }
-        let (machine, memory, backend) = match load.memory {
-            MemoryFrom::File(_) => (Machine::restore(&snapshot, config), None, None),
-            MemoryFrom::Cell(cell) => {
-                let memory = CellMemory::open(&cell, config.mem_size)?;
-                let machine = Machine::restore_onto(&snapshot, config, memory.ram().clone());
-                (machine, Some(memory), None)
-            }
+        let (machine, backend) = match load.memory {
+            MemoryFrom::File(_) => (Machine::restore(&snapshot, config), None),
             MemoryFrom::Backend(path) => {
                 let wake = interrupt.clone();
                 let backend =
                     BackendMemory::connect(&path, config.mem_size, move || wake.interrupt())?;
                 let machine = Machine::restore_onto(&snapshot, config, backend.ram().clone());
-                (machine, None, Some(backend))
+                (machine, Some(backend))
             }
         };
         let machine = machine.map_err(|e| ending("loading the snapshot", e))?;
-        if let Some(memory) = &memory {
-            memory.take_given_back();
-        }
-        Ok(Self::serving(machine, kept, !load.resume, memory, backend)?)
+        Ok(Self::serving(machine, kept, !load.resume, backend)?)
     }
 
     fn backend_lost(&self) -> bool {
@@ -525,76 +503,42 @@ impl Vmm {
     /// version.
     fn create(&mut self, create: Create) -> Answer {
         // What the memory asks is checked before anything is written.
-        match (&create.memory, &self.memory) {
+        match (&create.memory, &self.backend) {
             (MemoryTo::Diff(_), None) => {
                 return Err(format!(
-                    "Diff snapshots are of a microVM restored from a memory cell: \
-                     {MEMORY_CELL_ONLY}"
+                    "Diff snapshots require a Mappings memory backend: {MEMORY_BACKEND_ONLY}"
                 ));
             }
-            (MemoryTo::Cell { path_on_host: None, cladefsd_socket: None, .. }, Some(_)) => {}
-            (MemoryTo::Cell { .. }, Some(_)) => {
-                return Err("a microVM restored from a memory cell snapshots into its own forked \
-                            cell: omit path_on_host and cladefsd_socket"
-                    .into());
+            (MemoryTo::Backend, None) => {
+                return Err(
+                    "a snapshot of a microVM with no memory backend must name mem_file_path".into(),
+                );
             }
-            (MemoryTo::Cell { path_on_host: Some(_), cladefsd_socket: Some(_), .. }, None) => {}
-            (MemoryTo::Cell { .. }, None) => {
-                return Err("snapshotting a microVM not restored from a memory cell into one \
-                            takes both path_on_host and cladefsd_socket"
-                    .into());
-            }
-            (MemoryTo::File(_) | MemoryTo::Diff(_), _) => {}
-            (MemoryTo::Backend, _) if self.backend.is_none() => {
-                return Err("a snapshot of a microVM with no memory backend names mem_file_path \
-                            or memory_cell"
-                    .into());
-            }
-            (MemoryTo::Backend, _) => {}
+            (MemoryTo::File(_) | MemoryTo::Diff(_) | MemoryTo::Backend, _) => {}
         }
         let ram = match &create.memory {
             MemoryTo::File(path) => SnapshotRam::File(path),
-            MemoryTo::Diff(_) | MemoryTo::Cell { .. } | MemoryTo::Backend => SnapshotRam::Kept,
+            MemoryTo::Diff(_) | MemoryTo::Backend => SnapshotRam::Kept,
         };
         let kept = serde_json::to_vec(&self.kept).map_err(|e| e.to_string())?;
         let options =
             SnapshotOptions { ram, for_migration: create.for_migration, caller_data: &kept };
-        let memory = &mut self.memory;
-        let backend = &self.backend;
+        let backend = &mut self.backend;
         // The memory as of the state's moment, the devices held meanwhile: none writes it.
-        let made = self.machine.snapshot_with_ram(&create.snapshot, &options, |base, size| {
-            if let MemoryTo::Backend = create.memory {
-                let backend = backend.as_ref().expect("checked above");
-                return backend.persist().map(Some);
-            }
-            // SAFETY (each below): The microVM is paused and its devices held; `base` is its RAM,
-            // `size` bytes, its memory cell's window if it has one.
-            match (&create.memory, memory) {
-                // The next diff is of what the guest writes from now.
-                (MemoryTo::File(_), Some(memory)) => {
-                    unsafe { memory.snapshotted(base) }.map(|()| None)
+        let made = self.machine.snapshot_with_ram(&create.snapshot, &options, |base, _size| {
+            match (&create.memory, backend) {
+                (MemoryTo::Backend, Some(backend)) => backend.persist().map(Some),
+                (MemoryTo::File(_), Some(backend)) => {
+                    // SAFETY: The microVM is paused and its devices held; `base` is its RAM.
+                    unsafe { backend.snapshotted(base) };
+                    Ok(None)
                 }
                 (MemoryTo::File(_), None) => Ok(None),
-                (MemoryTo::Diff(path), Some(memory)) => {
-                    unsafe { memory.write_diff(base, path) }.map(|()| None)
+                (MemoryTo::Diff(path), Some(backend)) => {
+                    // SAFETY: The microVM is paused and its devices held; `base` is its RAM.
+                    unsafe { backend.write_diff(base, path) }.map(|()| None)
                 }
-                (MemoryTo::Cell { ephemeral, .. }, Some(memory)) => {
-                    unsafe { memory.snapshot(base, *ephemeral) }.map(Some)
-                }
-                (
-                    MemoryTo::Cell {
-                        path_on_host: Some(path),
-                        cladefsd_socket: Some(socket),
-                        ephemeral,
-                    },
-                    None,
-                ) => unsafe {
-                    crate::memory::snapshot_into_new(socket, path, base, size, *ephemeral)
-                }
-                .map(Some),
-                (MemoryTo::Diff(_) | MemoryTo::Cell { .. } | MemoryTo::Backend, _) => {
-                    unreachable!("checked above")
-                }
+                (MemoryTo::Diff(_) | MemoryTo::Backend, None) => unreachable!("checked above"),
             }
         });
         let made = made.map_err(|e| format!("creating the snapshot: {e}"))?;
@@ -835,26 +779,13 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                 "Diff" => true,
                 other => return Err(format!("no snapshot type {other:?}")),
             };
-            let memory = match (&body["memory_cell"], &body["mem_file_path"]) {
-                (Value::Null, Value::String(path)) if diff => MemoryTo::Diff(path.into()),
-                (Value::Null, Value::String(path)) => MemoryTo::File(path.into()),
-                (Value::Object(_), Value::Null) if diff => {
-                    return Err("a Diff snapshot goes to mem_file_path, not a memory cell".into());
-                }
-                (cell @ Value::Object(_), Value::Null) => {
-                    let path = |key| cell[key].as_str().map(PathBuf::from);
-                    MemoryTo::Cell {
-                        path_on_host: path("path_on_host"),
-                        cladefsd_socket: path("cladefsd_socket"),
-                        ephemeral: cell["ephemeral"].as_bool().unwrap_or(false),
-                    }
-                }
+            let memory = match &body["mem_file_path"] {
+                Value::String(path) if diff => MemoryTo::Diff(path.into()),
+                Value::String(path) => MemoryTo::File(path.into()),
                 // Its memory backend's to persist (`Mappings`), as Firecracker's is.
-                (Value::Null, Value::Null) if !diff => MemoryTo::Backend,
-                (Value::Null, Value::Null) => {
-                    return Err("a Diff snapshot names mem_file_path".into());
-                }
-                _ => return Err("mem_file_path and memory_cell exclude each other".into()),
+                Value::Null if !diff => MemoryTo::Backend,
+                Value::Null => return Err("a Diff snapshot names mem_file_path".into()),
+                _ => return Err("mem_file_path must be a string".into()),
             };
             Ok(Action::Create(Create {
                 snapshot: string(&body, "snapshot_path")?.into(),
@@ -867,10 +798,6 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                 (Value::Null, Value::String(path)) => MemoryFrom::File(path.into()),
                 (backend, _) => match backend["backend_type"].as_str() {
                     Some("File") => MemoryFrom::File(string(backend, "backend_path")?.into()),
-                    Some("Cell") => MemoryFrom::Cell(crate::memory::LoadCell::parse(
-                        &string(backend, "backend_path")?,
-                        &body["memory_cell"],
-                    )?),
                     Some("Mappings") => {
                         MemoryFrom::Backend(string(backend, "backend_path")?.into())
                     }
@@ -907,7 +834,7 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
 
 /// What only a microVM restored from a memory cell has: its window's private pages, which are
 /// what its guest wrote, are what a diff snapshot holds.
-const MEMORY_CELL_ONLY: &str = "a cold-booted microVM's memory tracks no writes on macOS";
+const MEMORY_BACKEND_ONLY: &str = "anonymous guest RAM tracks no writes on macOS";
 
 #[cfg(test)]
 mod tests {

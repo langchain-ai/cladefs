@@ -41,7 +41,9 @@ const GIT_AUTH_PORT: u32 = 6051;
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, setup_rootfs};
+    use crate::common::{
+        cladefs_guest_should_run, memory_socket, serve_forked_memory, setup_rootfs,
+    };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
@@ -53,13 +55,6 @@ mod host {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::{Duration, Instant};
-
-    #[derive(Debug, serde::Deserialize)]
-    struct MemoryCellSnapshot {
-        tenant: u64,
-        cell: u64,
-        version: u64,
-    }
 
     fn uds(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cladefs-park-{}-{name}.vsock", std::process::id()))
@@ -378,15 +373,7 @@ mod host {
                 )?;
             }
             let snap1 = dir.join("snap1.state");
-            let v1: MemoryCellSnapshot = boot_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap1,
-                    "memory_cell": {},
-                }),
-            )?;
+            let v1 = boot_fc.persist_memory(&snap1)?;
             ensure!(v1.cell != 0 && v1.version != 0, "unexpected v1: {v1:?}");
 
             // Host UDS connections must already be closed by Firecracker's reset_connections()
@@ -419,6 +406,8 @@ mod host {
             let _ = std::fs::remove_file(&uds_r1);
             let auth_r1 = GitAuthServer::start(&uds_r1)?;
 
+            let mem_r1 = memory_socket("r1");
+            let _r1_mem = serve_forked_memory(&cladefsd, v1, &mem_r1)?;
             let r1_fc = Firecracker::spawn(dir, "r1", &Vm::api_socket("r1"), None, &[])?;
             r1_fc.request(
                 "PUT",
@@ -426,14 +415,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap1,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    },
-                    "memory_cell": {
-                        "tenant": v1.tenant,
-                        "cell": v1.cell,
-                        "version": v1.version,
-                        "cladefsd_socket": cladefsd,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_r1,
                     },
                     "track_dirty_pages": true,
                     "resume_vm": true,
@@ -470,15 +453,7 @@ mod host {
                 }),
             )?;
             let snap2 = dir.join("snap2.state");
-            let v2: MemoryCellSnapshot = r1_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap2,
-                    "memory_cell": {},
-                }),
-            )?;
+            let v2 = r1_fc.persist_memory(&snap2)?;
             ensure!(v2.cell != v1.cell && v2.version != 0, "unexpected v2: {v2:?}");
 
             assert_stream_closed_promptly(rpc_r1, "r1 rpc")?;
@@ -513,6 +488,8 @@ mod host {
             // --- Cycle 3: Restore #2 from memory cell v2 reusing uds_r1 (no vsock_override) ->
             //     immediate reconnect both ways -> FITHAW -> verify -> DONE ---
             let auth_r2 = GitAuthServer::start(&uds_r1)?;
+            let mem_r2 = memory_socket("r2");
+            let _r2_mem = serve_forked_memory(&cladefsd, v2, &mem_r2)?;
             let r2_fc = Firecracker::spawn(dir, "r2", &Vm::api_socket("r2"), None, &[])?;
             r2_fc.request(
                 "PUT",
@@ -520,14 +497,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap2,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    },
-                    "memory_cell": {
-                        "tenant": v2.tenant,
-                        "cell": v2.cell,
-                        "version": v2.version,
-                        "cladefsd_socket": cladefsd,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_r2,
                     },
                     "resume_vm": true,
                     "cladefs_overrides": Vm::stream_overrides(

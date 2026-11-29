@@ -198,18 +198,6 @@ fn clock_ticks() -> f64 {
     (unsafe { nix::libc::sysconf(nix::libc::_SC_CLK_TCK) }) as f64
 }
 
-/// cladefs: a version of a new memory cell of the default tenant's, on the extent daemon at
-/// `socket`, holding the memory file `memory` of a VM's snapshot, imported (TASK-456.2): what VMs
-/// restore their memory from, sharing its pages.
-pub fn memory_version(socket: &Path, memory: &Path) -> anyhow::Result<cladefs::CellVersion> {
-    let size = fs::metadata(memory)?.len();
-    let cell = cladefs::memory_cell::MemoryCell::create_cell(socket, 0, size)?;
-    cell.import(memory)?;
-    let version = cell.make_version()?;
-    cell.close()?;
-    Ok(version)
-}
-
 /// cladefs: the memory limit nearest this process in its cgroups (memory.max, its own cgroup's or
 /// the nearest ancestor's that sets one), and what that cgroup holds now that reclaim can't take
 /// back (memory.stat's anon and shmem: no swap takes them): what the kernel's OOM killer goes by.
@@ -630,6 +618,8 @@ pub struct PersistedMemory {
     pub tenant: u64,
     pub cell: u64,
     pub version: u64,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 /// cladefs: a short path for VM `name`'s memory socket, as a socket's path is short: in the
@@ -645,15 +635,62 @@ pub fn serve_new_memory(
     capacity: u64,
     socket: &Path,
 ) -> anyhow::Result<cladefs::CellId> {
+    serve_new_memory_kind(cladefsd, capacity, socket, false)
+}
+
+/// cladefs: a new ephemeral memory cell of `capacity` bytes, the default tenant's, on the daemon
+/// at `cladefsd`, served at `socket` as a booting VM's memory backend: the cell.
+pub fn serve_new_ephemeral_memory(
+    cladefsd: &Path,
+    capacity: u64,
+    socket: &Path,
+) -> anyhow::Result<cladefs::CellId> {
+    serve_new_memory_kind(cladefsd, capacity, socket, true)
+}
+
+fn serve_new_memory_kind(
+    cladefsd: &Path,
+    capacity: u64,
+    socket: &Path,
+    ephemeral: bool,
+) -> anyhow::Result<cladefs::CellId> {
     use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
     let control = control(cladefsd)?;
     let made = control.call(async |client| {
         let kind = CellKind::Memory.into();
-        client.create_cell(CreateCellRequest { capacity, kind, ..Default::default() }).await
+        client
+            .create_cell(CreateCellRequest { capacity, kind, ephemeral, ..Default::default() })
+            .await
     })?;
     let cell = cladefs::CellId { tenant: made.tenant, id: made.cell };
-    serve_memory(&control, cell, socket)?;
+    serve_memory(&control, cell, socket, &[])?;
     Ok(cell)
+}
+
+/// cladefs: serves an existing memory cell `cell` (for example, an ephemeral memory cell reopened
+/// in place) on `cladefsd` at `socket`. Retries `EBUSY` briefly while a prior VM process that held
+/// `cell` finishes closing.
+pub fn serve_existing_memory(
+    cladefsd: &Path,
+    cell: cladefs::CellId,
+    socket: &Path,
+) -> anyhow::Result<()> {
+    let control = control(cladefsd)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match serve_memory(&control, cell, socket, &[]) {
+            Ok(()) => return Ok(()),
+            Err(err)
+                if err
+                    .downcast_ref::<cladefs::Error>()
+                    .is_some_and(|e| e.errno() == Some(cladefs::Errno::EBUSY))
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// cladefs: a fork of the version `persisted` names, on the daemon at `cladefsd`, served at
@@ -663,14 +700,25 @@ pub fn serve_forked_memory(
     persisted: PersistedMemory,
     socket: &Path,
 ) -> anyhow::Result<cladefs::CellId> {
+    serve_forked_memory_with_diffs(cladefsd, persisted, socket, &[])
+}
+
+/// cladefs: a fork of the version `persisted` names, on the daemon at `cladefsd`, with sparse
+/// Firecracker diff memory files `diff_files` overlaid oldest-to-newest before serving at `socket`.
+pub fn serve_forked_memory_with_diffs(
+    cladefsd: &Path,
+    persisted: PersistedMemory,
+    socket: &Path,
+    diff_files: &[PathBuf],
+) -> anyhow::Result<cladefs::CellId> {
     use cladefs::cladefsd::control::proto::ForkCellRequest;
     let control = control(cladefsd)?;
-    let PersistedMemory { tenant, cell, version } = persisted;
+    let PersistedMemory { tenant, cell, version, .. } = persisted;
     let forked = control.call(async |client| {
         client.fork_cell(ForkCellRequest { version, tenant, cell, ..Default::default() }).await
     })?;
     let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
-    serve_memory(&control, fork, socket)?;
+    serve_memory(&control, fork, socket, diff_files)?;
     Ok(fork)
 }
 
@@ -680,6 +728,7 @@ fn serve_memory(
     control: &cladefs::testing::Control,
     cell: cladefs::CellId,
     socket: &Path,
+    diff_files: &[PathBuf],
 ) -> anyhow::Result<()> {
     use cladefs::cladefsd::control::proto::ServeMemoryRequest;
     let jailed = std::env::var_os("CLADEFS_FIRECRACKER_JAILER").is_some();
@@ -691,6 +740,10 @@ fn serve_memory(
     };
     let (uid, gid) = (id("CLADEFS_JAIL_UID")?, id("CLADEFS_JAIL_GID")?);
     let socket = socket.to_str().context("a memory socket's path is UTF-8")?.to_owned();
+    let diff_files: Vec<String> = diff_files
+        .iter()
+        .map(|p| p.to_str().context("a diff file's path is UTF-8").map(str::to_owned))
+        .collect::<anyhow::Result<_>>()?;
     control.call(async |client| {
         let request = ServeMemoryRequest {
             tenant: cell.tenant,
@@ -698,6 +751,7 @@ fn serve_memory(
             socket,
             uid,
             gid,
+            diff_files,
             ..Default::default()
         };
         client.serve_memory(request).await

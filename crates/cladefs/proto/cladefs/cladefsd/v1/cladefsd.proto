@@ -700,6 +700,9 @@ message ServeMemoryRequest {
   // How long to wait for the VM process to connect, in milliseconds, before letting the cell go;
   // 0 for the daemon's default.
   uint64 connect_deadline_ms = 7;
+  // Sparse memory diff files (oldest first, each matching the memory cell's image size) overlaid
+  // onto the memory cell before listening (board 14631).
+  repeated string diff_files = 8;
 }
 
 // Listening.

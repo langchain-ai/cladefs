@@ -77,7 +77,9 @@ fn check_page(page: &[u8], magic: u64, index: usize) -> bool {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, setup_rootfs, spawn_daemon};
+    use crate::common::{
+        cladefs_guest_should_run, memory_socket, serve_existing_memory, setup_rootfs, spawn_daemon,
+    };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
@@ -89,15 +91,6 @@ mod host {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-
-    #[derive(Debug, serde::Deserialize)]
-    struct MemoryCellSnapshot {
-        tenant: u64,
-        cell: u64,
-        version: u64,
-        #[serde(default)]
-        ephemeral: bool,
-    }
 
     fn uds(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cladefs-eph-susp-{}-{name}.vsock", std::process::id()))
@@ -193,7 +186,7 @@ mod host {
             let listen_boot = listen(&uds_boot)?;
             let mut vm = Vm::new(2, RAM_MIB)?;
             vm.guest_kernel()?;
-            vm.memory_cell(Path::new("0/0"), &socket, true);
+            vm.memory_backend_ephemeral(&socket);
             vm.cell_id_served(
                 "extents",
                 eph_root_id,
@@ -211,24 +204,15 @@ mod host {
             BufReader::new(&mut boot_stream).read_line(&mut line)?;
             ensure!(line.trim() == "frozen-boot", "boot guest said {line:?}");
 
-            // 3. Suspend VM #1 into an ephemeral memory cell + local ephemeral rootfs checkpoint.
+            // 3. Suspend VM #1 into its ephemeral memory cell + local ephemeral rootfs checkpoint.
             boot_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap1 = dir.join("snap1.state");
-            let s1: MemoryCellSnapshot = boot_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap1,
-                    "memory_cell": {},
-                }),
-            )?;
+            let s1 = boot_fc.persist_memory(&snap1)?;
             ensure!(
                 s1.ephemeral && s1.version == 0 && s1.cell != 0,
                 "unexpected ephemeral snapshot 1: {s1:?}"
             );
             let eph_mem_id = cladefs::CellId { tenant: s1.tenant, id: s1.cell };
-            let eph_mem_name = eph_mem_id.to_string();
             drop(boot_stream);
             boot_fc.kill()?;
 
@@ -262,6 +246,8 @@ mod host {
             // 4. Resume VM #2 in place from snapshot #1, continue writing, then re-suspend.
             let uds_r1 = uds("r1");
             let listen_r1 = listen(&uds_r1)?;
+            let mem_r1 = memory_socket("r1");
+            serve_existing_memory(&socket, eph_mem_id, &mem_r1)?;
             let mut r1_fc = Firecracker::spawn(dir, "r1", &Vm::api_socket("r1"), None, &[])?;
             r1_fc.request(
                 "PUT",
@@ -269,14 +255,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap1,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": eph_mem_name,
-                    },
-                    "memory_cell": {
-                        "tenant": s1.tenant,
-                        "cell": s1.cell,
-                        "cladefsd_socket": socket,
-                        "ephemeral": true,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_r1,
                     },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_r1 },
@@ -298,18 +278,10 @@ mod host {
             BufReader::new(&mut stream).read_line(&mut line)?;
             ensure!(line.trim() == "frozen-resumed1", "resumed1 guest said {line:?}");
 
-            // 5. Re-suspend VM #2 in place (`memory_cell: {}`).
+            // 5. Re-suspend VM #2 in place.
             r1_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap2 = dir.join("snap2.state");
-            let s2: MemoryCellSnapshot = r1_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap2,
-                    "memory_cell": {},
-                }),
-            )?;
+            let s2 = r1_fc.persist_memory(&snap2)?;
             ensure!(
                 s2.ephemeral && s2.version == 0 && s2.cell == s1.cell && s2.tenant == s1.tenant,
                 "unexpected ephemeral snapshot 2: {s2:?} (s1={s1:?})"
@@ -322,6 +294,8 @@ mod host {
             );
 
             // 6. Stale snapshot #1 must be refused because eph_root's committed epoch advanced.
+            let mem_stale = memory_socket("stale");
+            serve_existing_memory(&socket, eph_mem_id, &mem_stale)?;
             let stale_fc = Firecracker::spawn(dir, "stale", &Vm::api_socket("stale"), None, &[])?;
             let stale_load = stale_fc.request(
                 "PUT",
@@ -329,14 +303,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap1,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": eph_mem_name,
-                    },
-                    "memory_cell": {
-                        "tenant": s1.tenant,
-                        "cell": s1.cell,
-                        "cladefsd_socket": socket,
-                        "ephemeral": true,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_stale,
                     },
                     "resume_vm": true,
                     "cladefs_overrides": Vm::stream_overrides(
@@ -359,6 +327,8 @@ mod host {
             // 7. Resume VM #3 from snapshot #2 and verify all Fxfs files and RAM pages.
             let uds_r2 = uds("r2");
             let listen_r2 = listen(&uds_r2)?;
+            let mem_r2 = memory_socket("r2");
+            serve_existing_memory(&socket, eph_mem_id, &mem_r2)?;
             let r2_fc = Firecracker::spawn(dir, "r2", &Vm::api_socket("r2"), None, &[])?;
             std::thread::spawn(move || -> std::io::Result<()> {
                 for stream in listen_r2.incoming() {
@@ -372,12 +342,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap2,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": eph_mem_name,
-                    },
-                    "memory_cell": {
-                        "cladefsd_socket": socket,
-                        "ephemeral": true,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_r2,
                     },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_r2 },
@@ -397,22 +363,27 @@ mod host {
             ensure!(status.success(), "resumed2 exited {status}");
 
             // 8. Delete both ephemeral cells and confirm zero bucket uploads throughout.
-            control.call(async |client| {
-                client
-                    .delete_cell(DeleteCellRequest {
-                        tenant: eph_root_id.tenant,
-                        cell: eph_root_id.id,
-                    })
-                    .await
-            })?;
-            control.call(async |client| {
-                client
-                    .delete_cell(DeleteCellRequest {
-                        tenant: eph_mem_id.tenant,
-                        cell: eph_mem_id.id,
-                    })
-                    .await
-            })?;
+            let delete_once_let_go = |cell: cladefs::CellId| -> anyhow::Result<()> {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                loop {
+                    match control.call(async |client| {
+                        client
+                            .delete_cell(DeleteCellRequest { tenant: cell.tenant, cell: cell.id })
+                            .await
+                    }) {
+                        Ok(_) => return Ok(()),
+                        Err(err)
+                            if err.errno() == Some(cladefs::Errno::EBUSY)
+                                && std::time::Instant::now() < deadline =>
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+            };
+            delete_once_let_go(eph_root_id)?;
+            delete_once_let_go(eph_mem_id)?;
             ensure!(
                 control
                     .call(async |client| {

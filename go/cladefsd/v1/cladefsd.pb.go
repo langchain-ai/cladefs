@@ -2010,8 +2010,11 @@ type ServeMemoryRequest struct {
 	// How long to wait for the VM process to connect, in milliseconds, before letting the cell go;
 	// 0 for the daemon's default.
 	ConnectDeadlineMs uint64 `protobuf:"varint,7,opt,name=connect_deadline_ms,json=connectDeadlineMs,proto3" json:"connect_deadline_ms,omitempty"`
-	unknownFields     protoimpl.UnknownFields
-	sizeCache         protoimpl.SizeCache
+	// Sparse memory diff files (oldest first, each matching the memory cell's image size) overlaid
+	// onto the memory cell before listening (board 14631).
+	DiffFiles     []string `protobuf:"bytes,8,rep,name=diff_files,json=diffFiles,proto3" json:"diff_files,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
 }
 
 func (x *ServeMemoryRequest) Reset() {
@@ -2091,6 +2094,13 @@ func (x *ServeMemoryRequest) GetConnectDeadlineMs() uint64 {
 		return x.ConnectDeadlineMs
 	}
 	return 0
+}
+
+func (x *ServeMemoryRequest) GetDiffFiles() []string {
+	if x != nil {
+		return x.DiffFiles
+	}
+	return nil
 }
 
 // Listening.
@@ -6507,7 +6517,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"persistent\x18\v \x01(\bH\x01R\n" +
 	"persistent\x88\x01\x01B\x10\n" +
 	"\x0e_target_tenantB\r\n" +
-	"\v_persistentJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06\"\xf6\x01\n" +
+	"\v_persistentJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03J\x04\b\x03\x10\x04J\x04\b\x04\x10\x05J\x04\b\x05\x10\x06\"\x95\x02\n" +
 	"\x12ServeMemoryRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x16\n" +
@@ -6515,7 +6525,9 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x13persist_deadline_ms\x18\x04 \x01(\x04R\x11persistDeadlineMs\x12\x15\n" +
 	"\x03uid\x18\x05 \x01(\rH\x00R\x03uid\x88\x01\x01\x12\x15\n" +
 	"\x03gid\x18\x06 \x01(\rH\x01R\x03gid\x88\x01\x01\x12.\n" +
-	"\x13connect_deadline_ms\x18\a \x01(\x04R\x11connectDeadlineMsB\x06\n" +
+	"\x13connect_deadline_ms\x18\a \x01(\x04R\x11connectDeadlineMs\x12\x1d\n" +
+	"\n" +
+	"diff_files\x18\b \x03(\tR\tdiffFilesB\x06\n" +
 	"\x04_uidB\x06\n" +
 	"\x04_gid\"\x15\n" +
 	"\x13ServeMemoryResponse\"D\n" +

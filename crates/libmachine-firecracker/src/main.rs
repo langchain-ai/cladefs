@@ -37,12 +37,10 @@
 //!   `cladefs_overrides` (each extent store device's cell and daemon) and `vsock_override`,
 //!   resumed if `resume_vm`, else paused;
 //! - `PATCH /balloon`, the balloon's target;
-//! - cladefs's memory cells (board 13994, `memory`): `PUT /snapshot/create` with `memory_cell`
-//!   (into a new cell of a cold-booted microVM's resident pages, or the restored microVM's own,
-//!   ephemeral or not, answered 200 with the cell and its version as Firecracker answers), `Diff`
-//!   snapshots of a microVM restored from one (what its guest wrote since the last snapshot),
-//!   and `PUT /snapshot/load` from a `Cell` memory backend (`memory_cell`, its `diff_files`
-//!   applied), the guest's RAM the cell's window;
+//! - `Mappings` memory backend (board 15017, `backend`): `memory-backend` at boot or
+//!   `mem_backend: { backend_type: "Mappings" }` on `/snapshot/load`, `PUT /snapshot/create`
+//!   without `mem_file_path` (persisted by cladefsd's memory backend), and `Diff` snapshots via
+//!   per-page content digests;
 //! - cladefs's `PATCH /cladefs/extents`, the extent store devices' cells `Released` for a live
 //!   migration's hand-over or `Open` again, the microVM paused, and never resumed released.
 //!
@@ -59,8 +57,6 @@
 mod backend;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-mod memory;
 
 fn main() {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

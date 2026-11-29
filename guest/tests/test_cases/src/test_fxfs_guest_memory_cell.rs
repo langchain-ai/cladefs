@@ -71,7 +71,9 @@ fn check_page(page: &[u8], magic: u64, index: usize) -> bool {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, setup_rootfs};
+    use crate::common::{
+        cladefs_guest_should_run, memory_socket, serve_forked_memory, setup_rootfs,
+    };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
@@ -84,13 +86,6 @@ mod host {
     use std::os::fd::AsRawFd;
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-
-    #[derive(Debug, serde::Deserialize)]
-    struct MemoryCellSnapshot {
-        tenant: u64,
-        cell: u64,
-        version: u64,
-    }
 
     fn uds(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cladefs-mcell-{}-{name}.vsock", std::process::id()))
@@ -193,15 +188,7 @@ mod host {
                 .collect();
             boot_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap1 = dir.join("snap1.state");
-            let v1: MemoryCellSnapshot = boot_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap1,
-                    "memory_cell": {},
-                }),
-            )?;
+            let v1 = boot_fc.persist_memory(&snap1)?;
             ensure!(v1.cell != 0 && v1.version != 0, "unexpected v1: {v1:?}");
             ensure!(
                 cells_booted.contains(&(v1.tenant, v1.cell)),
@@ -225,7 +212,7 @@ mod host {
                 client.shrink_memory(ShrinkMemoryRequest { tenant: None, target_bytes: 0 }).await
             })?;
 
-            // 2. Restore `child` with MemBackendType::Cell + track_dirty_pages: true.
+            // 2. Restore `child` with MemBackendType::Mappings + track_dirty_pages: true.
             let cells_before_child: BTreeSet<(u64, u64)> = control
                 .call(async |client| client.list_cells(ListCellsRequest {}).await)?
                 .stores
@@ -234,6 +221,8 @@ mod host {
                 .collect();
             let uds_child = uds("child");
             let listen_child = listen(&uds_child)?;
+            let mem_child = memory_socket("child");
+            let _child_mem = serve_forked_memory(&cladefsd, v1, &mem_child)?;
             let mut child_fc =
                 Firecracker::spawn(dir, "child", &Vm::api_socket("child"), None, &[])?;
             child_fc.request(
@@ -242,14 +231,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap1,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    },
-                    "memory_cell": {
-                        "tenant": v1.tenant,
-                        "cell": v1.cell,
-                        "version": v1.version,
-                        "cladefsd_socket": cladefsd,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_child,
                     },
                     "track_dirty_pages": true,
                     "resume_vm": true,
@@ -341,17 +324,9 @@ mod host {
                 "diff2 re-dirtied untouched Round-1 pages: r1={r2_stale_r1}, mut={r2_stale_mut}"
             );
 
-            // 3. Snapshot `child` straight into its forked memory cell (`memory_cell: {}`).
+            // 3. Snapshot `child` straight into its forked memory cell via Mappings persist.
             let snap2 = dir.join("snap2.state");
-            let v2: MemoryCellSnapshot = child_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap2,
-                    "memory_cell": {},
-                }),
-            )?;
+            let v2 = child_fc.persist_memory(&snap2)?;
             ensure!(v2.cell != v1.cell && v2.version != 0, "unexpected v2: {v2:?}");
             drop(stream);
             child_fc.kill()?;
@@ -387,6 +362,8 @@ mod host {
             // 4. Restore `grandchild` from `v2` and verify every page across both buffers & Fxfs.
             let uds_gc = uds("gc");
             let listen_gc = listen(&uds_gc)?;
+            let mem_gc = memory_socket("grandchild");
+            let _gc_mem = serve_forked_memory(&cladefsd, v2, &mem_gc)?;
             let gc_fc =
                 Firecracker::spawn(dir, "grandchild", &Vm::api_socket("grandchild"), None, &[])?;
             std::thread::spawn(move || -> std::io::Result<()> {
@@ -401,14 +378,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap2,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    },
-                    "memory_cell": {
-                        "tenant": v2.tenant,
-                        "cell": v2.cell,
-                        "version": v2.version,
-                        "cladefsd_socket": cladefsd,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_gc,
                     },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_gc },

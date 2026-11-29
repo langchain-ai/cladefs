@@ -260,10 +260,10 @@ fn snapshots_load_in_new_processes() {
     let diff = serde_json::json!({
         "snapshot_type": "Diff", "snapshot_path": snapshot, "mem_file_path": memory,
     });
-    // A cold-booted microVM's memory tracks no writes: Diff snapshots are a memory cell's.
+    // A cold-booted microVM's anonymous memory tracks no writes: Diff snapshots require Mappings.
     let (code, body) = request(&api, "PUT", "/snapshot/create", &diff);
     assert_eq!(code, 400, "{body}");
-    assert!(body.contains("restored from a memory cell"), "{body}");
+    assert!(body.contains("Mappings memory backend"), "{body}");
     let (code, body) = request(&api, "PUT", "/snapshot/create", &create);
     assert_eq!(code, 204, "{body}");
     assert_eq!(std::fs::metadata(&memory).unwrap().len(), 256 << 20);
@@ -298,10 +298,10 @@ fn snapshots_load_in_new_processes() {
         "snapshot_path": snapshot,
         "mem_backend": { "backend_type": "Cell", "backend_path": "0/0" },
     });
-    // A Cell backend names its memory cell and daemon (`memory_cell`), as Firecracker's.
+    // The retired `Cell` memory backend is refused (board 14631).
     let (code, body) = request(&api, "PUT", "/snapshot/load", &cell);
     assert_eq!(code, 400, "{body}");
-    assert!(body.contains("needs memory_cell"), "{body}");
+    assert!(body.contains("no memory backend"), "{body}");
     let load = serde_json::json!({
         "snapshot_path": snapshot,
         "mem_backend": { "backend_type": "File", "backend_path": memory },

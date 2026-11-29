@@ -265,27 +265,26 @@ fi
 # CLADEFSD_BUCKET and CLADEFSD_TOKEN fails EIO opening it (TASK-220). userfaultfd-sys's
 # bindgen needs libclang to build it.
 if part firecracker; then
-    tests='test(/extent::/) | test(/vcpu::tests::(efaults_|test_exit_code_)/)'
+    tests='test(/extent::/) | test(/memory_backend::/) | test(/vcpu::tests::(efaults_|test_exit_code_)/)'
     tests+=' | test(/device::tests::test_features_/)'
     tests+=' | test(/block::vhost_user::device::tests::/)'
     tests+=' | test(/transport::mmio::tests::test_ack_features_by_page$/)'
     tests+=' | test(/vsock::device::tests::(test_virtio_device|test_prepare_save_|test_kick_signals_)/)'
     tests+=' | test(/vsock::csm::connection::tests::/) | test(/vsock::unix::muxer::tests::/)'
-    tests+=' | test(/signal_handler::/) | test(/cladefs_memory::/)'
+    tests+=' | test(/signal_handler::/)'
     tests+=' | test(/transport::pci::device::tests::test_(shm_bar|pci_device_ids)$/)'
     CLADEFSD_BUCKET=memory:///vmm CLADEFSD_TOKEN=1 \
         "$root/scripts/firecracker-cargo.sh" nextest run -p vmm --lib --features cladefs -E "$tests"
     # The jailer's /proc/misc parsing tests (no KVM or root needed).
     "$root/scripts/firecracker-cargo.sh" nextest run -p jailer --bin jailer \
         -E 'test(/test_(parse_)?misc_dev_minor/)'
-    # The API's parsing of the device's configuration, PUT /cladefs/{id} (TASK-503).
+    # The API's parsing of the device's configuration, PUT /cladefs/{id} (TASK-503), and snapshots.
     "$root/scripts/firecracker-cargo.sh" nextest run -p firecracker --bin firecracker \
-        --features cladefs -E 'test(/request::cladefs::/)'
+        --features cladefs -E 'test(/request::(cladefs|snapshot)::/) | test(/parsed_request::/)'
     # Where KVM is, as on the test host: the PCI transport's tests and the device managers'
     # persistence tests, which make VMs, the extent device's window a BAR of its device's over PCI
     # (TASK-267); with CLADEFS_FIRECRACKER_TESTS=all, the vmm crate's whole suite, its integration
-    # tests too, in their place (which boot with no memory cell, and fail, since board 14415: board
-    # 14513). One at a time, as Firecracker runs them (--test-threads=1): they
+    # tests too, in their place. One at a time, as Firecracker runs them (--test-threads=1): they
     # share host resources, such as the tap device the persistence tests open by one name,
     # `hostname`: root's to make, or, made persistent and owned by a user (ip tuntap add dev
     # hostname mode tap user USER), that user's to open. Where neither, they are left out, saying

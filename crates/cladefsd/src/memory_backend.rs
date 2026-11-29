@@ -40,7 +40,9 @@ mod record;
 mod uffd;
 mod window;
 
-pub use handler::{Budget, Limits, Listening, serve};
+pub use handler::{
+    Budget, DiffOverlay, Limits, Listening, open_diff_files, serve, serve_with_diffs,
+};
 pub use window::{Window, WindowEntry, Windows};
 
 #[cfg(all(test, target_os = "linux"))]

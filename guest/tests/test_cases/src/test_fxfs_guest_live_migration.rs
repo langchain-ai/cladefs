@@ -89,7 +89,10 @@ fn check_page(page: &[u8], magic: u64, index: usize) -> bool {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, control, setup_rootfs, spawn_host_daemon};
+    use crate::common::{
+        cladefs_guest_should_run, control, memory_socket, serve_forked_memory,
+        serve_forked_memory_with_diffs, setup_rootfs, spawn_host_daemon,
+    };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
@@ -102,13 +105,6 @@ mod host {
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
     use std::path::{Path, PathBuf};
-
-    #[derive(Debug, serde::Deserialize)]
-    struct MemoryCellSnapshot {
-        tenant: u64,
-        cell: u64,
-        version: u64,
-    }
 
     fn uds(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cladefs-mig-{}-{name}.vsock", std::process::id()))
@@ -172,7 +168,7 @@ mod host {
             let listen_boot = listen(&uds_boot)?;
             let mut vm = Vm::new(2, RAM_MIB)?;
             vm.guest_kernel()?;
-            vm.memory_cell(Path::new("0/0"), &src_sock, false);
+            vm.memory_backend(&src_sock);
             vm.new_cell_served(
                 "extents",
                 CAPACITY,
@@ -201,15 +197,7 @@ mod host {
 
             boot_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snap1 = dir.join("snap1.state");
-            let v1: MemoryCellSnapshot = boot_fc.request_json(
-                "PUT",
-                "/snapshot/create",
-                &serde_json::json!({
-                    "snapshot_type": "Full",
-                    "snapshot_path": snap1,
-                    "memory_cell": {},
-                }),
-            )?;
+            let v1 = boot_fc.persist_memory(&snap1)?;
             ensure!(v1.cell != 0 && v1.version != 0, "unexpected v1: {v1:?}");
             boot_fc.kill()?;
 
@@ -232,6 +220,8 @@ mod host {
                 .collect();
             let uds_src = uds("src");
             let listen_src = listen(&uds_src)?;
+            let mem_src = memory_socket("src");
+            let _src_mem = serve_forked_memory(&src_sock, v1, &mem_src)?;
             let mut src_fc = Firecracker::spawn(dir, "src", &Vm::api_socket("src"), None, &[])?;
             src_fc.request(
                 "PUT",
@@ -239,14 +229,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap1,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    },
-                    "memory_cell": {
-                        "tenant": v1.tenant,
-                        "cell": v1.cell,
-                        "version": v1.version,
-                        "cladefsd_socket": src_sock,
+                        "backend_type": "Mappings",
+                        "backend_path": mem_src,
                     },
                     "track_dirty_pages": true,
                     "resume_vm": true,
@@ -420,6 +404,10 @@ mod host {
 
             // Load on destination daemon B from base memory cell `v1` + `[diff1, diff2]` and
             // taken cell `store_src`.
+            let mem_dst = memory_socket("dst");
+            let dst_mem_id =
+                serve_forked_memory_with_diffs(&dst_sock, v1, &mem_dst, &[diff1, diff2])?;
+            let dst_mem = (dst_mem_id.tenant, dst_mem_id.id);
             let store_dst_ref =
                 cladefs::CellId { tenant: store_src.0, id: store_src.1 }.to_string();
             dst_fc.request(
@@ -428,15 +416,8 @@ mod host {
                 &serde_json::json!({
                     "snapshot_path": snap_mig2,
                     "mem_backend": {
-                        "backend_type": "Cell",
-                        "backend_path": "0/0",
-                    },
-                    "memory_cell": {
-                        "tenant": v1.tenant,
-                        "cell": v1.cell,
-                        "version": v1.version,
-                        "cladefsd_socket": dst_sock,
-                        "diff_files": [diff1, diff2],
+                        "backend_type": "Mappings",
+                        "backend_path": mem_dst,
                     },
                     "resume_vm": false,
                     "vsock_override": { "uds_path": uds_dst },
@@ -451,15 +432,6 @@ mod host {
                     )?,
                 }),
             )?;
-            // Capture the newly forked destination memory cell ID while `dst_fc` holds it open
-            // (`list_cells` returns open cells only).
-            let dst_mem = dst_ctrl
-                .call(async |c| c.list_cells(ListCellsRequest {}).await)?
-                .stores
-                .into_iter()
-                .find(|c| (c.tenant, c.cell) != store_src)
-                .map(|c| (c.tenant, c.cell))
-                .context("finding dst memory cell")?;
             dst_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
             let pause_total = pause_start.elapsed();
             eprintln!(
