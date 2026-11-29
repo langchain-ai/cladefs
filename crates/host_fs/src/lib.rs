@@ -55,19 +55,34 @@ pub use flock::Flock;
 use std::io;
 use std::path::Path;
 
-/// Whether something is at `path`, as `Path::exists` says of the host's file system.
-pub fn exists(path: impl AsRef<Path>) -> bool {
-    metadata(path).is_ok()
+/// Whether something is at `path`, as `std::fs::exists` says of the host's file system: `false`
+/// only for nothing there (`NotFound`), and a `stat` that fails otherwise (`EIO`, `EACCES`,
+/// `ELOOP`, `ENOMEM`) its error, never an answer. `Path::exists`'s `bool` takes every failure for
+/// "nothing there", which cladefs's callers then acted on: a cell deleted as unmade, an
+/// acceptance taken for none (boards 14722, 14795).
+pub fn exists(path: impl AsRef<Path>) -> io::Result<bool> {
+    found(metadata(path)).map(|metadata| metadata.is_some())
 }
 
-/// Whether a directory is at `path`, as `Path::is_dir` says.
-pub fn is_dir(path: impl AsRef<Path>) -> bool {
-    metadata(path).is_ok_and(|metadata| metadata.is_dir())
+/// Whether a directory is at `path`: `false` for nothing there or something else; an error as
+/// [`exists`] says.
+pub fn is_dir(path: impl AsRef<Path>) -> io::Result<bool> {
+    found(metadata(path)).map(|metadata| metadata.is_some_and(|metadata| metadata.is_dir()))
 }
 
-/// Whether a file is at `path`, as `Path::is_file` says.
-pub fn is_file(path: impl AsRef<Path>) -> bool {
-    metadata(path).is_ok_and(|metadata| metadata.is_file())
+/// Whether a file is at `path`: `false` for nothing there or something else; an error as
+/// [`exists`] says.
+pub fn is_file(path: impl AsRef<Path>) -> io::Result<bool> {
+    found(metadata(path)).map(|metadata| metadata.is_some_and(|metadata| metadata.is_file()))
+}
+
+/// What a `stat` found: nothing, for `NotFound` alone.
+fn found(metadata: io::Result<Metadata>) -> io::Result<Option<Metadata>> {
+    match metadata {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 /// Makes the directory at `path` and those above it, as `create_dir_all` does, each made durable
@@ -75,14 +90,14 @@ pub fn is_file(path: impl AsRef<Path>) -> bool {
 /// it, as it does what it promised there (TASK-708).
 pub fn create_dir_all_durably(path: impl AsRef<Path>) -> io::Result<()> {
     let path = path.as_ref();
-    if is_dir(path) {
+    if is_dir(path)? {
         return Ok(());
     }
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         create_dir_all_durably(parent)?;
     }
     match create_dir(path) {
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && is_dir(path) => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists && is_dir(path)? => return Ok(()),
         made => made?,
     }
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
@@ -282,7 +297,7 @@ mod blocking_tests {
         runtime
             .block_on(runtime.spawn(async move {
                 may_block(|| {
-                    assert!(exists(&p));
+                    assert!(exists(&p).unwrap());
                     let mut file =
                         may_block(|| File::options().read(true).write(true).open(&p).unwrap());
                     let mut buf = [0u8; 5];

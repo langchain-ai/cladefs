@@ -563,10 +563,12 @@ pub(super) async fn migrate_on(
     let local = Arc::clone(daemon.host.local());
     let (cell, parent) = crate::cells::blocking(move || {
         // Given up to a migration already: that one's to hand over first.
-        if host_fs::exists(read.join(MARKER)) {
+        if crate::cells::exists(&read.join(MARKER))? {
             return Err(Errno::EBUSY);
         }
-        if local_cell::unmade_host_on(&local, &read) {
+        if local_cell::unmade_host_on(&local, &read)
+            .map_err(|err| crate::cells::stat_failed(&read, err))?
+        {
             return Err(Errno::ENOENT);
         }
         let ephemeral = local_cell::host_ephemeral(&read).map_err(|_| Errno::ENOENT)?;
@@ -1263,12 +1265,13 @@ pub(super) async fn wait_hand_over_on(
             if let Some(pool) = daemon.disk_pool().cloned() {
                 let local = Arc::clone(daemon.host.local());
                 let on_disk = super::cells::blocking(move || {
-                    let Some(check) = pool.find_cell(cell) else {
+                    let Some(check) = pool.find_cell(cell)? else {
                         return Ok(None);
                     };
-                    if !host_fs::exists(check.join(local_cell::DESCRIPTION))
-                        || local_cell::unmade_host_on(&local, &check)
-                        || local_cell::deleting_host(&check)
+                    let stat = |err| crate::cells::stat_failed(&check, err);
+                    if !crate::cells::exists(&check.join(local_cell::DESCRIPTION))?
+                        || local_cell::unmade_host_on(&local, &check).map_err(stat)?
+                        || local_cell::deleting_host(&check).map_err(stat)?
                     {
                         return Ok(None);
                     }
@@ -1295,7 +1298,9 @@ pub(super) async fn wait_hand_over_on(
                         if migration == 0 {
                             return Ok(HandedOver { migration: 0, cell });
                         }
-                        if local_cell::upload::blocking(|| host.accepted(migration)) {
+                        if local_cell::upload::blocking(|| host.accepted(migration))
+                            .map_err(|err| status("reading its acceptance", err))?
+                        {
                             return Ok(HandedOver { migration, cell });
                         }
                     }
@@ -1471,7 +1476,12 @@ async fn let_go(
         let its = match local_cell::host_cell(&path) {
             Ok(cell) => cell == child,
             // Its removal stopped part way: its own still.
-            Err(_) if local_cell::deleting_host(&path) => true,
+            Err(_)
+                if local_cell::deleting_host(&path)
+                    .map_err(|err| crate::cells::stat_failed(&path, err))? =>
+            {
+                true
+            }
             Err(err)
                 if err
                     .downcast_ref::<std::io::Error>()
@@ -1836,7 +1846,9 @@ pub(super) mod target {
             }
             let root = host_fs::canonicalize(&entry)
                 .map_err(|err| format!("CLADEFSD_EPHEMERAL_CELLS {entry:?}: {err}"))?;
-            if !host_fs::is_dir(&root) {
+            let dir = host_fs::is_dir(&root)
+                .map_err(|err| format!("CLADEFSD_EPHEMERAL_CELLS {entry:?}: {err}"))?;
+            if !dir {
                 return Err(format!("CLADEFSD_EPHEMERAL_CELLS {entry:?} is no directory"));
             }
             if !roots.contains(&root) {
@@ -2005,7 +2017,9 @@ pub(super) mod target {
             .map_err(|err| status("its bucket", err))?;
         let _taking = taking(&daemon, child).await;
         // Its source has its answer: asked again, late.
-        if local_cell::upload::blocking(|| host.accepted(migration)) {
+        if local_cell::upload::blocking(|| host.accepted(migration))
+            .map_err(|err| status("reading its acceptance", err))?
+        {
             return Err(Status::already_exists(format!("migration {migration:x} accepted")));
         }
         // Another cell's migration going to the same path: the later rename would fail, or find
@@ -2076,7 +2090,12 @@ pub(super) mod target {
         };
         // Anything there, a link to nowhere among them, which the rename would replace.
         if token.is_none()
-            && local_cell::upload::blocking(|| host_fs::symlink_metadata(&path).is_ok())
+            && local_cell::upload::blocking(|| match host_fs::symlink_metadata(&path) {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(err),
+            })
+            .map_err(|err| status(format_args!("a stat of {}", path.display()), err))?
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
         }
@@ -2124,7 +2143,7 @@ pub(super) mod target {
             }
             // In the directory of migrated cells, there already: no directory above it made.
             host_fs::create_dir(&staged).or_else(|err| match err.kind() {
-                std::io::ErrorKind::AlreadyExists if host_fs::is_dir(&staged) => Ok(()),
+                std::io::ErrorKind::AlreadyExists if host_fs::is_dir(&staged)? => Ok(()),
                 _ => Err(err),
             })
         });
@@ -2207,7 +2226,9 @@ pub(super) mod target {
         let staged = staging(&path, migration);
         let written = crate::run::off_the_runtime(move || {
             // Dropped, as the migration was given up as this request came: not made again.
-            if !host_fs::is_dir(&staged) {
+            let staged_there = host_fs::is_dir(&staged)
+                .map_err(|err| status(format_args!("a stat of {}", staged.display()), err))?;
+            if !staged_there {
                 return Err(Status::not_found(format!("migration {migration:x} given up")));
             }
             let dir =
@@ -2434,7 +2455,9 @@ pub(super) mod target {
                 host.incarnation()
             )));
         }
-        if local_cell::upload::blocking(|| host.accepted(migration)) {
+        if local_cell::upload::blocking(|| host.accepted(migration))
+            .map_err(|err| status("reading its acceptance", err))?
+        {
             // Accepted before: what is left of noting it so, as asking again finishes it (board
             // 5721): its acceptance made durable again, and the cell noted taken. A failure past
             // the acceptance's writing left it there but not for good; answered yes at once, a
@@ -2463,7 +2486,9 @@ pub(super) mod target {
             let (host, entry, staged) = (host.clone(), entry.clone(), staged.clone());
             let local = Arc::clone(daemon.host.local());
             off(move || {
-                let moved_before = !host_fs::exists(&staged)
+                let staged_there = host_fs::exists(&staged)
+                    .map_err(|err| status("a stat of the cell staged", err))?;
+                let moved_before = !staged_there
                     && host.holds(&entry).map_err(|err| status("reading the cell taken", err))?;
                 let lacking = match entry.receiving() {
                     Some((_, taken)) if taken != token => {
@@ -2584,7 +2609,9 @@ pub(super) mod target {
 
     async fn give_up(daemon: Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        if local_cell::upload::blocking(|| host.accepted(migration)) {
+        if local_cell::upload::blocking(|| host.accepted(migration))
+            .map_err(|err| status("reading its acceptance", err))?
+        {
             return Ok(());
         }
         // Accepted while this waited its turn: refused not ([`refuse`]).
@@ -2612,6 +2639,7 @@ pub(super) mod target {
     ) -> Result<(), Status> {
         if let Some((migration, _)) = entry.receiving()
             && local_cell::upload::blocking(|| host.accepted(migration))
+                .map_err(|err| status("reading its acceptance", err))?
         {
             log::warn!("cladefsd: migration {migration:x} accepted: noted taken, not given up");
             // Its acceptance made durable again first, as a hand-over asked again makes it: its
@@ -2652,7 +2680,7 @@ pub(super) mod target {
     /// cell directory goes (`local_cell::remove_cell_dir`), so that what its files took of the
     /// disk, counted as they were staged, goes with them (board 8451).
     fn drop_staged(local: &Arc<local_cell::Host>, staged: &Path) -> std::io::Result<()> {
-        if !host_fs::exists(staged) {
+        if !host_fs::exists(staged)? {
             return Ok(());
         }
         local_cell::remove_cell_dir_on(local, staged).map_err(std::io::Error::other)
@@ -2807,7 +2835,7 @@ pub(super) mod target {
     fn sync_tree(dir: &Path) -> std::io::Result<()> {
         for entry in host_fs::read_dir(dir)? {
             let path = entry?.path();
-            if host_fs::is_dir(&path) {
+            if host_fs::is_dir(&path)? {
                 sync_tree(&path)?;
             } else {
                 host_fs::File::open(&path)?.sync_all()?;
@@ -3124,7 +3152,7 @@ pub(super) mod target {
                 assert!(!cell.exists(), "taken into place");
                 assert!(!staged.exists(), "what it took kept");
                 assert_eq!(host.entries().unwrap(), vec![], "its entry kept");
-                assert!(!host.accepted(migration));
+                assert!(!host.accepted(migration).unwrap());
             }
         }
 
@@ -3388,7 +3416,7 @@ pub(super) mod target {
             fail::remove("migration::noting_taken");
             assert_eq!(handed, Err(Code::Internal), "its noting of the cell taken failing");
             assert_eq!(aborted, Ok(()));
-            assert!(host.accepted(migration));
+            assert!(host.accepted(migration).unwrap());
             assert!(cell.exists(), "the cell accepted, given up");
             let noted = host.entry(child).unwrap();
             assert!(matches!(noted, Some(Entry { migrating: None, .. })), "{noted:?}");
@@ -3405,7 +3433,6 @@ pub(super) mod target {
         /// Its reaper and its start (`refuse`, `retire_if_stale`) drop a cell accepted so, its
         /// source then told it is taken (`noted_taken`): no owner. Each check must fail, not answer.
         #[test]
-        #[ignore = "board 14722: an acceptance whose stat fails is taken for none"]
         fn migrations_accepted_are_never_refused_for_a_stat_that_failed() {
             use std::sync::Barrier;
             use tonic::Code;
@@ -3464,7 +3491,7 @@ pub(super) mod target {
             fail::remove("migration::noting_taken");
             assert_eq!(handed, Err(Code::Internal), "its noting of the cell taken failing");
             assert_eq!(aborted, Ok(()));
-            assert!(host.accepted(migration));
+            assert!(host.accepted(migration).unwrap());
             assert!(cell.exists(), "the cell accepted, given up");
             let noted = host.entry(child).unwrap();
             assert!(matches!(noted, Some(Entry { migrating: None, .. })), "{noted:?}");

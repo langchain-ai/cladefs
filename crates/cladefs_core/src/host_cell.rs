@@ -686,21 +686,25 @@ fn recovering_path(recovering: &Recovering<HostDir>) -> String {
     format!("cell {}'s cell directory", recovering.cell())
 }
 
-/// Whether `path` is a directory a cell's making, or a fork's, left unmade on `host`.
-pub fn unmade_on(host: &crate::Host, path: &Path) -> bool {
+/// Whether `path` is a directory a cell's making, or a fork's, left unmade on `host`: a `stat`
+/// that fails, its error, neither (board 14795).
+pub fn unmade_on(host: &crate::Host, path: &Path) -> std::io::Result<bool> {
     local_cell::unmade_host_on(host.local(), path)
 }
 
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub fn unmade(path: &Path) -> bool {
-    unmade_on(crate::Host::process(), path)
+    unmade_on(crate::Host::process(), path).expect("a stat of a cell directory")
 }
 
 /// Removes what a making that failed left at `path` on `host`.
 pub fn discard_on(host: &crate::Host, path: &Path) {
-    if host_fs::exists(&path)
-        && let Err(err) = local_cell::remove_cell_dir_on(host.local(), path)
-    {
+    let removed = match host_fs::exists(path) {
+        Ok(false) => return,
+        Ok(true) => local_cell::remove_cell_dir_on(host.local(), path),
+        Err(err) => Err(anyhow::Error::new(err).context("a stat of it")),
+    };
+    if let Err(err) = removed {
         log::warn!("cladefs: removing {}, which a making left: {err:#}", path.display());
         local_cell::left_unmade_on(host.local(), path);
     }
@@ -1050,9 +1054,21 @@ pub async fn open_ephemeral_on(
     Ok((local, bucket, keys, forked))
 }
 
-/// cladefs: whether the cell directory at `path` is an ephemeral cell's (doc-25, TASK-698.3).
-pub fn is_ephemeral(path: &Path) -> bool {
-    local_cell::host_ephemeral(path).unwrap_or(false)
+/// cladefs: whether the cell directory at `path` is an ephemeral cell's (doc-25, TASK-698.3): no
+/// description there is none, which what opens it next says its own way; one that fails to read
+/// fails, never taken for a cell kept in the bucket (board 14795).
+pub fn is_ephemeral(path: &Path) -> Result<bool, Error> {
+    match local_cell::host_ephemeral(path) {
+        Ok(ephemeral) => Ok(ephemeral),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(Error::new(err)),
+    }
 }
 
 /// The error of a fork to `cell`, whose ID another cell has in the bucket.
@@ -1102,7 +1118,7 @@ pub async fn delete_on(
 ) -> Result<(), Error> {
     // cladefs: an ephemeral cell's reference retired, its note forgotten (doc-25, TASK-698.3);
     // standalone (parentless) ephemeral cells hold no bucket reference or journal entry.
-    if upload::blocking(|| is_ephemeral(path)) {
+    if upload::blocking(|| is_ephemeral(path))? {
         return delete_with_on(host_ctx, path, async |dir, cell| {
             let checkpoint =
                 upload::blocking(|| local_cell::host_local_checkpoint_on(host_ctx.local(), dir))?;
@@ -1166,7 +1182,7 @@ pub async fn delete_with_on(
     path: &Path,
     elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
 ) -> Result<(), Error> {
-    if !upload::blocking(|| host_fs::exists(&path)) {
+    if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
     let deleting = async |cell| -> anyhow::Result<()> {
@@ -1307,7 +1323,7 @@ mod tests {
         let Err(Failure::Bucket(refused)) = refused.map(drop) else { panic!("made") };
         assert_eq!(refused, bucket_cell::Error::NoCell);
         assert!(
-            !host_fs::may_block(|| host_fs::exists(&path)),
+            !host_fs::may_block(|| host_fs::exists(&path).unwrap()),
             "a cell directory of no cell was left"
         );
     }
@@ -1349,14 +1365,20 @@ mod tests {
             assert!(Arc::ptr_eq(&bucket, &self::bucket(&url).unwrap()));
             // cladefs: under its cell's prefix (TASK-364).
             let cell = own.join(local.description().cell.prefix());
-            assert!(host_fs::exists(&cell.join("head")), "{:?}", host_fs::read_dir(&cell).unwrap());
+            assert!(
+                host_fs::exists(&cell.join("head")).unwrap(),
+                "{:?}",
+                host_fs::read_dir(&cell).unwrap()
+            );
             own
         });
         // The cell deleted, its fork's cell lives on in it.
         drop(uploader);
         drop(local);
         delete(&made, Some(&bucket), || Ok(1)).await.unwrap();
-        assert!(host_fs::may_block(|| !host_fs::exists(&made) && host_fs::exists(&own)));
+        assert!(host_fs::may_block(
+            || !host_fs::exists(&made).unwrap() && host_fs::exists(&own).unwrap()
+        ));
         let record = futures::executor::block_on(bucket_cell::head::get(&*bucket, forked));
         assert_eq!(record.unwrap().map(|record| record.deleted()), Some(false));
     }
@@ -1386,7 +1408,7 @@ mod tests {
         assert_eq!(refused.errno(), Some(Errno::ENOTSUP), "{refused:#}");
         let refused = crate::OpenCell::delete(&path, None).await.err().unwrap();
         assert_eq!(refused.errno(), Some(Errno::ENOTSUP), "{refused:#}");
-        assert!(host_fs::may_block(|| host_fs::exists(&path.join("store"))));
+        assert!(host_fs::may_block(|| host_fs::exists(&path.join("store")).unwrap()));
     }
 
     /// A cell directory whose deletion stopped once its description was gone, or whose making
@@ -1400,7 +1422,7 @@ mod tests {
             assert!(unmade(&path));
         });
         delete(&path, None, token).await.unwrap();
-        assert!(!host_fs::may_block(|| host_fs::exists(&path)));
+        assert!(!host_fs::may_block(|| host_fs::exists(&path).unwrap()));
     }
 
     /// TASK-79.20: a cell whose description was never put in place, its host crashing as its
@@ -1417,6 +1439,6 @@ mod tests {
             assert!(unmade(&path));
         });
         delete(&path, None, token).await.unwrap();
-        assert!(!host_fs::may_block(|| host_fs::exists(&path)));
+        assert!(!host_fs::may_block(|| host_fs::exists(&path).unwrap()));
     }
 }

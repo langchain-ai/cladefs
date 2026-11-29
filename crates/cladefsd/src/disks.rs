@@ -264,11 +264,21 @@ impl DiskPool {
                     let Some(cell_str) = cell_name.to_str() else { continue };
                     let Some(id) = base32_id::parse_padded(cell_str) else { continue };
                     let path = cell_entry.path();
-                    if host_fs::is_dir(&path) {
+                    // Warming an index of what `find_cell` stats again: an entry a stat failed for
+                    // is left out of it, `find_cell` failing on it then (board 14795).
+                    let stat = |path: &Path| {
+                        host_fs::exists(path).inspect_err(|err| {
+                            log::warn!("cladefsd: a stat of {}: {err}", path.display())
+                        })
+                    };
+                    if host_fs::is_dir(&path).is_ok_and(|dir| dir) {
                         let cell_id = CellId { tenant, id };
                         if let Some(prev) = index.get(&cell_id) {
-                            let prev_unmade = host_fs::exists(prev.join("unmade"));
-                            let next_unmade = host_fs::exists(path.join("unmade"));
+                            let (Ok(prev_unmade), Ok(next_unmade)) =
+                                (stat(&prev.join("unmade")), stat(&path.join("unmade")))
+                            else {
+                                continue;
+                            };
                             log::warn!(
                                 "cladefsd: duplicate cell {cell_id} found at {} and {}",
                                 prev.display(),
@@ -352,7 +362,7 @@ impl DiskPool {
         let mut dirs = Vec::with_capacity(self.disks.len());
         for disk in &self.disks {
             let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
-            if host_fs::is_dir(&dir) {
+            if host_fs::is_dir(&dir).is_ok_and(|dir| dir) {
                 dirs.push(dir);
             } else if let Ok(created) = Self::ensure_tenant_dir(disk, tenant) {
                 dirs.push(created);
@@ -412,22 +422,24 @@ impl DiskPool {
 
     /// Finds the host directory of `cell` across the disk pool, checking the in-memory index first
     /// and falling back to probing `<disk.cells_dir>/<TENANT_PADDED>/<CELL_PADDED>`.
-    pub(crate) fn find_cell(&self, cell: CellId) -> Option<PathBuf> {
+    /// A `stat` that fails is `EIO`, never taken for no cell there: a cell taken for absent would
+    /// be made anew on another disk (board 14795).
+    pub(crate) fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
-            if host_fs::exists(&cached) {
-                return Some(cached);
+            if crate::cells::exists(&cached)? {
+                return Ok(Some(cached));
             }
             self.index.lock().unwrap().remove(&cell);
         }
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
-            if host_fs::exists(&candidate) {
+            if crate::cells::exists(&candidate)? {
                 self.index.lock().unwrap().insert(cell, candidate.clone());
-                return Some(candidate);
+                return Ok(Some(candidate));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Records `cell` at `path` in the in-memory index.
@@ -664,8 +676,8 @@ mod tests {
         let found = rx
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("find_cell deadlocked on vanished cached path");
-        assert_eq!(found, None);
-        assert_eq!(pool.find_cell(CellId { tenant: 1, id: 43 }), None);
+        assert_eq!(found, Ok(None));
+        assert_eq!(pool.find_cell(CellId { tenant: 1, id: 43 }), Ok(None));
     }
 
     #[test]

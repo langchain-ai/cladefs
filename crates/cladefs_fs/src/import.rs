@@ -146,9 +146,9 @@ pub async fn import_memory_keeping_on(
         }
         Ok((opened, size))
     })?;
-    if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path)) {
+    if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
         Storage::delete_on(host, path).await?;
-    } else if local_cell::upload::blocking(|| host_fs::exists(path)) {
+    } else if local_cell::upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
         return Err(Error::new(Errno::EEXIST));
     }
     let capacity = memory_capacity(size);
@@ -245,7 +245,7 @@ async fn make_base_dir_on<F: Future<Output = anyhow::Result<()>>>(
     fill: impl FnOnce(Storage) -> F,
 ) -> Result<(), Error> {
     // cladefs: what an import its process died in left, unmade, is no cell: made anew (TASK-196).
-    if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path)) {
+    if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
         Storage::delete_on(host, path).await?;
     }
     let storage =

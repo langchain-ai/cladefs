@@ -92,8 +92,13 @@ async fn boot(host: u8, root: &Path, home: Home, kept: Kept, fast: Option<Arc<Fa
     // after a boot failing (`BOOT_FAILED`), which `node_local::restart` doesn't start.
     node_local::starting();
     // Its root on its own disk, in memory, which a kill crashes (host_fs, TASK-685.4): as a host's
-    // root is, there before its daemon, durable.
-    host_fs::may_block(|| host_fs::create_dir_all_durably(root).unwrap());
+    // root is, there before its daemon, durable. Made by its setup, which retries a call its disk
+    // fails as the seed says (a stat's among them, board 14722) until it is made.
+    host_fs::may_block(|| {
+        while let Err(err) = host_fs::create_dir_all_durably(root) {
+            log::info!("madsim: making {}, as the seed failed it: {err}", root.display());
+        }
+    });
     let tenants = root.join("tenants").display().to_string();
     // One call: it sets the node's whole environment.
     let (url, more, shared) = match home {

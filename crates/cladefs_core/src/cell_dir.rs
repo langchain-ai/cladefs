@@ -363,7 +363,10 @@ mod tests {
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
         );
         assert!(first.is_err(), "expected injected inheritance failure");
-        assert!(!host_fs::exists(&to), "failed version dir must be discarded, not marked made");
+        assert!(
+            !host_fs::exists(&to).unwrap(),
+            "failed version dir must be discarded, not marked made"
+        );
 
         // Retrying succeeds and preserves the public markers.
         crate::OpenCell::create_at_version_with_on(
@@ -375,7 +378,7 @@ mod tests {
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
         )
         .unwrap();
-        assert!(!local_cell::unmade_host_on(host.local(), &to));
+        assert!(!local_cell::unmade_host_on(host.local(), &to).unwrap());
         assert_eq!(public_cells(&to), Ok(BTreeSet::from([7])));
     }
 

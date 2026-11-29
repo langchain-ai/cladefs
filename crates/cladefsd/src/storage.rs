@@ -187,7 +187,13 @@ fn expand_glob(pattern: &std::path::Path) -> Result<Vec<PathBuf>, String> {
         }
         current = next;
     }
-    Ok(current.into_iter().filter(|p| host_fs::is_dir(p)).collect())
+    let mut dirs = Vec::new();
+    for path in current {
+        if host_fs::is_dir(&path).map_err(|err| format!("{}: {err}", path.display()))? {
+            dirs.push(path);
+        }
+    }
+    Ok(dirs)
 }
 
 /// Minimal glob matcher supporting `*`, `?`, and `[...]` character classes (no path separators).

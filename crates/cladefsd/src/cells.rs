@@ -480,7 +480,7 @@ pub(super) async fn managed_cell_dir(
     cell: CellId,
 ) -> Result<PathBuf, Errno> {
     let pool = Arc::clone(pool);
-    blocking(move || pool.find_cell(cell).ok_or(Errno::ENOENT)).await
+    blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await
 }
 
 /// The cell a connection has open at `path` on `daemon`, if one has, whose VM process isn't gone.
@@ -520,15 +520,17 @@ pub(super) async fn open_cell_at(
     let arena = arena.cloned();
     attached(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).arena(arena);
+        // A stat that fails is no answer: nothing made over what may be there (board 14795).
+        let there = match new {
+            Some(_) => local_cell::upload::blocking(|| host_fs::exists(path))
+                .map_err(|err| cladefs_core::Error::new(err).context("a stat of the cell"))?,
+            None => true,
+        };
         match new {
-            Some(New { capacity, kind, tenant, ephemeral: true, .. })
-                if !local_cell::upload::blocking(|| host_fs::exists(&path)) =>
-            {
+            Some(New { capacity, kind, tenant, ephemeral: true, .. }) if !there => {
                 OpenCell::create_ephemeral_kind_with(path, capacity, (tenant, kind), opening).await
             }
-            Some(New { capacity, kind, tenant, cell, ephemeral: false })
-                if !local_cell::upload::blocking(|| host_fs::exists(&path)) =>
-            {
+            Some(New { capacity, kind, tenant, cell, ephemeral: false }) if !there => {
                 let of = match cell {
                     Some(named) => CellOf::Named(named),
                     None => CellOf::New(tenant),
@@ -657,7 +659,7 @@ pub(super) async fn create(
     let host = daemon.host.clone();
     blocking(move || {
         removed_if_unmade_on(&host, &checked)?;
-        if host_fs::exists(&checked) {
+        if exists(&checked)? {
             return Err(Errno::EEXIST);
         }
         Ok(())
@@ -722,7 +724,7 @@ pub(super) async fn import(
     let host = daemon.host.clone();
     blocking(move || {
         removed_if_unmade_on(&host, &checked)?;
-        if host_fs::exists(&checked) {
+        if exists(&checked)? {
             return Err(Errno::EEXIST);
         }
         Ok(())
@@ -772,7 +774,7 @@ pub(super) async fn import_memory(
     let host = daemon.host.clone();
     blocking(move || {
         removed_if_unmade_on(&host, &checked)?;
-        if host_fs::exists(&checked) {
+        if exists(&checked)? {
             return Err(Errno::EEXIST);
         }
         Ok(())
@@ -803,7 +805,7 @@ async fn take_cell(
     let cell = match cell {
         Some(cell) => cell,
         None => local_cell::upload::blocking(|| {
-            if !host_fs::exists(&path) {
+            if !exists(path)? {
                 return Err(Errno::ENOENT);
             }
             local_cell::host_cell(path).map_err(|_| Errno::ENOENT)
@@ -816,9 +818,42 @@ async fn take_cell(
     .await
 }
 
+/// Removes `staged`, what a failed making or fork staged, if anything is there: best effort, its
+/// failure said, the caller failing with its own error. A `stat` of it that fails leaves it, for
+/// the disk pool's reaping of stagings at the daemon's start.
+pub(super) fn discard_staged(local: &Arc<local_cell::Host>, staged: &Path) {
+    match host_fs::exists(staged) {
+        Ok(false) => {}
+        Ok(true) => {
+            if let Err(err) = local_cell::remove_cell_dir_on(local, staged) {
+                log::warn!("cladefsd: removing {}, staged: {err:#}", staged.display());
+            }
+        }
+        Err(err) => log::warn!("cladefsd: a stat of {}, staged: {err}", staged.display()),
+    }
+}
+
+/// Whether something is at `path` on the host's disk: a `stat` that fails, said, is `EIO`, never
+/// taken for nothing there (boards 14722, 14795).
+pub(super) fn exists(path: &Path) -> Result<bool, Errno> {
+    host_fs::exists(path).map_err(|err| stat_failed(path, err))
+}
+
+/// The errno of a `stat` of `path` that failed with `err`, said: `EIO`, the host's disk's.
+pub(super) fn stat_failed(path: &Path, err: std::io::Error) -> Errno {
+    log::warn!("cladefsd: a stat of {}: {err}", path.display());
+    Errno::EIO
+}
+
+/// Whether `path` is a directory a cell's making, or a fork's, left unmade on `host`: an error
+/// reading it is `EIO`, neither (board 14795).
+pub(super) fn unmade_on(host: &cladefs_core::Host, path: &Path) -> Result<bool, Errno> {
+    cladefs_core::host_cell::unmade_on(host, path).map_err(|err| stat_failed(path, err))
+}
+
 /// Removes what a cell's making, or a fork's, left at `path` on `host`, unmade.
 pub(super) fn removed_if_unmade_on(host: &cladefs_core::Host, path: &Path) -> Result<(), Errno> {
-    if !cladefs_core::host_cell::unmade_on(host, path) {
+    if !unmade_on(host, path)? {
         return Ok(());
     }
     local_cell::remove_cell_dir_on(host.local(), path).map_err(|err| {
@@ -861,8 +896,8 @@ async fn opened_version(
     }
     let held = hold_to_fork_within(daemon, &dir, VERSION_WAIT).await?;
     if local_cell::upload::blocking(|| {
-        host_fs::exists(&dir) && !cladefs_core::host_cell::unmade_on(&daemon.host, &dir)
-    }) {
+        Ok::<_, Errno>(exists(&dir)? && !unmade_on(&daemon.host, &dir)?)
+    })? {
         return Ok(dir);
     }
     close_kept(daemon, held.take_kept()).await;
@@ -1360,7 +1395,7 @@ async fn delete_alone(
     // Refuse deleting a cell given up to a live migration so a bucket cell is never deleted mid
     // hand-over (board 11530).
     let check = path.clone();
-    if blocking(move || Ok(host_fs::exists(check.join(crate::migration::MARKER)))).await? {
+    if blocking(move || exists(&check.join(crate::migration::MARKER))).await? {
         return Err(Errno::EBUSY);
     }
     let deleted = OpenCell::delete_on(&daemon.host, &path, bucket.as_deref()).await;
@@ -1396,7 +1431,7 @@ pub(super) async fn resize(
                             if let Some(hold) = &hold {
                                 close_kept(daemon, hold.take_kept()).await;
                             }
-                            if !local_cell::upload::blocking(|| host_fs::exists(&key)) {
+                            if !local_cell::upload::blocking(|| exists(&key))? {
                                 return Err(Errno::ENOENT);
                             }
                             Arc::new(open_here(daemon, &key).await?)
@@ -1420,7 +1455,7 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
     let host = daemon.host.clone();
     blocking(move || {
         let _held = held;
-        if host_fs::exists(path.join(crate::migration::MARKER)) {
+        if exists(&path.join(crate::migration::MARKER))? {
             return Err(Errno::EBUSY);
         }
         OpenCell::place_on(&host, &path, token)
@@ -1538,7 +1573,7 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
         return inspect(daemon, open_cell, |cell| state_of(cell, &path, true));
     }
     let _held = hold(daemon, &path).await?;
-    if !local_cell::upload::blocking(|| host_fs::exists(&path)) {
+    if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
     let open_cell = open_here(daemon, &path).await?;

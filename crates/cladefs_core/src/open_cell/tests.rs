@@ -326,7 +326,7 @@ async fn encrypted_cells_serve_reopen_and_fork_into_encrypted_cells_alone() {
         let mut files = vec![bucket.clone()];
         let mut objects = 0;
         while let Some(at) = files.pop() {
-            match host_fs::is_dir(&at) {
+            match host_fs::is_dir(&at).unwrap() {
                 true => files.extend(host_fs::read_dir(&at).unwrap().map(|e| e.unwrap().path())),
                 false => {
                     let bytes = host_fs::read(&at).unwrap();
@@ -374,7 +374,7 @@ async fn encrypted_cells_serve_reopen_and_fork_into_encrypted_cells_alone() {
     let into = crate::host_cell::named(6);
     let refused = common.fork_to(dir.path().join("into-none"), into).await.unwrap_err();
     assert_eq!(refused.errno(), Some(Errno::EACCES), "{refused:#}");
-    assert!(!host_fs::may_block(|| host_fs::exists(&dir.path().join("into-none"))));
+    assert!(!host_fs::may_block(|| host_fs::exists(&dir.path().join("into-none")).unwrap()));
     let found = bucket_cell::head::get(&**common.bucket(), into).await;
     assert_eq!(found.unwrap(), None);
 }
@@ -765,7 +765,7 @@ async fn cells_hold_a_block_at_least() {
     let small = dir.path().join("small");
     let error = OpenCell::create(&small, block - 1).await.err().unwrap();
     assert_eq!(error.to_string(), "the cell is smaller than a block");
-    assert!(!host_fs::may_block(|| host_fs::exists(&small)));
+    assert!(!host_fs::may_block(|| host_fs::exists(&small).unwrap()));
     let cell = OpenCell::create(dir.path().join("one"), block).await.unwrap();
     assert_eq!(cell.info().unwrap().capacity, block);
 }
@@ -784,7 +784,7 @@ async fn forks_failing_but_at_their_path_say_so() {
     drop(made);
     assert_eq!(failed.errno(), None, "{failed:#}");
     assert!(
-        !host_fs::may_block(|| host_fs::exists(&fork)),
+        !host_fs::may_block(|| host_fs::exists(&fork).unwrap()),
         "the failed fork's cell directory stays"
     );
 }
@@ -2168,4 +2168,19 @@ async fn take_in_bucket(
     local_cell::upload::blocking(|| local_cell::place_host_on(host.local(), path, token, false))
         .unwrap();
     Opening::keeping(keeping).for_host().open(path).await.unwrap()
+}
+
+/// Board 14722: a cell whose `migrating` marker can't be stat'd (a failing disk's `EIO`; a link to
+/// itself here, `ELOOP`) is refused, never opened as a cell given up to no migration: given up, it
+/// would open on its source again beside its target's.
+#[tokio::test(flavor = "multi_thread")]
+async fn openings_are_refused_when_the_migrating_markers_stat_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cell");
+    let made = Opening::here().unwrap();
+    let made = made.create(&path, 1 << 20, CellOf::New(host_cell::DEFAULT_TENANT)).await.unwrap();
+    made.close().await;
+    std::os::unix::fs::symlink("migrating", path.join("migrating")).unwrap();
+    let refused = Opening::here().unwrap().open(&path).await.err().expect("an opening refused");
+    assert!(format!("{refused:#}").contains("Too many levels of symbolic links"), "{refused:#}");
 }

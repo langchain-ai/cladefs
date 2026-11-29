@@ -8505,7 +8505,7 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
     ephemeral.accept(0x19, child).unwrap();
     assert_eq!(ephemeral.entry(child).unwrap().unwrap().receiving(), Some((0x19, token)));
     control(target::release(daemon, 0x19)).unwrap();
-    assert!(!ephemeral.accepted(0x19));
+    assert!(!ephemeral.accepted(0x19).unwrap());
     assert_eq!(
         ephemeral.entry(child).unwrap().unwrap().migrating,
         None,

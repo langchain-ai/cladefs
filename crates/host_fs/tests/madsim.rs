@@ -33,7 +33,7 @@ struct Boot {
 async fn boot(host: u8, found: Found) {
     let lock = host_fs::may_block(|| {
         let root = std::path::PathBuf::from(format!("/disk{host}"));
-        let first = !host_fs::exists(&root);
+        let first = !host_fs::exists(&root).unwrap();
         if first {
             host_fs::create_dir_all(root.join("kept")).unwrap();
             host_fs::sync_dir(&root).unwrap();
@@ -45,7 +45,7 @@ async fn boot(host: u8, found: Found) {
             host_fs::write(root.join("kept/unsynced"), vec![7u8; 8192]).unwrap();
         }
         let synced = host_fs::read(root.join("kept/synced")).ok();
-        let dir = host_fs::is_dir(root.join("kept"));
+        let dir = host_fs::is_dir(root.join("kept")).unwrap();
         let lock = host_fs::File::open(root.join("kept/synced")).and_then(host_fs::Flock::try_lock);
         let lock_refused = lock.as_ref().is_err();
         found.lock().unwrap().push(Boot { host, synced, dir, lock_refused });
@@ -102,7 +102,7 @@ fn what_a_crash_keeps_is_the_seeds() {
                         let (found, seen) = (found2.clone(), seen2.clone());
                         async move {
                             seen.lock().unwrap().push(host_fs::may_block(|| {
-                                host_fs::exists("/disk1/kept/unsynced")
+                                host_fs::exists("/disk1/kept/unsynced").unwrap()
                             }));
                             boot(1, found).await
                         }
@@ -225,7 +225,7 @@ fn a_crash_damages_no_byte_a_write_leaves_as_it_was() {
                         let read = read2.clone();
                         async move {
                             host_fs::may_block(|| {
-                                if host_fs::exists("/log") {
+                                if host_fs::exists("/log").unwrap() {
                                     read.lock().unwrap().push(host_fs::read("/log").unwrap());
                                 } else {
                                     let log = host_fs::File::create("/log").unwrap();

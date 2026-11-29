@@ -2470,10 +2470,7 @@ impl Connection {
                                 let local = Arc::clone(daemon.host.local());
                                 // Best-effort cleanup of failed staging dir; primary error wins.
                                 let _ = cells::blocking(move || {
-                                    if host_fs::exists(&cleanup) {
-                                        // Best-effort cleanup of failed staging dir; primary error wins.
-                                        let _ = local_cell::remove_cell_dir_on(&local, &cleanup);
-                                    }
+                                    cells::discard_staged(&local, &cleanup);
                                     Ok(())
                                 })
                                 .await;
@@ -2494,10 +2491,7 @@ impl Connection {
                                 let local = Arc::clone(daemon.host.local());
                                 // Best-effort cleanup of failed staging dir; primary error wins.
                                 let _ = cells::blocking(move || {
-                                    if host_fs::exists(&cleanup) {
-                                        // Best-effort cleanup of failed staging dir; primary error wins.
-                                        let _ = local_cell::remove_cell_dir_on(&local, &cleanup);
-                                    }
+                                    cells::discard_staged(&local, &cleanup);
                                     Ok(())
                                 })
                                 .await;
@@ -2584,8 +2578,8 @@ impl Connection {
         let mut there = None;
         if let codec::Opening::ForkOf { tenant, cell, version, capacity } = *how
             && local_cell::upload::blocking(|| {
-                host_fs::exists(&path) && !cladefs_core::host_cell::unmade_on(&daemon.host, path)
-            })
+                Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
+            })?
         {
             let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
             if let Err(err) = cells::at_version(
@@ -2653,9 +2647,8 @@ impl Connection {
             }
             (None, &codec::Opening::LocalEphemeral { tenant, cell, committed, capacity: _ }) => {
                 let exists = local_cell::upload::blocking(|| {
-                    host_fs::exists(&path)
-                        && !cladefs_core::host_cell::unmade_on(&daemon.host, path)
-                });
+                    Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
+                })?;
                 if !exists {
                     return Err(Errno::ENOENT);
                 }
@@ -2693,9 +2686,8 @@ impl Connection {
             }
             (None, &codec::Opening::ExistingEphemeralMemory { tenant, cell, capacity: _ }) => {
                 let exists = local_cell::upload::blocking(|| {
-                    host_fs::exists(&path)
-                        && !cladefs_core::host_cell::unmade_on(&daemon.host, path)
-                });
+                    Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
+                })?;
                 if !exists {
                     return Err(Errno::ENOENT);
                 }

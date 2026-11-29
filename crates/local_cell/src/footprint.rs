@@ -637,12 +637,13 @@ pub fn allotment(dir: &Path) -> io::Result<Arc<Allotment>> {
 fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
     for entry in host_fs::read_dir(dir)? {
         let path = entry?.path();
-        if !host_fs::is_dir(&path) {
+        if !host_fs::is_dir(&path)? {
             continue;
         }
-        let cell = [crate::layout::DESCRIPTION, crate::host::DELETED, crate::cell::UNMADE]
-            .iter()
-            .any(|name| host_fs::exists(path.join(name)));
+        let mut cell = false;
+        for name in [crate::layout::DESCRIPTION, crate::host::DELETED, crate::cell::UNMADE] {
+            cell |= host_fs::exists(path.join(name))?;
+        }
         if !cell {
             count_cells_in_on(host, &path)?;
             continue;

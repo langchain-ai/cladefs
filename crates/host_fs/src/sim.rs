@@ -101,7 +101,8 @@ pub mod faults {
     /// How often a call that changes a host's disk fails: `fail` of them, as the seed draws it,
     /// with `EIO`, or, as often, a call adding data with `ENOSPC`; cladefs: and how often a read of
     /// a file's data does, `reads` of them, with `EIO`, as a drive's unreadable sector fails it
-    /// (board 5748). A call that only looks never does.
+    /// (board 5748), and a `stat` of a path ([`super::metadata`]), so that what asks whether
+    /// something is there meets the failure too (board 14722). Listing a directory never does.
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Odds {
         pub fail: f64,
@@ -550,7 +551,9 @@ impl Seek for File {
 #[track_caller]
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     assert_may_block("metadata");
-    with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path.as_ref())?)?)))
+    let path = path.as_ref();
+    read_faulted(format_args!("a stat of {}", path.display()))?;
+    with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?)))
 }
 
 /// As [`metadata`]: a disk in memory has no symbolic links.

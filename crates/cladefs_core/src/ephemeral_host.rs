@@ -242,9 +242,10 @@ impl Host {
         read(&self.accepted_path(migration))
     }
 
-    /// Whether it accepted migration `migration`.
-    pub fn accepted(&self, migration: u64) -> bool {
-        host_fs::exists(self.accepted_path(migration))
+    /// Whether it accepted migration `migration`: a `stat` that fails, its error, never taken for
+    /// no acceptance, which would refuse or drop a cell it accepted (board 14722).
+    pub fn accepted(&self, migration: u64) -> Result<bool, Error> {
+        Ok(host_fs::exists(self.accepted_path(migration))?)
     }
 
     /// Forgets, durably, that it accepted migration `migration`: its source let the cell go, and
@@ -394,10 +395,11 @@ impl Host {
         }
         // A migration it accepted, crashed before it noted the cell taken: taken, as the
         // hand-over did (TASK-713); the cell its, as its source let it go.
-        if entry
-            .receiving()
-            .is_some_and(|(migration, _)| local_cell::upload::blocking(|| self.accepted(migration)))
-        {
+        let accepted = match entry.receiving() {
+            Some((migration, _)) => local_cell::upload::blocking(|| self.accepted(migration))?,
+            None => false,
+        };
+        if accepted {
             let taken = Entry { migrating: None, ..entry };
             local_cell::upload::blocking(|| self.note(&taken))?;
             if self.holds(&taken)? {
@@ -414,9 +416,12 @@ impl Host {
             self.retire(&entry).await?;
             let staged = staging(&entry.path, migration);
             local_cell::upload::blocking(|| {
-                if host_fs::exists(&staged)
-                    && let Err(err) = host_fs::remove_dir_all(&staged)
-                {
+                let dropped = match host_fs::exists(&staged) {
+                    Ok(false) => Ok(()),
+                    Ok(true) => host_fs::remove_dir_all(&staged),
+                    Err(err) => Err(err),
+                };
+                if let Err(err) = dropped {
                     log::warn!("cladefsd: dropping {}, given up: {err}", staged.display());
                 }
             });
@@ -491,7 +496,7 @@ pub fn not_its_on(
     dir: &Path,
     entry: &Entry,
 ) -> Result<Option<String>, Error> {
-    if local_cell::unmade_host_on(local, dir) {
+    if local_cell::unmade_host_on(local, dir)? {
         return Ok(Some(format!("{} is no cell made whole", dir.display())));
     }
     let description = dir.join(local_cell::DESCRIPTION);
@@ -515,7 +520,9 @@ pub fn not_its_on(
 
 /// Whether the cell directory at `entry`'s path is its ephemeral cell's, whole.
 fn held(local: &Arc<local_cell::Host>, entry: &Entry) -> Result<bool, Error> {
-    if !host_fs::exists(&entry.path) || local_cell::unmade_host_on(local, &entry.path) {
+    // A `stat` that fails says neither, as its docs say (board 5721): never "not held", which
+    // would retire the reference of a cell still here (board 14795).
+    if !host_fs::exists(&entry.path)? || local_cell::unmade_host_on(local, &entry.path)? {
         return Ok(false);
     }
     if local_cell::host_local_checkpoint_on(local, &entry.path)?.is_none() {
@@ -636,9 +643,9 @@ mod tests {
         assert_eq!(host.entry(child).unwrap(), Some(entry));
         host.forget(child).unwrap();
         assert_eq!(host.entries().unwrap(), vec![]);
-        assert!(!host.accepted(0x3c));
+        assert!(!host.accepted(0x3c).unwrap());
         host.accept(0x3c, child).unwrap();
-        assert!(open(dir.path()).unwrap().accepted(0x3c));
+        assert!(open(dir.path()).unwrap().accepted(0x3c).unwrap());
         assert_eq!(host.accepted_cell(0x3c).unwrap(), Some(child));
         assert_eq!(host.accepted_cell(0x3d).unwrap(), None);
         let file = host.accepted_path(0x3e);

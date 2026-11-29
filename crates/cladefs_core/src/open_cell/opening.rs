@@ -102,11 +102,13 @@ impl Opening {
         let opened = async {
             // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3); and any cell
             // given up to a live migration opens here no more (TASK-698.4, board 11369).
-            let (ephemeral, migrating) = local_cell::upload::blocking(|| {
-                let ephemeral = host_cell::is_ephemeral(path);
-                let migrating = host_fs::exists(&path.join("migrating"));
-                (ephemeral, migrating)
-            });
+            // A `stat` of its marker that fails refuses the opening: a cell given up opened again
+            // here, beside its target's, is two owners (board 14722).
+            let (ephemeral, migrating) = local_cell::upload::blocking(|| -> Result<_, Error> {
+                let ephemeral = host_cell::is_ephemeral(path)?;
+                let migrating = host_fs::exists(path.join("migrating")).map_err(Error::new)?;
+                Ok((ephemeral, migrating))
+            })?;
             if migrating {
                 return Err(Errno::EBUSY.into());
             }
@@ -208,11 +210,11 @@ impl Opening {
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
         let existing = local_cell::upload::blocking(|| -> Result<Option<CellId>, Error> {
-            if !host_fs::exists(&path) {
+            if !host_fs::exists(path).map_err(Error::new)? {
                 return Ok(None);
             }
             // cladefs: given up to a live migration, it opens or takes here no more (board 11530).
-            if host_fs::exists(&path.join("migrating")) {
+            if host_fs::exists(path.join("migrating")).map_err(Error::new)? {
                 return Err(Errno::EBUSY.into());
             }
             Ok(Some(local_cell::host_cell(path).map_err(Error::new)?))

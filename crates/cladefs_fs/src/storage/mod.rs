@@ -94,7 +94,7 @@ impl Storage {
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
             let context = || format!("opening {}", dir.display());
-            if local_cell::upload::blocking(|| host_cell::is_ephemeral(&dir)) {
+            if local_cell::upload::blocking(|| host_cell::is_ephemeral(&dir))? {
                 let opening = Opening::keeping_on(task_host.clone(), keeping).for_host();
                 let cell =
                     Arc::new(opening.open(&dir).await.map_err(|err| err.context(context()))?);
@@ -195,14 +195,14 @@ impl Storage {
         // What a making that died part way left is no cell: its directory goes, not the bucket's
         // cell, which may be another's, as the extent daemon's `CreateCell` has it (TASK-196).
         let exists = local_cell::upload::blocking(|| -> Result<bool, Error> {
-            if host_cell::unmade_on(&host, path) {
+            if host_cell::unmade_on(&host, path).map_err(Error::new)? {
                 local_cell::remove_cell_dir_on(host.local(), path)
                     .with_context(|| {
                         format!("removing {}, a cell directory unmade", path.display())
                     })
                     .map_err(Error::new)?;
             }
-            Ok(host_fs::exists(path))
+            host_fs::exists(path).map_err(Error::new)
         })?;
         if !exists {
             let kept = (bucket_cell::cell::Kind::Fxfs, Some(bucket), keeping.clone());
@@ -337,15 +337,15 @@ impl Storage {
         Self::made_on(cladefs_core::Host::process(), path)
     }
 
-    /// cladefs: whether `path` is unmade on `host`.
-    pub fn is_unmade_on(host: &cladefs_core::Host, path: impl AsRef<Path>) -> bool {
-        host_cell::unmade_on(host, path.as_ref())
+    /// cladefs: whether `path` is unmade on `host`: a `stat` that fails, its error, neither.
+    pub fn is_unmade_on(host: &cladefs_core::Host, path: impl AsRef<Path>) -> Result<bool, Error> {
+        host_cell::unmade_on(host, path.as_ref()).map_err(Error::new)
     }
 
     /// cladefs: whether `path` is what a making of an image, or of a cell, left unmade, its maker
     /// dying part way: no cell, which deleting finishes (TASK-196).
     #[cfg(not(madsim))]
-    pub fn is_unmade(path: impl AsRef<Path>) -> bool {
+    pub fn is_unmade(path: impl AsRef<Path>) -> Result<bool, Error> {
         Self::is_unmade_on(cladefs_core::Host::process(), path)
     }
 

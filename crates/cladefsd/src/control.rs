@@ -690,10 +690,7 @@ async fn cleanup_staging(daemon: &Daemon, staging: PathBuf) {
     let local = Arc::clone(daemon.host.local());
     // Best-effort cleanup after an earlier failure; the primary error is returned to the caller.
     let _ = cells::blocking(move || {
-        if host_fs::exists(&staging) {
-            // Best-effort cleanup of failed staging directory.
-            let _ = local_cell::remove_cell_dir_on(&local, &staging);
-        }
+        cells::discard_staged(&local, &staging);
         Ok(())
     })
     .await;
@@ -725,7 +722,7 @@ impl Control {
     ) -> Result<(cladefs_core::CellId, PathBuf), Status> {
         let id = cell_id(tenant, cell)?;
         let pool = Arc::clone(self.disk_pool()?);
-        let path = cells::blocking(move || pool.find_cell(id).ok_or(Errno::ENOENT))
+        let path = cells::blocking(move || pool.find_cell(id)?.ok_or(Errno::ENOENT))
             .await
             .map_err(status)?;
         Ok((id, path))
@@ -763,7 +760,7 @@ impl Control {
         let pool = Arc::clone(self.disk_pool()?);
         let host = Arc::clone(&self.daemon.host);
         let path = cells::blocking(move || {
-            if let Some(found) = pool.find_cell(id) {
+            if let Some(found) = pool.find_cell(id)? {
                 return Ok(found);
             }
             if let Ok(ephemeral) = cladefs_core::ephemeral_host::host_on(&host)
@@ -925,9 +922,9 @@ impl Cladefsd for Control {
             let pool_check = Arc::clone(&pool);
             let host = Arc::clone(&self.daemon.host);
             let exists = cells::blocking(move || {
-                if let Some(existing) = pool_check.find_cell(target_id) {
+                if let Some(existing) = pool_check.find_cell(target_id)? {
                     cells::removed_if_unmade_on(&host, &existing)?;
-                    if host_fs::exists(&existing) {
+                    if cells::exists(&existing)? {
                         return Ok(true);
                     }
                     pool_check.forget_cell(target_id);

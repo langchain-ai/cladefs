@@ -105,7 +105,7 @@ impl crate::Daemon {
         let Some(pool) = self.disk_pool.get() else {
             return Ok(None);
         };
-        if let Some(existing) = pool.find_cell(cell) {
+        if let Some(existing) = pool.find_cell(cell)? {
             return Ok(Some(existing));
         }
         let disk = pool.pick_disk()?;
@@ -519,7 +519,9 @@ async fn ephemeral_cell(
         if entry.migrating.is_some() {
             return Err(Errno::EBUSY.into());
         }
-        if !host_fs::exists(&entry.path) || !cladefs_core::host_cell::is_ephemeral(&entry.path) {
+        if !crate::cells::exists(&entry.path)?
+            || !cladefs_core::host_cell::is_ephemeral(&entry.path).map_err(Error::new)?
+        {
             return Err(Errno::ENOENT.into());
         }
         let kind = local_cell::host_kind(&entry.path).map_err(Error::new)?;

@@ -227,8 +227,19 @@ pub fn made_host(path: &Path) -> Result<(), Error> {
 /// cladefs: the directory at `path`, which a making that failed on `host` left, its removal
 /// failing too, is no cell on `host`, whatever it looks like on the disk ([`unmade_host_on`]),
 /// until it goes ([`remove_cell_dir_on`]) (board 10506).
+///
+/// cladefs: and marked unmade on its disk again, durably, its `UNMADE` file written back, so that a
+/// restart, which forgets what this host knew, finds it unmade too (board 14798): memory alone
+/// where even that fails, its disk failing.
 pub fn left_unmade_on(host: &Host, path: &Path) {
     host.left_unmade.lock().unwrap().insert(crate::deferral::key(path));
+    let marked = (|| {
+        host_fs::File::create(path.join(UNMADE))?.sync_all()?;
+        host_fs::sync_dir(path)
+    })();
+    if let Err(err) = marked {
+        log::warn!("cladefs: marking {} unmade again: {err}", path.display());
+    }
 }
 
 /// [`left_unmade_on`] on the process's default host outside `madsim`.
@@ -238,22 +249,23 @@ pub fn left_unmade(path: &Path) {
 }
 
 /// cladefs: whether `path` is a directory a cell's making left unmade on `host` (TASK-79.84,
-/// TASK-196, board 10506).
-pub fn unmade_host_on(host: &Host, path: &Path) -> bool {
+/// TASK-196, board 10506). A `stat` that fails says neither: its error, which a caller removing
+/// what is unmade must not take for "unmade", a whole cell's description unread (board 14795).
+pub fn unmade_host_on(host: &Host, path: &Path) -> std::io::Result<bool> {
     if host.left_unmade.lock().unwrap().contains(&crate::deferral::key(path)) {
         return host_fs::is_dir(path);
     }
     // cladefs: whole here, its durability deferred (board 7420).
     if crate::deferral::made_here_on(host, path) {
-        return false;
+        return Ok(false);
     }
-    host_fs::is_dir(path)
-        && (!host_fs::exists(path.join(DESCRIPTION)) || host_fs::exists(path.join(UNMADE)))
+    Ok(host_fs::is_dir(path)?
+        && (!host_fs::exists(path.join(DESCRIPTION))? || host_fs::exists(path.join(UNMADE))?))
 }
 
 /// [`unmade_host_on`] on the process's default host outside `madsim`.
 #[cfg(not(madsim))]
-pub fn unmade_host(path: &Path) -> bool {
+pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
     unmade_host_on(Host::process(), path)
 }
 
@@ -307,7 +319,11 @@ pub async fn delete_host_on(
 ) -> Result<(), Error> {
     // cladefs: its disk work off the runtime's threads, `before` awaited between (TASK-685.3).
     use crate::upload::blocking;
-    if !blocking(|| host_fs::exists(path.join(DESCRIPTION))) {
+    // A `stat` of its description that fails is no deletion part way: the cell's bucket side
+    // would be left for good (board 14795).
+    let described = blocking(|| host_fs::exists(path.join(DESCRIPTION)))
+        .with_context(|| format!("a stat of {}'s description", path.display()))?;
+    if !described {
         return blocking(|| remove_cell_dir_on(host, path));
     }
     let (cell, dir) = blocking(|| -> Result<_, Error> {
@@ -357,8 +373,8 @@ pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
     crate::deferral::forget_on(host, cell_dir);
     let removed = crate::footprint::removing_on(host, cell_dir, || remove_cell(cell_dir));
     // cladefs: what a failed making left gone, its last step failing or not, what is made there
-    // next is what it is.
-    if !host_fs::exists(cell_dir) {
+    // next is what it is. Known gone alone: a `stat` failing leaves it unmade.
+    if matches!(host_fs::exists(cell_dir), Ok(false)) {
         host.left_unmade.lock().unwrap().remove(&crate::deferral::key(cell_dir));
     }
     removed
@@ -373,7 +389,7 @@ pub fn remove_cell_dir(cell_dir: &Path) -> Result<(), Error> {
 /// cladefs: whether the directory at `path` is a cell's going ([`remove_cell_dir`]): its
 /// description renamed, the rest going, a removal stopped part way among them, which removing it
 /// again finishes (board 5730).
-pub fn deleting_host(path: &Path) -> bool {
+pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
     host_fs::exists(path.join(DELETED))
 }
 
@@ -660,6 +676,44 @@ mod tests {
         path
     }
 
+    /// Board 14798: a cell's making that failed after it was made whole, its removal failing too,
+    /// is unmade on the disk as well as in the host's memory: a restart, a host of no memory of it,
+    /// finds it unmade, not a cell.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn makings_left_unmade_stay_unmade_across_a_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = stored(temp.path()).await;
+        assert!(!host_fs::may_block(|| unmade_host(&path)).unwrap());
+        host_fs::may_block(|| left_unmade_on(&Host::new(), &path));
+        let restarted = Host::new();
+        assert!(host_fs::may_block(|| unmade_host_on(&restarted, &path)).unwrap());
+    }
+
+    /// Board 14795: a whole cell whose description can't be stat'd (a failing disk's `EIO`; a link
+    /// to itself here, `ELOOP`) is neither unmade nor a deletion part way: asking fails, and a
+    /// deletion fails before it removes anything or skips deleting the cell elsewhere.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cells_whose_description_stat_fails_are_neither_unmade_nor_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = stored(temp.path()).await;
+        host_fs::may_block(|| {
+            host_fs::rename(path.join(DESCRIPTION), path.join("store.real")).unwrap();
+            std::os::unix::fs::symlink(DESCRIPTION, path.join(DESCRIPTION)).unwrap();
+        });
+        let unmade = host_fs::may_block(|| unmade_host(&path)).map_err(|err| err.raw_os_error());
+        assert_eq!(unmade, Err(Some(libc::ELOOP)));
+        let called = std::cell::Cell::new(false);
+        let deleted = delete_host(&path, async |_| Ok(called.set(true))).await;
+        assert!(format!("{:#}", deleted.unwrap_err()).contains("a stat of"));
+        assert_eq!(
+            (
+                called.get(),
+                host_fs::may_block(|| host_fs::exists(path.join("store.real"))).unwrap()
+            ),
+            (false, true)
+        );
+    }
+
     /// A deletion that stopped partway, its description renamed and part of the rest gone, is
     /// finished by deleting again, which calls nothing to delete the cell elsewhere; and so is
     /// a directory a cell's making left before its description, holding files of no cell's.
@@ -672,7 +726,7 @@ mod tests {
             host_fs::remove_dir_all(path.join(crate::layout::LOGS)).unwrap();
         });
         delete_host(&path, async |_| Err(anyhow!("called"))).await.unwrap();
-        assert!(!host_fs::may_block(|| host_fs::exists(&path)));
+        assert!(!host_fs::may_block(|| host_fs::exists(&path).unwrap()));
 
         let unmade = temp.path().join("unmade");
         host_fs::may_block(|| {
@@ -680,7 +734,7 @@ mod tests {
             host_fs::write(unmade.join("stray"), "").unwrap();
         });
         delete_host(&unmade, async |_| Err(anyhow!("called"))).await.unwrap();
-        assert!(!host_fs::may_block(|| host_fs::exists(&unmade)));
+        assert!(!host_fs::may_block(|| host_fs::exists(&unmade).unwrap()));
     }
 
     /// A deletion calls `before` with the cell, while the cell is open nowhere, before
@@ -693,7 +747,8 @@ mod tests {
         let opened = open(&path).unwrap();
         let refused = delete_host(&path, async |_| Err(anyhow!("called"))).await;
         assert!(
-            refused.is_err() && host_fs::may_block(|| host_fs::exists(&path.join(DESCRIPTION))),
+            refused.is_err()
+                && host_fs::may_block(|| host_fs::exists(path.join(DESCRIPTION)).unwrap()),
             "{refused:?}"
         );
         drop(opened);
@@ -703,7 +758,7 @@ mod tests {
         let called = std::cell::Cell::new(None);
         delete_host(&path, async |cell| Ok(called.set(Some(cell)))).await.unwrap();
         assert_eq!(
-            (called.get(), host_fs::may_block(|| host_fs::exists(&path))),
+            (called.get(), host_fs::may_block(|| host_fs::exists(&path).unwrap())),
             (Some(bucket_cell::layout::test_cell(3)), false)
         );
     }
