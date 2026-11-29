@@ -96,8 +96,29 @@ pub struct BucketKms<B> {
 #[derive(Default)]
 struct HeldKeks {
     tenants: HashMap<u64, Held>,
-    /// Advanced under the same lock that publishes reads, even if no KEK was held.
+    /// Advanced by every forget, under the same lock that publishes reads, even if no KEK was
+    /// held: what a read begun at one generation compares a forget of its tenant's with.
     generation: u64,
+    /// The generation each tenant was last forgotten at, while reads are in flight: a read of a
+    /// tenant forgotten since it began publishes nothing, and fails; a forget of another tenant
+    /// fails no read (board 14742, its host forgetting tenants often). Emptied whenever no read
+    /// is in flight, which bounds it.
+    forgotten: HashMap<u64, u64>,
+    /// The reads in flight ([`Reading`]).
+    reading: usize,
+}
+
+/// A KEK read in flight, counted in its [`HeldKeks`] while it is: dropped, done or cancelled.
+struct Reading<'a>(&'a Mutex<HeldKeks>);
+
+impl Drop for Reading<'_> {
+    fn drop(&mut self) {
+        let mut held = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        held.reading -= 1;
+        if held.reading == 0 {
+            held.forgotten.clear();
+        }
+    }
 }
 
 /// A tenant's KEK as a host read it.
@@ -212,18 +233,19 @@ impl<B: Bucket> BucketKms<B> {
     /// `make`, made. Refused if the object is a tombstone, or missing and not to be made: the
     /// tenant is destroyed.
     async fn kek(&self, tenant: u64, make: bool) -> Result<Arc<TenantKek>, Error> {
-        let (read, generation) = {
-            let held = self.held.lock().unwrap();
+        let (read, generation, _reading) = {
+            let mut held = self.held.lock().unwrap();
             if let Some(kept) = held.tenants.get(&tenant)
                 && kept.read.elapsed() < self.fresh_for
             {
                 return Ok(kept.kek.clone());
             }
-            (Instant::now(), held.generation)
+            held.reading += 1;
+            (Instant::now(), held.generation, Reading(&self.held))
         };
         let kek = self.read(tenant, make).await;
         let mut held = self.held.lock().unwrap();
-        if held.generation != generation {
+        if held.forgotten.get(&tenant).is_some_and(|&forgotten| forgotten > generation) {
             return Err(Error::Io {
                 tenant,
                 source: std::io::Error::new(
@@ -313,6 +335,10 @@ impl<B: Bucket> Kms for BucketKms<B> {
     fn forget(&self, tenant: u64) {
         let mut held = self.held.lock().unwrap();
         held.generation += 1;
+        let generation = held.generation;
+        if held.reading > 0 {
+            held.forgotten.insert(tenant, generation);
+        }
         held.tenants.remove(&tenant);
     }
 
@@ -1593,7 +1619,6 @@ mod tests {
     /// retries: the other tenant's open or create fails EACCES (`Error::Kms`), over and over on a
     /// host serving a destroyed tenant whose cells are asked for.
     #[test]
-    #[ignore = "board 14742: forgetting one tenant fails other tenants' KEK reads in flight"]
     fn forgetting_a_tenant_fails_no_other_tenants_kek_read() {
         use crate::testing::Fault;
         use std::task::{Context, Poll};
