@@ -191,7 +191,9 @@ pub async fn registry_once(bucket: &impl Bucket) -> Result<Option<Registry>, Err
 /// cladefs: whether `err` is a read of a bucket's identity or its registry of buckets failing,
 /// asked once ([`get_once`], [`registry_once`]): its bucket out of reach, which says nothing of
 /// what it holds, and may answer if asked again. Any other is for good: a bucket no registry
-/// records, another at its URL, a URL or an option that opens none.
+/// records, another at its URL, a URL or an option that opens none. Asked by the routed bucket and
+/// the bucket KMS alone, of the full build.
+#[cfg(feature = "full")]
 pub(crate) fn unreached(err: &Error) -> bool {
     let read = |key: &str| matches!(err, Error::Read(why) if why.starts_with(key));
     read(layout::IDENTITY) || read(layout::BUCKETS)
