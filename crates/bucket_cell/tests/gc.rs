@@ -651,9 +651,17 @@ fn sweeps_write_json_report_and_extended_prometheus_metrics() {
     assert!(report.object_sizes.stats.count > 0);
 
     let prom = std::fs::read_to_string(&prom_file).unwrap();
-    assert!(prom.contains("cladefs_gc_bucket_gate_version{knob=\"storage\"} 1"), "{prom}");
+    let expected_storage = format!(
+        "cladefs_gc_bucket_gate_version{{knob=\"storage\"}} {}",
+        formats::gates::CURRENT_STORAGE
+    );
+    let expected_head = format!(
+        "cladefs_gc_format_cells{{scope=\"head\",version=\"{}\"}} 2",
+        bucket_cell::layout::FORMAT.current
+    );
+    assert!(prom.contains(&expected_storage), "{prom}");
     assert!(prom.contains("cladefs_gc_tenants_observed 2"), "{prom}");
-    assert!(prom.contains("cladefs_gc_format_cells{scope=\"head\",version=\"35\"} 2"), "{prom}");
+    assert!(prom.contains(&expected_head), "{prom}");
     assert!(prom.contains("cladefs_gc_object_size_bytes_count "), "{prom}");
     assert!(prom.contains("cladefs_gc_cell_size_bytes_count 2"), "{prom}");
     assert!(!prom.contains("tenant="), "high-cardinality tenant label leaked into prom: {prom}");

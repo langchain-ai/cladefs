@@ -9365,3 +9365,206 @@ fn promote_ephemeral_crash_recovery_and_refusals() {
     assert_eq!(read(&client, ext, 0, ps).unwrap(), pattern(55, ps));
     drop(client);
 }
+
+/// Board 15005 (review 236 findings 1216, 1221, 1222, 1223, 1224, 1225):
+/// - Finding 1216: unaccepted incoming migration (`Migrating::Receiving` in journal after rename
+///   into managed path) is refused with `EBUSY` by both `prepare_on` and `promote_on`.
+/// - Finding 1221: retry after a failed ephemeral reference retirement (`PROMOTED_MARKER` already
+///   present) still executes `retire_if_noted` and cleans up the ephemeral reference & journal.
+/// - Finding 1222: `migrate_on` is refused with `EBUSY` while pre-copy is active.
+/// - Finding 1223: cutover honors upload memory budget (`writer.budget()`).
+/// - Finding 1224: `prepare_on` with an explicit token (`50`) is honored by a subsequent
+///   default-token (`0`) `promote_on`, and `abort_on` clears any persisted prepared token.
+/// - Finding 1225: `abort_on` after completed cutover returns `EEXIST` (not `ENOENT`).
+#[cfg(not(madsim))]
+#[test]
+fn promote_ephemeral_review_236_regressions() {
+    host();
+    let ps = page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let daemon = crate::Daemon::process();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+
+    // 1. Finding 1224 & 1225: `prepare_on(token = 50)` followed by `promote_on(token = 0)`
+    // publishes `Head.token == 50` (refusing lower token 2 with ESTALE), and `abort_on` after
+    // cutover returns `EEXIST`.
+    let tok_path = dir.path().join("tok-cell");
+    let tok_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &tok_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let client = CellClient::connect(&socket, &tok_path, 1 << 24).unwrap();
+    write(&client, ExtentId { cell: tok_id.id, sequence: 1 }, 0, &pattern(61, ps)).unwrap();
+    client.commit(Some(b"tok")).unwrap();
+    drop(client);
+
+    control(crate::promote::prepare_on(daemon, tok_path.clone(), 50)).unwrap();
+    // Finding 1222: outgoing migration is refused while pre-copy is active.
+    let mig_err =
+        control(crate::migration::migrate_on(daemon, tok_path.clone(), "127.0.0.1:1".into()))
+            .unwrap_err();
+    assert_eq!(crate::control::errno(&mig_err), Some(Errno::EBUSY));
+
+    // Cutover with default token (0) must publish token 50 from prepare_on.
+    control(crate::promote::promote_on(daemon, tok_path.clone(), 0)).unwrap();
+    let head = control(bucket_cell::head::get(&*bucket, tok_id)).unwrap().unwrap();
+    assert_eq!(head.token, 50, "prepare token must be honored on default-token cutover (#1224)");
+    assert_eq!(head.promoting, None);
+
+    // Taking with a lower token (2) must fail with ESTALE.
+    let stale_dir = dir.path().join("stale-take");
+    let stale_err = match control(cladefs_core::open_cell::Opening::here().unwrap().take(
+        &stale_dir,
+        1 << 24,
+        tok_id,
+        Some(2),
+    )) {
+        Ok(_) => panic!("taking with token 2 below published token 50 must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(stale_err.errno(), Some(Errno::ESTALE));
+
+    // Finding 1225: aborting after completed cutover returns EEXIST, not ENOENT.
+    let abort_err = control(crate::promote::abort_on(daemon, tok_path.clone())).unwrap_err();
+    assert_eq!(
+        crate::control::errno(&abort_err),
+        Some(Errno::EEXIST),
+        "abort after completed promotion must return EEXIST (#1225)"
+    );
+
+    // Aborting a prepared cell clears its persisted token so a subsequent promote with default
+    // token uses the host's default token (1), not the aborted prepare's token (99).
+    let abort_tok_path = dir.path().join("abort-tok-cell");
+    let abort_tok_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &abort_tok_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    control(crate::promote::prepare_on(daemon, abort_tok_path.clone(), 99)).unwrap();
+    control(crate::promote::abort_on(daemon, abort_tok_path.clone())).unwrap();
+    control(crate::promote::promote_on(daemon, abort_tok_path.clone(), 0)).unwrap();
+    let head_ab = control(bucket_cell::head::get(&*bucket, abort_tok_id)).unwrap().unwrap();
+    assert_eq!(head_ab.token, 1, "aborted prepare token must not leak into later promote");
+
+    // 2. Finding 1216: unaccepted incoming migration (`Migrating::Receiving` in journal) is
+    // refused by both `prepare_on` and `promote_on` with `EBUSY`.
+    let parent_path = dir.path().join("mig-parent");
+    let parent_client = CellClient::connect(&socket, &parent_path, 1 << 24).unwrap();
+    write(
+        &parent_client,
+        ExtentId { cell: parent_client.cell(), sequence: 1 },
+        0,
+        &pattern(71, ps),
+    )
+    .unwrap();
+    parent_client.commit(Some(b"p")).unwrap();
+    let ver = parent_client.make_version().unwrap();
+    control(crate::cells::sync(daemon, parent_path.clone())).unwrap();
+    drop(parent_client);
+
+    let incoming_path = dir.path().join("incoming-child");
+    let incoming_id = control(crate::cells::fork_ephemeral_of_version(
+        daemon,
+        version_cell(ver),
+        ver.version,
+        incoming_path.clone(),
+        None,
+    ))
+    .unwrap();
+    // Simulate target state after rename into managed path and before `host.accept()` + clearing
+    // `entry.migrating`: mark `Migrating::Receiving` in the ephemeral journal.
+    let mut entry = ephemeral.entry(incoming_id).unwrap().unwrap();
+    entry.migrating = Some(cladefs_core::ephemeral_host::Migrating::Receiving { id: 42, token: 7 });
+    ephemeral.note(&entry).unwrap();
+
+    let prep_busy =
+        control(crate::promote::prepare_on(daemon, incoming_path.clone(), 0)).unwrap_err();
+    assert_eq!(crate::control::errno(&prep_busy), Some(Errno::EBUSY));
+    let prom_busy =
+        control(crate::promote::promote_on(daemon, incoming_path.clone(), 0)).unwrap_err();
+    assert_eq!(crate::control::errno(&prom_busy), Some(Errno::EBUSY));
+
+    // Clear `migrating` (as `host.note(&taken)` does after `host.accept()`): promotion now works!
+    entry.migrating = None;
+    ephemeral.note(&entry).unwrap();
+
+    // 3. Finding 1221: promote completes flip (`PROMOTED_MARKER` written), then simulate a failed
+    // retirement by leaving the journal entry + ephemeral reference in place; retrying `promote_on`
+    // on the same daemon must still execute `retire_if_noted` and remove both.
+    let saved_entry = ephemeral.entry(incoming_id).unwrap().unwrap();
+    control(crate::promote::promote_on(daemon, incoming_path.clone(), 0)).unwrap();
+    assert!(ephemeral.entry(incoming_id).unwrap().is_none());
+    // Re-insert the ephemeral reference and journal note (as if retirement failed after flip).
+    control(bucket_cell::lifecycle::refer_ephemeral(
+        &*bucket,
+        saved_entry.origin,
+        ephemeral.incarnation(),
+        incoming_id,
+    ))
+    .unwrap();
+    ephemeral.note(&saved_entry).unwrap();
+    let eref_key = bucket_cell::layout::ephemeral_reference(
+        saved_entry.origin.parent,
+        saved_entry.origin.at,
+        ephemeral.incarnation(),
+        incoming_id,
+    );
+    assert!(control(bucket_cell::bucket::head(&*bucket, &eref_key)).unwrap().is_some());
+    // Retry promote_on on the same daemon: must NOT short-circuit on PROMOTED_MARKER.
+    let retry = control(crate::promote::promote_on(daemon, incoming_path.clone(), 0)).unwrap();
+    assert_eq!(retry.cell, incoming_id);
+    assert!(
+        ephemeral.entry(incoming_id).unwrap().is_none(),
+        "retry must remove stale ephemeral journal entry (#1221)"
+    );
+    assert!(
+        control(bucket_cell::bucket::head(&*bucket, &eref_key)).unwrap().is_none(),
+        "retry must retire stale ephemeral bucket reference (#1221)"
+    );
+
+    // 4. Finding 1223: promote a multi-extent cell and verify upload budget recorded the bytes.
+    let budget_path = dir.path().join("budget-cell");
+    let budget_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &budget_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let client = CellClient::connect(&socket, &budget_path, 1 << 24).unwrap();
+    for seq in 1..=4u64 {
+        write(
+            &client,
+            ExtentId { cell: budget_id.id, sequence: seq },
+            0,
+            &pattern(80 + seq as u8, 64 << 10),
+        )
+        .unwrap();
+    }
+    client.commit(Some(b"budget")).unwrap();
+    drop(client);
+    let runtime = cladefs_core::bucket::runtime_on(&daemon.host).unwrap();
+    let res = control(crate::promote::promote_on(daemon, budget_path.clone(), 0)).unwrap();
+    assert_eq!(res.extents_uploaded, 4);
+    let (held_now, peak) = runtime.uploads.held();
+    assert_eq!(held_now, 0, "all upload budget slots must be released after cutover");
+    assert!(
+        peak >= 4 * (64 << 10),
+        "promotion must account segment bytes against upload budget (#1223)"
+    );
+}

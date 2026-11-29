@@ -51,6 +51,8 @@ pub struct Closed<F> {
     pub keys: std::sync::Arc<bucket_cell::keys::Ring>,
     /// cladefs: the length of its data, framed ([`bucket_cell::Objects::data_len`]).
     pub data_len: u64,
+    /// cladefs: bucket layout format version to stamp on restamped footers (doc-28).
+    pub bucket_format: u32,
 }
 
 impl<F: File> Closed<F> {
@@ -65,7 +67,7 @@ impl<F: File> Closed<F> {
         let keys = &self.keys.of(self.footer.cell.id);
         extent_frame::restamp(
             &object,
-            &bucket_cell::layout::encode_segment_footer(&self.footer),
+            &bucket_cell::layout::encode_segment_footer_as(&self.footer, self.bucket_format),
             keys,
         )
         .map_err(io::Error::other)

@@ -310,7 +310,7 @@ pub(crate) async fn take(
             lease => now.saturating_add(lease),
         };
         let lease = CollectorLease {
-            format: FORMAT.current,
+            format: crate::layout::format_for_storage(bucket.ratchet().storage()),
             epoch,
             holder,
             until,

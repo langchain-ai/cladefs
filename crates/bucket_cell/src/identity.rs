@@ -227,11 +227,11 @@ pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity,
     // Its gates made, or found to be ones this build reads: what they say is the ratchet's to
     // read, not this formatting's.
     crate::gates::ensure_formatted(bucket).await?;
+    let write_format = layout::format_for_storage(bucket.ratchet().storage());
     let identity = match get(bucket).await? {
         Some(found) => found,
         None => {
-            let made =
-                Identity { format: layout::FORMAT.current, number: ROOT, id: bucket.random_u64() };
+            let made = Identity { format: write_format, number: ROOT, id: bucket.random_u64() };
             match bucket::create(bucket, layout::IDENTITY, layout::encode(&made)).await? {
                 Created::Created(_) => made,
                 // Another formatting's, or addition's, first.
@@ -241,8 +241,7 @@ pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity,
     };
     if identity.number == ROOT && registry_versioned(bucket).await?.is_none() {
         let entry = Entry { number: ROOT, id: identity.id, details: details.clone() };
-        let registry =
-            Registry { format: layout::FORMAT.current, version: 1, buckets: vec![entry] };
+        let registry = Registry { format: write_format, version: 1, buckets: vec![entry] };
         // Another formatting's, first, if it exists: of the same identity.
         bucket::create(bucket, layout::BUCKETS, layout::encode(&registry)).await?;
     }
@@ -319,7 +318,7 @@ pub async fn add(
         let number = registry.next()?;
         let entry = Entry { number, id: root.random_u64(), details: details.clone() };
         let mut changed = registry.clone();
-        changed.format = layout::FORMAT.current;
+        changed.format = layout::format_for_storage(root_gates.storage);
         changed.version += 1;
         for root_entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
             root_entry.details = std::mem::take(&mut root_entry.details).or(root_details);
@@ -334,7 +333,11 @@ pub async fn add(
     };
     copy_tombstones(root, new, entry.number).await?;
     crate::gates::spread(root_gates, new).await?;
-    let identity = Identity { format: layout::FORMAT.current, number: entry.number, id: entry.id };
+    let identity = Identity {
+        format: layout::format_for_storage(root_gates.storage),
+        number: entry.number,
+        id: entry.id,
+    };
     match bucket::create(new, layout::IDENTITY, layout::encode(&identity)).await? {
         Created::Created(_) => Ok((identity, registry)),
         Created::Exists(object) => match decode::<Identity>(&object.bytes)? {
@@ -372,7 +375,7 @@ pub async fn record_master_key(
             Some(_) => {}
         }
         let mut changed = registry.clone();
-        changed.format = layout::FORMAT.current;
+        changed.format = layout::format_for_storage(root.ratchet().storage());
         changed.version += 1;
         for entry in changed.buckets.iter_mut().filter(|entry| entry.number == number) {
             entry.details.master_key_id = Some(master_key_id.to_owned());

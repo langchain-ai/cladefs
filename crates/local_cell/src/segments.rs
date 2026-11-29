@@ -1560,10 +1560,20 @@ impl<F: File> Unframed<F> {
     /// extents stored on their own its footer names are durable first, so that a framed file a
     /// crash leaves whole names none torn (TASK-165.9). `ahead`, what looks ahead at its parts
     /// took, by part, as it filled ([`Segments::take_seen`], TASK-400).
+    #[cfg(test)]
     pub fn frame<D: Dir<File = F>>(
         self,
         dir: &D,
         ahead: Vec<Option<Looked>>,
+    ) -> Result<Arc<Framed<F>>, Error> {
+        self.frame_as(dir, ahead, bucket_cell::layout::FORMAT.current)
+    }
+
+    pub fn frame_as<D: Dir<File = F>>(
+        self,
+        dir: &D,
+        ahead: Vec<Option<Looked>>,
+        bucket_format: u32,
     ) -> Result<Arc<Framed<F>>, Error> {
         // cladefs: timed, phase by phase (TASK-165.9), with its waits to run (TASK-336).
         let mut timing = Timing::since(Instant::now());
@@ -1577,7 +1587,7 @@ impl<F: File> Unframed<F> {
         }
         own.sync(dir)?;
         timing.took(framing_phase::OWN);
-        let footer = bucket_cell::layout::encode_segment_footer(&self.footer);
+        let footer = bucket_cell::layout::encode_segment_footer_as(&self.footer, bucket_format);
         let (path, raw_path) = (framing_path(self.number), open_segment_path(self.number));
         let raw_file = match self.raw {
             Some(raw) => raw,

@@ -241,7 +241,7 @@ pub use host::{
     delete_host_on, deleting_host, host_bucket, host_cell, host_ephemeral, host_kind,
     host_local_checkpoint_on, host_token, host_version, left_unmade_on, made_host_on,
     mark_promote_prepared_on, mark_promoting_on, place, place_host_on, promote_host_dir_on,
-    remove_cell_dir_on, unmade_host_on,
+    read_promote_prepared_token_on, remove_cell_dir_on, unmade_host_on,
 };
 #[cfg(not(madsim))]
 pub use host::{

@@ -86,14 +86,12 @@ pub(crate) fn current_formats() -> proto::Formats {
 }
 
 fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {
-    // Branch on `ratchet.storage()` here whenever a future `storage >= 2` bump introduces a new
-    // write version for any migrated family.
-    let _storage = ratchet.storage();
+    let storage = ratchet.storage();
     let mut versions = proto::Formats {
         cell_directory: local_cell::FORMAT.current,
         cell_records: cladefs_core::cell_dir::FORMAT.current,
         extent_frame: extent_frame::FORMAT.current,
-        bucket_layout: bucket_cell::layout::FORMAT.current,
+        bucket_layout: bucket_cell::layout::format_for_storage(storage),
         cell_directory_oldest: local_cell::FORMAT.oldest,
         cell_records_oldest: cladefs_core::cell_dir::FORMAT.oldest,
         extent_frame_oldest: extent_frame::FORMAT.oldest,

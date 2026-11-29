@@ -558,10 +558,14 @@ pub(super) async fn migrate_on(
 ) -> Result<u64, Status> {
     let to = String::new();
     let path = crate::cells::cell_dir_key(&path);
+    // Reserve the outgoing migration slot *before* checking `daemon.promotions.is_busy` (board
+    // 15005, review 236 finding 1222): `prepare_on` / `promote_on` hold `migration::guard_delete`
+    // across inserting their promotion slot, so checking `is_busy` after `Reserved::new` closes
+    // the TOCTOU window where both could be admitted concurrently.
+    let reserved = Reserved::new(daemon, &path).map_err(control_errno)?;
     if daemon.promotions.is_busy(&path) {
         return Err(control_errno(Errno::EBUSY));
     }
-    let reserved = Reserved::new(daemon, &path).map_err(control_errno)?;
     let read = path.clone();
     let local = Arc::clone(daemon.host.local());
     let (cell, parent) = crate::cells::blocking(move || {

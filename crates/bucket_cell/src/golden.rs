@@ -183,6 +183,7 @@ fn head_root() -> Head {
             }),
         }),
         fast_wal: None,
+        promoting: None,
     }
 }
 
@@ -202,6 +203,18 @@ fn head_fast_wal() -> Head {
             fsync: Fsync::FastWal,
             active: Some(ActiveWal { epoch: 3, bucket: "s3://cladefs-wal--use1-az4--x-s3".into() }),
         }),
+        ..Head::default()
+    }
+}
+
+fn head_promoting() -> Head {
+    let origin = Origin { parent: PARENT, at: 11, epoch: 2 };
+    Head {
+        format: FORMAT.current,
+        owner: 0x8888,
+        made: Made::Clone(origin),
+        kind: Some(CellKind::Fxfs),
+        promoting: Some(0xfeed_face_0001),
         ..Head::default()
     }
 }
@@ -392,6 +405,7 @@ impl formats::golden::Family for BucketLayout {
             ("head-forking", layout::encode(&head_forking())),
             ("head-clone", layout::encode(&head_clone())),
             ("head-fast-wal", layout::encode(&head_fast_wal())),
+            ("head-promoting", layout::encode(&head_promoting())),
             ("collector-lease", layout::encode(&collector_lease())),
             ("identity", layout::encode(&identity_obj())),
             ("registry", layout::encode(&registry_obj())),
@@ -464,7 +478,18 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(34)),
             },
-            35 => Self::read_as(case, bytes, Some(35)),
+            35 => match case {
+                "head-root" | "head-forking" | "head-clone" | "head-fast-wal" => {
+                    let head: layout::v35::Head =
+                        layout::decode(bytes).map_err(|err| err.to_string())?;
+                    if head.format != 35 {
+                        return Err(format!("expected format 35 head, got {}", head.format));
+                    }
+                    Ok(format!("{head:#?}"))
+                }
+                _ => Self::read_as(case, bytes, Some(35)),
+            },
+            36 => Self::read_as(case, bytes, Some(36)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -477,12 +502,13 @@ impl formats::golden::Family for BucketLayout {
         let head = match version {
             31 => layout::v31::Head::fingerprint(),
             32..=34 => layout::v32::Head::fingerprint(),
-            35 => Head::fingerprint(),
+            35 => layout::v35::Head::fingerprint(),
+            36 => Head::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34 | 35 => Mirror::fingerprint(),
+            34..=36 => Mirror::fingerprint(),
             _ => return None,
         };
         Some(
@@ -512,7 +538,7 @@ impl BucketLayout {
     fn read_as(case: &str, bytes: &[u8], version: Option<u32>) -> Result<String, String> {
         let fmt = |res: Result<String, crate::Error>| res.map_err(|err| err.to_string());
         match case {
-            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" => {
+            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" | "head-promoting" => {
                 fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}")))
             }
             "collector-lease" => {

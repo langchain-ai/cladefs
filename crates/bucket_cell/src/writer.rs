@@ -194,12 +194,8 @@ impl<B: Bucket> Writer<B> {
     ) -> Result<Self, Error> {
         let kms = crate::keys::testing::host_kms();
         let read = head::read(&*bucket, cell).await?;
-        let taking = head::Taking {
-            holder,
-            token: u64::MAX,
-            for_promotion: true,
-            ..head::Taking::default()
-        };
+        let taking =
+            head::Taking { holder, token: 0, for_promotion: true, ..head::Taking::default() };
         let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
         let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
         Self::holding(bucket, cell, held, None, ring).await
@@ -364,14 +360,37 @@ impl<B: Bucket> Writer<B> {
         let span = trace::Span::start("upload.segment");
         span.set_cell(self.cell);
         span.set_count(trace::SEGMENT, segment);
-        let uploaded = span.around(self.upload_segment(segment, &span)).await;
+        let uploaded = span.around(self.upload_segment(segment, &span, false)).await;
+        span.result(&uploaded);
+        uploaded
+    }
+
+    /// cladefs: uploads `segment` using a [`fetch::Slot`] already acquired on [`Self::budget`]
+    /// before the caller read and framed the in-memory segment body (board 15005, review 236
+    /// finding 1223), keeping the slot held until the segment's in-memory `Body` is dropped on
+    /// completion without double-charging `self.budget`.
+    pub async fn upload_pregranted(
+        &self,
+        segment: u64,
+        slot: crate::fetch::Slot,
+    ) -> Result<(), Error> {
+        let span = trace::Span::start("upload.segment");
+        span.set_cell(self.cell);
+        span.set_count(trace::SEGMENT, segment);
+        let uploaded = span.around(self.upload_segment(segment, &span, true)).await;
+        drop(slot);
         span.result(&uploaded);
         uploaded
     }
 
     /// Uploads segment `segment`, as [`Writer::upload`] says, saying its extents and bytes on
     /// `span`.
-    async fn upload_segment(&self, segment: u64, span: &trace::Span) -> Result<(), Error> {
+    async fn upload_segment(
+        &self,
+        segment: u64,
+        span: &trace::Span,
+        pregranted: bool,
+    ) -> Result<(), Error> {
         let Some((footer, framed, own)) = self.inner().pending.get(&segment).and_then(|pending| {
             let (framed, own) = pending.objects.clone()?;
             Some((pending.footer.clone(), framed, own))
@@ -399,7 +418,12 @@ impl<B: Bucket> Writer<B> {
             }
         };
         failpoint!("writer::upload");
-        match self.create(&key, &framed, taken).await {
+        let created = if pregranted {
+            self.create_pregranted(&key, &framed, taken).await
+        } else {
+            self.create(&key, &framed, taken).await
+        };
+        match created {
             Err(error) => Err(self.stop(error)),
             Ok(Created::Created(_)) => {
                 failpoint!("writer::uploaded");
@@ -517,6 +541,15 @@ impl<B: Bucket> Writer<B> {
         check: impl FnOnce(&[u8]) -> Result<(), Error>,
     ) -> Result<Created, Error> {
         let _grant = self.budget.enter(Priority::Demand, body.len).1.await;
+        self.create_pregranted(key, body, check).await
+    }
+
+    async fn create_pregranted(
+        &self,
+        key: &str,
+        body: &Body,
+        check: impl FnOnce(&[u8]) -> Result<(), Error>,
+    ) -> Result<Created, Error> {
         let bytes = body.read().map_err(|err| Error::Read(format!("{key}: {err}")))?;
         check(&bytes)?;
         Ok(bucket::create(&*self.bucket, key, bytes).await?)
@@ -620,8 +653,9 @@ impl<B: Bucket> Writer<B> {
                 state.spent.insert_run(start, end);
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
+            let format = layout::format_for_storage(self.bucket.ratchet().storage());
             let (checkpoint_bytes, _kept) =
-                crate::checkpoint::encode_kept(&state, self.keys.try_encrypting()?);
+                crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
             (state, checkpoint_bytes)
         };
         let key = layout::checkpoint(self.cell, through, self.epoch);
@@ -648,6 +682,7 @@ impl<B: Bucket> Writer<B> {
                 let mut next = held.head.clone().holding(self.epoch, through + 1).naming(named);
                 next.checkpoint = Some((through, self.epoch));
                 next.token = final_token;
+                next.promoting = None;
                 if let Some(fast_wal) = &fast_wal_switch {
                     next.fast_wal = fast_wal.clone();
                 }
@@ -804,8 +839,9 @@ impl<B: Bucket> Writer<B> {
         let key = layout::checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
+        let format = layout::format_for_storage(self.bucket.ratchet().storage());
         let (checkpoint, kept) =
-            crate::checkpoint::encode_kept(&state, self.keys.try_encrypting()?);
+            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
         bucket::create(&*self.bucket, &key, checkpoint).await?;
         {
             // Landed, and decided under the head, which acknowledgements hold as they swap it: a

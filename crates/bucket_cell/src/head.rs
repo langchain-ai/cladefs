@@ -184,13 +184,13 @@ pub async fn take(
         if head.shredded {
             return Err(crate::keys::shredded(cell));
         }
-        // cladefs: an unpromoted ephemeral-promotion head holds `token == u64::MAX` while
-        // `end == 0` so no remote placement can take or write to it before cutover (board 14975,
-        // review 231 finding 1171).
-        if head.token == u64::MAX && !taking.for_promotion {
+        // cladefs: an unpromoted ephemeral-promotion head carries `promoting: Some(incarnation)`
+        // (v36, board 15005) so no remote placement can take or write to it before cutover,
+        // without overloading `token == u64::MAX` (review 236 finding 1220).
+        if head.promoting.is_some() && !taking.for_promotion {
             return Err(Error::Stale);
         }
-        if taking.for_promotion && head.end > 0 {
+        if taking.for_promotion && head.promoting.is_none() {
             return Err(Error::Stale);
         }
         if rules().tokens && head.token > token {
@@ -245,6 +245,7 @@ pub async fn take(
             Ok(held) => return Ok(held),
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
+            Err(Unwritten::FormatGated(err)) => return Err(err),
         }
     }
 }
@@ -263,6 +264,7 @@ pub async fn swap(
         // cladefs: refused by the bucket, not fenced (board 5861).
         Unwritten::Refused(refused) => refused.into(),
         Unwritten::Changed => Error::Fenced,
+        Unwritten::FormatGated(err) => err,
     })
 }
 
@@ -274,6 +276,8 @@ pub(crate) enum Unwritten {
     Changed,
     /// cladefs: the bucket refused the write, for good (board 5861).
     Refused(bucket::Refused),
+    /// cladefs: writing this head requires a newer bucket storage-version ratchet (doc-28).
+    FormatGated(Error),
 }
 
 impl From<bucket::Refused> for Unwritten {
@@ -293,9 +297,11 @@ async fn write(
 ) -> Result<Held, Unwritten> {
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
     let swaps = found.head.as_ref().ok().and_then(Option::as_ref).map_or(0, |head| head.swaps + 1);
-    let next = Head { format: layout::FORMAT.current, swaps, ..next };
+    let mut next = Head { swaps, ..next };
+    let (format, bytes) =
+        next.encode_for_storage(bucket.ratchet().storage()).map_err(Unwritten::FormatGated)?;
+    next.format = format;
     let key = layout::head(cell);
-    let bytes = layout::encode(&next);
     let version = match rules().head_swap {
         true => {
             // A head found was found in an object: a write of none is a maker's ([`birth`]).
@@ -318,8 +324,11 @@ pub(crate) async fn birth(
     cell: CellId,
     head: Head,
 ) -> Result<Held, Unwritten> {
-    let head = Head { format: layout::FORMAT.current, swaps: 0, ..head };
-    match bucket::create(bucket, &layout::head(cell), layout::encode(&head)).await? {
+    let mut head = Head { swaps: 0, ..head };
+    let (format, bytes) =
+        head.encode_for_storage(bucket.ratchet().storage()).map_err(Unwritten::FormatGated)?;
+    head.format = format;
+    match bucket::create(bucket, &layout::head(cell), bytes).await? {
         Created::Created(version) => Ok(Held { head, version }),
         Created::Exists(_) => Err(Unwritten::Changed),
     }
@@ -353,6 +362,7 @@ pub(crate) async fn change_leaving<R>(
             Ok(held) => return Ok((result, held.read())),
             Err(Unwritten::Changed) => found = read(bucket, cell).await?,
             Err(Unwritten::Refused(refused)) => return Err(refused.into()),
+            Err(Unwritten::FormatGated(err)) => return Err(err),
         }
     }
 }

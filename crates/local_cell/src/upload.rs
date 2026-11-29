@@ -731,12 +731,13 @@ pub async fn promote_take_writer(
 ) -> Result<(Writer<RoutedBucket>, RingHold), Failure> {
     let holder = bucket_cell::Bucket::random_u64(&*bucket);
     let read = head::read(&*bucket, cell).await?;
-    // cladefs: hold the `u64::MAX` pre-cutover sentinel token until `acknowledge_with_checkpoint`
-    // atomically publishes `end > 0` and sets the caller's real placement token (board 14975,
-    // review 231 finding 1171).
+    // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (v36, board
+    // 15005, review 236 finding 1220) rather than overloading `token == u64::MAX`, so promotion
+    // writers take at `token: 0` until `acknowledge_with_checkpoint` atomically clears `promoting`
+    // and publishes the caller's final placement token.
     let taking = head::Taking {
         holder,
-        token: u64::MAX,
+        token: 0,
         kind: Some(kind),
         for_promotion: true,
         ..head::Taking::default()

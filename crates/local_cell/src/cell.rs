@@ -543,7 +543,8 @@ impl<D: Dir> Framer<D> {
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
             drop(state);
-            let framed = whole.and_then(|()| unframed.frame(&*self.dir, ahead));
+            let bucket_format = bucket_layout_format(self.dir.host());
+            let framed = whole.and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format));
             state = self.lock();
             if self.wrote(&mut state, number, framed) {
                 // The host refused a thread to make it durable: on this one, as it would.
@@ -712,7 +713,12 @@ impl<D: Dir> Framer<D> {
             };
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
-            match state.standing.whole().and_then(|()| unframed.frame(&*self.dir, ahead)) {
+            let bucket_format = bucket_layout_format(self.dir.host());
+            match state
+                .standing
+                .whole()
+                .and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format))
+            {
                 Ok(framed) => {
                     state.segments.written(number, framed.clone());
                     state.framing.wrote(number, framed);
@@ -1346,11 +1352,16 @@ pub struct Relocating {
     pub data: Vec<u8>,
 }
 
+fn bucket_layout_format(host: Option<&Arc<crate::Host>>) -> u32 {
+    let storage = host.map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage());
+    bucket_cell::layout::format_for_storage(storage)
+}
+
 /// cladefs: the footer of `extent`'s own file, the object it is in the bucket: it names the extent,
 /// so that one copied to another's key is refused (`bucket_cell::layout::own_extent`,
 /// TASK-411.3).
-fn own_footer(extent: ExtentId) -> Vec<u8> {
-    bucket_cell::layout::own_extent_footer(extent)
+fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>) -> Vec<u8> {
+    bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host))
 }
 
 /// cladefs: the files at the paths of `leaving` leave a cell directory `dir`, the objects in the
@@ -3020,7 +3031,7 @@ impl<D: Dir> LocalCell<D> {
         let (file, copied, (tail, parts)) = match framed {
             Some(file) => {
                 let end = packer.end();
-                let finished = packer.finish_parts(&own_footer(extent));
+                let finished = packer.finish_parts(&own_footer(extent, self.dir.host()));
                 file.write_at(&finished.0, end)?;
                 state.unreferenced.doomed.push(raw_path);
                 (Arc::new(file), len, finished)
@@ -3029,7 +3040,7 @@ impl<D: Dir> LocalCell<D> {
                 let mut in_place = extent_frame::Packer::in_place(raw.sectors().clone());
                 in_place.push_raw_parts(raw_parts);
                 let end = in_place.end();
-                let finished = in_place.finish_parts(&own_footer(extent));
+                let finished = in_place.finish_parts(&own_footer(extent, self.dir.host()));
                 let file = raw.file().clone();
                 file.write_at(&finished.0, end)?;
                 self.dir
@@ -3072,7 +3083,7 @@ impl<D: Dir> LocalCell<D> {
             written::wrote(written::Kind::Own, packed.len());
         }
         let end = packer.end();
-        let (tail, parts) = packer.finish_parts(&own_footer(extent));
+        let (tail, parts) = packer.finish_parts(&own_footer(extent, self.dir.host()));
         file.write_at(&tail, end)?;
         written::wrote(written::Kind::Own, tail.len());
         let framed = Arc::new(Framed::new(
@@ -3442,7 +3453,17 @@ impl<D: Dir> LocalCell<D> {
                     }));
                 }
                 let keys = self.keys.clone();
-                closed.push(Closed { number, footer, file, own, restamped, keys, data_len });
+                let bucket_format = bucket_layout_format(self.dir.host());
+                closed.push(Closed {
+                    number,
+                    footer,
+                    file,
+                    own,
+                    restamped,
+                    keys,
+                    data_len,
+                    bucket_format,
+                });
             }
             Ok(closed)
         })

@@ -1499,6 +1499,7 @@ fn migration_snapshot_and_release_reopen_cell() {
 #[test]
 fn ephemeral_device_precopy_release_promote_and_reopen_as_bucket_cell() {
     let dir = daemon();
+    let _ephemeral = cladefs::ephemeral_host::open(&dir.0.join("ephemeral")).unwrap();
     let lost_count = Arc::new(AtomicUsize::new(0));
     let lost_counter = lost_count.clone();
     let lost: virtio_extent::OnLost = Arc::new(move || {

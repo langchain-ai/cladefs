@@ -78,8 +78,13 @@ mod alloc {
     }
 
     impl BlockTaker {
+        #[cfg(test)]
         pub(crate) fn of(taker: u64) -> Self {
-            Self { format: layout::FORMAT.current, taker }
+            Self::of_format(taker, layout::FORMAT.current)
+        }
+
+        pub(crate) fn of_format(taker: u64, format: u32) -> Self {
+            Self { format, taker }
         }
 
         #[cfg(test)]
@@ -160,7 +165,8 @@ mod alloc {
         number: u16,
     ) -> Result<u64, crate::bucket::Refused> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
-        let bytes = layout::encode(&BlockTaker::of(bucket.random_u64()));
+        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
             match bucket::create(bucket, &layout::objectid_block(block), bytes.clone()).await? {

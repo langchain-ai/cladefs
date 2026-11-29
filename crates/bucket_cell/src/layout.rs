@@ -125,7 +125,23 @@ pub struct Child {
 /// 35: Fast WAL commit mode (doc-29): [`Fsync::FastWal`], [`Head::fast_wal`] ([`FastWal`],
 /// [`ActiveWal`]), and per-epoch fast WAL keys ([`wal`], [`Kind::Wal`]); version 32, 33, and 34
 /// heads decode with `fast_wal: None`.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 35);
+/// 36 (board 15005, review 236): [`Head::promoting`] (`Option<u64>`) records the preparing host's
+/// incarnation on an unpromoted ephemeral-promotion head so remote takes are fenced without
+/// overloading `token == u64::MAX`, cross-host decommissioning cannot end another host's active
+/// promotion, and the collector reaps stranded prepared heads (forks and standalone cells alike)
+/// once that incarnation is decommissioned; version 31..=35 heads decode with `promoting: None`.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 36);
+
+/// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
+pub const STORAGE_PROMOTING_HEAD: u32 = 2;
+
+/// Bucket layout format written when a bucket's `storage` ratchet is still at version 1 (doc-28).
+pub const FORMAT_STORAGE_V1: u32 = 35;
+
+/// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
+pub const fn format_for_storage(storage: u32) -> u32 {
+    if storage >= STORAGE_PROMOTING_HEAD { FORMAT.current } else { FORMAT_STORAGE_V1 }
+}
 
 /// cladefs: the prefix of every tenant's cells' objects: all the bucket's cells (TASK-364).
 pub const TENANTS: &str = "tenants/";
@@ -973,6 +989,12 @@ pub struct Head {
     /// fast WAL across a takeover until the taker fences, recovers, flushes recovered commits to
     /// cold segments, and switches `active` in the same head CAS.
     pub fast_wal: Option<FastWal>,
+    /// cladefs: host incarnation currently preparing an ephemeral-to-bucket promotion (board 14975,
+    /// board 15005, v36): `Some(incarnation)` while the cell's head is staged before cutover
+    /// (fencing non-promotion takes without overloading `token == u64::MAX`, and letting the
+    /// collector reap the stranded head + segments if `incarnation` is decommissioned), cleared
+    /// atomically to `None` on cutover (`Writer::acknowledge_with_checkpoint`).
+    pub promoting: Option<u64>,
 }
 
 /// cladefs: the currently active fast WAL epoch and bucket URL recorded in [`Head::fast_wal`]
@@ -1097,6 +1119,7 @@ pub(crate) mod v31 {
                 versions: self.versions,
                 replication,
                 fast_wal: None,
+                promoting: None,
             }
         }
     }
@@ -1181,6 +1204,86 @@ pub(crate) mod v32 {
                 versions: self.versions,
                 replication,
                 fast_wal: None,
+                promoting: None,
+            }
+        }
+    }
+}
+
+/// Frozen format 35 head type, kept for reading existing v35 heads and encoding heads on buckets
+/// whose `storage` ratchet is still at version 1 (doc-28, board 15005).
+pub(crate) mod v35 {
+    use super::{FastWal, Replication, Version};
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Head {
+        pub(crate) format: u32,
+        pub(crate) owner: u64,
+        pub(crate) made: crate::record::Made,
+        pub(crate) kind: Option<crate::cell::Kind>,
+        pub(crate) keks: Vec<crate::keys::Kek>,
+        pub(crate) shredded: bool,
+        pub(crate) deks: Vec<crate::keys::Dek>,
+        pub(crate) inherited: Vec<crate::keys::InheritedDek>,
+        pub(crate) epoch: u64,
+        pub(crate) holder: u64,
+        pub(crate) token: u64,
+        pub(crate) end: u64,
+        pub(crate) swaps: u64,
+        pub(crate) runs: Vec<(u64, u64)>,
+        pub(crate) checkpoint: Option<(u64, u64)>,
+        pub(crate) versions: Vec<Version>,
+        pub(crate) replication: Option<Replication>,
+        pub(crate) fast_wal: Option<FastWal>,
+    }
+
+    impl Head {
+        pub(crate) fn into_current(self) -> super::Head {
+            super::Head {
+                format: super::FORMAT.current,
+                owner: self.owner,
+                made: self.made,
+                kind: self.kind,
+                keks: self.keks,
+                shredded: self.shredded,
+                deks: self.deks,
+                inherited: self.inherited,
+                epoch: self.epoch,
+                holder: self.holder,
+                token: self.token,
+                end: self.end,
+                swaps: self.swaps,
+                runs: self.runs,
+                checkpoint: self.checkpoint,
+                versions: self.versions,
+                replication: self.replication,
+                fast_wal: self.fast_wal,
+                promoting: None,
+            }
+        }
+
+        pub(crate) fn from_current(head: &super::Head) -> Self {
+            Self {
+                format: super::FORMAT_STORAGE_V1,
+                owner: head.owner,
+                made: head.made,
+                kind: head.kind,
+                keks: head.keks.clone(),
+                shredded: head.shredded,
+                deks: head.deks.clone(),
+                inherited: head.inherited.clone(),
+                epoch: head.epoch,
+                holder: head.holder,
+                token: head.token,
+                end: head.end,
+                swaps: head.swaps,
+                runs: head.runs.clone(),
+                checkpoint: head.checkpoint,
+                versions: head.versions.clone(),
+                replication: head.replication.clone(),
+                fast_wal: head.fast_wal.clone(),
             }
         }
     }
@@ -1277,7 +1380,8 @@ impl Head {
         let head: Self = match format {
             31 => decode::<v31::Head>(bytes)?.into_current(cell),
             32..=34 => decode::<v32::Head>(bytes)?.into_current(),
-            35.. => decode(bytes)?,
+            35 => decode::<v35::Head>(bytes)?.into_current(),
+            36.. => decode(bytes)?,
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         };
         // Runs name every segment: the first from 0, each after the one before, within 0..end.
@@ -1292,6 +1396,25 @@ impl Head {
             )));
         }
         Ok(head)
+    }
+
+    /// Encodes `self` for a bucket whose `storage` ratchet is at `storage` (doc-28, board 15005):
+    /// writes v36 when `storage >= STORAGE_PROMOTING_HEAD`, or v35 when `storage < 2` (failing hard
+    /// with [`crate::Error::FormatGated`] if `promoting` is set).
+    pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        if storage >= STORAGE_PROMOTING_HEAD {
+            let head = Self { format: FORMAT.current, ..self.clone() };
+            return Ok((FORMAT.current, encode(&head)));
+        }
+        if self.promoting.is_some() {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_PROMOTING_HEAD,
+                gated: storage,
+            });
+        }
+        let head = v35::Head::from_current(self);
+        Ok((FORMAT_STORAGE_V1, encode(&head)))
     }
 
     /// Whether the cell was deleted: no writer takes it again.
@@ -1396,7 +1519,12 @@ pub struct Reference {
 impl Reference {
     /// The reference of the fork whose child's owner is `owner`.
     pub fn of(owner: u64) -> Self {
-        Self { format: FORMAT.current, owner }
+        Self::of_format(owner, FORMAT.current)
+    }
+
+    /// The reference of `owner` tagged with bucket layout version `format`.
+    pub const fn of_format(owner: u64, format: u32) -> Self {
+        Self { format, owner }
     }
 
     /// Decodes a reference object, checking its format version against [`FORMAT`] (doc-28, board
@@ -1443,8 +1571,16 @@ pub struct Mirror {
 impl Mirror {
     pub const NOW: Self = Self { format: FORMAT.current, state: MirrorState::Marked };
 
+    pub const fn marked_as(format: u32) -> Self {
+        Self { format, state: MirrorState::Marked }
+    }
+
     pub const fn copying(owner: u64) -> Self {
-        Self { format: FORMAT.current, state: MirrorState::Copying { owner } }
+        Self::copying_as(owner, FORMAT.current)
+    }
+
+    pub const fn copying_as(owner: u64, format: u32) -> Self {
+        Self { format, state: MirrorState::Copying { owner } }
     }
 
     pub const fn is_marked(&self) -> bool {
@@ -1477,6 +1613,10 @@ pub struct Retired {
 impl Retired {
     pub const NOW: Self = Self { format: FORMAT.current };
 
+    pub const fn of_format(format: u32) -> Self {
+        Self { format }
+    }
+
     /// Decodes a retired-reference mark, checking its format version against [`FORMAT`] (doc-28,
     /// board 10038).
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
@@ -1502,7 +1642,12 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
 /// Encodes `value` prefixed with the current bucket layout version ([`FORMAT`], doc-28, board
 /// 10038).
 pub fn encode_versioned<T: Serialize>(value: &T) -> Vec<u8> {
-    let mut bytes = FORMAT.current.to_le_bytes().to_vec();
+    encode_versioned_as(value, FORMAT.current)
+}
+
+/// Encodes `value` prefixed with bucket layout version `format` (doc-28).
+pub fn encode_versioned_as<T: Serialize>(value: &T, format: u32) -> Vec<u8> {
+    let mut bytes = format.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, value).expect("objects serialize");
     bytes
 }
@@ -1571,7 +1716,12 @@ pub fn with_footer<T: Serialize>(data: &[u8], footer: &T, encrypting: impl KeyAr
 
 /// cladefs: the versioned footer of a segment's object (doc-28, board 10038).
 pub fn encode_segment_footer(footer: &Footer) -> Vec<u8> {
-    footer.encode(FORMAT.current)
+    encode_segment_footer_as(footer, FORMAT.current)
+}
+
+/// cladefs: the versioned footer of a segment's object tagged with bucket layout version `format`.
+pub fn encode_segment_footer_as(footer: &Footer, format: u32) -> Vec<u8> {
+    footer.encode(format)
 }
 
 /// cladefs: decodes a versioned segment footer, checking its version against [`FORMAT`] (doc-28,
@@ -1583,7 +1733,12 @@ pub fn decode_segment_footer(bytes: &[u8]) -> Result<Footer, crate::Error> {
 /// cladefs: the versioned footer of an extent stored on its own: its version ([`FORMAT`]), then
 /// its [`ExtentId`] (TASK-411.3, doc-28, board 10038).
 pub fn own_extent_footer(extent: ExtentId) -> Vec<u8> {
-    encode_versioned(&extent)
+    own_extent_footer_as(extent, FORMAT.current)
+}
+
+/// cladefs: the versioned footer of an extent stored on its own tagged with `format`.
+pub fn own_extent_footer_as(extent: ExtentId, format: u32) -> Vec<u8> {
+    encode_versioned_as(&extent, format)
 }
 
 /// cladefs: decodes the versioned footer of an extent stored on its own, checking its version

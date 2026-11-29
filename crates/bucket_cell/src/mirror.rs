@@ -160,7 +160,8 @@ async fn claim_marker(
     marker: &str,
     run: u64,
 ) -> Result<Claimed, Error> {
-    let copying = layout::encode(&Mirror::copying(run));
+    let format = layout::format_for_storage(own.ratchet().storage());
+    let copying = layout::encode(&Mirror::copying_as(run, format));
     match bucket::create(own, marker, copying.clone()).await? {
         Created::Created(version) => Ok(Claimed::Copying(version)),
         Created::Exists(found) => match Mirror::decode(&found.bytes)?.state {
@@ -184,7 +185,8 @@ async fn claim_marker(
 /// `version` (`PutMode::Update`, board 9498): returns `false` if another mirror took over the
 /// marker slot or B's collector deleted the copy meanwhile, however late the request lands.
 async fn mark(own: &impl Bucket, marker: &str, version: &Version) -> Result<bool, Refused> {
-    let marked = layout::encode(&Mirror::NOW);
+    let format = layout::format_for_storage(own.ratchet().storage());
+    let marked = layout::encode(&Mirror::marked_as(format));
     Ok(matches!(bucket::update(own, marker, marked, version).await?, Updated::Updated(_)))
 }
 
@@ -202,7 +204,8 @@ impl Pin {
         }
         let run = own.random_u64();
         let key = layout::pin(parent, at, run);
-        let bytes = layout::encode(&Reference::of(run));
+        let format = layout::format_for_storage(own.ratchet().storage());
+        let bytes = layout::encode(&Reference::of_format(run, format));
         let sent = Instant::now();
         let Created::Created(version) = bucket::create(own, &key, bytes.clone()).await? else {
             return Ok(None);
@@ -217,7 +220,7 @@ impl Pin {
 
     /// The bytes of this mirror run's hold.
     fn hold(&self) -> Vec<u8> {
-        layout::encode(&Reference::of(self.run))
+        self.bytes.clone()
     }
 
     /// Writes it again, if [`PIN_REFRESH`] passed since it was last written, by its host's clock,

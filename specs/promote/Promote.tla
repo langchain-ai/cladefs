@@ -56,6 +56,7 @@ VARIABLES
     llog,       \* commits committed locally on the ephemeral cell
     told,       \* commits told Local to the guest
     head,       \* bucket Head state of the promoted cell
+    head_inc,   \* Head.promoting incarnation (0 when None; v36, board 15005)
     hlog,       \* commits acknowledged in the bucket Head
     gphase,     \* collector pass over parent: "idle", "read", "listed"
     gnamed,     \* parent head named version when pass read it
@@ -63,7 +64,7 @@ VARIABLES
     passes, crashes, losses
 
 vars == <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
-          head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+          head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 On(r) == r \in Rules
 
@@ -85,7 +86,7 @@ Init ==
     /\ phase = "serving"
     /\ lst = "ephemeral"
     /\ llog = 0 /\ told = 0
-    /\ head = "none" /\ hlog = 0
+    /\ head = "none" /\ head_inc = 0 /\ hlog = 0
     /\ gphase = "idle" /\ gnamed = TRUE /\ grefs = FALSE
     /\ passes = 0 /\ crashes = 0 /\ losses = 0
 
@@ -95,27 +96,27 @@ Drop ==
     /\ named
     /\ named' = FALSE
     /\ UNCHANGED <<data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 GcRead ==
     /\ gphase = "idle" /\ passes < MaxPasses /\ data
     /\ gphase' = "read" /\ gnamed' = named /\ passes' = passes + 1
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
-                   head, hlog, grefs, crashes, losses>>
+                   head, head_inc, hlog, grefs, crashes, losses>>
 
 GcList ==
     /\ gphase = "read"
     /\ gphase' = "listed"
     /\ grefs' = (eref \/ cref)
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
-                   head, hlog, gnamed, passes, crashes, losses>>
+                   head, head_inc, hlog, gnamed, passes, crashes, losses>>
 
 GcDelete ==
     /\ gphase = "listed"
     /\ data' = (data /\ (gnamed \/ grefs))
     /\ gphase' = "idle"
     /\ UNCHANGED <<named, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
-                   head, hlog, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gnamed, grefs, passes, crashes, losses>>
 
 \* ---- Guest commits while ephemeral ----
 
@@ -124,16 +125,17 @@ Commit ==
     /\ llog' = llog + 1
     /\ told' = told + 1
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 \* ---- Promotion steps ----
 
-\* Step 1: check not decommissioned, create Head (end == 0).
+\* Step 1: check not decommissioned, create/update Head (promoting = Some(inc)).
 PromoteHead ==
     /\ phase = "serving" /\ lst \in {"ephemeral", "committing"}
     /\ inc \notin decomm
     /\ head \in {"none", "ready"}
     /\ head' = "ready"
+    /\ head_inc' = inc
     /\ lst' = "head_created"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
                    hlog, gphase, gnamed, grefs, passes, crashes, losses>>
@@ -144,10 +146,12 @@ PromoteRef ==
     /\ cref' = TRUE
     /\ IF On("decommBarrier") /\ inc \in decomm
        THEN \* Detected concurrent decommission: abort and roll back.
-            /\ head' = "deleted"
+            /\ head' = IF head = "ready" /\ head_inc = inc THEN "deleted" ELSE head
+            /\ head_inc' = IF head = "ready" /\ head_inc = inc THEN 0 ELSE head_inc
             /\ lst' = "lost"
        ELSE
             /\ head' = head
+            /\ head_inc' = head_inc
             /\ lst' = "ref_written"
     /\ UNCHANGED <<named, data, eref, eref_inc, decomm, inc, phase, llog, told,
                    hlog, gphase, gnamed, grefs, passes, crashes, losses>>
@@ -157,15 +161,17 @@ PromoteMark ==
     /\ phase = "serving" /\ lst = "ref_written"
     /\ lst' = "committing"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
-\* Step 3: upload live extents & checkpoint and swap Head atomically.
+\* Step 3: upload live extents & checkpoint and swap Head atomically (clearing promoting = None).
 PromoteUpload ==
     /\ phase = "serving"
+    /\ head = "ready" /\ head_inc = inc
     /\ IF On("markerBeforeUpload")
        THEN lst = "committing"
        ELSE lst \in {"ref_written", "committing"}
     /\ head' = "uploaded"
+    /\ head_inc' = 0
     /\ hlog' = llog
     /\ lst' = "uploaded"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
@@ -180,7 +186,7 @@ PromoteFlip ==
        ELSE lst \in {"ref_written", "committing", "uploaded"} \/ (lst \in {"ephemeral", "committing"} /\ head = "uploaded")
     /\ lst' = "bucket"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 \* Step 5: retire ephemeral reference once local directory is bucket-backed.
 PromoteRetireEphemeral ==
@@ -190,7 +196,7 @@ PromoteRetireEphemeral ==
        ELSE lst \in {"ephemeral", "head_created", "bucket"}
     /\ eref' = FALSE /\ eref_inc' = 0
     /\ UNCHANGED <<named, data, cref, decomm, inc, phase, lst, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 \* ---- Crashes, restarts, disk loss, and decommission ----
 
@@ -205,7 +211,7 @@ Crash ==
               ELSE IF lst = "uploaded" /\ On("markerBeforeUpload") THEN "committing"
               ELSE "ephemeral"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, losses>>
 
 Start ==
     /\ phase = "down"
@@ -213,7 +219,7 @@ Start ==
     /\ ~(inc \in decomm /\ lst \in {"ephemeral", "committing"})
     /\ phase' = "starting"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, lst, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 Retire ==
     /\ phase = "starting"
@@ -222,7 +228,7 @@ Retire ==
        ELSE eref' = eref /\ eref_inc' = eref_inc
     /\ phase' = "serving"
     /\ UNCHANGED <<named, data, cref, decomm, inc, lst, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 \* Disk lost: host loses local files and returns in a new incarnation.
 LoseDisk ==
@@ -232,9 +238,9 @@ LoseDisk ==
     /\ phase' = "down"
     /\ lst' = "lost"
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes>>
 
-\* Decommission an incarnation (writes tombstone, then retires its ephemeral ref).
+\* Decommission an incarnation: writes tombstone.
 \* In the real system, an operator may even mistakenly decommission a live host; the host must
 \* detect the tombstone via decommBarrier before completing promotion.
 DecommissionWriteTombstone ==
@@ -243,16 +249,25 @@ DecommissionWriteTombstone ==
         /\ (k < inc \/ lst = "head_created") \* allow racing with in-flight promotion too
         /\ decomm' = decomm \cup {k}
     /\ UNCHANGED <<named, data, eref, eref_inc, cref, inc, phase, lst, llog, told,
-                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
-DecommissionRetireRef ==
+\* Either `decommission` or parent GC can retire a decommissioned incarnation's ephemeral ref + index
+\* independently of child GC (board 15005, review 236 finding 1218).
+DecommissionOrGcRetireEphemeral ==
     /\ eref /\ eref_inc \in decomm
     /\ eref' = FALSE /\ eref_inc' = 0
-    \* Decommission also ends any unpromoted prepared head (`head = "ready"`, i.e. end == 0 and
-    \* token == u64::MAX) so GC reaps its staged segments and regular clone ref (review 231 #1175).
-    /\ head' = IF head = "ready" THEN "deleted" ELSE head
-    /\ cref' = IF head = "ready" THEN FALSE ELSE cref
-    /\ UNCHANGED <<named, data, decomm, inc, phase, lst, llog, told,
+    /\ UNCHANGED <<named, data, cref, decomm, inc, phase, lst, llog, told,
+                   head, head_inc, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Child GC independently checks `head.promoting == Some(head_inc)` against the decommissioned
+\* tombstone (works for both forks after parent GC deleted the index AND standalone cells, without
+\* affecting any live head owned by another incarnation; board 15005, review 236 findings 1217-1219).
+ChildGcAbandonPromotion ==
+    /\ head = "ready" /\ head_inc \in decomm
+    /\ head' = "deleted"
+    /\ head_inc' = 0
+    /\ cref' = FALSE
+    /\ UNCHANGED <<named, data, eref, eref_inc, decomm, inc, phase, lst, llog, told,
                    hlog, gphase, gnamed, grefs, passes, crashes, losses>>
 
 Next ==
@@ -260,7 +275,7 @@ Next ==
     \/ Commit
     \/ PromoteHead \/ PromoteRef \/ PromoteMark \/ PromoteUpload \/ PromoteFlip \/ PromoteRetireEphemeral
     \/ Crash \/ Start \/ Retire \/ LoseDisk
-    \/ DecommissionWriteTombstone \/ DecommissionRetireRef
+    \/ DecommissionWriteTombstone \/ DecommissionOrGcRetireEphemeral \/ ChildGcAbandonPromotion
 
 Spec == Init /\ [][Next]_vars
 

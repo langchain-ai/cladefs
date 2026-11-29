@@ -36,6 +36,16 @@ pub fn encode(state: &State, encrypting: impl layout::KeyArg) -> Vec<u8> {
 /// key names them, as varints, a few bytes each, not its key's tens.
 #[cfg(feature = "full")]
 pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, Lengths) {
+    encode_kept_as(state, encrypting, layout::FORMAT.current)
+}
+
+/// Encodes a checkpoint tagged with bucket layout version `format` (doc-28).
+#[cfg(feature = "full")]
+pub fn encode_kept_as(
+    state: &State,
+    encrypting: impl layout::KeyArg,
+    format: u32,
+) -> (Vec<u8>, Lengths) {
     let encrypting = encrypting.as_key();
     let lengths = state.named_lengths();
     let numbered: Vec<(u64, u64, u64)> = (lengths.iter())
@@ -49,17 +59,17 @@ pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, 
             }
         })
         .collect();
-    let appendix = encode_appendix(&numbered);
+    let appendix = encode_appendix_as(&numbered, format);
     let rest = State { extents: Default::default(), ..state.clone() };
     let entries = (state.extents.iter())
         .map(|(extent, location)| (*extent, location.key.as_str(), location.offset, location.len));
     (
         table::encode(
             entries,
-            layout::encode_versioned(&rest),
+            layout::encode_versioned_as(&rest, format),
             &appendix,
             encrypting,
-            layout::FORMAT.current,
+            format,
         ),
         lengths,
     )
@@ -67,9 +77,14 @@ pub fn encode_kept(state: &State, encrypting: impl layout::KeyArg) -> (Vec<u8>, 
 
 /// Encodes a checkpoint's appendix of segment lengths prefixed with the current bucket layout
 /// version (doc-28, board 10038).
-#[cfg(feature = "full")]
+#[cfg(all(test, feature = "full"))]
 pub(crate) fn encode_appendix(numbered: &[(u64, u64, u64)]) -> Vec<u8> {
-    let mut bytes = layout::FORMAT.current.to_le_bytes().to_vec();
+    encode_appendix_as(numbered, layout::FORMAT.current)
+}
+
+#[cfg(feature = "full")]
+pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> Vec<u8> {
+    let mut bytes = format.to_le_bytes().to_vec();
     varint().serialize_into(&mut bytes, numbered).expect("objects serialize");
     bytes
 }

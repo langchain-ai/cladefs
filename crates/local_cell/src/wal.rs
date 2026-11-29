@@ -668,7 +668,13 @@ impl Recovered {
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
-            let encoded_footer = bucket_cell::layout::encode_segment_footer(&footer);
+            let storage = dir
+                .host()
+                .map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage());
+            let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
+                &footer,
+                bucket_cell::layout::format_for_storage(storage),
+            );
             if sectors {
                 let mut packer = extent_frame::Packer::in_place(encryption.sectors().clone());
                 let raw_parts =

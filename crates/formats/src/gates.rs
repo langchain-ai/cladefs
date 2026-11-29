@@ -47,7 +47,8 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// Newest host `storage` version supported by this build.
 /// Bump by 1 whenever any host-side storage format change ships, and gate the new writer path on
 /// `ratchet.storage() >= N`.
-pub const CURRENT_STORAGE: u32 = 1;
+/// 2 (board 15005): `bucket layout` v36 (`Head::promoting: Option<u64>`).
+pub const CURRENT_STORAGE: u32 = 2;
 
 /// Oldest guest `fxfs` version supported by this build (`fxfs::EARLIEST_SUPPORTED_VERSION`).
 pub const OLDEST_FXFS: u32 = 66;

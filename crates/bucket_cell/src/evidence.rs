@@ -114,7 +114,17 @@ impl Footer {
 /// The object of the recording of `units` at `key`, encrypted as `encrypting` says.
 #[cfg(feature = "full")]
 pub fn encode(key: &str, units: &[Unit], encrypting: impl layout::KeyArg) -> Vec<u8> {
-    let footer = Footer { format: layout::FORMAT.current, key: key.to_owned() };
+    encode_as(key, units, encrypting, layout::FORMAT.current)
+}
+
+#[cfg(feature = "full")]
+pub fn encode_as(
+    key: &str,
+    units: &[Unit],
+    encrypting: impl layout::KeyArg,
+    format: u32,
+) -> Vec<u8> {
+    let footer = Footer { format, key: key.to_owned() };
     layout::with_footer(&layout::encode(&units), &footer, encrypting.as_key())
 }
 
@@ -140,7 +150,8 @@ pub async fn write(
     encrypting: impl layout::KeyArg,
 ) -> Result<String, bucket::Error> {
     let key = layout::evidence(of.origin.parent, of.origin.at, of.tenant, bucket.random_u64());
-    let bytes = encode(&key, &units[..units.len().min(MOST_UNITS)], encrypting.as_key());
+    let format = layout::format_for_storage(bucket.ratchet().storage());
+    let bytes = encode_as(&key, &units[..units.len().min(MOST_UNITS)], encrypting.as_key(), format);
     bucket.put(&key, bytes.into(), PutMode::Create).await?;
     Ok(key)
 }

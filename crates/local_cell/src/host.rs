@@ -277,13 +277,59 @@ pub fn place_host_on(host: &Arc<Host>, path: &Path, token: u64, force: bool) -> 
 }
 
 /// cladefs: writes the `PROMOTE_PREPARED_MARKER` durably in `path` on `host` so deleting an
-/// ephemeral cell after an aborted promotion cleans up its unpromoted bucket `Head` (board 14975).
-pub fn mark_promote_prepared_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
+/// ephemeral cell after an aborted promotion cleans up its unpromoted bucket `Head` (board 14975),
+/// and optionally persists the placement `token` requested at prepare time so a subsequent
+/// default-token cutover publishes that token even across daemon restarts (board 15005, review 236
+/// finding 1224).
+pub fn mark_promote_prepared_on(
+    host: &Arc<Host>,
+    path: &Path,
+    token: Option<u64>,
+) -> Result<(), Error> {
     let dir = HostDir::new_on(host, path)?;
-    dir.replace(crate::PROMOTE_PREPARED_MARKER, b"1")
+    let content = match token {
+        Some(t) if t != 0 => format!("token={t}\n"),
+        _ => "1".to_owned(),
+    };
+    dir.replace(crate::PROMOTE_PREPARED_MARKER, content.as_bytes())
         .with_context(|| format!("marking {} promote-prepared", path.display()))?;
     dir.sync_dir("").with_context(|| format!("syncing {} promote-prepared", path.display()))?;
     Ok(())
+}
+
+/// cladefs: reads any placement token persisted in `PROMOTE_PREPARED_MARKER` on `path` (board
+/// 15005, review 236 finding 1224). Returns `Ok(None)` when absent or when no explicit token was
+/// recorded (legacy `"1"` or `0`).
+pub fn read_promote_prepared_token_on(host: &Arc<Host>, path: &Path) -> Result<Option<u64>, Error> {
+    let dir = HostDir::new_on(host, path)?;
+    let file = match dir.open(crate::PROMOTE_PREPARED_MARKER, false) {
+        Ok(file) => file,
+        Err(err) if crate::dir::not_found(&err) => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("opening {} promote-prepared", path.display()));
+        }
+    };
+    let size = file.size()? as usize;
+    if size > 64 {
+        return Err(Error::msg(format!(
+            "{} promote-prepared marker too large ({size} bytes)",
+            path.display()
+        )));
+    }
+    let mut bytes = vec![0u8; size];
+    file.read_at(&mut bytes, 0)
+        .with_context(|| format!("reading {} promote-prepared", path.display()))?;
+    let text = std::str::from_utf8(&bytes)
+        .with_context(|| format!("decoding {} promote-prepared", path.display()))?
+        .trim();
+    let Some(raw) = text.strip_prefix("token=") else {
+        return Ok(None);
+    };
+    let token: u64 = raw
+        .parse()
+        .with_context(|| format!("parsing token in {} promote-prepared", path.display()))?;
+    Ok((token != 0).then_some(token))
 }
 
 /// cladefs: writes `PROMOTING_MARKER` durably in `path` on `host` before swapping the bucket

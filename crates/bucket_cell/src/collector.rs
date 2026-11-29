@@ -855,13 +855,14 @@ impl Collector {
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
         if let Some(removal) = removal {
+            let lease_format = layout::format_for_storage(bucket.ratchet().storage());
             report.removed += removal.remove(bucket).await?;
             report.deleted += usize::from(removal.head.is_some());
             report.deleted_bytes += removal.head.map_or(0, |meta| meta.size);
             self.observe_pass(
                 bucket,
                 cell,
-                Some(layout::FORMAT.current),
+                Some(lease_format),
                 &pass,
                 &doomed,
                 &retired_ephemeral,
@@ -869,10 +870,11 @@ impl Collector {
             );
             return Ok((report, None));
         }
+        let lease_format = layout::format_for_storage(bucket.ratchet().storage());
         self.observe_pass(
             bucket,
             cell,
-            Some(layout::FORMAT.current),
+            Some(lease_format),
             &pass,
             &doomed,
             &retired_ephemeral,
@@ -1130,10 +1132,13 @@ impl Remembered {
         };
         drop(checkpoints);
         // What a pass listing the cell as it did decides as it did, unless it went by more than the
-        // cell: a version of another cell's record, or a version's cell's head, read for a clone
-        // being made.
+        // cell: a version of another cell's record, a version's cell's head read for a clone being
+        // made, or a host decommissioned tombstone for an unpromoted ephemeral-promotion head
+        // (board 15005, review 236 findings 1218-1219).
         let forking_elsewhere = record.as_ref().is_some_and(|record| {
-            !record.deleted() && forked_from(record).is_some_and(|from| from != cell)
+            !record.deleted()
+                && (forked_from(record).is_some_and(|from| from != cell)
+                    || record.promoting.is_some())
         });
         let settled = early && !live.unsettled && !forking_elsewhere;
         let listed = match listed {
@@ -1418,9 +1423,14 @@ async fn fenced(bucket: &impl Bucket, cell: CellId, epoch: u64) -> Result<bool, 
     Ok(passed::epoch(bucket, cell).await? != epoch)
 }
 
-/// Gives up on `cell`, its head `record`, if it is a fork being made of a version that is gone,
-/// which it says is deleted then, or made, if that came first ([`lifecycle::abandon`]); without
-/// `writes`, takes it as deleted, writing nothing (TASK-476).
+/// Gives up on `cell`, its head `record`, if it is:
+/// - an unpromoted ephemeral-promotion head (`head.promoting == Some(incarnation)`) whose host
+///   incarnation has a decommissioned tombstone (board 15005, review 236 findings 1217-1219): ended
+///   via [`lifecycle::abandon_promotion`] (which leaves the head untouched if cutover already
+///   cleared `promoting` or another host took over after migration); or
+/// - a fork being made of a version that is gone, which it says is deleted then, or made, if that
+///   came first ([`lifecycle::abandon`]); without `writes`, takes it as deleted, writing nothing
+///   (TASK-476).
 async fn abandon(
     bucket: &impl Bucket,
     cell: CellId,
@@ -1428,6 +1438,24 @@ async fn abandon(
     writes: Writes,
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
+    if let Some(incarnation) = head.promoting {
+        let mut gone = lifecycle::decommissioned(bucket, incarnation, cell).await?;
+        if !gone
+            && let Some(origin) = head.origin()
+            && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(cell)
+        {
+            gone = lifecycle::decommissioned(bucket, incarnation, origin.parent).await?;
+        }
+        if !gone {
+            return Ok(());
+        }
+        let abandoned = match writes {
+            Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?,
+            Writes::None => Head { epoch: Head::FINAL, promoting: None, ..head.clone() },
+        };
+        *record = Some(abandoned);
+        return Ok(());
+    }
     let (Some(origin), Some(id)) = (head.origin(), head.forking()) else { return Ok(()) };
     if !version_gone(bucket, origin, id).await? {
         return Ok(());

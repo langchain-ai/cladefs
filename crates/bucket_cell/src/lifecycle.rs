@@ -151,7 +151,8 @@ async fn refer(
     owner: u64,
 ) -> Result<Referred, Error> {
     let key = layout::reference(origin.parent, origin.at, child);
-    let bytes = layout::encode(&layout::Reference::of(owner));
+    let format = layout::format_for_storage(bucket.ratchet().storage());
+    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     if let Some(here) = bucket.mirrors()
         && here.marked(origin.parent, origin.at).await?
     {
@@ -179,7 +180,8 @@ async fn refer_in_parent(
     owner: u64,
 ) -> Result<(), Error> {
     let key = layout::reference(origin.parent, origin.at, child);
-    let bytes = layout::encode(&layout::Reference::of(owner));
+    let format = layout::format_for_storage(bucket.ratchet().storage());
+    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
     Ok(())
 }
@@ -220,7 +222,8 @@ async fn leave_parents(
         return Ok(());
     }
     let key = layout::reference(origin.parent, origin.at, child);
-    here.create(&key, layout::encode(&layout::Reference::of(owner))).await?;
+    let format = layout::format_for_storage(bucket.ratchet().storage());
+    here.create(&key, layout::encode(&layout::Reference::of_format(owner, format))).await?;
     failpoint!("version::rechecked");
     let head = head::get(bucket, origin.parent).await?;
     let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| head.version(version));
@@ -254,7 +257,8 @@ const MARKS_AT_ONCE: usize = 16;
 
 /// Writes the mark `key` ([`layout::retired`]): there already, it stands, its bytes everyone's.
 async fn mark_retired(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
-    bucket::create(bucket, key, layout::encode(&layout::Retired::NOW)).await.map(drop)
+    let format = layout::format_for_storage(bucket.ratchet().storage());
+    bucket::create(bucket, key, layout::encode(&layout::Retired::of_format(format))).await.map(drop)
 }
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a
@@ -375,46 +379,63 @@ mod full_ops {
     }
 
     /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
-    /// its home bucket (board 14975):
+    /// its home bucket (board 14975, board 15005 / review 236):
     ///
-    /// - For a forked ephemeral cell (`origin == Some(origin)`), checks that `incarnation` (if
-    ///   given) is not decommissioned and that `origin.parent` is not shredded, then creates
-    ///   `child`'s [`Head`] (`Made::Clone(origin)`) *before* writing its regular clone reference
-    ///   (`refs/<at>/<T>.<C>`) so a concurrent mirror GC pass (`collect_copy`) sees a live head
-    ///   while the existing ephemeral reference keeps `(origin.parent, origin.at)` pinned even if
-    ///   the parent dropped the version since fork. Re-checks the incarnation tombstone after the
-    ///   clone reference lands (Dekker barrier against concurrent [`decommission`]).
-    /// - For a standalone ephemeral cell (`origin == None`), creates `child`'s [`Head`]
-    ///   (`Made::Root`) idempotently.
+    /// - Requires `bucket.ratchet().storage() >= layout::STORAGE_PROMOTING_HEAD` (`2`), failing
+    ///   hard with [`Error::FormatGated`] until the bucket is ratcheted.
+    /// - Records `promoting: Some(incarnation)` on `child`'s [`Head`] (v36) for both forked and
+    ///   standalone cells, fencing non-promotion takes/deletes without overloading
+    ///   `token == u64::MAX` and allowing the collector to reap stranded prepared heads (forks and
+    ///   standalone cells alike) once `incarnation` is decommissioned.
+    /// - Checks `decommissioned` before creating/updating `Head` and again after `Head` + clone
+    ///   reference land (Dekker barrier against concurrent [`decommission`]), rolling back via
+    ///   [`abandon_promotion`] if the second check sees the tombstone.
+    /// - If a prior unpromoted head already exists under another host's incarnation (e.g. prepared,
+    ///   aborted, and live-migrated before re-preparing on a new host), transfers `promoting` to
+    ///   `Some(incarnation)` via CAS.
     pub async fn promote_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
         kind: crate::cell::Kind,
         origin: Option<Origin>,
-        incarnation: Option<u64>,
+        incarnation: u64,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
-        if let Some(origin) = origin {
-            if let Some(incarnation) = incarnation
+        let storage = bucket.ratchet().storage();
+        if storage < layout::STORAGE_PROMOTING_HEAD {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_PROMOTING_HEAD,
+                gated: storage,
+            });
+        }
+        let check_decommissioned = async || -> Result<bool, Error> {
+            if decommissioned(bucket, incarnation, child).await? {
+                return Ok(true);
+            }
+            if let Some(origin) = origin
+                && layout::ephemeral_bucket(origin.parent) != layout::ephemeral_bucket(child)
                 && decommissioned(bucket, incarnation, origin.parent).await?
             {
-                return Err(Error::Decommissioned(incarnation));
+                return Ok(true);
             }
-            if let Some(parent) = head::get(bucket, origin.parent).await?
-                && parent.shredded
-            {
-                return Err(crate::keys::shredded(origin.parent));
-            }
+            Ok(false)
+        };
+        if check_decommissioned().await? {
+            return Err(Error::Decommissioned(incarnation));
+        }
+        if let Some(origin) = origin
+            && let Some(parent) = head::get(bucket, origin.parent).await?
+            && parent.shredded
+        {
+            return Err(crate::keys::shredded(origin.parent));
         }
         let made = match origin {
             Some(origin) => Made::Clone(origin),
             None => Made::Root,
         };
         let mut head = Head::of(made, keys.owner);
-        // cladefs: fence out remote placements (`TakeCell` / `Opening::take` / `delete`) while
-        // `end == 0` until cutover atomically swaps `end > 0` and installs the real placement
-        // token (board 14975, review 231 finding 1171).
-        head.token = u64::MAX;
+        head.promoting = Some(incarnation);
         head.kind = Some(kind);
         head.keks.extend(keys.kek.clone());
         head.deks = keys.deks.clone();
@@ -426,55 +447,43 @@ mod full_ops {
             }
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found) if found.shredded => Err(crate::keys::shredded(child)),
-            Some(found) if found.end > 0 => Ok(Step::Stop(Promoted::AlreadyUploaded(found))),
-            Some(found) => Ok(Step::Stop(Promoted::Ready(found))),
+            Some(found) if found.promoting.is_none() => {
+                Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
+            }
+            Some(found) if found.promoting == Some(incarnation) => {
+                Ok(Step::Stop(Promoted::Ready(found)))
+            }
+            Some(mut found) => {
+                found.promoting = Some(incarnation);
+                Ok(Step::Write(found.clone(), Promoted::Ready(found)))
+            }
         })
         .await?;
         failpoint!("ephemeral::promote_head");
         if let Some(origin) = origin {
             refer_in_parent(bucket, origin, child, keys.owner).await?;
             failpoint!("ephemeral::promote_referred");
-            if matches!(promoted, Promoted::Ready(_))
-                && let Some(incarnation) = incarnation
-                && decommissioned(bucket, incarnation, origin.parent).await?
-            {
-                if let Err(err) =
-                    delete_unpromoted(bucket, child, keys.owner, bucket.random_u64()).await
-                {
-                    log::warn!("cladefs: undoing promoted head for {child}: {err}");
-                }
+        }
+        if matches!(promoted, Promoted::Ready(_)) && check_decommissioned().await? {
+            if let Err(err) = abandon_promotion(bucket, child, incarnation).await {
+                log::warn!("cladefs: undoing promoted head for {child}: {err}");
+            }
+            if let Some(origin) = origin {
                 let key = layout::reference(origin.parent, origin.at, child);
                 if let Err(err) = retire_one(bucket, &key).await {
                     log::warn!("cladefs: undoing promoted clone ref for {child}: {err}");
                 }
-                return Err(Error::Decommissioned(incarnation));
             }
+            return Err(Error::Decommissioned(incarnation));
         }
         Ok(promoted)
     }
 
-    /// cladefs: ends `child`'s head during host decommissioning if and only if it is an unpromoted
-    /// ephemeral-promotion head (`!deleted && end == 0 && token == u64::MAX`, board 14975 / review
-    /// 231 finding 1175), so `cladefs-gc` reaps its staged segments and regular clone reference.
-    async fn delete_unpromoted_in_decommission(
-        bucket: &impl Bucket,
-        child: CellId,
-        holder: u64,
-    ) -> Result<bool, Error> {
-        change(bucket, child, Start::Read, |found| match found {
-            None => Ok(Step::Stop(false)),
-            Some(found) if found.deleted() || found.end > 0 || found.token != u64::MAX => {
-                Ok(Step::Stop(false))
-            }
-            Some(found) => Ok(Step::Write(ended(found, holder), true)),
-        })
-        .await
-    }
-
-    /// cladefs: ends `child`'s head if and only if it belongs to `owner` and has never completed a
-    /// promotion (`head.end == 0`) (board 14975). Used when deleting an ephemeral cell that
-    /// previously prepared and aborted a promotion, so `cladefs-gc` reclaims any pre-copied
-    /// segments and retires its clone reference without creating a head when none exists.
+    /// cladefs: ends `child`'s head if and only if it belongs to `owner` and is still an unpromoted
+    /// ephemeral-promotion head (`head.promoting.is_some()`) (board 14975, board 15005). Used when
+    /// deleting an ephemeral cell that previously prepared and aborted a promotion, so `cladefs-gc`
+    /// reclaims any pre-copied segments and retires its clone reference without creating a head
+    /// when none exists.
     pub async fn delete_unpromoted(
         bucket: &impl Bucket,
         child: CellId,
@@ -484,7 +493,9 @@ mod full_ops {
         change(bucket, child, Start::Read, |found| match found {
             None => Ok(Step::Stop(false)),
             Some(found) if found.deleted() => Ok(Step::Stop(false)),
-            Some(found) if found.owner != owner || found.end > 0 => Ok(Step::Stop(false)),
+            Some(found) if found.owner != owner || found.promoting.is_none() => {
+                Ok(Step::Stop(false))
+            }
             Some(found) => Ok(Step::Write(ended(found, holder), true)),
         })
         .await
@@ -694,24 +705,10 @@ mod full_ops {
         }
         let references = ephemeral_references(bucket, &all, incarnation).await?;
         let (retiring, left) = references.split_at(most.min(references.len()));
-        // cladefs: end any unpromoted ephemeral-promotion head (`end == 0 && token == u64::MAX`)
-        // before retiring the incarnation's ephemeral references so GC reaps both the prepared
-        // head's staged segments and its regular clone reference (board 14975, review 231 #1175).
-        // Concurrently bounded (like `retire` / `delete_all`) so decommissioning thousands of
-        // ephemeral cells stays batched instead of issuing one serial GET per cell.
-        const UNPROMOTED_AT_ONCE: usize = 64;
-        let checks: Vec<_> = retiring
-            .iter()
-            .map(|&(_origin, child)| {
-                let holder = bucket.random_u64();
-                delete_unpromoted_in_decommission(bucket, child, holder)
-            })
-            .collect();
-        let cleaned: Vec<Result<bool, Error>> =
-            futures::stream::iter(checks).buffer_unordered(UNPROMOTED_AT_ONCE).collect().await;
-        for result in cleaned {
-            result?;
-        }
+        // Stranded unpromoted promotion heads (`head.promoting == Some(incarnation)`) are reaped
+        // directly by the collector once the tombstone above is written (board 15005, review 236
+        // findings 1217-1219), so `decommission` needs no per-cell head GETs and works for forks
+        // (even if parent GC deletes the ephemeral index first) and standalone cells alike.
         let referred: Vec<String> = (retiring.iter())
             .map(|(origin, child)| {
                 layout::ephemeral_reference(origin.parent, origin.at, incarnation, *child)
@@ -967,6 +964,30 @@ pub(crate) async fn abandon(bucket: &impl Bucket, child: CellId) -> Result<Head,
     .await
 }
 
+/// cladefs: ends `child`'s unpromoted ephemeral-promotion head if and only if it is still staged
+/// by `incarnation` (`!deleted && promoting == Some(incarnation)`, board 15005 / review 236).
+/// Called by the collector once `incarnation` is decommissioned and by [`promote_ephemeral`]'s
+/// post-write decommission rollback; if cutover already cleared `promoting` or another host took
+/// over after migration, leaves the head untouched and returns it.
+pub(crate) async fn abandon_promotion(
+    bucket: &impl Bucket,
+    child: CellId,
+    incarnation: u64,
+) -> Result<Head, Error> {
+    change(bucket, child, Start::Read, |found| match found {
+        None => Err(Error::NoCell),
+        Some(found) if found.deleted() || found.promoting != Some(incarnation) => {
+            Ok(Step::Stop(found))
+        }
+        Some(found) => {
+            let holder = found.holder;
+            let abandoned = ended(found, holder);
+            Ok(Step::Write(abandoned.clone(), abandoned))
+        }
+    })
+    .await
+}
+
 /// `head`, ended: its final epoch, which no writer takes, as `holder` ended it. What it names, it
 /// keeps: the head the collector recovers the cell from, which nothing swaps after, so that every
 /// deletion of the cell finds the same forks (TASK-183); but its versions, which go with the cell
@@ -985,6 +1006,7 @@ fn ended(head: Head, holder: u64) -> Head {
         deks,
         inherited,
         fast_wal: None,
+        promoting: None,
         ..head
     }
 }
@@ -1045,6 +1067,7 @@ async fn delete_if(
         None => Ok(Step::Write(none.clone(), true)),
         Some(found) if found.deleted() => Ok(Step::Stop(true)),
         Some(found) if !ours(&found) => Ok(Step::Stop(false)),
+        Some(found) if found.promoting.is_some() => Err(Error::Stale),
         Some(found) if rules().delete_tokens && found.token > token => Err(Error::Stale),
         Some(found) => Ok(Step::Write(ended(found, holder), true)),
     })
@@ -1414,15 +1437,15 @@ mod tests {
                 child,
                 Kind::Fxfs,
                 Some(origin),
-                Some(incarnation),
+                incarnation,
                 &pkeys_child,
             )
             .await
             .unwrap();
             assert!(matches!(promoted, Promoted::Ready(_)));
 
-            // Review 231 #1171: a remote host cannot take or delete the prepared head before
-            // cutover (`token == u64::MAX` while `end == 0`).
+            // Review 231 #1171 & review 236 #1220: a remote host cannot take or delete the
+            // prepared head before cutover (`head.promoting == Some(incarnation)`).
             assert_eq!(
                 Writer::open(bucket.clone(), child, 99, 100).await.err(),
                 Some(Error::Stale),
@@ -1432,6 +1455,11 @@ mod tests {
                 Writer::open(bucket.clone(), child, 99, u64::MAX).await.err(),
                 Some(Error::Stale),
                 "remote Writer::open even with u64::MAX must be refused before cutover"
+            );
+            assert_eq!(
+                delete(&*bucket, child, 99, u64::MAX).await.err(),
+                Some(Error::Stale),
+                "remote delete must be refused before cutover"
             );
 
             // Take child head for promotion, upload multi-segment continued commit + checkpoint.
@@ -1471,10 +1499,11 @@ mod tests {
                 cwriter.acknowledge_with_checkpoint(&extra_spent, 5).await.unwrap(),
                 Some(s1)
             );
-            // After cutover, Head.token is atomically set to 5 so normal takeovers with token >= 5
-            // succeed while stale tokens < 5 are refused.
+            // After cutover, Head.promoting is cleared and Head.token is atomically set to 5 so
+            // normal takeovers with token >= 5 succeed while stale tokens < 5 are refused.
             let chead = head::get(&*bucket, child).await.unwrap().unwrap();
             assert_eq!(chead.token, 5);
+            assert_eq!(chead.promoting, None);
             assert_eq!(Writer::open(bucket.clone(), child, 99, 4).await.err(), Some(Error::Stale));
 
             // Retire ephemeral reference; clone reference must now keep parent origin alive across GC.
@@ -1488,7 +1517,7 @@ mod tests {
                 child,
                 Kind::Fxfs,
                 Some(origin),
-                Some(incarnation),
+                incarnation,
                 &pkeys_child,
             )
             .await
@@ -1520,18 +1549,20 @@ mod tests {
                 assert!(recovered.state.spent.contains(seq), "spent missing {seq}");
             }
 
-            // Aborted promotion (`end == 0`) is cleaned up by `delete_unpromoted`.
+            // Aborted promotion (`promoting.is_some()`) is cleaned up by `delete_unpromoted`.
             let aborted = test_cell(3);
             let pkeys_aborted = PromoteKeys { owner: 0x1234, ..pkeys_child.clone() };
-            let prep = promote_ephemeral(&*bucket, aborted, Kind::Fxfs, None, None, &pkeys_aborted)
-                .await
-                .unwrap();
+            let prep =
+                promote_ephemeral(&*bucket, aborted, Kind::Fxfs, None, incarnation, &pkeys_aborted)
+                    .await
+                    .unwrap();
             assert!(matches!(prep, Promoted::Ready(_)));
             assert!(delete_unpromoted(&*bucket, aborted, 0x1234, 88).await.unwrap());
             assert!(head::get(&*bucket, aborted).await.unwrap().unwrap().deleted());
 
-            // Review 231 #1175: a prepared fork whose host loses its disk and is decommissioned
-            // has its unpromoted head ended so GC reaps both the prepared head and its clone ref.
+            // Review 231 #1175 & review 236 #1218: a prepared fork whose host loses its disk and
+            // is decommissioned has its unpromoted head ended and reaped by GC (even when parent
+            // GC deletes the ephemeral ref + index before `decommission` enumerates them).
             let stranded = test_cell(5);
             let stranded_inc = 0xBEEF_u64;
             refer_ephemeral(&*bucket, origin, stranded_inc, stranded).await.unwrap();
@@ -1541,33 +1572,447 @@ mod tests {
                 stranded,
                 Kind::Fxfs,
                 Some(origin),
-                Some(stranded_inc),
+                stranded_inc,
                 &pkeys_stranded,
             )
             .await
             .unwrap();
             assert!(matches!(prep, Promoted::Ready(_)));
+            // Run an initial child GC pass while `stranded_inc` is still live so the collector
+            // records a lease (`settled == false` because `promoting.is_some()`), then write the
+            // tombstone and run parent GC FIRST (deleting the ephemeral ref + index) before
+            // running child GC (review 236 finding 1218).
+            collector.collect_cell(&*bucket, stranded, 103).await.unwrap();
             let buckets = BTreeSet::from([crate::identity::NAMED]);
-            decommission(&*bucket, &buckets, stranded_inc, 100).await.unwrap();
-            assert!(
-                head::get(&*bucket, stranded).await.unwrap().unwrap().deleted(),
-                "decommission must end unpromoted prepared head"
+            bucket::create(
+                &*bucket,
+                &layout::decommissioned(crate::identity::NAMED, stranded_inc),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            collector.collect_cell(&*bucket, parent, 104).await.unwrap();
+            // Even with the ephemeral index already deleted by parent GC, `decommission` finds 0
+            // entries and child GC still abandons and removes `stranded`'s prepared head!
+            assert_eq!(
+                decommission(&*bucket, &buckets, stranded_inc, 100).await.unwrap(),
+                Decommissioned { retired: 0, left: 0 }
             );
-            // Promoted child (`end > 0`) must NOT be affected by decommissioning its old incarnation.
+            collector.collect_cell(&*bucket, stranded, 105).await.unwrap();
+            assert!(
+                head::get(&*bucket, stranded).await.unwrap().is_none(),
+                "child GC must abandon and remove stranded prepared head even after parent GC \
+                 deleted the ephemeral index (review 236 #1218)"
+            );
+            assert!(
+                bucket::head(&*bucket, &layout::reference(origin.parent, origin.at, stranded))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "child GC must retire stranded prepared clone reference"
+            );
+
+            // Promoted child (`promoting == None`) must NOT be affected by decommissioning its old
+            // incarnation, and a decommissioned incarnation is refused on new promotions.
             let decomm_child = test_cell(4);
             decommission(&*bucket, &buckets, incarnation, 100).await.unwrap();
+            collector.collect_cell(&*bucket, child, 106).await.unwrap();
             assert!(!head::get(&*bucket, child).await.unwrap().unwrap().deleted());
             let err = promote_ephemeral(
                 &*bucket,
                 decomm_child,
                 Kind::Fxfs,
                 Some(origin),
-                Some(incarnation),
+                incarnation,
                 &pkeys_child,
             )
             .await
             .unwrap_err();
             assert_eq!(err, Error::Decommissioned(incarnation));
+        });
+    }
+
+    /// Board 15005 (review 236 findings 1217, 1219, 1220, and storage v1/v2 ratchet gating):
+    /// - Finding 1217: decommissioning host B (with a stale ephemeral index entry for a migrated
+    ///   cell) must NOT touch host A's active `promoting: Some(inc_a)` head.
+    /// - Finding 1219: a standalone ephemeral cell prepared with staged pre-copy segments is
+    ///   completely reaped by GC after source disk loss + decommissioning its incarnation.
+    /// - Finding 1220: promoting with `token == u64::MAX` (and taking ordinary `u64::MAX` heads)
+    ///   allows subsequent reopen/take with `u64::MAX`.
+    /// - Storage ratchet gating: a `storage == 1` bucket writes v35 heads for ordinary cells and
+    ///   refuses `promote_ephemeral` with `Error::FormatGated` until ratcheted to `storage == 2`.
+    #[test]
+    fn promote_ephemeral_review_236_decommission_standalone_max_token_and_ratchet() {
+        use crate::Writer;
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::cell::Kind;
+        use crate::collector::Collector;
+        use crate::keys::testing as test_keys;
+        use crate::object_bucket::ObjectBucket;
+        use extent_frame::spent::Spent;
+        use object_store::memory::InMemory;
+        use std::sync::Arc;
+        use storage_device::ExtentId;
+
+        futures::executor::block_on(async {
+            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let kms = test_keys::host_kms();
+            let collector = Collector::new();
+            let buckets = BTreeSet::from([crate::identity::NAMED]);
+
+            // Create parent cell + version.
+            let parent = test_cell(10);
+            create(&*bucket, parent, 1).await.unwrap();
+            let pwriter = Writer::open(bucket.clone(), parent, 1, 0).await.unwrap();
+            let mut pchain = pwriter.chain();
+            let pseg = SegmentBuilder::from(Commit {
+                tag: pchain.tag(1),
+                extents: vec![(ExtentId::new(parent.id, 1), b"parent-v1".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
+            .frame(pwriter.keys().encrypting());
+            let s = pwriter.add_segment(pseg).unwrap();
+            pwriter.upload(s).await.unwrap();
+            pwriter.acknowledge().await.unwrap();
+            pwriter.checkpoint().await.unwrap();
+            let origin = Origin { parent, at: s, epoch: pwriter.epoch() };
+
+            let make_pkeys = |cell: CellId, owner: u64, inherit_parent: bool| {
+                let kms = kms.clone();
+                let pring = pwriter.keys().clone();
+                async move {
+                    let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, cell).await.unwrap();
+                    let dek = crate::keys::wrap_dek(
+                        (&kek_secret, kek.generation),
+                        cell,
+                        1,
+                        &extent_frame::Secret::random(),
+                    );
+                    let inherited = if inherit_parent {
+                        crate::keys::inherit(&pring, cell, (&kek_secret, kek.generation))
+                    } else {
+                        Vec::new()
+                    };
+                    PromoteKeys { owner, kek: Some(kek), deks: vec![dek], inherited }
+                }
+            };
+
+            // 1. Finding 1217: host A holds the cell (`inc_a`), host B had a stale ephemeral index
+            // entry from an aborted/former migration (`inc_b`). Host A prepares promotion, then
+            // host B is decommissioned and GC sweeps: host A's prepared head must survive and
+            // complete cutover cleanly.
+            let child_a = test_cell(11);
+            let (inc_a, inc_b) = (0xA001_u64, 0xB002_u64);
+            refer_ephemeral(&*bucket, origin, inc_a, child_a).await.unwrap();
+            refer_ephemeral(&*bucket, origin, inc_b, child_a).await.unwrap();
+            let pkeys_a = make_pkeys(child_a, 0xAA, true).await;
+            let prep =
+                promote_ephemeral(&*bucket, child_a, Kind::Fxfs, Some(origin), inc_a, &pkeys_a)
+                    .await
+                    .unwrap();
+            assert!(matches!(prep, Promoted::Ready(_)));
+            decommission(&*bucket, &buckets, inc_b, 100).await.unwrap();
+            collector.collect_cell(&*bucket, child_a, 200).await.unwrap();
+            let head_after_b = head::get(&*bucket, child_a).await.unwrap().unwrap();
+            assert!(!head_after_b.deleted(), "decommissioning B must not end A's prepared head");
+            assert_eq!(head_after_b.promoting, Some(inc_a));
+
+            // 2. Finding 1220: cutover of `child_a` with `token == u64::MAX`, then reopen with
+            // `u64::MAX` must succeed.
+            let w_a = Writer::open_for_promotion(bucket.clone(), child_a, 30).await.unwrap();
+            let mut chain_a = w_a.chain();
+            let seg_a = SegmentBuilder::from(Commit {
+                tag: chain_a.tag(1),
+                extents: vec![(ExtentId::new(child_a.id, 1), b"max-tok".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .close(&mut chain_a)
+            .frame(w_a.keys().encrypting());
+            let sa = w_a.add_segment(seg_a).unwrap();
+            w_a.upload(sa).await.unwrap();
+            w_a.acknowledge_with_checkpoint(&Spent::default(), u64::MAX).await.unwrap();
+            let reopened = Writer::open(bucket.clone(), child_a, 31, u64::MAX).await.unwrap();
+            assert_eq!(reopened.head().await.token, u64::MAX);
+            assert_eq!(reopened.head().await.promoting, None);
+
+            // Ordinary bucket cell taken with `u64::MAX` at `end == 0` must also remain reopenable
+            // with `u64::MAX`.
+            let ordinary = test_cell(12);
+            create(&*bucket, ordinary, 77).await.unwrap();
+            let _w_ord1 = Writer::open(bucket.clone(), ordinary, 40, u64::MAX).await.unwrap();
+            let w_ord2 = Writer::open(bucket.clone(), ordinary, 41, u64::MAX).await.unwrap();
+            assert_eq!(w_ord2.head().await.token, u64::MAX);
+
+            // 3. Finding 1219: standalone ephemeral cell prepared with a staged pre-copy segment;
+            // source loses disk and its incarnation is decommissioned -> collector reaps both the
+            // prepared root head and the staged segment despite having no ephemeral index entry.
+            let solo = test_cell(13);
+            let inc_solo = 0x5010_u64;
+            let pkeys_solo = make_pkeys(solo, 0x55, false).await;
+            promote_ephemeral(&*bucket, solo, Kind::Fxfs, None, inc_solo, &pkeys_solo)
+                .await
+                .unwrap();
+            let w_solo = Writer::open_for_promotion(bucket.clone(), solo, 50).await.unwrap();
+            let mut chain_solo = w_solo.chain();
+            let staged = SegmentBuilder::continued(
+                chain_solo.tag(1),
+                vec![(ExtentId::new(solo.id, 1), b"staged-solo".to_vec())],
+                &mut chain_solo,
+            )
+            .frame(w_solo.keys().encrypting());
+            let seg_solo = w_solo.add_segment(staged).unwrap();
+            w_solo.upload(seg_solo).await.unwrap();
+            let seg_key = layout::segment(solo, seg_solo, w_solo.epoch());
+            assert!(bucket::head(&*bucket, &seg_key).await.unwrap().is_some());
+            // Collector sweep before decommission keeps the staged segment and leaves cell unsettled.
+            collector.collect_cell(&*bucket, solo, 201).await.unwrap();
+            assert!(bucket::head(&*bucket, &seg_key).await.unwrap().is_some());
+            // Decommission `inc_solo` and sweep `solo` -> both head and staged segment are reaped!
+            decommission(&*bucket, &buckets, inc_solo, 100).await.unwrap();
+            collector.collect_cell(&*bucket, solo, 202).await.unwrap();
+            assert!(
+                head::get(&*bucket, solo).await.unwrap().is_none(),
+                "standalone prepared head must be reaped after decommission (review 236 #1219)"
+            );
+            assert!(
+                bucket::head(&*bucket, &seg_key).await.unwrap().is_none(),
+                "standalone staged segment must be reaped after decommission (review 236 #1219)"
+            );
+
+            // 4. Storage ratchet v1 -> v2 gating: on a `storage == 1` bucket, ordinary cells write
+            // v35 heads and `promote_ephemeral` fails with `Error::FormatGated`; once ratcheted to
+            // `storage == 2`, promotion succeeds and writes v36 heads.
+            let ratchet = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: 1,
+                    fxfs: formats::gates::CURRENT_FXFS,
+                })
+                .unwrap(),
+            );
+            let gated_bucket = Arc::new(
+                ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "")
+                    .with_ratchet(ratchet.clone()),
+            );
+            let normal_v1 = test_cell(20);
+            create(&*gated_bucket, normal_v1, 1).await.unwrap();
+            let raw = bucket::get(&*gated_bucket, &layout::head(normal_v1)).await.unwrap().unwrap();
+            let fmt = u32::from_le_bytes(raw.bytes[..4].try_into().unwrap());
+            assert_eq!(fmt, layout::FORMAT_STORAGE_V1, "storage=1 must write v35 Head");
+            assert_eq!(
+                Head::decode(normal_v1, &raw.bytes).unwrap().promoting,
+                None,
+                "v35 Head decodes cleanly with promoting=None"
+            );
+            let gated_solo = test_cell(21);
+            let pkeys_gated = make_pkeys(gated_solo, 0x99, false).await;
+            let err = promote_ephemeral(
+                &*gated_bucket,
+                gated_solo,
+                Kind::Fxfs,
+                None,
+                0x777,
+                &pkeys_gated,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err,
+                Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_PROMOTING_HEAD,
+                    gated: 1,
+                }
+            );
+            // Ratchet to storage 2 -> promotion succeeds and writes v36 Head.
+            ratchet
+                .advance(formats::Gates {
+                    storage: layout::STORAGE_PROMOTING_HEAD,
+                    fxfs: formats::gates::CURRENT_FXFS,
+                })
+                .unwrap();
+            promote_ephemeral(&*gated_bucket, gated_solo, Kind::Fxfs, None, 0x777, &pkeys_gated)
+                .await
+                .unwrap();
+            let raw_v2 =
+                bucket::get(&*gated_bucket, &layout::head(gated_solo)).await.unwrap().unwrap();
+            let fmt_v2 = u32::from_le_bytes(raw_v2.bytes[..4].try_into().unwrap());
+            assert_eq!(fmt_v2, layout::FORMAT.current, "storage=2 must write v36 Head");
+            assert_eq!(Head::decode(gated_solo, &raw_v2.bytes).unwrap().promoting, Some(0x777));
+        });
+    }
+
+    /// Board 15005 (review 236 finding 1226): real two-bucket `RoutedBucket` regression test for
+    /// cross-bucket promotion + marked mirror GC (`collect_copy`). Parent lives in bucket A (1)
+    /// and child lives in bucket B (2), which holds a marked mirror of parent's version. Even if
+    /// B's collector removes the mirror copy and its hold in A while promotion runs after the
+    /// parent dropped the version and retired the ephemeral reference, `promote_ephemeral` writes
+    /// its regular clone reference directly in bucket A (`refer_in_parent`), so sweeping A keeps
+    /// the inherited block readable.
+    #[test]
+    fn promote_ephemeral_cross_bucket_mirror_gc_preserves_inherited_data() {
+        use crate::Writer;
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::cell::Kind;
+        use crate::collector::Collector;
+        use crate::keys::testing as test_keys;
+        use crate::object_bucket::ObjectBucket;
+        use crate::routed::{Resolve, RoutedBucket};
+        use extent_frame::spent::Spent;
+        use object_store::memory::InMemory;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+        use storage_device::ExtentId;
+
+        struct MapResolver(BTreeMap<u16, Arc<ObjectBucket>>);
+        impl Resolve<ObjectBucket> for MapResolver {
+            fn open<'a>(
+                &'a self,
+                _: &'a ObjectBucket,
+                number: u16,
+            ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
+                let found = self.0.get(&number).cloned().ok_or(Error::NoBucket(number));
+                Box::pin(std::future::ready(found))
+            }
+        }
+
+        futures::executor::block_on(async {
+            let bucket_a = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let bucket_b = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let details_a = crate::identity::Details {
+                url: Some("memory:///bucket-a".into()),
+                ..Default::default()
+            };
+            let details_b = crate::identity::Details {
+                url: Some("memory:///bucket-b".into()),
+                ..Default::default()
+            };
+            let id_a = crate::identity::format(&*bucket_a, &details_a).await.unwrap();
+            let (id_b, registry) =
+                crate::identity::add(&*bucket_a, &details_a, &*bucket_b, details_b).await.unwrap();
+            crate::identity::spread(&registry, &*bucket_b).await.unwrap();
+
+            let members =
+                BTreeMap::from([(id_a.number, bucket_a.clone()), (id_b.number, bucket_b.clone())]);
+            let resolver = Arc::new(MapResolver(members));
+            let routed_a = Arc::new(RoutedBucket::new(bucket_a.clone(), resolver.clone()));
+            let routed_b = Arc::new(RoutedBucket::new(bucket_b.clone(), resolver));
+
+            // Create parent cell in bucket A and cut version 1 containing `p_ext`.
+            let parent = CellId { tenant: 0, id: (u64::from(id_a.number) << 48) | 1 };
+            let child = CellId { tenant: 0, id: (u64::from(id_b.number) << 48) | 2 };
+            create(&*routed_a, parent, 1).await.unwrap();
+            let pwriter = Writer::open(routed_a.clone(), parent, 1, 0).await.unwrap();
+            let mut pchain = pwriter.chain();
+            let p_ext = ExtentId::new(parent.id, 1);
+            let pseg = SegmentBuilder::from(Commit {
+                tag: pchain.tag(1),
+                extents: vec![(p_ext, b"cross-bucket-parent-data".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pchain)
+            .frame(pwriter.keys().encrypting());
+            let s = pwriter.add_segment(pseg).unwrap();
+            pwriter.upload(s).await.unwrap();
+            pwriter.acknowledge().await.unwrap();
+            pwriter.checkpoint().await.unwrap();
+            let origin = Origin { parent, at: s, epoch: pwriter.epoch() };
+
+            // Fork ephemeral child in bucket B (writes ephemeral reference in bucket A), install a
+            // marked mirror of parent's version in bucket B (with a hold in bucket A), then drop
+            // version 1 from parent A.
+            let inc = 0xC055_u64;
+            let pkeys = crate::keys::Parents::Held(pwriter.keys());
+            fork_ephemeral(&*routed_b, child, 1, origin, (inc, pkeys)).await.unwrap();
+            let mirrored =
+                crate::mirror::mirror(&*routed_b, &*bucket_b, id_b.number, parent, origin.at)
+                    .await
+                    .unwrap();
+            assert!(matches!(mirrored, crate::mirror::Mirrored::Done { .. }));
+            pwriter.drop_versions(&BTreeSet::from([1])).await.unwrap();
+            delete(&*routed_a, parent, 99, 10).await.unwrap();
+
+            // Promote `child` from bucket B while B still holds the marked mirror.
+            let kms = test_keys::host_kms();
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, child).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                child,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let inherited =
+                crate::keys::inherit(pwriter.keys(), child, (&kek_secret, kek.generation));
+            let pkeys_child =
+                PromoteKeys { owner: 0xCC, kek: Some(kek), deks: vec![dek], inherited };
+            let promoted =
+                promote_ephemeral(&*routed_b, child, Kind::Fxfs, Some(origin), inc, &pkeys_child)
+                    .await
+                    .unwrap();
+            assert!(matches!(promoted, Promoted::Ready(_)));
+
+            // Verify regular clone reference landed directly in bucket A (NOT only in B's mirror).
+            let ref_key = layout::reference(parent, origin.at, child);
+            assert!(
+                bucket::head(&*bucket_a, &ref_key).await.unwrap().is_some(),
+                "promoted cross-bucket fork must write regular clone ref in parent bucket A"
+            );
+            assert!(
+                bucket::head(&*bucket_b, &ref_key).await.unwrap().is_none(),
+                "promoted cross-bucket fork must not rely on bucket B's marked mirror"
+            );
+
+            // Finish cutover and retire the ephemeral reference in A.
+            let cwriter = Writer::open_for_promotion(routed_b.clone(), child, 20).await.unwrap();
+            let mut cchain = cwriter.chain();
+            let cseg = SegmentBuilder::from(Commit {
+                tag: cchain.tag(1),
+                extents: vec![(ExtentId::new(child.id, 1), b"child-own".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .close(&mut cchain)
+            .frame(cwriter.keys().encrypting());
+            let cs = cwriter.add_segment(cseg).unwrap();
+            cwriter.upload(cs).await.unwrap();
+            cwriter.acknowledge_with_checkpoint(&Spent::default(), 5).await.unwrap();
+            unrefer_ephemeral(&*routed_b, origin, inc, child).await.unwrap();
+
+            // Sweep bucket B's mirror copy (deletes B's mirror copy and its hold in A because
+            // parent is deleted and B's mirror has zero references!), then sweep parent A: A's
+            // collector MUST still keep `parent`'s inherited segment because `ref_key` lives in A.
+            let collector = Collector::new();
+            collector.collect_copy(&*routed_b, &*bucket_b, id_b.number, parent).await.unwrap();
+            assert!(
+                bucket::head(&*bucket_b, &layout::mirror(parent, origin.at))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "bucket B's unreferenced mirror copy should be collected"
+            );
+            collector.collect_cell(&*routed_a, parent, 301).await.unwrap();
+
+            // Fresh reader on `routed_b` recovers `child` and reads the inherited extent from A.
+            let chead = head::get(&*routed_b, child).await.unwrap().unwrap();
+            let recovered = crate::recovery::recover_from(
+                &*routed_b,
+                child,
+                chead.origin(),
+                Some(chead),
+                cwriter.keys(),
+            )
+            .await
+            .unwrap();
+            let loc = recovered.state.extents.get(&p_ext).expect("inherited extent must remain");
+            let data = crate::fetch::read(&routed_b, cwriter.keys(), p_ext, loc).await.unwrap();
+            assert_eq!(data, b"cross-bucket-parent-data");
         });
     }
 }
