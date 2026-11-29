@@ -1127,11 +1127,14 @@ pub async fn delete_on(
                 upload::blocking(|| local_cell::host_local_checkpoint_on(host_ctx.local(), dir))?;
             let checkpoint = checkpoint
                 .ok_or_else(|| Failure::msg(format!("{} has no checkpoint", dir.display())))?;
-            let had_promote = upload::blocking(|| -> anyhow::Result<bool> {
-                Ok(host_fs::exists(dir.join(local_cell::PROMOTE_PREPARED_MARKER))?
-                    || host_fs::exists(dir.join(local_cell::PROMOTING_MARKER))?)
-            })?;
-            if had_promote {
+            let (has_prepared, has_promoting) =
+                upload::blocking(|| -> anyhow::Result<(bool, bool)> {
+                    Ok((
+                        host_fs::exists(dir.join(local_cell::PROMOTE_PREPARED_MARKER))?,
+                        host_fs::exists(dir.join(local_cell::PROMOTING_MARKER))?,
+                    ))
+                })?;
+            if has_prepared || has_promoting {
                 let promote_keys = upload::ephemeral_promote_keys(&checkpoint)?;
                 let opened_bucket = match bucket {
                     Some(_) => None,
@@ -1144,15 +1147,39 @@ pub async fn delete_on(
                     },
                 };
                 let target_bucket = bucket.or(opened_bucket.as_deref());
-                if let Some(target_bucket) = target_bucket {
-                    let holder = bucket_cell::Bucket::random_u64(target_bucket);
-                    bucket_cell::lifecycle::delete_unpromoted(
-                        target_bucket,
-                        cell,
-                        promote_keys.owner,
-                        holder,
-                    )
-                    .await?;
+                match target_bucket {
+                    Some(target_bucket) => {
+                        let holder = bucket_cell::Bucket::random_u64(target_bucket);
+                        let ended = bucket_cell::lifecycle::delete_unpromoted(
+                            target_bucket,
+                            cell,
+                            promote_keys.owner,
+                            holder,
+                        )
+                        .await?;
+                        if !ended && bucket_cell::head::live(target_bucket, cell).await?.is_some() {
+                            // A live bucket head remains (`end > 0` — already promoted, or owned
+                            // by another live head). Refuse deleting the ephemeral directory
+                            // mid-flip so the promoted bucket cell is never orphaned or lost;
+                            // retrying `PromoteEphemeralCell` finishes the local flip cleanly
+                            // (board 15065).
+                            return Err(Failure::Local(Arc::new(
+                                anyhow::Error::new(Errno::EBUSY).context(format!(
+                                    "cell {cell} at {} already has a live promoted bucket head",
+                                    dir.display()
+                                )),
+                            )));
+                        }
+                    }
+                    None if has_promoting => {
+                        return Err(Failure::Local(Arc::new(
+                            anyhow::Error::new(Errno::EBUSY).context(format!(
+                                "cell {cell} at {} has PROMOTING_MARKER and no bucket to verify",
+                                dir.display()
+                            )),
+                        )));
+                    }
+                    None => {}
                 }
             }
             let Some(parent) = checkpoint.parent() else {
@@ -1222,9 +1249,18 @@ pub async fn delete_with_on(
     };
     local_cell::delete_host_on(host.local(), path, deleting).await.map_err(|err| {
         // Its errno, if deleting the cell elsewhere failed with one: `ESTALE` for a cell a
-        // later placement holds.
+        // later placement holds, or `EBUSY` for a cell whose bucket head is already promoted
+        // (board 15065).
         let failure = err.chain().find_map(|cause| cause.downcast_ref::<Failure>());
-        match failure.and_then(crate::bucket::errno) {
+        let errno = failure.and_then(|failure| {
+            crate::bucket::errno(failure).or_else(|| match failure {
+                Failure::Local(inner) => {
+                    inner.chain().find_map(|cause| cause.downcast_ref::<Errno>()).copied()
+                }
+                _ => None,
+            })
+        });
+        match errno {
             Some(errno) => Error::new(err.context(errno)),
             None => Error::new(err),
         }

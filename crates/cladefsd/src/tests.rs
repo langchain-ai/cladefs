@@ -9568,7 +9568,6 @@ fn promote_ephemeral_review_236_regressions() {
 }
 
 #[cfg(not(madsim))]
-#[ignore = "board 15065: failed promotion leaving PROMOTING_MARKER permanently blocks DeleteCell with EBUSY"]
 #[test]
 fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
     host();
@@ -9593,12 +9592,74 @@ fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
     control(crate::promote::abort_on(daemon, cell_path.clone())).unwrap();
     local_cell::mark_promoting_on(daemon.host.local(), &cell_path).unwrap();
 
-    // No promotion is running, Head.end == 0, yet DeleteCell refuses with EBUSY forever.
+    // No promotion is running, Head.end == 0: DeleteCell cleans up the unpromoted Head and deletes
+    // the local directory cleanly (board 15065).
     let res = delete_cell(&cell_path);
     assert!(
         res.is_ok(),
         "DeleteCell permanently refused unpromoted cell with PROMOTING_MARKER: {res:?}"
     );
+    assert!(!cell_path.exists(), "unpromoted cell directory must be deleted");
+}
+
+/// Board 15065 AC #2: an ephemeral cell left with `PROMOTING_MARKER` whose bucket `Head` was
+/// already promoted (`end > 0`, mid-flip crash) must still refuse `DeleteCell` with `EBUSY` and
+/// leave the live bucket cell intact.
+#[cfg(not(madsim))]
+#[test]
+fn delete_cell_refuses_promoting_marker_when_bucket_head_already_promoted() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let daemon = crate::Daemon::process();
+
+    let cell_path = dir.path().join("mid-flip-promoting");
+    let cell_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &cell_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+
+    // Save the pre-flip ephemeral directory, finish promotion (Head.end > 0), then restore the
+    // pre-flip directory with `PROMOTING_MARKER` to simulate a crash between Head swap and local
+    // directory flip.
+    fn copy_tree(src: &Path, dst: &Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let to = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    let pre_flip = dir.path().join("pre-flip");
+    copy_tree(&cell_path, &pre_flip);
+    control(crate::promote::promote_on(daemon, cell_path.clone(), 0)).unwrap();
+    std::fs::remove_dir_all(&cell_path).unwrap();
+    copy_tree(&pre_flip, &cell_path);
+    local_cell::mark_promoting_on(daemon.host.local(), &cell_path).unwrap();
+
+    let res = delete_cell(&cell_path);
+    assert_eq!(
+        res.expect_err("DeleteCell must refuse when bucket Head is already promoted").errno(),
+        Some(Errno::EBUSY),
+        "DeleteCell must refuse with EBUSY when bucket Head is already promoted (end > 0)"
+    );
+    assert!(cell_path.exists(), "mid-flip cell directory must not be deleted");
+    let bucket = crate::cells::daemon_bucket().unwrap();
+    let head = control(bucket_cell::head::live(&*bucket, cell_id)).unwrap();
+    assert!(head.is_some_and(|h| h.end > 0), "promoted bucket Head must remain live");
+
+    // Retrying PromoteEphemeralCell completes the flip cleanly and then DeleteCell succeeds.
+    control(crate::promote::promote_on(daemon, cell_path.clone(), 0)).unwrap();
+    delete_cell(&cell_path).unwrap();
 }
 
 /// Board 15048 (review 241 finding 1247): standalone ephemeral disk cells can be created and

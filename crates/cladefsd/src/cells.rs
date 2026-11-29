@@ -1592,12 +1592,16 @@ async fn delete_alone(
     // (board 5376, board 14975).
     let _deleting = crate::migration::guard_delete(daemon, &key)?;
     let _deleting_promote = crate::promote::guard_delete(daemon, &key)?;
-    // Refuse deleting a cell given up to a live migration or mid-promotion so a bucket cell is
-    // never deleted mid hand-over (board 11530, board 14975).
+    // Refuse deleting a cell given up to a live migration, or a cell that already flipped to
+    // bucket-backed while `PROMOTING_MARKER` is still on disk (board 11530, board 14975). An
+    // ephemeral cell still carrying `PROMOTING_MARKER` after a failed promotion proceeds into
+    // `OpenCell::delete_on`, which ends any unpromoted `Head` (`end == 0`) or refuses with
+    // `EBUSY` if the bucket `Head` was already promoted (`end > 0`) (board 15065).
     let check = path.clone();
     if blocking(move || {
         Ok(exists(&check.join(crate::migration::MARKER))?
-            || exists(&check.join(local_cell::PROMOTING_MARKER))?)
+            || (exists(&check.join(local_cell::PROMOTING_MARKER))?
+                && !local_cell::host_ephemeral(&check).unwrap_or(false)))
     })
     .await?
     {
