@@ -45,7 +45,10 @@ impl TestFxfsGuestChecks {
         if let Some(unknown) = only.iter().find(|name| !CHECKS.iter().any(|c| c.name == **name)) {
             return Err(format!("CLADEFS_CHECKS names {unknown:?}, which no check is called"));
         }
-        let ours = |check: &Check| check.suites.have(self);
+        let ours = |check: &Check| {
+            check.suites.have(self)
+                || (check.suites == Suites::Known && self.dax && only.contains(&check.name))
+        };
         let named = |check: &Check| only.is_empty() || only.contains(&check.name);
         Ok(CHECKS.iter().enumerate().filter(|(_, check)| ours(check) && named(check)).collect())
     }
@@ -121,6 +124,10 @@ pub(crate) enum Suites {
     /// The overrun suite's alone: the checks made to fail, which no other runs
     /// ([`TestFxfsGuestChecks::overrun`]).
     Failing,
+    /// cladefs: a DAX suite's, but only when CLADEFS_CHECKS names it: a check of an open bug, its
+    /// board task's, failing until the bug is fixed (a Rust test's `#[ignore]`); the check moves to
+    /// `Dax` with the fix.
+    Known,
 }
 
 impl Suites {
@@ -131,6 +138,8 @@ impl Suites {
             Suites::LargeDax => suite.dax && !suite.small_window,
             Suites::SmallDax => suite.dax && suite.small_window,
             Suites::Failing => suite.overrun,
+            // Only as named ([`TestFxfsGuestChecks::checks`]).
+            Suites::Known => false,
         }
     }
 }
@@ -248,6 +257,7 @@ macro_rules! checks {
             cow_unwritten_stay_shared: Dax, 3 => test_cow_unwritten_stay_shared;
             cow_dirty_truncate_punch_clone: Dax, 3 => test_cow_dirty_truncate_punch_clone;
             cow_commit_after_bytes: Dax, 3 => test_cow_commit_after_bytes;
+            cow_fdatasync_reports_a_writeback_it_waited_for: Known, 5 => test_cow_fdatasync_reports_a_writeback_it_waited_for;
             cow_created_in_page_cache: Dax, 3 => test_cow_created_in_page_cache;
             cow_created_behind_a_dax_inode: Dax, 3 => test_cow_created_behind_a_dax_inode;
             cow_fork_after_a_split_pmd: Dax, 3 => test_cow_fork_after_a_split_pmd;

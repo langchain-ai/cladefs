@@ -325,6 +325,9 @@ impl Pauses {
     /// A rebind about to MAP over a file's private pages, holding its semaphore for writing
     /// (CLADEFS_DAX_STEP_REBIND, cladefs_dax_rebind).
     const REBIND: u64 = 1 << 7;
+    /// A writeback whose swap took its file's dirty pages, before it reads and writes them
+    /// (CLADEFS_DAX_STEP_WRITEBACK, cladefs_dax_write_back_keeping).
+    const WRITEBACK: u64 = 1 << 8;
 
     /// Pauses `steps`, as `begin`, those of a file only the file `path`'s tasks.
     fn begin_of(steps: u64, path: &str) -> (Param, Param) {

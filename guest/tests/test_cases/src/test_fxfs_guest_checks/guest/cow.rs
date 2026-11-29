@@ -514,6 +514,51 @@ pub(super) fn test_cow_commit_after_bytes() {
     fs::remove_file(&name).unwrap();
 }
 
+/// cladefs board 14800: copying on write, an fdatasync of an overwrite whose pages another task's
+/// writeback took (the budget's worker, here) and fails to commit reports the failure (EIO), as the
+/// writeback it waited for is its own. `cladefs_vfs_fsync` samples the file's writeback error in
+/// `file_write_and_wait_range`, before `cladefs_dax_write_back` waits on the file's `wb_lock` for
+/// the worker's writeback; that one fails, `mapping_set_error`, leaves the pages clean, and the
+/// fdatasync finds nothing dirty and returns 0: the bytes are in no extent, and only the next
+/// fsync on the descriptor says so. A full fsync reaches `filemap_fdatawait`'s legacy `AS_EIO` by
+/// `sync_inode_metadata`; an fdatasync of an overwrite in place doesn't.
+pub(super) fn test_cow_fdatasync_reports_a_writeback_it_waited_for() {
+    use std::os::unix::fs::FileExt;
+    const PAGE: usize = 4096;
+    let name = path("cow-fdatasync");
+    let old = cow_base_file(&name, 4 * PAGE, 0x44);
+    let file = fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+    file.write_all_at(&[0x55; 4 * PAGE], 0).unwrap();
+    let synced = {
+        let (_pauses, _only) = Pauses::begin_of(Pauses::WRITEBACK, &name);
+        let _failing = Param::set("dax_fail_commits", "1");
+        // The worker's writeback swaps the file's pages and waits at WRITEBACK.
+        fs::write("/sys/module/cladefs/parameters/dax_rebind_now", b"1").unwrap();
+        Pauses::wait(Pauses::WRITEBACK);
+        let syncing = file.try_clone().unwrap();
+        let syncer = std::thread::spawn(move || syncing.sync_data());
+        // The fdatasync past its sample of the file's error, waiting on its wb_lock.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        drop(_pauses);
+        let synced = syncer.join().unwrap();
+        // The worker's commit failed before the failing goes.
+        let asked = stats()["dax_rebinds_asked"];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while stats()["dax_rebinds_done"] < asked {
+            assert!(std::time::Instant::now() < deadline, "rebind {asked} never done");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        synced
+    };
+    let err = synced.expect_err("fdatasync of pages whose writeback it waited for failed");
+    assert_eq!(err.raw_os_error(), Some(libc::EIO), "{err}");
+    drop(file);
+    unmount();
+    mount();
+    assert!(fs::read(&name).unwrap() == old, "{name} after a failed commit");
+    fs::remove_file(&name).unwrap();
+}
+
 /// cladefs: copying on write, a file created in the mount is a page-cache inode, its writes the
 /// page cache's (TASK-164.3): not DAX, costing no private page, until it is read in again,
 /// once a barrier has sealed its writes; written back and read in again before that barrier,
