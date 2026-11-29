@@ -14,7 +14,13 @@
 #   cladefs's dependencies. Cargo must find it as it is (as --locked does), unless
 #   CLADEFS_FIRECRACKER_UNLOCKED is set;
 # - frame pointers, from this repo's .cargo/config.toml, which Cargo reads in the copy as in any
-#   directory below it (TASK-92.39).
+#   directory below it (TASK-92.39);
+# - the copy's .cargo/config.toml: the series' (its target-dir, [net] and [env]), but one codegen
+#   unit for release builds only. The series sets `build.rustflags = ["-Ccodegen-units=1"]`
+#   (upstream 89b145d3, ~180 KB of binary), which applies to every crate in every profile, cladefs's
+#   own included: a debug or test build compiled cladefsd on one thread of 16 (board 14998). The
+#   release profile, LTO already, keeps it as `profile.release.codegen-units = 1`. A series whose
+#   config sets it some other way is refused, rather than copied with it.
 #
 # Callers pass the feature, as `--features cladefs`, where they build the extent device. The copy is
 # by content, as scripts/lib/linux-host-setup.sh's host_tree is, writing only what differs, so
@@ -50,11 +56,20 @@ put() {
     cmp -s "$1" "$2" || cp "$1" "$2"
 }
 
-mkdir -p "$tree"
+# The copy's .cargo/config.toml: the series', its one codegen unit for release builds alone.
+series_config=$(<"$src/.cargo/config.toml")
+config=${series_config/$'rustflags = [\n  "-Ccodegen-units=1",\n]\n'/}
+[[ $config != "$series_config" && $config != *codegen-units* ]] || {
+    echo "$src/.cargo/config.toml sets codegen units other than as build.rustflags = [\"-Ccodegen-units=1\"]: update scripts/firecracker-cargo.sh" >&2
+    exit 1
+}
+
+mkdir -p "$tree/.cargo"
 rsync -rlpD --checksum --delete --exclude /.git --exclude /build --exclude /Cargo.lock \
-    --exclude /src/vmm/Cargo.toml "$src/" "$tree/"
+    --exclude /src/vmm/Cargo.toml --exclude /.cargo/config.toml "$src/" "$tree/"
 manifest=$(mktemp)
-trap 'rm -f "$manifest"' EXIT
+cargo_config=$(mktemp)
+trap 'rm -f "$manifest" "$cargo_config"' EXIT
 {
     cat "$src/src/vmm/Cargo.toml"
     printf '\n# cladefs: its crates, which the cladefs feature builds against (scripts/firecracker-cargo.sh).\n'
@@ -62,6 +77,12 @@ trap 'rm -f "$manifest"' EXIT
     printf '[dependencies.virtio_extent]\npath = "%s"\n' "$root/crates/virtio_extent"
 } > "$manifest"
 put "$manifest" "$tree/src/vmm/Cargo.toml"
+{
+    printf '%s\n' "$config"
+    printf '\n# cladefs: one codegen unit for release builds only (scripts/firecracker-cargo.sh).\n'
+    printf '[profile.release]\ncodegen-units = 1\n'
+} > "$cargo_config"
+put "$cargo_config" "$tree/.cargo/config.toml"
 put "$lock" "$tree/Cargo.lock"
 cd "$tree"
 

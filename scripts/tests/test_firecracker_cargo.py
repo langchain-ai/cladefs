@@ -17,6 +17,9 @@ from pathlib import Path
 from script import SCRIPTS
 
 VMM_MANIFEST = '[package]\nname = "vmm"\n\n[features]\ncladefs = []\n\n[dependencies]\nlibc = "0.2"\n'
+# As vendor/firecracker's: one codegen unit for every crate in every profile.
+SERIES_CONFIG = ('[build]\ntarget-dir = "build/cargo_target"\nrustflags = [\n  "-Ccodegen-units=1",\n]\n'
+                 '\n[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = "1"\n')
 
 
 class FirecrackerCargoTest(unittest.TestCase):
@@ -30,6 +33,8 @@ class FirecrackerCargoTest(unittest.TestCase):
         (self.src / "src/vmm").mkdir(parents=True)
         (self.src / "src/vmm/Cargo.toml").write_text(VMM_MANIFEST)
         (self.src / "Cargo.lock").write_text("the series' lock\n")
+        (self.src / ".cargo").mkdir()
+        (self.src / ".cargo/config.toml").write_text(SERIES_CONFIG)
         (self.src / "README.md").write_text("upstream\n")
         (self.src / ".git").write_text("gitdir: elsewhere\n")
         (self.root / "vendor/firecracker.lock").write_text("cladefs's lock\n")
@@ -67,9 +72,17 @@ class FirecrackerCargoTest(unittest.TestCase):
         self.assertEqual((self.tree / "Cargo.lock").read_text(), "cladefs's lock\n")
         self.assertEqual((self.tree / "README.md").read_text(), "upstream\n")
         self.assertFalse((self.tree / ".git").exists())
+        # One codegen unit for release builds alone (board 14998).
+        self.assertEqual(
+            (self.tree / ".cargo/config.toml").read_text(),
+            '[build]\ntarget-dir = "build/cargo_target"\n'
+            '\n[env]\nAWS_LC_SYS_NO_JITTER_ENTROPY = "1"\n'
+            "\n# cladefs: one codegen unit for release builds only (scripts/firecracker-cargo.sh).\n"
+            "[profile.release]\ncodegen-units = 1\n")
         # The series' own stay as they are.
         self.assertEqual((self.src / "src/vmm/Cargo.toml").read_text(), VMM_MANIFEST)
         self.assertEqual((self.src / "Cargo.lock").read_text(), "the series' lock\n")
+        self.assertEqual((self.src / ".cargo/config.toml").read_text(), SERIES_CONFIG)
         self.assertEqual(self.cargo_calls(), [
             f"{self.tree} metadata --locked --format-version 1",
             f"{self.tree} build -p firecracker --features cladefs",
@@ -85,6 +98,19 @@ class FirecrackerCargoTest(unittest.TestCase):
         self.assertEqual(manifest.stat().st_mtime, 1)
         self.assertEqual((self.tree / "README.md").read_text(), "changed\n")
         self.assertNotEqual((self.tree / "README.md").stat().st_mtime, 1)
+
+    def test_a_series_setting_codegen_units_otherwise_is_refused(self):
+        for config in [SERIES_CONFIG.replace("codegen-units=1", "codegen-units=4"),
+                       SERIES_CONFIG + "\n[profile.dev]\ncodegen-units = 1\n"]:
+            with self.subTest(config=config):
+                (self.src / ".cargo/config.toml").write_text(config)
+                done = self.run_script("build")
+                self.assertEqual(done.returncode, 1)
+                self.assertEqual(
+                    done.stderr,
+                    f"{self.src}/.cargo/config.toml sets codegen units other than as "
+                    'build.rustflags = ["-Ccodegen-units=1"]: update scripts/firecracker-cargo.sh\n')
+                self.assertEqual(self.cargo_calls(), [])
 
     def test_a_stale_lock_fails_unless_unlocked(self):
         done = self.run_script("build", STALE="1")
