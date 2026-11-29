@@ -868,6 +868,13 @@ pub const fn test_cell(id: u64) -> CellId {
 /// tests'. Its versions fork into any tenant's cells, shared or not ([`Version::shared`]).
 pub const DEFAULT_TENANT: u64 = 0;
 
+/// cladefs: whether a fork of a version of `parent` into a cell of `tenant`'s crosses tenants: one
+/// that does forks only a version shared ([`Version::shared`], TASK-395.7), the default tenant's
+/// versions forking into any tenant's cells.
+pub fn crosses(parent: CellId, tenant: u64) -> bool {
+    parent.tenant != tenant && parent.tenant != DEFAULT_TENANT
+}
+
 /// Where a cell was forked from: ordered by its parent, then its segment, so that the forks made
 /// at one segment sort together. Carries the writer `epoch` of segment `at` so cross-cell recovery
 /// reads `checkpoint(parent, at, epoch)` directly without reading `parent`'s head (board 6017).

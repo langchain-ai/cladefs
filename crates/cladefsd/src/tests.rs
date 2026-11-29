@@ -2280,11 +2280,28 @@ fn snapshot_versions_restore_from_the_bucket() {
     assert_ne!(restored.cell(), version.cell);
 }
 
+/// Board 14797: an opening that would make a cell, finding one of another kind there, refuses it
+/// (`EINVAL`), as one asking for an ephemeral cell does, rather than open it as if made.
+#[test]
+fn creates_finding_a_cell_of_another_kind_refuse_it() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let path = dir.path().join("store");
+    drop(CellClient::connect(&socket, &path, 1 << 24).unwrap());
+    let opening = crate::client::DaemonConnection::connect(&socket).unwrap();
+    let refused = opening.open_sqlite(&path, 1 << 24);
+    assert_eq!(refused.err().and_then(|err| err.errno()), Some(Errno::EINVAL));
+    let again = CellClient::connect(&socket, &path, 1 << 24);
+    assert!(again.is_ok(), "the Fxfs cell, refused to SQLite, opens as made: {:?}", again.err());
+}
+
 /// Board 14767: a restore naming a version its cell never had is refused, and leaves nothing on the
 /// host: no cell at that version in the part cache's directory of them (`Cache::versions`), which a
 /// VM process naming one version after another would fill the disk with otherwise.
 #[test]
-#[ignore = "board 14767: a restore of a version never made leaves its cell at the version on disk"]
 fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
     host();
     let dir = tempfile::tempdir().unwrap();

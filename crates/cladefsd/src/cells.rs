@@ -312,6 +312,11 @@ const LINGER: std::time::Duration = std::time::Duration::from_secs(60);
 /// key of the cell it is, of which no connection has anything open: what holds the cell's path
 /// to work on it, but to fork it, closes the kept cell first ([`hold`], [`hold_to_write`]).
 pub(super) struct Kept {
+    /// The directory of the cell at a version it is, if it is one ([`Of::Version`]), which goes once
+    /// it closes: the daemon's own, holding nothing of its own, remade by the next fork of the
+    /// version (board 14767). A cell of a user's kept open for its forks ([`Of::Cell`]) has none:
+    /// its directory is its own.
+    version_dir: Option<PathBuf>,
     held: Arc<HeldCell>,
     closed: futures::channel::oneshot::Receiver<std::convert::Infallible>,
     forked: std::time::Instant,
@@ -331,16 +336,30 @@ fn forked(daemon: &Daemon, key: &Path, open: &Weak<HeldCell>) -> Option<std::tim
     daemon.table.kept(key, |kept| is_open(kept).then_some(kept.forked)).flatten()
 }
 
-/// cladefs: keeps `open_cell`, opened to fork at the key `hold` holds, open for the forks after it
-/// (TASK-92.5).
-fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell) -> Arc<HeldCell> {
+/// What a cell kept open for forks is ([`keep`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    /// A version's, opened by the daemon in a directory of its own ([`opened_version`]).
+    Version,
+    /// A cell's, in its own directory.
+    Cell,
+}
+
+/// cladefs: keeps `open_cell`, opened to fork at the key `hold` holds, of a version or of a cell
+/// as `of` says, open for the forks after it (TASK-92.5).
+fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell, of: Of) -> Arc<HeldCell> {
     let (closing, closed) = futures::channel::oneshot::channel();
     // What says it is closed goes after the cell.
     let held = Arc::new(HeldCell {
         open_cell: Arc::new(open_cell),
         _then: Some(Then::SayClosed { _closing: closing }),
     });
-    let kept = Kept { held: held.clone(), closed, forked: std::time::Instant::now() };
+    let kept = Kept {
+        version_dir: (of == Of::Version).then(|| hold.key().to_owned()),
+        held: held.clone(),
+        closed,
+        forked: std::time::Instant::now(),
+    };
     match hold.keep(kept) {
         Ok(()) => {
             let idle = let_go_when_idle(
@@ -361,12 +380,32 @@ fn keep(daemon: &Arc<Daemon>, hold: &Hold, open_cell: OpenCell) -> Arc<HeldCell>
 }
 
 /// cladefs: closes `kept`, if given, a cell kept open its holder took, and returns once it is
-/// closed: once the forks forking it are done, holding no thread while it waits.
+/// closed, its directory gone ([`discard_version`]): once the forks forking it are done, holding
+/// no thread while it waits.
 async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
-    let Some(Kept { held, closed, .. }) = kept else { return };
+    let Some(Kept { version_dir, held, closed, .. }) = kept else { return };
     drop(release_held_behind(daemon, held));
     // Its sender dropped: closed, as said.
     let _ = closed.await;
+    if let Some(dir) = version_dir {
+        discard_version(daemon, dir).await;
+    }
+}
+
+/// cladefs: removes `dir`, the directory of a cell at a version the daemon opened for forks, which
+/// its holder holds, nothing open there: one closed, or that failed to open. It holds nothing of
+/// its own, and leaving it would leave one directory on the host's disk per version ever asked
+/// for, until a restart (board 14767); the next fork of the version makes it anew.
+async fn discard_version(daemon: &Daemon, dir: PathBuf) {
+    let host = daemon.host.clone();
+    let removed = blocking(move || {
+        if let Err(err) = local_cell::remove_cell_dir_on(host.local(), &dir) {
+            log::warn!("cladefsd: removing {}, a cell at a version: {err:#}", dir.display());
+        }
+        Ok(())
+    });
+    // Its own failure said in it; the runtime's, by `blocking`.
+    let _ = removed.await;
 }
 
 /// cladefs: closes every cell kept open for forks on `daemon`, as the daemon drains (TASK-141.4).
@@ -880,12 +919,16 @@ fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result<PathBuf, E
     Ok(cladefs_core::host_cell::version_dir(cell, version, None))
 }
 
-/// cladefs: the directory the version `version` of `cell` is kept open in for forks here.
+/// cladefs: the directory the version `version` of `cell` is kept open in for forks here, for a fork
+/// into a cell of `tenant`'s (`None`: of `cell`'s tenant). A version its cell's head doesn't name
+/// (`ENOENT`), or another tenant's not shared with `tenant` (`EACCES`), is refused before anything
+/// is made of it on the host (board 14767): the forks check it again, at their own steps.
 async fn opened_version(
     daemon: &Arc<Daemon>,
     cell: CellId,
     version: u64,
     capacity: u64,
+    tenant: Option<u64>,
 ) -> Result<PathBuf, Errno> {
     let capacity = capacity.max(OpenCell::BLOCK_SIZE as u64);
     let dir = version_dir(daemon, cell, version)?;
@@ -933,6 +976,10 @@ async fn opened_version(
     let bucket = daemon_bucket_on(daemon)?;
     let found = bucket_cell::head::get(&*bucket, cell).await;
     let object = found.map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
+    let named = object.version(version).ok_or(Errno::ENOENT)?;
+    if tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant)) && !named.shared {
+        return Err(Errno::EACCES);
+    }
     let kind = object.kind.ok_or(Errno::ENOENT)?;
     let made = dir.clone();
     let host = daemon.host.clone();
@@ -973,15 +1020,48 @@ pub(super) async fn fork_version(
     capacity: u64,
     (path, tenant, named): (&Path, Option<u64>, Option<CellId>),
 ) -> Result<(), Errno> {
-    let from = opened_version(daemon, cell, version, capacity).await?;
-    match fork_kept(daemon, &from, capacity, (path, tenant, named)).await {
+    let child_tenant = named.map(|named| named.tenant).or(tenant);
+    let kept = kept_version(daemon, (cell, version), capacity, child_tenant).await?;
+    match fork_kept(daemon, kept, (path, tenant, named)).await {
         (Err(errno), Opened::Before) if cell_at_fault(errno) => {
             // What a crash left at `path` goes first, as before any restore's.
             local_cell::upload::blocking(|| removed_if_unmade_on(&daemon.host, path))?;
-            fork_kept(daemon, &from, capacity, (path, tenant, named)).await.0
+            // The version opened anew: the kept one, let go of as its fork failed, went with
+            // its directory (board 14767).
+            let kept = kept_version(daemon, (cell, version), capacity, child_tenant).await?;
+            fork_kept(daemon, kept, (path, tenant, named)).await.0
         }
         (forked, _) => forked,
     }
+}
+
+/// cladefs: the version `version` of `cell` kept open here for forks into a cell of `tenant`'s, its
+/// directory ([`opened_version`]) and its kept cell ([`kept_or_open`]). A version's directory goes
+/// as its kept cell closes (board 14767), which may come between the two, and between a failed
+/// opening and the next fork: so a directory found gone is made anew, a few times at most, the
+/// version's head checked each time, which refuses a version dropped (`ENOENT`) (the verifying
+/// review, hotbed review 212).
+async fn kept_version(
+    daemon: &Arc<Daemon>,
+    (cell, version): (CellId, u64),
+    capacity: u64,
+    tenant: Option<u64>,
+) -> Result<(PathBuf, Arc<HeldCell>, Opened), Errno> {
+    const TRIES: usize = 3;
+    for tried in 1.. {
+        let from = opened_version(daemon, cell, version, capacity, tenant).await?;
+        match kept_or_open(daemon, &from, capacity).await {
+            Ok((kept, opened)) => return Ok((from, kept, opened)),
+            Err(Errno::ENOENT) if tried < TRIES => {
+                let checked = from.clone();
+                if blocking(move || exists(&checked)).await? {
+                    return Err(Errno::ENOENT);
+                }
+            }
+            Err(errno) => return Err(errno),
+        }
+    }
+    unreachable!("kept_version tries until it returns")
 }
 
 /// cladefs: forks the version `version` of `cell` on `daemon` to a new cell at `to`.
@@ -1017,11 +1097,9 @@ pub(super) async fn fork_ephemeral_of_version_in(
     tenant: Option<u64>,
 ) -> Result<(CellId, PathBuf), Errno> {
     let capacity = OpenCell::BLOCK_SIZE as u64;
-    let from = opened_version(daemon, cell, version, capacity).await.inspect_err(|errno| {
+    let kept = kept_version(daemon, (cell, version), capacity, tenant).await;
+    let (from, kept, _) = kept.inspect_err(|errno| {
         log::warn!("cladefsd: version {version:x} of {cell} for an ephemeral fork: {errno:?}")
-    })?;
-    let (kept, _) = kept_or_open(daemon, &from, capacity).await.inspect_err(|errno| {
-        log::warn!("cladefsd: opening {} for an ephemeral fork: {errno:?}", from.display())
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
     let forked = kept.open_cell.fork_ephemeral_in(&parent_dir, tenant).await.map_err(|err| {
@@ -1046,11 +1124,9 @@ pub(super) async fn fork_ephemeral_of_version(
 ) -> Result<CellId, Errno> {
     let _child = hold_to_fork(daemon, &to).await?;
     let capacity = OpenCell::BLOCK_SIZE as u64;
-    let from = opened_version(daemon, cell, version, capacity).await.inspect_err(|errno| {
+    let kept = kept_version(daemon, (cell, version), capacity, tenant).await;
+    let (from, kept, _) = kept.inspect_err(|errno| {
         log::warn!("cladefsd: version {version:x} of {cell} for an ephemeral fork: {errno:?}")
-    })?;
-    let (kept, _) = kept_or_open(daemon, &from, capacity).await.inspect_err(|errno| {
-        log::warn!("cladefsd: opening {} for an ephemeral fork: {errno:?}", from.display())
     })?;
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
     let forked = kept.open_cell.fork_ephemeral(&to, tenant).await.map_err(|err| {
@@ -1077,8 +1153,7 @@ where
     if (**open_cell).borrow().cell() == cell {
         uploaded(open_cell).await?;
     }
-    let from = opened_version(daemon, cell, version, capacity).await?;
-    let (kept, _) = kept_or_open(daemon, &from, capacity).await?;
+    let (_, kept, _) = kept_version(daemon, (cell, version), capacity, None).await?;
     let holds = (**open_cell).borrow().holds_what(&kept.open_cell);
     release_held(kept).await;
     if holds? {
@@ -1095,14 +1170,10 @@ where
 /// cladefs: forks the kept cell at `from` to `path` on `daemon`, once.
 async fn fork_kept(
     daemon: &Arc<Daemon>,
-    from: &Path,
-    capacity: u64,
+    (from, kept, opened): (PathBuf, Arc<HeldCell>, Opened),
     (path, tenant, named): (&Path, Option<u64>, Option<CellId>),
 ) -> (Result<(), Errno>, Opened) {
-    let (kept, opened) = match kept_or_open(daemon, from, capacity).await {
-        Ok(kept) => kept,
-        Err(errno) => return (Err(errno), Opened::Now),
-    };
+    let from = from.as_path();
     // A new cell of `tenant`'s, or of the kept cell's tenant's (TASK-364).
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
     let failed = Arc::downgrade(&kept);
@@ -1154,7 +1225,15 @@ async fn kept_or_open(
     // cladefs: awaited, holding no worker of the control runtime's (TASK-688).
     #[cfg(test)]
     daemon.kept_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    Ok((keep(daemon, &hold, take_cell(daemon, from, None, capacity).await?), Opened::Now))
+    match take_cell(daemon, from, None, capacity).await {
+        Ok(open_cell) => Ok((keep(daemon, &hold, open_cell, Of::Version), Opened::Now)),
+        // What failed to open goes, its hold held: its version dropped since it was made, or the
+        // bucket failing, the next fork of it starts afresh (board 14767).
+        Err(errno) => {
+            discard_version(daemon, hold.key().to_owned()).await;
+            Err(errno)
+        }
+    }
 }
 
 /// Forks the cell at `from` to a new cell at `to` on `daemon`, and returns its cell.
@@ -1219,7 +1298,9 @@ async fn fork_held(
                             let open_cell = open_here(daemon, from).await?;
                             // Hold let go of once kept.
                             let here = match hold {
-                                Some(hold) => Here::kept(daemon, keep(daemon, &hold, open_cell)),
+                                Some(hold) => {
+                                    Here::kept(daemon, keep(daemon, &hold, open_cell, Of::Cell))
+                                }
                                 None => Here::of(daemon, Arc::new(open_cell), None),
                             };
                             Ok(Forked { here, live: false })

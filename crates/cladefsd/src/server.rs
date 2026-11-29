@@ -2627,7 +2627,15 @@ impl Connection {
                     cell: named_cell,
                     ephemeral: false,
                 };
-                Arc::new(open_cell_at(daemon, path, Some(new), Some(arena)).await?)
+                let open_cell = Arc::new(open_cell_at(daemon, path, Some(new), Some(arena)).await?);
+                // A cell there already is of the kind asked for, or refused, as `CreateEphemeral`'s
+                // is, rather than opened as if made (board 14797): one of no kind, made before
+                // cells had kinds, is any. An ephemeral cell there is opened so, as made by a fork.
+                if open_cell.kind().is_some_and(|of| of != *kind) {
+                    cladefs_core::open_cell::release(open_cell).await;
+                    return Err(Errno::EINVAL);
+                }
+                open_cell
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
                 local_cell::upload::blocking(|| cells::removed_if_unmade_on(&daemon.host, path))?;

@@ -305,7 +305,7 @@ mod full_ops {
         refer_ephemeral(bucket, origin, incarnation, child).await?;
         failpoint!("ephemeral::referred");
         let cell = origin.parent;
-        let crosses = cell.tenant != child.tenant && cell.tenant != layout::DEFAULT_TENANT;
+        let crosses = layout::crosses(cell, child.tenant);
         let refused = match head::get(bucket, cell).await {
             Err(error) => Some(error),
             Ok(head) => {
@@ -605,8 +605,7 @@ mod full_ops {
         // version (TASK-544, board 2484). Same-tenant forks still write `Made::Forking` before reading
         // the parent head so they linearize with concurrent `drop_versions` (doc-18); `finish_fork`
         // re-checks after the head and reference land.
-        let crosses =
-            origin.parent.tenant != child.tenant && origin.parent.tenant != layout::DEFAULT_TENANT;
+        let crosses = layout::crosses(origin.parent, child.tenant);
         if crosses {
             let parent = head::get(bucket, origin.parent).await?;
             if parent.as_ref().is_some_and(|head| head.shredded) {
@@ -697,7 +696,7 @@ mod full_ops {
     ) -> Result<(), Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
-        let crosses = cell.tenant != child.tenant && cell.tenant != layout::DEFAULT_TENANT;
+        let crosses = layout::crosses(cell, child.tenant);
         if rules().forks_check_versions || crosses {
             let head = head::get(bucket, cell).await?;
             // cladefs: a shredded cell's versions can never be forked into new cells, even on a host
