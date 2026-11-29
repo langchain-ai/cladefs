@@ -251,7 +251,7 @@ pub(crate) const EXTENTS: &str = "extents";
 pub(crate) const LOGS: &str = "logs";
 /// cladefs: an ephemeral cell's local checkpoint: its state as of the last segment it covers
 /// ([`crate::ephemeral::LocalCheckpoint`], TASK-698.2).
-pub(crate) const LOCAL_CHECKPOINT: &str = "local-checkpoint";
+pub const LOCAL_CHECKPOINT: &str = "local-checkpoint";
 
 /// The directory of open segments' files, raw, a directory for each cell's.
 pub(crate) const OPEN_SEGMENTS: &str = "open-segments";

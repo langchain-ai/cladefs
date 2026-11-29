@@ -3399,6 +3399,40 @@ pub(super) mod target {
             assert_eq!(std::fs::read(staged.join("first")).unwrap(), vec![7; 100]);
         }
 
+        /// Encodes a valid ephemeral `local-checkpoint` whose parent matches `origin`, for unit
+        /// tests that stage synthetic ephemeral cell files (board 15174).
+        fn make_checkpoint_bytes(child: CellId, origin: Origin) -> Vec<u8> {
+            let dir = local_cell::MemDir::new();
+            let keys = bucket_cell::keys::Ring::writing_under(
+                child,
+                extent_frame::Secret::from_bytes(&[0x33u8; 32]),
+            );
+            let state = bucket_cell::State::of(child, bucket_cell::recovery::Extents::new());
+            let parent = local_cell::Parent {
+                cell: origin.parent,
+                version: 1,
+                at: origin.at,
+                epoch: origin.epoch,
+            };
+            let checkpoint = local_cell::LocalCheckpoint::fork(parent, &state, Vec::new());
+            let desc = local_cell::Description { block_size: 4096, capacity: 4096, cell: child };
+            local_cell::LocalCell::make_ephemeral(
+                &dir,
+                desc,
+                Some("memory:///cells"),
+                Some(bucket_cell::cell::Kind::Fxfs),
+                &checkpoint,
+                keys.encrypting(),
+                |_| Ok(()),
+            )
+            .unwrap();
+            dir.files()
+                .into_iter()
+                .find(|(path, _)| path == local_cell::LOCAL_CHECKPOINT)
+                .expect("local-checkpoint written")
+                .1
+        }
+
         /// Codex's review of board 8577 (hotbed review 83; board 5372): a migration accepted is
         /// never given up. An abort waiting behind a hand-over that accepts the migration, whose
         /// noting of the cell taken then fails (failpoint `migration::noting_taken`), its entry a
@@ -3416,6 +3450,7 @@ pub(super) mod target {
             let prepared = runtime.block_on(prepare(&daemon, prepare_of(migration, &cell)));
             let (incarnation, token) = prepared.unwrap();
             let child = CellId { tenant: 1, id: 7 };
+            let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
             let description = format!(
                 "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
                  ephemeral yes\n",
@@ -3429,7 +3464,29 @@ pub(super) mod target {
             let bytes = description;
             let piece = MigrateFileRequest { migration, path, offset: 0, bytes, len, holes };
             runtime.block_on(file(&daemon, piece)).unwrap();
-            let files = vec![FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc }];
+            let ckpt = make_checkpoint_bytes(child, origin);
+            let (ckpt_len, ckpt_crc) = (ckpt.len() as u64, Some(extent_frame::crc(&ckpt)));
+            runtime
+                .block_on(file(
+                    &daemon,
+                    MigrateFileRequest {
+                        migration,
+                        path: local_cell::LOCAL_CHECKPOINT.to_owned(),
+                        offset: 0,
+                        bytes: ckpt,
+                        len: ckpt_len,
+                        holes: Vec::new(),
+                    },
+                ))
+                .unwrap();
+            let files = vec![
+                FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc },
+                FileDigest {
+                    path: local_cell::LOCAL_CHECKPOINT.to_owned(),
+                    len: ckpt_len,
+                    crc: ckpt_crc,
+                },
+            ];
             let request = MigrateHandOverRequest {
                 migration,
                 incarnation,
@@ -3491,6 +3548,7 @@ pub(super) mod target {
             let prepared = runtime.block_on(prepare(&daemon, prepare_of(migration, &cell)));
             let (incarnation, token) = prepared.unwrap();
             let child = CellId { tenant: 1, id: 7 };
+            let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
             let description = format!(
                 "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
                  ephemeral yes\n",
@@ -3504,7 +3562,29 @@ pub(super) mod target {
             let bytes = description;
             let piece = MigrateFileRequest { migration, path, offset: 0, bytes, len, holes };
             runtime.block_on(file(&daemon, piece)).unwrap();
-            let files = vec![FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc }];
+            let ckpt = make_checkpoint_bytes(child, origin);
+            let (ckpt_len, ckpt_crc) = (ckpt.len() as u64, Some(extent_frame::crc(&ckpt)));
+            runtime
+                .block_on(file(
+                    &daemon,
+                    MigrateFileRequest {
+                        migration,
+                        path: local_cell::LOCAL_CHECKPOINT.to_owned(),
+                        offset: 0,
+                        bytes: ckpt,
+                        len: ckpt_len,
+                        holes: Vec::new(),
+                    },
+                ))
+                .unwrap();
+            let files = vec![
+                FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc },
+                FileDigest {
+                    path: local_cell::LOCAL_CHECKPOINT.to_owned(),
+                    len: ckpt_len,
+                    crc: ckpt_crc,
+                },
+            ];
             let request = MigrateHandOverRequest {
                 migration,
                 incarnation,
@@ -4036,7 +4116,6 @@ pub(super) mod target {
         /// unopenable and `host.holds(&entry) == false`), or (b) a cell whose `local-checkpoint`
         /// names a different parent origin than the bucket GC reference registered in `Prepare`.
         #[test]
-        #[ignore = "board 15174: target::take_over accepts staged ephemeral cell missing local-checkpoint or with mismatched origin"]
         fn hand_over_must_refuse_missing_or_mismatched_local_checkpoint_origin() {
             let daemon = Daemon::new();
             let dir = tempfile::tempdir().unwrap();

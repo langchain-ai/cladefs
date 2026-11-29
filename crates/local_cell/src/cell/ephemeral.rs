@@ -363,6 +363,12 @@ impl LocalCheckpoint {
         })
     }
 
+    /// Decodes a local checkpoint from `bytes`, checking its table CRCs and frozen formats without
+    /// requiring the cell's encryption keys (board 15174).
+    pub fn decode_unauthenticated(bytes: &[u8]) -> Result<Self, Error> {
+        Self::decode(bytes, &extent_frame::NoKeys)
+    }
+
     /// The local checkpoint in `dir`, checked by its CRCs alone (no key required).
     pub fn read<D: Dir>(dir: &D) -> Result<Self, Error> {
         Self::read_under(dir, &extent_frame::NoKeys)
@@ -391,6 +397,29 @@ impl LocalCheckpoint {
         dir.sync_dir("").context("syncing an ephemeral cell's local checkpoint")?;
         Ok(())
     }
+}
+
+/// Computes an ephemeral cell's next sequence number past `replayed_next` (from the local
+/// checkpoint and WAL footers), all `spent` runs, and all live own extents (board 15160):
+/// ephemeral cells have no uploader writer-epoch floor, so freeing the highest-sequence own extent
+/// must never let reopen or promotion regress `next_sequence` into `spent`.
+fn ephemeral_next_sequence(
+    cell: CellId,
+    replayed_next: u64,
+    spent: &Spent,
+    own_sequences: impl IntoIterator<Item = u64>,
+) -> Result<u64, Error> {
+    let mut next_sequence = replayed_next;
+    for (_, end) in spent.runs() {
+        next_sequence = next_sequence.max(end);
+    }
+    for sequence in own_sequences {
+        let after = sequence.checked_add(1).with_context(|| {
+            format!("ephemeral cell {cell} extent sequence {sequence} overflows u64")
+        })?;
+        next_sequence = next_sequence.max(after);
+    }
+    Ok(next_sequence)
 }
 
 /// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs).
@@ -609,15 +638,19 @@ impl<D: Dir> Recovering<D> {
         let epoch = replay.last_commit.map_or(0, epoch_of);
         let restate = replay.capacity.is_none();
         let capacity = replay.capacity.unwrap_or(capacity);
-        let bucket_cell::State { extents: Local { extents, .. }, root, spent, .. } = replay;
-        let own = extents.lens().filter(|(extent, _)| extent.cell == cell.id);
-        let mut next_sequence = 0u64;
-        for (extent, _) in own {
-            let after = extent.sequence.checked_add(1).with_context(|| {
-                format!("ephemeral cell {cell} extent sequence {} overflows u64", extent.sequence)
-            })?;
-            next_sequence = next_sequence.max(after);
-        }
+        let bucket_cell::State {
+            extents: Local { extents, .. },
+            root,
+            spent,
+            next_sequence: replayed_next,
+            ..
+        } = replay;
+        let next_sequence = ephemeral_next_sequence(
+            cell,
+            replayed_next,
+            &spent,
+            extents.lens().filter(|(extent, _)| extent.cell == cell.id).map(|(e, _)| e.sequence),
+        )?;
         let root = root.unwrap_or_default();
 
         // Remove any unreferenced segments <= through that a crash left behind after reaping, and
@@ -754,17 +787,18 @@ impl<D: Dir> Recovering<D> {
         ensure!(replay.based.begun.is_none(), "cell {cell}'s log ends inside a commit");
 
         let mut own = BTreeMap::new();
-        let mut next_sequence = 0u64;
         for (extent, location) in replay.based.extents.own {
             let seg = number_of(cell, &location.key).with_context(|| {
                 format!("bad segment key {:?} in cell {cell}'s ephemeral delta", location.key)
             })?;
-            let after = extent.sequence.checked_add(1).with_context(|| {
-                format!("ephemeral cell {cell} extent sequence {} overflows u64", extent.sequence)
-            })?;
-            next_sequence = next_sequence.max(after);
             own.insert(extent, (seg, location.offset, location.len));
         }
+        let next_sequence = ephemeral_next_sequence(
+            cell,
+            replay.based.next_sequence,
+            &replay.based.spent,
+            own.keys().map(|extent| extent.sequence),
+        )?;
         let freed: Vec<ExtentId> = replay.based.extents.freed.into_iter().collect();
         let capacity = replay.based.capacity.unwrap_or(capacity);
         Ok(EphemeralDelta {

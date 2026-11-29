@@ -4482,7 +4482,6 @@ async fn close_does_not_lose_concurrent_commit_ordered() {
 /// regress into `spent`, causing subsequent writes using `info().next_sequence` to fail with
 /// `SpentExtent`.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15160: open_ephemeral and open_ephemeral_delta regress next_sequence into spent after freeing highest own extent"]
 async fn reopened_ephemeral_cell_does_not_regress_next_sequence_into_spent() {
     let child = bucket_cell::layout::test_cell(202);
     let keys = bucket_cell::keys::Ring::writing_under(

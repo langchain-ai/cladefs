@@ -368,7 +368,8 @@ impl Host {
         let mut asked = std::collections::BTreeSet::new();
         for entry in entries {
             let parent = entry.origin.parent;
-            if !asked.insert(bucket_cell::layout::ephemeral_bucket(parent)) {
+            if !asked.insert((entry.bucket.as_str(), bucket_cell::layout::ephemeral_bucket(parent)))
+            {
                 continue;
             }
             let bucket = crate::host_cell::bucket_in(&self.host_cells, &entry.bucket)?;
@@ -482,20 +483,25 @@ pub const DESCRIPTION_MOST: u64 = 64 << 10;
 
 /// Why the cell directory at `dir` is not `entry`'s ephemeral cell, whole, if it is not: its
 /// description read as its opening reads it, its format checked (`local_cell::Format`), an
-/// ephemeral cell's, of `entry`'s cell, naming `entry`'s bucket (board 8455). A migration's target
-/// takes a staged cell into place only if it is (`cladefsd::migration`): taken otherwise, a cell
-/// of another build's format, or one naming another bucket, would be accepted, its source then
-/// letting go of the only copy, and refused at its first opening here.
+/// ephemeral cell's, of `entry`'s cell, naming `entry`'s bucket (board 8455), and its
+/// `local-checkpoint` present, bounded by `local_cell::MAX_LOCAL_CHECKPOINT_BYTES`, validly
+/// decoded under this build's frozen formats, and naming `entry.origin` as its parent (board
+/// 15174). A migration's target takes a staged cell into place only if it is
+/// (`cladefsd::migration`): taken otherwise, a cell of another build's format, missing its local
+/// checkpoint, or naming a different bucket or parent origin would be accepted, its source then
+/// letting go of the only copy, leaving an unopenable cell or one whose real parent lacks a GC
+/// reference on the target.
 ///
-/// What a peer staged is untrusted (AGENTS.md, Trust boundaries): only its description is read,
-/// and only if it is no larger than [`DESCRIPTION_MOST`], never opened as a `HostDir` (which would
-/// count its files in the host's disk, board 8455's review) nor its local checkpoint read whole,
-/// whose length the peer chose.
+/// What a peer staged is untrusted (AGENTS.md, Trust boundaries): its description is read only if
+/// no larger than [`DESCRIPTION_MOST`], its `local-checkpoint` is checked via `symlink_metadata`
+/// and read bounded by `local_cell::MAX_LOCAL_CHECKPOINT_BYTES`, and `dir` is never opened as a
+/// `HostDir` (which would count its files in the host's disk, board 8455's review).
 pub fn not_its_on(
     local: &local_cell::Host,
     dir: &Path,
     entry: &Entry,
 ) -> Result<Option<String>, Error> {
+    use std::io::Read as _;
     if local_cell::unmade_host_on(local, dir)? {
         return Ok(Some(format!("{} is no cell made whole", dir.display())));
     }
@@ -514,6 +520,53 @@ pub fn not_its_on(
     let bucket = local_cell::host_bucket(dir)?;
     if bucket.as_deref() != Some(entry.bucket.as_str()) {
         return Ok(Some(format!("it names bucket {bucket:?}, not its parent's")));
+    }
+    let checkpoint_path = dir.join(local_cell::LOCAL_CHECKPOINT);
+    let checkpoint_meta = match host_fs::symlink_metadata(&checkpoint_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(format!("{} has no local-checkpoint", dir.display())));
+        }
+        Err(err) => return Err(err.into()),
+    };
+    if !checkpoint_meta.is_file() {
+        return Ok(Some(format!("{}'s local-checkpoint is not a regular file", dir.display())));
+    }
+    let checkpoint_len = checkpoint_meta.len();
+    if checkpoint_len > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
+        return Ok(Some(format!(
+            "its local-checkpoint is {checkpoint_len} bytes, past {}",
+            local_cell::MAX_LOCAL_CHECKPOINT_BYTES
+        )));
+    }
+    let file = host_fs::File::open(&checkpoint_path)?;
+    let mut checkpoint_bytes = Vec::new();
+    let max_read = local_cell::MAX_LOCAL_CHECKPOINT_BYTES.saturating_add(1);
+    file.take(max_read).read_to_end(&mut checkpoint_bytes)?;
+    if checkpoint_bytes.len() as u64 > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
+        return Ok(Some(format!(
+            "its local-checkpoint grew past {} bytes",
+            local_cell::MAX_LOCAL_CHECKPOINT_BYTES
+        )));
+    }
+    let checkpoint = match local_cell::LocalCheckpoint::decode_unauthenticated(&checkpoint_bytes) {
+        Ok(checkpoint) => checkpoint,
+        Err(err) => return Ok(Some(format!("its local-checkpoint is invalid: {err:#}"))),
+    };
+    let Some(parent) = checkpoint.parent() else {
+        return Ok(Some(format!(
+            "{}'s local-checkpoint names no parent origin, expected {:?}",
+            dir.display(),
+            entry.origin
+        )));
+    };
+    let actual = Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch };
+    if actual != entry.origin {
+        return Ok(Some(format!(
+            "{}'s local-checkpoint names parent origin {actual:?}, not {:?}",
+            dir.display(),
+            entry.origin
+        )));
     }
     Ok(None)
 }
@@ -873,7 +926,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15178: Host::refuse_decommissioned deduplicates only by u16 bucket number without bucket URL"]
     fn refuse_decommissioned_checks_each_bucket_url_with_same_number() {
         let dir = tempfile::tempdir().unwrap();
         let host = open(dir.path()).unwrap();

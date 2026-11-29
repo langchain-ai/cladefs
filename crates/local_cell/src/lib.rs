@@ -248,7 +248,9 @@ pub use host::{
     create_host, create_host_at_version, create_host_ephemeral, create_host_with, delete_host,
     host_local_checkpoint, left_unmade, made_host, place_host, remove_cell_dir, unmade_host,
 };
-pub use layout::{DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, Place};
+pub use layout::{
+    DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, LOCAL_CHECKPOINT, Place,
+};
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};
 pub use raw::{RawFile, SECTOR};
