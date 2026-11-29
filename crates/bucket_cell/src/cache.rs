@@ -3344,4 +3344,70 @@ mod tests {
         };
         assert_eq!(err.raw_os_error(), Some(libc::EISDIR), "{err}");
     }
+
+    /// Single-shard `Cache::tail`, `Cache::part`, `Cache::holds`, and `Cache::adopt` short-circuit
+    /// directly to `self.shards[0]` without checking `ShardHealthState::is_offline()`. Once a
+    /// single-shard disk transitions to `ShardHealth::Offline`, reads continue hitting the failed
+    /// disk and returning I/O errors, which `Fetcher` surfaces as `Error::Read` instead of falling
+    /// back to the bucket.
+    #[test]
+    #[ignore = "board 15093: single-shard Cache::tail/part/holds bypass is_offline() and break Fetcher reads"]
+    fn single_shard_offline_cache_bypasses_health_and_breaks_reads() {
+        use crate::fetch::{Budget, Fetcher, Limits, Memory, PartMemory, Priority};
+        use crate::testing::{Direct, SimBucket};
+        use futures::executor::block_on;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 4 * PART).unwrap());
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        let cell = crate::layout::test_cell(1);
+        let extent = storage_device::ExtentId::new(cell.id, 1);
+        let data = noise(PART, 7);
+        let (writer, origin) =
+            block_on(crate::testing::versioned(&bucket, cell, vec![(extent, data.clone())]));
+        let location = writer.state().extents.get(&extent).unwrap().clone();
+        let seg_key = crate::layout::segment(cell, origin.at, origin.epoch);
+
+        // First read populates the single-shard part cache.
+        let limits = Limits { requests: 16, bytes: 64 << 20 };
+        let memory1 = Memory::with_parts(PartMemory::new(0));
+        let _held1 = memory1.keys().hold(writer.keys().clone());
+        let fetcher1 =
+            Fetcher::new(bucket.clone(), Budget::new(limits), memory1, Some(cache.clone()));
+        let got =
+            block_on(fetcher1.read(extent, &location, 0, data.len() as u64, Priority::Demand))
+                .unwrap();
+        assert_eq!(got, data);
+        assert!(cache.holds(&seg_key, 0), "segment part 0 should be cached before failure");
+
+        // Mark the single shard Offline after repeated I/O errors and make its cached file unreadable.
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+        for _ in 0..OFFLINE_ERRORS {
+            cache.shards[0].health.on_io_error(dir.path(), &eio);
+        }
+        assert!(cache.shards[0].health.is_offline());
+        let cached_path = cache.path(&seg_key);
+        host_fs::remove_file(&cached_path).unwrap();
+        host_fs::create_dir(&cached_path).unwrap();
+
+        // Expected (matching multi-shard behavior): an Offline shard reports cache misses and
+        // `Fetcher` falls back cleanly to the bucket.
+        let holds = cache.holds(&seg_key, 0);
+        let tail = cache.tail(&seg_key);
+        let part = cache.part(&seg_key, 0);
+
+        let memory2 = Memory::with_parts(PartMemory::new(0));
+        let _held2 = memory2.keys().hold(writer.keys().clone());
+        let fetcher2 = Fetcher::new(bucket, Budget::new(limits), memory2, Some(cache));
+        let recovered =
+            block_on(fetcher2.read(extent, &location, 0, data.len() as u64, Priority::Demand));
+        assert!(
+            !holds
+                && matches!(tail, Ok(None))
+                && matches!(part, Ok(None))
+                && recovered.as_ref().is_ok_and(|got| got == &data),
+            "expected offline single shard to miss and Fetcher to fall back to bucket; \
+             observed holds={holds}, tail={tail:?}, part={part:?}, fetcher_read={recovered:?}"
+        );
+    }
 }

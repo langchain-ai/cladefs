@@ -2185,4 +2185,31 @@ mod tests {
             recover(&dir, CELL, None).expect("overflowing run must be treated as torn, not panic");
         assert!(recovered.segments.is_empty());
     }
+
+    /// `LogRecord::restore` for `Runs::Held` checks `offset.checked_add(len)` and `usize::try_from`,
+    /// then calls `raw.resize(run.end, 0)` with no upper bound (`MAX_RAW_SEGMENT_BYTES`) before MAC
+    /// verification (`wal::recover` calls `log_records(..., None)`). A small untrusted log record
+    /// with `offset = u64::MAX - 4096, len = 4096` panics with `capacity overflow` (or OOMs the
+    /// daemon with a smaller huge offset).
+    #[test]
+    #[ignore = "board 15098: LogRecord::restore resizes raw Vec to untrusted Runs::Held offset before MAC verification"]
+    fn adv_wal_recover_held_run_huge_offset_must_not_panic() {
+        let dir = MemDir::new();
+        create_cell_dirs(&dir, CELL.id).unwrap();
+        let seg = segment(0);
+        let raw = dir.create(&open_segment_path(seg), true).unwrap();
+        raw.sync().unwrap();
+        let enc = encryption();
+        let mut contents = commit(1, 1, 0);
+        contents.extents = vec![(storage_device::ExtentId::new(CELL.id, 1), u64::MAX - 4096, 4096)];
+        let record = LogRecord { contents, runs: Runs::Held(Bytes(vec![0u8; 4096])) };
+        let log = Arc::new(dir.create(&log_path(seg), false).unwrap());
+        let salt = new_salt(0, seg);
+        log.write_at(&log_header(salt, seg, &enc), 0).unwrap();
+        let mut seg_log = SegmentLog::new(log, salt, enc);
+        seg_log.append(&[record]).unwrap();
+        let recovered = recover(&dir, CELL, None)
+            .expect("untrusted Held run past MAX_RAW_SEGMENT_BYTES must be rejected, not panic");
+        assert!(recovered.segments.is_empty());
+    }
 }

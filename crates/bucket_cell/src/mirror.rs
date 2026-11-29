@@ -1118,4 +1118,84 @@ mod tests {
         assert_eq!(result, Ok(Mirrored::GaveUp(TAKEN.to_owned())));
         assert_eq!(sim.served(bucket.marked(PARENT, at)).0, Ok(false), "unheld copy not marked");
     }
+
+    /// Cross-bucket mirroring serializes only mirrors of the same `(parent, at)` version and runs
+    /// `COPIES_AT_ONCE` (8) full-object `GET`s per mirror with no global concurrency cap or memory
+    /// budget, allowing `K` distinct versions to hold `K * COPIES_AT_ONCE` full objects in heap
+    /// simultaneously.
+    #[test]
+    #[ignore = "board 15097: concurrent mirrors of distinct versions have no global concurrency or memory cap"]
+    fn concurrent_mirrors_of_distinct_versions_bound_inflight_object_gets() {
+        let runtime = paused();
+        let _entered = runtime.enter();
+        let sim = SimBucket::new();
+        let bucket2 = sim.at(2);
+        let (bucket1, own1) = (sim.at(1), sim.at(1).own());
+
+        // Create 4 distinct parent cells in bucket 2, each with COPIES_AT_ONCE live segments in a
+        // version, plus a checkpoint.
+        let parent_count = 4u64;
+        let mut versions = Vec::new();
+        for p in 0..parent_count {
+            let parent = CellId { tenant: 1, id: (2 << 48) | (100 + p) };
+            sim.served(lifecycle::create(&*bucket2, parent, 0)).0.unwrap();
+            let writer =
+                sim.served(crate::writer::Writer::open(bucket2.clone(), parent, 10, 0)).0.unwrap();
+            let mut last_at = 0;
+            for seg in 0..COPIES_AT_ONCE as u64 {
+                let ext = storage_device::ExtentId::new(parent.id, writer.chain().next_sequence());
+                last_at = sim
+                    .served(crate::testing::versioned_by(
+                        &writer,
+                        vec![(ext, vec![p as u8; 4096])],
+                        seg + 1,
+                    ))
+                    .0;
+            }
+            sim.served(writer.checkpoint()).0.unwrap();
+            let head = sim.served(head::get(&*bucket2, parent)).0.unwrap().unwrap();
+            let origin =
+                layout::Origin { parent, at: last_at, epoch: head.epoch_of(last_at).unwrap() };
+            versions.push(origin);
+        }
+
+        // Launch all 4 mirrors concurrently through `Mirrors` (the host's coordinator).
+        let mirrors = Mirrors::default();
+        let mut futs: Vec<_> = versions
+            .iter()
+            .enumerate()
+            .map(|(i, origin)| {
+                let child = CellId { tenant: 1, id: (1 << 48) | (200 + i as u64) };
+                let turn = mirrors.turn(*origin).expect("distinct version gets a turn");
+                let bucket1 = bucket1.clone();
+                let own1 = own1.clone();
+                let origin = *origin;
+                Box::pin(async move { turn.mirror(&*bucket1, &*own1, 1, child, origin).await })
+            })
+            .collect();
+
+        // Advance all non-segment-GET requests (heads, lists, pins, holds, checkpoints, dst HEADs)
+        // while leaving `@2 get .../segments/...` requests in flight to measure peak concurrent
+        // full-object downloads across mirrors.
+        let is_seg_get = |d: &str| d.starts_with("@2 get ") && d.contains("/segments/");
+        let mut context = Context::from_waker(futures::task::noop_waker_ref());
+        loop {
+            for fut in &mut futs {
+                assert!(fut.as_mut().poll(&mut context).is_pending());
+            }
+            let next_non_get = (0..sim.waiting()).find(|&idx| !is_seg_get(&sim.describe(idx)));
+            match next_non_get {
+                Some(idx) => sim.complete(idx, Fault::None),
+                None => break,
+            }
+        }
+
+        let inflight_segment_gets =
+            (0..sim.waiting()).filter(|&idx| is_seg_get(&sim.describe(idx))).count();
+        assert!(
+            inflight_segment_gets <= COPIES_AT_ONCE,
+            "expected global cap <= {COPIES_AT_ONCE} concurrent full-object mirror GETs across \
+             {parent_count} distinct versions, observed {inflight_segment_gets}"
+        );
+    }
 }

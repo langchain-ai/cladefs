@@ -3198,6 +3198,175 @@ mod tests {
         });
     }
 
+    /// A fast bucket wrapper whose `append` can be toggled to return `Unavailable`.
+    struct SwitchableBucket {
+        inner: Arc<ObjectBucket>,
+        unavailable: Arc<AtomicBool>,
+    }
+
+    impl Bucket for SwitchableBucket {
+        fn get(
+            &self,
+            key: &str,
+        ) -> impl Future<Output = Result<bucket::Object, bucket::Error>> + Send {
+            self.inner.get(key)
+        }
+
+        fn get_range(
+            &self,
+            key: &str,
+            range: bucket::ByteRange,
+        ) -> impl Future<Output = Result<Vec<u8>, bucket::Error>> + Send {
+            self.inner.get_range(key, range)
+        }
+
+        fn head(
+            &self,
+            key: &str,
+        ) -> impl Future<Output = Result<bucket::Meta, bucket::Error>> + Send {
+            self.inner.head(key)
+        }
+
+        fn list(
+            &self,
+            prefix: &str,
+        ) -> impl Future<Output = Result<Vec<bucket::Meta>, bucket::Error>> + Send {
+            self.inner.list(prefix)
+        }
+
+        fn list_delimited(
+            &self,
+            prefix: &str,
+            page: bucket::Page<'_>,
+        ) -> impl Future<Output = Result<bucket::Listing, bucket::Error>> + Send {
+            self.inner.list_delimited(prefix, page)
+        }
+
+        fn put(
+            &self,
+            key: &str,
+            bytes: Bytes,
+            mode: bucket::PutMode,
+        ) -> impl Future<Output = Result<bucket::Version, bucket::Error>> + Send {
+            self.inner.put(key, bytes, mode)
+        }
+
+        async fn append(&self, key: &str, offset: u64, bytes: Bytes) -> Result<u64, bucket::Error> {
+            if self.unavailable.load(Ordering::Acquire) {
+                return Err(bucket::Error::Unavailable);
+            }
+            self.inner.append(key, offset, bytes).await
+        }
+
+        fn delete(&self, key: &str) -> impl Future<Output = Result<(), bucket::Error>> + Send {
+            self.inner.delete(key)
+        }
+
+        fn now(&self) -> u64 {
+            self.inner.now()
+        }
+
+        fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
+            self.inner.pause(failures)
+        }
+    }
+
+    /// When the fast bucket becomes `Unavailable` right as a segment must roll, `FastWalWriter`
+    /// stays stuck retrying `append_record(&WalRecord::Rolled)` because line 1416 skips the
+    /// `head_acked >= last_epoch` exit for `WalRecord::Rolled`. Meanwhile, in degraded mode, cold
+    /// uploads continue acknowledging commits via `FastWalSink::head_acknowledged`, which never
+    /// drains `state.queue`, causing unbounded RAM and `HotBudget` growth for every subsequent commit.
+    #[test]
+    #[ignore = "board 15094: FastWalWriter stuck rolling during fast-bucket outage leaks FastWalSink queue and HotBudget unboundedly"]
+    fn roll_blocked_during_outage_must_not_grow_sink_queue_unboundedly() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = memory_bucket();
+            let inner_fast = memory_bucket();
+            let unavailable = Arc::new(AtomicBool::new(false));
+            let fast =
+                Arc::new(SwitchableBucket { inner: inner_fast, unavailable: unavailable.clone() });
+            let cell = layout::test_cell(20);
+            lifecycle::create(&*cold, cell, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
+            let hot_budget = HotBudget::new();
+            let changed = Arc::new(Event::new());
+            let sink = FastWalSink::new(
+                "memory:///fast".into(),
+                0,
+                changed,
+                Arc::new(|| {}),
+                Some(hot_budget.clone()),
+            );
+
+            // `max_writer_appends = 1` so commit 1 fills segment 0 and commit 2 triggers a roll.
+            let writer_task = tokio::spawn(
+                FastWalWriter::new(
+                    w1.clone(),
+                    fast,
+                    sink.clone(),
+                    1,
+                    DEFAULT_MAX_SEGMENT_BYTES,
+                    tokio_clock(),
+                )
+                .run(),
+            );
+
+            let base_seq = w1.chain().next_sequence();
+            let make_commit = |epoch: u64, payload_len: usize| {
+                let seq = base_seq + epoch - 1;
+                StagedCommit {
+                    epoch,
+                    tag: layout::tag(w1.epoch(), epoch),
+                    inline_extents: vec![(ExtentId::new(cell.id, seq), vec![0x55u8; payload_len])],
+                    large_extents: Vec::new(),
+                    frees: Vec::new(),
+                    root: Some(format!("root-{epoch}").into_bytes()),
+                    capacity: None,
+                    next_sequence: seq + 1,
+                    versions: Vec::new(),
+                }
+            };
+
+            // Commit 1 lands in segment 0, saturating `max_writer_appends`.
+            sink.push(vec![make_commit(1, 4096)], 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sink.durable() < 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("commit 1 should land in fast WAL");
+            sink.head_acknowledged(1);
+
+            // Start a fast-bucket outage and push commit 2 (trapping writer in `roll_current_segment`).
+            unavailable.store(true, Ordering::Release);
+            sink.push(vec![make_commit(2, 64 * 1024)], 2);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            sink.head_acknowledged(2);
+
+            // Degraded mode: cold uploader keeps acknowledging commits 3..=20.
+            for epoch in 3..=20 {
+                sink.push(vec![make_commit(epoch, 64 * 1024)], epoch);
+                sink.head_acknowledged(epoch);
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            let queued = sink.state.lock().unwrap().queue.len();
+            let held_bytes = hot_budget.bytes();
+
+            sink.stop();
+            let _ = tokio::time::timeout(Duration::from_secs(5), writer_task).await;
+
+            assert_eq!(
+                (queued, held_bytes),
+                (0, 0),
+                "cold-acknowledged commits must be drained from FastWalSink queue and HotBudget \
+                 during fast-bucket outage, observed queued={queued}, held_bytes={held_bytes}"
+            );
+        });
+    }
+
     /// Board 12297: frozen golden corpus for the `fast wal` format family (`formats/fast-wal/`).
     #[test]
     fn every_frozen_version_is_read() {

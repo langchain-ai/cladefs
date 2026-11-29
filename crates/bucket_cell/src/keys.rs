@@ -3424,4 +3424,71 @@ mod tests {
         let revoked = Error::Kms("tenant 1: its KEK is revoked".into());
         assert_eq!((kms.refuses(TEST_CELL), kms.in_pool(tenant)), (Some(revoked), 0));
     }
+
+    /// KMS-reported tenant revocation (`CachingKms::revoked_at`) neither revokes registered `Ring`s
+    /// in place nor fails concurrent in-flight `keys::ring()` opens (which only check `told_epoch`,
+    /// ignoring `by_epochs`), leaving active DEKs live even when an `on_revoked` callback is wired.
+    #[test]
+    #[ignore = "board 15096: CachingKms::revoked_at leaves registered rings and in-flight opens unrevoked"]
+    fn kms_reported_revocation_revokes_registered_rings_and_refuses_in_flight_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = Arc::new(LocalKms::open(dir.path().join("kms")).unwrap());
+        let tenant = TEST_CELL.tenant;
+        local.create(tenant).unwrap();
+        let local_shared: kms::Shared = local.clone();
+        let bucket = Direct(SimBucket::new());
+
+        let cell1 = TEST_CELL;
+        let cell2 = CellId { tenant, id: 2 };
+        let cell3 = CellId { tenant, id: 3 };
+        for cell in [cell1, cell2] {
+            block_on(lifecycle::create(&bucket, cell, 1)).unwrap();
+        }
+        // Take cell2 on another host so opening cell2 on `host` must call `unwrap` (hitting `Gated`).
+        taken(&bucket, &CachingKms::new(local_shared.clone()), cell2, 5, None);
+        let head2 = block_on(head::get(&bucket, cell2)).unwrap().unwrap();
+
+        let (entered, held) = futures::channel::oneshot::channel();
+        let (release, released) = futures::channel::oneshot::channel();
+        let gated = Gated {
+            inner: local_shared,
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(Some(released)),
+        };
+        let host = Host::new(CachingKms::new(Arc::new(gated)), HostRing::new());
+        // Mirror cladefsd's `on_kms_revoked_on`: forget the tenant's rings in `HostRing`.
+        let host_ring = host.ring.clone();
+        host.kms.set_on_revoked(Arc::new(move |revoked_tenant, _buckets, _why| {
+            host_ring.forget_where(|cell| cell.tenant == revoked_tenant);
+        }));
+
+        // Take cell1 on `host` (uses wrap, caches taking KEK) and open an already-live ring.
+        let (held1, keys1) = taken(&bucket, &host.kms, cell1, 6, None);
+        let existing_ring = block_on(ring(&bucket, &keys1, cell1, &held1.head, true)).unwrap();
+        let existing_key_id = existing_ring.try_encrypting().unwrap().1;
+        assert!(existing_ring.of(cell1.id).dek(existing_key_id).is_some());
+
+        // Start opening cell2 in flight; while its unwrap is paused in `Gated`, revoke the tenant
+        // in the KMS and trigger `revoked_at` via a `new_kek` call for cell3.
+        let keys2 = CellKeys::of(cell2, &head2, host.kms.clone());
+        let opening = ring(&bucket, &keys2, cell2, &head2, true);
+        let revoking = async {
+            held.await.unwrap();
+            local.revoke(tenant).unwrap();
+            let err = host.kms.new_kek(cell3).await.unwrap_err();
+            assert!(matches!(err, Error::Kms(_)), "expected KMS revocation, got {err:?}");
+            release.send(()).unwrap();
+        };
+        let (opened, ()) = block_on(futures::future::join(opening, revoking));
+        let existing_revoked = existing_ring.is_revoked();
+        let existing_dek_cleared = existing_ring.of(cell1.id).dek(existing_key_id).is_none();
+        let opened_summary = opened.as_ref().map(|r| (r.cells(), r.is_revoked()));
+
+        assert!(
+            existing_revoked && existing_dek_cleared && matches!(opened, Err(Error::Kms(_))),
+            "expected existing ring revoked with DEKs cleared and in-flight open refused; \
+             observed existing_revoked={existing_revoked}, \
+             existing_dek_cleared={existing_dek_cleared}, opened={opened_summary:?}"
+        );
+    }
 }

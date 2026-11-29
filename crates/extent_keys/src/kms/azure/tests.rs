@@ -766,3 +766,75 @@ fn endless_replies_and_redirects_are_refused() {
     ];
     assert_eq!(*asked.lock().unwrap(), expected);
 }
+
+/// Untrusted `expires_in` from the OAuth/IMDS token endpoint is added directly to `Instant::now()`
+/// in `Held::new` without clamping or checked arithmetic, panicking on overflow AND leaving the
+/// panicked `Shared` future stuck in `Tokens::slots.fetching` forever (permanently bricking
+/// `AzureKms` for all tenants in that audience).
+#[test]
+#[ignore = "board 15095: untrusted expires_in panics Held::new and permanently poisons Tokens::slots.fetching"]
+fn overflowing_expires_in_must_not_panic_or_poison_token_slot() {
+    let token_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_for_server = token_calls.clone();
+    let server = Server::start(move |base, request| {
+        let path = request.route();
+        if path.ends_with("/oauth2/v2.0/token") {
+            let n = calls_for_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let expires_in = if n == 0 { u64::MAX } else { 3600 };
+            return Response::of(
+                200,
+                format!(
+                    r#"{{"token_type":"Bearer","expires_in":{expires_in},"access_token":"token-{}"}}"#,
+                    n + 1
+                ),
+            );
+        }
+        let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+        match segments[..] {
+            ["keys", name, "wrapkey"] => {
+                let req: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+                let mut value = decode(req["value"].as_str().unwrap()).unwrap();
+                value.reverse();
+                Response::of(
+                    200,
+                    format!(
+                        r#"{{"kid":"{base}/keys/{name}/v1","value":"{}"}}"#,
+                        BASE64URL.encode(value)
+                    ),
+                )
+            }
+            _ => Response::of(404, r#"{"error":{"code":"NotFound","message":"no such path"}}"#),
+        }
+    });
+
+    let kms = over(server.base(), "t-{tenant}", None);
+    let key = Secret::random();
+
+    // First call receives `expires_in: u64::MAX`: must not panic (either clamp or return Error::Io).
+    let panic_msg = |res: Result<Result<Wrapped, Error>, Box<dyn std::any::Any + Send>>| match res {
+        Ok(Ok(_)) => "Ok(Ok(<wrapped>))".to_owned(),
+        Ok(Err(err)) => format!("Ok(Err({err}))"),
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+                .unwrap_or_else(|| "<non-string panic>".to_owned());
+            format!("PANIC({msg})")
+        }
+    };
+    let first =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(kms.wrap(9, &key))));
+    // Second call against the now-healthy token server must succeed (token slot must not be poisoned).
+    let second =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| block_on(kms.wrap(9, &key))));
+    let calls = token_calls.load(std::sync::atomic::Ordering::SeqCst);
+    let ok = first.is_ok() && matches!(second, Ok(Ok(_)));
+    assert!(
+        ok,
+        "expected no panic on expires_in=u64::MAX and recovery on second call; \
+         observed first={}, second={}, token_calls={calls}",
+        panic_msg(first),
+        panic_msg(second),
+    );
+}
