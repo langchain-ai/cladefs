@@ -280,11 +280,15 @@ mod host {
                     },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_r1 },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": eph_root_name,
-                        "cladefsd_socket": socket,
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": eph_root_name,
+                            "cladefsd_socket": socket,
+                        }]),
+                        &["extents"],
+                        &uds_r1,
+                    )?,
                 }),
             )?;
             let mut stream =
@@ -335,11 +339,15 @@ mod host {
                         "ephemeral": true,
                     },
                     "resume_vm": true,
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": eph_root_name,
-                        "cladefsd_socket": socket,
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": eph_root_name,
+                            "cladefsd_socket": socket,
+                        }]),
+                        &["extents"],
+                        &uds_boot,
+                    )?,
                 }),
             );
             stale_fc.kill()?;
@@ -373,11 +381,15 @@ mod host {
                     },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_r2 },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": eph_root_name,
-                        "cladefsd_socket": socket,
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": eph_root_name,
+                            "cladefsd_socket": socket,
+                        }]),
+                        &["extents"],
+                        &uds_r2,
+                    )?,
                 }),
             )?;
             let (status, console) = r2_fc.wait()?;

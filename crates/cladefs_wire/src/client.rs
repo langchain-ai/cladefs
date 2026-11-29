@@ -231,10 +231,17 @@ impl CellClient {
 
     /// cladefs: has the daemon serve the guest's doc-4 requests that come to `listener`, a
     /// listening Unix stream socket this process bound where its vsock device connects the guest's
-    /// connections to the device's port ([`GUEST_STREAM`], board 14663): their uploaded commits
-    /// answered once ordered if `ordered_only`. Once a connection.
-    pub fn guest_stream(&self, ordered_only: bool, listener: BorrowedFd<'_>) -> Result<()> {
-        let request = Request::GuestStream { ordered_only, listener: crate::codec::Area(listener) };
+    /// connections to the device's port ([`GUEST_STREAM`], board 14663), each beginning with
+    /// `token`, the device's configuration's: their uploaded commits answered once ordered if
+    /// `ordered_only`. Once a connection.
+    pub fn guest_stream(
+        &self,
+        ordered_only: bool,
+        token: [u8; STREAM_TOKEN_LEN],
+        listener: BorrowedFd<'_>,
+    ) -> Result<()> {
+        let listener = crate::codec::Area(listener);
+        let request = Request::GuestStream { ordered_only, token, listener };
         let reply = self.client.request_blocking(&request)?;
         match reply.fds.is_empty() {
             true => Ok(()),

@@ -22,8 +22,14 @@
  * every one the device offers, and the device refuses its activation otherwise. Firecracker's
  * device's is VIRTIO_EXTENT_VERSION in vendor/firecracker's virtio/extent/mod.rs.
  */
-/* cladefs: 3 added F_STREAM and the configuration's stream_port (board 14663). */
-#define VIRTIO_EXTENT_VERSION 3
+/*
+ * cladefs: 3 added F_STREAM and the configuration's stream_port (board 14663); 4 its stream_token
+ * (hotbed review 210).
+ */
+#define VIRTIO_EXTENT_VERSION 4
+
+/* cladefs: the bytes of the configuration's stream_token. */
+#define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
 
 /*
  * Shared memory region 0 is a DAX window, and MAP and UNMAP work. cladefs: the window copies on write
@@ -154,6 +160,12 @@ struct virtio_extent_config {
 	/* F_STREAM: the host's vsock port the guest's data requests go to, or 0. */
 	__le32 stream_port;
 	__le32 reserved;
+	/*
+	 * F_STREAM: what each of its connections begins with, before its first request: the device
+	 * serves no other, so that no process of the guest's is served. Both it and stream_port may
+	 * change as the VM is restored: the driver reads them again as it connects.
+	 */
+	__u8 stream_token[VIRTIO_EXTENT_STREAM_TOKEN_LEN];
 } __packed;
 
 /*

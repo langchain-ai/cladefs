@@ -910,13 +910,28 @@ mod guest {
     /// cladefs board 14663: whether the extent-store device's guest sends its data requests over
     /// vsock (`F_STREAM`, bit 12 of virtio's `features`).
     fn stream_device() -> bool {
+        fs::read_to_string(device_dir().join("features")).unwrap().as_bytes().get(12) == Some(&b'1')
+    }
+
+    /// The extent-store device's directory in sysfs: the one there is.
+    fn device_dir() -> std::path::PathBuf {
         let devices: Vec<_> = fs::read_dir("/sys/bus/virtio/drivers/virtio_extent")
             .unwrap()
-            .map(|entry| entry.unwrap().path().join("features"))
-            .filter(|path| path.exists())
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.join("features").exists())
             .collect();
         assert_eq!(devices.len(), 1, "{devices:?}");
-        fs::read_to_string(&devices[0]).unwrap().as_bytes().get(12) == Some(&b'1')
+        devices[0].clone()
+    }
+
+    /// The requests the extent-store device's stream sent again on a new connection, the one
+    /// they were sent on lost: its `stream` attribute's third count (board 14663).
+    fn stream_resent() -> u64 {
+        let line = fs::read_to_string(device_dir().join("stream")).unwrap();
+        line.split_whitespace()
+            .nth(2)
+            .and_then(|count| count.parse().ok())
+            .unwrap_or_else(|| panic!("the stream attribute: {line:?}"))
     }
 
     /// `FIFREEZE` and `FITHAW`: `_IOWR('X', 119, int)` and `_IOWR('X', 120, int)`.
@@ -1194,12 +1209,16 @@ mod guest {
             let counts = || (stat("dax_private_pages"), stat("dax_dirty_pages"));
             eprintln!("before the freeze: (private, dirty) pages {:?}", counts());
             freeze(volumes, FIFREEZE);
+            let resent = stream_device().then(stream_resent);
             let reading = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            // Reads the file over and over, each past the page cache, until told to stop, and
+            // once more: a read begun after the restore, whole (hotbed review 210).
             let reader = {
                 let (reading, path, bytes) = (reading.clone(), in_flight.clone(), in_flight_bytes);
                 std::thread::spawn(move || {
                     let mut reads = 0u64;
-                    while reading.load(std::sync::atomic::Ordering::Relaxed) {
+                    loop {
+                        let last = !reading.load(std::sync::atomic::Ordering::Acquire);
                         let file = fs::File::open(&path).unwrap();
                         // SAFETY: a call on a descriptor this holds.
                         unsafe {
@@ -1209,8 +1228,10 @@ mod guest {
                         (&file).read_to_end(&mut back).unwrap();
                         assert!(back == bytes, "read {reads}: the file read otherwise");
                         reads += 1;
+                        if last {
+                            break reads;
+                        }
                     }
-                    reads
                 })
             };
             // Frozen, the window holds no private page, its dirty pages written back and every
@@ -1231,18 +1252,23 @@ mod guest {
             }
             eprintln!("restored");
             let name = name_from_host();
-            reading.store(false, std::sync::atomic::Ordering::Relaxed);
+            reading.store(false, std::sync::atomic::Ordering::Release);
             let reads = reader.join().unwrap();
             eprintln!("{name}: {reads} reads of the in-flight file across the snapshot");
             // cladefs board 14663: a stream's connection, which the vsock device reset, made
-            // again, its requests in flight sent again.
-            if stream_device() {
+            // again, and the reads after it served on the new one. Whether a read was in flight
+            // as the snapshot was taken, and sent again, is chance, which the count of requests
+            // sent again says: this case asserts the reconnection, not a replay (hotbed review
+            // 210).
+            if let Some(resent_before) = resent {
                 let records = crate::kernel_log::records();
                 assert!(
                     records.iter().any(|record| record.contains("connection lost")
                         && record.contains("connecting again")),
                     "{name}: no stream connected again"
                 );
+                let resent = stream_resent() - resent_before;
+                eprintln!("{name}: {resent} requests sent again on the new connection");
             }
             eprintln!("{name}: thawing");
             freeze(volumes, FITHAW);

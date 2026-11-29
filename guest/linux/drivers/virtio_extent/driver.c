@@ -159,8 +159,11 @@ struct vext_stream {
 	 */
 	bool broken;
 	unsigned int retries;
-	/* The requests it sent, and the replies it read. */
-	atomic64_t sent, replies;
+	/*
+	 * The requests it sent, and the replies it read; and the requests it sent again, on a new
+	 * connection, the one they were sent on lost.
+	 */
+	atomic64_t sent, replies, resent;
 };
 
 struct virtio_extent {
@@ -650,22 +653,37 @@ static void vext_stream_fail_all(struct virtio_extent *vext)
 }
 
 /*
+ * cladefs: the most a receive waits for at once: vsock refuses (-ENOMEM) a MSG_WAITALL receive of
+ * as much as its buffer holds, or more, which a reply of max_transfer is (hotbed review 210).
+ */
+#define VEXT_STREAM_PIECE (VEXT_STREAM_BUFFER / 2)
+
+/*
  * cladefs: moves `len` bytes between the stream's socket and `vec`, all of them: sent, if `send`,
- * or received. 0, or a -errno, -EPIPE if the stream ended.
+ * or received, VEXT_STREAM_PIECE at a time. 0, or a -errno, -EPIPE if the stream ended.
  */
 static int vext_stream_io(struct socket *sock, struct kvec *vec, unsigned int n, size_t len,
 			  bool send)
 {
 	struct msghdr msg = { .msg_flags = send ? MSG_NOSIGNAL : MSG_WAITALL };
+	size_t left = len;
 	int moved;
 
 	iov_iter_kvec(&msg.msg_iter, send ? ITER_SOURCE : ITER_DEST, vec, n, len);
-	while (msg_data_left(&msg)) {
-		moved = send ? sock_sendmsg(sock, &msg) : sock_recvmsg(sock, &msg, msg.msg_flags);
+	while (left) {
+		if (send) {
+			moved = sock_sendmsg(sock, &msg);
+		} else {
+			iov_iter_truncate(&msg.msg_iter, min_t(size_t, left, VEXT_STREAM_PIECE));
+			moved = sock_recvmsg(sock, &msg, msg.msg_flags);
+		}
 		if (moved < 0)
 			return moved;
 		if (!moved)
 			return -EPIPE;
+		left -= moved;
+		if (!send)
+			iov_iter_reexpand(&msg.msg_iter, left);
 	}
 	return 0;
 }
@@ -804,21 +822,35 @@ static int vext_stream_receiver(void *data)
 
 /*
  * cladefs: connects the stream to the host's port `stream_port`, its socket's buffers
- * VEXT_STREAM_BUFFER, and starts its receiver: 0, or a -errno, when the next request tries again.
+ * VEXT_STREAM_BUFFER, sends the device's `stream_token` first, and starts its receiver: 0, or a
+ * -errno, when the next request tries again. Both read from the device again, as a restore of its
+ * VM may have changed them (hotbed review 210).
  */
 static int vext_stream_connect(struct virtio_extent *vext)
 {
 	struct vext_stream *stream = &vext->stream;
+	struct virtio_device *vdev = vext->vdev;
 	struct sockaddr_vm addr = {
 		.svm_family = AF_VSOCK,
 		.svm_cid = VMADDR_CID_HOST,
-		.svm_port = vext->config.stream_port,
 	};
+	u8 token[VIRTIO_EXTENT_STREAM_TOKEN_LEN];
+	struct kvec vec = { token, sizeof(token) };
 	u64 size = VEXT_STREAM_BUFFER;
 	struct task_struct *receiver;
 	struct socket *sock;
+	u32 port;
 	int err;
 
+	virtio_cread_le(vdev, struct virtio_extent_config, stream_port, &port);
+	if (!port || port == VMADDR_PORT_ANY) {
+		dev_err(&vdev->dev, "stream_port %u: not a port to connect to\n", port);
+		return -EINVAL;
+	}
+	virtio_cread_bytes(vdev, offsetof(struct virtio_extent_config, stream_token), token,
+			   sizeof(token));
+	addr.svm_port = port;
+	vext->config.stream_port = port;
 	err = sock_create_kern(&init_net, AF_VSOCK, SOCK_STREAM, 0, &sock);
 	if (err)
 		return err;
@@ -830,6 +862,10 @@ static int vext_stream_connect(struct virtio_extent *vext)
 					    KERNEL_SOCKPTR(&size), sizeof(size));
 	if (!err)
 		err = kernel_connect(sock, (struct sockaddr *)&addr, sizeof(addr), 0);
+	/* Before any request, its socket no one else's yet. */
+	if (!err)
+		err = vext_stream_io(sock, &vec, 1, sizeof(token), true);
+	memzero_explicit(token, sizeof(token));
 	if (err)
 		goto release;
 	mutex_lock(&stream->sock_lock);
@@ -851,8 +887,7 @@ static int vext_stream_connect(struct virtio_extent *vext)
 	get_task_struct(receiver);
 	stream->receiver = receiver;
 	wake_up_process(receiver);
-	dev_info(&vext->vdev->dev, "data requests over vsock to the host's port %u\n",
-		 vext->config.stream_port);
+	dev_info(&vdev->dev, "data requests over vsock to the host's port %u\n", port);
 	return 0;
 release:
 	sock_release(sock);
@@ -1091,6 +1126,7 @@ static int vext_stream_reconnect(struct virtio_extent *vext)
 			continue;
 		}
 		req->stream_progress = 0;
+		atomic64_inc(&stream->resent);
 		vext_stream_transmit(vext, req, index);
 	}
 	return 0;
@@ -1801,15 +1837,15 @@ static ssize_t queues_show(struct device *dev, struct device_attribute *attr, ch
 static DEVICE_ATTR_RO(queues);
 
 /*
- * cladefs: the requests its stream sent, and the replies it read, on a line: 0 0 without one
- * (F_STREAM, board 14663).
+ * cladefs: the requests its stream sent, the replies it read, and the requests it sent again on a
+ * new connection, on a line: 0 0 0 without one (F_STREAM, board 14663).
  */
 static ssize_t stream_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct virtio_extent *vext = dev_to_virtio(dev)->priv;
 
-	return sysfs_emit(buf, "%lld %lld\n", atomic64_read(&vext->stream.sent),
-			  atomic64_read(&vext->stream.replies));
+	return sysfs_emit(buf, "%lld %lld %lld\n", atomic64_read(&vext->stream.sent),
+			  atomic64_read(&vext->stream.replies), atomic64_read(&vext->stream.resent));
 }
 static DEVICE_ATTR_RO(stream);
 

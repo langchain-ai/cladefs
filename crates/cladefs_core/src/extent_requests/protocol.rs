@@ -21,8 +21,12 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// (guest/linux/include/linux/virtio_extent.h).
 /// cladefs: version 2 dropped the followers' `F_READ_ONLY`, `ADVANCE`, `LET_GO`, `PIN`, `UNPIN`
 /// and the configuration's `committed` (board 8237). Version 3 added [`VIRTIO_EXTENT_F_STREAM`]
-/// and the configuration's `stream_port` (board 14663).
-pub const VIRTIO_EXTENT_VERSION: u32 = 3;
+/// and the configuration's `stream_port` (board 14663); version 4 its `stream_token`, which a
+/// stream's first bytes are (hotbed review 210).
+pub const VIRTIO_EXTENT_VERSION: u32 = 4;
+
+/// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
+pub const STREAM_TOKEN_LEN: usize = 16;
 
 /// The device's virtio device type: `0x4658`, "FX" (backlog doc-4).
 pub const VIRTIO_ID_EXTENT: u32 = 0x4658;
@@ -505,6 +509,11 @@ pub struct ConfigSpace {
     /// board 14663), or 0.
     pub stream_port: u32,
     pub reserved: u32,
+    /// cladefs: what the guest's driver sends first on each stream it connects, which the extent
+    /// daemon serves only then: a secret of the device's, which only the guest's kernel reads, its
+    /// configuration space, so that no process of the guest's, connecting to `stream_port`, is
+    /// served (hotbed review 210). Each device made, booted or restored, has one of its own.
+    pub stream_token: [u8; STREAM_TOKEN_LEN],
 }
 
 impl ConfigSpace {
@@ -579,7 +588,7 @@ mod tests {
     fn the_configuration_says_its_version_first() {
         assert_eq!(std::mem::offset_of!(ConfigSpace, version), 0);
         assert_eq!(std::mem::offset_of!(ConfigSpace, tag), 4);
-        assert_eq!(std::mem::size_of::<ConfigSpace>(), 120);
+        assert_eq!(std::mem::size_of::<ConfigSpace>(), 136);
     }
 
     /// The wire structures' sizes, as the driver's header has them.

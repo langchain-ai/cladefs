@@ -26,6 +26,8 @@ use std::thread::JoinHandle;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 const RESPONSE: usize = size_of::<Response>();
+/// The token the rig's streams begin with, as a device's configuration has it.
+const TOKEN: [u8; doc4::STREAM_TOKEN_LEN] = *b"sixteen byte key";
 
 /// A daemon's connection to a cell, and the listener its guest's streams come to.
 struct Rig {
@@ -43,15 +45,17 @@ impl Rig {
         let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
         let listener = dir.path().join("vsock.sock_5000");
         let bound = UnixListener::bind(&listener).unwrap();
-        cell.guest_stream(false, bound.as_fd()).unwrap();
+        cell.guest_stream(false, TOKEN, bound.as_fd()).unwrap();
         // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
         drop(bound);
         Self { cell, served, listener, _dir: dir }
     }
 
-    /// A guest's stream, connected.
+    /// A guest's stream, connected, its token sent, as its kernel's driver does.
     fn stream(&self) -> UnixStream {
-        UnixStream::connect(&self.listener).unwrap()
+        let mut stream = UnixStream::connect(&self.listener).unwrap();
+        stream.write_all(&TOKEN).unwrap();
+        stream
     }
 
     /// Ends the connection, and checks the daemon served it to its end.
@@ -285,29 +289,50 @@ fn streams_past_the_protocols_bounds_are_closed() {
     rig.finish();
 }
 
-/// A guest has four streams open at most: one past them is closed, each of those served on; and a
-/// stream closed is forgotten, its place another's, however many come and go (hotbed review 198).
+/// A stream its guest's kernel connects, beginning with the device's token, supersedes those before
+/// it, which are shut down: its guest connected again, as after a reset, and is served on the new
+/// one, however many times (hotbed review 210).
 #[test]
-fn a_guest_has_four_streams_at_most() {
+fn a_new_stream_supersedes_those_before_it() {
     let rig = Rig::new();
     let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
-    let mut open: Vec<UnixStream> = (0..4).map(|_| rig.stream()).collect();
-    for stream in &mut open {
-        assert_eq!(request(stream, &info, size_of::<Info>() + RESPONSE).1, 0);
-    }
-    let mut past = rig.stream();
+    let mut old = rig.stream();
+    assert_eq!(request(&mut old, &info, size_of::<Info>() + RESPONSE).1, 0);
     let mut rest = Vec::new();
-    assert_eq!(past.read_to_end(&mut rest).unwrap(), 0, "a fifth stream served");
-    // Streams come and go, many more than four, each forgotten as it closes: its end seen once
-    // the daemon forgot it.
     for _ in 0..32 {
-        let mut closing = open.pop().unwrap();
-        closing.shutdown(std::net::Shutdown::Write).unwrap();
-        assert_eq!(closing.read_to_end(&mut rest).unwrap(), 0);
-        let mut stream = rig.stream();
-        assert_eq!(request(&mut stream, &info, size_of::<Info>() + RESPONSE).1, 0);
-        open.push(stream);
+        let mut new = rig.stream();
+        assert_eq!(request(&mut new, &info, size_of::<Info>() + RESPONSE).1, 0);
+        assert_eq!(old.read_to_end(&mut rest).unwrap(), 0, "the stream before it served on");
+        old = new;
     }
+    rig.finish();
+}
+
+/// A stream that begins otherwise than with the device's token, a process of the guest's but its
+/// kernel connecting to the port, is closed, and supersedes nothing; as is one that sends nothing,
+/// once it has waited its while; and past eight yet to send their token, one is closed at once,
+/// the kernel's stream connecting after served still (hotbed review 210).
+#[test]
+fn streams_without_the_devices_token_are_closed() {
+    let rig = Rig::new();
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let mut kernel = rig.stream();
+    assert_eq!(request(&mut kernel, &info, size_of::<Info>() + RESPONSE).1, 0);
+    let mut rest = Vec::new();
+    let mut other = UnixStream::connect(&rig.listener).unwrap();
+    other.write_all(b"another one's ky").unwrap();
+    assert_eq!(other.read_to_end(&mut rest).unwrap(), 0, "a stream of another token served");
+    assert_eq!(request(&mut kernel, &info, size_of::<Info>() + RESPONSE).1, 0, "superseded");
+    // Silent ones: eight wait their while; a ninth is closed at once.
+    let silent: Vec<UnixStream> =
+        (0..8).map(|_| UnixStream::connect(&rig.listener).unwrap()).collect();
+    let mut ninth = UnixStream::connect(&rig.listener).unwrap();
+    assert_eq!(ninth.read_to_end(&mut rest).unwrap(), 0);
+    for mut stream in silent {
+        assert_eq!(stream.read_to_end(&mut rest).unwrap(), 0, "a silent stream kept");
+    }
+    let mut again = rig.stream();
+    assert_eq!(request(&mut again, &info, size_of::<Info>() + RESPONSE).1, 0);
     rig.finish();
 }
 
@@ -320,16 +345,17 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
     // Neither listening, nor a stream's.
     let (unconnected, _) = UnixStream::pair().unwrap();
-    assert_eq!(cell.guest_stream(false, unconnected.as_fd()).err(), Some(Errno::EINVAL));
+    assert_eq!(cell.guest_stream(false, TOKEN, unconnected.as_fd()).err(), Some(Errno::EINVAL));
     let datagram = std::os::unix::net::UnixDatagram::unbound().unwrap();
-    assert_eq!(cell.guest_stream(false, datagram.as_fd()).err(), Some(Errno::EINVAL));
+    assert_eq!(cell.guest_stream(false, TOKEN, datagram.as_fd()).err(), Some(Errno::EINVAL));
     let path = dir.path().join("vsock.sock_5000");
     let bound = UnixListener::bind(&path).unwrap();
-    cell.guest_stream(true, bound.as_fd()).unwrap();
+    cell.guest_stream(true, TOKEN, bound.as_fd()).unwrap();
     let again = UnixListener::bind(dir.path().join("again")).unwrap();
-    assert_eq!(cell.guest_stream(false, again.as_fd()).err(), Some(Errno::EEXIST));
+    assert_eq!(cell.guest_stream(false, TOKEN, again.as_fd()).err(), Some(Errno::EEXIST));
     drop(bound);
     let mut stream = UnixStream::connect(&path).unwrap();
+    stream.write_all(&TOKEN).unwrap();
     let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
     assert_eq!(request(&mut stream, &info, size_of::<Info>() + RESPONSE).1, 0);
     // The connection ends: its stream is shut down, and its listener accepts no more.

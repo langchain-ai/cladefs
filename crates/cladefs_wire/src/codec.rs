@@ -83,9 +83,10 @@ pub enum Request<'a> {
     /// cladefs: [`STATS`]: the answer to ask `ask`, with its guest's stats if it has a guest that
     /// answers, [`MAX_STATS`] bytes at most.
     Stats { ask: u64, guest: Option<&'a str> },
-    /// cladefs: [`GUEST_STREAM`]: the guest's doc-4 requests come to `listener`, its uploaded
-    /// commits answered once ordered if `ordered_only` ([`GUEST_STREAM_UNSAFE`], board 14663).
-    GuestStream { ordered_only: bool, listener: Area<'a> },
+    /// cladefs: [`GUEST_STREAM`]: the guest's doc-4 requests come to `listener`, each stream
+    /// beginning with `token`, its uploaded commits answered once ordered if `ordered_only`
+    /// ([`GUEST_STREAM_UNSAFE`], board 14663).
+    GuestStream { ordered_only: bool, token: [u8; STREAM_TOKEN_LEN], listener: Area<'a> },
 }
 
 /// How an [`OPEN`] opens its cell.
@@ -438,10 +439,11 @@ impl<'a> Request<'a> {
                 &StatsBody { ask: *ask },
             )
             .carrying(guest.unwrap_or_default().as_bytes()),
-            Request::GuestStream { ordered_only, listener } => Encoded {
+            Request::GuestStream { ordered_only, token, listener } => Encoded {
                 fd: Some(listener.0),
                 ..Encoded::empty(GUEST_STREAM, flag(*ordered_only, GUEST_STREAM_UNSAFE))
-            },
+            }
+            .carrying(&token[..]),
         }
     }
 
@@ -677,10 +679,11 @@ impl<'a> Request<'a> {
                 Request::Stats { ask: body.ask, guest }
             }
             GUEST_STREAM => {
-                nothing()?;
                 header.decode_empty()?;
+                let token =
+                    <[u8; STREAM_TOKEN_LEN]>::try_from(payload).map_err(|_| Errno::EINVAL)?;
                 let listener = Area(fd.ok_or(Errno::EINVAL)?);
-                Request::GuestStream { ordered_only: has(GUEST_STREAM_UNSAFE), listener }
+                Request::GuestStream { ordered_only: has(GUEST_STREAM_UNSAFE), token, listener }
             }
             _ => return Err(Errno::EINVAL),
         })
@@ -737,6 +740,8 @@ pub fn most_payload(header: &Header) -> u64 {
         FREE | MAP => MAX_PAYLOAD,
         STAGE_COUNTS => size_of::<PrivateCountsBody>() as u64,
         STATS if has(STATS_GUEST) => cladefs_core::protocol::MAX_STATS as u64,
+        // cladefs: its streams' token (hotbed review 210).
+        GUEST_STREAM => STREAM_TOKEN_LEN as u64,
         _ => 0,
     };
     match has(REQUEST) && known_flags(header.kind).is_ok() {
@@ -1616,7 +1621,11 @@ mod tests {
             Request::Transfer { len: a, area: Area(area) },
             Request::Stats { ask: a, guest: None },
             Request::Stats { ask: b, guest: Some(&fields.stats) },
-            Request::GuestStream { ordered_only: one, listener: Area(area) },
+            Request::GuestStream {
+                ordered_only: one,
+                token: [a as u8; STREAM_TOKEN_LEN],
+                listener: Area(area),
+            },
         ]
     }
 
@@ -2317,9 +2326,13 @@ mod tests {
                 vec![],
             ),
             (
-                Request::GuestStream { ordered_only: true, listener: Area(area.as_fd()) },
+                Request::GuestStream {
+                    ordered_only: true,
+                    token: [7; STREAM_TOKEN_LEN],
+                    listener: Area(area.as_fd()),
+                },
                 Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_UNSAFE),
-                vec![],
+                vec![7; STREAM_TOKEN_LEN],
             ),
         ];
         for (request, header, payload) in cases {
@@ -2640,7 +2653,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (26, 0x9a6019b1975bfc5e);
+        const WIRE: (u64, u64) = (27, 0x0e553ca7d7c15a8c);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

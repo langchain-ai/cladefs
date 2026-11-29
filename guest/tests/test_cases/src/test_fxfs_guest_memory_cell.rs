@@ -254,10 +254,14 @@ mod host {
                     "track_dirty_pages": true,
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_child },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": "0/0",
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": "0/0",
+                        }]),
+                        &["extents"],
+                        &uds_child,
+                    )?,
                 }),
             )?;
 
@@ -408,10 +412,14 @@ mod host {
                     },
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_gc },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": "0/0",
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": "0/0",
+                        }]),
+                        &["extents"],
+                        &uds_gc,
+                    )?,
                 }),
             )?;
             let (status, console) = gc_fc.wait()?;

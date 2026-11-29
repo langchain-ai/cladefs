@@ -13,9 +13,14 @@
 //! on its connection, once its cell is open ([`crate::wire::GUEST_STREAM`]): bound so to that
 //! authorized cell and tenant. The daemon accepts on it, on a thread of the connection's own, as the
 //! VM process may make the accept wait, the connections the VM process makes (`SO_PEERCRED`),
-//! closing any other, as another's may reach the listener too. A guest connects again after its
-//! connection resets, so each is served, until the connection's stop shuts the listener down, and
-//! every stream with it.
+//! closing any other, as another's may reach the listener too. The VM process's vsock device
+//! connects any process of the guest's that connects to the port, so a stream is served only once
+//! it begins with the device's token, which only the guest's kernel reads (doc-4's `stream_token`,
+//! hotbed review 210). A guest connects again after its connection resets: the stream that
+//! begins so supersedes those before it, which are shut down, and is read only once every request
+//! they took is done, so that none of theirs, sent again on it, is applied after it again (a
+//! commit's root set back). Until the connection's stop shuts the listener down, and every stream
+//! with it.
 //!
 //! Each stream is read on a thread of its own, each request ([`StreamRequest`]) checked against the
 //! protocol's bounds as it is read, a stream past them closed, as nothing after it could be read in
@@ -34,8 +39,8 @@ use crate::reads::Kind;
 use crate::wire::{COMMIT, FREE, Header, INFO, READ, ROOT, WRITE};
 use bucket_cell::trace;
 use cladefs_core::extent_requests::protocol::{
-    self, Bounds, MAX_EXTENT, MAX_READABLE, MAX_WRITABLE, RequestHeader, Response, StreamReply,
-    StreamRequest,
+    self, Bounds, MAX_EXTENT, MAX_READABLE, MAX_WRITABLE, RequestHeader, Response,
+    STREAM_TOKEN_LEN, StreamReply, StreamRequest,
 };
 use cladefs_core::extent_requests::{Backend, Buffers, Guest, GuestBackend, GuestNotices, handle};
 use cladefs_core::{
@@ -68,10 +73,63 @@ const STREAM_REQUESTS: usize = protocol::QUEUE_SIZE as usize;
 /// replies, or however long they wait for their turns. Room for one request whatever its size.
 const STREAM_BYTES: u64 = 64 << 20;
 
-/// The most streams a connection's guest has open at once: one connects past them is closed. Its
-/// driver keeps one, connecting again once one resets; a guest connecting many holds no more of
-/// the daemon's threads, descriptors and memory than these.
-const MAX_STREAMS: usize = 4;
+/// The most streams a connection has accepted and not yet heard the token of: one connecting past
+/// them is closed. Any process of the guest's may connect, and send nothing: these and
+/// [`TOKEN_WAIT`] bound what such hold of the daemon's threads and descriptors, and leave its
+/// kernel's driver, which sends its token as it connects, room to connect.
+const MAX_PENDING: usize = 8;
+
+/// How long a stream has to send its token once accepted, after which it is closed.
+const TOKEN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// A connection's streams' requests in flight, from their reading to their replies' writing, every
+/// stream's together: what a stream superseding others waits on to be none before it reads
+/// ([`Connection::read_requests`]).
+#[derive(Default)]
+pub(super) struct Streaming {
+    in_flight: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl Streaming {
+    fn add(&self) {
+        *self.in_flight.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    }
+
+    fn sub(&self) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        *in_flight -= 1;
+        if *in_flight == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Waits for none to be in flight.
+    fn wait_idle(&self) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
+        while *in_flight > 0 {
+            in_flight = self.idle.wait(in_flight).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+}
+
+/// A stream's request counted in its connection's turns' requests, from its admitting to its
+/// serving's end: what its VM process's own bound, [`super::MAX_REQUESTS`], leaves out of them
+/// ([`Connection::stream_requests`]), never more than they hold of its.
+pub(super) struct Admitted(Arc<AtomicUsize>);
+
+impl Admitted {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// A connection's guest's stream: none yet; accepted on the VM process's listener, and the streams
 /// it accepted, which a stop shuts down; or stopped as the connection ends, after which none
@@ -87,7 +145,7 @@ pub(super) enum GuestStream {
     Stopped,
 }
 
-/// A connection's guest's streams open, which each one's reading removes as it ends.
+/// A connection's streams that began with their token, from then to their last reply ([`Slot`]).
 type Streams = Arc<Mutex<Vec<Arc<UnixStream>>>>;
 
 /// A guest's request a stream received, to serve in its connection's turns: the bytes the device
@@ -97,26 +155,31 @@ pub(super) struct Received {
     readable: Vec<u8>,
     writable: usize,
     owed: Owed,
+    admitted: Admitted,
 }
 
 /// The reply a stream's request is owed, to the request tagged `tag`, which holds `bytes` of its
 /// stream's credit: sent once ([`Owed::send`]), or, dropped unsent, as one of nothing written,
 /// which its guest takes for an `EIO`, so that none waits for good, whatever ends its serving: a
 /// panic, the connection ending first, or no thread to serve it. Its credit is given back once its
-/// reply is written ([`write_replies`]), or couldn't be.
+/// reply is written ([`write_replies`]), or couldn't be, and its tenant's bytes in flight its
+/// serving took, `held`, with it.
 struct Owed {
     tag: u64,
     bytes: u64,
     replies: Option<Replies>,
+    held: Option<InFlight>,
 }
 
 /// A reply to write: its head, the bytes the device wrote, the credit its request held, and how
-/// much of it, head and bytes, is written already.
+/// much of it, head and bytes, is written already; and its tenant's bytes in flight, held until it
+/// is written, as its bytes are.
 struct Reply {
     head: StreamReply,
     written: Vec<u8>,
     bytes: u64,
     skip: usize,
+    _held: Option<InFlight>,
 }
 
 impl Reply {
@@ -206,16 +269,16 @@ impl Owed {
     /// Sends the reply, `written` the bytes the device wrote.
     fn send(mut self, written: Vec<u8>) {
         let replies = self.replies.take().expect("a reply sent once");
-        Self::reply(&replies, self.tag, self.bytes, written);
+        Self::reply(&replies, self.tag, self.bytes, written, self.held.take());
     }
 
     /// Writes the reply at once, if no one writes, or what of it the socket has room for, the rest
     /// the writer thread's; or hands it to the writer thread.
-    fn reply(replies: &Replies, tag: u64, bytes: u64, written: Vec<u8>) {
+    fn reply(replies: &Replies, tag: u64, bytes: u64, written: Vec<u8>, held: Option<InFlight>) {
         // At most MAX_WRITABLE, a u32's.
         let len = written.len() as u32;
         let head = StreamReply { tag: tag.to_le(), written: len.to_le(), reserved: 0 };
-        let reply = Reply { head, written, bytes, skip: 0 };
+        let reply = Reply { head, written, bytes, skip: 0, _held: held };
         let writer = &replies.writer;
         if let Ok(mut writing) = writer.writing.try_lock() {
             if writing.failed {
@@ -257,30 +320,32 @@ impl Owed {
 impl Drop for Owed {
     fn drop(&mut self) {
         if let Some(replies) = self.replies.take() {
-            Self::reply(&replies, self.tag, self.bytes, Vec::new());
+            Self::reply(&replies, self.tag, self.bytes, Vec::new(), self.held.take());
         }
     }
 }
 
-/// Where a stream's replies go, and its credit, which each reply gives back as it is written.
+/// Where a stream's replies go, and its credit, which each reply gives back as it is written; and
+/// its place among its connection's streams, which the last of them, the reading's and its
+/// requests' own, gives up as it goes.
 #[derive(Clone)]
 struct Replies {
     sender: mpsc::Sender<Queued>,
     credit: Arc<Credit>,
     writer: Arc<Writer>,
+    slot: Arc<std::sync::OnceLock<Slot>>,
 }
 
 /// A stream's requests in flight and their bytes, [`STREAM_REQUESTS`] and [`STREAM_BYTES`] at most,
-/// what its reading waits on; and its connection's count of every stream's requests in flight,
-/// which its VM process's own bound leaves out ([`Connection::stream_requests`]).
+/// what its reading waits on; and its connection's count of every stream's ([`Streaming`]).
 struct Credit {
     held: Mutex<(usize, u64)>,
     done: Condvar,
-    connection: Arc<AtomicUsize>,
+    connection: Arc<Streaming>,
 }
 
 impl Credit {
-    fn new(connection: Arc<AtomicUsize>) -> Self {
+    fn new(connection: Arc<Streaming>) -> Self {
         Self { held: Mutex::new((0, 0)), done: Condvar::new(), connection }
     }
 
@@ -292,7 +357,7 @@ impl Credit {
             held = self.done.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
         *held = (held.0 + 1, held.1 + bytes);
-        self.connection.fetch_add(1, Ordering::Relaxed);
+        self.connection.add();
     }
 
     /// A request of `bytes` is done.
@@ -301,25 +366,57 @@ impl Credit {
             let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
             *held = (held.0 - 1, held.1 - bytes);
         }
-        self.connection.fetch_sub(1, Ordering::Relaxed);
+        self.connection.sub();
         self.done.notify_one();
     }
 }
 
-/// A stream its reading holds: shut down and forgotten as the reading ends, however, a panic
-/// serving a request on its thread included, so that no guest waits on a stream no one reads.
+/// A stream its reading holds: shut down as the reading ends, however, a panic serving a request on
+/// its thread included, so that no guest waits on a stream no one reads; counted among those yet
+/// to send their token until it does (`pending`).
 struct Reading {
+    stream: Arc<UnixStream>,
+    streams: Streams,
+    pending: Option<Pending>,
+}
+
+/// A stream accepted and yet to send its token, counted in its connection's ([`MAX_PENDING`]).
+struct Pending(Arc<AtomicUsize>);
+
+impl Pending {
+    /// Counted, unless [`MAX_PENDING`] are.
+    fn new(count: &Arc<AtomicUsize>) -> Option<Self> {
+        let counted = count.try_update(Ordering::AcqRel, Ordering::Acquire, |pending| {
+            (pending < MAX_PENDING).then_some(pending + 1)
+        });
+        counted.ok().map(|_| Self(count.clone()))
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+/// A stream's place among its connection's streams that began with their token, given up once
+/// every request of the stream's is answered ([`Replies::slot`]): a stream whose requests are
+/// served still is among them, which a stream superseding it waits for, though its guest left it.
+struct Slot {
     stream: Arc<UnixStream>,
     streams: Streams,
 }
 
-impl Drop for Reading {
-    /// Forgotten first, then shut down: a guest that sees its stream end may open another.
+impl Drop for Slot {
     fn drop(&mut self) {
         let mut streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
         streams.retain(|open| !Arc::ptr_eq(open, &self.stream));
-        drop(streams);
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -348,11 +445,12 @@ impl GuestNotices for OnItsQueues {
 
 impl Connection {
     /// Serves a [`crate::wire::GUEST_STREAM`]: accepts its guest's streams on `listener`, once its
-    /// cell is open, serving their requests with it, their uploaded commits answered once ordered
-    /// if `ordered_only`.
+    /// cell is open, serving the requests of those that begin with `token` with it, their uploaded
+    /// commits answered once ordered if `ordered_only`.
     pub(super) fn serve_guest_stream(
         self: &Arc<Self>,
         ordered_only: bool,
+        token: [u8; STREAM_TOKEN_LEN],
         listener: OwnedFd,
         answer: super::Answer,
     ) {
@@ -373,7 +471,9 @@ impl Connection {
                 (self.clone(), listener.clone(), streams.clone());
             std::thread::Builder::new()
                 .name("cladefsd stream accept".into())
-                .spawn(move || connection.accept_streams(&accepting, &accepted, ordered_only))
+                .spawn(move || {
+                    connection.accept_streams(&accepting, &accepted, ordered_only, token)
+                })
                 .map_err(|err| {
                     log::error!("cladefsd: accepting a guest's streams: {err}");
                     Errno::EAGAIN
@@ -387,7 +487,13 @@ impl Connection {
     /// Accepts its guest's streams on `listener`, recording each in `streams`, and serves each on
     /// threads of its own: any connection from another process closed, until the connection's stop
     /// shuts the listener down, or it fails.
-    fn accept_streams(self: Arc<Self>, listener: &OwnedFd, streams: &Streams, ordered_only: bool) {
+    fn accept_streams(
+        self: Arc<Self>,
+        listener: &OwnedFd,
+        streams: &Streams,
+        ordered_only: bool,
+        token: [u8; STREAM_TOKEN_LEN],
+    ) {
         loop {
             // Waited for here, not in the accept, which the VM process may make return at once
             // (`O_NONBLOCK`, the listener's file its too), which would spin; woken by a shutdown.
@@ -447,51 +553,104 @@ impl Connection {
                 );
                 continue;
             }
+            let Some(pending) = Pending::new(&self.streams_pending) else {
+                log::warn!(
+                    "cladefsd: a guest's stream past the {MAX_PENDING} yet to send their token: \
+                     closed"
+                );
+                continue;
+            };
             let stream = Arc::new(UnixStream::from(socket));
-            {
-                let mut open = streams.lock().unwrap_or_else(PoisonError::into_inner);
-                // Recorded under the lock the stop takes, or shut down here, the stop past.
-                if !matches!(
-                    *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
-                    GuestStream::Listening { .. }
-                ) {
-                    return;
-                }
-                if open.len() >= MAX_STREAMS {
-                    log::warn!(
-                        "cladefsd: a guest's stream past the {MAX_STREAMS} it may have open: closed"
-                    );
-                    continue;
-                }
-                open.push(stream.clone());
-            }
-            let reading = Reading { stream, streams: streams.clone() };
-            if let Err(err) = self.clone().serve_stream(reading, ordered_only) {
+            let reading = Reading { stream, streams: streams.clone(), pending: Some(pending) };
+            if let Err(err) = self.clone().serve_stream(reading, ordered_only, token) {
                 log::error!("cladefsd: serving a guest's stream: {err}");
             }
         }
     }
 
-    /// Serves the stream `reading` holds, read on a thread of its own and answered on another:
-    /// shut down, and forgotten, if either can't start.
-    fn serve_stream(self: Arc<Self>, reading: Reading, ordered_only: bool) -> std::io::Result<()> {
+    /// Serves the stream `reading` holds, read on a thread of its own and answered on another,
+    /// which holds its `slot` until its last reply: shut down, and forgotten, if either can't start.
+    fn serve_stream(
+        self: Arc<Self>,
+        reading: Reading,
+        ordered_only: bool,
+        token: [u8; STREAM_TOKEN_LEN],
+    ) -> std::io::Result<()> {
         let (sender, queued) = mpsc::channel::<Queued>();
-        let credit = Arc::new(Credit::new(self.stream_requests.clone()));
+        let credit = Arc::new(Credit::new(self.streaming.clone()));
         let writer = Arc::new(Writer { stream: reading.stream.clone(), writing: Mutex::default() });
         let (writing, giving) = (writer.clone(), credit.clone());
         std::thread::Builder::new()
             .name("cladefsd stream replies".into())
             .spawn(move || write_replies(&writing, &queued, &giving))?;
-        let replies = Replies { sender, credit, writer };
+        let replies = Replies { sender, credit, writer, slot: Arc::default() };
         std::thread::Builder::new()
             .name("cladefsd stream requests".into())
-            .spawn(move || self.read_requests(&reading, &replies, ordered_only))?;
+            .spawn(move || self.read_requests(reading, &replies, ordered_only, token))?;
         Ok(())
+    }
+
+    /// Whether the stream `reading` holds begins with `token`, the device's: a process of the
+    /// guest's but its kernel, which alone reads it, connecting to the port, is not served. Then
+    /// it supersedes the streams before it, which are shut down, and waits for every request they
+    /// took to be done: none of theirs, its guest sending it again on this one, is applied after
+    /// it again.
+    fn begins(
+        &self,
+        reading: &mut Reading,
+        replies: &Replies,
+        token: &[u8; STREAM_TOKEN_LEN],
+    ) -> bool {
+        let mut said = [0u8; STREAM_TOKEN_LEN];
+        let stream = &*reading.stream;
+        let heard = stream
+            .set_read_timeout(Some(TOKEN_WAIT))
+            .and_then(|()| (&*stream).read_exact(&mut said))
+            .and_then(|()| stream.set_read_timeout(None));
+        // No longer yet to send it, whatever it sent.
+        drop(reading.pending.take());
+        if let Err(err) = heard {
+            log::info!("cladefsd: a guest's stream ended, or waited, before its token: {err}");
+            return false;
+        }
+        // Compared whole, in as long whatever its bytes.
+        if said.iter().zip(token).fold(0u8, |differ, (a, b)| differ | (a ^ b)) != 0 {
+            log::warn!("cladefsd: a guest's stream of another token, not its kernel's: closed");
+            return false;
+        }
+        {
+            let mut open = reading.streams.lock().unwrap_or_else(PoisonError::into_inner);
+            // Recorded under the lock the stop takes, or shut down here, the stop past.
+            if !matches!(
+                *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
+                GuestStream::Listening { .. }
+            ) {
+                return false;
+            }
+            for older in open.iter() {
+                let _ = older.shutdown(std::net::Shutdown::Both);
+            }
+            open.push(reading.stream.clone());
+        }
+        let slot = Slot { stream: reading.stream.clone(), streams: reading.streams.clone() };
+        let _ = replies.slot.set(slot);
+        self.streaming.wait_idle();
+        true
     }
 
     /// Reads the requests of the stream `reading` holds, admitting each in the connection's turns,
     /// until it ends or breaks the protocol's bounds; then it is shut down ([`Reading`]).
-    fn read_requests(self: Arc<Self>, reading: &Reading, replies: &Replies, ordered_only: bool) {
+    fn read_requests(
+        self: Arc<Self>,
+        reading: Reading,
+        replies: &Replies,
+        ordered_only: bool,
+        token: [u8; STREAM_TOKEN_LEN],
+    ) {
+        let mut reading = reading;
+        if !self.begins(&mut reading, replies, &token) {
+            return;
+        }
         let stream = &*reading.stream;
         let mut reading = stream;
         loop {
@@ -519,16 +678,20 @@ impl Connection {
                 );
                 return;
             }
-            // Its room had before its bytes are read, which it holds until its reply is written.
+            // Its room had before its bytes are read, which it holds until its reply is written;
+            // given back, no reply owed, if the stream ends within it, which its guest sends
+            // again whole.
             let held = (readable + writable) as u64;
             replies.credit.take(held);
-            let owed = Owed { tag, bytes: held, replies: Some(replies.clone()) };
             let mut bytes = vec![0u8; readable];
             if let Err(err) = reading.read_exact(&mut bytes) {
                 log::info!("cladefsd: a guest's stream ended within a request: {err}");
+                replies.credit.give(held);
                 return;
             }
-            let received = Received { ordered_only, readable: bytes, writable, owed };
+            let owed = Owed { tag, bytes: held, replies: Some(replies.clone()), held: None };
+            let admitted = Admitted::new(&self.stream_admitted);
+            let received = Received { ordered_only, readable: bytes, writable, owed, admitted };
             if let Some(work) = self.admit(Work::Stream(received)) {
                 // Its first poll here: a panic in it, which halted the cell and answered it
                 // (`StreamAnswer`), ends no more than it, as a task's ends no more than the task,
@@ -578,8 +741,10 @@ impl Connection {
     }
 
     async fn serve_received(self: Arc<Self>, received: Received) {
-        let Received { ordered_only, mut readable, writable, owed } = received;
+        let Received { ordered_only, mut readable, writable, owed, admitted } = received;
         let mut answer = StreamAnswer::new(self.clone(), owed);
+        // Counted out of its turns' requests as its serving ends, as its turn does just after.
+        let _admitted = admitted;
         let header = RequestHeader::read_from_prefix(&readable).ok().map(|(header, _)| header);
         let type_ = header.map_or(0, |header| u32::from_le(header.type_));
         let guest_request = header
@@ -603,7 +768,8 @@ impl Connection {
         if self.take_in_flight(bytes).await.is_err() {
             return;
         }
-        let _held = InFlight { connection: self.clone(), bytes };
+        // Held until its reply is written, as its bytes are.
+        answer.hold(InFlight { connection: self.clone(), bytes });
         let mut buffers = Buffers::new();
         // SAFETY: The future's own bytes, which outlive the request's serving, below, and which
         // nothing else accesses meanwhile.
@@ -623,9 +789,10 @@ impl Connection {
     /// Whether `extent`, an extent of its own cell's, holds the bytes of `buffers` at `offset`:
     /// written there already, as a write sent again finds it (doc-4's stream transport). Only its
     /// cell's own: another's extent, an ancestor's or a public base's, which a write is refused
-    /// for whatever it holds, is never taken for written. The bytes it reads are held in its
-    /// tenant's bytes in flight, and read in its turn at page-ins, as a `READ`'s are; compared with
-    /// `buffers` a piece at a time.
+    /// for whatever it holds, is never taken for written. Read and compared a piece at a time, in
+    /// its turn at page-ins, as a `READ`'s are: what it holds of the daemon's memory meanwhile is
+    /// two pieces, beside the write's own bytes in flight, so that writes sent again at once, each
+    /// holding its own, wait on no more.
     async fn holds(
         &self,
         open_cell: &OpenCell,
@@ -633,29 +800,28 @@ impl Connection {
         offset: u64,
         buffers: &[VolatileSlice<'_>],
     ) -> bool {
+        const PIECE: usize = 64 << 10;
         if extent.cell != open_cell.cell().id {
             return false;
         }
         let len = buffers.iter().map(VolatileSlice::len).sum::<usize>();
-        if self.take_in_flight(len as u64).await.is_err() {
-            return false;
-        }
-        let _held =
-            InFlight { connection: self.this.upgrade().expect("serving"), bytes: len as u64 };
         let Ok(_turn) = self.page_ins.acquire().await else { return false };
-        let mut held = vec![0u8; len];
-        let read =
-            open_cell.read(extent, offset, &mut [VolatileSliceMut::from(&mut held[..])]).await;
-        if read.is_err() {
-            return false;
+        let (mut held, mut wrote) = (vec![0u8; PIECE.min(len)], vec![0u8; PIECE.min(len)]);
+        let mut at = 0;
+        while at < len {
+            let piece = PIECE.min(len - at);
+            let (held, wrote) = (&mut held[..piece], &mut wrote[..piece]);
+            let mut into = [VolatileSliceMut::from(&mut *held)];
+            if open_cell.read(extent, offset + at as u64, &mut into).await.is_err() {
+                return false;
+            }
+            cladefs_core::memory::gather(buffers, at, wrote);
+            if held != wrote {
+                return false;
+            }
+            at += piece;
         }
-        const PIECE: usize = 64 << 10;
-        let mut wrote = vec![0u8; PIECE.min(len)];
-        held.chunks(PIECE).enumerate().all(|(i, piece)| {
-            let wrote = &mut wrote[..piece.len()];
-            cladefs_core::memory::gather(buffers, i * PIECE, wrote);
-            wrote == piece
-        })
+        true
     }
 
     /// Its cell, to serve a request with: `EBADF` before it opened one, its halting's errno once a
@@ -767,6 +933,11 @@ impl StreamAnswer {
     fn new(connection: Arc<Connection>, owed: Owed) -> Self {
         let started = std::time::Instant::now();
         Self { connection, owed: Some(owed), kind: None, started, span: trace::Span::none() }
+    }
+
+    /// Its serving's tenant's bytes in flight, `held`, held until its reply is written.
+    fn hold(&mut self, held: InFlight) {
+        self.owed.as_mut().expect("a request answered once").held = Some(held);
     }
 
     /// Its request is of the wire's `kind`, a call for the guest request `guest`: its span begun.

@@ -438,10 +438,14 @@ mod host {
                     "track_dirty_pages": true,
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_r1 },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": "0/0",
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": "0/0",
+                        }]),
+                        &["extents"],
+                        &uds_r1,
+                    )?,
                 }),
             )?;
 
@@ -526,10 +530,14 @@ mod host {
                         "cladefsd_socket": cladefsd,
                     },
                     "resume_vm": true,
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": "0/0",
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": "0/0",
+                        }]),
+                        &["extents"],
+                        &uds_r1,
+                    )?,
                 }),
             )?;
 

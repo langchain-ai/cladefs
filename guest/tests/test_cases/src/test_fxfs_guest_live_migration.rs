@@ -251,11 +251,15 @@ mod host {
                     "track_dirty_pages": true,
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds_src },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": "0/0",
-                        "cladefsd_socket": src_sock,
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": "0/0",
+                            "cladefsd_socket": src_sock,
+                        }]),
+                        &["extents"],
+                        &uds_src,
+                    )?,
                 }),
             )?;
 
@@ -436,11 +440,15 @@ mod host {
                     },
                     "resume_vm": false,
                     "vsock_override": { "uds_path": uds_dst },
-                    "cladefs_overrides": [{
-                        "id": "extents",
-                        "path_on_host": store_dst_ref,
-                        "cladefsd_socket": dst_sock,
-                    }],
+                    "cladefs_overrides": Vm::stream_overrides(
+                        serde_json::json!([{
+                            "id": "extents",
+                            "path_on_host": store_dst_ref,
+                            "cladefsd_socket": dst_sock,
+                        }]),
+                        &["extents"],
+                        &uds_dst,
+                    )?,
                 }),
             )?;
             // Capture the newly forked destination memory cell ID while `dst_fc` holds it open

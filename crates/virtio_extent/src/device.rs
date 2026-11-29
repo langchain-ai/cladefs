@@ -18,7 +18,7 @@ use crate::notices::{ConfigInterrupt, Notices};
 use crate::persist::{ConfigState, MappingState, Snapshot, SnapshotError, SnapshotMode, State};
 use crate::protocol::{
     Bounds, ConfigSpace, DAX_WINDOW_SHM_ID, MAX_EXTENT, MAX_ROOT, MAX_TAG_LEN, MAX_TRANSFER,
-    QUEUE_SIZE, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_VERSION,
+    QUEUE_SIZE, STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_VERSION,
 };
 use crate::requests::Requests;
 use crate::window::{DaxWindowError, PrefaultGuestMemory, WindowMemory, WindowVm};
@@ -61,23 +61,68 @@ pub enum Error {
 /// cladefs: has the extent daemon serve the guest's data requests over vsock, if `config` sends
 /// them so (board 14663), with `cell`: it accepts them on a listener bound where the VM's vsock
 /// device connects them, a restored or reopened device's bound again, its guest connecting again.
-fn start_stream(config: &Config, cell: &CellClient) -> Result<(), Error> {
-    let Some(stream) = &config.stream else { return Ok(()) };
+/// Its streams begin with the token returned, a new one each time, which only the guest's kernel
+/// reads, the configuration's (`stream_token`, hotbed review 210): so that no process of the
+/// guest's, connecting to the port, is served.
+fn start_stream(
+    config: &Config,
+    cell: &CellClient,
+) -> Result<Option<[u8; STREAM_TOKEN_LEN]>, Error> {
+    let Some(stream) = &config.stream else { return Ok(None) };
     let listener = bind_listener(&stream.listener)
         .map_err(|err| Error::StreamListener(config.id.clone(), stream.listener.clone(), err))?;
+    let token = random_token()
+        .map_err(|err| Error::StreamListener(config.id.clone(), stream.listener.clone(), err))?;
     let ordered_only = config.cache_type.ordered_only();
-    cell.guest_stream(ordered_only, std::os::fd::AsFd::as_fd(&listener))
-        .map_err(|errno| Error::Stream(config.id.clone(), errno))
+    cell.guest_stream(ordered_only, token, std::os::fd::AsFd::as_fd(&listener))
+        .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
+    Ok(Some(token))
+}
+
+/// A token of the kernel's randomness.
+fn random_token() -> std::io::Result<[u8; STREAM_TOKEN_LEN]> {
+    let mut token = [0u8; STREAM_TOKEN_LEN];
+    let mut got = 0;
+    while got < token.len() {
+        let rest = &mut token[got..];
+        // SAFETY: Fills the bytes of `rest`, which it holds.
+        let filled = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        if filled < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        got += filled as usize;
+    }
+    Ok(token)
 }
 
 /// cladefs: a listening Unix stream socket bound at `path`, where the VM's vsock device connects
 /// its guest's connections to the stream's port (board 14663): whatever was there gone first, a
 /// socket an earlier VM process left, as nothing removes it when that one exits.
 fn bind_listener(path: &str) -> std::io::Result<std::os::unix::net::UnixListener> {
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
+    use std::os::unix::fs::FileTypeExt;
+    match std::fs::symlink_metadata(path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
+        // cladefs hotbed review 210: a socket no one listens on alone, an earlier VM process's;
+        // never another file, nor a socket another device listens on still.
+        Ok(meta) if !meta.file_type().is_socket() => {
+            let what = format!("{path} is no socket, which a stream's listener would replace");
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, what));
+        }
+        Ok(_) => match std::os::unix::net::UnixStream::connect(path) {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path)?
+            }
+            Ok(_) => {
+                let what = format!("{path} is listened on still, another's");
+                return Err(std::io::Error::new(std::io::ErrorKind::AddrInUse, what));
+            }
+            Err(err) => return Err(err),
+        },
     }
     std::os::unix::net::UnixListener::bind(path)
 }
@@ -323,7 +368,9 @@ impl Device {
         }
         config_space.cell = cell.cell().to_le();
         // cladefs board 14663: the guest's data requests go over vsock to the daemon.
-        start_stream(&config, &cell)?;
+        if let Some(token) = start_stream(&config, &cell)? {
+            config_space.stream_token = token;
+        }
         if let Some(stream) = &config.stream {
             config_space.stream_port = stream.port.to_le();
         }
@@ -641,8 +688,11 @@ impl Device {
         cell.on_capacity(move |capacity, ask| changes.resizing.changed(capacity, ask));
         hear_stats_asks(&cell, &self.notices);
         // cladefs board 14663: its guest's stream ended with the released cell's connection; its
-        // guest connects again, to a listener bound again.
-        start_stream(&self.config, &cell)?;
+        // guest connects again, to a listener bound again, with the new token, which its driver
+        // reads as it connects.
+        if let Some(token) = start_stream(&self.config, &cell)? {
+            self.config_space.stream_token = token;
+        }
         self.cell = Some(Arc::new(cell));
         if let Some(mappings) = self.released_mappings.take() {
             let result = self

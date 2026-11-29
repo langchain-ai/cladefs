@@ -2,7 +2,7 @@
 # Copyright 2026 The cladefs Authors.
 config VIRTIO_EXTENT
 	tristate "Virtio extent-store device"
-	depends on VIRTIO
+	depends on VIRTIO && NET && VSOCKETS
 	help
 	  The driver of cladefs's virtio extent-store device, which a guest's Fxfs
 	  stores its filesystem through: extents it names, written once and freed

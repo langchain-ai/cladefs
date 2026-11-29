@@ -618,9 +618,13 @@ mod host {
                 },
                 "resume_vm": true,
                 "vsock_override": { "uds_path": listening.uds },
-                "cladefs_overrides": [
-                    { "id": "root", "path_on_host": "0/0" },
-                ],
+                "cladefs_overrides": Vm::stream_overrides(
+                    serde_json::json!([
+                        { "id": "root", "path_on_host": "0/0" },
+                    ]),
+                    &["root"],
+                    &listening.uds,
+                )?,
             });
             let restoring = Instant::now();
             (firecracker.request("PUT", "/snapshot/load", &load))

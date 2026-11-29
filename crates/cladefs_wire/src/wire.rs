@@ -595,7 +595,9 @@ const _: () = {
 /// Versions 24 and 25 were the vhost-user back-end's (boards 14537, 14620), backed out.
 /// Version 26: [`GUEST_STREAM`]: the VM process hands the daemon a listening socket its guest's
 /// doc-4 requests come to over vsock, which the daemon serves itself (board 14663).
-pub const VERSION: u64 = 26;
+/// Version 27: a [`GUEST_STREAM`] carries the token its guest's streams begin with (hotbed review
+/// 210).
+pub const VERSION: u64 = 27;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -741,12 +743,17 @@ pub const MAX_STATS: usize = cladefs_core::protocol::MAX_STATS;
 /// connections the VM process makes (`SO_PEERCRED`), closing any other, and serves each as doc-4's
 /// stream transport (`cladefs_core::extent_requests::stream`) with the connection's cell, in the
 /// guest's dialect; [`GUEST_STREAM_UNSAFE`] answers its uploaded commits once ordered, as an
-/// `Unsafe` cache does (TASK-363). No payload. Once, after [`OPEN`]: `EBADF` before, `EEXIST`
-/// again; `ENOTSUP` where the daemon serves none (not Linux, or under madsim). The reply, of no
+/// `Unsafe` cache does (TASK-363). The payload is the token each stream begins with, [`STREAM_TOKEN_LEN`]
+/// bytes, the device's configuration's (doc-4's `stream_token`): a stream that begins otherwise is
+/// closed, so that only the guest's kernel, which alone reads it, is served, not any process of the
+/// guest's that connects to the port. Once, after [`OPEN`]: `EBADF` before, `EEXIST` again;
+/// `ENOTSUP` where the daemon serves none (not Linux, or under madsim). The reply, of no
 /// descriptor, says it listens.
 pub const GUEST_STREAM: u32 = 35;
 /// cladefs: a [`GUEST_STREAM`]'s guest's cache is `Unsafe`.
 pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
+/// cladefs: the bytes of a [`GUEST_STREAM`]'s token.
+pub const STREAM_TOKEN_LEN: usize = cladefs_core::extent_requests::protocol::STREAM_TOKEN_LEN;
 /// cladefs: how long a VM process's stage operations go uncounted at most while it makes them
 /// ([`STAGE_COUNTS`]): within a sample of the daemon's stats file (`CLADEFSD_STATS`).
 pub const STAGE_COUNTS_EVERY: std::time::Duration = std::time::Duration::from_millis(500);

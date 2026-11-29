@@ -86,7 +86,8 @@ Settled in a design review on 2026-10-13:
 ### Version
 
 The configuration's first field, `version`, is the device's protocol version, `VIRTIO_EXTENT_VERSION`,
-3 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663). A change to any request, flag, feature,
+4 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
+4 since its `stream_token`, hotbed review 210). A change to any request, flag, feature,
 configuration field or what it means makes a new one: cladefs migrates nothing (AGENTS.md), so a
 driver and a device of different versions refuse each other rather than serve with what both happen
 to know. The driver reads `version` first, as it
@@ -140,6 +141,7 @@ struct virtio_extent_config {
 	le64 stats_asked;         /* F_STATS: the host's latest ask for the guest's stats, or 0 */
 	le32 stream_port;         /* F_STREAM: the host's vsock port the data requests go to */
 	le32 reserved;
+	u8 stream_token[16];      /* F_STREAM: what each of the stream's connections begins with */
 };
 ```
 
@@ -194,7 +196,7 @@ The driver may have as many requests in flight as the queues hold.
 state (`MAP`, `UNMAP`, `PRIVATE`, `RESIZED`, `FREEZE`, `STATS`) stay on the queues. cladefs's extent
 daemon serves the stream itself, the VMM's stock vsock device copying it between guest memory and
 the daemon, so the data requests need nothing of the VMM's own. A request is a chain's bytes in
-order, framed:
+order, framed, after the connection's first 16 bytes, the configuration's `stream_token`:
 
 ```c
 struct virtio_extent_stream_req {
@@ -215,6 +217,16 @@ the protocol's bounds (more to read than any request has, more to write than any
 for a response) closes the stream: nothing after it could be read in step. Barriers order the
 stream's requests and the queues' alike, by completion: a `MAP` of an extent goes on its queue once
 the `COMMIT` that sealed it completed on the stream.
+
+The guest's processes can connect to the host's ports too: the daemon serves only a connection that
+begins with the token, a new random one each time the device's VMM makes the device or reopens its
+cell, which only the guest's kernel reads, and closes any other once its 16 bytes don't match or
+don't come within a second. Connections awaiting their token are bounded (8 at once); those beyond
+are closed. A connection that presents the token supersedes every one before it, which the daemon
+closes, and is served only once the requests read from them are answered: the guest connects again
+only once it gave up its old connection, and a request it sends again must not race the one it sent
+first. `stream_port` and `stream_token` may change as the VM is restored: the driver reads both
+again each time it connects.
 
 A stream whose connection is lost, as a vsock device resets every connection when its VM is
 restored from a snapshot, connects again (tried for a second, as a vsock device that reset refuses

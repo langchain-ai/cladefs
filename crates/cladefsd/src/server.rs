@@ -886,7 +886,11 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         #[cfg(all(target_os = "linux", not(madsim)))]
         guest_stream: Mutex::default(),
         #[cfg(all(target_os = "linux", not(madsim)))]
-        stream_requests: Arc::default(),
+        streaming: Arc::default(),
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        stream_admitted: Arc::default(),
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        streams_pending: Arc::default(),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1556,10 +1560,17 @@ pub(super) struct Connection {
     #[cfg(all(target_os = "linux", not(madsim)))]
     guest_stream: Mutex<stream::GuestStream>,
     /// cladefs: its guest's streams' requests in flight, from their reading to their replies'
-    /// writing, which its VM process's own bound, [`MAX_REQUESTS`], leaves out: each stream bounds
-    /// its own (board 14663).
+    /// writing, which a stream superseding others waits on (board 14663).
     #[cfg(all(target_os = "linux", not(madsim)))]
-    stream_requests: Arc<std::sync::atomic::AtomicUsize>,
+    streaming: Arc<stream::Streaming>,
+    /// cladefs: its guest's streams' requests among its requests, from their admitting to their
+    /// serving's end, which its VM process's own bound, [`MAX_REQUESTS`], leaves out: each stream
+    /// bounds its own (hotbed review 210).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    stream_admitted: Arc<std::sync::atomic::AtomicUsize>,
+    /// cladefs: its guest's streams accepted and yet to send their token (board 14663).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    streams_pending: Arc<std::sync::atomic::AtomicUsize>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -1844,7 +1855,7 @@ impl Connection {
     /// out (board 14663): none where it has no streams.
     fn stream_requests(&self) -> usize {
         #[cfg(all(target_os = "linux", not(madsim)))]
-        return self.stream_requests.load(Ordering::Relaxed);
+        return self.stream_admitted.load(Ordering::Relaxed);
         #[cfg(not(all(target_os = "linux", not(madsim))))]
         0
     }
@@ -1942,9 +1953,9 @@ impl Connection {
             Err(errno) => refuse(answer, errno),
             Ok(Request::Fault(fault)) => self.clone().fault(fault, answer).await,
             #[cfg(all(target_os = "linux", not(madsim)))]
-            Ok(Request::GuestStream { ordered_only, listener }) => {
+            Ok(Request::GuestStream { ordered_only, token, listener }) => {
                 match listener.0.try_clone_to_owned() {
-                    Ok(listener) => self.serve_guest_stream(ordered_only, listener, answer),
+                    Ok(listener) => self.serve_guest_stream(ordered_only, token, listener, answer),
                     Err(err) => {
                         log::warn!("cladefsd: keeping a guest stream's listener: {err}");
                         refuse(answer, Errno::EMFILE)
