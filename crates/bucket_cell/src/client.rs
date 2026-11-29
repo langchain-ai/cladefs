@@ -395,27 +395,178 @@ pub(crate) fn reqwest_client(options: &ClientOptions) -> object_store::Result<re
     if flag(Key::AllowInvalidCertificates)? {
         builder = builder.danger_accept_invalid_certs(true);
     }
-    if flag(Key::RandomizeAddresses)? {
-        builder = builder.dns_resolver(Arc::new(Shuffled));
-    }
+    // Always resolve names on dedicated threads rather than `tokio::task::spawn_blocking` on the
+    // caller's runtime: stalled control-call blocking work on the daemon runtime must never starve
+    // new bucket connections' DNS lookups (board 15030, board 14869).
+    builder = builder.dns_resolver(Arc::new(Resolver::new(flag(Key::RandomizeAddresses)?)));
     builder
         .build()
         .map_err(|error| object_store::Error::Generic { store: "cladefs", source: Box::new(error) })
 }
 
-/// Resolves names to their addresses in a random order, as `object_store` does unless told not
-/// to: a host's connections spread over S3's many addresses.
-struct Shuffled;
+/// Dedicated bounded DNS worker pool for bucket HTTP clients (board 15030).
+///
+/// Both reqwest's default `GaiResolver` and `tokio::net::lookup_host` run `getaddrinfo` via
+/// `spawn_blocking` on whichever Tokio runtime polls the HTTP request. When the daemon's runtime
+/// has all 32 blocking threads occupied by stalled/hung cell work (board 14867), lookups queue
+/// behind them and every new bucket connect times out even while the network is healthy.
+///
+/// Workers spawn lazily (up to [`MAX_DNS_WORKERS`]), exit after [`DNS_WORKER_IDLE`] of inactivity,
+/// and exit promptly when the owning `reqwest::Client` drops.
+const MAX_DNS_WORKERS: usize = 8;
+const MAX_DNS_QUEUE: usize = 64;
+const DNS_WORKER_IDLE: Duration = Duration::from_secs(60);
 
-impl reqwest::dns::Resolve for Shuffled {
+struct DnsJob {
+    host: String,
+    reply: tokio::sync::oneshot::Sender<std::io::Result<Vec<std::net::SocketAddr>>>,
+}
+
+#[derive(Default)]
+struct DnsQueue {
+    jobs: std::collections::VecDeque<DnsJob>,
+    workers: usize,
+    idle: usize,
+    closed: bool,
+}
+
+struct DnsPool {
+    shuffle: bool,
+    queue: std::sync::Mutex<DnsQueue>,
+    wake: std::sync::Condvar,
+}
+
+impl DnsPool {
+    fn run(self: Arc<Self>) {
+        use rand::seq::SliceRandom as _;
+        use std::net::ToSocketAddrs as _;
+
+        loop {
+            let job = {
+                let mut queue = self.queue.lock().unwrap();
+                loop {
+                    if queue.closed {
+                        queue.workers -= 1;
+                        return;
+                    }
+                    if let Some(job) = queue.jobs.pop_front() {
+                        if job.reply.is_closed() {
+                            // Caller timed out or dropped its connect future while queued.
+                            continue;
+                        }
+                        break job;
+                    }
+                    queue.idle += 1;
+                    let (guard, timed_out) =
+                        self.wake.wait_timeout(queue, DNS_WORKER_IDLE).unwrap();
+                    queue = guard;
+                    queue.idle -= 1;
+                    if timed_out.timed_out() && queue.jobs.is_empty() {
+                        queue.workers -= 1;
+                        return;
+                    }
+                }
+            };
+            let result = (job.host.as_str(), 0u16).to_socket_addrs().map(|addrs| {
+                let mut addrs: Vec<std::net::SocketAddr> = addrs.collect();
+                if self.shuffle {
+                    // Outside the simulation: real HTTP DNS address shuffling for reqwest.
+                    addrs.shuffle(&mut rand::rng());
+                }
+                addrs
+            });
+            // Receiver dropped if the connect timed out first.
+            let _ = job.reply.send(result);
+        }
+    }
+}
+
+struct Resolver {
+    pool: Arc<DnsPool>,
+}
+
+impl Resolver {
+    fn new(shuffle: bool) -> Self {
+        Self {
+            pool: Arc::new(DnsPool {
+                shuffle,
+                queue: std::sync::Mutex::new(DnsQueue::default()),
+                wake: std::sync::Condvar::new(),
+            }),
+        }
+    }
+}
+
+impl Drop for Resolver {
+    fn drop(&mut self) {
+        let mut queue = self.pool.queue.lock().unwrap();
+        queue.closed = true;
+        queue.jobs.clear();
+        self.pool.wake.notify_all();
+    }
+}
+
+impl reqwest::dns::Resolve for Resolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let submit_err = {
+            let mut queue = self.pool.queue.lock().unwrap();
+            if queue.closed {
+                Some(std::io::Error::other("bucket DNS resolver stopped"))
+            } else {
+                // Prune lookups whose connect futures were already cancelled or timed out before
+                // enforcing the queue bound (board 15030, review 245).
+                queue.jobs.retain(|job| !job.reply.is_closed());
+                if queue.jobs.len() >= MAX_DNS_QUEUE {
+                    Some(std::io::Error::other("bucket DNS resolver queue full"))
+                } else {
+                    queue.jobs.push_back(DnsJob { host, reply: reply_tx });
+                    // Spawn a new worker whenever queued work exceeds currently sleeping idle
+                    // workers (a burst arriving before an idle worker wakes would otherwise see
+                    // the same `idle > 0` and leave remaining slots unused; review 250 #1346).
+                    if queue.jobs.len() > queue.idle && queue.workers < MAX_DNS_WORKERS {
+                        let pool = Arc::clone(&self.pool);
+                        match std::thread::Builder::new()
+                            .name("bucket-dns".into())
+                            .spawn(move || pool.run())
+                        {
+                            Ok(_) => {
+                                queue.workers += 1;
+                                None
+                            }
+                            Err(err) if queue.workers == 0 => {
+                                queue.jobs.pop_back();
+                                Some(err)
+                            }
+                            // At least one DNS worker is already alive and will pick up the queued
+                            // job.
+                            Err(_) => {
+                                if queue.idle > 0 {
+                                    self.pool.wake.notify_one();
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        if queue.idle > 0 {
+                            self.pool.wake.notify_one();
+                        }
+                        None
+                    }
+                }
+            }
+        };
         Box::pin(async move {
-            use rand::seq::SliceRandom as _;
-            let mut addresses: Vec<std::net::SocketAddr> =
-                tokio::net::lookup_host((name.as_str(), 0)).await?.collect();
-            // Outside the simulation: real HTTP DNS address shuffling for reqwest connections.
-            addresses.shuffle(&mut rand::rng());
-            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+            if let Some(err) = submit_err {
+                return Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            match reply_rx.await {
+                Ok(Ok(addresses)) => Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs),
+                Ok(Err(err)) => Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>),
+                Err(_) => Err(Box::new(std::io::Error::other("bucket DNS resolver stopped"))
+                    as Box<dyn std::error::Error + Send + Sync>),
+            }
         })
     }
 }
@@ -740,5 +891,42 @@ mod tests {
         assert!(parse_duration("30lightyears").is_err());
         assert!(parse_duration("s").is_err());
         assert!(parse_duration("18446744073709551615y").is_err());
+    }
+
+    /// Review 245 (finding 1315): `Resolver` bounds its FIFO queue, prunes cancelled lookups
+    /// before rejecting, and exits promptly when dropped without draining queued jobs.
+    #[test]
+    fn dns_resolver_bounds_prunes_and_cancels_on_drop() {
+        use reqwest::dns::Resolve as _;
+        use std::str::FromStr as _;
+
+        runtime().block_on(async {
+            let resolver = Resolver::new(false);
+            let name = || reqwest::dns::Name::from_str("example.invalid").unwrap();
+
+            // Pre-saturate workers count so resolve() enqueues without spawning real OS lookups.
+            resolver.pool.queue.lock().unwrap().workers = MAX_DNS_WORKERS;
+
+            // Enqueue MAX_DNS_QUEUE live lookups.
+            let mut live: Vec<_> = (0..MAX_DNS_QUEUE).map(|_| resolver.resolve(name())).collect();
+            assert_eq!(resolver.pool.queue.lock().unwrap().jobs.len(), MAX_DNS_QUEUE);
+
+            // One more while all MAX_DNS_QUEUE receivers are alive fails immediately as queue full.
+            let err = resolver.resolve(name()).await.err().expect("queue full error");
+            assert!(err.to_string().contains("queue full"), "{err}");
+
+            // Dropping one pending future closes its receiver; next resolve prunes it and succeeds
+            // in enqueueing.
+            drop(live.pop());
+            let replacement = resolver.resolve(name());
+            assert_eq!(resolver.pool.queue.lock().unwrap().jobs.len(), MAX_DNS_QUEUE);
+
+            // Dropping the resolver marks closed and clears the queue so remaining futures fail
+            // immediately as stopped.
+            drop(resolver);
+            let err = replacement.await.err().expect("stopped error");
+            assert!(err.to_string().contains("stopped"), "{err}");
+            drop(live);
+        });
     }
 }
