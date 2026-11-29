@@ -648,3 +648,34 @@ async fn tcp_takes_callers_of_its_client_ca_alone() {
     assert!(call(None).await.is_err(), "a client with no certificate");
     daemon.shutdown().await;
 }
+
+/// `Server::shutdown` must still drain `cladefsd` even if the machined Unix socket file was
+/// already unlinked before shutdown; currently `std::fs::remove_file(socket)?` returns early
+/// with `NotFound` and skips `self.cladefs.stop(CLADEFS_DRAIN)`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15191: Server::shutdown skips draining cladefsd when Unix socket is already absent"]
+async fn shutdown_still_drains_cladefsd_when_socket_already_removed() {
+    let scratch = tempfile::tempdir().unwrap();
+    let kernel = scratch.path().join("kernel");
+    std::fs::write(&kernel, b"k").unwrap();
+    let mut daemon = Daemon::start(&[("kernel", &kernel)]).await;
+    let socket = daemon.socket.clone();
+    let cladefs_vm_socket = daemon._dir.path().join("state/vsock/cladefs");
+    assert!(
+        std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_ok(),
+        "embedded cladefsd VM-process socket should be listening before shutdown"
+    );
+
+    // Unlink machined's Unix socket before shutting down.
+    std::fs::remove_file(&socket).unwrap();
+
+    let res = daemon.server.take().unwrap().shutdown().await;
+    assert!(
+        std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_err(),
+        "embedded cladefsd VM-process socket stayed open — shutdown skipped draining cladefsd (res={res:?})"
+    );
+    assert!(
+        res.is_ok(),
+        "shutdown should tolerate an already-absent Unix socket instead of returning an error: {res:?}"
+    );
+}

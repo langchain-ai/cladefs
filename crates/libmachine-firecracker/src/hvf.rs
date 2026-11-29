@@ -908,3 +908,118 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
 /// What only a microVM restored from a memory cell has: its window's private pages, which are
 /// what its guest wrote, are what a diff snapshot holds.
 const MEMORY_CELL_ONLY: &str = "a cold-booted microVM's memory tracks no writes on macOS";
+
+#[cfg(test)]
+mod tests {
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    fn put_u32(buf: &mut Vec<u8>, v: u32) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_u64(buf: &mut Vec<u8>, v: u64) {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn put_snap_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+        put_u32(buf, b.len() as u32);
+        buf.extend_from_slice(b);
+    }
+
+    fn put_bincode_str(buf: &mut Vec<u8>, s: &str) {
+        put_u64(buf, s.len() as u64);
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    /// Encodes a minimal valid `virtio_extent::persist::State` v3 payload (fixint bincode).
+    fn encode_extent_state_v3(id: &str, tag: &str, path: &str, socket: &str) -> Vec<u8> {
+        let mut buf = Vec::new();
+        put_u32(&mut buf, 3); // FORMAT v3
+        put_bincode_str(&mut buf, id);
+        put_bincode_str(&mut buf, tag);
+        put_bincode_str(&mut buf, path);
+        put_u64(&mut buf, 1 << 20); // capacity
+        buf.push(0); // dax_window_size: None
+        buf.push(0); // dax_private_max_bytes: None
+        put_bincode_str(&mut buf, socket);
+        put_u32(&mut buf, 0); // CacheTypeV2::Writeback (variant 0) or Unsafe (1)
+        buf.push(0); // window_addr: None
+        put_u32(&mut buf, 0); // SnapshotTargetV3::Version
+        put_u64(&mut buf, 1); // tenant
+        put_u64(&mut buf, 1); // cell
+        put_u64(&mut buf, 1); // version
+        put_u64(&mut buf, 0); // mappings: []
+        buf.push(1); // frozen: true
+        buf
+    }
+
+    /// Writes a minimal valid v4 `lmsnap` file with two extent-store devices and `caller_data`.
+    fn write_two_device_snapshot(path: &Path, old_socket: &str) {
+        let mut state = Vec::new();
+        put_snap_bytes(&mut state, b"test-cpu"); // cpu_fingerprint
+        put_u32(&mut state, 1); // vcpus
+        put_u64(&mut state, 16 << 20); // mem_size
+        put_u32(&mut state, 0); // layout.regions: []
+        state.push(0); // balloon: false
+        put_u32(&mut state, 0); // disks: []
+        put_u32(&mut state, 2); // extent_stores: 2 devices
+        put_snap_bytes(&mut state, &encode_extent_state_v3("dev0", "root", "cell:1:1", old_socket));
+        put_snap_bytes(&mut state, &encode_extent_state_v3("dev1", "data", "cell:1:2", old_socket));
+        let kept =
+            serde_json::to_vec(&Kept { vsock: None, cladefsd_socket: Some(old_socket.to_owned()) })
+                .unwrap();
+        put_snap_bytes(&mut state, &kept);
+
+        let mut file = Vec::with_capacity(64 + state.len());
+        file.extend_from_slice(b"lmsnap\0\0");
+        put_u32(&mut file, libmachine::SNAPSHOT_FORMAT_VERSION);
+        put_u32(&mut file, 0);
+        put_u64(&mut file, state.len() as u64);
+        put_u64(&mut file, 0); // ram_offset = 0 (without RAM)
+        file.extend_from_slice(&Sha256::digest(&state));
+        file.extend_from_slice(&state);
+        std::fs::write(path, file).unwrap();
+    }
+
+    /// Restoring a snapshot that has more than one extent-store device onto a new `cladefsd_socket`
+    /// (passing that same new socket in every device's `cladefs_overrides`) must succeed past
+    /// override validation instead of falsely claiming "extent devices on two daemons" because
+    /// `kept.cladefsd_socket` still held the snapshot's old socket.
+    #[test]
+    #[ignore = "board 15190: Vmm::load rejects multi-device snapshot restore onto a new cladefsd_socket"]
+    fn load_allows_multi_device_socket_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let snap = dir.path().join("vm.snap");
+        write_two_device_snapshot(&snap, "/old/cladefsd.sock");
+
+        let new_sock = "/new/cladefsd.sock".to_owned();
+        let load = Load {
+            snapshot: snap,
+            memory: MemoryFrom::Backend(dir.path().join("missing-backend.sock")),
+            resume: false,
+            vsock: None,
+            overrides: vec![
+                Override {
+                    id: "dev0".into(),
+                    path_on_host: "cell:1:10".into(),
+                    cladefsd_socket: Some(new_sock.clone()),
+                },
+                Override {
+                    id: "dev1".into(),
+                    path_on_host: "cell:1:11".into(),
+                    cladefsd_socket: Some(new_sock),
+                },
+            ],
+        };
+        let err = match Vmm::load(load, &Interrupt(Arc::default())) {
+            Ok(_) => panic!("missing backend socket should fail after override validation"),
+            Err(Ending::Failed(why) | Ending::DaemonLost(why)) => why,
+        };
+        assert!(
+            !err.contains("two daemons"),
+            "override validation falsely rejected single new socket across 2 devices: {err}"
+        );
+    }
+}
