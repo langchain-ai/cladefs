@@ -2280,6 +2280,39 @@ fn snapshot_versions_restore_from_the_bucket() {
     assert_ne!(restored.cell(), version.cell);
 }
 
+/// Board 14767: a restore naming a version its cell never had is refused, and leaves nothing on the
+/// host: no cell at that version in the part cache's directory of them (`Cache::versions`), which a
+/// VM process naming one version after another would fill the disk with otherwise.
+#[test]
+#[ignore = "board 14767: a restore of a version never made leaves its cell at the version on disk"]
+fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let parts = dir.path().join("parts");
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
+    // environment yet.
+    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", &parts) };
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+
+    let client = CellClient::connect(&socket, dir.path().join("store"), 1 << 24).unwrap();
+    client.commit(Some(b"root")).unwrap();
+    let version = client.make_version().unwrap();
+    for (i, never) in [version.version + 1, u64::MAX].into_iter().enumerate() {
+        let from = cladefs_core::CellVersion { version: never, ..version };
+        let restoring = dir.path().join(format!("restored-{i}"));
+        let restored = CellClient::connect_forked(&socket, &restoring, from, 1 << 24);
+        assert_eq!(restored.err().and_then(|err| err.errno()), Some(Errno::ENOENT));
+    }
+    let left: Vec<_> = std::fs::read_dir(parts.join("cladefs-versions"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(left, Vec::<std::ffi::OsString>::new(), "cells at versions never made, left");
+    drop(client);
+}
+
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
 /// a snapshot of it does: its connection lets it go once its commits are durable.
 #[test]
