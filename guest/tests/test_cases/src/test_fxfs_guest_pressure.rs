@@ -54,11 +54,13 @@ mod guest {
 
     const MNT: &str = "/mnt/fxfs";
     /// The memory the guest keeps available, at most, while the writers write: a few files' worth,
-    /// so that their pages' writeback has to free some for the next.
-    const LEFT_MIB: u64 = 24;
+    /// so that their pages' writeback has to free some for the next. With 24 MiB, two writers'
+    /// 8 MiB files in flight outran reclaim, and the guest, its only process holding memory and
+    /// unkillable, panicked out of memory, its stream idle (run vsockstream12).
+    const LEFT_MIB: u64 = 64;
     /// Each writer's files, and each one's size.
-    const FILES: usize = 8;
-    const FILE_BYTES: usize = 8 << 20;
+    const FILES: usize = 16;
+    const FILE_BYTES: usize = 4 << 20;
 
     fn mount(source: &str, target: &str, fstype: &str) {
         fs::create_dir_all(target).unwrap();
