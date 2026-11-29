@@ -21,6 +21,8 @@ struct cladefs_device;
 #define CLADEFS_DEVICE_FREEZE (1 << 1)
 /* cladefs: a FREE may carry VIRTIO_EXTENT_FREE_MANY, more extents in its data. */
 #define CLADEFS_DEVICE_FREE_MANY (1 << 3)
+/* cladefs: the filesystem holds a grant before it writes, which RESERVE asks for (F_GRANT). */
+#define CLADEFS_DEVICE_GRANT (1 << 4)
 
 /* What the filesystem needs to know of a device. */
 struct cladefs_device_info {

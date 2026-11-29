@@ -438,6 +438,7 @@ fn on_stream(type_: u32) -> bool {
             | protocol::VIRTIO_EXTENT_T_COMMIT
             | protocol::VIRTIO_EXTENT_T_ROOT
             | protocol::VIRTIO_EXTENT_T_INFO
+            | protocol::VIRTIO_EXTENT_T_RESERVE
     )
 }
 
@@ -1430,5 +1431,10 @@ impl GuestBackend for Connection {
 
     async fn resized(&self, _: u64, _: bool) -> Result<(), Errno> {
         Err(Errno::EINVAL)
+    }
+
+    /// cladefs: the grant its guest's filesystem budgets against, its cell's (board 14982).
+    async fn grant(&self, ceiling: u64) -> Result<(), Errno> {
+        self.serving()?.grant(ceiling)
     }
 }

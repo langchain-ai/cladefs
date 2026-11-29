@@ -92,8 +92,9 @@ Settled in a design review on 2026-10-13:
 ### Version
 
 The configuration's first field, `version`, is the device's protocol version, `VIRTIO_EXTENT_VERSION`,
-5 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
-4 since its `stream_token`, hotbed review 210; 5 since pmem windows, boards 14666 and 14804). A change to any request, flag, feature,
+6 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
+4 since its `stream_token`, hotbed review 210; 5 since pmem windows, boards 14666 and 14804; 6 since
+grants, board 14982). A change to any request, flag, feature,
 configuration field or what it means makes a new one: cladefs migrates nothing (AGENTS.md), so a
 driver and a device of different versions refuse each other rather than serve with what both happen
 to know. The driver reads `version` first, as it
@@ -121,6 +122,7 @@ its probe on seeing so after `DRIVER_OK`.
 | 12 | `VIRTIO_EXTENT_F_STREAM` | The guest sends its data requests, `READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT` and `INFO`, over a vsock stream to the host's port `stream_port`, not on the queues (Stream transport, board 14663). |
 | 13 | `VIRTIO_EXTENT_F_PMEM_WINDOW` | The DAX window is a virtio-pmem device's memory, the `window_len` bytes at `window_start`, not shared memory region 0, and is otherwise as `DAX`'s; its `MAP`, `UNMAP` and `PRIVATE` go over the stream (The window, boards 14666 and 14804). Offered with `STREAM`, never with `DAX`. |
 | 14 | `VIRTIO_EXTENT_F_STREAM_WINDOW` | With `DAX` and `STREAM`: the shared memory window's `MAP`, `UNMAP` and `PRIVATE` go over the stream too; the daemon changes the window itself and the VMM's second stage follows, as for a change the queues asked. `PRIVATE` is a hint there: a page becomes private as the guest first writes it; `MAP_PREFAULT`'s pages the daemon faults in ahead, into the VMM's stage, and a `MAP` or `UNMAP` is answered once the VMM has made what took access away. Offered where the VMM's stage maps what the daemon's faults do: libmachine's (the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would go round (hotbed review 225). |
+| 15 | `VIRTIO_EXTENT_F_GRANT` | The guest holds a grant of the host's before it writes, which `RESERVE` asks for; the host refuses none of its writes within it for room (The grant, board 14982). Offered with `STREAM`. |
 | 29 | `VIRTIO_RING_F_EVENT_IDX` | The ring's notification suppression: the device offers it, so that a guest's requests queued while it takes them, and its completions while the driver takes them, cost no exit each. |
 | 32 | `VIRTIO_F_VERSION_1` | Required. |
 
@@ -328,6 +330,7 @@ struct virtio_extent_resp {
 | 10 | `FREEZE` | none; flag `FREEZE_FROZEN` (bit 0): frozen, else thawed | none |
 | 16 | `PRIVATE` | `le64 window_offset; le64 len;` | none |
 | 17 | `STATS` | `le64 asked;` (the `stats_asked` it answers) | device reads the guest's stats, text, the rest of the request's data (Stats) |
+| 18 | `RESERVE` | `le64 grant;` (the grant asked for, whole) | none (The grant) |
 
 Type 15 was writable DAX's `SEALED`, and `MAP`'s flag bit 0 its `MAP_WRITE`: retired, not reused.
 Types 11 to 14 were a live follower's `ADVANCE`, `LET_GO`, `PIN` and `UNPIN`, and `struct
@@ -360,6 +363,31 @@ within `max_extent`.
 write to it completes. That barrier seals it. Every
 write to an extent must therefore complete before the next barrier is submitted: Fxfs writes an
 extent's data, then commits the transaction that refers to it, so this holds.
+
+### `RESERVE` and the grant
+
+*Added 2026-11-29 (board 14982).* A host's disk is shared: when it fills, the host can't take a
+guest's writes, whatever room the cell's capacity leaves. Refusing them as they come refused the
+guest filesystem's own journal writes too, which a filesystem can't recover from (Fxfs ends its
+journal, and every write after fails `EIO`). With `VIRTIO_EXTENT_F_GRANT`, the host is asked for
+room ahead instead: a **grant**, the most bytes the cell may hold, as `INFO`'s `used` counts them.
+
+- **`RESERVE`** asks for a grant of `grant` bytes, whole, the ceiling, not an increment, so that one
+  sent again changes nothing more. `0` once the host holds room for it; `ENOSPC` if its disk, or its
+  tenant's limits, have none, the grant as it was. Fewer than it holds give room back; `0` none. Past
+  the cell's capacity, its capacity.
+- **Writes within the grant** (what the cell holds, writes in progress included, no more than it) are
+  never refused for room. A write past it is admitted as one without a grant is, and may be refused
+  `ENOSPC`.
+- **The guest** budgets every reservation of its filesystem against the grant as against its
+  capacity, and asks for more before a reservation finds too little, where it may wait, in chunks
+  past what it needs (cladefs's Fxfs: 64 MiB, or an eighth of what it holds): a `RESERVE` refused is
+  then its filesystem's own `ENOSPC`, at a reservation, where it refuses cleanly, and its journal's
+  writes, reserved ahead, always land. One `RESERVE` at a time, so that a smaller one never arrives
+  after a larger.
+- **The host** holds what the rest of the grant would take of its disk, filled with new extents, on
+  the cell's footprint, until writes take it or the grant goes; the grant goes when the cell closes,
+  not when a stream reconnects. A reopened cell holds none until its guest asks again.
 
 ### `READ`
 

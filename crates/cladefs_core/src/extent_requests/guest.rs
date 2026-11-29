@@ -95,6 +95,12 @@ impl<S: GuestBackend, N: GuestNotices> Dialect<S> for Guest<'_, N> {
                 cell.answer_stats(u64::from_le(args.asked), Some(text)).await?;
                 Ok(0)
             }
+            // cladefs: the grant its filesystem budgets against (board 14982).
+            VIRTIO_EXTENT_T_RESERVE => {
+                let args: ReserveArgs = reader.obj()?;
+                cell.grant(u64::from_le(args.grant)).await?;
+                Ok(0)
+            }
             VIRTIO_EXTENT_T_RESIZED => {
                 let args: ResizedArgs = reader.obj()?;
                 let capacity = u64::from_le(args.capacity);

@@ -645,12 +645,23 @@ pub fn max_extent_size_for_block_size(block_size: BlockSize) -> u64 {
     block_size.align_down(storage_device::MAX_EXTENT).max(block_size.get())
 }
 
+/// cladefs: what [`Allocator::make_room`] asks its host for past what is needed, at least: a grant
+/// asked for each reservation would be a round trip to the host each (board 14982).
+pub const GRANT_CHUNK: u64 = 64 << 20;
+
 pub struct Allocator {
     filesystem: Weak<FxFilesystem>,
     block_size: BlockSize,
     /// The device's capacity. cladefs: it changes while mounted, as the extent store is resized
     /// ([`Allocator::set_device_size`]).
     device_size: AtomicU64,
+    /// cladefs: what the device's host granted it to hold (doc-4's `F_GRANT`, board 14982), which
+    /// reservations and allocations keep within, as within its capacity: `u64::MAX` of a device
+    /// that grants nothing ([`Allocator::make_room`] raises it).
+    granted: AtomicU64,
+    /// cladefs: held while the host is asked for a grant: one ask at a time, so that one asked
+    /// later, for less, never arrives after one asked for more ([`Allocator::make_room`]).
+    granting: futures::lock::Mutex<()>,
     /// The cell whose extents the allocator mints. cladefs: it changes as the filesystem thaws in
     /// a VM restored from a snapshot, whose store is a fork of its own ([`Allocator::set_cell`]).
     cell: AtomicU64,
@@ -928,6 +939,8 @@ impl Allocator {
             filesystem: Arc::downgrade(&filesystem),
             block_size,
             device_size: AtomicU64::new(device_size),
+            granted: AtomicU64::new(if filesystem.device().grants() { 0 } else { u64::MAX }),
+            granting: futures::lock::Mutex::new(()),
             cell: AtomicU64::new(filesystem.device().cell()),
             object_id,
             max_extent_size_bytes,
@@ -1239,7 +1252,7 @@ impl Allocator {
         let inner = self.inner.lock();
         inner.extents.dead_bytes() > 0
             && inner.unavailable_bytes().saturating_add(system_bytes).saturating_add(len)
-                > self.device_size()
+                > self.budget()
     }
 
     fn is_system_store(&self, owner_object_id: u64) -> bool {
@@ -1375,13 +1388,16 @@ impl Allocator {
             len = r.amount();
             Left(r)
         } else {
+            // cladefs: room in the device's host's grant for an unreserved allocation, asked for
+            // here, where it may wait (board 14982).
+            self.make_room(len).await?;
             let system_bytes = self.system_bytes();
             let mut inner = self.inner.lock();
             assert!(inner.opened);
             // Do not exceed the device size.
             let device_used = inner.used_bytes() + system_bytes;
             // We must take care not to use up space that might be reserved.
-            let limit = self.device_size().saturating_sub(device_used);
+            let limit = self.budget().saturating_sub(device_used);
             len = self.block_size.align_down(std::cmp::min(len, limit));
             let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
             owner_entry.reserved_bytes += len;
@@ -1400,10 +1416,12 @@ impl Allocator {
                 let system_bytes = self.system_bytes();
                 let inner = self.inner.lock();
                 bail!(anyhow!(FxfsError::NoSpace).context(format!(
-                    "Failed to allocate {} bytes for owner {} (device_used: {}, device_size: {})",
+                    "Failed to allocate {} bytes for owner {} (device_used: {}, budget: {}, \
+                     device_size: {})",
                     requested_len,
                     owner_object_id,
                     inner.used_bytes() + system_bytes,
+                    self.budget(),
                     self.device_size()
                 )));
             }
@@ -1691,6 +1709,9 @@ impl Allocator {
                 None => Ok(()),
             };
             let freed = this.free_dead(&*device, flush_log_offset, recorded).await;
+            if freed.is_ok() {
+                this.give_back(&*device).await;
+            }
             before.and(freed)
         }));
     }
@@ -1755,7 +1776,7 @@ impl Allocator {
             let system_bytes = self.system_bytes();
             let mut inner = self.inner.lock();
 
-            let device_free = self.device_size().saturating_sub(inner.used_bytes() + system_bytes);
+            let device_free = self.budget().saturating_sub(inner.used_bytes() + system_bytes);
             if device_free < amount {
                 return None;
             }
@@ -1775,7 +1796,7 @@ impl Allocator {
             let system_bytes = self.system_bytes();
             let mut inner = self.inner.lock();
 
-            let device_free = self.device_size().saturating_sub(inner.used_bytes() + system_bytes);
+            let device_free = self.budget().saturating_sub(inner.used_bytes() + system_bytes);
             let amount = amount(device_free);
 
             inner.add_reservation(owner_object_id, amount);
@@ -1807,6 +1828,98 @@ impl Allocator {
         self.device_size.load(Ordering::Acquire)
     }
 
+    /// cladefs: what reservations and allocations keep within: the device's capacity, and its
+    /// host's grant (board 14982).
+    pub(crate) fn budget(&self) -> u64 {
+        self.device_size().min(self.granted.load(Ordering::Acquire))
+    }
+
+    /// cladefs: what the device's host granted it to hold, `u64::MAX` of one that grants nothing
+    /// (board 14982).
+    pub fn granted(&self) -> u64 {
+        self.granted.load(Ordering::Acquire)
+    }
+
+    /// cladefs: has the device's host grant room for `amount` bytes more reserved, asking it for
+    /// more, `amount` and a chunk past what is held ([`GRANT_CHUNK`], or an eighth of it), or, if
+    /// it has no room for that, for `amount` alone (doc-4's `RESERVE`, board 14982). Asked here,
+    /// before a reservation, where waiting for the host is allowed, rather than in the
+    /// reservation, which must not wait: a reservation within the grant is then never refused for
+    /// the host's room, and its writes, the journal's among them, never refused by the host. If
+    /// the host has no room even for `amount`, the reservation that follows finds none, `NoSpace`,
+    /// where the filesystem refuses cleanly. Nothing of a device that grants nothing.
+    pub async fn make_room(&self, amount: u64) -> Result<(), Error> {
+        let Some(filesystem) = self.filesystem.upgrade() else { return Ok(()) };
+        let device = filesystem.device();
+        if !device.grants() {
+            return Ok(());
+        }
+        let _granting = self.granting.lock().await;
+        let system_bytes = self.system_bytes();
+        let needed = {
+            let inner = self.inner.lock();
+            inner
+                .used_bytes()
+                .saturating_add(system_bytes)
+                .saturating_add(amount)
+                .max(inner.unavailable_bytes().saturating_add(system_bytes))
+        };
+        let size = self.device_size();
+        let target = needed.min(size);
+        if target <= self.granted() {
+            return Ok(());
+        }
+        let chunk = GRANT_CHUNK.max(target / 8);
+        let roomy = target.saturating_add(chunk).min(size);
+        let asks = if roomy > target { [Some(roomy), Some(target)] } else { [Some(target), None] };
+        for ask in asks.into_iter().flatten() {
+            match device.grant(ask).await {
+                Ok(()) => {
+                    self.granted.store(ask, Ordering::Release);
+                    return Ok(());
+                }
+                Err(error) if error.is::<storage_device::NoRoom>() => continue,
+                Err(error) => return Err(error.context("asking the host for a grant")),
+            }
+        }
+        Ok(())
+    }
+
+    /// cladefs: lowers the host's grant once free space within it has grown past two chunks
+    /// (doc-4's `RESERVE`, board 14982), so a guest that deleted a large working set returns its
+    /// standing pledge on the host's disk without ping-ponging. Lowers `self.granted` under
+    /// `self.inner` before sending `RESERVE` so no concurrent reservation can spend past the
+    /// lowered ceiling while the RPC is in flight.
+    async fn give_back(&self, device: &dyn storage_device::Device) {
+        if !device.grants() {
+            return;
+        }
+        let _granting = self.granting.lock().await;
+        let system_bytes = self.system_bytes();
+        let target = {
+            let inner = self.inner.lock();
+            let current = self.granted();
+            if current == u64::MAX {
+                return;
+            }
+            let held =
+                inner.used_bytes().max(inner.unavailable_bytes()).saturating_add(system_bytes);
+            let chunk = GRANT_CHUNK.max(held / 8);
+            if current <= held.saturating_add(chunk.saturating_mul(2)) {
+                return;
+            }
+            let target = held.saturating_add(chunk).min(self.device_size());
+            if target >= current {
+                return;
+            }
+            self.granted.store(target, Ordering::Release);
+            target
+        };
+        if let Err(error) = device.grant(target).await {
+            warn!(error:?; "cladefs: giving back grant to {target} bytes failed");
+        }
+    }
+
     /// The cell whose extents the allocator mints.
     fn cell(&self) -> u64 {
         self.cell.load(Ordering::Acquire)
@@ -1814,9 +1927,13 @@ impl Allocator {
 
     /// cladefs: the allocator mints extents of `cell` from now on: the device's, as the filesystem
     /// thaws in a VM restored from a snapshot, whose store is a fork of its own, and nothing is
-    /// open. Extents staged before, sealed, are not staged in again.
+    /// open. Extents staged before, sealed, are not staged in again. A restored cell holds no grant
+    /// until asked again (board 14982).
     pub fn set_cell(&self, cell: u64) {
         self.cell.store(cell, Ordering::Release);
+        if self.filesystem.upgrade().is_some_and(|fs| fs.device().grants()) {
+            self.granted.store(0, Ordering::Release);
+        }
     }
 
     /// cladefs: the device's capacity is `size` bytes from now on, as the extent store is resized

@@ -95,6 +95,12 @@ impl DirtyReservation {
 
     /// Reserves room for `bytes` more of the file `ino`'s data, which are dirtied, and its spare,
     /// as much of it as isn't: NoSpace if the filesystem hasn't room for them.
+    /// cladefs: has the device's host grant room for `bytes` more dirty data, its spare too, asked
+    /// for before they are reserved, where it may wait (board 14982).
+    pub async fn make_room(&self, bytes: u64) -> Result<(), Error> {
+        self.allocator.make_room(self.cost(bytes) + SPARE).await
+    }
+
     pub fn reserve(&self, ino: u64, bytes: u64) -> Result<(), Error> {
         let mut inner = self.inner.lock();
         let file = inner.files.entry(ino).or_default();

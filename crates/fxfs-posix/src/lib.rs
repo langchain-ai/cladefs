@@ -992,6 +992,12 @@ impl<P: Platform> Fxfs<P> {
         self.file(ino).await?.write_many_with_attrs(&[(offset, data)], attrs).await
     }
 
+    /// cladefs: has the device's host grant room for `bytes` more dirty data, asked for before
+    /// [`Self::reserve_dirty`] reserves it, which mustn't wait (board 14982).
+    pub async fn make_room_dirty(&self, bytes: u64) -> Result<(), Error> {
+        self.dirty.make_room(bytes).await
+    }
+
     /// cladefs: reserves room for `bytes` more of the file `ino`'s data, whole pages, which the page
     /// cache dirties: NoSpace if the filesystem hasn't it (TASK-80).
     pub fn reserve_dirty(&self, ino: u64, bytes: u64) -> Result<(), Error> {

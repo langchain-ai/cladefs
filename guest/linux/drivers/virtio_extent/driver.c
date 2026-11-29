@@ -339,6 +339,12 @@ bool virtio_extent_free_many(struct virtio_extent *vext)
 }
 EXPORT_SYMBOL_GPL(virtio_extent_free_many);
 
+bool virtio_extent_grant(struct virtio_extent *vext)
+{
+	return virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_GRANT);
+}
+EXPORT_SYMBOL_GPL(virtio_extent_grant);
+
 bool virtio_extent_map_many(struct virtio_extent *vext)
 {
 	return virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_MAP_MANY);
@@ -462,6 +468,13 @@ static u32 vext_args_stats(struct vext_request *req, u32 data_len, u32 root_len)
 	return sizeof(req->args.stats);
 }
 
+/* cladefs: a RESERVE asks for the grant its offset says, whole (board 14982). */
+static u32 vext_args_reserve(struct vext_request *req, u32 data_len, u32 root_len)
+{
+	req->args.reserve = (struct virtio_extent_reserve) { .grant = cpu_to_le64(req->offset) };
+	return sizeof(req->args.reserve);
+}
+
 /* Which way a request's data goes: to the device, which reads it, or from it, which writes it. */
 enum vext_way { VEXT_NO_DATA, VEXT_OUT, VEXT_IN };
 
@@ -495,6 +508,8 @@ static const struct vext_type {
 	[VIRTIO_EXTENT_T_PRIVATE] = { "private", vext_args_private },
 	/* cladefs: the guest's stats, its text (TASK-111.4). */
 	[VIRTIO_EXTENT_T_STATS] = { "stats", vext_args_stats, VEXT_OUT },
+	/* cladefs: the grant its filesystem budgets against (board 14982). */
+	[VIRTIO_EXTENT_T_RESERVE] = { "reserve", vext_args_reserve },
 };
 
 /* cladefs: a request taken, in flight until vext_busy_end (`busy_ns`). */
@@ -561,6 +576,7 @@ static bool vext_on_stream(struct virtio_extent *vext, const struct vext_request
 	case VIRTIO_EXTENT_T_COMMIT:
 	case VIRTIO_EXTENT_T_ROOT:
 	case VIRTIO_EXTENT_T_INFO:
+	case VIRTIO_EXTENT_T_RESERVE:
 		return true;
 	case VIRTIO_EXTENT_T_MAP:
 	case VIRTIO_EXTENT_T_UNMAP:
@@ -2469,6 +2485,7 @@ static const unsigned int vext_features[] = {
 	VIRTIO_EXTENT_F_MAP_PREFAULT,
 	VIRTIO_EXTENT_F_STATS,
 	VIRTIO_EXTENT_F_STREAM,
+	VIRTIO_EXTENT_F_GRANT,
 };
 
 static struct virtio_driver vext_driver = {

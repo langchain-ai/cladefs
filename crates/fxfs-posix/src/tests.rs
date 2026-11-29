@@ -1226,3 +1226,115 @@ async fn close_must_stop_delayed_unlink_workers_before_dropping_fxfs() {
          still alive holding dangling *const Fxfs pointers (missing stop_delayed())"
     );
 }
+/// cladefs board 14982: a filesystem whose device's host has less room than its capacity, as a
+/// host disk filling up does, is refused room by its host, never a write: a write past the room is
+/// refused NoSpace, cleanly, at its reservation; the filesystem goes on, its journal's syncs too;
+/// and once the host has room again, it writes again. Its fake device refuses any write past what
+/// its host granted, as a full host refuses one, which would end the journal for good, every write
+/// after EIO: none comes.
+#[fuchsia_async::run_singlethreaded(test)]
+async fn a_host_short_of_room_refuses_grants_and_no_write() {
+    use std::sync::atomic::Ordering;
+    use storage_device::fake_device::Grants;
+    const MIB: u64 = 1 << 20;
+    // Formatted where nothing grants: the host makes a cell's filesystem.
+    let grants = Arc::new(Grants::default());
+    grants.room.store(u64::MAX, Ordering::Release);
+    grants.granted.store(u64::MAX, Ordering::Release);
+    let device = DeviceHolder::new(FakeDevice::new(32768, 4096).with_grants(grants.clone()));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    drop(root);
+    filesystem.close().await.expect("closing");
+    let device = filesystem.take_device().await;
+    device.reopen(false);
+
+    // Opened again, its host holds no grant, and has room for 40 of its 128 MiB.
+    grants.granted.store(0, Ordering::Release);
+    grants.room.store(40 * MIB, Ordering::Release);
+    let filesystem = FxFilesystem::open(device).await.expect("opening");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.volume("test").await.unwrap();
+    let dir = volume.root_directory_object_id();
+    let fs = Fxfs::new((*filesystem).clone(), volume, false, Tested);
+    let ino = fs.new_file(dir, b"filler").await;
+    let mut at = 0;
+    let refused = loop {
+        match fs.write(ino, at, &vec![0x5a; MIB as usize]).await {
+            Ok(()) => at += MIB,
+            Err(error) => break error,
+        }
+    };
+    assert!(FxfsError::NoSpace.matches(&refused), "{at} written, then {refused:#}");
+    assert!(at > 0 && at < 40 * MIB, "{at} bytes written");
+    assert!(grants.granted.load(Ordering::Acquire) <= 40 * MIB);
+    // Page-cache dirty reservation is refused NoSpace too, cleanly.
+    fs.make_room_dirty(MIB).await.expect("make_room_dirty while full");
+    let dirty_refused = fs.reserve_dirty(ino, MIB).expect_err("dirty reserve past grant");
+    assert!(FxfsError::NoSpace.matches(&dirty_refused), "{dirty_refused:#}");
+    // Its journal goes on.
+    fs.fsync().await.expect("syncing, the host full");
+    // Unlinking while the host is still full frees room once synced, letting new writes land.
+    fs.unlink(dir, b"filler", ino).await.expect("unlinking while full");
+    fs.evict(ino, true);
+    fs.sync().await.expect("syncing after unlink while full");
+    let ino = fs.new_file(dir, b"filler2").await;
+    fs.write(ino, 0, &vec![0x3c; 4 * MIB as usize])
+        .await
+        .expect("rewriting into freed room while full");
+    fs.fsync().await.expect("syncing after unlink+rewrite while full");
+    // And the host with room again, it writes past the old 40 MiB ceiling.
+    grants.room.store(u64::MAX, Ordering::Release);
+    let more = vec![0x5a; (4 * MIB) as usize];
+    for i in 0..10u64 {
+        fs.write(ino, (4 + i * 4) * MIB, &more).await.expect("writing past old limit, room again");
+    }
+    assert!(grants.granted.load(Ordering::Acquire) > 40 * MIB);
+    fs.fsync().await.expect("syncing, room again");
+    fs.stop_delayed().await.unwrap();
+}
+
+/// cladefs board 14982: after a guest deletes a large working set and flushes, `Allocator::give_back`
+/// lowers its host grant back toward held + chunk once spare exceeds two chunks, returning the
+/// standing disk pledge to the host.
+#[fuchsia_async::run_singlethreaded(test)]
+async fn a_grant_gives_room_back_after_freeing() {
+    use std::sync::atomic::Ordering;
+    use storage_device::fake_device::Grants;
+    const MIB: u64 = 1 << 20;
+    let grants = Arc::new(Grants::default());
+    grants.room.store(u64::MAX, Ordering::Release);
+    grants.granted.store(u64::MAX, Ordering::Release);
+    let device = DeviceHolder::new(FakeDevice::new(65536, 4096).with_grants(grants.clone()));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    drop(root);
+    filesystem.close().await.expect("closing");
+    let device = filesystem.take_device().await;
+    device.reopen(false);
+
+    grants.granted.store(0, Ordering::Release);
+    let filesystem = FxFilesystem::open(device).await.expect("opening");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.volume("test").await.unwrap();
+    let dir = volume.root_directory_object_id();
+    let fs = Fxfs::new((*filesystem).clone(), volume, false, Tested);
+    let ino = fs.new_file(dir, b"big").await;
+    let chunk = vec![0x77; (8 * MIB) as usize];
+    for i in 0..20u64 {
+        fs.write(ino, i * 8 * MIB, &chunk).await.expect("writing");
+    }
+    fs.fsync().await.expect("fsyncing big file");
+    let peak = grants.granted.load(Ordering::Acquire);
+    assert!(peak >= 160 * MIB, "peak grant {peak}");
+
+    fs.unlink(dir, b"big", ino).await.expect("unlinking big");
+    fs.evict(ino, true);
+    fs.sync().await.expect("syncing after unlink");
+    filesystem.allocator().freed().await.expect("waiting for background frees and give-back");
+    let after = grants.granted.load(Ordering::Acquire);
+    assert!(after < 128 * MIB && after < peak, "grant did not shrink: peak={peak}, after={after}");
+    fs.stop_delayed().await.unwrap();
+}

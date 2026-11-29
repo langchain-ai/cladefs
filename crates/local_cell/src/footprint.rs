@@ -273,8 +273,9 @@ impl Footprint {
     }
 
     /// Admits `bytes` more held for a grant, as [`Footprint::admit`] does a write (board 14982).
+    /// Zero adds nothing and is never refused, so lowering a grant while full still returns room.
     pub(crate) fn admit_held(self: &Arc<Self>, bytes: u64) -> Result<Pledge, DiskFull> {
-        self.admit_bytes(bytes)
+        if bytes == 0 { Ok(Pledge::new(self.clone(), 0)) } else { self.admit_bytes(bytes) }
     }
 
     /// Admits the making of a cell, as [`Footprint::admit`] does a write: what its files take

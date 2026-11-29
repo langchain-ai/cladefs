@@ -19,15 +19,15 @@
  * they mean makes a new one. The driver refuses a device of another at probe, naming both, as
  * cladefs's rule has every format refuse another, rather than serve it with what both happen to
  * know. The features say what the device is configured as, not what it can do: the driver takes
- * every one the device offers, and the device refuses its activation otherwise. Firecracker's
- * device's is VIRTIO_EXTENT_VERSION in vendor/firecracker's virtio/extent/mod.rs.
+ * every one the device offers, and the device refuses its activation otherwise. The device's is
+ * VIRTIO_EXTENT_VERSION in cladefs's crates/cladefs_core/src/extent_requests/protocol.rs.
  */
 /*
  * cladefs: 3 added F_STREAM and the configuration's stream_port (board 14663); 4 its stream_token
  * (hotbed review 210); 5 F_PMEM_WINDOW and the configuration's window_start and window_len (boards
- * 14666, 14804), and F_STREAM_WINDOW.
+ * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982).
  */
-#define VIRTIO_EXTENT_VERSION 5
+#define VIRTIO_EXTENT_VERSION 6
 
 /* cladefs: the bytes of the configuration's stream_token. */
 #define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
@@ -95,6 +95,13 @@
  * second stage following; PRIVATE is a hint there (libmachine's Mac port, 2026-11-29).
  */
 #define VIRTIO_EXTENT_F_STREAM_WINDOW 14
+/*
+ * cladefs: the guest holds a grant of the host's before it writes: the most bytes its cell may
+ * hold, as INFO's used counts them, which its filesystem budgets against and raises, or lowers,
+ * with RESERVE; the host refuses none of its writes within it for room. Offered with F_STREAM,
+ * which RESERVE goes on (board 14982).
+ */
+#define VIRTIO_EXTENT_F_GRANT 15
 
 #define VIRTIO_EXTENT_T_READ 1
 #define VIRTIO_EXTENT_T_WRITE 2
@@ -118,8 +125,14 @@
  * name and a value: the answer to the ask its arguments name (stats_asked), and those before it.
  */
 #define VIRTIO_EXTENT_T_STATS 17
+/*
+ * F_GRANT: the grant the guest asks for, its arguments' ceiling, whole, so that one sent again
+ * changes nothing more: 0 once the host holds room for it; ENOSPC if it has none, the grant as it
+ * was; fewer than it holds give room back, and 0 none (board 14982).
+ */
+#define VIRTIO_EXTENT_T_RESERVE 18
 /* The last request type. */
-#define VIRTIO_EXTENT_T_LAST VIRTIO_EXTENT_T_STATS
+#define VIRTIO_EXTENT_T_LAST VIRTIO_EXTENT_T_RESERVE
 
 /* F_STATS: the most bytes of the guest's stats a STATS carries. */
 #define VIRTIO_EXTENT_MAX_STATS (64 << 10)
@@ -277,6 +290,11 @@ struct virtio_extent_stats {
 	__le64 asked;
 };
 
+/* cladefs: RESERVE's arguments: the grant asked for, whole (board 14982). */
+struct virtio_extent_reserve {
+	__le64 grant;
+};
+
 struct virtio_extent_info {
 	__le64 capacity;
 	__le64 used;
@@ -375,6 +393,7 @@ struct vext_request {
 		struct virtio_extent_commit commit;
 		struct virtio_extent_resized resized;
 		struct virtio_extent_stats stats;
+		struct virtio_extent_reserve reserve;
 	} args;
 	struct virtio_extent_resp resp;
 	struct sg_table data_sgt;
@@ -421,6 +440,8 @@ bool virtio_extent_write_commit(struct virtio_extent *vext);
 bool virtio_extent_freeze(struct virtio_extent *vext);
 /* Whether a FREE may carry FREE_MANY (F_FREE_MANY). */
 bool virtio_extent_free_many(struct virtio_extent *vext);
+/* cladefs: whether the guest holds a grant before it writes, which RESERVE asks for (F_GRANT). */
+bool virtio_extent_grant(struct virtio_extent *vext);
 /* Whether a MAP may carry MAP_MANY (F_MAP_MANY). */
 bool virtio_extent_map_many(struct virtio_extent *vext);
 /* Whether a MAP, and each of its further maps, may carry MAP_PREFAULT (F_MAP_PREFAULT). */

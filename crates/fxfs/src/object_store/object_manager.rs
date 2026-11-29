@@ -413,6 +413,7 @@ impl ObjectManager {
 
         // This can fail if a filesystem is created and truncated to a size
         // that doesn't leave enough free space for metadata reservations.
+        self.make_room_for_metadata().await?;
         self.init_metadata_reservation()
             .context("Insufficient free space for metadata reservation.")?;
 
@@ -595,6 +596,8 @@ impl ObjectManager {
             self.open_store(&root_store, object_id).await?;
             let more = self.required_reservation() - required;
             if more > 0 && !read_only {
+                // cladefs: room in the device's host's grant for it, asked first (board 14982).
+                filesystem.allocator().make_room(more).await?;
                 let Some(reservation) = filesystem.allocator().reserve(None, more) else {
                     self.forget_store(object_id);
                     bail!(FxfsError::NoSpace);
@@ -1010,6 +1013,21 @@ impl ObjectManager {
         self.inner.read().journaling_object(object_id)
     }
 
+    /// cladefs: has the device's host grant room for the metadata reservation
+    /// [`Self::init_metadata_reservation`] makes, asked for first, where it may wait (board 14982).
+    pub async fn make_room_for_metadata(&self) -> Result<(), Error> {
+        if self.root_parent_store().filesystem().options().read_only {
+            return Ok(());
+        }
+        let journal_bytes = self.root_parent_store().filesystem().journal().journal_bytes();
+        let wanted = {
+            let mut inner = self.inner.write();
+            inner.journal_held = journal_bytes;
+            inner.required_reservation().saturating_sub(inner.borrowed_metadata_space)
+        };
+        self.allocator().make_room(wanted).await
+    }
+
     pub fn init_metadata_reservation(&self) -> Result<(), Error> {
         if self.root_parent_store().filesystem().options().read_only {
             // We don't need metadata reservations in read-only mode.
@@ -1037,7 +1055,7 @@ impl ObjectManager {
         let reservation = match allocator.clone().reserve(None, wanted) {
             Some(reservation) => reservation,
             None => {
-                let free = (Saturating(allocator.get_disk_bytes()) - allocator.get_used_bytes()).0;
+                let free = (Saturating(allocator.budget()) - allocator.get_used_bytes()).0;
                 let room = inner.reserved_space.saturating_sub(inner.journal_held);
                 let charges = room + inner.flush_charges();
                 let borrowed = wanted.saturating_sub(free);

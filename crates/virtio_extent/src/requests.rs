@@ -272,6 +272,7 @@ mod tests {
         private: Vec<(u64, u64)>,
         stats: Vec<(u64, String)>,
         resized: Vec<(u64, bool)>,
+        granted: Vec<u64>,
         /// cladefs TASK-470: the ranges it was asked of that doc-4 calls out of range, which no
         /// device passes on: what asked, its offset and its length.
         out_of_range: Vec<(&'static str, u64, u64)>,
@@ -507,6 +508,11 @@ mod tests {
 
         async fn resized(&self, capacity: u64, took: bool) -> Result<(), Errno> {
             self.state().resized.push((capacity, took));
+            Ok(())
+        }
+
+        async fn grant(&self, ceiling: u64) -> Result<(), Errno> {
+            self.state().granted.push(ceiling);
             Ok(())
         }
     }
@@ -888,6 +894,13 @@ mod tests {
         let long = bytes(VIRTIO_EXTENT_T_STATS, 0, asked, &vec![b'\n'; MAX_STATS + 1]);
         assert_eq!(serve(&long).1, errno(Errno::EINVAL));
         assert_eq!(cell.state().stats, vec![(3, "seals 1\n".to_owned())]);
+
+        // cladefs board 14982: the grant asked, whole, passed on; a flag, which RESERVE takes
+        // none of, refused before it is.
+        let grant = Some(ReserveArgs { grant: (3u64 << 20).to_le() });
+        assert_eq!(serve(&bytes(VIRTIO_EXTENT_T_RESERVE, 0, grant, &[])), (vec![], 0));
+        assert_eq!(serve(&bytes(VIRTIO_EXTENT_T_RESERVE, 1, grant, &[])).1, errno(Errno::EINVAL));
+        assert_eq!(cell.state().granted, vec![3 << 20]);
 
         let range = UnmapArgs { window_offset: 4096u64.to_le(), len: 8192u64.to_le() };
         assert_eq!(serve(&bytes(VIRTIO_EXTENT_T_UNMAP, 0, Some(range), &[])), (vec![], 0));

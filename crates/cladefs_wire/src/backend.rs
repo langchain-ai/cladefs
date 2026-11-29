@@ -101,4 +101,10 @@ impl GuestBackend for CellClient {
     fn resized(&self, capacity: u64, took: bool) -> impl Future<Output = Result<(), Errno>> + Send {
         self.resized_async(capacity, took)
     }
+
+    /// cladefs: `RESERVE` goes on the guest's stream alone, which the daemon serves itself
+    /// (`VIRTIO_EXTENT_F_GRANT` is offered with `F_STREAM`, board 14982): none on the queues.
+    fn grant(&self, _: u64) -> impl Future<Output = Result<(), Errno>> + Send {
+        std::future::ready(Err(Errno::EINVAL))
+    }
 }

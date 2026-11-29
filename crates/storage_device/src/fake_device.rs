@@ -607,6 +607,17 @@ pub struct FakeDevice {
     atomic_commits: bool,
     /// cladefs: number of `WriteFlags::PRE_BARRIER` writes issued to this device (board 7537).
     pre_barriers: Arc<AtomicU64>,
+    /// cladefs: its host's grants, if it holds one before it writes (`FakeDevice::with_grants`).
+    grants: Option<Arc<Grants>>,
+}
+
+/// cladefs: a fake host's grants (doc-4's `F_GRANT`, board 14982): the most it grants, which its
+/// test changes, as a host disk fills and empties; and what it granted last. A write past what it
+/// granted is refused ([`crate::NoRoom`]), as a full host refuses one.
+#[derive(Debug, Default)]
+pub struct Grants {
+    pub room: AtomicU64,
+    pub granted: AtomicU64,
 }
 
 /// The most bytes of buffers alive at once.
@@ -644,7 +655,14 @@ impl FakeDevice {
             known_open: OpenExtents::default(),
             atomic_commits: false,
             pre_barriers: Arc::default(),
+            grants: None,
         }
+    }
+
+    /// cladefs: holds a grant of `grants`' host before it writes (board 14982).
+    pub fn with_grants(mut self, grants: Arc<Grants>) -> Self {
+        self.grants = Some(grants);
+        self
     }
 
     /// cladefs: enables atomic-commit mode (board 7537): `Device::atomic_commits()` returns
@@ -989,6 +1007,14 @@ impl Device for FakeDevice {
             self.capacity,
             grows
         );
+        // cladefs: past its grant, refused, as a full host refuses it (board 14982).
+        if let Some(grants) = &self.grants {
+            let granted = grants.granted.load(Ordering::Acquire);
+            if inner.stored + grows > granted {
+                return Err(anyhow::Error::new(crate::NoRoom(inner.stored + grows))
+                    .context(format!("past its grant of {granted} bytes")));
+            }
+        }
         inner.stored += grows;
         inner.next_sequence = inner.next_sequence.max(extent.sequence + 1);
         inner.open.insert(extent);
@@ -1102,6 +1128,20 @@ impl Device for FakeDevice {
 
     fn is_read_only(&self) -> bool {
         self.read_only.load(Ordering::Relaxed)
+    }
+
+    fn grants(&self) -> bool {
+        self.grants.is_some()
+    }
+
+    async fn grant(&self, ceiling: u64) -> Result<(), Error> {
+        let Some(grants) = &self.grants else { return Ok(()) };
+        let current = grants.granted.load(Ordering::Acquire);
+        if ceiling > current && ceiling > grants.room.load(Ordering::Acquire) {
+            return Err(crate::NoRoom(ceiling).into());
+        }
+        grants.granted.store(ceiling, Ordering::Release);
+        Ok(())
     }
 
     fn atomic_commits(&self) -> bool {

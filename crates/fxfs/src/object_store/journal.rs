@@ -1254,6 +1254,7 @@ impl Journal {
 
         let allocator = Arc::new(Allocator::new(filesystem.clone(), INIT_ALLOCATOR_OBJECT_ID));
         self.objects.set_allocator(allocator.clone());
+        self.objects.make_room_for_metadata().await?;
         self.objects.init_metadata_reservation()?;
 
         let root_store;

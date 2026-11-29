@@ -943,7 +943,7 @@ impl<'a> Transaction<'a> {
         self.fs.lock_manager().downgrade_locks(&self.txn_locks);
         // cladefs: what it goes on to commit is a transaction of its own, which its metadata
         // reservation must pay for as a new one's would (TASK-58).
-        self.fs.clone().renew_metadata_reservation(self)
+        self.fs.clone().renew_metadata_reservation(self).await
     }
 
     /// Prepares to commit by upgrading transaction locks to write locks and waiting for active

@@ -34,7 +34,7 @@ use std::sync::{Arc, OnceLock};
 pub mod buffer;
 mod extent;
 
-pub use extent::{ExtentId, ExtentRange, NoExtent, OpenExtents, OtherCell, SealedExtent};
+pub use extent::{ExtentId, ExtentRange, NoExtent, NoRoom, OpenExtents, OtherCell, SealedExtent};
 #[cfg(any(test, feature = "fake-device"))]
 pub mod fake_device;
 
@@ -201,6 +201,20 @@ pub trait Device: Send + Sync {
     /// (safe for devices whose crash model can reorder writes between barriers).
     fn atomic_commits(&self) -> bool {
         false
+    }
+
+    /// cladefs: whether the filesystem holds a grant of its host's before it writes (doc-4's
+    /// `F_GRANT`, board 14982): the most bytes it may hold, which its allocator budgets against
+    /// and raises with [`Device::grant`]; the host refuses none of its writes within it for room.
+    /// Defaults to `false`: a device whose capacity is all the room it has.
+    fn grants(&self) -> bool {
+        false
+    }
+
+    /// cladefs: asks the host for a grant of `ceiling` bytes, whole (doc-4's `RESERVE`): [`NoRoom`]
+    /// if it has no room for it, the grant as it was. A device that grants nothing grants all.
+    async fn grant(&self, _ceiling: u64) -> Result<(), Error> {
+        Ok(())
     }
 
     /// cladefs: the IDs of the extents the device holds, in order. (Only implemented for testing

@@ -700,6 +700,9 @@ impl FxFilesystem {
     /// when thawing in a VM restored from a snapshot onto a forked cell (board 6923). No-op if the
     /// cell has not changed. Nothing may commit or compact meanwhile.
     pub async fn rotate_journal_span(&self) -> Result<(), Error> {
+        // cladefs: a thawed fork holds no grant yet (`Allocator::set_cell` reset it); establish
+        // one before rotating the journal span writes to the cell (board 14982).
+        self.allocator().make_room(0).await?;
         crate::boxed(|| self.journal.rotate_journal_span()).await
     }
 
@@ -826,6 +829,9 @@ impl FxFilesystem {
         if !options.skip_journal_checks {
             self.wait_for_journal_space().await?;
         }
+        // cladefs: room in the device's host's grant for what it reserves, asked for here, where it
+        // may wait (board 14982).
+        self.allocator().make_room(TRANSACTION_METADATA_MAX_AMOUNT).await?;
 
         // We support three options for metadata space reservation:
         //
@@ -891,7 +897,7 @@ impl FxFilesystem {
     /// a file of many extents, which trims them in a transaction continued many times, ran the
     /// reservation dry and panicked ("Insufficient reservation space", TASK-58). NoSpace if the
     /// allocator, or the transaction's own reservation, has no room for it.
-    pub(crate) fn renew_metadata_reservation(
+    pub(crate) async fn renew_metadata_reservation(
         &self,
         transaction: &mut Transaction<'_>,
     ) -> Result<(), Error> {
@@ -900,6 +906,8 @@ impl FxFilesystem {
             MetadataReservation::Reservation(reservation) => {
                 let used = TRANSACTION_METADATA_MAX_AMOUNT.saturating_sub(reservation.amount());
                 if used > 0 {
+                    // cladefs: room in the device's host's grant first (board 14982).
+                    self.allocator().make_room(used).await?;
                     let renewed = self.allocator().reserve(None, used).ok_or(FxfsError::NoSpace)?;
                     renewed.move_to(reservation, used);
                 }
@@ -907,8 +915,11 @@ impl FxFilesystem {
             // It borrows what its reservation doesn't pay for: renewed if the allocator has room.
             MetadataReservation::Borrowing(reservation) => {
                 let used = TRANSACTION_METADATA_MAX_AMOUNT.saturating_sub(reservation.amount());
-                if let Some(renewed) = self.allocator().reserve(None, used).filter(|_| used > 0) {
-                    renewed.move_to(reservation, used);
+                if used > 0 {
+                    self.allocator().make_room(used).await?;
+                    if let Some(renewed) = self.allocator().reserve(None, used) {
+                        renewed.move_to(reservation, used);
+                    }
                 }
             }
             MetadataReservation::Hold(hold_amount) => {

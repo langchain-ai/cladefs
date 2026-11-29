@@ -105,6 +105,7 @@ const T_ROOT: u32 = 7;
 const T_INFO: u32 = 8;
 const T_RESIZED: u32 = 9;
 const T_FREEZE: u32 = 10;
+const T_RESERVE: u32 = 18;
 const RESIZED_TOOK: u32 = 1 << 0;
 const FREEZE_FROZEN: u32 = 1 << 0;
 const WRITE_BARRIER: u32 = 1 << 0;
@@ -118,6 +119,7 @@ const FREE_MANY: u32 = 1 << 0;
 const DEVICE_WRITE_COMMIT: u32 = 1 << 0;
 const DEVICE_FREEZE: u32 = 1 << 1;
 const DEVICE_FREE_MANY: u32 = 1 << 3;
+const DEVICE_GRANT: u32 = 1 << 4;
 
 /// cladefs: the most extents a `FREE` names with `FREE_MANY`: its arguments' one, and its data's,
 /// a page of `virtio_extent_id`s.
@@ -1162,6 +1164,24 @@ impl Device for ExtentDevice {
     /// (`local_cell`, doc-4, board 7537), so Fxfs needs no `PRE_BARRIER` before journal writes.
     fn atomic_commits(&self) -> bool {
         true
+    }
+
+    /// cladefs: with `F_GRANT`, the filesystem holds a grant of the host's before it writes
+    /// (board 14982).
+    fn grants(&self) -> bool {
+        self.info.flags & DEVICE_GRANT != 0
+    }
+
+    /// cladefs: `RESERVE`, the grant asked for, whole: its `ENOSPC` the host's having no room for
+    /// it, the grant as it was (board 14982).
+    async fn grant(&self, ceiling: u64) -> Result<(), Error> {
+        let reserve = op(T_RESERVE, 0, None, ceiling, std::ptr::null_mut(), 0);
+        match call(self.device, reserve, None).await {
+            Err(error) if error.downcast_ref::<FxfsError>() == Some(&FxfsError::NoSpace) => {
+                Err(storage_device::NoRoom(ceiling).into())
+            }
+            granted => granted,
+        }
     }
 }
 

@@ -74,6 +74,9 @@ pub trait GuestBackend: Backend {
         ask: u64,
         guest: Option<&str>,
     ) -> impl Future<Output = Result<(), Errno>> + Send;
+    /// `RESERVE`: grants the guest `ceiling` bytes to hold, whole: `ENOSPC`, the grant as it was,
+    /// if the host has no room for it (board 14982).
+    fn grant(&self, ceiling: u64) -> impl Future<Output = Result<(), Errno>> + Send;
     /// `RESIZED`: the guest took the shrink to `capacity` bytes it was asked to, if `took`.
     fn resized(&self, capacity: u64, took: bool) -> impl Future<Output = Result<(), Errno>> + Send;
 }

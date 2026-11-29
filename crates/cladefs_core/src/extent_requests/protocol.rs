@@ -24,8 +24,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// and the configuration's `stream_port` (board 14663); version 4 its `stream_token`, which a
 /// stream's first bytes are (hotbed review 210); version 5 [`VIRTIO_EXTENT_F_PMEM_WINDOW`] and the
 /// configuration's `window_start` and `window_len` (boards 14666, 14804), and
-/// [`VIRTIO_EXTENT_F_STREAM_WINDOW`].
-pub const VIRTIO_EXTENT_VERSION: u32 = 5;
+/// [`VIRTIO_EXTENT_F_STREAM_WINDOW`]; version 6 [`VIRTIO_EXTENT_F_GRANT`] and
+/// [`VIRTIO_EXTENT_T_RESERVE`] (board 14982).
+pub const VIRTIO_EXTENT_VERSION: u32 = 6;
 
 /// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
 pub const STREAM_TOKEN_LEN: usize = 16;
@@ -91,6 +92,12 @@ pub const VIRTIO_EXTENT_F_PMEM_WINDOW: u32 = 13;
 /// framework's, the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would
 /// go round (hotbed review 225).
 pub const VIRTIO_EXTENT_F_STREAM_WINDOW: u32 = 14;
+/// cladefs: the guest holds a grant of the host's before it writes (board 14982): the most bytes its
+/// cell may hold, as `INFO`'s `used` counts them, which its filesystem budgets against and raises,
+/// or lowers, with `RESERVE`; the host refuses none of its writes within it for room, which a full
+/// host disk refused before, its filesystem's journal's among them. Offered with
+/// [`VIRTIO_EXTENT_F_STREAM`], which `RESERVE` goes on.
+pub const VIRTIO_EXTENT_F_GRANT: u32 = 15;
 
 pub const VIRTIO_EXTENT_T_READ: u32 = 1;
 pub const VIRTIO_EXTENT_T_WRITE: u32 = 2;
@@ -119,8 +126,13 @@ pub const VIRTIO_EXTENT_T_PRIVATE: u32 = 16;
 /// before it: its stats, the request's data, UTF-8 text of [`MAX_STATS`] bytes at most (`EINVAL`
 /// past it), lines of a name and a value (TASK-111.4).
 pub const VIRTIO_EXTENT_T_STATS: u32 = 17;
+/// cladefs (`VIRTIO_EXTENT_F_GRANT`): the grant the guest asks for, its `ReserveArgs`' ceiling,
+/// whole, so that one sent again changes nothing more: `0` once the host holds room for it, the
+/// grant as asked; `ENOSPC` if its disk, or its tenant's limits, have none, the grant as it was;
+/// fewer than it holds give room back, and 0 none (board 14982).
+pub const VIRTIO_EXTENT_T_RESERVE: u32 = 18;
 /// The last request type.
-pub const VIRTIO_EXTENT_T_LAST: u32 = VIRTIO_EXTENT_T_STATS;
+pub const VIRTIO_EXTENT_T_LAST: u32 = VIRTIO_EXTENT_T_RESERVE;
 
 /// A `WRITE`'s flags: a barrier precedes it, as if a `COMMIT` did; a `COMMIT` follows it (with
 /// `WRITE_COMMIT`); that commit completes once uploaded; cladefs: that commit sets the root, which
@@ -268,7 +280,8 @@ pub fn known_flags(type_: u32) -> Option<u32> {
         | VIRTIO_EXTENT_T_ROOT
         | VIRTIO_EXTENT_T_INFO
         | VIRTIO_EXTENT_T_PRIVATE
-        | VIRTIO_EXTENT_T_STATS => 0,
+        | VIRTIO_EXTENT_T_STATS
+        | VIRTIO_EXTENT_T_RESERVE => 0,
         _ => return None,
     })
 }
@@ -471,6 +484,15 @@ pub struct RootLen {
 #[repr(C)]
 pub struct StatsArgs {
     pub asked: u64,
+}
+
+/// cladefs: `RESERVE`'s arguments: the grant asked for, whole (board 14982).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct ReserveArgs {
+    pub grant: u64,
 }
 
 /// What `INFO` writes.

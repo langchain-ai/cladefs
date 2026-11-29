@@ -46,6 +46,12 @@ impl PartialOrd for ExtentId {
 #[error("no extent {0:?}")]
 pub struct NoExtent(pub ExtentId);
 
+/// cladefs: the error of a grant the host has no room for ([`crate::Device::grant`]), or of a
+/// write past the grant held, which a full host refuses (doc-4's `F_GRANT`, board 14982).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the host has no room for {0} bytes")]
+pub struct NoRoom(pub u64);
+
 /// The error of writing an extent that is sealed: written before the last barrier (backlog doc-4).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("extent {0:?} is sealed")]

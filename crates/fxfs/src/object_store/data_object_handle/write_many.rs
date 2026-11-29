@@ -118,7 +118,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                         let end = rest.last().map_or(0, |last| last.range.end);
                         let tail = self.growth_zeroes_tail(self.get_size(), end, blocks);
                         let data = data + if tail { self.block_size().get() } else { 0 };
-                        let options = self.reserved_transaction_options(reserved, data);
+                        let options = self.reserved_transaction_options(reserved, data).await?;
                         self.new_transaction_with_options(options).await?
                     }
                 };
@@ -271,15 +271,19 @@ impl<S: HandleOwner> DataObjectHandle<S> {
     /// as much room for the blocks as the allocator has, if `reserved` hasn't it (some of it owed,
     /// `DirtyReservation::reserve_what_fits`), which then fails it as a write with no reservation
     /// fails.
-    fn reserved_transaction_options<'a>(
+    async fn reserved_transaction_options<'a>(
         &self,
         reserved: &'a Reservation,
         data: u64,
-    ) -> Options<'a> {
+    ) -> Result<Options<'a>, Error> {
         let store = self.store();
         let (allocator, owner) = (store.allocator(), Some(store.store_object_id()));
         let short =
             (data + transaction::TRANSACTION_METADATA_MAX_AMOUNT).saturating_sub(reserved.amount());
+        if short > 0 {
+            // cladefs: room in the device's host's grant before topping up (board 14982).
+            allocator.make_room(short).await?;
+        }
         let holds = short == 0
             || allocator
                 .clone()
@@ -292,11 +296,11 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             let got = more.amount();
             more.move_to(reserved, got);
         }
-        Options {
+        Ok(Options {
             borrow_metadata_space: !holds,
             allocator_reservation: Some(reserved),
             ..self.default_transaction_options()
-        }
+        })
     }
 
     /// cladefs: `writes`, but those empty, with the blocks each covers, which are in order and apart.

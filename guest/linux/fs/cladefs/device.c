@@ -99,7 +99,8 @@ struct cladefs_device *cladefs_device_find(const char *tag, size_t len, struct c
 		.max_root = config->max_root,
 		.flags = (virtio_extent_write_commit(vext) ? CLADEFS_DEVICE_WRITE_COMMIT : 0) |
 			 (virtio_extent_freeze(vext) ? CLADEFS_DEVICE_FREEZE : 0) |
-			 (virtio_extent_free_many(vext) ? CLADEFS_DEVICE_FREE_MANY : 0),
+			 (virtio_extent_free_many(vext) ? CLADEFS_DEVICE_FREE_MANY : 0) |
+			 (virtio_extent_grant(vext) ? CLADEFS_DEVICE_GRANT : 0),
 		.cell = config->cell,
 		.max_extent = config->max_extent,
 	};

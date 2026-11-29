@@ -978,7 +978,10 @@ pub unsafe extern "C" fn cladefs_write_many(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cladefs_reserve_dirty(fs: *const Fxfs, ino: u64, bytes: u64) -> c_int {
     // SAFETY: As the caller promises.
-    match unsafe { &*fs }.reserve_dirty(ino, bytes) {
+    let fs = unsafe { &*fs };
+    // cladefs: room in the host's grant first, where waiting for it is allowed (board 14982).
+    let reserved = block_on(fs.make_room_dirty(bytes)).and_then(|()| fs.reserve_dirty(ino, bytes));
+    match reserved {
         Ok(()) => 0,
         Err(error) => -errno(&error),
     }
@@ -993,7 +996,13 @@ pub unsafe extern "C" fn cladefs_reserve_dirty(fs: *const Fxfs, ino: u64, bytes:
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cladefs_reserve_dirty_what_fits(fs: *const Fxfs, ino: u64, bytes: u64) {
     // SAFETY: As the caller promises.
-    unsafe { &*fs }.reserve_dirty_what_fits(ino, bytes)
+    let fs = unsafe { &*fs };
+    // cladefs: room in the host's grant first, if it has it (board 14982): what fits, whatever
+    // it answers.
+    if let Err(error) = block_on(fs.make_room_dirty(bytes)) {
+        log::warn!("cladefs: asking the host for room for dirty data: {error:#}");
+    }
+    fs.reserve_dirty_what_fits(ino, bytes)
 }
 
 /// cladefs: releases the room of `bytes` of the file `ino`'s dirty data, which the page cache
