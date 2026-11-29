@@ -4855,4 +4855,56 @@ mod tests {
             assert!(!keys(&*bucket).await.contains(&doomed_ref));
         });
     }
+
+    /// A pass over a mirror's copy reads the heads of the children referring to it many at once,
+    /// as the module says of every pass ("A pass reads records and recovers cells many at once",
+    /// TASK-395.5): an ordinary pass reads its origins' states [`RECOVERIES_AT_ONCE`] at a time
+    /// ([`keep_origins`]), and an unchanged cell costs it its lease's read and one listing
+    /// (TASK-455). [`Collector::collect_copy`] records no digest, so every sweep reads every
+    /// referring child's head again, and it reads them one after another: with 64 live forks of
+    /// a version mirrored here, a pass with nothing changed since the last is 66 round trips (the
+    /// parent's head, the copy's listing, then 64 heads, one per round), where reading the heads
+    /// `RECOVERIES_AT_ONCE` at a time is 6 (1, 1, then 4 rounds of 16). The parent's head stays
+    /// read before the listing (`copyRelists`).
+    #[test]
+    #[ignore = "board 14776: collect_copy reads referring children's heads one at a time every sweep"]
+    fn copies_read_their_referring_childrens_heads_many_at_once() {
+        use crate::layout::{Head, Mirror, Origin};
+        use crate::record::Made;
+        const PARENT: CellId = CellId { tenant: 1, id: 2 << 48 | 5 };
+        const CHILDREN: u64 = 64;
+        let sim = SimBucket::new();
+        let (bucket, own) = (sim.at(1), sim.at(1).own());
+        let put = |at: &Arc<SimBucket>, key: &str, bytes: Vec<u8>| {
+            block_on(Direct(at.clone()).put(key, bytes.into(), PutMode::Create)).unwrap();
+        };
+        // The parent, live in its own bucket, 2; its version at 3 mirrored here, in bucket 1.
+        put(&sim.at(2), &layout::head(PARENT), layout::encode(&Head::of(Made::Root, 4)));
+        put(&own, &layout::mirror(PARENT, 3), layout::encode(&Mirror::NOW));
+        put(&own, &layout::segment(PARENT, 1, 1), b"copied".to_vec());
+        let origin = Origin { parent: PARENT, at: 3, epoch: 1 };
+        for n in 0..CHILDREN {
+            let child = CellId { tenant: 1, id: 1 << 48 | (0x100 + n) };
+            put(&own, &layout::reference(PARENT, 3, child), b"ref".to_vec());
+            let head = Head::of(Made::Clone(origin), 4);
+            put(&sim.at(1), &layout::head(child), layout::encode(&head));
+        }
+        let collector = Collector::new();
+        let pass = || collector.collect_copy(&*bucket, &*own, 1, PARENT);
+        let (first, _) = sim.served(pass());
+        assert_eq!(first.unwrap(), Report::default(), "the first pass keeps it all");
+        // Nothing changed since.
+        let (second, rounds) = sim.served_in_rounds(pass());
+        assert_eq!(second.unwrap(), Report::default(), "the second pass keeps it all");
+        let per_round: Vec<usize> = rounds.iter().map(Vec::len).collect();
+        let heads = (CHILDREN as usize).div_ceil(RECOVERIES_AT_ONCE);
+        let mut expected = vec![1, 1];
+        expected.extend(std::iter::repeat_n(RECOVERIES_AT_ONCE, heads));
+        assert_eq!(
+            per_round,
+            expected,
+            "requests per round trip; first rounds: {:?}",
+            &rounds[..3]
+        );
+    }
 }
