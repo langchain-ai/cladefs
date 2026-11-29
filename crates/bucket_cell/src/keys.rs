@@ -3244,4 +3244,125 @@ mod tests {
             "abandoned Forking head must keep no inherited DEKs"
         );
     }
+
+    /// A KMS answering as `inner` does, its first unwrap's answer, once had, held back until
+    /// `release` fires, `entered` firing as it is held: an unwrap in flight while the test acts.
+    struct Gated {
+        inner: kms::Shared,
+        entered: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        release: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    }
+
+    impl kms::Kms for Gated {
+        async fn wrap(&self, tenant: u64, key: &Secret) -> Result<Wrapped, kms::Error> {
+            self.inner.wrap_dyn(tenant, key).await
+        }
+
+        async fn unwrap(&self, tenant: u64, wrapped: &Wrapped) -> Result<Secret, kms::Error> {
+            let answer = self.inner.unwrap_dyn(tenant, wrapped).await;
+            let entered = self.entered.lock().unwrap().take();
+            if let Some(entered) = entered {
+                entered.send(()).unwrap();
+                let release = self.release.lock().unwrap().take().unwrap();
+                release.await.unwrap();
+            }
+            answer
+        }
+    }
+
+    /// A host told to forget a tenant's keys (`ForgetTenantKeys`, a tenant shredded) while one of
+    /// its cells opens, the unwrap of its KEK in flight: `CachingKms::forget` drops the takings and
+    /// revokes the rings registered then, and the open goes on with the KEK the KMS answered before,
+    /// its ring made and registered after the forget, unrevoked, every DEK of the cell held, as
+    /// `HostRing::hold` would give the host's fetchers. A forget scoped to the cell is caught there
+    /// (`ring`'s `is_shredded`), a tenant's not. Refused as the host refuses the tenant now.
+    #[test]
+    #[ignore = "board 14810: a tenant forgotten while a cell's KEK unwrap is in flight leaves the open's ring unrevoked"]
+    fn opens_in_flight_as_their_tenant_is_forgotten_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let local: kms::Shared = Arc::new(local);
+        let bucket = Direct(SimBucket::new());
+        block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
+        taken(&bucket, &CachingKms::new(local.clone()), TEST_CELL, 5, None);
+        let head = block_on(head::get(&bucket, TEST_CELL)).unwrap().unwrap();
+        let (entered, held) = futures::channel::oneshot::channel();
+        let (release, released) = futures::channel::oneshot::channel();
+        let gated = Gated {
+            inner: local,
+            entered: Mutex::new(Some(entered)),
+            release: Mutex::new(Some(released)),
+        };
+        let host = Host::new(CachingKms::new(Arc::new(gated)), HostRing::new());
+        let keys = CellKeys::of(TEST_CELL, &head, host.kms.clone());
+        let opening = ring(&bucket, &keys, TEST_CELL, &head, true);
+        let forgetting = async {
+            held.await.unwrap();
+            host.forget(Scope::Tenant(TEST_CELL.tenant), "tenant 1: revoked");
+            release.send(()).unwrap();
+        };
+        let (opened, ()) = block_on(futures::future::join(opening, forgetting));
+        let refused = Error::Kms("tenant 1: revoked".into());
+        assert_eq!(host.kms.refuses(TEST_CELL), Some(refused.clone()));
+        assert_eq!(opened.map(|ring| ring.cells()), Err(refused));
+    }
+
+    /// A KMS answering as `inner` does, but for its wraps once `failing` is set: the first refused
+    /// as the tenant's KEK revoked, each after failing as a KMS out of reach does.
+    struct RevokedThenOut {
+        inner: LocalKms,
+        failing: std::sync::atomic::AtomicBool,
+        failed: AtomicU64,
+    }
+
+    impl kms::Kms for RevokedThenOut {
+        async fn wrap(&self, tenant: u64, key: &Secret) -> Result<Wrapped, kms::Error> {
+            if !self.failing.load(Ordering::SeqCst) {
+                return kms::Kms::wrap(&self.inner, tenant, key).await;
+            }
+            match self.failed.fetch_add(1, Ordering::SeqCst) {
+                0 => Err(kms::Error::Revoked { tenant }),
+                _ => Err(kms::Error::Io { tenant, source: std::io::Error::other("out of reach") }),
+            }
+        }
+
+        async fn unwrap(&self, tenant: u64, wrapped: &Wrapped) -> Result<Secret, kms::Error> {
+            kms::Kms::unwrap(&self.inner, tenant, wrapped).await
+        }
+    }
+
+    /// A refill of a tenant's pool hearing the KMS say its KEK is revoked drops the pool and refuses
+    /// the tenant (`CachingKms::fill`'s contract), whatever its batch's other wraps answered. `fill`
+    /// keeps only the last wrap's error: a batch whose revocation is followed by a failure of the
+    /// KMS (a throttle, a timeout) logs the failure and drops the revocation, the pool kept, cells
+    /// made from it and forks inheriting the tenant's keys as before.
+    #[test]
+    #[ignore = "board 14811: a pool refill's revocation is lost when a later wrap of its batch fails otherwise"]
+    fn refills_hearing_a_revocation_amid_failures_drop_the_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = LocalKms::open(dir.path().join("kms")).unwrap();
+        inner.create(TEST_CELL.tenant).unwrap();
+        let scripted = Arc::new(RevokedThenOut {
+            inner,
+            failing: std::sync::atomic::AtomicBool::new(false),
+            failed: AtomicU64::new(0),
+        });
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let pooling = Pooling { low: 2, batch: 2, handle: runtime.handle().clone() };
+        let shared: kms::Shared = scripted.clone();
+        let kms = CachingKms::pooled(shared, pooling);
+        let tenant = TEST_CELL.tenant;
+        runtime.block_on(kms.new_kek(TEST_CELL)).unwrap();
+        runtime.block_on(kms.filled(tenant));
+        assert_eq!(kms.in_pool(tenant), 2);
+        scripted.failing.store(true, Ordering::SeqCst);
+        // From the pool, which it leaves under its low mark: the refill hears the revocation, then
+        // a failure.
+        runtime.block_on(kms.new_kek(CellId { tenant, id: 2 })).unwrap();
+        runtime.block_on(kms.filled(tenant));
+        assert_eq!(scripted.failed.load(Ordering::SeqCst), 2);
+        let revoked = Error::Kms("tenant 1: its KEK is revoked".into());
+        assert_eq!((kms.refuses(TEST_CELL), kms.in_pool(tenant)), (Some(revoked), 0));
+    }
 }

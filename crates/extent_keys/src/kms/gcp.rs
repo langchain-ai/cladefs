@@ -1107,4 +1107,32 @@ mod tests {
         assert_eq!(block_on(kms.unwrap(9, &wrapped)).unwrap().expose(), key.expose());
         assert_eq!(fake.lock().unwrap().calls, 2, "a call made again");
     }
+
+    /// A 5xx is the service failing "whatever its body" ([`refusal`]), tried again (board 8473).
+    /// One whose body is past [`http::MAX`], as a front end's or proxy's HTML error page may be,
+    /// fails reading its body first (`Unread::TooLong`, board 8527) and is refused at once, never
+    /// tried again: a blip of the service fails the call as a refusal of it would.
+    #[test]
+    #[ignore = "board 14812: a KMS 5xx with a body past http::MAX is refused, never retried"]
+    fn failures_of_the_service_with_long_bodies_are_tried_again() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let failed = Arc::new(Mutex::new(0u64));
+        let (served, failing) = (fake.clone(), failed.clone());
+        let server = Server::start(move |_, request| {
+            let mut failing = failing.lock().unwrap();
+            if *failing == 0 {
+                *failing += 1;
+                return Response::of(503, "x".repeat(http::MAX + 1));
+            }
+            answer(&served, request)
+        });
+        let credentials: GcpCredentialProvider =
+            Arc::new(StaticCredentialProvider::new(GcpCredential { bearer: "t".into() }));
+        let names = KeyNames::new("k-{tenant}", None).unwrap();
+        let endpoint = format!("{}/v1/", server.base());
+        let kms = GcpKms::new(&endpoint, RING.into(), names, credentials, None).unwrap();
+        let wrapped = block_on(kms.wrap(9, &Secret::random()));
+        assert_eq!(wrapped.map(drop).map_err(|err| err.to_string()), Ok(()));
+        assert_eq!((*failed.lock().unwrap(), fake.lock().unwrap().calls), (1, 1));
+    }
 }
