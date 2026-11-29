@@ -1019,4 +1019,90 @@ mod tests {
         assert_eq!(disk_os.health(), DiskHealthState::Online);
         assert!(disk_os.accepts_new_cells());
     }
+
+    /// Revoked tenants' `Allotment`s are never pruned from `host.footprints.allotments`, so
+    /// `disk::share()` continues dividing a pressured disk's allowance across every dead tenant
+    /// that ever ran on the host, starving the remaining live tenant with `DiskFull::Share`
+    /// (`ENOSPC`) while growing `allotments` unboundedly.
+    #[test]
+    #[ignore = "board 15125: revoked tenants' allotments starve live tenant under disk pressure"]
+    fn revoked_tenants_allotments_starve_live_tenant_under_disk_pressure() {
+        let daemon = Daemon::new();
+        let dir = tempfile::tempdir().unwrap();
+
+        // Simulate 20 tenants that ran on this host and were revoked/dropped.
+        for i in 1..=20u64 {
+            let dead_dir = dir.path().join(format!("dead-{i}"));
+            std::fs::create_dir(&dead_dir).unwrap();
+            let dead = Disk::new_on(&daemon, 100 + i, &dead_dir).unwrap();
+            drop(dead);
+        }
+        assert!(super::tenants_on(&daemon).is_empty(), "all 20 revoked tenants should be gone");
+
+        // Now a single live tenant owns the disk and writes 1 MiB.
+        let live_dir = dir.path().join("live");
+        let cell_dir = live_dir.join("store");
+        std::fs::create_dir_all(&cell_dir).unwrap();
+        let live = Disk::new_on(&daemon, 200, &live_dir).unwrap();
+        let opened = HostDir::new_on(daemon.host.local(), &cell_dir).unwrap();
+        opened.create("data", true).unwrap().write_at(&vec![0x5a; MIB as usize], 0).unwrap();
+
+        let disk = opened.footprint().disk().unwrap().clone();
+        let charged = disk.cells.charged();
+        // Put the disk under pressure with 10 MiB of spare room (< 16 MiB headroom).
+        super::govern_once_on(
+            &daemon,
+            super::DiskConfig {
+                headroom: Some(super::DiskHeadroom::Bytes(16 * MIB)),
+                fixed: Some(charged + 10 * MIB),
+            },
+            &mut Default::default(),
+        );
+        assert!(disk.under_pressure());
+
+        let live_tenants = super::tenants_on(&daemon);
+        assert_eq!(live_tenants.len(), 1);
+        let share = live_tenants[0].share.expect("live tenant should have a share under pressure");
+        let admitted = opened.footprint().admit(2 * MIB, 0);
+        drop(live);
+
+        assert!(
+            share >= charged + 8 * MIB && admitted.is_ok(),
+            "sole live tenant starved under disk pressure by 20 dead allotments: \
+             share={share} bytes (expected >= {}), admit(2 MiB)={:?}",
+            charged + 8 * MIB,
+            admitted.err()
+        );
+    }
+
+    /// Every multi-disk JBOD tenant (`dirs.len() > 1`) creates a strong `Arc` reference cycle
+    /// between `footprint::Group` (`members: Vec<Arc<Allotment>>`) and `footprint::Allotment`
+    /// (`group: Option<Arc<Group>>`), permanently leaking the `Group`, all its `Allotment`s, and
+    /// their `HostDisk` handles even after both `Disk` and `Daemon` are dropped.
+    #[test]
+    #[ignore = "board 15126: strong Arc cycle between Group and Allotment leaks JBOD multi-disk tenants"]
+    fn jbod_multi_disk_tenant_group_allotment_cycle_leaks_memory() {
+        let daemon = Daemon::new();
+        let dir = tempfile::tempdir().unwrap();
+        let d0 = dir.path().join("d0");
+        let d1 = dir.path().join("d1");
+        std::fs::create_dir(&d0).unwrap();
+        std::fs::create_dir(&d1).unwrap();
+
+        let disk = Disk::new_many_on(&daemon, 300, &[d0, d1]).unwrap();
+        let weak_allotment = Arc::downgrade(&disk.allotments[0]);
+        let weak_group =
+            Arc::downgrade(disk.group.as_ref().expect("multi-disk tenant creates a Group"));
+
+        drop(disk);
+        drop(daemon);
+
+        assert!(
+            weak_group.upgrade().is_none() && weak_allotment.upgrade().is_none(),
+            "JBOD multi-disk Group <-> Allotment Arc cycle leaked after Disk and Daemon dropped \
+             (group_alive={}, allotment_alive={})",
+            weak_group.upgrade().is_some(),
+            weak_allotment.upgrade().is_some()
+        );
+    }
 }

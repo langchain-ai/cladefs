@@ -649,4 +649,88 @@ mod tests {
         let back = workers.stop();
         assert_eq!(back.iter().map(|(index, _)| *index).collect::<Vec<_>>(), [2]);
     }
+
+    /// A malicious guest vCPU that continuously advances `avail.idx` while the worker is draining
+    /// causes `take_requests` to loop on `queue.pop()` forever with no per-batch bound and no stop
+    /// check, growing `taken: Vec<Popped>` unboundedly (VMM OOM) and permanently wedging
+    /// `Workers::stop()`.
+    #[test]
+    #[ignore = "board 15123: unbounded queue.pop() loop wedges Workers::stop() and grows without bound"]
+    fn unbounded_pop_loop_wedges_stop_and_grows_unboundedly() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        struct SpinningQueue {
+            stop_spinning: Arc<AtomicBool>,
+            popped: Arc<AtomicUsize>,
+        }
+
+        impl RequestQueue for SpinningQueue {
+            fn pop(&mut self) -> Result<Option<Popped>, BoxError> {
+                if self.stop_spinning.load(Ordering::Relaxed) {
+                    return Ok(None);
+                }
+                let n = self.popped.fetch_add(1, Ordering::Relaxed) + 1;
+                // Throttle after proving unbounded popping past QUEUE_SIZE (256) so the test
+                // stays bounded in memory while holding the worker inside take_requests.
+                if n > 4096 {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(Some(Popped { index: 0, buffers: Ok(Buffers::new()) }))
+            }
+
+            fn complete(&mut self, _index: u16, _len: u32) -> Result<bool, BoxError> {
+                Ok(false)
+            }
+        }
+
+        struct ImmediateServe;
+
+        impl Serve for ImmediateServe {
+            fn serve(self: Arc<Self>, _: Result<Buffers, BoxError>, complete: Completion) {
+                complete(0);
+            }
+
+            fn wait_idle(&self) {}
+
+            fn log_served(&self) {}
+        }
+
+        let (read, write) = pipe();
+        let stop_spinning = Arc::new(AtomicBool::new(false));
+        let popped = Arc::new(AtomicUsize::new(0));
+        let queue = SpinningQueue { stop_spinning: stop_spinning.clone(), popped: popped.clone() };
+        let serve: Arc<dyn Serve> = Arc::new(ImmediateServe);
+        let queues =
+            vec![WorkerQueue { index: 0, queue, event: read, interrupt: Arc::new(NoInterrupt) }];
+        let workers = Workers::start(queues, "spin_q", || serve.clone()).unwrap();
+        notify(&write, 1);
+
+        // Wait until the worker is well past one full virtqueue (256 descriptors) in a single
+        // `take_requests` call.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while popped.load(Ordering::Relaxed) < 512 {
+            assert!(Instant::now() < deadline, "worker never started popping");
+            std::thread::yield_now();
+        }
+
+        let (stopped_tx, stopped_rx) = mpsc::channel();
+        let stopper = std::thread::spawn(move || {
+            let back = workers.stop();
+            let _ = stopped_tx.send(back.len());
+        });
+
+        let stopped_in_time = stopped_rx.recv_timeout(Duration::from_millis(300)).is_ok();
+        let popped_count = popped.load(Ordering::Relaxed);
+
+        // Release the spinning guest so the test cleans up without leaking threads.
+        stop_spinning.store(true, Ordering::Relaxed);
+        stopper.join().unwrap();
+
+        assert!(
+            stopped_in_time,
+            "Workers::stop() wedged for >300ms while take_requests popped {popped_count} \
+             requests in a single unbounded loop without checking stop"
+        );
+    }
 }

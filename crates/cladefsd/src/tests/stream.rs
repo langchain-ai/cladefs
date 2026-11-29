@@ -578,3 +578,111 @@ fn streams_are_accepted_again_once_descriptors_free() {
     drop(pending);
     rig.finish();
 }
+
+/// A guest stream that stops reading replies while keeping its VM control socket healthy blocks
+/// `write_replies` forever with no write timeout or watchdog, pinning up to `STREAM_BYTES` (64 MiB)
+/// of `tenant.in_flight` and global `total_in_flight` and permanently starving other tenants.
+#[test]
+#[ignore = "board 15124: stalled guest stream pins global in-flight budget and starves other tenants"]
+fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
+    use crate::client::Opening;
+    use crate::server::{Tenant, serve_connection};
+    use bucket_cell::cell::Kind;
+    use cladefs_core::{ExtentId, VolatileSlice};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    crate::server::STALL_GIVEN.set(Duration::from_millis(200)).unwrap();
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let mallory_dir = dir.path().join("mallory");
+    let alice_dir = dir.path().join("alice");
+    std::fs::create_dir_all(&mallory_dir).unwrap();
+    std::fs::create_dir_all(&alice_dir).unwrap();
+
+    let mallory_tenant = Tenant::new(10, &mallory_dir).unwrap();
+    let alice_tenant = Tenant::new(11, &alice_dir).unwrap();
+    crate::memory::set_total_in_flight(Some(crate::wire::MAX_PAYLOAD)).unwrap();
+
+    let (mallory_sock, mallory_srv) = UnixStream::pair().unwrap();
+    let mallory_served = std::thread::spawn(move || serve_connection(mallory_srv, mallory_tenant));
+    let mallory_cell = CellClient::over(
+        mallory_sock,
+        &mallory_dir.join("store"),
+        Opening::Create(64 << 20, Kind::Fxfs),
+    )
+    .unwrap();
+    let listener = mallory_dir.join("vsock.sock_5000");
+    let bound = UnixListener::bind(&listener).unwrap();
+    mallory_cell.guest_stream(false, TOKEN, None, bound.as_fd()).unwrap();
+    drop(bound);
+
+    let (alice_sock, alice_srv) = UnixStream::pair().unwrap();
+    let alice_served = std::thread::spawn(move || serve_connection(alice_srv, alice_tenant));
+    let alice_cell = CellClient::over(
+        alice_sock,
+        &alice_dir.join("store"),
+        Opening::Create(64 << 20, Kind::Fxfs),
+    )
+    .unwrap();
+
+    // Mallory connects a guest stream, sends 8 INFO requests each requesting ~8 MiB of writable
+    // response (~64 MiB total, within STREAM_BYTES and saturating total_in_flight = MAX_PAYLOAD),
+    // and never reads a single byte of the replies while keeping the VM control socket idle/healthy.
+    let mut mallory_stream = UnixStream::connect(&listener).unwrap();
+    mallory_stream.write_all(&TOKEN).unwrap();
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let writable = (doc4::MAX_TRANSFER as usize) - 64;
+    for tag in 1..=8u64 {
+        send(&mut mallory_stream, tag, &info, writable);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::memory::in_flight_held_on(crate::Daemon::process())
+        < crate::wire::MAX_PAYLOAD - 4096
+    {
+        assert!(
+            Instant::now() < deadline,
+            "stalled guest stream did not pin global in-flight budget (held {})",
+            crate::memory::in_flight_held_on(crate::Daemon::process())
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Alice (another tenant) attempts a 512 KiB write (above the 256 KiB transfer-area slot so
+    // it goes through global `in_flight` accounting). The watchdog runs every 1s with
+    // STALL = 200ms, so it should tear down Mallory's stalled stream well within 2.5s and let
+    // Alice proceed.
+    const WRITE_LEN: usize = 512 << 10;
+    let (alice_done_tx, alice_done_rx) = mpsc::channel();
+    let alice_thread = std::thread::spawn(move || {
+        let data = vec![0xabu8; WRITE_LEN];
+        let res = alice_cell.write(
+            ExtentId { cell: alice_cell.cell(), sequence: 1 },
+            0,
+            &[VolatileSlice::from(&data[..])],
+        );
+        let _ = alice_done_tx.send(res);
+        alice_cell
+    });
+
+    let alice_outcome = alice_done_rx.recv_timeout(Duration::from_millis(2500));
+    let held_after = crate::memory::in_flight_held_on(crate::Daemon::process());
+
+    // Tear down Mallory before asserting so Alice's thread and both server threads exit cleanly.
+    drop(mallory_stream);
+    drop(mallory_cell);
+    mallory_served.join().unwrap();
+    let alice_cell = alice_thread.join().unwrap();
+    drop(alice_cell);
+    alice_served.join().unwrap();
+
+    let alice_res = alice_outcome.unwrap_or_else(|_| {
+        panic!(
+            "other tenant's 512 KiB write starved for >2.5s (past 200ms STALL watchdog) while \
+             stalled guest stream still pinned {held_after} / {} bytes of global in-flight budget",
+            crate::wire::MAX_PAYLOAD
+        )
+    });
+    assert_eq!(alice_res, Ok(()));
+}
