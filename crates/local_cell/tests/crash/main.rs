@@ -19,9 +19,9 @@ mod host_runtime;
 mod kept;
 mod rounds;
 
-use kept::{CUT_ROUNDS, KEPT_ROUNDS, cut, kept};
+use kept::{CUT_ROUNDS, KEPT_ROUNDS, cut, kept, kept_crashing};
 use local_cell::MemDir;
-use rounds::{First, ROUNDS, recovering, recovering_after, same, twice};
+use rounds::{First, ROUNDS, recovering, recovering_after, same, twice, versioning};
 
 /// cladefs: each round runs twice, at once, and its two runs' crashes leave the same directories,
 /// and they end with the same: a round is a function of its seed alone, so that a round that failed
@@ -93,4 +93,34 @@ async fn openings_cut_at_each_write_open_again() {
     }
     // The openings write: a segment closed again, the WAL's start, a restated capacity.
     assert!(writes > CUT_ROUNDS, "{writes} writes in {CUT_ROUNDS} openings");
+}
+
+/// cladefs: as [`recovers_a_prefix_of_its_commits`], what its crashes keep of its unsynced writes
+/// garbage or torn at times (TASK-680), as a power loss may leave them: what replay trusts of a
+/// log or a segment written past its last sync is checked, never applied torn.
+#[tokio::test(flavor = "multi_thread")]
+async fn recovers_a_prefix_of_its_commits_through_torn_writes() {
+    for round in 0..ROUNDS {
+        recovering_after(round, MemDir::serial(), First::TornPowerLoss).await;
+    }
+}
+
+/// cladefs: a cell making versions, crashing in a random workload, holds the versions of the
+/// commits it recovered: each made local, none of a commit lost (TASK-476).
+#[tokio::test(flavor = "multi_thread")]
+async fn recovers_the_versions_of_its_commits() {
+    // A third of the rounds, each run plain and torn: ~10 min on hotbed for all of them.
+    for round in 0..ROUNDS / 3 {
+        versioning(round, First::PowerLoss).await;
+        versioning(round, First::TornPowerLoss).await;
+    }
+}
+
+/// cladefs: as [`recovers_from_its_bucket_with_and_without_its_disk`], what the crash keeps of
+/// its disk's unsynced writes garbage or torn at times (TASK-680).
+#[tokio::test(flavor = "multi_thread")]
+async fn recovers_from_its_bucket_with_and_without_its_torn_disk() {
+    for round in 0..KEPT_ROUNDS {
+        kept_crashing(round, true).await;
+    }
 }

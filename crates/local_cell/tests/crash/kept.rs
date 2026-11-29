@@ -269,8 +269,16 @@ const DESCRIPTION: Description =
     Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
 
 /// A cell made on `host`, kept in its bucket, its uploader uploading every `interval`, crashing
-/// in a random workload, as `rng` says, as its file system fails from a random version on.
-async fn crashed(host: &Host, round: u64, rng: &mut StdRng, interval: Duration) -> Crashed {
+/// in a random workload, as `rng` says, as its file system fails from a random version on;
+/// cladefs: what the crash keeps of its unsynced writes garbage or torn at times if `torn`
+/// (TASK-680).
+async fn crashed(
+    host: &Host,
+    round: u64,
+    rng: &mut StdRng,
+    interval: Duration,
+    torn: bool,
+) -> Crashed {
     let dir = MemDir::new();
     LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
     let bucket = host.bucket();
@@ -298,7 +306,10 @@ async fn crashed(host: &Host, round: u64, rng: &mut StdRng, interval: Duration) 
         workload_uploading(rng, &cell, &mut epochs, (Model::default(), first), Some(uploading))
             .await;
     let acknowledged = uploader.last_uploaded() as usize;
-    let dir = dir.crash(round);
+    let dir = match torn {
+        true => dir.crash_corrupting(round),
+        false => dir.crash(round),
+    };
     let collected = passes.abort().unwrap_or_else(|err| panic!("round {round}: {err}"));
     host.crash();
     // The host is gone: its uploader, which stops at the cell's failure, or uploads what it
@@ -355,10 +366,16 @@ pub struct Found {
 
 /// Round `round` of the kept rounds (see the module's docs).
 pub async fn kept(round: u64) -> Found {
+    kept_crashing(round, false).await
+}
+
+/// cladefs: round `round` of the kept rounds, its crash keeping garbage or torn sectors of what
+/// its disk never synced, at times, if `torn` (TASK-680).
+pub async fn kept_crashing(round: u64, torn: bool) -> Found {
     let host = Host::new();
     let mut rng = StdRng::seed_from_u64(round);
     let interval = Duration::from_millis(rng.random_range(1..=20));
-    let crashed = crashed(&host, round, &mut rng, interval).await;
+    let crashed = crashed(&host, round, &mut rng, interval, torn).await;
     let Crashed { epochs, acknowledged, durable, first, cut, collected, .. } = &crashed;
 
     // A pass after the crash, over what it left, completes, as the next host's collector's would.
@@ -427,7 +444,7 @@ pub async fn cut(round: u64) -> u64 {
     let host = Host::new();
     let mut rng = StdRng::seed_from_u64(round);
     let interval = Duration::from_millis(rng.random_range(1..=20));
-    let crashed = crashed(&host, round, &mut rng, interval).await;
+    let crashed = crashed(&host, round, &mut rng, interval, false).await;
     let mut holder = 10;
     for writes in 0.. {
         // A copy of what the crash left, which the opening cut at its write `writes` changes.

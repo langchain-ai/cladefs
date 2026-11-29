@@ -8,6 +8,7 @@
 //! crash tests run them in a serial directory ([`MemDir::serial`]); the Shuttle tests with the
 //! cell's threads, on schedules of Shuttle's seeded by the rounds (tests/shuttle/crash.rs).
 
+use bucket_cell::layout::NewVersion;
 use local_cell::{Description, Dir as _, File as _, LocalCell, MemDir, Options};
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -94,6 +95,17 @@ struct Run<'a> {
     /// The extents written since the last commit.
     open: Vec<ExtentId>,
     next_sequence: u64,
+    /// cladefs: the versions made, if the workload makes them ([`workload_versioning`]).
+    versions: Option<Vec<Made>>,
+}
+
+/// cladefs: a version a workload made: its commit's index in its epochs, the version, and the
+/// commit `commit_version` returned, if it did, which made it local.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Made {
+    pub epoch: usize,
+    pub cut: NewVersion,
+    pub commit: Option<u64>,
 }
 
 impl Run<'_> {
@@ -168,6 +180,29 @@ impl Run<'_> {
         result
     }
 
+    /// cladefs: a version of what it committed, its commit closing the open segment. A version's
+    /// commit commits nothing of the guest's (boards 14745, 14746), so its epoch holds what the
+    /// last commit held, open extents remain open, and `NotQuiescent` (a full segment since the
+    /// last commit) makes no commit.
+    async fn version(&mut self) -> anyhow::Result<()> {
+        // Named by the commit it is to be, one of its own across the workloads.
+        let id = self.cell.last_commit()? + 1;
+        let cut = NewVersion { id, keep_last: None };
+        let result = self.cell.commit_version(cut, false).await;
+        if result.as_ref().is_err_and(|err| err.is::<local_cell::NotQuiescent>()) {
+            return Ok(());
+        }
+        let versions = self.versions.as_mut().expect("a versioning workload");
+        self.epochs.push(self.epochs.last().expect("initial epoch").clone());
+        let epoch = self.epochs.len() - 1;
+        if result.is_ok() {
+            self.durable = epoch;
+        }
+        let commit = result.as_ref().ok().copied();
+        versions.push(Made { epoch, cut, commit });
+        result.map(drop)
+    }
+
     /// cladefs: a burst, [`BURST`] new extents, then the commit that spans the segments they
     /// filled.
     async fn burst(&mut self, rng: &mut StdRng) -> anyhow::Result<()> {
@@ -210,9 +245,46 @@ pub async fn workload_uploading(
     (model, durable): (Model, usize),
     uploading: Option<Uploading<'_>>,
 ) -> (usize, Model) {
+    let (durable, model, _) = run(rng, cell, epochs, (model, durable), uploading, false).await;
+    (durable, model)
+}
+
+/// cladefs: runs a random workload as [`workload`] does, which also makes versions now and then:
+/// returns those it made too.
+#[allow(
+    dead_code,
+    reason = "the crash test's rounds make versions; Shuttle's, sharing these, don't"
+)]
+pub async fn workload_versioning(
+    rng: &mut StdRng,
+    cell: &LocalCell<MemDir>,
+    epochs: &mut Vec<Model>,
+    model: Model,
+    durable: usize,
+) -> (usize, Model, Vec<Made>) {
+    run(rng, cell, epochs, (model, durable), None, true).await
+}
+
+/// The workloads' steps: as [`workload_uploading`] says, making versions if `versioning`, drawing
+/// nothing more of `rng` if not.
+async fn run(
+    rng: &mut StdRng,
+    cell: &LocalCell<MemDir>,
+    epochs: &mut Vec<Model>,
+    (model, durable): (Model, usize),
+    uploading: Option<Uploading<'_>>,
+    versioning: bool,
+) -> (usize, Model, Vec<Made>) {
     let next_sequence = cell.info().unwrap().next_sequence;
-    let mut run = Run { cell, epochs, model, durable, open: Vec::new(), next_sequence };
+    let versions = versioning.then(Vec::new);
+    let mut run = Run { cell, epochs, model, durable, open: Vec::new(), next_sequence, versions };
     for step in 0..STEPS {
+        if versioning && rng.random_ratio(1, 12) {
+            if run.version().await.is_err() {
+                break;
+            }
+            continue;
+        }
         if let Some((_, wait)) = uploading.filter(|(at, _)| *at == step) {
             let burst = run.burst(rng).await;
             let epoch = burst.and_then(|()| Ok(cell.last_commit()?));
@@ -244,7 +316,7 @@ pub async fn workload_uploading(
             break;
         }
     }
-    (run.durable, run.model)
+    (run.durable, run.model, run.versions.unwrap_or_default())
 }
 
 /// What `cell` holds.
@@ -274,10 +346,7 @@ async fn crashed_round(
     dir.fail_after(Some(rng.random_range(0..600)));
     let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
     drop(cell);
-    let crashed = match first {
-        First::PowerLoss => dir.crash(round),
-        First::Kill => dir.killed(),
-    };
+    let crashed = stopped(&dir, first, round);
     (crashed, epochs, durable, rng)
 }
 
@@ -290,6 +359,28 @@ pub enum First {
     /// syncs at the next power loss's mercy still.
     #[allow(dead_code, reason = "the crash test's rounds kill; Shuttle's, sharing these, crash")]
     Kill,
+    /// cladefs: its host losing power, what it kept of its unsynced writes garbage or torn at
+    /// times ([`MemDir::crash_corrupting`], TASK-680); and so its second crash.
+    #[allow(dead_code, reason = "the crash test's rounds tear; Shuttle's, sharing these, don't")]
+    TornPowerLoss,
+}
+
+/// cladefs: `dir` as `first` leaves it, its crash's seed `seed`.
+fn stopped(dir: &MemDir, first: First, seed: u64) -> MemDir {
+    match first {
+        First::PowerLoss => dir.crash(seed),
+        First::Kill => dir.killed(),
+        First::TornPowerLoss => dir.crash_corrupting(seed),
+    }
+}
+
+/// cladefs: `dir` as a second crash after `first` leaves it, its seed `seed`: torn as the first
+/// was, or not.
+fn crashed_again(dir: &MemDir, first: First, seed: u64) -> MemDir {
+    match first {
+        First::TornPowerLoss => dir.crash_corrupting(seed),
+        First::PowerLoss | First::Kill => dir.crash(seed),
+    }
 }
 
 /// What a directory holds: each file's path, with its length and a hash of its contents; and each
@@ -394,7 +485,7 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First) -> (Left, b
     rebuilds(round, &cell).await;
     let durable = epochs.len() - 1;
     drop(cell);
-    let crashed = crashed.crash(round + ROUNDS);
+    let crashed = crashed_again(&crashed, first, round + ROUNDS);
     left.push(("its second crash", digest(&crashed)));
     let cell = LocalCell::open(crashed.clone(), OPTIONS).unwrap();
     assert_eq!(contents(&cell), epochs[durable], "round {round}: carrying on");
@@ -411,4 +502,66 @@ pub async fn recovering_after(round: u64, dir: MemDir, first: First) -> (Left, b
 async fn rebuilds(round: u64, cell: &LocalCell<MemDir>) {
     cell.close_segment().unwrap();
     cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: a commit failed: {e:?}"));
+}
+
+/// cladefs: round `round` of the versioning rounds: a cell crashing in a random workload that
+/// makes versions, stopping first as `first` says, recovers a prefix of its commits, as
+/// [`recovering`] checks, and holds the versions of that prefix's commits, each it made local
+/// among them, none lost and none of a commit it lost; carrying on and crashing again, it holds
+/// every version made local still (TASK-476).
+#[allow(
+    dead_code,
+    reason = "the crash test's rounds make versions; Shuttle's, sharing these, don't"
+)]
+pub async fn versioning(round: u64, first: First) {
+    let mut rng = StdRng::seed_from_u64(round);
+    let dir = MemDir::serial();
+    let description = Description { block_size: BLOCK as u32, capacity: 4 << 20, cell: CELL };
+    let cell = LocalCell::create(dir.clone(), description, OPTIONS).unwrap();
+    let mut epochs = vec![Model::default()];
+    dir.fail_after(Some(rng.random_range(0..600)));
+    let (durable, _, made) =
+        workload_versioning(&mut rng, &cell, &mut epochs, Model::default(), 0).await;
+    drop(cell);
+    let crashed = stopped(&dir, first, round);
+    let cell = LocalCell::open(crashed.clone(), OPTIONS)
+        .unwrap_or_else(|e| panic!("round {round} ({first:?}): the cell doesn't open: {e:?}"));
+    let epoch = cell.last_commit().unwrap() as usize;
+    assert!(
+        (durable..epochs.len()).contains(&epoch),
+        "round {round} ({first:?}): recovered epoch {epoch}, of {durable}..{}",
+        epochs.len()
+    );
+    assert_eq!(contents(&cell), epochs[epoch], "round {round} ({first:?}): epoch {epoch} differs");
+    for made in made.iter().filter(|made| made.commit.is_some()) {
+        assert_eq!(made.commit, Some(made.epoch as u64), "round {round}: {made:?}'s commit");
+        assert!(made.epoch <= epoch, "round {round} ({first:?}): {made:?} local, past {epoch}");
+    }
+    let mut expected: Vec<(u64, NewVersion)> = (made.iter())
+        .filter(|made| made.epoch <= epoch)
+        .map(|made| (made.epoch as u64, made.cut))
+        .collect();
+    assert_eq!(
+        cell.local_versions(0),
+        expected,
+        "round {round} ({first:?}): the versions recovered at epoch {epoch}, of {made:?}"
+    );
+
+    // Carrying on, making more, then a commit and a crash: every version made local is there.
+    let mut later = vec![epochs[epoch].clone()];
+    let (_, model, more) =
+        workload_versioning(&mut rng, &cell, &mut later, epochs[epoch].clone(), 0).await;
+    cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: a commit failed: {e:?}"));
+    let last = cell.last_commit().unwrap();
+    for made in &more {
+        let commit = epoch as u64 + made.epoch as u64;
+        assert_eq!(made.commit, Some(commit), "round {round}: {made:?}'s commit");
+        expected.push((commit, made.cut));
+    }
+    drop(cell);
+    let crashed = crashed_again(&crashed, first, round + ROUNDS);
+    let cell = LocalCell::open(crashed.clone(), OPTIONS).unwrap();
+    assert_eq!(cell.last_commit().unwrap(), last, "round {round} ({first:?}): carrying on");
+    assert_eq!(contents(&cell), model, "round {round} ({first:?}): carrying on");
+    assert_eq!(cell.local_versions(0), expected, "round {round} ({first:?}): carrying on");
 }

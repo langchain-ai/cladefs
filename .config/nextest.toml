@@ -74,7 +74,8 @@ not (
     | (package(extent_frame) & test(=tests::objects_of_raw_files_sectors_read_under_their_key_alone))
     | (package(fxfs) & test(=object_store::allocator::tests::test_compaction_of_middle_layer_keeps_its_removals))
     | (package(local_cell) & (
-        test(=footprint::tests::footprints_count_what_directories_of_the_hosts_hold)
+        test(/^cell::ephemeral::tests::(random_|openings_and_closings_)/)
+        | test(=footprint::tests::footprints_count_what_directories_of_the_hosts_hold)
         | test(=upload::encrypted::encrypted_cells_frame_in_place_writing_what_clear_cells_write)
         | test(=upload::encrypted::encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing)
         | test(=upload::encrypted::encrypted_cells_raw_files_and_logs_hold_no_plaintext)

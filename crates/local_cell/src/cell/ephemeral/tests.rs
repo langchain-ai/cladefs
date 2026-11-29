@@ -566,3 +566,368 @@ fn adv_open_ephemeral_held_length_overflow_must_return_err_not_panic() {
         .expect("overflowing held extent lengths must be refused");
     assert!(err.to_string().contains("overflow"), "unexpected error: {err:#}");
 }
+
+/// Random crash rounds of an ephemeral cell (board 6905's kin): what its random workloads hold,
+/// extents of one to three blocks, several a segment, written over and freed, its parent's extent
+/// freed, commits durable or only ordered, flushes, closings between commits and drained
+/// checkpoints, by commit.
+mod rounds {
+    use super::*;
+    use rand::rngs::StdRng;
+    use rand::{RngExt as _, SeedableRng as _};
+
+    /// Several extents a segment, so that checkpoints cover segments some of whose runs are freed;
+    /// and extents small enough that a segment fills between commits, so that commits span
+    /// segments (TASK-92.41), which checkpoints must cover whole.
+    fn options() -> Options {
+        Options {
+            segment_size: 4 * BLOCK as u64,
+            max_extent: 8 * BLOCK as u64,
+            ..Options::default()
+        }
+    }
+
+    /// The most blocks the workload grows an extent to, within `options().max_extent`.
+    const MOST_BLOCKS: usize = 6;
+
+    fn open_with(dir: &MemDir) -> LocalCell<MemDir> {
+        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let opening =
+            EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+        let cell = recovering.open_ephemeral(options(), opening).unwrap();
+        cell.made().unwrap();
+        cell
+    }
+
+    /// What the cell holds: its own extents' bytes, whether its parent's is held still, its root.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Model {
+        own: BTreeMap<u64, Vec<u8>>,
+        inherited: bool,
+        root: Vec<u8>,
+    }
+
+    impl Model {
+        fn new() -> Self {
+            Self { own: BTreeMap::new(), inherited: true, root: b"parent's root".to_vec() }
+        }
+    }
+
+    /// What `cell` holds, as a [`Model`].
+    fn contents(cell: &LocalCell<MemDir>) -> Model {
+        let mut model =
+            Model { own: BTreeMap::new(), inherited: false, root: cell.root().unwrap() };
+        for (extent, len) in cell.extents().unwrap() {
+            if extent == inherited() {
+                model.inherited = true;
+                continue;
+            }
+            assert_eq!(extent.cell, CHILD.id, "{extent:?} of neither cell");
+            let mut data = vec![0; len as usize];
+            cell.read(extent, 0, &mut data).unwrap_or_else(|err| panic!("{extent:?}: {err:#}"));
+            model.own.insert(extent.sequence, data);
+        }
+        model
+    }
+
+    fn blocks(rng: &mut StdRng, most: usize) -> Vec<u8> {
+        let blocks = rng.random_range(1..=most);
+        (0..blocks * BLOCK).map(|_| rng.random()).collect()
+    }
+
+    /// Runs a random workload on `cell` until it ends or fails, each commit's model pushed onto
+    /// `epochs` as it begins: returns the index of the last made durable, and what it holds.
+    async fn workload(
+        rng: &mut StdRng,
+        cell: &LocalCell<MemDir>,
+        epochs: &mut Vec<Model>,
+        mut model: Model,
+        mut durable: usize,
+    ) -> (usize, Model) {
+        let mut next = cell.info().unwrap().next_sequence;
+        let mut open: Vec<u64> = Vec::new();
+        for _ in 0..150 {
+            let result: Result<(), Error> = match rng.random_range(0..16) {
+                0..=4 => {
+                    let data = blocks(rng, 3);
+                    let sequence = next;
+                    next += 1;
+                    let written = cell.write(own(sequence), 0, &data).await;
+                    if written.is_ok() {
+                        model.own.insert(sequence, data);
+                        open.push(sequence);
+                    }
+                    written
+                }
+                5 if !open.is_empty() => {
+                    let sequence = open[rng.random_range(0..open.len())];
+                    let held = model.own[&sequence].len() / BLOCK;
+                    let offset = rng.random_range(0..=held.min(MOST_BLOCKS - 2)) * BLOCK;
+                    let data = blocks(rng, 2);
+                    let written = cell.write(own(sequence), offset as u64, &data).await;
+                    if written.is_ok() {
+                        let extent = model.own.get_mut(&sequence).unwrap();
+                        extent.resize(extent.len().max(offset + data.len()), 0);
+                        extent[offset..offset + data.len()].copy_from_slice(&data);
+                    }
+                    written
+                }
+                6..=7 if !model.own.is_empty() => {
+                    let keys: Vec<u64> = model.own.keys().copied().collect();
+                    let sequence = keys[rng.random_range(0..keys.len())];
+                    let freed = cell.free(own(sequence));
+                    if freed.is_ok() {
+                        model.own.remove(&sequence);
+                        open.retain(|open| *open != sequence);
+                    }
+                    freed
+                }
+                8 if model.inherited && rng.random_ratio(1, 3) => {
+                    let freed = cell.free(inherited());
+                    if freed.is_ok() {
+                        model.inherited = false;
+                    }
+                    freed
+                }
+                9..=11 => {
+                    let ordered = rng.random_bool(0.5);
+                    let root = rng.random_bool(0.5).then(|| format!("root {}", epochs.len()));
+                    if let Some(root) = &root {
+                        model.root = root.clone().into_bytes();
+                    }
+                    epochs.push(model.clone());
+                    open.clear();
+                    let root = root.as_deref().map(str::as_bytes);
+                    let committed = match ordered {
+                        true => cell.commit_ordered(root).await,
+                        false => cell.commit(root).await,
+                    };
+                    if committed.is_ok() && !ordered {
+                        durable = epochs.len() - 1;
+                    }
+                    committed
+                }
+                12 => {
+                    let flushed = cell.flush().await;
+                    if flushed.is_ok() {
+                        durable = epochs.len() - 1;
+                    }
+                    flushed
+                }
+                13 => cell.close_now().await.map(drop),
+                // A burst: more than two segments' worth written between two commits, the commit
+                // after spanning the segments they filled.
+                15 if rng.random_ratio(1, 3) => {
+                    let mut burst = Ok(());
+                    for _ in 0..8 {
+                        let data = blocks(rng, 3);
+                        let sequence = next;
+                        next += 1;
+                        burst = cell.write(own(sequence), 0, &data).await;
+                        if burst.is_err() {
+                            break;
+                        }
+                        model.own.insert(sequence, data);
+                        open.push(sequence);
+                    }
+                    match burst {
+                        Ok(()) => {
+                            epochs.push(model.clone());
+                            open.clear();
+                            let committed = cell.commit(None).await;
+                            if committed.is_ok() {
+                                durable = epochs.len() - 1;
+                            }
+                            committed
+                        }
+                        failed => failed,
+                    }
+                }
+                14 => {
+                    let drained = cell.flush().await;
+                    if drained.is_ok() {
+                        durable = epochs.len() - 1;
+                    }
+                    match drained {
+                        Ok(()) => cell.checkpoint(true).await.map(drop),
+                        failed => failed,
+                    }
+                }
+                _ => Ok(()),
+            };
+            if result.is_err() {
+                break;
+            }
+        }
+        (durable, model)
+    }
+
+    /// How a round's cell stops.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) enum Stop {
+        /// Its host losing power: its unsynced writes kept, or not, sector by sector.
+        PowerLoss,
+        /// Its host losing power, what it kept of its unsynced writes garbage or torn at times.
+        TornPowerLoss,
+        /// Its process killed, its host up, opened again and closed, then its host losing power.
+        KillThenPowerLoss,
+    }
+
+    fn crash(dir: &MemDir, stop: Stop, seed: u64) -> MemDir {
+        match stop {
+            Stop::PowerLoss => dir.crash(seed),
+            Stop::TornPowerLoss => dir.crash_corrupting(seed),
+            Stop::KillThenPowerLoss => {
+                let killed = dir.killed();
+                drop(open_with(&killed));
+                killed.crash(seed)
+            }
+        }
+    }
+
+    /// Round `round`: a random workload until its disk fails, the cell stopping as `stop` says;
+    /// opened again, it holds the state of a commit at least as late as the last made durable;
+    /// then another workload, a flush, a power loss, and it holds what it committed.
+    pub(super) async fn round(round: u64, stop: Stop) {
+        let mut rng = StdRng::seed_from_u64(round);
+        let dir = MemDir::serial();
+        make(&dir);
+        let cell = open_with(&dir);
+        let mut epochs = vec![Model::new()];
+        let first = cell.last_commit().unwrap();
+        dir.fail_after(Some(rng.random_range(0..800)));
+        let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::new(), 0).await;
+        std::mem::forget(cell);
+        let crashed = crash(&dir, stop, round);
+        crashed.fail_after(None);
+        let cell = open_with(&crashed);
+        let at = (cell.last_commit().unwrap() - first) as usize;
+        assert!(
+            (durable..epochs.len()).contains(&at),
+            "round {round} ({stop:?}): recovered commit {at}, of {durable}..{}",
+            epochs.len()
+        );
+        assert_eq!(contents(&cell), epochs[at], "round {round} ({stop:?}): commit {at}");
+
+        let recovered = epochs[at].clone();
+        let mut epochs = vec![recovered.clone()];
+        let (_, model) = workload(&mut rng, &cell, &mut epochs, recovered, 0).await;
+        cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        std::mem::forget(cell);
+        let crashed = crash(&crashed, stop, round + 1_000_000);
+        let cell = open_with(&crashed);
+        assert_eq!(contents(&cell), model, "round {round} ({stop:?}): carrying on");
+    }
+
+    /// The ephemeral cell in `dir`, opened, or why not.
+    fn try_open(dir: &MemDir) -> Result<LocalCell<MemDir>, Error> {
+        let recovering = LocalCell::recover_unmade(dir.clone())?;
+        let opening =
+            EphemeralOpening { parent: Some(parent()), keys: keys(), cache: None, held: None };
+        let cell = recovering.open_ephemeral(options(), opening)?;
+        cell.made()?;
+        Ok(cell)
+    }
+
+    /// Round `round` of the cut openings and closings: the cell a random round's first crash left
+    /// opened again, its disk failing at each of the opening's writes in turn, the host losing
+    /// power there; opened after, it holds a commit at least as late as its last made local. Then
+    /// opened whole, carrying on, flushed, and closed, its disk failing at a random write of the
+    /// closing's checkpoint, the host losing power: it holds all it committed. Returns how many
+    /// writes the opening made.
+    pub(super) async fn cut(round: u64) -> u64 {
+        let mut rng = StdRng::seed_from_u64(round);
+        let dir = MemDir::serial();
+        make(&dir);
+        let cell = open_with(&dir);
+        let mut epochs = vec![Model::new()];
+        let first = cell.last_commit().unwrap();
+        dir.fail_after(Some(rng.random_range(0..800)));
+        let (durable, _) = workload(&mut rng, &cell, &mut epochs, Model::new(), 0).await;
+        std::mem::forget(cell);
+        let crashed = dir.crash(round);
+        crashed.fail_after(None);
+        let check = |cell: &LocalCell<MemDir>, what: &str| {
+            let at = (cell.last_commit().unwrap() - first) as usize;
+            assert!(
+                (durable..epochs.len()).contains(&at),
+                "round {round} ({what}): recovered commit {at}, of {durable}..{}",
+                epochs.len()
+            );
+            assert_eq!(contents(cell), epochs[at], "round {round} ({what}): commit {at}");
+        };
+        let mut writes = 0;
+        loop {
+            let copy = crashed.crash(0);
+            copy.fail_after(Some(writes));
+            let opened = try_open(&copy);
+            let whole = opened.is_ok() && !copy.has_failed();
+            std::mem::forget(opened);
+            if whole {
+                break;
+            }
+            let again = copy.crash(writes);
+            let cell = try_open(&again).unwrap_or_else(|err| {
+                panic!("round {round}: opening cut at write {writes} left no cell: {err:#}")
+            });
+            check(&cell, &format!("opening cut at write {writes}"));
+            std::mem::forget(cell);
+            writes += 1;
+        }
+
+        // Opened whole, carrying on, flushed, then closed: its closing's checkpoint cut.
+        let cell = open_with(&crashed);
+        check(&cell, "opened whole");
+        let at = (cell.last_commit().unwrap() - first) as usize;
+        let mut later = vec![epochs[at].clone()];
+        let (_, model) = workload(&mut rng, &cell, &mut later, epochs[at].clone(), 0).await;
+        cell.commit(None).await.unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+        crashed.fail_after(Some(rng.random_range(0..40)));
+        let closed = cell.close().await;
+        std::mem::forget(cell);
+        let again = crashed.crash(round + 1_000_000);
+        let cell = try_open(&again).unwrap_or_else(|err| {
+            panic!("round {round}: a closing cut ({closed:?}) left no cell: {err:#}")
+        });
+        assert_eq!(contents(&cell), model, "round {round}: a closing cut ({closed:?})");
+        writes
+    }
+}
+
+/// An ephemeral cell crashing at random points of random workloads recovers the state of a commit
+/// at least as late as the last made local, and keeps what it committed through a second crash.
+#[tokio::test(flavor = "multi_thread")]
+async fn random_crashes_recover_a_prefix_of_its_commits() {
+    for round in 0..100 {
+        rounds::round(round, rounds::Stop::PowerLoss).await;
+    }
+}
+
+/// As [`random_crashes_recover_a_prefix_of_its_commits`], what the crashes keep of unsynced
+/// writes garbage or torn at times (TASK-680).
+#[tokio::test(flavor = "multi_thread")]
+async fn random_torn_crashes_recover_a_prefix_of_its_commits() {
+    for round in 0..100 {
+        rounds::round(round, rounds::Stop::TornPowerLoss).await;
+    }
+}
+
+/// As [`random_crashes_recover_a_prefix_of_its_commits`], the cell killed first, opened again and
+/// closed, then its host losing power (board 5744).
+#[tokio::test(flavor = "multi_thread")]
+async fn random_kills_then_power_losses_recover_a_prefix_of_its_commits() {
+    for round in 0..100 {
+        rounds::round(round, rounds::Stop::KillThenPowerLoss).await;
+    }
+}
+
+/// An ephemeral cell's opening cut by a power loss at each of its writes in turn, and its closing
+/// at a random one, leaves what opens again to at least what it made local.
+#[tokio::test(flavor = "multi_thread")]
+async fn openings_and_closings_cut_at_their_writes_open_again() {
+    let mut writes = 0;
+    for round in 0..100 {
+        writes += rounds::cut(round).await;
+    }
+    assert!(writes > 100, "{writes} writes in 100 openings");
+}
