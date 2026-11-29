@@ -1357,6 +1357,22 @@ impl<D: Dir> Uploader<D> {
             Some(writer) => writer.versions().await,
             None => Vec::new(),
         };
+        self.with_local(uploaded)
+    }
+
+    /// cladefs: [`Uploader::versions`], unless its writer's head is busy this instant: what a test
+    /// reads without awaiting, its daemon's state taken at one instant (board 15001).
+    #[cfg(madsim)]
+    pub fn try_versions(&self) -> Option<Versions> {
+        let uploaded = match self.shared.writer() {
+            Some(writer) => writer.try_versions()?,
+            None => Vec::new(),
+        };
+        Some(self.with_local(uploaded))
+    }
+
+    /// The versions the head names, `uploaded`, with those its commits cut that it names not yet.
+    fn with_local(&self, uploaded: Vec<bucket_cell::layout::Version>) -> Versions {
         let local = self.cell().local_versions(self.last_uploaded());
         let local = (local.into_iter())
             .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))

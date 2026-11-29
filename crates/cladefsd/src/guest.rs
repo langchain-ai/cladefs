@@ -74,7 +74,26 @@ impl Guest {
     /// Opens the cell at `path` to write, made of `capacity` bytes if it isn't there: its cell's
     /// ID.
     pub async fn open(&self, path: &Path, capacity: u64) -> Result<u64, Errno> {
-        let opening = Opening::Create(capacity, Kind::Fxfs);
+        self.opening(path, Opening::Create(capacity, Kind::Fxfs)).await
+    }
+
+    /// cladefs: opens a new managed cell of `tenant`'s, of `capacity` bytes, forked from version
+    /// `version` of `from`, as a VM restored from a snapshot opens its cell (`OPEN_FORK`, board
+    /// 15001): its cell's ID.
+    pub async fn open_forked(
+        &self,
+        tenant: u64,
+        from: cladefs_core::CellId,
+        version: u64,
+        capacity: u64,
+    ) -> Result<u64, Errno> {
+        let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
+        let opening = Opening::ForkOf { tenant: from.tenant, cell: from.id, version, capacity };
+        self.opening(Path::new(&target), opening).await
+    }
+
+    /// Opens the cell at `path` to write, as `opening` says: its cell's ID.
+    async fn opening(&self, path: &Path, opening: Opening) -> Result<u64, Errno> {
         let reply = self
             .call(&Request::Open {
                 path: path.to_owned(),

@@ -759,6 +759,13 @@ impl<B: Bucket> Writer<B> {
         self.held.lock().await.head.versions.clone()
     }
 
+    /// cladefs: [`Writer::versions`], unless what it holds is busy this instant: what a test reads
+    /// of it without awaiting, its daemon's state taken at one instant (board 15001).
+    #[cfg(madsim)]
+    pub fn try_versions(&self) -> Option<Vec<layout::Version>> {
+        Some(self.held.try_lock()?.head.versions.clone())
+    }
+
     /// cladefs: drops the versions `ids` names, those the cell's head names of them, and those of
     /// segments it is yet to acknowledge, which its acknowledgements name not: the head
     /// swapped to name them no more, with the condition every swap has (rule `head_swap`), a writer

@@ -1710,6 +1710,47 @@ impl Cache {
     pub fn bytes(&self) -> u64 {
         self.shards.iter().map(Shard::bytes).sum()
     }
+
+    /// cladefs: what each shard keeps that an opening of its directory finds again (board 15001):
+    /// its objects' keys, with the parts of each it keeps (`TAIL` among them) and each part's byte
+    /// range in its file; but no part being written or punched, nor an object forgotten or being
+    /// removed, which no opening finds as kept. With the bytes they hold, none while a part is
+    /// busy, its bytes counted as it is written. Not where in their order of use each is, which an
+    /// opening has from their files' times.
+    #[cfg(madsim)]
+    pub fn holdings(&self) -> Holdings {
+        let mut busy = false;
+        let shards = (self.shards.iter())
+            .map(|shard| {
+                let index = shard.kept.lock().unwrap();
+                (index.objects.iter())
+                    .filter(|(key, object)| !object.forgotten && !index.removing.contains(*key))
+                    .map(|(key, object)| {
+                        busy |= !object.busy.is_empty();
+                        let parts = object
+                            .kept
+                            .keys()
+                            .copied()
+                            .filter(|part| !object.busy.contains_key(part))
+                            .map(|part| (part, object.place(part)))
+                            .collect();
+                        (key.clone(), parts)
+                    })
+                    .collect()
+            })
+            .collect();
+        let bytes = (!busy).then(|| self.bytes());
+        Holdings { shards, bytes }
+    }
+}
+
+/// cladefs: what a cache keeps ([`Cache::holdings`]): of each shard, in order, the parts of each
+/// object kept with their byte ranges, by its key; and the bytes they hold, if no part was busy.
+#[cfg(madsim)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Holdings {
+    pub shards: Vec<BTreeMap<String, BTreeMap<u64, Range<u64>>>>,
+    pub bytes: Option<u64>,
 }
 
 /// Locks the directory `dir`, as a cache that has it does: fails if another has. cladefs: a

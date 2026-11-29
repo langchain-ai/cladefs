@@ -955,6 +955,22 @@ impl CachingKms {
         takings.entries.len()
     }
 
+    /// cladefs: the KEKs it keeps of cells, by cell and generation: those it made, waiting for
+    /// their cells' first takings here, and those unwrapped and held still (board 15001). What a
+    /// test compares with each cell's head's own, unwrapped afresh on a host started on the same
+    /// durable state: a KEK kept is its head's, or none.
+    #[cfg(madsim)]
+    pub fn keks(&self) -> Vec<(CellId, u32, Arc<Secret>)> {
+        let takings = self.takings.lock().unwrap();
+        (takings.entries.iter())
+            .filter_map(|(&(cell, generation), entry)| match entry {
+                TakingEntry::Pending { secret, .. } => Some((cell, generation, secret.clone())),
+                TakingEntry::Done { secret, .. } => Some((cell, generation, secret.upgrade()?)),
+                TakingEntry::InFlight { .. } => None,
+            })
+            .collect()
+    }
+
     /// Whether `cell` is known shredded on this host (TASK-545, board 2486).
     pub fn is_shredded(&self, cell: CellId) -> bool {
         self.shredded.lock().unwrap().contains(&cell)

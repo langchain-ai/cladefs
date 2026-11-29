@@ -55,10 +55,16 @@ class ParseTest(unittest.TestCase):
             seeds.known("# x\nephemeral_cells_survive_disk_faults host \\d+ never answered\n")
 
     def test_the_repositorys_list_parses_and_names_the_simulations_tests(self):
-        """Empty once every bug it lists is fixed; each line it has, a test of tests/madsim.rs."""
-        simulation = (seeds.ROOT / "crates" / "cladefs" / "tests" / "madsim.rs").read_text()
+        """Empty once every bug it lists is fixed; each line it has, a test of tests/madsim.rs
+        or one of its submodules under tests/madsim/."""
+        madsim_dir = seeds.ROOT / "crates" / "cladefs" / "tests"
+        sources = "\n".join(
+            path.read_text()
+            for path in [madsim_dir / "madsim.rs", *sorted((madsim_dir / "madsim").rglob("*.rs"))]
+        )
         for listed in seeds.known(seeds.KNOWN.read_text()):
-            self.assertIn(f"fn {listed.test}(", simulation)
+            name = listed.test.rsplit("::", 1)[-1]
+            self.assertIn(f"fn {name}(", sources)
 
     def test_a_panics_message_is_what_it_says_up_to_its_note(self):
         self.assertEqual(seeds.panic_of(" WARN x\n" + panic("the cell noted on hosts [0, 2]")),

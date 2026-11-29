@@ -484,6 +484,47 @@ copy's bucket's collector stopped between its read of the cell's head, its listi
 deletions while a fork or a mirror goes, and the case stops hosts at their steps, not collectors
 (board 14576). `local_cell::sim`'s aimed steps and TLC find those.
 
+## Reopening anywhere (board 15001, 2026-11-29)
+
+The bugs a hunt found on 2026-11-28 shared a shape: an error, retry, resume or restart path left
+memory differing from what was stored, and nothing healed it (boards 14755, 14767, 14773, 14819).
+Their principle, state recomputed from storage and never patched in memory on an error path, has a
+check of its own, the "restarts from the disks alone" above: `crates/cladefs/tests/madsim/reopen.rs`.
+
+- **What is copied, at one instant**: the host's disk as a kill of its process leaves it, every
+  write kept, synced or not, its locks gone (`host_fs::copy_disk`: a process kill, not a power
+  loss, so that the copy differs from the live disk by nothing a crash would lose); the bucket's
+  objects as they landed (`InMemory::fork`); and what the live daemon holds that mirrors them
+  (`cladefsd::held`), read without awaiting, so that madsim runs nothing between the three.
+- **The shadow**: a daemon booted on the copies, at an address of its own, with the host's token,
+  its own peer, its bucket fault-free, its disk's calls never failing: a daemon started afresh on
+  the host's durable state, sharing nothing with the live world, which runs on. The cells the live
+  daemon's VM processes have open open again on it, as they reconnect.
+- **What is compared**: the open cells' kind and capacity; and, of a cell whose last commit was
+  told done at rest with nothing written since, its extents and their lengths, its own and inherited
+  bytes, its last commit's number, and its versions' IDs, uploaded or local. Each part cache disk's
+  objects and parts and their bytes, as the shadow's cache finds them at its boot (ignoring an
+  unwritten part whose 4 KiB filesystem blocks are all already allocated by another kept part of the
+  same object, which `SEEK_DATA` cannot distinguish from data on reopen and `Shard::part` rejects by
+  CRC on read). Each KEK the live KMS keeps of a cell against its head's, unwrapped afresh. And what
+  the shadow's boot and openings throw away of the disk, but the cells' own files and the cells at
+  versions kept open for forks: what the live daemon left that no state of its accounts for.
+- **What is not, and why**: what is progress rather than state (a cell's uploads, its head's
+  epoch: a fresh daemon takes the head anew and uploads what the live one had yet to); what a fresh
+  daemon starts empty and fills as it works (the extent cache and its placements, kept cells,
+  footprints of closed cells, connections); what the control API sets and its callers set again
+  after a restart (quotas, weights, upload intervals, disk governance); runtime state (disk health,
+  governors, timers); parts being written and objects being removed; and anything of a cell a commit
+  failed or wrote past, whose outcome no state yet decides.
+- **The workload**: one host, its part cache on two disks of a JBOD (24 KiB total budget with
+  incompressible 4 KiB blocks so evictions run); cells spread across multiple tenants; writes
+  committed at every level, frees, versions made and dropped, cells opened, closed and reopened,
+  restores (some of versions never made) and forks, deletes, tenant key forgets
+  (`ForgetTenantKeys`), reads through the part cache; faults turned on and off (the disk's calls, a
+  cache disk dying alone, `host_fs::faults::kill_disk`, the bucket out of reach, host crashes),
+  BUGGIFY as the seed says. A check after a step one time in four, three in five after a step that
+  failed, and one after the heal.
+
 ## What FoundationDB does that we don't (2026-11-20)
 
 Read in `~/src/foundationdb` at 7e7611f82 (2026-11-06). The user asked for this to be compared

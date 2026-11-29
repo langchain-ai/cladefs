@@ -17,6 +17,8 @@
 
 #[path = "madsim/regions.rs"]
 mod regions;
+#[path = "madsim/reopen.rs"]
+mod reopen;
 
 use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
 use cladefs::cladefsd::control::proto::{
@@ -32,7 +34,12 @@ const CONTROL: u16 = 7000;
 
 /// The address of host `host`'s daemon's control API.
 fn control(host: u8) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, host)), CONTROL)
+    SocketAddr::new(host_ip(host), CONTROL)
+}
+
+/// cladefs: host `host`'s address on the simulated network.
+fn host_ip(host: u8) -> IpAddr {
+    IpAddr::V4(Ipv4Addr::new(10, 0, 0, host))
 }
 
 /// The port of the daemons' peers' service, on each host's address.
@@ -51,20 +58,57 @@ struct Kept {
     peers: Option<u8>,
     /// Whether they keep ephemeral cells (doc-25).
     ephemeral: bool,
+    /// cladefs: of hosts with peers, how many directories their part caches keep their shards in
+    /// beyond the first, each a disk of a JBOD of its own (`CLADEFSD_PART_CACHE`, board 15001).
+    more_shards: u8,
+    /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
+    /// so that they evict.
+    cache_bytes: Option<u64>,
 }
 
 impl Kept {
     /// Nothing more.
-    const NONE: Self = Self { peers: None, ephemeral: false };
+    const NONE: Self = Self { peers: None, ephemeral: false, more_shards: 0, cache_bytes: None };
 
     /// Of `count` hosts, peers serving each other parts of the bucket's objects (TASK-406.2).
     const fn peers(count: u8) -> Self {
-        Self { peers: Some(count), ephemeral: false }
+        Self { peers: Some(count), ..Self::NONE }
     }
 
     /// Of `count` hosts, peers keeping ephemeral cells.
     fn ephemeral(count: u8) -> Self {
-        Self { peers: Some(count), ephemeral: true }
+        Self { peers: Some(count), ephemeral: true, ..Self::NONE }
+    }
+
+    /// cladefs: the directories of the part cache's shards of a host whose root is `root`, if it
+    /// keeps one: each a disk of its own ([`host_fs::faults::kill_disk`] kills one alone).
+    fn shards(&self, root: &Path) -> Vec<PathBuf> {
+        match self.peers {
+            None => Vec::new(),
+            Some(_) => std::iter::once(root.join("cache"))
+                .chain((1..=self.more_shards).map(|shard| root.join(format!("cache{shard}"))))
+                .collect(),
+        }
+    }
+}
+
+/// cladefs: who a booting daemon is on the simulated network (board 15001): at address `ip`, its
+/// control API at [`CONTROL`] there and its peers' service at [`PEERS`], at placement token
+/// `token`, its peers at the addresses `peers` (its [`Kept::peers`] count's hosts', or its own
+/// alone). A host is at its own number's address, token and peers ([`Seat::host`]); a shadow
+/// (`workloads::reopen`) at an address of its own, with the host's token, its own peer.
+#[derive(Clone, Debug)]
+struct Seat {
+    ip: IpAddr,
+    token: u64,
+    peers: Option<Vec<IpAddr>>,
+}
+
+impl Seat {
+    /// Host `host`'s seat, its peers as `kept` says.
+    fn host(host: u8, kept: Kept) -> Self {
+        let peers = kept.peers.map(|count| (1..=count).map(host_ip).collect());
+        Self { ip: host_ip(host), token: u64::from(host), peers }
     }
 }
 
@@ -88,6 +132,12 @@ enum Home {
 /// Boots host `host`'s daemon, its cell directories under `root`, its cells in `home`'s bucket, at
 /// placement token `host`, keeping what `kept` says, and serves for as long as the host runs.
 async fn boot(host: u8, root: &Path, home: Home, kept: Kept, fast: Option<Arc<FastBuckets>>) {
+    boot_at(Seat::host(host, kept), root, home, kept, fast).await;
+}
+
+/// Boots a daemon at `seat`, as [`boot`] boots a host's.
+async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<Arc<FastBuckets>>) {
+    let Seat { ip, token, peers } = seat;
     // As a host's process boots: its statics anew, its node started again by madsim itself too, as
     // after a boot failing (`BOOT_FAILED`), which `node_local::restart` doesn't start.
     node_local::starting();
@@ -110,15 +160,18 @@ async fn boot(host: u8, root: &Path, home: Home, kept: Kept, fast: Option<Arc<Fa
     };
     let mut vars = vec![
         ("CLADEFSD_BUCKET", url),
-        ("CLADEFSD_TOKEN", host.to_string()),
-        ("CLADEFSD_GRPC", control(host).to_string()),
+        ("CLADEFSD_TOKEN", token.to_string()),
+        ("CLADEFSD_GRPC", SocketAddr::new(ip, CONTROL).to_string()),
         ("CLADEFSD_TENANTS", tenants),
         ("CLADEFSD_ROOTS", root.display().to_string()),
     ];
-    if let Some(count) = kept.peers {
-        let peers: Vec<String> = (1..=count).map(|host| peer(host).to_string()).collect();
+    if let Some(peers) = peers {
+        let peers: Vec<String> =
+            peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
+        let shards: Vec<String> =
+            kept.shards(root).iter().map(|shard| shard.display().to_string()).collect();
         vars.extend([
-            ("CLADEFSD_PEER_ADDRESS", peer(host).to_string()),
+            ("CLADEFSD_PEER_ADDRESS", SocketAddr::new(ip, PEERS).to_string()),
             ("CLADEFSD_PEERS", peers.join(",")),
             // The tests' peer credentials (board 8437), read as a host's are: the simulated
             // network has no TLS.
@@ -126,8 +179,11 @@ async fn boot(host: u8, root: &Path, home: Home, kept: Kept, fast: Option<Arc<Fa
                 "CLADEFSD_PEER_TLS",
                 concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls").to_owned(),
             ),
-            ("CLADEFSD_PART_CACHE", root.join("cache").display().to_string()),
+            ("CLADEFSD_PART_CACHE", shards.join(":")),
         ]);
+        if let Some(bytes) = kept.cache_bytes {
+            vars.push(("CLADEFSD_PART_CACHE_BYTES", bytes.to_string()));
+        }
     }
     if kept.ephemeral {
         vars.push(("CLADEFSD_EPHEMERAL", root.join("ephemeral").display().to_string()));
@@ -142,7 +198,8 @@ async fn boot(host: u8, root: &Path, home: Home, kept: Kept, fast: Option<Arc<Fa
         daemon.use_bucket(bucket);
     }
     if let Some(fast) = fast {
-        let (config, large_extent) = fast.config(host);
+        // As the host whose token it has: its zone's, its threshold.
+        let (config, large_extent) = fast.config(u8::try_from(token).unwrap());
         daemon.use_fast_wal(config, large_extent);
     }
     if let Err(err) = daemon.boot(&root.join("vms.sock"), Some(256 << 20)).await {
@@ -178,8 +235,28 @@ fn set_daemon(daemon: Arc<cladefs::cladefsd::Daemon>) {
 }
 
 fn current_daemon() -> Option<Arc<cladefs::cladefsd::Daemon>> {
-    let key = (std::thread::current().id(), madsim::plugin::node());
+    daemon_on(madsim::plugin::node())
+}
+
+/// cladefs: the daemon simulated node `node` booted last, if it booted one.
+fn daemon_on(node: madsim::task::NodeId) -> Option<Arc<cladefs::cladefsd::Daemon>> {
+    let key = (std::thread::current().id(), node);
     daemons().lock().unwrap().get(&key).cloned()
+}
+
+/// cladefs: forgets the daemon simulated node `node` booted, the node killed.
+fn forget_daemon(node: madsim::task::NodeId) {
+    let key = (std::thread::current().id(), node);
+    daemons().lock().unwrap().remove(&key);
+}
+
+/// cladefs: kills simulated host `node` and starts it again, as `node_local::restart` does, its
+/// daemon forgotten between: so that none takes the killed one, which says it serves still, for
+/// the one its start boots (board 15001).
+async fn restart_host(node: madsim::task::NodeId) {
+    node_local::kill(node).await;
+    forget_daemon(node);
+    madsim::runtime::Handle::current().restart(node);
 }
 
 /// What a host's daemon whose boot failed says as it exits, which has its node started again, as a
@@ -234,6 +311,14 @@ const ODDS: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
 /// failed as the seed says, and what heals it. Their KMS's master key is each host's own
 /// environment's ([`boot`]).
 fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>) {
+    let (bucket, seeded, _) = world_of_objects();
+    (bucket, seeded)
+}
+
+/// cladefs: what [`world`] makes, with the objects its bucket keeps, as they landed, behind its
+/// faults: what a shadow's copy of the bucket is made of ([`reopen`], board 15001).
+fn world_of_objects()
+-> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>, Arc<object_store::memory::InMemory>) {
     // Once a process: a determinism check runs the test twice in it.
     let _ = cladefs::cladefsd::logging::to_stderr();
     bucket_cell::buggify::enable(madsim::runtime::Handle::current().seed());
@@ -242,12 +327,12 @@ fn world() -> (Arc<RoutedBucket>, Arc<bucket_cell::faults::Seeded>) {
     let objects = Arc::new(object_store::memory::InMemory::new());
     // Board 14493: its requests let go one at a time, the one the seed picks of all waiting, as
     // local_cell::sim's bucket completes them: one may wait out any number of others.
-    let seeded = bucket_cell::faults::Seeded::new(objects, madsim::rand::random(), ODDS);
+    let seeded = bucket_cell::faults::Seeded::new(objects.clone(), madsim::rand::random(), ODDS);
     let seeded = Arc::new(seeded);
     madsim::task::spawn(seeded.clone().schedule(SCHEDULED_EVERY));
     let backend = bucket_cell::faults::SeededBackend(seeded.clone());
     let bucket = ObjectBucket::new(Arc::new(backend), "");
-    (Arc::new(bucket.unrouted()), seeded)
+    (Arc::new(bucket.unrouted()), seeded, objects)
 }
 
 /// cladefs: how many zones' fast WAL buckets the hosts append their fast WAL cells' commits to

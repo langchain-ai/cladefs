@@ -119,6 +119,10 @@ mod grpc;
 /// cladefs: a simulated guest's connection, under madsim (doc-24, TASK-685.6).
 #[cfg(madsim)]
 pub mod guest;
+/// cladefs: what a daemon holds that mirrors what it keeps durable, for the madsim world's
+/// reopening (board 15001).
+#[cfg(madsim)]
+pub mod held;
 mod http;
 pub mod logging;
 pub mod memory;

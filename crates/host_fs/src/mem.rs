@@ -75,7 +75,9 @@ struct FileData {
     durable: Vec<u8>,
     /// What changed since its last sync, in order.
     changes: Vec<FileChange>,
-    /// Its blocks of [`HOLE`] bytes given back, written since none.
+    /// Its blocks of [`HOLE`] bytes given back, or never written: past its end once it was
+    /// extended, as a file system leaves a file's extension sparse (board 15001). Written since,
+    /// none.
     holes: BTreeSet<u64>,
     /// Its holes as of its last sync, which a crash keeps where its bytes there are zeros still
     /// (board 5452).
@@ -134,13 +136,21 @@ impl FileData {
 
     fn write(&mut self, at: usize, bytes: &[u8]) {
         if self.data.len() < at + bytes.len() {
-            self.data.resize(at + bytes.len(), 0);
+            self.extend(at + bytes.len());
         }
         self.data[at..at + bytes.len()].copy_from_slice(bytes);
         let blocks = at as u64 / HOLE..(at + bytes.len()).div_ceil(HOLE as usize) as u64;
         self.holes.retain(|block| !blocks.contains(block));
         self.changes.push(FileChange::Write(at, bytes.to_vec()));
         self.modified = SystemTime::now();
+    }
+
+    /// Extends it to `len` bytes, with zeros: its whole blocks past its end holes, as a file
+    /// system leaves a file's extension, whose `SEEK_DATA` finds no data there (board 15001).
+    fn extend(&mut self, len: usize) {
+        let blocks = (self.data.len() as u64).div_ceil(HOLE)..(len as u64).div_ceil(HOLE);
+        self.holes.extend(blocks);
+        self.data.resize(len, 0);
     }
 
     fn allocated(&self) -> u64 {
@@ -150,15 +160,18 @@ impl FileData {
     }
 
     /// As a crash leaves it, of `data`: its holes as of its last sync, those still within `data`
-    /// and zeros there, what a write since the sync, kept, filled no more (board 5452).
+    /// and zeros there, what a write since the sync, kept, filled no more (board 5452); and the
+    /// whole blocks past its end as of its last sync that hold zeros, as an extension since leaves
+    /// them (board 15001).
     fn crashed(&self, data: Vec<u8>) -> Self {
         let zeros = |block: u64| {
             let start = (block * HOLE) as usize;
             data.get(start..start + HOLE as usize)
                 .is_some_and(|bytes| bytes.iter().all(|&b| b == 0))
         };
+        let extended = (self.durable.len() as u64).div_ceil(HOLE)..(data.len() as u64 / HOLE);
         let holes: BTreeSet<u64> =
-            self.durable_holes.iter().copied().filter(|&b| zeros(b)).collect();
+            self.durable_holes.iter().copied().chain(extended).filter(|&b| zeros(b)).collect();
         let durable_holes = holes.clone();
         Self { holes, durable_holes, modified: self.modified, ..Self::new(data) }
     }
@@ -457,7 +470,13 @@ impl Fs {
     /// Cuts or extends the file `inode` to `len` bytes, extended with zeros.
     pub fn set_len(&mut self, inode: u64, len: u64) -> io::Result<()> {
         let file = self.file(inode)?;
-        file.data.resize(len as usize, 0);
+        match file.data.len() < len as usize {
+            true => file.extend(len as usize),
+            false => {
+                file.data.truncate(len as usize);
+                file.holes.retain(|&block| block < len.div_ceil(HOLE));
+            }
+        }
         file.changes.push(FileChange::SetLen(len as usize));
         file.modified = SystemTime::now();
         Ok(())
@@ -640,6 +659,26 @@ mod tests {
 
     /// Board 5452: what a file's holes give back its disk counts free, and a crash keeps the holes
     /// a sync made durable, while those punched since are lost with the punch, as on a real disk.
+    /// Board 15001: a file extended, by a write past its end or a new length, holds no data in
+    /// the whole blocks between, as a file system leaves them: a cache that finds an object's parts
+    /// by its file's data found parts never written.
+    #[test]
+    fn extensions_leave_holes() {
+        let mut fs = Fs::new();
+        let file = fs.create(Path::new("/f")).unwrap();
+        fs.write(file, 0, &[1; 100]).unwrap();
+        fs.write(file, 3 * HOLE, &[2; 10]).unwrap();
+        let written = 3 * HOLE + 10;
+        assert_eq!(fs.data_ranges(file, written).unwrap(), vec![0..HOLE, 3 * HOLE..written]);
+        fs.set_len(file, 6 * HOLE).unwrap();
+        let ranges = vec![0..HOLE, 3 * HOLE..4 * HOLE];
+        assert_eq!(fs.data_ranges(file, 6 * HOLE).unwrap(), ranges);
+        assert_eq!(fs.stat(file).unwrap().allocated, 2 * HOLE);
+        fs.set_len(file, HOLE / 2).unwrap();
+        fs.set_len(file, 2 * HOLE).unwrap();
+        assert_eq!(fs.data_ranges(file, 2 * HOLE).unwrap(), vec![0..HOLE]);
+    }
+
     #[test]
     fn holes_are_counted_free_and_kept_once_synced() {
         let mut fs = Fs::new();

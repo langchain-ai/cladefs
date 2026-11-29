@@ -58,6 +58,11 @@ fn disk() -> Arc<Disk> {
     let mut disks = DISKS.lock().unwrap();
     let found = disks.iter().position(|(of, _, _)| *of == host);
     match found {
+        // A disk given ([`copy_disk`]): its node's own from its first call, as it was given.
+        Some(at) if disks[at].1 == GIVEN => {
+            disks[at].1 = generation;
+            disks[at].2.clone()
+        }
         Some(at) if disks[at].1 != generation => {
             let seed = match node {
                 Some(_) => madsim::rand::random::<u64>(),
@@ -85,6 +90,38 @@ pub fn lose(node: madsim::task::NodeId) {
     let host = (std::thread::current().id(), Some(node));
     DISKS.lock().unwrap().retain(|(of, _, _)| *of != host);
 }
+
+/// cladefs: gives simulated node `to`, a node not yet started, a copy of node `from`'s disk as a
+/// kill of `from`'s process would leave it, this instant: everything written, synced or not, as
+/// the host's kernel keeps a dead process's writes, and none of its locks (board 15001). `to`'s
+/// first call finds it so, crashing nothing, and the two disks go their own ways from then on. A
+/// shadow host booted on it opens what `from`'s daemon left on its disk, where `from` runs on.
+pub fn copy_disk(from: madsim::task::NodeId, to: madsim::task::NodeId) {
+    let simulation = std::thread::current().id();
+    let mut disks = DISKS.lock().unwrap();
+    let fs = match disks.iter().find(|(of, _, _)| *of == (simulation, Some(from))) {
+        Some((_, _, disk)) => disk.fs.lock().unwrap().clone(),
+        None => mem::Fs::new(),
+    };
+    disks.retain(|(of, _, _)| *of != (simulation, Some(to)));
+    disks.push(((simulation, Some(to)), GIVEN, Disk::new(fs, 0)));
+}
+
+/// cladefs: what simulated node `node`'s disk holds this instant, as written, synced or not: each
+/// file and directory by its path from the root (relative), with what `stat` says of it, in
+/// order. What a test compares a disk with as it was before something worked on it (board 15001).
+pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
+    let host = (std::thread::current().id(), Some(node));
+    let disks = DISKS.lock().unwrap();
+    match disks.iter().find(|(of, _, _)| *of == host) {
+        Some((_, _, disk)) => disk.fs.lock().unwrap().walk().into_iter().collect(),
+        None => BTreeMap::new(),
+    }
+}
+
+/// The generation a disk [`copy_disk`] gave a node is at until its first call: none a node is ever at,
+/// so that its first call takes it as its own, uncrashed.
+const GIVEN: u64 = u64::MAX;
 
 /// `work` on the current host's file system.
 fn with<T>(work: impl FnOnce(&mut mem::Fs) -> io::Result<T>) -> io::Result<T> {
@@ -114,6 +151,27 @@ pub mod faults {
         pub const NONE: Self = Self { fail: 0.0, reads: 0.0 };
     }
 
+    /// cladefs: has the disk mounted at `dir` on simulated node `node` fail every call under it
+    /// with `EIO` from now on, as a disk of a JBOD that died does, until [`revive_disk`]: so that
+    /// what keeps a shard on each of several disks meets one going away while the others serve
+    /// (board 15001). A file opened under it before fails too.
+    pub fn kill_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        let host = (std::thread::current().id(), Some(node));
+        let dir = super::components(dir);
+        let mut dead = super::DEAD.lock().unwrap();
+        if !dead.iter().any(|(of, at)| *of == host && *at == dir) {
+            dead.push((host, dir));
+        }
+    }
+
+    /// cladefs: has the disk at `dir` on `node` that [`kill_disk`] killed serve again, all it
+    /// held as it was.
+    pub fn revive_disk(node: madsim::task::NodeId, dir: &std::path::Path) {
+        let host = (std::thread::current().id(), Some(node));
+        let dir = super::components(dir);
+        super::DEAD.lock().unwrap().retain(|(of, at)| !(*of == host && *at == dir));
+    }
+
     /// Has the calls of every host's disk of this simulation fail from now on as `odds` says:
     /// [`Odds::NONE`] heals them.
     pub fn set(odds: Odds) {
@@ -124,6 +182,27 @@ pub mod faults {
             all.push((simulation, odds));
         }
     }
+}
+
+/// cladefs: the disks dead ([`faults::kill_disk`]): by the host whose they are, at the components
+/// of the directories they are mounted at.
+static DEAD: Mutex<Vec<(Host, Vec<OsString>)>> = Mutex::new(Vec::new());
+
+/// cladefs: fails a call on what is at the components `at` with `EIO` if a dead disk of the current
+/// host holds it ([`faults::kill_disk`]).
+fn dead(at: &[OsString]) -> io::Result<()> {
+    let Ok(_) = madsim::runtime::Handle::try_current() else { return Ok(()) };
+    let host = (std::thread::current().id(), Some(madsim::plugin::node()));
+    let dead = DEAD.lock().unwrap();
+    match dead.iter().find(|(of, dir)| *of == host && at.starts_with(dir)) {
+        Some(_) => Err(errno(libc::EIO)),
+        None => Ok(()),
+    }
+}
+
+/// cladefs: [`dead`], of `path`.
+fn dead_at(path: &Path) -> io::Result<()> {
+    dead(&components(path))
 }
 
 /// The odds the disks' calls fail at ([`faults::set`]), of each simulation: by its thread, as madsim
@@ -326,6 +405,7 @@ impl OpenOptions {
     pub fn open(&self, path: impl AsRef<Path>) -> io::Result<File> {
         assert_may_block("OpenOptions::open");
         let path = path.as_ref();
+        dead_at(path)?;
         let disk = disk();
         let mut fs = disk.fs.lock().unwrap();
         let inode = match fs.lookup(path) {
@@ -357,7 +437,8 @@ impl OpenOptions {
             locks.opened
         };
         let position = Arc::new(Mutex::new(0));
-        Ok(File { disk, inode, opening, append: self.append, position })
+        let at = Arc::new(components(path));
+        Ok(File { disk, inode, opening, append: self.append, position, at })
     }
 }
 
@@ -371,6 +452,9 @@ pub struct File {
     append: bool,
     /// Its offset, which its clones share, as a descriptor's `dup`s do.
     position: Arc<Mutex<u64>>,
+    /// cladefs: the components of the path it was opened at, which a dead disk holding it fails
+    /// its calls by ([`dead`]).
+    at: Arc<Vec<OsString>>,
 }
 
 impl std::fmt::Debug for Disk {
@@ -403,6 +487,7 @@ impl File {
     }
 
     fn with<T>(&self, work: impl FnOnce(&mut mem::Fs) -> io::Result<T>) -> io::Result<T> {
+        dead(&self.at)?;
         let mut fs = self.disk.fs.lock().unwrap();
         work(&mut fs)
     }
@@ -446,6 +531,7 @@ impl File {
             opening: self.opening,
             append: self.append,
             position: self.position.clone(),
+            at: self.at.clone(),
         })
     }
 
@@ -552,6 +638,7 @@ impl Seek for File {
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
     assert_may_block("metadata");
     let path = path.as_ref();
+    dead_at(path)?;
     read_faulted(format_args!("a stat of {}", path.display()))?;
     with(|fs| Ok(Metadata::of(fs.stat(fs.lookup(path)?)?)))
 }
@@ -567,6 +654,7 @@ pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<Metadata> {
 pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir");
     let path = path.as_ref();
+    dead_at(path)?;
     with(|fs| {
         faulted(format_args!("making the directory {}", path.display()), true)?;
         fs.create_dir(path)
@@ -576,6 +664,7 @@ pub fn create_dir(path: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("create_dir_all");
+    dead_at(path.as_ref())?;
     with(|fs| {
         let mut at = PathBuf::from("/");
         for name in components(path.as_ref()) {
@@ -597,6 +686,7 @@ pub fn create_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_file");
     let path = path.as_ref();
+    dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing {}", path.display()), false)?;
         fs.remove(path, false)
@@ -607,6 +697,7 @@ pub fn remove_file(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir");
     let path = path.as_ref();
+    dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing the directory {}", path.display()), false)?;
         fs.remove(path, true)
@@ -617,6 +708,7 @@ pub fn remove_dir(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("remove_dir_all");
     let path = path.as_ref();
+    dead_at(path)?;
     with(|fs| {
         faulted(format_args!("removing {} and all in it", path.display()), false)?;
         fs.remove_all(path)
@@ -627,6 +719,8 @@ pub fn remove_dir_all(path: impl AsRef<Path>) -> io::Result<()> {
 pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("rename");
     let (from, to) = (from.as_ref(), to.as_ref());
+    dead_at(from)?;
+    dead_at(to)?;
     with(|fs| {
         faulted(format_args!("renaming {} to {}", from.display(), to.display()), false)?;
         fs.rename(from, to)
@@ -636,6 +730,8 @@ pub fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
 #[track_caller]
 pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()> {
     assert_may_block("hard_link");
+    dead_at(from.as_ref())?;
+    dead_at(to.as_ref())?;
     with(|fs| {
         faulted(
             format_args!("linking {} at {}", from.as_ref().display(), to.as_ref().display()),
@@ -648,6 +744,7 @@ pub fn hard_link(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<()>
 #[track_caller]
 pub fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
     assert_may_block("read");
+    dead_at(path.as_ref())?;
     with(|fs| {
         read_faulted(format_args!("reading {}", path.as_ref().display()))?;
         Ok(fs.data(fs.lookup(path.as_ref())?)?.to_vec())
@@ -681,6 +778,7 @@ pub fn copy(from: impl AsRef<Path>, to: impl AsRef<Path>) -> io::Result<u64> {
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
     assert_may_block("read_dir");
     let path = path.as_ref();
+    dead_at(path)?;
     with(|fs| {
         let read = (fs.list(path)?.into_iter())
             .map(|(name, stat)| DirEntry {
@@ -698,6 +796,7 @@ pub fn read_dir(path: impl AsRef<Path>) -> io::Result<ReadDir> {
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     assert_may_block("canonicalize");
     let path = path.as_ref();
+    dead_at(path)?;
     with(|fs| fs.lookup(path).map(drop))?;
     Ok(std::iter::once(OsStr::new("/").to_owned()).chain(components(path)).collect())
 }

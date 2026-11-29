@@ -341,6 +341,13 @@ pub fn bucket_runtime() -> Result<tokio::runtime::Handle, Failure> {
     bucket_runtime_on(crate::Host::process())
 }
 
+/// cladefs: `host`'s KMS, if something made it ([`kms_on`]): what reads it without making it, a
+/// test reading what a host holds (board 15001).
+#[cfg(madsim)]
+pub fn made_kms_on(host: &crate::Host) -> Option<Arc<keys::CachingKms>> {
+    host.bucket_state().pooled.get().cloned()
+}
+
 /// cladefs: `host`'s KMS, initialized on first use.
 pub fn kms_on(host: &crate::Host) -> Result<Arc<keys::CachingKms>, Failure> {
     let state = host.bucket_state();

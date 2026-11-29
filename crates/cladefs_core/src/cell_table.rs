@@ -486,6 +486,21 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
             .collect()
     }
 
+    /// cladefs: the cells connections write, open, by their keys, their connections not gone: what
+    /// a test opens again on a daemon started on what this one's left durable (board 15001).
+    #[cfg(madsim)]
+    pub fn written(&self) -> Vec<(PathBuf, Arc<S>)> {
+        let inner = self.inner.lock().unwrap();
+        (inner.entries.iter())
+            .filter_map(|(key, entry)| match entry {
+                Entry::Writer { connection, cell, .. } if connection.strong_count() > 0 => {
+                    Some((key.clone(), cell.upgrade()?))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// cladefs: the keys of the cells a kept cell is kept open of (TASK-141.4).
     pub fn kept_keys(&self) -> Vec<PathBuf> {
         let mut inner = self.inner.lock().unwrap();

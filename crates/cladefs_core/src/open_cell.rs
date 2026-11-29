@@ -1892,6 +1892,17 @@ impl OpenCell {
         uploaded.chain(local).collect()
     }
 
+    /// cladefs: the IDs of the versions [`OpenCell::versions`] says, uploaded or not, unless its
+    /// writer's head is busy this instant: what a test reads without awaiting, its daemon's state
+    /// taken at one instant (board 15001).
+    #[cfg(madsim)]
+    pub fn try_versions(&self) -> Option<BTreeSet<u64>> {
+        let Some(uploader) = self.uploader.as_ref() else { return Some(BTreeSet::new()) };
+        let versions = uploader.try_versions()?;
+        let uploaded = versions.uploaded.into_iter().map(|version| version.id);
+        Some(uploaded.chain(versions.local.into_iter().map(|(_, made)| made.id)).collect())
+    }
+
     /// cladefs: drops the versions `ids` names: the head names them no more, those not uploaded yet
     /// never. Forks of one keep what they inherited of it until they go.
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Error> {
