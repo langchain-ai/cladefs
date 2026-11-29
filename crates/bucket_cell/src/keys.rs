@@ -960,6 +960,14 @@ impl CachingKms {
         self.shredded.lock().unwrap().contains(&cell)
     }
 
+    /// How many times the control API had the host forget `tenant`'s keys
+    /// ([`CachingKms::revoked`]): what an open, which takes its keys over awaits, compares as it
+    /// ends, a forget meanwhile having revoked the rings registered then, not its own (board
+    /// 14810).
+    fn told_epoch(&self, tenant: u64) -> u64 {
+        self.ledger.lock().unwrap().refused.told_epochs.get(&tenant).copied().unwrap_or(0)
+    }
+
     /// cladefs: probes the KMS of `cell`'s bucket with a throwaway wrap to see whether a previous
     /// refusal has lifted (TASK-606, board 2608, board 2704).
     async fn probe(&self, cell: CellId) -> Result<(), Error> {
@@ -1924,6 +1932,8 @@ pub async fn ring(
     head: &Head,
     writes: bool,
 ) -> Result<Arc<Ring>, Error> {
+    // Before any KEK is asked for: a forget of its tenant from here on is one it answers to.
+    let told = keys.kms.told_epoch(cell.tenant);
     let mut state = RingState::default();
     state.take(keys, cell, head).await?;
     if writes {
@@ -1934,7 +1944,7 @@ pub async fn ring(
         })?;
         state.encrypting = Some(KeyId { cell: cell.id, generation: newest });
     }
-    let finish = |mut state: RingState| -> Arc<Ring> {
+    let finish = |mut state: RingState| -> Result<Arc<Ring>, Error> {
         state.keks = keys.held.lock().unwrap().clone();
         let ring = Arc::new(Ring {
             state: RwLock::new(Arc::new(state)),
@@ -1947,14 +1957,23 @@ pub async fn ring(
         if keys.kms.is_shredded(cell) {
             ring.revoke();
         }
-        ring
+        // Its tenant forgotten since it began, a KEK the KMS answered before then in it: that
+        // forget revoked the rings registered as it ran, not this one, registered after. Refused
+        // as the host refuses the tenant now (board 14810). A forget after this look revokes it,
+        // registered before it.
+        if keys.kms.told_epoch(cell.tenant) != told {
+            ring.revoke();
+            let forgotten = || Error::Kms(format!("tenant {} forgotten", cell.tenant));
+            return Err(keys.kms.refuses(cell).unwrap_or_else(forgotten));
+        }
+        Ok(ring)
     };
     // Whether its head has its keys, and with them all it inherits from other cells: its parent's
     // checked, no ancestor's head read.
     if !head.deks.is_empty() {
         return match head.origin() {
             Some(at) if !state.holds(at.parent) => Err(Error::Inherited { cell, from: at.parent }),
-            _ => Ok(finish(state)),
+            _ => finish(state),
         };
     }
     let mut origin = head.origin();
@@ -1972,7 +1991,7 @@ pub async fn ring(
         }
         state.take(&CellKeys::of(parent, &found, keys.kms.clone()), parent, &found).await?;
     }
-    Ok(finish(state))
+    finish(state)
 }
 
 /// The ring `cell`'s writer would hold, its head `head`, to encrypt what it writes of the cell's
@@ -3302,7 +3321,6 @@ mod tests {
     /// `HostRing::hold` would give the host's fetchers. A forget scoped to the cell is caught there
     /// (`ring`'s `is_shredded`), a tenant's not. Refused as the host refuses the tenant now.
     #[test]
-    #[ignore = "board 14810: a tenant forgotten while a cell's KEK unwrap is in flight leaves the open's ring unrevoked"]
     fn opens_in_flight_as_their_tenant_is_forgotten_are_refused() {
         let dir = tempfile::tempdir().unwrap();
         let local = LocalKms::open(dir.path().join("kms")).unwrap();
