@@ -1484,6 +1484,9 @@ struct Parts {
     /// cladefs: per part, how many of its placements pin it ([`CachedExtent::place_pinned`],
     /// board 15017): while any does, nothing evicts it.
     pins: Vec<u32>,
+    /// cladefs: how many parts are currently `Present` with `pins[part] == 0`. An extent is in
+    /// `cache.eviction` iff `evictable > 0` (review 242 finding 1264).
+    evictable: usize,
     /// cladefs: per part placed, its home while its slot holds no slab: placed, holding no memory
     /// (`slabs::HostSlabs::place`), or depopulated as it was evicted. A page-in takes it, filling
     /// it where it is; a part present holds its home in its slot.
@@ -1566,6 +1569,7 @@ impl CachedExtent {
             revoked: false,
             placements: vec![0; count],
             pins: vec![0; count],
+            evictable: 0,
             homes: std::iter::repeat_with(|| None).take(count).collect(),
         };
         let eviction_id = cache.next_eviction_id.fetch_add(1, Ordering::Relaxed);
@@ -1628,6 +1632,9 @@ impl CachedExtent {
                 .iter()
                 .enumerate()
                 .filter_map(|(part, slot)| {
+                    if parts.pins[part] > 0 {
+                        return None;
+                    }
                     let PartSlot::Present(slab) = slot else { return None };
                     let (fd, off, len) = slab.residency_handle();
                     Some((part, fd, off, len))
@@ -1973,16 +1980,19 @@ impl CachedExtent {
                 };
                 parts.cold_strikes[part] = 0;
                 self.present.fetch_sub(1, Ordering::Relaxed);
+                if parts.pins[part] == 0 {
+                    parts.evictable -= 1;
+                }
                 evictions.push(Eviction { part, slab, token });
             }
             parts.windows.retain(|_, window| window.strong_count() > 0);
             let mapped = !parts.windows.is_empty();
             let was_mapped = self.mapped.swap(mapped, Ordering::Relaxed);
-            if !evictions.is_empty() && self.present.load(Ordering::Relaxed) == 0 {
+            if !evictions.is_empty() && parts.evictable == 0 {
                 if let Some(cache) = self.cache.upgrade() {
                     cache.eviction_remove(self.eviction_id);
                 }
-            } else if was_mapped != mapped && self.present.load(Ordering::Relaxed) > 0 {
+            } else if was_mapped != mapped && parts.evictable > 0 {
                 if let Some(cache) = self.cache.upgrade() {
                     cache.eviction_set_mapped(
                         self.eviction_id,
@@ -2102,18 +2112,22 @@ impl CachedExtent {
                     if let Some(cache) = &upgraded {
                         cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
                     }
-                    if self.present.fetch_add(1, Ordering::Relaxed) == 0 {
-                        table.windows.retain(|_, window| window.strong_count() > 0);
-                        let mapped = !table.windows.is_empty();
-                        self.mapped.store(mapped, Ordering::Relaxed);
-                        if let Some(cache) = upgraded {
-                            cache.eviction_upsert(
-                                self.eviction_id,
-                                self.arena,
-                                mapped,
-                                self.used.load(Ordering::Relaxed),
-                                Arc::downgrade(&self),
-                            );
+                    self.present.fetch_add(1, Ordering::Relaxed);
+                    if table.pins[part] == 0 {
+                        table.evictable += 1;
+                        if table.evictable == 1 {
+                            table.windows.retain(|_, window| window.strong_count() > 0);
+                            let mapped = !table.windows.is_empty();
+                            self.mapped.store(mapped, Ordering::Relaxed);
+                            if let Some(cache) = upgraded {
+                                cache.eviction_upsert(
+                                    self.eviction_id,
+                                    self.arena,
+                                    mapped,
+                                    self.used.load(Ordering::Relaxed),
+                                    Arc::downgrade(&self),
+                                );
+                            }
                         }
                     }
                 }
@@ -2276,36 +2290,52 @@ impl CachedExtent {
     pub async fn place_pinned(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
         let placed = self.place(pages.clone()).await?;
         let mut table = self.parts.with(Mutex::lock);
+        let was_evictable = table.evictable;
         for part in self.parts_of(pages) {
+            if table.pins[part] == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
+                table.evictable -= 1;
+            }
             table.pins[part] += 1;
+        }
+        if was_evictable > 0
+            && table.evictable == 0
+            && let Some(cache) = self.cache.upgrade()
+        {
+            cache.eviction_remove(self.eviction_id);
         }
         Ok(placed)
     }
 
     /// cladefs: ends a [`CachedExtent::place_pinned`] of its pages `pages`: unpinned, then
-    /// unplaced ([`CachedExtent::unplace`]). If an eviction popped this extent while pinned,
-    /// puts it back in the eviction index so its present parts can be evicted again.
+    /// unplaced ([`CachedExtent::unplace`]). Restores the extent in the eviction index whenever
+    /// its evictable part count rises from zero.
     pub fn unplace_pinned(self: &Arc<Self>, pages: Range<u64>) {
-        let reindex = {
+        {
             let mut table = self.parts.with(Mutex::lock);
-            let mut unpinned = false;
+            let was_evictable = table.evictable;
             for part in self.parts_of(pages.clone()) {
                 let pins = &mut table.pins[part];
                 *pins = pins.checked_sub(1).expect("a part unpinned, not pinned");
-                if *pins == 0 {
-                    unpinned = true;
+                if *pins == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
+                    table.evictable += 1;
                 }
             }
-            unpinned && !table.revoked && self.present.load(Ordering::Relaxed) > 0
-        };
-        if reindex && let Some(cache) = self.cache.upgrade() {
-            cache.eviction_upsert(
-                self.eviction_id,
-                self.arena,
-                self.mapped.load(Ordering::Relaxed),
-                self.used.load(Ordering::Relaxed),
-                Arc::downgrade(self),
-            );
+            if was_evictable == 0
+                && table.evictable > 0
+                && !table.revoked
+                && let Some(cache) = self.cache.upgrade()
+            {
+                table.windows.retain(|_, window| window.strong_count() > 0);
+                let mapped = !table.windows.is_empty();
+                self.mapped.store(mapped, Ordering::Relaxed);
+                cache.eviction_upsert(
+                    self.eviction_id,
+                    self.arena,
+                    mapped,
+                    self.used.load(Ordering::Relaxed),
+                    Arc::downgrade(self),
+                );
+            }
         }
         self.unplace(pages);
     }
@@ -2635,6 +2665,44 @@ mod placement {
             let home = cached.parts.with(Mutex::lock).homes[0].as_ref().map(PartSlab::location);
             assert_eq!(home, Some(placed[0].at), "its home given up");
             cached.unplace(0..part_pages);
+        });
+    }
+
+    /// Pinning part 0 of a two-part extent keeps part 0 resident across cache relief without
+    /// hiding part 1 when part 1 is evicted and faulted back in (review 242 finding 1264).
+    #[test]
+    fn pinned_part_does_not_hide_reloaded_unpinned_part_from_relief() {
+        let (arena, cached) = two_parts();
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let _ = cached.place_pinned(0..part_pages).await.unwrap();
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            assert!(present_at(&cached, 0).is_some());
+            assert!(present_at(&cached, part_pages).is_some());
+
+            // Relief evicts unpinned part 1 while keeping pinned part 0.
+            let evicted = evict_least_used(Some(arena), |_| false);
+            assert_eq!(evicted, extent_frame::PART);
+            assert!(present_at(&cached, 0).is_some(), "pinned part 0 evicted");
+            assert!(present_at(&cached, part_pages).is_none(), "unpinned part 1 stayed");
+
+            // Reloading unpinned part 1 while part 0 stays pinned must make part 1 evictable again.
+            assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            assert!(present_at(&cached, part_pages).is_some());
+            let evicted_again = evict_least_used(Some(arena), |_| false);
+            assert_eq!(evicted_again, extent_frame::PART);
+            assert!(present_at(&cached, 0).is_some(), "pinned part 0 evicted on second pass");
+            assert!(
+                present_at(&cached, part_pages).is_none(),
+                "reloaded part 1 hidden from relief"
+            );
+
+            // Unpinning part 0 makes part 0 evictable as well.
+            cached.unplace_pinned(0..part_pages);
+            assert_eq!(evict_least_used(Some(arena), |_| false), extent_frame::PART);
+            assert!(present_at(&cached, 0).is_none());
         });
     }
 }

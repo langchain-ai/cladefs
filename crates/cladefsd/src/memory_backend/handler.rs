@@ -391,20 +391,30 @@ fn image_layout(regions: &[GuestRegion]) -> Vec<u64> {
         .collect()
 }
 
-/// A persist's deadline: the VM process killed if it is not dropped in time, which the VM
-/// process going then ends its handler, whatever it waits for.
+/// A persist's deadline: on Linux, kills the VM process atomically through its pidfd if not
+/// dropped in time; on macOS, where `kill(2)` cannot guard against PID reuse, shuts down the
+/// backend socket so the persist unblocks and the VMM exits on backend loss (review 242 finding
+/// 1262).
 struct Deadline(#[allow(dead_code, reason = "dropped, it lets the watch go")] mpsc::Sender<()>);
 
 impl Deadline {
-    fn arm(peer: &Peer, deadline: Duration) -> std::io::Result<Self> {
+    fn arm(
+        #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] peer: &Peer,
+        writer: &Arc<Mutex<UnixStream>>,
+        deadline: Duration,
+    ) -> std::io::Result<Self> {
+        #[cfg(target_os = "linux")]
         let peer = peer.try_clone()?;
+        let socket = writer.lock().unwrap().try_clone()?;
         let (armed, watch) = mpsc::channel::<()>();
         std::thread::Builder::new().name("cladefsd persist deadline".into()).spawn(move || {
             if watch.recv_timeout(deadline) == Err(RecvTimeoutError::Timeout) {
-                log::error!("cladefsd: a VM's persist passed its deadline, {deadline:?}: killed");
+                log::error!("cladefsd: a VM's persist passed its deadline, {deadline:?}: ended");
+                #[cfg(target_os = "linux")]
                 if let Err(err) = peer.kill() {
                     log::error!("cladefsd: killing a VM process past its persist: {err}");
                 }
+                let _ = socket.shutdown(Shutdown::Both);
             }
         })?;
         Ok(Self(armed))
@@ -499,9 +509,15 @@ enum Event {
     Persist(PersistAsked),
 }
 
+/// Independent limits on what a connecting VM process may declare in its handshake (review 242
+/// finding 1260): bounds layout size and region count regardless of what the peer sends.
+const MAX_HANDSHAKE_REGIONS: usize = 64;
+const MAX_HANDSHAKE_RAM_BYTES: u64 = 1 << 40;
+
 /// One VM's memory, served.
 struct Vm {
     tenant: Arc<Tenant>,
+    embedded: Arc<EmbeddedCell>,
     cell: Arc<OpenCell>,
     blocks: Arc<BlockDevice>,
     /// Frames to the VM process, from this thread and the reader.
@@ -569,6 +585,12 @@ impl Vm {
             // Its windows' extents come and go as the guest maps them, its faults served here.
             return Err("windows for a VM process with no userfaultfd (board 15017)".into());
         }
+        if regions.len() > MAX_HANDSHAKE_REGIONS {
+            return Err(format!(
+                "{} regions in the handshake, past the limit of {MAX_HANDSHAKE_REGIONS}",
+                regions.len()
+            ));
+        }
         let ps = page_size();
         for region in &regions {
             let aligned = |n: u64| n.is_multiple_of(ps);
@@ -583,18 +605,22 @@ impl Vm {
                 return Err(format!("{region:?} is not of whole host pages"));
             }
         }
+        let end = regions
+            .iter()
+            .filter(|r| r.pmem_id.is_none())
+            .map(|r| r.offset + r.size as u64)
+            .max()
+            .unwrap_or(0);
+        if end > MAX_HANDSHAKE_RAM_BYTES {
+            return Err(format!(
+                "handshake guest RAM ends at {end:#x}, past the limit of {MAX_HANDSHAKE_RAM_BYTES:#x}"
+            ));
+        }
         let runtime = tenant.daemon().runtime().handle().clone();
         let cell = embedded.open_cell().clone();
-        let device =
-            embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
-        let blocks = BlockDevice::open(
-            storage_device::DeviceHolder::new(device),
-            block_device::Options::default(),
-        )
-        .map_err(|err| format!("its memory cell's image: {err:#}"))?;
+        let blocks = open_blocks(&embedded)?;
         let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
         let ram = || regions.iter().filter(|r| r.pmem_id.is_none());
-        let end = ram().map(|r| r.offset + r.size as u64).max().unwrap_or(0);
         if image == 0 && end > 0 {
             // A new memory cell, a booting VM's: made its memory, of zeros.
             blocks.resize(end).map_err(|err| format!("its image made {end} bytes: {err:#}"))?;
@@ -611,6 +637,7 @@ impl Vm {
         let (requests, windows) = mpsc::channel();
         let mut vm = Self {
             tenant,
+            embedded,
             cell,
             blocks,
             writer: writer.clone(),
@@ -710,6 +737,7 @@ impl Vm {
         range: Range<u64>,
         placed: Option<&Arc<Placed>>,
     ) -> Result<(), String> {
+        let ps = page_size();
         let image_at = self.regions[index].image_at;
         let start = image_at + range.start;
         let runs =
@@ -717,12 +745,23 @@ impl Vm {
         for (run, contents) in runs {
             let offset = run.start - image_at;
             let len = run.end - run.start;
+            if !offset.is_multiple_of(ps) || !len.is_multiple_of(ps) {
+                return Err(format!(
+                    "image run {offset:#x}..{:#x} is not whole {ps}-byte host pages (board 14855)",
+                    offset + len
+                ));
+            }
             let (extent, at) = match contents {
                 None | Some(Contents::Zeros) => {
                     listing.entries.push(Entry::Zeros { offset, len });
                     continue;
                 }
                 Some(Contents::Extent { extent, offset: at }) => {
+                    if !at.is_multiple_of(ps) {
+                        return Err(format!(
+                            "extent {extent:?} offset {at:#x} is not a multiple of {ps}-byte host pages (board 14855)"
+                        ));
+                    }
                     (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
                 }
             };
@@ -1006,6 +1045,11 @@ impl Vm {
         }
         drop(steps);
         let Listing { entries, fds, pieces, placed, .. } = listing;
+        // For an eager VM process, page every pinned part in before sending the map so a page-in
+        // failure never leaves the VM partially remapped (review 242 finding 1259).
+        if matches!(self.filling, Filling::Eager) {
+            self.page_in_pieces(&pieces)?;
+        }
         self.send_map(index, entries, &fds)?;
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from, to);
@@ -1284,7 +1328,7 @@ impl Vm {
     /// a VM restored from the version maps its windows from; then each range of them mapped anew
     /// from the image, shared again, as its windows' budget allows.
     fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
-        let _deadline = Deadline::arm(&self.peer, self.persist_deadline)
+        let _deadline = Deadline::arm(&self.peer, &self.writer, self.persist_deadline)
             .map_err(|err| format!("a persist's deadline: {err}"))?;
         let kept = (self.grow_image()).and_then(|()| self.keep_private(asked)).and_then(|kept| {
             self.commit_image(&kept.windows)?;
@@ -1302,6 +1346,9 @@ impl Vm {
             }
             Err(err) => {
                 log::error!("cladefsd: persisting a VM's memory: {err}");
+                // Discard any uncommitted writes, discards, or resize staged on `self.blocks` so a
+                // later persist cannot commit bytes from this failed attempt (review 242 finding 1261).
+                self.blocks = open_blocks(&self.embedded)?;
                 serde_json::json!({ "error": err })
             }
         };
@@ -1464,29 +1511,27 @@ impl Vm {
     /// entry maps it, else a copy of its bytes; under the part's lock, which an eviction takes, so
     /// that nothing moves it between the look and the install (specs/placed-parts,
     /// checkUnderLock).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, reason = "eager parts are paged in before send_map")
+    )]
     fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => self.install_with(uffd, index, offset, len),
-            // Its mapping's own to fault in, the kernel's, from the arena's pages: paged in.
-            Filling::Eager => self.page_in(index, offset, len),
+            // Already paged in before `send_map` by `page_in_pieces`.
+            Filling::Eager => Ok(()),
         }
     }
 
-    /// Pages in the parts the pieces of region `index` from `offset`, `len` bytes, map, each at its
-    /// placement, for a VM process with no userfaultfd, whose kernel faults its pages in from them
-    /// (board 15017): pinned as they were placed, they stay.
-    fn page_in(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
+    /// Pages in the parts that `pieces` map, each at its placement, for a VM process with no
+    /// userfaultfd, whose kernel faults its pages in from them (board 15017): pinned as they were
+    /// placed, they stay. Called before `send_map` so a page-in failure never leaves the VM
+    /// partially remapped (review 242 finding 1259).
+    fn page_in_pieces(&self, pieces: &[(u64, Piece)]) -> Result<(), String> {
         let ps = page_size();
-        let region = &self.regions[index];
-        let end = offset + len;
-        let start = region.pieces.range(..=offset).next_back().map_or(offset, |(&at, _)| at);
-        for (&at, piece) in region.pieces.range(start..end) {
-            let (from, to) = (at.max(offset), (at + piece.len).min(end));
-            if from >= to {
-                continue;
-            }
-            let pages = piece.page + (from - at) / ps..piece.page + (to - at).div_ceil(ps);
+        for (_, piece) in pieces {
+            let pages = piece.page..piece.page + piece.len.div_ceil(ps);
             for page in pages {
                 (self.runtime)
                     .block_on(piece.cached.clone().bring_in(page))
@@ -1668,10 +1713,20 @@ fn keep_private_pages(
     Ok(kept)
 }
 
+/// Opens a fresh [`BlockDevice`] view over `embedded`'s cell, discarding any uncommitted writes
+/// from an earlier handle.
+fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
+    let device =
+        embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
+    BlockDevice::open(storage_device::DeviceHolder::new(device), block_device::Options::default())
+        .map_err(|err| format!("its memory cell's image: {err:#}"))
+}
+
 /// Writes the private pages a VM process with no userfaultfd sent with its persist, `pages` runs
 /// in `file` ([`protocol::PrivatePages`]), into its memory cell's image, `blocks`, as
 /// [`keep_private_pages`] writes what it reads: each run within one region of guest memory, of
-/// `regions`. What it wrote.
+/// `regions`. Streams the run table in O(1) memory, validating every run before mutating `blocks`
+/// (review 242 findings 1260, 1261). What it wrote.
 fn keep_sent_pages(
     regions: &[Region],
     blocks: &BlockDevice,
@@ -1679,32 +1734,49 @@ fn keep_sent_pages(
     file: &File,
 ) -> Result<Kept, String> {
     let ps = page_size();
-    let end = regions.iter().map(|r| r.described.offset + r.described.size as u64).max();
-    let runs = protocol::read_private_runs(file, pages, ps, end.unwrap_or(0))
-        .map_err(|err| format!("its private pages: {err}"))?;
-    let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
-    let mut buf = vec![0u8; PERSIST_CHUNK];
-    for (run, mut from) in runs {
-        let (index, region) = (regions.iter().enumerate())
+    let end =
+        regions.iter().map(|r| r.described.offset + r.described.size as u64).max().unwrap_or(0);
+    let region_of = |run: &Range<u64>| {
+        (regions.iter().enumerate())
             .find(|(_, r)| {
                 let start = r.described.offset;
                 start <= run.start && run.end <= start + r.described.size as u64
             })
             .filter(|(_, r)| !r.is_window())
-            .ok_or_else(|| format!("private pages {run:#x?}, in no region of guest memory"))?;
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("private pages {run:#x?}, in no region of guest memory"),
+                )
+            })
+    };
+    // Pass 1: validate the entire run table in O(1) memory before touching `blocks`.
+    protocol::for_each_private_run(file, pages, ps, end, |run, _| {
+        region_of(&run)?;
+        Ok(())
+    })
+    .map_err(|err| format!("its private pages: {err}"))?;
+
+    // Pass 2: stream runs and write pages into `blocks`.
+    let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
+    let mut buf = vec![0u8; PERSIST_CHUNK];
+    protocol::for_each_private_run(file, pages, ps, end, |run, mut from| {
+        let (index, region) = region_of(&run)?;
         let mut at = run.start;
         while at < run.end {
             let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
-            (file.read_exact_at(bytes, from))
-                .map_err(|err| format!("reading its private pages at {from:#x}: {err}"))?;
-            write_pages(blocks, region.image_at + (at - region.described.offset), bytes, ps)?;
+            file.read_exact_at(bytes, from)?;
+            write_pages(blocks, region.image_at + (at - region.described.offset), bytes, ps)
+                .map_err(std::io::Error::other)?;
             at += bytes.len() as u64;
             from += bytes.len() as u64;
         }
         let node_of = |at: u64| at / node_bytes(blocks);
         let nodes = node_of(run.start)..=node_of(run.end - 1);
         kept.nodes.extend(nodes.map(|node| (index, node)));
-    }
+        Ok(())
+    })
+    .map_err(|err| format!("its private pages: {err}"))?;
     Ok(kept)
 }
 

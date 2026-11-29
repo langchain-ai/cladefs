@@ -260,8 +260,8 @@ fn run(args: &Args, log: &Log) -> Result<i32, Ending> {
         serve_api(path, log.clone(), requests, interrupt.clone())?;
     }
     let vmm = match &args.config {
-        Some(config) => Vmm::boot(config)?,
-        None if args.api.is_some() => Vmm::await_load(&rx)?,
+        Some(config) => Vmm::boot(config, &interrupt)?,
+        None if args.api.is_some() => Vmm::await_load(&rx, &interrupt)?,
         None => return Err("neither --config-file nor --api-sock: nothing to run".into()),
     };
     vmm.serve(&rx, &interrupt, log)
@@ -280,13 +280,16 @@ fn serve_vsock(machine: &Machine, path: &Path) -> Result<Server, String> {
 
 impl Vmm {
     /// Boots the microVM the configuration file at `path` describes.
-    fn boot(path: &Path) -> Result<Self, Ending> {
+    fn boot(path: &Path, interrupt: &Interrupt) -> Result<Self, Ending> {
         let text = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
         let config: Value =
             serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let plan = plan(&config)?;
         let backend = (plan.memory_backend.as_deref())
-            .map(|path| BackendMemory::connect(path, plan.config.mem_size))
+            .map(|path| {
+                let wake = interrupt.clone();
+                BackendMemory::connect(path, plan.config.mem_size, move || wake.interrupt())
+            })
             .transpose()?;
         let machine = match &backend {
             Some(backend) => {
@@ -317,14 +320,14 @@ impl Vmm {
     /// Waits for the API's `PUT /snapshot/load`, refusing every other request meanwhile, and
     /// loads the snapshot it names. A load that fails is refused, and the next awaited; one that
     /// failed as the extent daemon went ends the VMM, as Firecracker's does.
-    fn await_load(rx: &mpsc::Receiver<Request>) -> Result<Self, Ending> {
+    fn await_load(rx: &mpsc::Receiver<Request>, interrupt: &Interrupt) -> Result<Self, Ending> {
         loop {
             let request = rx.recv().map_err(|_| "the API went before a snapshot was loaded")?;
             let Action::Load(load) = request.action else {
                 let _ = request.reply.send(Err("no microVM yet: load a snapshot first".into()));
                 continue;
             };
-            match Self::load(load) {
+            match Self::load(load, interrupt) {
                 Ok(vmm) => {
                     // Its requester's answer: the API thread waits for it.
                     let _ = request.reply.send(Ok(None));
@@ -343,7 +346,7 @@ impl Vmm {
 
     /// The microVM `load`'s snapshot holds, its extent store devices on the cells and daemon it
     /// says, its vsock at its own path or the snapshot's.
-    fn load(load: Load) -> Result<Self, Ending> {
+    fn load(load: Load, interrupt: &Interrupt) -> Result<Self, Ending> {
         let snapshot = match &load.memory {
             MemoryFrom::File(memory) => Snapshot::open_split(&load.snapshot, memory),
             MemoryFrom::Cell(_) | MemoryFrom::Backend(_) => {
@@ -387,7 +390,9 @@ impl Vmm {
                 (machine, Some(memory), None)
             }
             MemoryFrom::Backend(path) => {
-                let backend = BackendMemory::connect(&path, config.mem_size)?;
+                let wake = interrupt.clone();
+                let backend =
+                    BackendMemory::connect(&path, config.mem_size, move || wake.interrupt())?;
                 let machine = Machine::restore_onto(&snapshot, config, backend.ram().clone());
                 (machine, None, Some(backend))
             }
@@ -397,6 +402,10 @@ impl Vmm {
             memory.take_given_back();
         }
         Ok(Self::serving(machine, kept, !load.resume, memory, backend)?)
+    }
+
+    fn backend_lost(&self) -> bool {
+        self.backend.as_ref().is_some_and(BackendMemory::is_lost)
     }
 
     /// Runs the microVM, serving the API's requests between its runs, until it ends: 0 once
@@ -410,8 +419,12 @@ impl Vmm {
     ) -> Result<i32, Ending> {
         interrupt.set(self.machine.stop_handle());
         loop {
+            if self.backend_lost() {
+                log.say("the memory backend went");
+                return Ok(CLADEFSD_LOST);
+            }
             if !self.paused {
-                // A request ends the run (`Interrupt`), and is served below.
+                // A request or backend loss ends the run (`Interrupt`), and is handled below.
                 match self.machine.run() {
                     Ok(ExitReason::Stopped) => {}
                     Ok(ExitReason::Reset | ExitReason::Poweroff) => return Ok(0),
@@ -427,8 +440,21 @@ impl Vmm {
                     Ok(other) => return Err(format!("the machine stopped: {other:?}").into()),
                     Err(e) => return Err(format!("the machine failed: {e}").into()),
                 }
+                if self.backend_lost() {
+                    log.say("the memory backend went");
+                    return Ok(CLADEFSD_LOST);
+                }
             }
             let request = match self.paused {
+                true if self.backend.is_some() => {
+                    match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+                        Ok(request) => request,
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err("the API went with the microVM paused".into());
+                        }
+                    }
+                }
                 true => rx.recv().map_err(|_| "the API went with the microVM paused")?,
                 false => match rx.try_recv() {
                     Ok(request) => request,
@@ -439,11 +465,18 @@ impl Vmm {
             let outcome = self.handle(request.action);
             // Its requester's answer: the API thread waits for it.
             let _ = request.reply.send(outcome);
+            if self.backend_lost() {
+                log.say("the memory backend went");
+                return Ok(CLADEFSD_LOST);
+            }
         }
     }
 
     fn handle(&mut self, action: Action) -> Answer {
         match action {
+            Action::Vm { paused: false } if self.backend_lost() => {
+                Err("the memory backend went".into())
+            }
             Action::Vm { paused: false } if self.released => {
                 Err("the extent store devices' cells are released: open them first (PATCH \
                  /cladefs/extents)"

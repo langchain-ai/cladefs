@@ -811,6 +811,51 @@ fn eager_vms_are_listed_whole_and_send_their_private_pages() {
     );
 }
 
+/// A rejected eager persist (invalid second run) must not leave its first run's writes staged in
+/// the memory cell's BlockDevice for a later successful persist to commit (review 242 finding 1261).
+#[test]
+fn failed_eager_persist_does_not_leak_staged_writes() {
+    use std::os::unix::fs::FileExt as _;
+    let ps = page_size();
+    const PAGES: u64 = 16;
+    let size = PAGES * ps;
+    let mut image = Vec::with_capacity(size as usize);
+    for page in 0..PAGES {
+        image.extend(pattern(page as u8 + 1, ps as usize));
+    }
+    let versions = Versions::of(&image, 0..0);
+    let (a, _a_serving) = versions.restore_eager("eager-rollback");
+    let persisted = a.serve_maps();
+
+    // Send a malformed private-pages file: run 0 overwrites page 0 with 0xee, run 1 is past end.
+    let bad = tempfile::tempfile().unwrap();
+    let mut tbl = Vec::new();
+    for (off, len) in [(0u64, ps), (size, ps)] {
+        tbl.extend_from_slice(&off.to_le_bytes());
+        tbl.extend_from_slice(&len.to_le_bytes());
+    }
+    bad.write_all_at(&tbl, 0).unwrap();
+    let data_at = protocol::private_bytes_at(2, ps);
+    bad.write_all_at(&vec![0xee; ps as usize], data_at).unwrap();
+    bad.set_len(data_at + 2 * ps).unwrap();
+    let req = FromVmm::Persist { private: Some(protocol::PrivatePages { runs: 2 }) };
+    protocol::send(&a.stream, &req, &[bad.as_raw_fd()]).unwrap();
+    let err = persisted.recv().unwrap();
+    assert!(err.get("error").is_some(), "malformed persist succeeded: {err}");
+
+    // Now persist legitimately after writing only page 1: page 0 must keep its original bytes.
+    let mut expected = image.clone();
+    let new_page1 = pattern(0xdd, ps as usize);
+    a.store(ps, &new_page1);
+    expected[ps as usize..(2 * ps) as usize].copy_from_slice(&new_page1);
+    let ok = a.persist(&persisted);
+    let version: cladefs_core::CellVersion =
+        serde_json::from_value(ok.clone()).unwrap_or_else(|_| panic!("{ok}"));
+    let (b, _b_serving) = versions.restore_from(version, "after-rollback");
+    b.serve_maps();
+    assert!(b.read(0, size) == expected, "failed persist leaked writes into later snapshot");
+}
+
 /// This process's pidfd, as a stream's server takes its VM process's (`SO_PEERPIDFD`).
 fn own_pidfd() -> std::os::fd::OwnedFd {
     // SAFETY: pidfd_open of this process, whose descriptor this process owns at once.

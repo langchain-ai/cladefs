@@ -10,18 +10,24 @@
 //! RAM is mapped from, so nothing of it may be missing: the handshake carries no descriptor, and
 //! the backend lists the whole RAM, resolved, before it says the VM may start, each run of its
 //! memory cell's image an arena's pages, mapped private, so that every microVM mapping them shares
-//! them until it writes one, which the kernel copies; each hole anonymous memory. Nothing comes
-//! from the backend while the microVM runs: it maps the RAM anew only at a persist.
+//! them until it writes one, which the kernel copies; each hole anonymous memory. A reader thread
+//! keeps reading the backend's socket while the microVM runs so backend loss or a failed remap is
+//! noticed at once and treated as fatal (review 242 finding 1259).
 //!
-//! A persist, the microVM paused, finds the RAM's private pages here (`mincore`), as no process
-//! reads another's memory on macOS, and sends them with it; the backend writes them into the cell,
-//! makes a version, and maps the RAM there anew from it, shared again, before it answers.
+//! A persist, the microVM paused, finds the RAM's private pages here (`mincore`), merges in any
+//! previously file-backed ranges the balloon discarded since the last remap (review 242 finding
+//! 1265), and sends them with it; the backend writes them into the cell (discarding all-zero
+//! pages to holes), makes a version, and maps the RAM there anew from it, shared again, before it
+//! answers.
 
 use std::fs::File;
+use std::net::Shutdown;
+use std::ops::Range;
 use std::os::fd::AsFd as _;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 
 use cladefs::memory_backend::{
     self as protocol, Entry, FromVmm, GuestRegion, ToVmm, write_private,
@@ -29,34 +35,145 @@ use cladefs::memory_backend::{
 use libmachine::{Backing, GuestRam};
 use serde_json::Value;
 
-/// A microVM's memory, which cladefsd's memory backend serves: its RAM, and the backend's socket.
+/// Tracks which ranges of guest RAM are currently backed by arena files (`Entry::File`) and which
+/// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265).
+#[derive(Default)]
+struct Tracked {
+    file_backed: Vec<Range<u64>>,
+    given_back: Vec<Range<u64>>,
+}
+
+impl Tracked {
+    fn map_file(&mut self, range: Range<u64>) {
+        add_range(&mut self.file_backed, range.clone());
+        remove_range(&mut self.given_back, range);
+    }
+
+    fn map_non_file(&mut self, range: Range<u64>) {
+        remove_range(&mut self.file_backed, range.clone());
+        remove_range(&mut self.given_back, range);
+    }
+
+    fn give_back(&mut self, range: Range<u64>) {
+        for overlap in intersect_ranges(&self.file_backed, range.clone()) {
+            add_range(&mut self.given_back, overlap);
+        }
+        remove_range(&mut self.file_backed, range);
+    }
+}
+
+/// A microVM's memory, which cladefsd's memory backend serves: its RAM, its backend connection,
+/// and a reader thread watching for remaps and backend loss.
 pub(crate) struct BackendMemory {
     ram: Arc<GuestRam>,
-    stream: UnixStream,
+    writer: Arc<Mutex<UnixStream>>,
+    tracked: Arc<Mutex<Tracked>>,
+    lost: Arc<AtomicBool>,
+    persisted: mpsc::Receiver<Value>,
 }
 
 impl BackendMemory {
     /// The memory of `size` bytes the backend listening at `path` serves: its RAM reserved, the
     /// handshake made, and the RAM mapped as the backend lists it, until it says the microVM may
-    /// start.
-    pub(crate) fn connect(path: &Path, size: usize) -> Result<Self, String> {
+    /// start. `on_lost` is called if the backend later disconnects or a remap fails.
+    pub(crate) fn connect(
+        path: &Path,
+        size: usize,
+        on_lost: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         let ram = GuestRam::reserve(size).map_err(|e| e.to_string())?;
         let stream = UnixStream::connect(path)
             .map_err(|e| format!("connecting to the memory backend at {}: {e}", path.display()))?;
-        let memory = Self { ram, stream };
+        let tracked = Arc::new(Mutex::new(Tracked::default()));
         let region = GuestRegion {
-            base_host_virt_addr: memory.ram.host().as_ptr() as u64,
+            base_host_virt_addr: ram.host().as_ptr() as u64,
             size,
             offset: 0,
             page_size: cladefs::pages::page_size() as usize,
             pmem_id: None,
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
-        protocol::send(&memory.stream, &handshake, &[]).map_err(|e| e.to_string())?;
-        match memory.serve_maps()? {
-            ToVmm::Ready => Ok(memory),
-            other => Err(format!("the memory backend sent {other:?} before it was ready")),
+        protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
+        loop {
+            let (message, fds) = protocol::recv::<ToVmm>(&stream).map_err(|e| e.to_string())?;
+            match message {
+                ToVmm::Map { id, region, entries } => {
+                    let answer = match apply(&ram, &tracked, region, &entries, &fds) {
+                        Ok(()) => FromVmm::Mapped { id },
+                        Err(error) => FromVmm::MapRefused { id, error },
+                    };
+                    protocol::send(&stream, &answer, &[]).map_err(|e| e.to_string())?;
+                }
+                ToVmm::Ready => break,
+                other => {
+                    return Err(format!("the memory backend sent {other:?} before it was ready"));
+                }
+            }
         }
+
+        // Balloon give-back replaces the range with fresh anonymous zeros (freeing host RAM
+        // immediately) and records any previously file-backed pages so persist zeroes them in the
+        // memory cell instead of letting old snapshot bytes reappear (review 242 finding 1265).
+        let given_ram = Arc::downgrade(&ram);
+        let given_tracked = Arc::clone(&tracked);
+        ram.on_given_back(move |offset, len| {
+            let Some(ram) = given_ram.upgrade() else {
+                return Ok(());
+            };
+            given_tracked.lock().unwrap_or_else(|e| e.into_inner()).give_back(offset..offset + len);
+            // SAFETY: The guest gave these whole host pages back via the balloon; replacing them
+            // with anonymous zeros frees physical memory and rebinds the HVF stage-2 mapping.
+            unsafe { ram.map(offset, len, Backing::Zeros) }.map_err(|e| e.to_string())
+        });
+
+        let writer = Arc::new(Mutex::new(
+            stream.try_clone().map_err(|e| format!("cloning memory backend socket: {e}"))?,
+        ));
+        let lost = Arc::new(AtomicBool::new(false));
+        let (persisted_tx, persisted_rx) = mpsc::channel();
+        let reader_ram = Arc::clone(&ram);
+        let reader_tracked = Arc::clone(&tracked);
+        let reader_writer = Arc::clone(&writer);
+        let reader_lost = Arc::clone(&lost);
+        std::thread::Builder::new()
+            .name("memory-backend-reader".into())
+            .spawn(move || {
+                loop {
+                    let Ok((message, fds)) = protocol::recv::<ToVmm>(&stream) else {
+                        break;
+                    };
+                    match message {
+                        ToVmm::Map { id, region, entries } => {
+                            let applied =
+                                apply(&reader_ram, &reader_tracked, region, &entries, &fds);
+                            let failed = applied.is_err();
+                            let answer = match applied {
+                                Ok(()) => FromVmm::Mapped { id },
+                                Err(error) => FromVmm::MapRefused { id, error },
+                            };
+                            let sent = protocol::send(
+                                &reader_writer.lock().unwrap_or_else(|e| e.into_inner()),
+                                &answer,
+                                &[],
+                            );
+                            if failed || sent.is_err() {
+                                break;
+                            }
+                        }
+                        ToVmm::Persisted { result } => {
+                            if persisted_tx.send(result).is_err() {
+                                break;
+                            }
+                        }
+                        ToVmm::Ready => break,
+                    }
+                }
+                reader_lost.store(true, Ordering::Release);
+                on_lost();
+            })
+            .map_err(|e| format!("spawning memory backend reader: {e}"))?;
+
+        Ok(Self { ram, writer, tracked, lost, persisted: persisted_rx })
     }
 
     /// Its RAM.
@@ -64,11 +181,21 @@ impl BackendMemory {
         &self.ram
     }
 
-    /// Persists the memory, the microVM paused, its devices held: its private pages sent, and the
-    /// RAM mapped anew as the backend lists it, until it answers what it made, as Firecracker
-    /// answers `/snapshot/create` of a `Mappings` backend.
+    /// Whether the memory backend connection has been lost or a remap failed.
+    pub(crate) fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+
+    /// Persists the memory, the microVM paused, its devices held: its private pages (and any
+    /// previously file-backed pages discarded by the balloon) sent, and the RAM mapped anew as
+    /// the backend lists it, until it answers what it made, as Firecracker answers
+    /// `/snapshot/create` of a `Mappings` backend.
     pub(crate) fn persist(&self) -> Result<Value, String> {
-        let runs = self.ram.private_runs();
+        if self.is_lost() {
+            return Err("the memory backend went".into());
+        }
+        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
+        let runs = merge_ranges(self.ram.private_runs(), given_back);
         let file = private_file()?;
         let host = self.ram.host().as_ptr();
         let page = cladefs::pages::page_size();
@@ -83,61 +210,162 @@ impl BackendMemory {
         })
         .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
         let persist = FromVmm::Persist { private: Some(pages) };
-        protocol::send(&self.stream, &persist, &[std::os::fd::AsRawFd::as_raw_fd(&file)])
-            .map_err(|e| e.to_string())?;
+        let sent = protocol::send(
+            &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
+            &persist,
+            &[std::os::fd::AsRawFd::as_raw_fd(&file)],
+        );
         drop(file);
-        match self.serve_maps()? {
-            ToVmm::Persisted { result } if result.get("error").is_some() => {
-                Err(format!("the memory backend's persist failed: {result}"))
+        if let Err(e) = sent {
+            self.lost.store(true, Ordering::Release);
+            return Err(e.to_string());
+        }
+        let result = match self.persisted.recv() {
+            Ok(result) => result,
+            Err(_) => {
+                self.lost.store(true, Ordering::Release);
+                return Err("the memory backend went".into());
             }
-            ToVmm::Persisted { result } => Ok(result),
-            other => Err(format!("the memory backend sent {other:?} in answer to a persist")),
+        };
+        if result.get("error").is_some() {
+            return Err(format!("the memory backend's persist failed: {result}"));
         }
+        self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
+        Ok(result)
     }
+}
 
-    /// Maps the RAM as each map the backend sends says, answering each, until it sends something
-    /// else: what that is.
-    fn serve_maps(&self) -> Result<ToVmm, String> {
-        loop {
-            let (message, fds) =
-                protocol::recv::<ToVmm>(&self.stream).map_err(|e| e.to_string())?;
-            let ToVmm::Map { id, region, entries } = message else {
-                return Ok(message);
-            };
-            let answer = match self.apply(region, &entries, &fds) {
-                Ok(()) => FromVmm::Mapped { id },
-                Err(error) => FromVmm::MapRefused { id, error },
-            };
-            protocol::send(&self.stream, &answer, &[]).map_err(|e| e.to_string())?;
-        }
+impl Drop for BackendMemory {
+    fn drop(&mut self) {
+        let _ = self.writer.lock().unwrap_or_else(|e| e.into_inner()).shutdown(Shutdown::Both);
     }
+}
 
-    /// Maps the RAM, region 0, as `entries` say, in order, `fds` the frame's files.
-    fn apply(&self, region: usize, entries: &[Entry], fds: &[File]) -> Result<(), String> {
-        if region != 0 {
-            return Err(format!("a map of region {region}: the RAM is region 0 alone"));
-        }
-        for entry in entries {
-            let (offset, len, backing) = match *entry {
-                Entry::File { fd, file_offset, offset, len } => {
-                    let file = fds.get(fd).ok_or_else(|| format!("no descriptor {fd}"))?;
-                    (offset, len, Backing::File { fd: file.as_fd(), offset: file_offset })
-                }
-                Entry::Zeros { offset, len } => (offset, len, Backing::Zeros),
-                Entry::None { offset, len } => (offset, len, Backing::None),
-                Entry::Lazy { .. } => {
-                    return Err("a lazy entry, of a VM process with no userfaultfd".into());
-                }
-            };
-            // SAFETY: The backend maps the RAM before the microVM starts, and while it is paused
-            // for a persist, anew as what the guest wrote, which it then holds.
-            unsafe { self.ram.map(offset, len, backing) }.map_err(|e| e.to_string())?;
-        }
-        Ok(())
+/// Maps the RAM, region 0, as `entries` say, in order, `fds` the frame's files, and updates
+/// `tracked` to reflect which ranges are now file-backed.
+fn apply(
+    ram: &GuestRam,
+    tracked: &Mutex<Tracked>,
+    region: usize,
+    entries: &[Entry],
+    fds: &[File],
+) -> Result<(), String> {
+    if region != 0 {
+        return Err(format!("a map of region {region}: the RAM is region 0 alone"));
     }
+    let mut state = tracked.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in entries {
+        let (offset, len, backing, is_file) = match *entry {
+            Entry::File { fd, file_offset, offset, len } => {
+                let file = fds.get(fd).ok_or_else(|| format!("no descriptor {fd}"))?;
+                (offset, len, Backing::File { fd: file.as_fd(), offset: file_offset }, true)
+            }
+            Entry::Zeros { offset, len } => (offset, len, Backing::Zeros, false),
+            Entry::None { offset, len } => (offset, len, Backing::None, false),
+            Entry::Lazy { .. } => {
+                return Err("a lazy entry, of a VM process with no userfaultfd".into());
+            }
+        };
+        // SAFETY: The backend maps the RAM before the microVM starts, and while it is paused
+        // for a persist, anew as what the guest wrote, which it then holds.
+        unsafe { ram.map(offset, len, backing) }.map_err(|e| e.to_string())?;
+        if is_file {
+            state.map_file(offset..offset + len);
+        } else {
+            state.map_non_file(offset..offset + len);
+        }
+    }
+    Ok(())
+}
+
+/// Inserts `range` into a sorted, coalesced list of non-overlapping ranges.
+fn add_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
+    if range.start >= range.end {
+        return;
+    }
+    list.push(range);
+    coalesce(list);
+}
+
+/// Removes `range` from a sorted, coalesced list of non-overlapping ranges.
+fn remove_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
+    if range.start >= range.end {
+        return;
+    }
+    let mut out = Vec::with_capacity(list.len() + 1);
+    for r in list.drain(..) {
+        if r.end <= range.start || r.start >= range.end {
+            out.push(r);
+        } else {
+            if r.start < range.start {
+                out.push(r.start..range.start);
+            }
+            if r.end > range.end {
+                out.push(range.end..r.end);
+            }
+        }
+    }
+    *list = out;
+}
+
+/// Returns the overlapping sub-ranges between a sorted list and `range`.
+fn intersect_ranges(list: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
+    if range.start >= range.end {
+        return Vec::new();
+    }
+    list.iter()
+        .filter_map(|r| {
+            let start = r.start.max(range.start);
+            let end = r.end.min(range.end);
+            (start < end).then_some(start..end)
+        })
+        .collect()
+}
+
+/// Merges two lists of ranges into sorted, non-overlapping coalesced runs.
+fn merge_ranges(mut a: Vec<Range<u64>>, b: Vec<Range<u64>>) -> Vec<Range<u64>> {
+    a.extend(b);
+    coalesce(&mut a);
+    a
+}
+
+fn coalesce(list: &mut Vec<Range<u64>>) {
+    list.retain(|r| r.start < r.end);
+    list.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(list.len());
+    for r in list.drain(..) {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    *list = merged;
 }
 
 /// A file for a persist's private pages, of this process alone: unlinked as it is made.
 fn private_file() -> Result<File, String> {
     tempfile::tempfile().map_err(|e| format!("a file for the RAM's private pages: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tracked_records_only_file_backed_given_back_ranges() {
+        let mut tracked = Tracked::default();
+        tracked.map_file(0x4000..0xc000);
+        // Ballooning across a hole + file range records only the file-backed overlap.
+        tracked.give_back(0x0000..0x8000);
+        assert_eq!(tracked.file_backed, vec![0x8000..0xc000]);
+        assert_eq!(tracked.given_back, vec![0x4000..0x8000]);
+
+        // Merging with private_runs coalesces adjacent/overlapping ranges cleanly.
+        let merged = merge_ranges(vec![0x0000..0x4000, 0x6000..0xa000], tracked.given_back.clone());
+        assert_eq!(merged, vec![0x0000..0xa000]);
+
+        // Remapping zeros clears given_back over the remapped range.
+        tracked.map_non_file(0x4000..0x8000);
+        assert!(tracked.given_back.is_empty());
+    }
 }

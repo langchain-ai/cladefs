@@ -8,9 +8,11 @@
 //! its PID, which, the process gone, another may take; so each such read is checked after, against
 //! the pidfd, which names it alone, and a read of a process gone is thrown away.
 //!
-//! On macOS (board 15017), which has no pidfds, by its PID (`LOCAL_PEERPID`) and its start time,
-//! which a process that took the PID since has another of: checked before it is killed. Nothing
-//! reads its memory there: it sends its private pages itself.
+//! On macOS (board 15017), which has no pidfds, by its socket peer audit token
+//! (`LOCAL_PEERTOKEN`), capturing the connecting process's PID and PID version atomically from the
+//! socket. Nothing reads its memory or sends a PID-directed signal there: macOS cannot atomically
+//! check a PID version during `kill(2)`, so a persist past its deadline shuts down the backend
+//! socket instead (review 242 finding 1262).
 
 #[cfg(target_os = "linux")]
 pub(super) use linux::Peer;
@@ -122,47 +124,33 @@ mod macos {
     use super::getsockopt;
     use std::os::unix::net::UnixStream;
 
-    /// `SOL_LOCAL` and `LOCAL_PEERPID` (`sys/un.h`).
+    /// `SOL_LOCAL` and `LOCAL_PEERTOKEN` (`sys/un.h`).
     const SOL_LOCAL: libc::c_int = 0;
-    const LOCAL_PEERPID: libc::c_int = 2;
+    const LOCAL_PEERTOKEN: libc::c_int = 6;
 
-    /// A VM process, connected: its PID, and when it started, which names it among the processes
-    /// that ever had the PID.
+    /// A VM process, connected: its PID and PID version sampled atomically from its socket's
+    /// `audit_token_t` (`LOCAL_PEERTOKEN`).
     #[derive(Clone, Copy)]
     pub(in super::super) struct Peer {
+        #[allow(
+            dead_code,
+            reason = "recorded for diagnostics; macOS does not signal by numeric PID"
+        )]
         pid: libc::pid_t,
-        started: (u64, u64),
+        #[allow(
+            dead_code,
+            reason = "recorded for diagnostics; macOS does not signal by numeric PID"
+        )]
+        pidversion: libc::c_int,
     }
 
     impl Peer {
-        /// The process that connected `stream`.
+        /// The process that connected `stream`, via `LOCAL_PEERTOKEN` (`audit_token_t`:
+        /// `val[5]` = pid, `val[7]` = pidversion).
         pub fn of(stream: &UnixStream) -> std::io::Result<Self> {
-            let mut pid: libc::pid_t = 0;
-            getsockopt(stream, SOL_LOCAL, LOCAL_PEERPID, &mut pid)?;
-            Ok(Self { pid, started: started(pid)? })
-        }
-
-        /// It again, for another thread.
-        pub fn try_clone(&self) -> std::io::Result<Self> {
-            Ok(*self)
-        }
-
-        /// Fails if the process is gone (`ESRCH`), or another has its PID since.
-        pub fn check(&self) -> std::io::Result<()> {
-            match started(self.pid)? == self.started {
-                true => Ok(()),
-                false => Err(std::io::Error::from_raw_os_error(libc::ESRCH)),
-            }
-        }
-
-        /// Kills it, if it is still the process that connected.
-        pub fn kill(&self) -> std::io::Result<()> {
-            self.check()?;
-            // SAFETY: Sends SIGKILL to the PID, checked just now to be the peer's still.
-            if unsafe { libc::kill(self.pid, libc::SIGKILL) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
+            let mut token = [0u32; 8];
+            getsockopt(stream, SOL_LOCAL, LOCAL_PEERTOKEN, &mut token)?;
+            Ok(Self { pid: token[5] as libc::pid_t, pidversion: token[7] as libc::c_int })
         }
 
         /// What names it among all processes ever: none on macOS, which serves no windows (board
@@ -170,26 +158,6 @@ mod macos {
         pub fn identity(&self) -> std::io::Result<u64> {
             Err(std::io::ErrorKind::Unsupported.into())
         }
-    }
-
-    /// When process `pid` started (`proc_pidinfo`'s `PROC_PIDTBSDINFO`): seconds and microseconds.
-    fn started(pid: libc::pid_t) -> std::io::Result<(u64, u64)> {
-        // SAFETY: A plain C struct, all zeros valid, filled below.
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        // SAFETY: Fills `info`, `size` bytes, which outlives the call.
-        let got = unsafe {
-            libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
-        };
-        if got <= 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if got != size {
-            return Err(std::io::Error::other(format!(
-                "{got} bytes of process {pid}'s information"
-            )));
-        }
-        Ok((info.pbi_start_tvsec, info.pbi_start_tvusec))
     }
 }
 

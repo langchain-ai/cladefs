@@ -112,16 +112,19 @@ pub fn write_private<'a>(
     Ok(PrivatePages { runs: runs.len() as u64 })
 }
 
-/// The runs a persist's private pages file `file` holds, `pages` says how many: each its range in
-/// the backend's layout, and where its bytes are in the file. `EINVAL` for runs not whole pages of
-/// `page_size`, overlapping, out of order, past `layout_end`, or past the file's end.
+/// Streams the runs a persist's private pages file `file` holds, `pages` says how many, calling
+/// `visit(layout_range, file_offset)` for each in order with bounded O(1) metadata memory (64 KiB
+/// chunk buffer regardless of `pages.runs`; review 242 finding 1260). `EINVAL` for runs not whole
+/// pages of `page_size`, overlapping, out of order, past `layout_end`, or past the file's end.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn read_private_runs(
+pub fn for_each_private_run(
     file: &File,
     pages: PrivatePages,
     page_size: u64,
     layout_end: u64,
-) -> std::io::Result<Vec<(Range<u64>, u64)>> {
+    mut visit: impl FnMut(Range<u64>, u64) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    const TABLE_CHUNK_RUNS: usize = 4096;
     let invalid = |what: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
     if page_size == 0 {
         return Err(invalid("zero page size".into()));
@@ -132,7 +135,7 @@ pub fn read_private_runs(
     }
     let file_len = meta.len();
     // Every valid run is at least one whole page within `0..layout_end`, so there can be no more
-    // runs than pages in the layout: bound before allocating so a huge sparse file can't OOM.
+    // runs than pages in the layout.
     let max_runs = layout_end.checked_div(page_size).unwrap_or(0);
     if pages.runs > max_runs {
         return Err(invalid(format!("{} runs past layout of {layout_end:#x}", pages.runs)));
@@ -146,32 +149,66 @@ pub fn read_private_runs(
         .checked_next_multiple_of(page_size)
         .filter(|start| *start <= file_len)
         .ok_or_else(|| invalid(format!("{} runs past the file's end", pages.runs)))?;
-    let table_len =
-        usize::try_from(table_len).map_err(|_| invalid(format!("{} runs", pages.runs)))?;
-    let mut table = vec![0u8; table_len];
-    file.read_exact_at(&mut table, 0)?;
-    let runs_cap =
-        usize::try_from(pages.runs).map_err(|_| invalid(format!("{} runs", pages.runs)))?;
-    let mut runs = Vec::with_capacity(runs_cap);
-    let mut last_end = 0;
-    for pair in table.chunks_exact(16) {
-        let Some((lo, hi)) = pair.split_at_checked(8) else {
-            return Err(invalid("short private run entry".into()));
+    let chunk_cap = usize::try_from(pages.runs.min(TABLE_CHUNK_RUNS as u64)).unwrap_or(0);
+    let buf_bytes =
+        chunk_cap.checked_mul(16).ok_or_else(|| invalid("run table overflow".into()))?;
+    let mut buf = vec![0u8; buf_bytes];
+    let mut remaining = pages.runs;
+    let mut table_offset = 0u64;
+    let mut last_end = 0u64;
+    while remaining > 0 {
+        let take = remaining.min(TABLE_CHUNK_RUNS as u64);
+        let take_bytes = usize::try_from(
+            take.checked_mul(16).ok_or_else(|| invalid("run table overflow".into()))?,
+        )
+        .map_err(|_| invalid("run table overflow".into()))?;
+        let Some(chunk) = buf.get_mut(..take_bytes) else {
+            return Err(invalid("run table buffer short".into()));
         };
-        let offset = u64::from_le_bytes(lo.try_into().map_err(|_| invalid("bad offset".into()))?);
-        let len = u64::from_le_bytes(hi.try_into().map_err(|_| invalid("bad length".into()))?);
-        let end = offset.checked_add(len).filter(|end| *end <= layout_end);
-        let whole = offset.is_multiple_of(page_size) && len.is_multiple_of(page_size) && len > 0;
-        let Some(end) = end.filter(|_| whole && offset >= last_end) else {
-            return Err(invalid(format!("a private run of {len} bytes at {offset:#x}")));
-        };
-        let Some(bytes_end) = at.checked_add(len).filter(|bytes_end| *bytes_end <= file_len) else {
-            return Err(invalid(format!("a private run at {offset:#x} past the file's end")));
-        };
-        runs.push((offset..end, at));
-        at = bytes_end;
-        last_end = end;
+        file.read_exact_at(chunk, table_offset)?;
+        table_offset = table_offset
+            .checked_add(take_bytes as u64)
+            .ok_or_else(|| invalid("run table offset overflow".into()))?;
+        remaining = remaining
+            .checked_sub(take)
+            .ok_or_else(|| invalid("remaining runs underflow".into()))?;
+        for pair in chunk.chunks_exact(16) {
+            let Some((lo, hi)) = pair.split_at_checked(8) else {
+                return Err(invalid("short private run entry".into()));
+            };
+            let offset =
+                u64::from_le_bytes(lo.try_into().map_err(|_| invalid("bad offset".into()))?);
+            let len = u64::from_le_bytes(hi.try_into().map_err(|_| invalid("bad length".into()))?);
+            let end = offset.checked_add(len).filter(|end| *end <= layout_end);
+            let whole =
+                offset.is_multiple_of(page_size) && len.is_multiple_of(page_size) && len > 0;
+            let Some(end) = end.filter(|_| whole && offset >= last_end) else {
+                return Err(invalid(format!("a private run of {len} bytes at {offset:#x}")));
+            };
+            let Some(bytes_end) = at.checked_add(len).filter(|bytes_end| *bytes_end <= file_len)
+            else {
+                return Err(invalid(format!("a private run at {offset:#x} past the file's end")));
+            };
+            visit(offset..end, at)?;
+            at = bytes_end;
+            last_end = end;
+        }
     }
+    Ok(())
+}
+
+/// Collects all runs from [`for_each_private_run`], for callers and tests with small tables.
+pub fn read_private_runs(
+    file: &File,
+    pages: PrivatePages,
+    page_size: u64,
+    layout_end: u64,
+) -> std::io::Result<Vec<(Range<u64>, u64)>> {
+    let mut runs = Vec::new();
+    for_each_private_run(file, pages, page_size, layout_end, |range, at| {
+        runs.push((range, at));
+        Ok(())
+    })?;
     Ok(runs)
 }
 
