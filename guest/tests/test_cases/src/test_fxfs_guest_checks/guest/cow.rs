@@ -559,6 +559,61 @@ pub(super) fn test_cow_fdatasync_reports_a_writeback_it_waited_for() {
     fs::remove_file(&name).unwrap();
 }
 
+/// cladefs board 14996: copying on write, sync_file_range(2) of a DAX file's write(2)s, asked to
+/// write them back and wait (SYNC_FILE_RANGE_WAIT_BEFORE | WRITE | WAIT_AFTER), writes them back,
+/// as it does a page-cache file's (cow_created_in_page_cache), and as fsync, sync, llseek and
+/// fiemap write back dax.c's dirty set. A write(2)'s pages tag nothing in the mapping
+/// (cladefs_dax_dirty), so the VFS's filemap_fdatawrite_wbc finds the mapping untagged and calls no
+/// writepages (cladefs_dax_writepages), and file_fdatawait_range has no folio to wait for:
+/// sync_file_range returns 0, the pages dirty still, in no extent, nor would it wait for a
+/// writeback of them under way (the budget worker's, cladefs_dax_write_back's `wb_lock`).
+pub(super) fn test_cow_sync_file_range_writes_back() {
+    use std::os::unix::fs::FileExt;
+    const PAGE: usize = 4096;
+    let name = path("cow-sync-file-range");
+    cow_base_file(&name, 4 * PAGE, 0x21);
+    let file = fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+    // Every file's dirty pages written back, sealed and rebound: none dirty.
+    cow_rebind_now();
+    assert_eq!(stats()["dax_dirty_pages"], 0, "dirty pages before the write");
+    file.write_all_at(&[0x5a; 4 * PAGE], 0).unwrap();
+    assert_eq!(stats()["dax_dirty_pages"], 4, "dirty pages after the write");
+    let flags = libc::SYNC_FILE_RANGE_WAIT_BEFORE
+        | libc::SYNC_FILE_RANGE_WRITE
+        | libc::SYNC_FILE_RANGE_WAIT_AFTER;
+    // SAFETY: Syncs a range of a file this holds open.
+    let synced = unsafe { libc::sync_file_range(file.as_raw_fd(), 0, 0, flags) };
+    assert_eq!(synced, 0, "sync_file_range: {}", std::io::Error::last_os_error());
+    assert_eq!(stats()["dax_dirty_pages"], 0, "dirty pages, in no extent, after sync_file_range");
+    file.sync_all().unwrap();
+    drop(file);
+    fs::remove_file(&name).unwrap();
+}
+
+/// cladefs board 14997: copying on write, st_blocks of a DAX file counts its dirty pages over its
+/// holes, as it does a page-cache file's (blocks_follow_writes, xfstests generic/422): stat writes
+/// back a file with fewer blocks than bytes (cladefs_vfs_getattr), but not a DAX one (`!IS_DAX`), a
+/// leftover of writable DAX, whose writes took their blocks as they were made: copying on write, a
+/// DAX write's blocks are taken at writeback (cladefs_dax_write_back), and a file written over
+/// holes looks as sparse as it was, to a backup going by its blocks, until then.
+pub(super) fn test_cow_blocks_follow_writes() {
+    use std::os::unix::fs::FileExt;
+    const WRITTEN: usize = 64 << 10;
+    let name = path("cow-blocks");
+    // A file of holes alone, read in again once sealed: DAX.
+    fs::File::create(&name).unwrap().set_len(1 << 20).unwrap();
+    read_in_sealed(&name);
+    let bytes = || fs::metadata(&name).unwrap().blocks() * 512;
+    assert_eq!(bytes(), 0, "{name}'s blocks before the write");
+    let file = fs::OpenOptions::new().read(true).write(true).open(&name).unwrap();
+    file.write_all_at(&[0x6b; WRITTEN], 0).unwrap();
+    assert_eq!(bytes(), WRITTEN as u64, "{name}'s blocks after a write over its holes");
+    file.sync_all().unwrap();
+    assert_eq!(bytes(), WRITTEN as u64, "{name}'s blocks written back");
+    drop(file);
+    fs::remove_file(&name).unwrap();
+}
+
 /// cladefs: copying on write, a file created in the mount is a page-cache inode, its writes the
 /// page cache's (TASK-164.3): not DAX, costing no private page, until it is read in again,
 /// once a barrier has sealed its writes; written back and read in again before that barrier,

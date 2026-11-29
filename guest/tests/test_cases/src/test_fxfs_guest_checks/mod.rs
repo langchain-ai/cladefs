@@ -258,6 +258,8 @@ macro_rules! checks {
             cow_dirty_truncate_punch_clone: Dax, 3 => test_cow_dirty_truncate_punch_clone;
             cow_commit_after_bytes: Dax, 3 => test_cow_commit_after_bytes;
             cow_fdatasync_reports_a_writeback_it_waited_for: Known, 5 => test_cow_fdatasync_reports_a_writeback_it_waited_for;
+            cow_sync_file_range_writes_back: Known, 3 => test_cow_sync_file_range_writes_back;
+            cow_blocks_follow_writes: Known, 3 => test_cow_blocks_follow_writes;
             cow_created_in_page_cache: Dax, 3 => test_cow_created_in_page_cache;
             cow_created_behind_a_dax_inode: Dax, 3 => test_cow_created_behind_a_dax_inode;
             cow_fork_after_a_split_pmd: Dax, 3 => test_cow_fork_after_a_split_pmd;
