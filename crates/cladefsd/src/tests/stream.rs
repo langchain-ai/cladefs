@@ -366,3 +366,119 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     let refused = UnixStream::connect(&path).unwrap_err();
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
 }
+
+/// The thread accepting a guest's streams, waiting for one (`accept_streams`'s poll): its ID, once
+/// it sleeps there. Its name, truncated, is its streams' threads' too, which wait elsewhere. Asleep,
+/// not only in the poll: a thread entering the poll sleeps after, a voluntary switch that would read
+/// as its having woken and tried to accept.
+fn accept_thread() -> libc::pid_t {
+    let polls = |syscall: i64| {
+        #[cfg(target_arch = "x86_64")]
+        if syscall == libc::SYS_poll {
+            return true;
+        }
+        syscall == libc::SYS_ppoll
+    };
+    loop {
+        for task in std::fs::read_dir("/proc/self/task").unwrap() {
+            let task = task.unwrap().path();
+            let comm = std::fs::read_to_string(task.join("comm")).unwrap_or_default();
+            let syscall = std::fs::read_to_string(task.join("syscall")).unwrap_or_default();
+            let number = syscall.split_whitespace().next().and_then(|n| n.parse().ok());
+            let status = std::fs::read_to_string(task.join("status")).unwrap_or_default();
+            let asleep = status.lines().any(|line| line.starts_with("State:\tS"));
+            if comm.starts_with("cladefsd stream") && number.is_some_and(polls) && asleep {
+                return task.file_name().unwrap().to_str().unwrap().parse().unwrap();
+            }
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// A thread's status (`/proc/self/task/<tid>/status`), opened while descriptors are left, read
+/// again from its start each time: reading needs no descriptor of its own.
+fn task_status(tid: libc::pid_t) -> std::fs::File {
+    std::fs::File::open(format!("/proc/self/task/{tid}/status")).unwrap()
+}
+
+/// How many times the thread whose `status` this is slept of its own accord, or none once it ended.
+fn voluntary_switches(status: &std::fs::File) -> Option<u64> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = vec![0; 4096];
+    let len = status.read_at(&mut buf, 0).ok()?;
+    let text = std::str::from_utf8(&buf[..len]).ok()?;
+    let line = text.lines().find(|line| line.starts_with("voluntary_ctxt_switches:"))?;
+    line.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// An unconnected Unix stream socket, made while descriptors are left.
+fn unconnected() -> std::os::fd::OwnedFd {
+    use std::os::fd::FromRawFd;
+    // SAFETY: Makes a socket, owned below.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    assert!(fd >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: Just made, owned here.
+    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) }
+}
+
+/// Connects `socket` to the Unix socket at `path`.
+fn connect_at(socket: &std::os::fd::OwnedFd, path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: Zeroes are an empty address, filled below.
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (to, from) in addr.sun_path.iter_mut().zip(path.as_os_str().as_bytes()) {
+        *to = *from as libc::c_char;
+    }
+    let len = size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    // SAFETY: Connects a socket this holds to the address above, of `len` bytes.
+    let connected = unsafe { libc::connect(socket.as_raw_fd(), (&raw const addr).cast(), len) };
+    match connected {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// A daemon out of descriptors for a moment, as a guest's stream connects (`accept4` failing
+/// `EMFILE`), accepts its guest's streams again once it has them: a guest connecting again then,
+/// as its driver does once its connection is lost, is served. Not, as the accepting thread shuts
+/// its listener down for good at any `accept4` error but a few, after which the guest's every
+/// connection is refused and its device fails every request (`EIO`), however soon descriptors free
+/// up; and the connection that came as they ran out waits, never accepted, never closed.
+#[test]
+#[ignore = "board 14983: an accept4 EMFILE shuts a VM's stream listener down for good"]
+fn streams_are_accepted_again_once_descriptors_free() {
+    let rig = Rig::new();
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let mut first = rig.stream();
+    assert_eq!(request(&mut first, &info, size_of::<Info>() + RESPONSE).1, 0);
+    let (pending, again) = (unconnected(), unconnected());
+    let accepting = task_status(accept_thread());
+    let slept = voluntary_switches(&accepting).unwrap();
+    // Descriptors run out: the limit is the lowest free one, so that the next accept fails.
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: Reads this process's limit into `limit`.
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    // SAFETY: Duplicates standard error onto the lowest free descriptor, closed below.
+    let lowest = unsafe { libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 0) };
+    assert!(lowest >= 0, "{}", std::io::Error::last_os_error());
+    // SAFETY: Closes the descriptor just made.
+    unsafe { libc::close(lowest) };
+    let out = libc::rlimit { rlim_cur: lowest as libc::rlim_t, rlim_max: limit.rlim_max };
+    // SAFETY: Lowers this process's limit.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &out) }, 0);
+    connect_at(&pending, &rig.listener).unwrap();
+    // The accepting thread woke and tried to accept it: it slept again, or ended.
+    while voluntary_switches(&accepting).is_some_and(|now| now == slept) {
+        std::thread::yield_now();
+    }
+    // SAFETY: Gives this process its limit back.
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    // Descriptors free again: the guest connecting again is served.
+    connect_at(&again, &rig.listener).expect("a guest's stream connecting once descriptors free");
+    let mut again = UnixStream::from(again);
+    assert_eq!(request(&mut again, &info, size_of::<Info>() + RESPONSE).1, 0);
+    drop(pending);
+    rig.finish();
+}
