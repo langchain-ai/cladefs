@@ -1935,7 +1935,7 @@ impl OpenCell {
         let _admitted = self.admit(Changing::Cell)?;
         let _opening = self.opening.write(&self.halt).await?;
         if !self.is_quiescent()? {
-            let open = "an extent written since the last commit is open";
+            let open = "changes since the last commit are uncommitted (an extent open, a free)";
             return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(open)));
         }
         then.await
@@ -1963,13 +1963,13 @@ impl OpenCell {
         Ok(held(&self.local).map_err(errno)? == held(&other.local).map_err(errno)?)
     }
 
-    /// Whether nothing is open: no extent written since the last commit, which a fork of the
-    /// open cell as of that commit would not hold; as with its guest's filesystem frozen, a version
-    /// a snapshot of its VM is taken at.
+    /// Whether nothing is open: nothing changed since the last commit, no extent written nor a free
+    /// uncommitted, which a fork of the open cell as of that commit would not hold; as with its
+    /// guest's filesystem frozen, a version a snapshot of its VM is taken at (board 14745).
     pub fn is_quiescent(&self) -> Result<bool> {
         // cladefs: not, as far as anyone knows, once a panic went through it (`crate::halt`).
         self.halt.check()?;
-        self.local.has_open().map(|open| !open).map_err(errno)
+        self.local.at_rest().map_err(errno)
     }
 
     /// Unmaps `len` bytes of the DAX window at `window_offset` (`UNMAP`).

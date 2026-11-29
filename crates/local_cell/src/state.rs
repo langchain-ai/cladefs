@@ -961,6 +961,13 @@ impl<F> Uncommitted<F> {
         !self.open.is_empty()
     }
 
+    /// cladefs: whether the guest changed nothing since its last commit: no extent open, nor a
+    /// free: what a version at rest asks (`LocalCell::at_rest`, board 14745). A capacity set since
+    /// is the cell's, not the guest's, and a version's commit records it.
+    pub fn is_quiet(&self) -> bool {
+        self.open.is_empty() && self.changes.is_empty()
+    }
+
     /// cladefs: whether nothing changed since the last commit: no extent open, no free.
     #[cfg(any(test, feature = "audit"))]
     pub fn is_empty(&self) -> bool {

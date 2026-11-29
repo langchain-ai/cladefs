@@ -164,7 +164,14 @@ fn run() {
                             }
                             let mut history = history.lock().unwrap();
                             assert_eq!(cell.last_commit().unwrap(), history.len() as u64);
-                            history.push(holds.clone());
+                            // A version's commit commits nothing of the guest's: the cell holds
+                            // what its last commit did, what was written and freed since left for
+                            // the next (boards 14745, 14746).
+                            let held = match *step {
+                                Step::Version => history.last().expect("a commit before").clone(),
+                                _ => holds.clone(),
+                            };
+                            history.push(held);
                         }
                     }
                 }

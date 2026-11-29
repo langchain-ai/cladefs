@@ -953,8 +953,10 @@ async fn closed_segments_hold_the_cells_history() {
     settled(&cell).await;
     assert_eq!(segments(), before + 1);
 
-    // At a version.
+    // At a version, which commits nothing of the guest's: what it wrote, committed first (boards
+    // 14745, 14746).
     cell.write(extent(51), 0, &pattern(51, 0, BLOCK)).await.unwrap();
+    cell.commit(None).await.unwrap();
     cell.commit_version(NewVersion { id: 1, keep_last: None }, false).await.unwrap();
     let places = cell.places().unwrap();
     let (reopened, _) = reopened_state(cell, &dir);

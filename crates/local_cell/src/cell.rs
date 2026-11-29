@@ -57,10 +57,11 @@ pub use ephemeral::{EphemeralOpening, LocalCheckpoint, Parent};
 #[error("the extent store is full")]
 pub struct NoSpace;
 
-/// cladefs: the error of a version cut of a cell that is not quiescent: extents written since its
-/// last commit, which a version holds not, as its guest committed them not (TASK-476).
+/// cladefs: the error of a version cut of a cell that is not quiescent: changes since its last
+/// commit, extents written or freed, which a version holds not, as its guest committed them not
+/// (TASK-476, board 14745).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error("a version of a cell holding extents written since its last commit")]
+#[error("a version of a cell holding changes since its last commit")]
 pub struct NotQuiescent;
 
 /// The error of a capacity smaller than what the cell holds: its extents' bytes, and those that
@@ -1584,21 +1585,32 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: commits, durably, a commit whose segment's footer names the version `cut` cut at
-    /// its end, a name for the cell's state as of the commit, which the acknowledgement naming the
-    /// segment names in the cell's head (doc-18, TASK-476). Its segment closes at the commit. If
-    /// `quiescent`, the cell must be, no extent written since its last commit
-    /// ([`LocalCell::has_open`]), so that the version holds all its guest wrote, as a VM snapshot's
-    /// must: refused otherwise ([`NotQuiescent`]). A fork's need not: it holds what the guest
-    /// committed. Returns the commit's number: the version is local until the bucket acknowledges
-    /// it ([`LocalCell::local_versions`]).
+    /// its end, a name for the cell's state as of the guest's last commit, which the
+    /// acknowledgement naming the segment names in the cell's head (doc-18, TASK-476). Its segment
+    /// closes at the commit, which commits nothing of the guest's: what it has open stays open,
+    /// unsealed, and what it changed since its last commit (frees, a root, a capacity) stays for
+    /// its next, as a relocation's commit leaves them (boards 14745, 14746). If `quiescent`, the
+    /// cell must be at rest, nothing changed since its last commit ([`LocalCell::at_rest`]), so
+    /// that the version holds all its guest wrote, as a VM snapshot's must: refused otherwise
+    /// ([`NotQuiescent`]), as is any while the guest filled a segment since its last commit, whose
+    /// runs only its own commit records. Checked under the state's lock, which frees and writes
+    /// take too: none lands between the check and the commit. Returns the commit's number: the
+    /// version is local until the bucket acknowledges it ([`LocalCell::local_versions`]).
     pub async fn commit_version(&self, cut: NewVersion, quiescent: bool) -> Result<u64, Error> {
         let committing = self.committing.lock().await;
-        if quiescent && self.has_open()? {
-            bail!(NotQuiescent);
-        }
-        self.writable()?.segments.close_for_version(cut);
-        self.commit_locked(&committing, None).await?;
-        let epoch = self.lock().epoch;
+        let epoch = {
+            let mut state = self.between_writes(&committing).await?;
+            if quiescent && !state.uncommitted.is_quiet() {
+                bail!(NotQuiescent);
+            }
+            if state.segments.has_full() {
+                return Err(anyhow::Error::new(NotQuiescent)
+                    .context("its guest filled a segment since its last commit"));
+            }
+            let cut_in = crate::upload::blocking(|| state.failing(|state| self.cut_in(state, cut)));
+            cut_in.context("committing the extent store's version")?;
+            state.epoch
+        };
         self.cuts.lock().unwrap().insert(epoch, cut);
         failpoint!("version::committed");
         self.flush().await?;
@@ -2511,6 +2523,21 @@ impl<D: Dir> LocalCell<D> {
     /// those before it leave.
     /// cladefs: its seal, and what it writes of it, each in a span of its own, `commit.seal` and
     /// `commit.write` (`bucket_cell::trace`, TASK-258).
+    /// cladefs: the steps of a version's commit ([`LocalCell::commit_version`]): one recording the
+    /// version `cut` and nothing of the guest's, which closes the open segment, the version at its
+    /// end; what the guest has open written in it is copied out by the commit that seals it, as
+    /// after any closing between commits.
+    fn cut_in(&self, state: &mut State<D::File>, cut: NewVersion) -> Result<(), Error> {
+        let epoch = state.epoch + 1;
+        state.trim_kept(epoch);
+        state.segments.close_for_version(cut);
+        let next_sequence = state.next_sequence;
+        // A capacity set since the last commit, the cell's, not the guest's, as a commit records it.
+        let capacity = state.uncommitted.take_capacity();
+        let records = state.segments.record_cut(epoch, capacity, &state.extents, next_sequence)?;
+        self.committed(state, epoch, records)
+    }
+
     fn commit_in(&self, state: &mut State<D::File>, root: Option<&[u8]>) -> Result<(), Error> {
         let epoch = state.epoch + 1;
         let seal = trace::Span::start("commit.seal");
@@ -4054,6 +4081,12 @@ impl<D: Dir> LocalCell<D> {
     /// cladefs: whether an extent is open: written since the last commit, which seals it.
     pub fn has_open(&self) -> Result<bool, Error> {
         Ok(self.state()?.uncommitted.has_open())
+    }
+
+    /// cladefs: whether it is at rest: its guest changed nothing since its last commit, no extent
+    /// open, nor a free uncommitted, which a version of it at rest would leave out (board 14745).
+    pub fn at_rest(&self) -> Result<bool, Error> {
+        Ok(self.state()?.uncommitted.is_quiet())
     }
 
     /// cladefs: whether its map of the extents the bucket holds of its cell, its bucket's layer, is

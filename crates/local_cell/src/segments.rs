@@ -951,6 +951,30 @@ impl<F: File> Segments<F> {
         Ok(vec![(self.open, contents)])
     }
 
+    /// cladefs: records commit `epoch`, a version's, which changes nothing but cuts the versions
+    /// asked for ([`Segments::close_for_version`]) at its end ([`Segments::record`], boards 14745,
+    /// 14746): none filled since the last commit. What the guest wrote in the open segment since
+    /// its last commit it leaves as written since, as a relocation's commit does
+    /// ([`Segments::record_moves`]).
+    pub fn record_cut(
+        &mut self,
+        epoch: u64,
+        capacity: Option<u64>,
+        extents: &Extents,
+        next_sequence: u64,
+    ) -> Result<Vec<(SegmentId, Contents)>, Error> {
+        ensure!(self.full.is_empty(), "a version's commit after a segment filled");
+        let commit = self.chain.tag(epoch);
+        let (mut contents, runs) = commit_contents((self.open, &self.full), &[], extents)?;
+        ensure!(runs.is_empty(), "a version's commit going on with a segment filled");
+        contents.commits = vec![commit];
+        contents.capacity = capacity;
+        contents.next_sequence = next_sequence;
+        contents.versions = std::mem::take(&mut self.cutting);
+        self.window.fold(&contents);
+        Ok(vec![(self.open, contents)])
+    }
+
     /// Whether the open segment is to close, as `options` say, once no write is in progress in
     /// it: full, old, wanted closed, or at a fork.
     pub fn due(&self, options: &Options) -> bool {

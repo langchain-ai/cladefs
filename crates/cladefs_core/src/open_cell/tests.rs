@@ -1917,7 +1917,6 @@ async fn public_bases_extents_move_every_tenants_copy() {
 /// no root (`commit_locked(.., None)`): the version and the live cell both hold the old root, which
 /// names the freed extent, gone. Refused (EBUSY), as with an extent open.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14745: make_version commits a guest's uncommitted FREE under the old root"]
 async fn versions_are_refused_with_frees_uncommitted() {
     let (cell, _dir) = cell(1 << 20).await;
     let extent = id(&cell, 1);
@@ -1934,7 +1933,6 @@ async fn versions_are_refused_with_frees_uncommitted() {
 /// (`seal_open`): an extent the guest is still writing is sealed, in the fork and in the cell,
 /// whose next write to it fails EPERM (sealed).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14746: a fork of an open cell seals the extents its guest is still writing"]
 async fn forks_leave_the_extents_their_guest_writes_open() {
     let (cell, dir) = cell(1 << 20).await;
     write(&cell, id(&cell, 1), 0, &pattern(1, BLOCK)).await.unwrap();
