@@ -377,7 +377,8 @@ class RunNames(unittest.TestCase):
 
     def test_a_node_and_a_run_number_are_named_as_they_may_be(self):
         fleet = Fleet()
-        # A node's name, which hotbed no longer takes (board 14457), refused rather than ignored.
+        # A node's name, refused rather than pinned: hotbed places a run (board 14457), whose
+        # later commands host.sh pins to its first's node alone (board 14995).
         for named in ["node1", "a host"]:
             self.assertEqual(
                 fleet.drive("true", environment={"CLADEFS_TEST_HOST": named}),
@@ -400,11 +401,15 @@ class Runs(unittest.TestCase):
         self.assertEqual(ran[:2], ["test-linux-host.sh a b", f"source {fleet.checkout}"])
         self.assertEqual((results / "remote.log").read_text(), "ran test-linux-host.sh a b\n")
         self.assertEqual((fleet.runs(), fleet.worktrees()), ([], []))
-        # A session started for the run, and ended with it; the checkout synced once, first.
+        # A session started for the run, and ended with it; the checkout synced once, first, by a
+        # command hotbed places; every later one on the node that first went to, as hotbed places
+        # each command anew (board 14995).
         self.assertEqual(
             fleet.calls(),
-            ["session current", "session start", "run bash", "run --detach --no-sync --mem 8G bash",
-             "run --no-sync bash", "run --no-sync bash", "run --no-sync bash", "session end"])
+            ["session current", "session start", "run bash",
+             "run --detach --no-sync --node node1 --mem 8G bash",
+             "run --no-sync --node node1 bash", "run --no-sync --node node1 bash",
+             "run --no-sync --node node1 bash", "session end"])
 
     def test_a_run_keeps_to_the_session_it_has(self):
         fleet = Fleet()
@@ -507,11 +512,12 @@ class Runs(unittest.TestCase):
         alone under hotbed run --bench, building nothing; any other run's one command of work, of
         no phase, kept though it idles with CLADEFS_TEST_HOST_KEEP_IDLE=1 (board 14415)."""
         for bench, keep_idle, said, jobs in [
-            ("0", "0", ["run --detach --no-sync --mem 8G bash"], ["test-linux-host.sh all work"]),
-            ("0", "1", ["run --detach --keep-idle --no-sync --mem 8G bash"],
+            ("0", "0", ["run --detach --no-sync --node node1 --mem 8G bash"],
              ["test-linux-host.sh all work"]),
-            ("1", "0", ["run --detach --no-sync --mem 8G bash",
-                        "run --bench --detach --keep-idle --no-sync --mem 12G bash"],
+            ("0", "1", ["run --detach --keep-idle --no-sync --node node1 --mem 8G bash"],
+             ["test-linux-host.sh all work"]),
+            ("1", "0", ["run --detach --no-sync --node node1 --mem 8G bash",
+                        "run --bench --detach --keep-idle --no-sync --node node1 --mem 12G bash"],
              ["test-linux-host.sh build work", "test-linux-host.sh measure bench"]),
         ]:
             with self.subTest(bench=bench, keep_idle=keep_idle):

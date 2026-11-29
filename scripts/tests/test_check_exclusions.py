@@ -20,6 +20,8 @@ class CheckExclusionsTest(unittest.TestCase):
     def test_ignored_tests_say_why(self):
         text = "#[test]\n#[ignore]\nfn a() {}\n#[ignore = \"a benchmark\"]\nfn b() {}\n"
         text += "#[cfg_attr(feature = \"x\", ignore)]\nfn c() {}\n"
+        # A comment naming the attribute ignores nothing (board 14800's Known suite's doc).
+        text += "/// Failing until fixed, as a Rust test's `#[ignore]` is.\nfn d() {}\n"
         self.assertEqual(
             check.bare_ignores(Path("crates/x/src/lib.rs"), text),
             [

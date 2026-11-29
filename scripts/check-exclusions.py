@@ -136,13 +136,14 @@ def closed(text, states):
 
 
 def bare_ignores(path, text):
-    """The lines of `text`, a Rust file at `path`, that ignore a test without saying why."""
+    """The lines of `text`, a Rust file at `path`, that ignore a test without saying why: in their
+    code, as a comment naming the attribute ignores nothing."""
     if FUCHSIA.search("\n".join(text.splitlines()[:5])):
         return []
     return [
         f"{path}:{number}: an ignored test says no why: #[ignore = \"why\"]"
         for number, line in enumerate(text.splitlines(), 1)
-        if BARE_IGNORE.search(line)
+        if BARE_IGNORE.search(line.split("//", 1)[0])
     ]
 
 

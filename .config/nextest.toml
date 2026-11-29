@@ -43,7 +43,6 @@ not (
         | test(=bucket::tests::reads_of_inherited_extents_allocate_nothing)
         | test(=bucket::tests::uploads_a_bucket_takes_none_of_hold_no_more_than_their_budget)
         | test(=bucket::tests::uploads_waited_for_end_with_their_segment_closed_for_room)
-        | test(=open_cell::tests::bases_attached_open_when_read)
         | test(=open_cell::tests::holding_follows_the_extents)
         | test(=open_cell::tests::memory_run_out_evicts_the_least_used_extents)
         | test(=open_cell::tests::serves_whatever_a_guest_asks)

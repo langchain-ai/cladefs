@@ -15,8 +15,9 @@
 # run is the workspace's, nothing the host's (board 7780). hotbed picks its node, of the
 # architecture a driver needs (host_need_arch); CLADEFS_TEST_HOST is unset, or `local`, this machine
 # itself, the checkout here, reached without hotbed: as a run inside a hotbed command does, such as
-# the nightly's. It named a hotbed node once, which hotbed no longer takes (board 14457): a node's
-# name is refused, rather than ignored.
+# the nightly's. It named a hotbed node once: hotbed places runs now (its `--node` ignored once,
+# board 14457, discouraged since), and a run pins only its later commands, to the node its first
+# went to (host_placement). A node's name is refused, rather than pinned.
 #
 # A run is a directory in the workspace's checkout, target/host-runs/RUN, RUN the run's name
 # (host_name): its results, its work directory and its trees (scripts/lib/host-workspace.sh, which

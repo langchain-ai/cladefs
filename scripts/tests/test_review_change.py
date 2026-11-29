@@ -74,7 +74,7 @@ case "$1 $2" in
         answer '{"version":"1","ok":true,"command":"review findings","data":{"findings":[{"id":1}]}}'
         ;;
     "review link")
-        answer '{"version":"1","ok":true,"command":"review link","data":{"url":"http://hotbed.local/reviews/77"}}'
+        answer '{"version":"1","ok":true,"command":"review link","data":{"id":77,"cockpitUrl":"http://hotbed.local/reviews/77"}}'
         ;;
     *)
         echo "unexpected hotbed args: $*" >&2
