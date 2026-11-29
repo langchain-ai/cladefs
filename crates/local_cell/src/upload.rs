@@ -1301,11 +1301,40 @@ impl<D: Dir> Uploader<D> {
     /// cladefs: drops the versions `ids` names, uploaded or local: the head swapped to name them
     /// no more, and no acknowledgement naming those local (`Writer::drop_versions`, TASK-476).
     /// Fails with no writer, of a version's or a cell at a version.
+    ///
+    /// A local version's drop is known to this writer alone, in memory, while its cut stays in its
+    /// segment's footer on disk, which a close cut short, or a restart, leaves for the next writer
+    /// to upload and name, its `keep_last` run too. So its drop returns once that segment is
+    /// uploaded, acknowledged by this writer, naming it not: durable in the head, what any later
+    /// opening goes by (board 14747).
+    ///
+    /// One the head names not, nor this cell as local, may be one a drop under way forgot, or one
+    /// a drop cut short did, which waits for its upload: this drop then waits for every commit so
+    /// far to upload, so that it never returns before the drop it repeats is durable (Codex's
+    /// review, hotbed review 212). One never made waits as much.
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Failure> {
         failing!("upload::drop_versions");
         let writer = self.shared.writer().ok_or_else(|| Failure::msg("no writer: no versions"))?;
+        let named: BTreeSet<u64> =
+            writer.versions().await.iter().map(|version| version.id).collect();
+        let local = (self.cell().local_versions(self.last_uploaded()).into_iter())
+            .filter(|(_, cut)| ids.contains(&cut.id))
+            .map(|(commit, _)| commit)
+            .max();
+        let unknown = ids.iter().any(|id| !named.contains(id))
+            && local.is_none()
+            && self.last_uploaded() < self.cell().last_commit()?;
+        let through = match local {
+            Some(commit) => Some(commit),
+            None if unknown => Some(self.cell().last_commit()?),
+            None => None,
+        };
         self.cell().forget_versions(ids);
-        Ok(writer.drop_versions(ids).await?)
+        writer.drop_versions(ids).await?;
+        match through {
+            Some(commit) => self.uploaded(commit).await,
+            None => Ok(()),
+        }
     }
 
     /// cladefs: shares the uploaded version `id`, if `shared`, or no longer: other tenants' cells

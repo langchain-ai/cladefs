@@ -1316,7 +1316,6 @@ mod tests {
     /// cut from it, uploads it, and the head names the version again, its `keep_last` run too:
     /// `keep_last = 1` drops every version before it, those the caller kept.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 14747: a version dropped before it uploaded comes back after a cut-short close"]
     async fn versions_dropped_before_their_upload_stay_dropped() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cell");
