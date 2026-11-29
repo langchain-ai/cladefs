@@ -7,6 +7,7 @@
 use crate::dir::{Dir, File, not_found, read_file};
 use crate::durability::{Due, Durability, FileSyncs, Syncs};
 use crate::extents::{Entry, Extents, Sparse};
+use crate::footprint::{Footprint, Pledge};
 use crate::framed::{Aligned, Framed, Located, Packed, Source, read_aligned};
 use crate::framing::{self, Look, Seen};
 use crate::held::{HeldParts, Hold};
@@ -24,7 +25,7 @@ use crate::seals;
 use crate::segments::{self, Behind, LogInit, SECTOR, Segments, Unframed, Unsectored, footer_last};
 use crate::shared::SharedLock;
 use crate::state::{
-    Framing, Gate, Holding, Job, Life, Locked, OwnFiles, Packing, Readable, Reader, Space,
+    Framing, Gate, Granted, Holding, Job, Life, Locked, OwnFiles, Packing, Readable, Reader, Space,
     Standing, State, Uncommitted, Unreferenced, Writable,
 };
 use crate::sync::{AsyncMutex, AsyncMutexGuard, Event, Mutex, rules};
@@ -328,15 +329,12 @@ struct Pending<F> {
 /// may hold of them in its log's records until it goes: the flush done, or failed, as the cell
 /// then is (doc-22, board 14868).
 struct Flushing<'a> {
-    footprint: Option<&'a Arc<crate::footprint::Footprint>>,
+    footprint: Option<&'a Arc<Footprint>>,
     sealed: u64,
 }
 
 impl<'a> Flushing<'a> {
-    fn of<F>(
-        footprint: Option<&'a Arc<crate::footprint::Footprint>>,
-        commits: &[Pending<F>],
-    ) -> Self {
+    fn of<F>(footprint: Option<&'a Arc<Footprint>>, commits: &[Pending<F>]) -> Self {
         let sealed = commits.iter().map(|pending| sealed_bytes(&pending.records)).sum();
         Self { footprint, sealed }
     }
@@ -384,7 +382,7 @@ pub struct Write<'a, D: Dir> {
     grows: u64,
     finished: bool,
     /// cladefs: what it holds of its cell's disk, admitted, until it lands (doc-22).
-    _pledge: Option<crate::footprint::Pledge>,
+    _pledge: Option<Pledge>,
 }
 
 impl<D: Dir> Write<'_, D> {
@@ -1268,6 +1266,7 @@ impl<D: Dir> LocalCell<D> {
                     standing: Standing::Open,
                     deferred: Vec::new(),
                     framing: Framing::default(),
+                    granted: None,
                     #[cfg(any(test, feature = "audit"))]
                     replay,
                 }),
@@ -1979,9 +1978,18 @@ impl<D: Dir> LocalCell<D> {
         Unsectored::check(offset, len)?;
         state.check_room(grows, overwrites)?;
         // cladefs: within its disk's allowance and its tenant's limits, with room left for what the
-        // cell's own work adds for it, which nothing refuses (doc-22, TASK-539.8).
-        let pledge =
-            self.dir.footprint().map(|footprint| footprint.admit(len, grows)).transpose()?;
+        // cell's own work adds for it, which nothing refuses (doc-22, TASK-539.8); or within what
+        // its guest was granted, whose room its grant holds, refused never (board 14982).
+        let wasted = state.uncommitted.wasted() + overwrites;
+        let granted = state
+            .granted
+            .as_ref()
+            .is_some_and(|granted| state.space.unavailable(wasted) + grows <= granted.ceiling);
+        let pledge = match self.dir.footprint() {
+            Some(footprint) if granted => Some(footprint.admit_granted(len, grows)),
+            Some(footprint) => Some(footprint.admit(len, grows)?),
+            None => None,
+        };
         if to_segment {
             self.make_room(&mut state, len)?;
         }
@@ -2006,6 +2014,7 @@ impl<D: Dir> LocalCell<D> {
             }
         };
         state.space.reserve(grows);
+        Self::regrant(&mut state);
         state.gate.pass();
         Ok(Write {
             cell: self,
@@ -2154,11 +2163,13 @@ impl<D: Dir> LocalCell<D> {
     }
 
     /// cladefs: has its footprint count its extents open as `state` holds them, which its reserve
-    /// covers the sealing of (doc-22, TASK-539.8).
-    fn count_open(&self, state: &State<D::File>) {
+    /// covers the sealing of (doc-22, TASK-539.8); and its grant's pledge the rest of its grant on
+    /// those counts (board 14982).
+    fn count_open(&self, state: &mut State<D::File>) {
         if let Some(footprint) = self.dir.footprint() {
             footprint.set_open(state.uncommitted.open_bytes());
         }
+        Self::regrant(state);
     }
 
     fn abandon_write(&self, write: &Write<'_, D>) {
@@ -2170,6 +2181,7 @@ impl<D: Dir> LocalCell<D> {
     /// next commit (TASK-79.2).
     fn drop_write(&self, state: &mut State<D::File>, write: &Write<'_, D>) {
         state.space.unreserve(write.grows);
+        Self::regrant(state);
         if let Some(number) = write.segment {
             state.uncommitted.let_go(write.len);
             if state.segments.dropped(number, (write.offset, write.len)) {
@@ -2297,6 +2309,69 @@ impl<D: Dir> LocalCell<D> {
         part.unpack(stored, &unpacked)
     }
 
+    /// cladefs: grants its guest `ceiling` bytes to hold (board 14982), as `INFO`'s `used` counts
+    /// them, its own and inherited, with writes in progress: its footprint holds what the rest of
+    /// it would charge its disk, filled with new extents ([`Reserve::admitted`]), admitted as a
+    /// write is if more than it held, so that its writes within it are never refused for room
+    /// after. Refused ([`DiskFull`]), the grant stays as it was. Past its capacity, its capacity;
+    /// none, at 0. A cell no disk counts holds nothing for it, and refuses nothing anyway.
+    ///
+    /// [`Reserve::admitted`]: crate::footprint::Reserve::admitted
+    /// [`DiskFull`]: crate::footprint::DiskFull
+    pub fn grant(&self, ceiling: u64) -> Result<(), Error> {
+        let mut state = self.writable()?;
+        let state = &mut *state;
+        let ceiling = ceiling.min(state.space.capacity());
+        let footprint = match self.dir.footprint() {
+            Some(footprint) if ceiling > 0 => footprint,
+            _ => {
+                state.granted = (ceiling > 0).then_some(Granted { ceiling, pledge: None });
+                return Ok(());
+            }
+        };
+        let wanted = Self::granted_rest(state, footprint, ceiling);
+        let held = state.granted.as_ref().and_then(|granted| granted.pledge.as_ref());
+        let more = wanted.saturating_sub(held.map_or(0, Pledge::bytes));
+        // Refused, the grant stays as it was.
+        let more = footprint.admit_held(more)?;
+        let pledge = match state.granted.take().and_then(|granted| granted.pledge) {
+            Some(mut pledge) => {
+                pledge.join(more);
+                pledge
+            }
+            None => more,
+        };
+        state.granted = Some(Granted { ceiling, pledge: Some(pledge) });
+        Self::regrant(state);
+        Ok(())
+    }
+
+    /// cladefs: what its guest was granted to hold, if anything (board 14982).
+    pub fn granted(&self) -> Result<Option<u64>, Error> {
+        Ok(self.state()?.granted.as_ref().map(|granted| granted.ceiling))
+    }
+
+    /// cladefs: what `footprint` holds for the rest of a grant of `ceiling` bytes, as `state`
+    /// holds them: what that much more of new extents would charge it, on its counts as they are
+    /// (board 14982).
+    fn granted_rest(state: &State<D::File>, footprint: &Footprint, ceiling: u64) -> u64 {
+        let rest = ceiling.saturating_sub(state.space.unavailable(state.uncommitted.wasted()));
+        footprint.admitted(rest, rest)
+    }
+
+    /// cladefs: has its grant's pledge hold the rest of its grant, as `state` holds it now: less
+    /// as writes take it, more as frees give it back, which its grant was admitted for (board
+    /// 14982).
+    fn regrant(state: &mut State<D::File>) {
+        let Some(Granted { ceiling, pledge: Some(pledge) }) = state.granted.as_ref() else {
+            return;
+        };
+        let rest = Self::granted_rest(state, pledge.footprint(), *ceiling);
+        if let Some(Granted { pledge: Some(pledge), .. }) = state.granted.as_mut() {
+            pledge.hold(rest);
+        }
+    }
+
     /// Frees `extent`, which may be open, if the cell holds it.
     pub fn free(&self, extent: ExtentId) -> Result<(), Error> {
         let mut state = self.writable()?;
@@ -2316,6 +2391,7 @@ impl<D: Dir> LocalCell<D> {
             state.spent.insert(extent.sequence);
         }
         state.space.removed(entry.len, extent.cell == self.cell.id);
+        Self::regrant(state);
         state.uncommitted.push(Change::Free(extent));
         // A sealed one's data stays until the uploader has what it needs of it. cladefs: an open
         // one's goes at once:

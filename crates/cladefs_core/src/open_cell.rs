@@ -978,6 +978,19 @@ impl OpenCell {
         self.local.dir().footprint().charged()
     }
 
+    /// cladefs: grants the cell's guest `ceiling` bytes to hold, as `INFO`'s `used` counts them:
+    /// its writes within it are never refused for room after (doc-4's `RESERVE`, board 14982).
+    /// `ENOSPC` if the cell's disk, or its tenant's limits, have no room for it, the grant as it
+    /// was; none at 0.
+    pub fn grant(&self, ceiling: u64) -> Result<()> {
+        self.local.grant(ceiling).map_err(errno)
+    }
+
+    /// cladefs: what the cell's guest was granted to hold, if anything (board 14982).
+    pub fn granted(&self) -> Result<Option<u64>> {
+        self.local.granted().map_err(errno)
+    }
+
     /// What the open cell holds (`INFO`).
     pub fn info(&self) -> Result<ExtentInfo> {
         let info = self.local.info().map_err(errno)?;

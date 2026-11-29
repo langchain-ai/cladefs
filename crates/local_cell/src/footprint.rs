@@ -252,12 +252,29 @@ impl Footprint {
     /// one admitted leaves room for every commit, flush and framing of every cell, which nothing
     /// refuses (doc-22).
     pub fn admit(self: &Arc<Self>, len: u64, grows: u64) -> Result<Pledge, DiskFull> {
+        self.admit_bytes(self.admitted(len, grows))
+    }
+
+    /// What a write of `len` bytes growing its extent by `grows` is admitted as now: what its
+    /// landing adds to it, on its counts as they are ([`Reserve::admitted_onto`]).
+    pub fn admitted(&self, len: u64, grows: u64) -> u64 {
         let (reserve, unflushed) = {
             let charging = self.charging.lock().unwrap();
             (charging.reserve, charging.unflushed)
         };
-        let counts = (self.unframed(), self.open(), unflushed);
-        self.admit_bytes(reserve.admitted_onto(counts, len, grows))
+        reserve.admitted_onto((self.unframed(), self.open(), unflushed), len, grows)
+    }
+
+    /// A write of `len` bytes growing its extent by `grows`, within its cell's grant, which its
+    /// grant's pledge held room for: held as [`Footprint::admit`] holds one, refused never (board
+    /// 14982).
+    pub(crate) fn admit_granted(self: &Arc<Self>, len: u64, grows: u64) -> Pledge {
+        Pledge::new(self.clone(), self.admitted(len, grows))
+    }
+
+    /// Admits `bytes` more held for a grant, as [`Footprint::admit`] does a write (board 14982).
+    pub(crate) fn admit_held(self: &Arc<Self>, bytes: u64) -> Result<Pledge, DiskFull> {
+        self.admit_bytes(bytes)
     }
 
     /// Admits the making of a cell, as [`Footprint::admit`] does a write: what its files take
@@ -958,6 +975,32 @@ impl Pledge {
     fn new(footprint: Arc<Footprint>, bytes: u64) -> Self {
         footprint.counting(|tally| tally.pledge(bytes, true));
         Self { footprint, bytes }
+    }
+
+    /// What it holds.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The footprint it holds room of.
+    pub(crate) fn footprint(&self) -> &Footprint {
+        &self.footprint
+    }
+
+    /// Holds `bytes` from now on, more or fewer, refused nothing: a grant's, whose rest it holds
+    /// as its guest's writes take it, or frees give it back (board 14982).
+    pub(crate) fn hold(&mut self, bytes: u64) {
+        if bytes != self.bytes {
+            let (delta, more) = (bytes.abs_diff(self.bytes), bytes > self.bytes);
+            self.footprint.counting(|tally| tally.pledge(delta, more));
+            self.bytes = bytes;
+        }
+    }
+
+    /// Holds what `more`, admitted, held besides.
+    pub(crate) fn join(&mut self, mut more: Pledge) {
+        debug_assert!(Arc::ptr_eq(&self.footprint, &more.footprint), "pledges of two footprints");
+        self.bytes += std::mem::take(&mut more.bytes);
     }
 }
 

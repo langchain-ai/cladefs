@@ -259,3 +259,44 @@ async fn refuses_guests_alone(kept: Kept) {
         assert!(dir.footprint().bytes() <= capacity, "seed {seed}");
     }
 }
+
+/// board 14982: a cell's grant is admitted as a write is, refused past its disk's allowance, the
+/// grant as it was; its guest's writes within it are never refused, its disk as full as admission
+/// lets it be, and charge the disk no more than the grant held for them; past it, a write is
+/// refused; a free gives the grant's room back; and letting the grant go gives its disk's.
+#[tokio::test(flavor = "multi_thread")]
+async fn writes_within_a_grant_are_never_refused() {
+    const MIB: u64 = 1 << 20;
+    let dir = MemDir::with_capacity(1 << 30);
+    let cell = new_cell_of(&dir, Kept::Ephemeral, Options::default());
+    let (disk, footprint) = (dir.disk().disk().clone(), dir.footprint());
+    // Room for a grant of 4 MiB, what four more MiB of new extents would charge, and no more.
+    let allowance = disk.cells.charged() + footprint.admitted(4 * MIB, 4 * MIB);
+    disk.govern(allowance, RECORDS, false);
+    let refused = cell.grant(16 * MIB).unwrap_err();
+    assert_eq!(refused.downcast_ref::<DiskFull>(), Some(&DiskFull::Disk), "{refused:#}");
+    assert_eq!(cell.granted().unwrap(), None);
+    cell.grant(4 * MIB).unwrap();
+    assert_eq!(cell.granted().unwrap(), Some(4 * MIB));
+    assert_eq!(disk.cells.charged(), allowance, "the grant holds the rest of the room");
+    // Its writes within it, each a new extent's, refused never, the disk full all along.
+    for sequence in 1..=4 {
+        let data = noise(sequence, MIB as usize);
+        cell.write(ExtentId::new(CELL.id, sequence), 0, &data).await.unwrap();
+        let charged = disk.cells.charged();
+        assert!(charged <= allowance, "extent {sequence}: charged {charged} of {allowance}");
+    }
+    // Past it, refused: its extents still open, which their commit's room the grant held.
+    let past = cell.write(ExtentId::new(CELL.id, 5), 0, &noise(5, MIB as usize)).await;
+    assert_eq!(past.unwrap_err().downcast_ref::<DiskFull>(), Some(&DiskFull::Disk));
+    cell.commit(None).await.unwrap();
+    cell.flush().await.unwrap();
+    // A free gives its room back to the grant, whose writes are never refused again.
+    cell.free(ExtentId::new(CELL.id, 1)).unwrap();
+    cell.write(ExtentId::new(CELL.id, 6), 0, &noise(6, MIB as usize)).await.unwrap();
+    // The grant let go, its room is the disk's.
+    let held = footprint.pledged();
+    cell.grant(0).unwrap();
+    assert_eq!(cell.granted().unwrap(), None);
+    assert_eq!(footprint.pledged(), 0, "{held} held for the grant, given back");
+}

@@ -81,6 +81,9 @@ pub(crate) struct State<F> {
     /// cladefs: the framings to run, one at a time, in the order their segments closed
     /// (TASK-165.9).
     pub framing: Framing<F>,
+    /// cladefs: what its guest was granted to hold, if anything: writes within it are never refused
+    /// for room (board 14982).
+    pub granted: Option<Granted>,
     /// cladefs: the cell as the replay of its footers has it, from its opening on, in the builds
     /// of the tests ([`Replay`], TASK-165.9).
     #[cfg(any(test, feature = "audit"))]
@@ -758,6 +761,16 @@ impl Holding {
     }
 }
 
+/// cladefs: a cell's grant (board 14982): the most bytes its extents may hold, as `INFO`'s `used`
+/// counts them, its own and inherited, with writes in progress, which its guest's filesystem budgets
+/// against; and what its footprint holds for the rest of it, admitted as it was granted, so that
+/// its guest's writes within it are never refused for room.
+pub(crate) struct Granted {
+    pub ceiling: u64,
+    /// None of a cell no disk counts.
+    pub pledge: Option<crate::footprint::Pledge>,
+}
+
 impl Space {
     /// The room of a cell of `capacity` bytes whose extents hold what `holding` says.
     pub fn new(capacity: u64, holding: Holding) -> Self {
@@ -785,6 +798,13 @@ impl Space {
     /// cladefs: of `wasted`, what is past the capacity's worth, which counts as used (TASK-79.2).
     fn past_slack(&self, wasted: u64) -> u64 {
         wasted.saturating_sub(self.capacity)
+    }
+
+    /// cladefs: what its extents hold and writes in progress may add, writes since the last commit
+    /// wasting `wasted` bytes: what [`Space::check`] weighs a write's growth against its capacity
+    /// with, and a grant's ceiling too (board 14982).
+    pub fn unavailable(&self, wasted: u64) -> u64 {
+        self.holding.all.bytes + self.past_slack(wasted) + self.reserved
     }
 
     /// Reserves `grows` bytes for a write in progress, which may add them.
