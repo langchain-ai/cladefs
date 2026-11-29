@@ -2013,4 +2013,68 @@ mod tests {
         assert_eq!(end.await, Ok("its caller waiting"));
         assert_eq!(daemon.calls_work.count(), 0);
     }
+
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 15157: ServeMemory accepts non-Memory (Fxfs) cells without kind check"]
+    async fn serve_memory_refuses_non_memory_cell_kind() {
+        // SAFETY: Nextest runs each test in its own process; matches `crate::tests` setup.
+        unsafe {
+            std::env::set_var("CLADEFSD_TOKEN", "1");
+            std::env::set_var("CLADEFSD_BUCKET", "memory:///serve-mem-kind");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::new();
+        let disk_root = dir.path().join("disk0");
+        local_cell::upload::blocking(|| daemon.configure_disks(&[disk_root])).unwrap();
+        let bucket = Arc::new(
+            bucket_cell::object_bucket::ObjectBucket::new(
+                Arc::new(object_store::memory::InMemory::new()),
+                "serve-mem-kind",
+            )
+            .unrouted(),
+        );
+        crate::storage::use_bucket_on(&daemon, bucket);
+        let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants")));
+        let control = Control { daemon: Arc::clone(&daemon), grants };
+
+        // Create an Fxfs (non-Memory) cell.
+        let created = Cladefsd::create_cell(
+            &control,
+            Request::new(CreateCellRequest {
+                capacity: 1 << 20,
+                token: None,
+                tenant: 0,
+                cell: 0,
+                kind: CellKind::Fxfs as i32,
+                fsync: FsyncLevel::Ordered as i32,
+                upload_interval_ms: None,
+                fast_wal: None,
+                ephemeral: false,
+            }),
+        )
+        .await
+        .unwrap()
+        .into_inner();
+
+        let sock = dir.path().join("vm-mem.sock");
+        let served = Cladefsd::serve_memory(
+            &control,
+            Request::new(ServeMemoryRequest {
+                tenant: created.tenant,
+                cell: created.cell,
+                socket: sock.to_string_lossy().into_owned(),
+                persist_deadline_ms: 0,
+                uid: None,
+                gid: None,
+                connect_deadline_ms: 50,
+            }),
+        )
+        .await;
+
+        assert!(
+            served.is_err() && errno(served.as_ref().unwrap_err()) == Some(Errno::EINVAL),
+            "ServeMemory must refuse a non-Memory (Kind::Fxfs) cell with EINVAL, got: {served:?}"
+        );
+    }
 }

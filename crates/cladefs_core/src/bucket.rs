@@ -4881,4 +4881,189 @@ mod tests {
             "unaffected bucket 2 cached tails/parts must remain until explicitly forgotten"
         );
     }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 15152: forget_on before CachingKms init drops tenant/cell revocations"]
+    async fn forget_on_before_kms_init_drops_tenant_and_cell_revocations() {
+        use bucket_cell::keys::Scope;
+        use bucket_cell::layout::CellId;
+
+        let host = crate::Host::new();
+        let tenant = 7u64;
+        let shredded_cell = CellId { tenant: 8, id: 42 };
+
+        // Before any cell opens on `host`, `HostState::pooled` (`CachingKms`) is still `None`.
+        // `ForgetTenantKeys` and `events.rs` startup polling (`TenantShredded` / `CellShredded`)
+        // call `forget_on` in this state.
+        let _ =
+            super::forget_on(&host, Scope::Tenant(tenant), "tenant 7 shredded before first open");
+        let _ = super::forget_on(
+            &host,
+            Scope::Cell(shredded_cell),
+            "cell 8/42 shredded before first open",
+        );
+
+        // First cell open initializes `CachingKms` via `kms_on`.
+        let kms = super::kms_on(&host).unwrap();
+        let tenant_refusal = kms.refuses(CellId { tenant, id: 1 });
+        let cell_shredded = kms.is_shredded(shredded_cell);
+        assert!(
+            tenant_refusal.is_some(),
+            "forget_on(Scope::Tenant) before kms_on must still record refusal in CachingKms \
+             (observed refuses={tenant_refusal:?})"
+        );
+        assert!(
+            cell_shredded,
+            "forget_on(Scope::Cell) before kms_on must still record shredded cell in CachingKms \
+             (observed is_shredded={cell_shredded})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 15155: unrelated forget_on strips closed holder so shred misses ExtentCache"]
+    async fn unrelated_tenant_forget_strips_closed_holder_and_hides_cached_plaintext_from_shred() {
+        use crate::VolatileSliceMut;
+        use bucket_cell::keys::Scope;
+        use bucket_cell::layout::CellId;
+
+        let host = crate::Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let bucket =
+            Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "forget-strip-test").unrouted());
+        let url = format!("memory:///forget-strip-{:p}", Arc::as_ptr(&bucket));
+        crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
+
+        let tenant_a = 11u64;
+        let tenant_b = 22u64;
+        let cell_a = CellId { tenant: tenant_a, id: bucket_cell::objectid::named() };
+        let open_cell = crate::open_cell::Opening::here_on(host.clone())
+            .unwrap()
+            .create_kept(dir.path().join("cell_a"), 1 << 20, crate::CellOf::Named(cell_a), &url)
+            .await
+            .unwrap();
+        let arena = open_cell.arena();
+        let ext = ExtentId::new(cell_a.id, 1);
+        let secret = vec![0xABu8; BLOCK];
+        open_cell.write(ext, 0, &[VolatileSlice::from(secret.as_slice())]).await.unwrap();
+        open_cell.commit(None).await.unwrap();
+
+        let mut read_back = vec![0u8; BLOCK];
+        open_cell
+            .read(ext, 0, &mut [VolatileSliceMut::from(read_back.as_mut_slice())])
+            .await
+            .unwrap();
+        assert_eq!(read_back, secret);
+        assert!(host.cache().cached_cells().contains(&cell_a));
+
+        // Close tenant A's cell; its sealed extent remains cached in `ExtentCache` with a closed
+        // holder so a future shred of tenant A can evict it.
+        open_cell.close().await;
+        assert!(host.cache().cached_cells().contains(&cell_a));
+        assert!(host.cache().find(arena, ext).is_some());
+
+        // Forgetting an UNRELATED tenant B must not strip tenant A's closed holder from the cache.
+        let unrelated =
+            super::forget_on(&host, Scope::Tenant(tenant_b), "unrelated tenant B forgotten");
+        assert_eq!(unrelated.extents, 0);
+
+        // Now shred/forget tenant A: its cached plaintext extent MUST be evicted.
+        let forgotten = super::forget_on(&host, Scope::Tenant(tenant_a), "tenant A shredded");
+        let leaked = host.cache().find(arena, ext);
+        let mut leaked_bytes = vec![0u8; BLOCK];
+        let leaked_readable = match &leaked {
+            Some(cached) => cached.read(0, &mut leaked_bytes).await.is_ok(),
+            None => false,
+        };
+        assert!(
+            forgotten.extents >= 1 && leaked.is_none(),
+            "tenant A's cached extent survived forget_on(Scope::Tenant(A)) after unrelated tenant \
+             B forget: forgotten={forgotten:?}, still_in_cache={}, leaked_readable={leaked_readable}, \
+             first_byte={:#x}",
+            leaked.is_some(),
+            leaked_bytes[0],
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 15156: shred_cell_on skips local forget_on when events publish fails"]
+    async fn shred_cell_on_forgets_local_host_even_when_events_publish_fails() {
+        use crate::VolatileSliceMut;
+        use bucket_cell::faults::{Failing, Fault, Faults, Faulty};
+        use bucket_cell::layout::CellId;
+        use bucket_cell::routed::Resolve;
+        use futures::future::BoxFuture;
+
+        struct Member2Resolve(Arc<ObjectBucket>);
+        impl Resolve<ObjectBucket> for Member2Resolve {
+            fn open<'a>(
+                &'a self,
+                _home: &'a ObjectBucket,
+                number: u16,
+            ) -> BoxFuture<'a, Result<Arc<ObjectBucket>, bucket_cell::Error>> {
+                let member2 = Arc::clone(&self.0);
+                Box::pin(async move {
+                    match number {
+                        2 => Ok(member2),
+                        other => Err(bucket_cell::Error::NoBucket(other)),
+                    }
+                })
+            }
+        }
+
+        let host = crate::Host::new();
+        let dir = tempfile::tempdir().unwrap();
+        let home_faults = Faults::new(Duration::ZERO, None);
+        let home = Arc::new(ObjectBucket::new(
+            Arc::new(Faulty::new(Arc::new(InMemory::new()), home_faults.clone())),
+            "shred-events-fail-home",
+        ));
+        let member2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "shred-member2"));
+        bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
+            .await
+            .unwrap();
+        let routed = Arc::new(RoutedBucket::new(
+            Arc::clone(&home),
+            Arc::new(Member2Resolve(Arc::clone(&member2))),
+        ));
+        let url = format!("memory:///shred-events-fail-{:p}", Arc::as_ptr(&routed));
+        crate::host_cell::use_bucket_on(&host, &url, routed.clone());
+
+        let cell = CellId { tenant: 7, id: (2u64 << 48) | 1 };
+        let open_cell = crate::open_cell::Opening::here_on(host.clone())
+            .unwrap()
+            .create_kept(dir.path().join("cell"), 1 << 20, crate::CellOf::Named(cell), &url)
+            .await
+            .unwrap();
+        let ext = ExtentId::new(cell.id, 1);
+        let payload = vec![0xCDu8; BLOCK];
+        open_cell.write(ext, 0, &[VolatileSlice::from(payload.as_slice())]).await.unwrap();
+        open_cell.commit(None).await.unwrap();
+
+        let mut buf = vec![0u8; BLOCK];
+        open_cell.read(ext, 0, &mut [VolatileSliceMut::from(buf.as_mut_slice())]).await.unwrap();
+        assert_eq!(buf, payload);
+
+        // Fail the root authority bucket (`home`) where `events` lives while member bucket 2
+        // (holding `cell`'s head) remains healthy.
+        home_faults.set(Fault { failing: Failing::Forbidden, ..Default::default() });
+        let shred_res = super::shred_cell_on(&host, &routed, cell).await;
+        assert!(shred_res.is_err(), "expected events publish failure to return Err");
+
+        // `cell`'s KEKs were already permanently stripped in member bucket 2.
+        let head = bucket_cell::head::get(&*member2, cell).await.unwrap().unwrap();
+        assert!(head.shredded, "cell head must be shredded in member bucket 2");
+
+        // Local host MUST have forgotten `cell` immediately once its bucket head was shredded.
+        let mut after = vec![0u8; BLOCK];
+        let read_after =
+            open_cell.read(ext, 0, &mut [VolatileSliceMut::from(after.as_mut_slice())]).await;
+        let halted = open_cell.is_halted();
+        open_cell.close().await;
+        assert!(
+            halted && read_after == Err(crate::Errno::EACCES),
+            "open cell remained unhalted and readable after bucket head was shredded and events \
+             publish failed: is_halted={halted}, read_after={read_after:?}, first_byte={:#x}",
+            after[0],
+        );
+    }
 }
