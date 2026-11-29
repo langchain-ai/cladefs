@@ -746,3 +746,181 @@ fn force_detach_after_shred_does_not_leak_buffered_entries_or_reuse_slot() {
     );
     block_on(server.unmount()).unwrap();
 }
+
+/// Board 15165: an in-flight entry-producing handler (here `MKDIR`, and likewise `LOOKUP`,
+/// `CREATE`, `MKNOD`, `SYMLINK`, `LINK`, `READDIRPLUS`) that already finished its Fxfs operation
+/// before `Server::detach(..., false)` and `Server::attach` reused the slot still calls
+/// `Server::entry(slot, ...)` without checking slot incarnation/attachment identity, inserting the
+/// detached tenant's unmounted `Node` into `nodes.looked` under the reused slot and bricking the
+/// new tenant's freshly created node with `ENOTCONN`.
+#[test]
+#[ignore = "board 15165: in-flight handler after detach+reattach poisons reused slot and bricks new tenant node"]
+fn in_flight_create_after_detach_and_reattach_does_not_poison_reused_slot() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let pause = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (resume_tx, resume_rx) = mpsc::channel();
+    let entered_tx = Mutex::new(entered_tx);
+    let resume_rx = Mutex::new(resume_rx);
+    let pause_notify = Arc::clone(&pause);
+
+    let server = Arc::new(Server::cells(
+        OWNER,
+        Box::new(move |message: &[u8]| {
+            let (header, _) = OutHeader::read_from_prefix(message).unwrap();
+            if header.error == notify::INVAL_INODE && pause_notify.swap(false, Ordering::AcqRel) {
+                entered_tx.lock().unwrap().send(()).unwrap();
+                resume_rx.lock().unwrap().recv().unwrap();
+            }
+            Ok(())
+        }),
+    ));
+
+    block_on(server.attach("tenant-a/cell", filesystem())).unwrap();
+    let tenant_a = lookup(&server, ROOT_ID, "tenant-a").unwrap();
+    let root_a = lookup(&server, tenant_a.nodeid, "cell").unwrap();
+    assert_eq!(root_a.nodeid >> SLOT_SHIFT, 1);
+
+    // Pause an in-flight MKDIR on tenant-a/cell right after `dir.mkdir().await` succeeds
+    // (inside `self.changed`), before `self.entry(slot = 1, ...)` runs.
+    pause.store(true, Ordering::Release);
+    let srv_thread = Arc::clone(&server);
+    let root_a_id = root_a.nodeid;
+    let in_flight = std::thread::spawn(move || mkdir(&srv_thread, root_a_id, "from-a"));
+    entered_rx.recv().unwrap();
+
+    // Forget tenant-a's root lookup, perform a normal (non-forced) detach, and attach
+    // tenant-b/cell — `Server::reserve` reuses slot 1.
+    forget(&server, root_a.nodeid, 1);
+    block_on(server.detach("tenant-a/cell", false)).unwrap();
+    block_on(server.attach("tenant-b/cell", filesystem())).unwrap();
+    let tenant_b = lookup(&server, ROOT_ID, "tenant-b").unwrap();
+    let root_b = lookup(&server, tenant_b.nodeid, "cell").unwrap();
+    assert_eq!(root_b.nodeid >> SLOT_SHIFT, 1, "expected slot 1 to be reused for tenant-b");
+
+    // Resume the stale in-flight MKDIR from tenant-a: its `self.entry(1, ...)` must not insert
+    // tenant-a's unmounted node into slot 1's `nodes.looked`.
+    resume_tx.send(()).unwrap();
+    let in_flight_res = in_flight.join().unwrap();
+
+    // Tenant-b creates its own first child directory (same Fxfs object ID in slot 1) and stats it.
+    let dir_b = mkdir(&server, root_b.nodeid, "from-b").unwrap();
+    let attr_b = getattr(&server, dir_b.nodeid);
+    block_on(server.unmount()).unwrap();
+    assert!(
+        attr_b.is_ok(),
+        "stale in-flight MKDIR from detached tenant-a poisoned reused slot 1 and bricked \
+         tenant-b's freshly created dir (in_flight_res={in_flight_res:?}, dir_b={:?}, \
+         getattr={attr_b:?})",
+        dir_b.nodeid
+    );
+}
+
+/// Board 15166: `Server::unmount()` (invoked on `FUSE_DESTROY` and mount teardown) sets
+/// `cells.closed = true` without clearing `nodes.looked` or notifying `self.forgotten`, and
+/// `Server::forgotten_all` never checks `cells.closed`, permanently deadlocking any in-flight
+/// non-forced `Server::detach(name, false)`.
+#[test]
+#[ignore = "board 15166: Server::unmount / FUSE_DESTROY never wakes forgotten_all, deadlocking detach(false)"]
+fn detach_does_not_deadlock_when_server_receives_destroy() {
+    let (server, notified) = cells();
+    let server = Arc::new(server);
+    block_on(server.attach("t/cell", filesystem())).unwrap();
+    let t = lookup(&server, ROOT_ID, "t").unwrap();
+    let root = lookup(&server, t.nodeid, "cell").unwrap();
+
+    let (done_tx, done_rx) = mpsc::channel();
+    let srv_thread = Arc::clone(&server);
+    let detaching = std::thread::spawn(move || {
+        let res = block_on(srv_thread.detach("t/cell", false));
+        let _ = done_tx.send(res);
+    });
+
+    // Wait until `detach` has transitioned the slot to Detaching and emitted `INVAL_ENTRY`,
+    // meaning it is entering/awaiting `forgotten_all(slot)`.
+    let _ = notified.recv().unwrap();
+
+    // Kernel destroys/unmounts the FUSE connection (`FUSE_DESTROY` -> `Server::unmount()`).
+    // No further `FORGET` can ever arrive after `DESTROY`.
+    let destroy = block_on(server.handle(&request(opcode::DESTROY, 0, &[])));
+    assert_eq!(destroy.unwrap(), None);
+
+    match done_rx.recv_timeout(Duration::from_millis(500)) {
+        Ok(res) => {
+            detaching.join().unwrap();
+            assert!(res.is_ok(), "detach failed unexpectedly after DESTROY: {res:?}");
+        }
+        Err(_) => {
+            // Unblock the wedged thread cleanly before failing so the test exits promptly.
+            forget(&server, root.nodeid, 1);
+            detaching.join().unwrap();
+            panic!(
+                "Server::detach(force = false) deadlocked forever in forgotten_all after \
+                 FUSE_DESTROY / Server::unmount closed the server"
+            );
+        }
+    }
+}
+
+/// Board 15167: shredding one cell (`forget_cells`) halts its slot while leaving it in
+/// `cells.slots`; `open_cells` still emits it and `readdir_cells` returns `EACCES` on
+/// `READDIRPLUS`, hiding all subsequent healthy sibling cells in the parent tenant directory.
+#[test]
+#[ignore = "board 15167: shredding one cell breaks READDIRPLUS on parent tenant dir with EACCES"]
+fn readdirplus_on_tenant_dir_with_shredded_cell_still_lists_healthy_cells() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage_a = block_on(Storage::create(&dir.path().join("cell_a"), STORAGE_SIZE)).unwrap();
+    let cell_a = storage_a.cell().expect("image storage exposes its CellId");
+    let fs_a = block_on(Filesystem::format(storage_a)).unwrap();
+    let storage_b = block_on(Storage::create(&dir.path().join("cell_b"), STORAGE_SIZE)).unwrap();
+    let fs_b = block_on(Filesystem::format(storage_b)).unwrap();
+
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    block_on(server.attach("t/a_shredded", std::future::ready(Ok(fs_a)))).unwrap();
+    block_on(server.attach("t/b_healthy", std::future::ready(Ok(fs_b)))).unwrap();
+
+    // Shred only `a_shredded`; `b_healthy` remains healthy and attached under `t/`.
+    super::forget_cells(&|c| c == cell_a);
+
+    let t = lookup(&server, ROOT_ID, "t").unwrap();
+    let opened = send(&server, &request(opcode::OPENDIR, t.nodeid, &[])).unwrap();
+    let OpenOut { fh, .. } = OpenOut::read_from_bytes(&opened).unwrap();
+
+    let mut offset = 0u64;
+    let mut seen = Vec::new();
+    let mut err_seen = None;
+    loop {
+        let read = ReadIn { fh, offset, size: 4096, ..Default::default() };
+        match send(&server, &request(opcode::READDIRPLUS, t.nodeid, read.as_bytes())) {
+            Ok(payload) if payload.is_empty() => break,
+            Ok(payload) => {
+                let mut rest = payload.as_slice();
+                while !rest.is_empty() {
+                    let (_eo, after_eo) = EntryOut::read_from_prefix(rest).unwrap();
+                    let (d, after_d) = Dirent::read_from_prefix(after_eo).unwrap();
+                    let name = String::from_utf8(after_d[..d.namelen as usize].to_vec()).unwrap();
+                    let padded = (size_of::<Dirent>() + d.namelen as usize).next_multiple_of(8)
+                        - size_of::<Dirent>();
+                    rest = &after_d[padded..];
+                    offset = d.off;
+                    seen.push(name);
+                }
+            }
+            Err(errno) => {
+                err_seen = Some(errno);
+                break;
+            }
+        }
+    }
+    let _ = send(
+        &server,
+        &request(opcode::RELEASEDIR, t.nodeid, ReleaseIn { fh, ..Default::default() }.as_bytes()),
+    );
+    block_on(server.unmount()).unwrap();
+    assert!(
+        err_seen.is_none() && seen.iter().any(|n| n == "b_healthy"),
+        "shredding sibling cell t/a_shredded broke READDIRPLUS on tenant directory t/ \
+         (err={err_seen:?}, seen={seen:?})"
+    );
+}
