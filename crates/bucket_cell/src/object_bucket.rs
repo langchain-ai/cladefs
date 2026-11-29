@@ -5089,4 +5089,75 @@ pub(crate) mod tests {
             server.abort();
         });
     }
+
+    #[test]
+    #[ignore = "board 15151: Registered::reach ignores member bucket formats gate and writes v36 Retired marks into storage-1 buckets"]
+    fn routed_retire_and_reach_respect_member_bucket_storage_gate() {
+        use crate::identity::{self, Details};
+        use crate::mirror::Here as _;
+
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let make_url = |name: &str| {
+                std::fs::create_dir(dir.path().join(name)).unwrap();
+                format!("file://{}", dir.path().join(name).display())
+            };
+            let home_url = make_url("home");
+            let other_url = make_url("other");
+            let home = ObjectBucket::from_url(&home_url).unwrap();
+            let other = ObjectBucket::from_url(&other_url).unwrap();
+
+            // Pre-seed both buckets at storage version 1 (v35 format) before formatting.
+            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            crate::bucket::create(&home, layout::FORMATS, v1_gates.encode()).await.unwrap();
+            crate::bucket::create(&other, layout::FORMATS, v1_gates.encode()).await.unwrap();
+            identity::format(&home, &Details::default()).await.unwrap();
+            let details_other = Details { url: Some(other_url.clone()), ..Details::default() };
+            let (id_other, registry) =
+                identity::add(&home, &Details::default(), &other, details_other).await.unwrap();
+            assert_eq!(id_other.number, 2);
+            identity::spread(&registry, &other).await.unwrap();
+
+            // Open `home` as a storage-1 host (`load_for_host` pins `home.ratchet()` to storage 1)
+            // and wrap in `RoutedBucket` with production `Registered` resolver.
+            let home_host = ObjectBucket::from_url(&home_url).unwrap();
+            crate::gates::load_for_host(&home_host, home_host.ratchet()).await.unwrap();
+            assert_eq!(home_host.ratchet().storage(), 1);
+            let resolve = Arc::new(Registered::new(Vec::<(String, String)>::new()));
+            let routed = Arc::new(home_host.routed(resolve.clone()));
+
+            // Retire a cross-bucket reference whose parent is in bucket 1 and child is in bucket 2.
+            // `RoutedBucket::retire` resolves bucket 2 via `Registered::reach` and calls
+            // `lifecycle::retire(&*member, ...)`.
+            let parent = layout::CellId { tenant: 0, id: (1u64 << 48) | 1 };
+            let child = layout::CellId { tenant: 0, id: (2u64 << 48) | 2 };
+            let ref_key = layout::reference(parent, 1, child);
+            let retired = routed.retire(&[ref_key.as_str()]).await.unwrap();
+            assert_eq!(retired, 1);
+
+            let mark_key = layout::retired_of(&ref_key).unwrap();
+            let mark_obj = other.object_get(&mark_key).await.unwrap();
+            let mark_fmt: u32 = layout::decode(&mark_obj.bytes[..4]).unwrap();
+
+            // Also verify `Registered::reach` rejects a member bucket ratcheted to a future
+            // storage version (`CURRENT_STORAGE + 1`).
+            let future_gates = formats::Gates {
+                storage: formats::gates::CURRENT_STORAGE + 1,
+                fxfs: formats::gates::CURRENT_FXFS,
+            };
+            other
+                .object_put(layout::FORMATS, future_gates.encode().into(), PutMode::Overwrite)
+                .await
+                .unwrap();
+            let entry = registry.bucket(2).unwrap();
+            let reached = resolve.reach(entry).await.map(|b| b.ratchet().storage());
+            assert!(
+                mark_fmt == layout::FORMAT_STORAGE_V1
+                    && matches!(reached, Err(crate::Error::Gates(_))),
+                "member bucket gate must be enforced: expected Retired mark v{} (got v{mark_fmt}) \
+                 and future-ratcheted reach Err(Gates) (got {reached:?})",
+                layout::FORMAT_STORAGE_V1,
+            );
+        });
+    }
 }

@@ -3879,4 +3879,80 @@ mod tests {
         assert!(parts_dir.exists());
         cache.check();
     }
+
+    #[test]
+    #[ignore = "board 15150: degraded JBOD boot shard recovery indexes and serves stale superseded object"]
+    fn jbod_degraded_boot_recovery_serves_stale_superseded_object() {
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let wal = tempfile::tempdir().unwrap();
+        let dirs = [dir1.path().to_path_buf(), dir2.path().to_path_buf()];
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+
+        // 1. Populate shard 1 with an older object `old` at `OTHER`, then shut down cleanly.
+        let old = Object::noise(OTHER, PART, 3);
+        {
+            let initial = Cache::open_all(&dirs, 8 * PART).unwrap();
+            for _ in 0..OFFLINE_ERRORS {
+                initial.shards[0].health.on_io_error(dirs[0].as_path(), &eio);
+            }
+            assert!(initial.shards[0].health.is_offline());
+            old.keep(&initial);
+            assert!(initial.shards[1].has_key(OTHER));
+            assert!(!initial.shards[0].has_key(OTHER));
+        }
+
+        // 2. Reopen in degraded JBOD mode matching `Cache::open_all_on` when shard 1 fails with a
+        // disk I/O error at startup: shard 0 is initialized/Online, shard 1 starts Offline and
+        // uninitialized (`initialized == false`).
+        let host = crate::host::Host::new();
+        let shard0 = Shard::open_on(&host, &dirs[0], 4 * PART).unwrap();
+        let shard1 = Shard::open_offline(host.disks.clone(), &dirs[1], 4 * PART);
+        let cache = Cache {
+            shards: vec![shard0, shard1],
+            total_budget: 8 * PART,
+            versions_rr: AtomicUsize::new(0),
+        };
+        cache.drop_superseded_found().unwrap();
+        assert!(cache.shards[0].is_initialized());
+        assert!(!cache.shards[1].is_initialized());
+
+        // 3. While shard 1 is offline/uninitialized, shard 0 adopts a newer object `new` at
+        // `OTHER`: writes superseding marker on shard 0 and queues `OTHER` into shard 1's
+        // `pending_forgets`.
+        let new = Object::noise(OTHER, PART, 4);
+        assert!(cache.adopt(OTHER, &new.write_to(wal.path())).unwrap());
+        assert!(cache.shards[0].has_key(OTHER));
+        assert!(cache.shards[1].pending(OTHER));
+
+        // 4. Shard 0 subsequently transitions to Offline (disk failure / I/O errors), and then
+        // shard 1 recovers via health probe + `on_shard_recovered`.
+        for _ in 0..OFFLINE_ERRORS {
+            cache.shards[0].health.on_io_error(dirs[0].as_path(), &eio);
+        }
+        assert!(cache.shards[0].health.is_offline());
+        let initialized_now = cache.shards[1].probe().expect("shard 1 probe must succeed");
+        assert!(initialized_now, "shard 1 should complete cold initialization");
+        cache.on_shard_recovered(1, initialized_now);
+
+        // 5. Expected: shard 1 must never index or serve the stale superseded `old` object (and
+        // must drain `OTHER` from `pending_forgets`). Observed: `Shard::initialize` walks disk and
+        // indexes `old` without applying `pending_forgets`, `drop_superseded_found` skips offline
+        // shard 0, and `drain_superseded` skips `OTHER` because `kept.objects.contains_key(OTHER)`
+        // is now true — silently serving stale `old` bytes forever!
+        let served_tail = cache.tail(OTHER).unwrap();
+        let served_part = cache.part(OTHER, 0).unwrap();
+        assert!(
+            served_tail.is_none()
+                && served_part.is_none()
+                && !cache.shards[1].has_key(OTHER)
+                && !cache.shards[1].pending(OTHER),
+            "recovered shard 1 served stale superseded data: has_key={}, pending={}, \
+             tail_matches_old={}, part_matches_old={}",
+            cache.shards[1].has_key(OTHER),
+            cache.shards[1].pending(OTHER),
+            served_tail.as_ref().is_some_and(|t| t.parts.frame == old.tail.parts.frame),
+            served_part.as_deref() == Some(old.part(0)),
+        );
+    }
 }
