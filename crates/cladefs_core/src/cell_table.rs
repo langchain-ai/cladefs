@@ -142,6 +142,15 @@ fn wait_blocking(released: EventListener, deadline: Option<Instant>) -> bool {
     }
 }
 
+/// What a cell the table has a writer's of says as it closes ([`Hold::open`]): so that a writer's
+/// cell its connection let go of is closing until its close ends, whatever holds it meanwhile, its
+/// last reference taken out to close it included (`open_cell::release`'s `Arc::into_inner`; board
+/// 14748).
+pub trait SaysClosed {
+    /// Has `closed` called once it is closed: dropped, its close done or not.
+    fn when_closed(&self, closed: Box<dyn FnOnce() + Send>);
+}
+
 /// A connection writing a cell.
 pub trait Writer: Send + Sync {
     /// Whether it is going: its VM process gone, it lets its cell go to the next that asks.
@@ -198,9 +207,10 @@ enum Open<S, P> {
     /// is made since shared volumes went (board 14527, board 14535).
     Shared(Weak<S>),
     /// A writer's cell its connection let go of, which the daemon's work through it, a fork's or
-    /// a sync's, has still: closing, which writers wait for to close ([`CellTable::closed`]), with
-    /// the writer's hurry callback (`wanted`, board 11530) preserved so a hurrying claim can still
-    /// cut its uploader short.
+    /// a sync's, has still, or whose close runs: closing, which writers wait for to close, until
+    /// the cell says so ([`SaysClosed`]), whatever its strong count, which the close's taking its
+    /// last reference makes 0 before it begins (board 14748); with the writer's hurry callback
+    /// (`wanted`, board 11530) preserved so a hurrying claim can still cut its uploader short.
     Closing(Weak<S>, Option<Wanted>),
     /// A cell kept open for forks (TASK-92.5).
     Kept(P),
@@ -266,12 +276,11 @@ pub enum Holding<C: ?Sized, S, P> {
 }
 
 impl<S, P> Open<S, P> {
-    /// As it is, but a cell none has open any more, which is nothing.
+    /// As it is, but a cell others had open that none has any more, which is nothing: a closing
+    /// cell is closing until it says it closed ([`Open::Closing`]).
     fn live(self) -> Self {
         match self {
-            Open::Shared(cell) | Open::Closing(cell, _) if cell.strong_count() == 0 => {
-                Open::Nothing
-            }
+            Open::Shared(cell) if cell.strong_count() == 0 => Open::Nothing,
             open => open,
         }
     }
@@ -280,12 +289,24 @@ impl<S, P> Open<S, P> {
         matches!(self, Open::Nothing)
     }
 
-    /// Whether nothing is open: nothing, or a cell none has open any more.
+    /// Whether nothing is open: nothing, or a cell others had open that none has any more; a
+    /// closing cell is not, until it says so.
     fn is_closed(&self) -> bool {
         match self {
             Open::Nothing => true,
-            Open::Shared(cell) | Open::Closing(cell, _) => cell.strong_count() == 0,
-            Open::Kept(_) => false,
+            Open::Shared(cell) => cell.strong_count() == 0,
+            Open::Closing(..) | Open::Kept(_) => false,
+        }
+    }
+
+    /// Whether the daemon, holding the cell, may open it or keep one open here: nothing is open,
+    /// or a closing cell no one has any more, whose close the opening's claim of its directory
+    /// waits for (`local_cell`'s, board 11340). Writers and the mount wait for it to say it closed
+    /// ([`Open::Closing`]); the daemon's work never waits for closing cells.
+    fn is_closed_for_the_daemon(&self) -> bool {
+        match self {
+            Open::Closing(cell, _) => cell.strong_count() == 0,
+            open => open.is_closed(),
         }
     }
 
@@ -315,10 +336,12 @@ impl<C: Writer + ?Sized, S, P> Entry<C, S, P> {
 }
 
 impl<C: ?Sized, S, P> Entry<C, S, P> {
-    /// What is open of the cell, its holder gone: the cell a writer had open, closing now.
+    /// What is open of the cell, its holder gone: the cell a writer had open, closing now, unless
+    /// it opened none or it closed already ([`CellTable::closed_cell`]).
     fn into_open(self) -> Open<S, P> {
         match self {
-            Entry::Writer { cell, wanted, .. } => Open::Closing(cell, wanted).live(),
+            Entry::Writer { cell, .. } if Weak::ptr_eq(&cell, &Weak::new()) => Open::Nothing,
+            Entry::Writer { cell, wanted, .. } => Open::Closing(cell, wanted),
             Entry::Daemon(open) | Entry::Unheld(open) => open.live(),
             Entry::Mounted => Open::Nothing,
         }
@@ -344,6 +367,18 @@ impl<C: ?Sized, S, P> Entry<C, S, P> {
     /// Whether it is others' cell, none having it any more: a stale entry.
     fn is_stale(&self) -> bool {
         matches!(self, Entry::Unheld(open) if open.cell().is_some() && open.is_closed())
+    }
+}
+
+impl<C: ?Sized, S, P> Inner<C, S, P> {
+    /// Drops the stale entries, an `Unheld` closing's closed among them, and wakes those waiting
+    /// to hold the cell `key` names.
+    fn wake(&mut self, key: &Path) {
+        self.entries
+            .retain(|_, entry| !entry.is_stale() && !matches!(entry, Entry::Unheld(Open::Nothing)));
+        if let Some(released) = self.waiting.remove(key) {
+            released.notify(usize::MAX);
+        }
     }
 }
 
@@ -485,15 +520,42 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
         self.inner.lock().unwrap().two_holders
     }
 
-    /// cladefs: the cell at `key`, a writer's that went, closing, is closed: those waiting for it may
-    /// claim it ([`Open::Closing`]). Called as its last reference goes, its writer's connection
-    /// having said so (`OpenCell::on_close`).
+    /// cladefs: the cell closing at `key`, whichever it is, is closed: those waiting for it may
+    /// claim it ([`Open::Closing`]). The tests' say so of cells that say nothing themselves.
+    #[cfg(test)]
     pub fn closed(&self, key: &Path) {
         let mut inner = self.inner.lock().unwrap();
-        inner.entries.retain(|_, entry| !entry.is_stale());
-        if let Some(released) = inner.waiting.remove(key) {
-            released.notify(usize::MAX);
+        if let Some(Entry::Daemon(open) | Entry::Unheld(open)) = inner.entries.get_mut(key)
+            && matches!(open, Open::Closing(..))
+        {
+            *open = Open::Nothing;
         }
+        inner.wake(key);
+    }
+
+    /// cladefs: `cell`, a writer's opened at `key`, is closed, as it says ([`SaysClosed`]): its
+    /// writer's entry has it open no more, or, closing, nothing is, and those waiting for it may
+    /// claim it. Another cell opened there since is left as it is.
+    fn closed_cell(&self, key: &Path, cell: &Weak<S>) {
+        let mut inner = self.inner.lock().unwrap();
+        let is_it = |open: &Weak<S>| Weak::ptr_eq(open, cell);
+        let unheld = match inner.entries.get_mut(key) {
+            Some(Entry::Writer { cell: open, .. }) if is_it(open) => {
+                *open = Weak::new();
+                false
+            }
+            Some(Entry::Daemon(open)) if matches!(&*open, Open::Closing(closing, _) if is_it(closing)) =>
+            {
+                *open = Open::Nothing;
+                false
+            }
+            Some(Entry::Unheld(Open::Closing(closing, _))) => is_it(closing),
+            _ => false,
+        };
+        if unheld {
+            inner.entries.remove(key);
+        }
+        inner.wake(key);
     }
 
     /// Lets the cell `key` names go, its hold dropped: what is open of it stays, but a cell none
@@ -775,21 +837,33 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
     /// [`Rules::one_holder`] takes from it, and only as they say, refusing otherwise: none panics,
     /// which, under the table's lock, would poison every cell's entry, as under Shuttle it would
     /// abort the run (TASK-55).
-    pub fn open(&self, cell: &Arc<S>) -> Result<(), Errno> {
+    ///
+    /// A writer's cell says as it closes ([`SaysClosed`]): closing until then, once its writer
+    /// lets it go (board 14748).
+    pub fn open(&self, cell: &Arc<S>) -> Result<(), Errno>
+    where
+        S: SaysClosed + Send + Sync + 'static,
+        C: Send + Sync + 'static,
+        P: Send + 'static,
+    {
         let opened = Arc::downgrade(cell);
-        let mut inner = self.table.inner.lock().unwrap();
-        inner.entries.retain(|_, entry| !entry.is_stale());
-        match inner.entries.get_mut(&self.key) {
-            Some(Entry::Writer { cell, .. }) if cell.strong_count() == 0 => {
-                *cell = opened;
-                Ok(())
+        {
+            let mut inner = self.table.inner.lock().unwrap();
+            inner.entries.retain(|_, entry| !entry.is_stale());
+            match inner.entries.get_mut(&self.key) {
+                Some(Entry::Writer { cell, .. }) if cell.strong_count() == 0 => {
+                    *cell = opened.clone();
+                }
+                Some(Entry::Daemon(open)) if open.is_closed_for_the_daemon() => {
+                    *open = Open::Shared(opened);
+                    return Ok(());
+                }
+                _ => return Err(Errno::EBUSY),
             }
-            Some(Entry::Daemon(open)) if open.is_closed() => {
-                *open = Open::Shared(opened);
-                Ok(())
-            }
-            _ => Err(Errno::EBUSY),
         }
+        let (table, key) = (self.table.clone(), self.key.clone());
+        cell.when_closed(Box::new(move || table.closed_cell(&key, &opened)));
+        Ok(())
     }
 
     /// Has `wanted` called as a writer waits for it to let the cell go, its connection going
@@ -808,7 +882,7 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
     pub fn keep(&self, kept: P) -> Result<(), P> {
         let mut inner = self.table.inner.lock().unwrap();
         match inner.entries.get_mut(&self.key) {
-            Some(Entry::Daemon(open)) if open.is_closed() => {
+            Some(Entry::Daemon(open)) if open.is_closed_for_the_daemon() => {
                 *open = Open::Kept(kept);
                 Ok(())
             }
@@ -1029,10 +1103,8 @@ mod shuttle_tests {
         fn drop(&mut self) {
             let writing = self.writing.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             let Some(Writing { cell, hold }) = writing.take() else { return };
-            // Closing, as its connection's is (`OpenCell::on_close`): those waiting for
-            // it told once its last reference goes, a base's that shares it perhaps.
-            let table = hold.hold().table.clone();
-            *cell.on_close.lock().unwrap() = Some(Box::new(move || table.closed(Path::new(KEY))));
+            // Closing, as its connection's is: those waiting for it told once its last
+            // reference goes ([`SaysClosed`]), a base's that shares it perhaps.
             drop(cell);
             // Gone, its hold not let go yet: what claims the cell meets a writer whose
             // connection is gone, and waits.
@@ -1078,6 +1150,13 @@ mod shuttle_tests {
             counts.most_open.fetch_max(others + 1, Ordering::SeqCst);
             let on_close = std::sync::Mutex::new(None);
             Arc::new(ModelCell { counts: counts.clone(), _closing: closing, on_close })
+        }
+    }
+
+    /// A writer's cell says it closed as it is dropped, as an open cell does (`OpenCell::on_close`).
+    impl SaysClosed for ModelCell {
+        fn when_closed(&self, closed: Box<dyn FnOnce() + Send>) {
+            *self.on_close.lock().unwrap() = Some(closed);
         }
     }
 
@@ -1460,6 +1539,10 @@ mod shuttle_tests {
         }
 
         type Table = CellTable<Conn, (), ()>;
+
+        impl SaysClosed for () {
+            fn when_closed(&self, _: Box<dyn FnOnce() + Send>) {}
+        }
         type ModelHold = Hold<Conn, (), ()>;
 
         enum View {
@@ -1887,6 +1970,11 @@ mod tests {
     /// A cell, and a cell kept open, each named.
     type Table = CellTable<Connection, &'static str, &'static str>;
 
+    /// The tests' cells, which say nothing as they close: the tests say it ([`CellTable::closed`]).
+    impl SaysClosed for &'static str {
+        fn when_closed(&self, _: Box<dyn FnOnce() + Send>) {}
+    }
+
     /// Holds `key` for `connection` to write it, at once.
     fn write(
         table: &Table,
@@ -1992,7 +2080,6 @@ mod tests {
     /// head swap still to come: a writer is given the cell at once, nothing hurried, and opens it
     /// beside the close in flight (and `hold_mounted`, `place`'s `hold_alone` likewise).
     #[test]
-    #[ignore = "board 14748: a cell whose close is in flight past its last Arc is taken for closed"]
     fn writers_wait_for_a_close_in_flight_past_its_last_arc() {
         let table = Table::new();
         let key = Path::new("cell");
@@ -2183,6 +2270,8 @@ mod tests {
         drop(written);
         assert_eq!(block_on(table.hold_mounted(key, Duration::ZERO)).err(), Some(Errno::EBUSY));
         drop(cell);
+        // Its close done, as an open cell says it ([`SaysClosed`]); the tests' cells say nothing.
+        table.closed(key);
         let other = Path::new("other");
         let held = table.hold(other, None).unwrap();
         held.keep("kept").unwrap();

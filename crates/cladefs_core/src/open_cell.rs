@@ -274,6 +274,14 @@ impl Drop for OnClose {
     }
 }
 
+/// cladefs: an open cell says it closed as it is dropped, its close done ([`OpenCell::on_close`]):
+/// what its writer's entry in the daemon's cell table waits for (board 14748).
+impl crate::cell_table::SaysClosed for OpenCell {
+    fn when_closed(&self, closed: Box<dyn FnOnce() + Send>) {
+        self.on_close(closed);
+    }
+}
+
 /// cladefs: a version of a cell, as a VM snapshot holds it and its restores fork it
 /// (`CellClient::make_version`, `DaemonConnection::open_forked`): the cell's tenant, its
 /// ID and the version's.

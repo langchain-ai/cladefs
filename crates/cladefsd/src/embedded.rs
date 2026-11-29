@@ -104,13 +104,10 @@ impl Drop for EmbeddedCell {
         let open_cell = self.open_cell.take();
         let hold = self.hold.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let doing = self.doing.take();
-        let table = self.daemon.table.clone();
         drop(self.daemon.spawn(async move {
+            // Its cell, opened under its hold, says as it closes, which the table waits for
+            // (`cell_table::SaysClosed`, board 14748).
             if let Some(open_cell) = open_cell {
-                if let Some(hold) = &hold {
-                    let key = hold.key().to_owned();
-                    open_cell.on_close(move || table.closed(&key));
-                }
                 cladefs_core::open_cell::release(open_cell).await;
             }
             drop(hold);

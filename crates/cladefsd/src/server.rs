@@ -1684,14 +1684,9 @@ impl Drop for Connection {
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
         let phase = std::mem::replace(phase, Phase::Unopened);
         let alive = self.alive.take();
-        let closed = match &phase {
-            Phase::Writing(hold) => Some((self.tenant.daemon.table.clone(), hold.key().to_owned())),
-            Phase::Unopened | Phase::Opening => None,
-        };
+        // Its cell, opened under its hold, says as it closes, which the table waits for
+        // (`cell_table::SaysClosed`, board 14748).
         let closing = open_cell.and_then(|open_cell| {
-            if let Some((table, key)) = closed {
-                open_cell.on_close(move || table.closed(&key));
-            }
             let cell = Arc::into_inner(open_cell)?;
             cell.mark_closing();
             Some(cell)
