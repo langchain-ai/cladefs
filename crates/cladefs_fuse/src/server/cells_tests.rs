@@ -508,7 +508,6 @@ fn forget_cells_halts_fuse_slot_and_invalidates_kernel_page_cache() {
 /// handle from `dirs` and serves it, checking no halt, and `READDIRPLUS`'s `lookup_in` and `entry`
 /// neither, putting the cell's children back in `looked` and the kernel's dcache for a day.
 #[test]
-#[ignore = "board 14734: directories open as their cell is shredded are listed still"]
 fn directories_open_as_their_cell_is_forgotten_list_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let storage = block_on(Storage::create(&dir.path().join("cell"), STORAGE_SIZE)).unwrap();
@@ -542,7 +541,6 @@ fn directories_open_as_their_cell_is_forgotten_list_nothing() {
 /// its `Node` hold and its cursor's buffered entries stay in `dirs` for the mount's life, the
 /// directory pinned (an rmdir'd one never freed) through every detach.
 #[test]
-#[ignore = "board 14738: an OPENDIR reply undelivered leaks its directory handle"]
 fn opendirs_undelivered_leave_no_handle_open() {
     let server = Server::cells(OWNER, Box::new(|_| Ok(())));
     block_on(server.attach("t/cell", filesystem())).unwrap();
@@ -596,12 +594,36 @@ fn undelivered_replies_release_lookups_so_detach_completes() {
     block_on(server.unmount()).unwrap();
 }
 
+/// Board 14738: a RELEASEDIR is admitted under no tenant's bound, as it waits on no cell: one
+/// refused `EAGAIN` by a congested tenant's full admission would leak its handle for good, as the
+/// kernel never sends it again.
+#[test]
+fn releasedirs_wait_in_no_tenants_admission() {
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    block_on(server.attach("t/cell", filesystem())).unwrap();
+    let t = lookup(&server, ROOT_ID, "t").unwrap();
+    let root = lookup(&server, t.nodeid, "cell").unwrap();
+    let opened = send(&server, &request(opcode::OPENDIR, root.nodeid, &[])).unwrap();
+    let OpenOut { fh, .. } = OpenOut::read_from_bytes(&opened).unwrap();
+    let release = ReleaseIn { fh, ..Default::default() };
+    let releasing = request(opcode::RELEASEDIR, root.nodeid, release.as_bytes());
+    let listing =
+        request(opcode::READDIR, root.nodeid, ReadIn { fh, ..Default::default() }.as_bytes());
+    assert_eq!(
+        (server.tenant_of(&releasing), server.tenant_of(&listing)),
+        (None, Some(std::sync::Arc::from("t")))
+    );
+    send(&server, &releasing).unwrap();
+    assert_eq!(server.dirs.lock().unwrap().open.len(), 0);
+    forget(&server, root.nodeid, 1);
+    block_on(server.unmount()).unwrap();
+}
+
 /// board 14794: a cell forgotten (`forget_cells`, as `ShredCell` and `ForgetTenantKeys` call
 /// it) while it is being attached, after its slot is reserved and before its opening returns, is
 /// halted as one attached: its slot's cell is unknown (`Slot::cell` is set only by
 /// `Reserved::attach`), so `forget_cells` passes it by, and the attach then serves it.
 #[test]
-#[ignore = "board 14794: a cell forgotten while it is being attached is served unhalted"]
 fn a_cell_forgotten_while_it_is_attached_is_halted() {
     let dir = tempfile::tempdir().unwrap();
     let storage = block_on(Storage::create(&dir.path().join("cell"), STORAGE_SIZE)).unwrap();
@@ -617,5 +639,33 @@ fn a_cell_forgotten_while_it_is_attached_is_halted() {
     let t = lookup(&server, ROOT_ID, "t").unwrap();
     assert_eq!(lookup(&server, t.nodeid, "cell").unwrap_err(), Errno::EACCES);
     assert!(!super::live_cells().contains(&cell), "a forgotten cell is live");
+    block_on(server.unmount()).unwrap();
+}
+
+/// Board 14794, as `cladefs_core::bucket`'s forgets tell it, their scopes owned (`forget_scope`): a
+/// cell attached as it is forgotten is halted, and one attached as another cell is forgotten is
+/// served (the verifying review, hotbed review 212).
+#[test]
+fn cells_attached_as_cells_are_forgotten_are_halted_if_forgotten_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    for (name, forgotten) in [("mine", true), ("other", false)] {
+        let storage = block_on(Storage::create(&dir.path().join(name), STORAGE_SIZE)).unwrap();
+        let cell = storage.cell().expect("image storage exposes its CellId");
+        let fs = block_on(Filesystem::format(storage)).unwrap();
+        let scope = match forgotten {
+            true => cell,
+            false => cladefs_core::CellId { tenant: cell.tenant, id: cell.id + 1 },
+        };
+        let opening = async {
+            super::forget_scope(std::sync::Arc::new(move |c| c == scope));
+            Ok(fs)
+        };
+        block_on(server.attach(&format!("t/{name}"), opening)).unwrap();
+        let t = lookup(&server, ROOT_ID, "t").unwrap();
+        let looked = lookup(&server, t.nodeid, name).map(drop);
+        let expected = if forgotten { Err(Errno::EACCES) } else { Ok(()) };
+        assert_eq!((name, looked), (name, expected));
+    }
     block_on(server.unmount()).unwrap();
 }

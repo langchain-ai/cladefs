@@ -106,10 +106,64 @@ struct ServerHandle {
 /// kernel page cache and dentries (TASK-562, board 2520, board 2704).
 static SERVERS: Mutex<Vec<Weak<ServerHandle>>> = Mutex::new(Vec::new());
 
+/// cladefs: cells forgotten, a scope of them owned: what `cladefs_core::bucket` forgets.
+pub type ForgottenScope = Arc<dyn Fn(cladefs_core::CellId) -> bool + Send + Sync>;
+
 /// cladefs: halts every FUSE-mounted cell whose [`cladefs_core::CellId`] matches `scope`, and asks
 /// the kernel to drop all cached file pages (`off=0, len=0`), attributes, and dentries of those
-/// cells (TASK-562, board 2520, board 2704).
+/// cells (TASK-562, board 2520, board 2704). A cell being attached, which cell it is unknown yet,
+/// attaches halted (board 14794): this scope, borrowed, can't be kept to ask once it is, as
+/// [`forget_scope`]'s is.
 pub fn forget_cells(scope: &dyn Fn(cladefs_core::CellId) -> bool) {
+    forget_in(scope, &|| Forgotten::Any);
+}
+
+/// cladefs: [`forget_cells`] for `scope`, owned: what `cladefs_core::bucket`'s forgets call. A cell
+/// being attached as they come is halted as it attaches only if `scope` covers it (the verifying
+/// review, hotbed review 212).
+pub fn forget_scope(scope: ForgottenScope) {
+    forget_in(&*scope, &|| Forgotten::Scopes(vec![scope.clone()]));
+}
+
+/// What was forgotten as a slot opened, its cell unknown then ([`Slot::forgotten_opening`]).
+#[derive(Default)]
+enum Forgotten {
+    #[default]
+    Nothing,
+    /// Cells of scopes owned, which its cell is asked against once known.
+    Scopes(Vec<ForgottenScope>),
+    /// Cells of a scope that couldn't be kept: whichever it is, halted.
+    Any,
+}
+
+impl Forgotten {
+    /// It, and `more` forgotten since.
+    fn and(&mut self, more: Forgotten) {
+        *self = match (std::mem::take(self), more) {
+            (Forgotten::Any, _) | (_, Forgotten::Any) => Forgotten::Any,
+            (Forgotten::Nothing, more) => more,
+            (Forgotten::Scopes(mut scopes), Forgotten::Scopes(more)) => {
+                scopes.extend(more);
+                Forgotten::Scopes(scopes)
+            }
+            (scopes, Forgotten::Nothing) => scopes,
+        };
+    }
+
+    /// Whether `cell`, now known, was among what was forgotten.
+    fn covers(&self, cell: Option<cladefs_core::CellId>) -> bool {
+        match self {
+            Forgotten::Nothing => false,
+            Forgotten::Any => true,
+            Forgotten::Scopes(scopes) => {
+                cell.is_some_and(|cell| scopes.iter().any(|scope| scope(cell)))
+            }
+        }
+    }
+}
+
+/// [`forget_cells`] for `scope`, the slots opening as it comes noting `opening`'s.
+fn forget_in(scope: &dyn Fn(cladefs_core::CellId) -> bool, opening: &dyn Fn() -> Forgotten) {
     let servers: Vec<Arc<ServerHandle>> = {
         let mut live = SERVERS.lock().unwrap();
         live.retain(|handle| handle.strong_count() > 0);
@@ -117,7 +171,13 @@ pub fn forget_cells(scope: &dyn Fn(cladefs_core::CellId) -> bool) {
     };
     for server in servers {
         let (inodes, names) = {
-            let cells = server.cells.lock().unwrap();
+            let mut cells = server.cells.lock().unwrap();
+            // Those opening, their cells unknown yet, are asked as they attach (board 14794).
+            for slot in cells.slots.values_mut() {
+                if matches!(slot.state, State::Opening) {
+                    slot.forgotten_opening.and(opening());
+                }
+            }
             let matching: Vec<(u16, Option<Name>)> = cells
                 .slots
                 .iter()
@@ -255,6 +315,9 @@ struct Slot {
     /// cladefs: the cell backed by this slot's filesystem, if any (TASK-562, board 2520).
     cell: Option<cladefs_core::CellId>,
     state: State,
+    /// cladefs: what was forgotten while it was opening, its cell unknown then: asked once it is,
+    /// as it attaches, halted if forgotten, as one forgotten once attached is (board 14794).
+    forgotten_opening: Forgotten,
 }
 
 /// cladefs: a directory of the server's own, of many cells': the root of cells, or one a path a
@@ -548,7 +611,8 @@ impl Server {
         let cell = fs.cell();
         let state = State::Attached(Arc::new(fs));
         let (name, tenant, leaf) = (String::new(), Arc::from(""), String::new());
-        let slot = Slot { name, tenant, dir: ROOT_ID, leaf, cell, state };
+        let forgotten_opening = Forgotten::Nothing;
+        let slot = Slot { name, tenant, dir: ROOT_ID, leaf, cell, state, forgotten_opening };
         let cells = Cells { slots: BTreeMap::from([(0, slot)]), ..Cells::default() };
         Self::of(Shape::One { root }, cells, notify)
     }
@@ -574,7 +638,7 @@ impl Server {
         });
         {
             static REGISTER_FORGET: std::sync::Once = std::sync::Once::new();
-            REGISTER_FORGET.call_once(|| cladefs_core::bucket::register_forget_cells(forget_cells));
+            REGISTER_FORGET.call_once(|| cladefs_core::bucket::register_forget_cells(forget_scope));
             let mut live = SERVERS.lock().unwrap();
             live.retain(|handle| handle.strong_count() > 0);
             live.push(Arc::downgrade(&registered));
@@ -695,8 +759,15 @@ impl Server {
         let path: Vec<&str> = name.split('/').collect();
         let (dir, leaf) = cells.put(&path, slot)?;
         let tenant = Arc::from(path[0]);
-        let reserved =
-            Slot { name: name.to_owned(), tenant, dir, leaf, cell: None, state: State::Opening };
+        let reserved = Slot {
+            name: name.to_owned(),
+            tenant,
+            dir,
+            leaf,
+            cell: None,
+            state: State::Opening,
+            forgotten_opening: Forgotten::Nothing,
+        };
         cells.slots.insert(slot, reserved);
         cells.names.insert(name.to_owned(), slot);
         Ok(Reserved { server: self, slot: Some(slot) })
@@ -811,7 +882,9 @@ impl Server {
     /// listings read its cells' roots, that tenant's (hotbed review 57), as is a lookup of a name
     /// in the root, a tenant's or a cell's own. None for a server of one filesystem, the root's
     /// other requests, which read no cell, and those that never wait on a cell (`INIT`,
-    /// `DESTROY`, `FORGET`, `BATCH_FORGET`, `INTERRUPT`).
+    /// `DESTROY`, `FORGET`, `BATCH_FORGET`, `INTERRUPT`, and `RELEASEDIR`, which only lets a
+    /// handle go: refused by a tenant's full admission, it would leak the handle for good, as the
+    /// kernel never sends it again; board 14738).
     #[cfg_attr(madsim, allow(dead_code))]
     pub fn tenant_of(&self, request: &[u8]) -> Option<Arc<str>> {
         let Shape::Many { .. } = self.shape else { return None };
@@ -824,6 +897,7 @@ impl Server {
                 | opcode::FORGET
                 | opcode::BATCH_FORGET
                 | opcode::INTERRUPT
+                | opcode::RELEASEDIR
         ) {
             return None;
         }
@@ -872,6 +946,13 @@ impl Server {
                 if entry.nodeid != 0 {
                     self.forget(entry.nodeid, 1);
                 }
+            }
+            // The kernel, never told the handle, never releases it (board 14738).
+            opcode::OPENDIR => {
+                let Ok((open, _)) = OpenOut::read_from_prefix(payload) else { return };
+                let closed = self.dirs.lock().unwrap().open.remove(&open.fh);
+                // Its hold on the directory goes: not under the table's lock.
+                drop(closed);
             }
             opcode::READDIRPLUS => {
                 while !payload.is_empty() {
@@ -1182,6 +1263,11 @@ impl Server {
         let mut valid = TIMEOUT_SECS;
         if nodeid != ROOT_ID {
             let mut nodes = self.nodes.lock().unwrap();
+            // Its cell forgotten as the node was found: no lookup of it given the kernel, which
+            // `forget_cells` invalidated what it held of (board 14734).
+            if nodes.halted.contains(&slot) {
+                return Err(Errno::EACCES);
+            }
             let looked = nodes.looked.entry(nodeid);
             looked.or_insert(Looked { node, lookups: 0, names: Vec::new() }).lookups += 1;
             if let Shape::Many { .. } = self.shape {
@@ -1704,7 +1790,7 @@ impl Server {
         if size > MAX_WRITE {
             return Err(Errno::EINVAL);
         }
-        let open = self.dirs.lock().unwrap().open.get(&fh).cloned().ok_or(Errno::EBADF)?;
+        let open = self.open_dir_handle(fh)?;
         match &open.listing {
             DirListing::Cells(_) => self.readdir_cells(fh, open, offset, size, plus).await,
             DirListing::Node(cursor) => {
@@ -1712,6 +1798,20 @@ impl Server {
                 self.readdir_node(&open, *slot, dir, cursor, offset, size, plus).await
             }
         }
+    }
+
+    /// The directory open at the handle `fh`: `EBADF` for none, and `EACCES` for one of a cell
+    /// forgotten since it was opened ([`forget_cells`]), as every request naming the cell's nodes
+    /// is: a handle names its node too, and serving it would list the shredded cell's names and
+    /// give lookups of its children back to the kernel (board 14734).
+    fn open_dir_handle(&self, fh: u64) -> Result<Arc<OpenDir>> {
+        let open = self.dirs.lock().unwrap().open.get(&fh).cloned().ok_or(Errno::EBADF)?;
+        if let Target::Node(slot, _) = &open.dir
+            && self.nodes.lock().unwrap().halted.contains(slot)
+        {
+            return Err(Errno::EACCES);
+        }
+        Ok(open)
     }
 
     async fn readdir_cells(
@@ -2018,6 +2118,11 @@ impl Reserved<'_> {
         let entry = cells.slots.get_mut(&slot).expect("a reserved slot");
         entry.cell = fs.cell();
         entry.state = State::Attached(fs);
+        // Cells forgotten as it opened, one of them perhaps its: halted, as `forget_cells` halts
+        // those attached, under the same locks, before any request can reach it (board 14794).
+        if entry.forgotten_opening.covers(entry.cell) {
+            self.server.nodes.lock().unwrap().halted.insert(slot);
+        }
         Ok(())
     }
 }

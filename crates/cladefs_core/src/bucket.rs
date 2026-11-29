@@ -499,17 +499,20 @@ fn on_kms_revoked_on(
     why: &str,
 ) {
     let all_buckets = buckets.is_empty() || buckets.contains(&bucket_cell::identity::NAMED);
-    let matches = |cell: crate::CellId| {
+    let buckets = buckets.clone();
+    let matches = move |cell: crate::CellId| {
         cell.tenant == tenant
             && (all_buckets || buckets.contains(&bucket_cell::objectid::bucket_of(cell.id)))
     };
     let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
-    let stores = crate::halt::halt_cells_on(host, matches, Errno::EACCES, &halted);
-    invoke_forget_cells(&matches);
-    let (bytes, extents) = host.cache().forget(matches);
+    let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
+    invoke_forget_cells(Arc::new(matches.clone()));
+    let (bytes, extents) = host.cache().forget(matches.clone());
     let state = host.bucket_state();
-    let (rings, kept) =
-        (state.memory.keys().forget_where(matches), state.memory.forget_kept_where(matches));
+    let (rings, kept) = (
+        state.memory.keys().forget_where(matches.clone()),
+        state.memory.forget_kept_where(matches),
+    );
     if stores > 0 || bytes > 0 || rings > 0 || kept > 0 {
         log::warn!(
             "cladefs: tenant {tenant}'s KMS revoked keys ({why}): halted {stores} stores, \
@@ -566,18 +569,21 @@ pub mod testing {
     }
 }
 
+/// The cells a forget covers, owned, so that what is told it can ask of a cell it learns of later
+/// (`cladefs_fuse`'s attaches in flight, board 14794).
+pub type ForgottenScope = Arc<dyn Fn(crate::CellId) -> bool + Send + Sync>;
+
 /// Hook registered by `cladefs_fuse::server` so forgetting/shredding cells also halts and
 /// invalidates any FUSE-mounted slots in this process (outside the simulation: FUSE mounts do not
 /// run under madsim).
-static FORGET_CELLS_HOOK: std::sync::OnceLock<fn(&dyn Fn(crate::CellId) -> bool)> =
-    std::sync::OnceLock::new();
+static FORGET_CELLS_HOOK: std::sync::OnceLock<fn(ForgottenScope)> = std::sync::OnceLock::new();
 
 /// Registers the FUSE-mount forget callback called when cells or tenant keys are forgotten.
-pub fn register_forget_cells(hook: fn(&dyn Fn(crate::CellId) -> bool)) {
+pub fn register_forget_cells(hook: fn(ForgottenScope)) {
     let _ = FORGET_CELLS_HOOK.set(hook);
 }
 
-fn invoke_forget_cells(scope: &dyn Fn(crate::CellId) -> bool) {
+fn invoke_forget_cells(scope: ForgottenScope) {
     if let Some(hook) = FORGET_CELLS_HOOK.get() {
         hook(scope);
     }
@@ -606,7 +612,7 @@ pub fn forget_on(host: &crate::Host, scope: keys::Scope, why: &str) -> Forgotten
     // cladefs: halt any FUSE mount slots serving cells in `scope` and invalidate their kernel
     // inodes and dentries so cached file pages are dropped immediately (TASK-562, board 2520,
     // board 2704).
-    invoke_forget_cells(&|cell| scope.covers(cell));
+    invoke_forget_cells(Arc::new(move |cell| scope.covers(cell)));
     let (bytes, extents) = host.cache().forget(|cell| scope.covers(cell));
     // Forget keys before bumping `forget_kept`'s generation so no concurrent read can re-open or
     // re-insert plaintext after `forget_kept` runs (board 6026).
