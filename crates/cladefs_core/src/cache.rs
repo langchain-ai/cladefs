@@ -2542,6 +2542,35 @@ mod placement {
             assert_eq!(cached.place(0..1).await, Err(Errno::EACCES));
         });
     }
+
+    /// A part a list places whose slab was staged to a VM process since gone, evicted, keeps its
+    /// slab as its home: the VM process gone maps nothing of it (its quarantine frees it at once),
+    /// so nothing stands in the way of punching it there. Given up, the part is paged in elsewhere
+    /// while the list places it, and the list's VM copies its pages from then on rather than share.
+    #[test]
+    #[ignore = "board 14819: a placed part's slab once staged to a VM process gone never keeps its home"]
+    fn placed_parts_staged_to_vm_processes_gone_keep_their_homes() {
+        let (_, cached) = two_parts();
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let placed = cached.place(0..part_pages).await.unwrap();
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            assert_eq!(present_at(&cached, 0), Some(placed[0].at));
+            // Mapped by a window of a VM process, as a window's fault stages it, which then goes.
+            let vm = slabs::VmProcessId::connected();
+            {
+                let parts = cached.parts.with(Mutex::lock);
+                let PartSlot::Present(slab) = &parts.slots[0] else { panic!("part 0 present") };
+                slab.stage_to(vm);
+            }
+            vm.gone();
+            assert_eq!(cached.evict_pages(0..part_pages), extent_frame::PART);
+            let home = cached.parts.with(Mutex::lock).homes[0].as_ref().map(PartSlab::location);
+            assert_eq!(home, Some(placed[0].at), "its home given up");
+            cached.unplace(0..part_pages);
+        });
+    }
 }
 
 #[cfg(test)]

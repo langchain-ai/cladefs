@@ -97,6 +97,37 @@ fn placed_runs_hold_memory_only_while_populated() {
     check("a placement freed", 0);
 }
 
+/// cladefs: a run placed (board 14629) and freed unpopulated makes no room, so it leaves relief's
+/// verdicts as they stood: an arena exhausted stays so, its allocations failing rather than wait,
+/// and relief's backoff after a pass that freed nothing (board 12315) stays in force, its own and
+/// the total's. A VM's memory backend ending frees every home its lists placed, each of which
+/// cleared them, so that relief passes that can free nothing run again at once.
+#[test]
+#[ignore = "board 14820: freeing an unpopulated placed run resets relief's exhaustion and backoff"]
+fn placed_runs_freed_unpopulated_leave_relief_as_it_was() {
+    let arena = create_arena().unwrap();
+    let node = node();
+    let state_of = node.arena(arena).expect("the arena");
+    let now = std::time::Instant::now();
+    {
+        let mut state = state_of.state.lock().unwrap();
+        state.relief.exhausted = true;
+        state.relief.backoff.record_empty(now);
+    }
+    node.total_exhausted.store(true, Ordering::Release);
+    node.record_total_empty_backoff(now);
+    drop(place(arena, SLAB / page_size()).unwrap());
+    drop(place(arena, 3).unwrap());
+    assert_eq!(arena_bytes(arena), 0, "the placements made no room");
+    let (exhausted, backoff) = {
+        let state = state_of.state.lock().unwrap();
+        (state.relief.exhausted, state.relief.backoff.active(now))
+    };
+    assert_eq!((exhausted, backoff), (true, true), "the arena's verdicts reset");
+    let total = (node.total_exhausted.load(Ordering::Acquire), node.total_backoff_active_at(now));
+    assert_eq!(total, (true, true), "the total's verdicts reset");
+}
+
 /// cladefs: a whole slab a VM's memory backend installed pages of ([`PartSlab::list`], board
 /// 14630), freed, is punched, its memory out of the VM's page tables, never kept a spare that
 /// another part's page-in would fill there; one not listed is kept a spare, as before.
