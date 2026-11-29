@@ -368,4 +368,73 @@ mod tests {
         tracked.map_non_file(0x4000..0x8000);
         assert!(tracked.given_back.is_empty());
     }
+
+    /// During `BackendMemory::connect`, if a `ToVmm::Map` is refused (`FromVmm::MapRefused`),
+    /// `connect` must fail instead of looping and accepting a subsequent `ToVmm::Ready` with
+    /// partially/unmapped guest RAM.
+    #[test]
+    #[ignore = "board 15106: BackendMemory::connect ignores MapRefused before Ready and returns Ok with partially mapped RAM"]
+    fn connect_must_fail_after_map_refused_before_ready() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("backend.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let page = cladefs::pages::page_size();
+        let size = (4 * page) as usize;
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (msg, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            assert!(matches!(msg, FromVmm::Handshake { .. }));
+            // Send an invalid map (Entry::Lazy is refused on macOS, or out-of-range fd).
+            protocol::send(
+                &stream,
+                &ToVmm::Map {
+                    id: 1,
+                    region: 0,
+                    entries: vec![Entry::Lazy { offset: 0, len: page }],
+                },
+                &[],
+            )
+            .unwrap();
+            let (reply, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            assert!(matches!(reply, FromVmm::MapRefused { id: 1, .. }), "got {reply:?}");
+            // Backend sends Ready anyway despite the refused Map.
+            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
+            // Keep socket open briefly until client finishes connect.
+            let _ = protocol::recv::<FromVmm>(&stream);
+        });
+
+        let connected = BackendMemory::connect(&sock, size, || {});
+        let is_err = connected.is_err();
+        drop(connected);
+        let _ = server.join();
+        assert!(
+            is_err,
+            "BackendMemory::connect returned Ok after refusing a ToVmm::Map before Ready"
+        );
+    }
+
+    /// `apply` must reject `Entry::File` ranges extending past the backing file's length so
+    /// guest or `persist` reads cannot crash the VM process with SIGBUS.
+    #[test]
+    #[ignore = "board 15107: BackendMemory::apply maps Entry::File past EOF without bounds check (SIGBUS)"]
+    fn apply_must_reject_entry_file_past_eof() {
+        let page = cladefs::pages::page_size();
+        let ram = GuestRam::reserve((4 * page) as usize).unwrap();
+        let tracked = Mutex::new(Tracked::default());
+        let empty = tempfile::tempfile().unwrap(); // 0 bytes long!
+        let res = apply(
+            &ram,
+            &tracked,
+            0,
+            &[Entry::File { fd: 0, file_offset: 0, offset: 0, len: page }],
+            &[empty],
+        );
+        assert!(
+            res.is_err(),
+            "apply mapped a {page}-byte Entry::File over a 0-byte file without error: {res:?}"
+        );
+    }
 }

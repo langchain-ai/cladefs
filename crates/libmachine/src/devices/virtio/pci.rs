@@ -1506,4 +1506,47 @@ mod tests {
         assert_eq!(t.stats().notify_exits, 1);
         assert_eq!(t.notify[0].read().unwrap(), 1);
     }
+
+    /// `VirtioPci::restore` must validate restored queue addresses (`is_valid(&self.mem)`),
+    /// negotiated features (`VIRTIO_F_VERSION_1` and `STATUS_FEATURES_OK`), and MSI-X vectors
+    /// just like `activate` / `write_common_field`, and must not start the device before
+    /// `device.restore` succeeds.
+    #[test]
+    #[ignore = "board 15101: VirtioPci::restore activates unvalidated queues/vectors/features before device.restore"]
+    fn restore_refuses_invalid_queues_vectors_and_unnegotiated_activation() {
+        let host = FakeHost::default();
+        let mut src = rng(&host);
+        // Save a baseline snapshot, then mutate fields to simulate an untrusted snapshot with:
+        // - ready queue pointing outside guest RAM and unaligned (fails `q.is_valid(&self.mem)`)
+        // - `activated = true` without `STATUS_FEATURES_OK` or `VIRTIO_F_VERSION_1`
+        // - out-of-range MSI-X config/queue vectors (999 >= msix.count())
+        src.queues[0].try_set_size(4);
+        src.queues[0].set_desc_table_address(Some(0x2000_0000), Some(0x100));
+        src.queues[0].set_avail_ring_address(Some(0x1000_0000), Some(0x100));
+        src.queues[0].set_used_ring_address(Some(0x3000_0000), Some(0x100));
+        src.queues[0].set_ready(true);
+        assert!(!src.queues[0].is_valid(&src.mem), "crafted queue must be invalid");
+        src.driver_features = 0; // missing VIRTIO_F_VERSION_1
+        src.status = 0; // missing STATUS_FEATURES_OK
+        src.activated = true;
+        src.config_vector = 999;
+        src.queue_vectors[0] = 999;
+
+        let mut enc = Encoder::default();
+        src.save(&mut enc).unwrap();
+        let bytes = enc.finish();
+
+        let mut dst = rng(&host);
+        let mut dec = Decoder::new(&bytes);
+        let res = dst.restore(&mut dec, &host);
+        assert!(
+            matches!(res, Err(Error::Snapshot(_))),
+            "VirtioPci::restore must refuse invalid queues/vectors/features, got {res:?} \
+             (activated={}, queue_valid={}, config_vec={}, queue_vec={})",
+            dst.activated,
+            dst.queues[0].is_valid(&dst.mem),
+            dst.config_vector,
+            dst.queue_vectors[0],
+        );
+    }
 }

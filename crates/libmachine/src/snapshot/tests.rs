@@ -208,3 +208,103 @@ fn a_restore_for_another_machine_is_refused() {
     ));
     s.check_cpu("f00d").unwrap();
 }
+
+/// Builds a snapshot file with a valid SHA-256 checksum over `machine` + `state` and the given
+/// `ram_offset` (0 for split/ramless, nonzero for inline).
+fn write_crafted_snapshot(path: &Path, machine: &MachineHeader, state: &[u8], ram_offset: u64) {
+    let mut head = Encoder::default();
+    machine.encode(&mut head);
+    let mut all = head.finish();
+    all.extend_from_slice(state);
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(&MAGIC);
+    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&(all.len() as u64).to_le_bytes());
+    header.extend_from_slice(&ram_offset.to_le_bytes());
+    header.extend_from_slice(&Sha256::digest(&all));
+    assert_eq!(header.len(), HEADER_LEN);
+    let mut file = File::create(path).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&all).unwrap();
+}
+
+/// An untrusted snapshot whose RAM region sizes overflow u64 in `ram_offsets`, `flat_offsets`, or
+/// `Snapshot::open_parts` must be refused with `Error::Snapshot`, never panic or wrap around
+/// `ram_len < end`.
+#[test]
+#[ignore = "board 15099: snapshot open panics/wraps on u64 overflow in RAM region sizes"]
+fn snapshot_ram_region_size_overflow_is_refused() {
+    let dir = Dir::new("ram-overflow");
+    let page = crate::sys::page_size() as u64;
+
+    // 1. Split snapshot: two RAM regions whose sizes sum to 2^64 (wraps to 0 in release,
+    // panics in debug) against a 1-page RAM file.
+    let mut split_hdr = header(4 << 20);
+    split_hdr.layout = MemoryLayout {
+        regions: vec![
+            MemoryRegion::new(RAM_ADDR, u64::MAX - page + 1, RegionKind::Ram),
+            MemoryRegion::new(RAM_ADDR + page, page, RegionKind::Ram),
+        ],
+    };
+    let split_state = dir.0.join("split.snap");
+    let split_ram = dir.0.join("split.mem");
+    write_crafted_snapshot(&split_state, &split_hdr, b"", 0);
+    File::create(&split_ram).unwrap().set_len(page).unwrap();
+    assert!(
+        matches!(Snapshot::open_split(&split_state, &split_ram), Err(Error::Snapshot(_))),
+        "overflowing split RAM regions must be refused"
+    );
+
+    // 2. Inline snapshot: RAM region size near u64::MAX hits `(at + r.size).next_multiple_of(RAM_ALIGN)`
+    // which panics even in release builds when `at + r.size > u64::MAX - (RAM_ALIGN - 1)`.
+    let mut inline_hdr = header(4 << 20);
+    inline_hdr.layout = MemoryLayout {
+        regions: vec![MemoryRegion::new(RAM_ADDR, u64::MAX - RAM_ALIGN, RegionKind::Ram)],
+    };
+    let inline_path = dir.0.join("inline.snap");
+    write_crafted_snapshot(&inline_path, &inline_hdr, b"", RAM_ALIGN);
+    assert!(
+        matches!(Snapshot::open(&inline_path), Err(Error::Snapshot(_))),
+        "overflowing inline RAM region must be refused"
+    );
+}
+
+/// This process's peak resident memory, in bytes (`ru_maxrss`: bytes on macOS, KiB on Linux).
+fn peak_resident() -> u64 {
+    // SAFETY: Fills a struct of this frame's.
+    let usage = unsafe {
+        let mut usage = std::mem::zeroed::<libc::rusage>();
+        assert_eq!(libc::getrusage(libc::RUSAGE_SELF, &mut usage), 0);
+        usage
+    };
+    let unit = if cfg!(target_os = "macos") { 1 } else { 1024 };
+    usage.ru_maxrss as u64 * unit
+}
+
+/// A tiny sparse snapshot file declaring a huge `state_len` (256 MiB) must be refused without
+/// allocating and faulting hundreds of MiB of heap memory before verifying the checksum.
+#[test]
+#[ignore = "board 15100: Snapshot::open_parts allocates unbounded vec![0; state_len] from untrusted header"]
+fn snapshot_state_len_is_bounded_before_allocating() {
+    const CLAIMED_STATE: u64 = 256 << 20;
+    let dir = Dir::new("huge-state");
+    let path = dir.0.join("sparse.snap");
+    let mut header = Vec::with_capacity(HEADER_LEN);
+    header.extend_from_slice(&MAGIC);
+    header.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header.extend_from_slice(&0u32.to_le_bytes());
+    header.extend_from_slice(&CLAIMED_STATE.to_le_bytes());
+    header.extend_from_slice(&0u64.to_le_bytes()); // split/without-ram
+    header.extend_from_slice(&[0u8; 32]); // bogus checksum
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&header).unwrap();
+    file.set_len(HEADER_LEN as u64 + CLAIMED_STATE).unwrap();
+    drop(file);
+
+    let before = peak_resident();
+    let res = Snapshot::open_without_ram(&path);
+    let grew_mib = peak_resident().saturating_sub(before) >> 20;
+    assert!(matches!(res, Err(Error::Snapshot(_))), "expected refusal, got {res:?}");
+    assert!(grew_mib < 64, "allocating untrusted state_len grew RSS by {grew_mib} MiB");
+}

@@ -143,3 +143,141 @@ fn guest_ram_follows_its_host_mapping_once_mapped_anew() {
         });
     });
 }
+
+/// Mapping a range of `GuestRam` with `Backing::None` (`PROT_NONE`, as `BackendMemory::apply`
+/// does for `ToVmm::Map` `Entry::None`) while bound to an HVF VM must neither panic inside
+/// `GuestRam::rebind` nor wedge the vCPU in an infinite `ExitKind::AccessRetried` loop when
+/// accessed by the guest.
+#[test]
+#[ignore = "board 15102: GuestRam::map(Backing::None) maps PROT_NONE as RWX in HVF"]
+fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
+    let size = 64 << 20;
+    let page_size = crate::sys::page_size() as u64;
+    let ram = ram::GuestRam::reserve(size).expect("reserve");
+    // SAFETY: VM not yet started.
+    unsafe { ram.map(0, size as u64, ram::Backing::Zeros) }.expect("zeros");
+    let (vm, vcpus) = Vm::new(size, Platform::Bare, 1, Ram::Given(&ram)).expect("the VM");
+
+    let target_offset = 1 << 20;
+    let target_ipa = RAM_ADDR + target_offset;
+    let mut ops =
+        dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
+    dynasm!(ops
+        ; .arch aarch64
+        ; movz x5, 0x42
+        ; str x5, [x1]
+        ; ldr x4, [x1]
+        ; str x4, [x0]
+        ; b 0
+    );
+    vm.write_memory(RAM_ADDR, &ops.finalize().unwrap()).unwrap();
+
+    // Map target page as Backing::None (PROT_NONE) while bound to HVF.
+    // SAFETY: vCPU is not running yet.
+    unsafe { ram.map(target_offset, page_size, ram::Backing::None) }.expect("map Backing::None");
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut vcpus = vcpus;
+            let vcpu = &mut vcpus[0];
+            let boot = BootCpu { pc: RAM_ADDR, x: [REPORT, target_ipa, 0, 0] };
+            vcpu.set_boot_cpu(&boot).unwrap();
+            let mut retries = 0u32;
+            for _ in 0..100 {
+                match vcpu.run_once() {
+                    Ok(Exit::Handled(ExitKind::AccessRetried)) => {
+                        retries += 1;
+                    }
+                    Ok(Exit::MmioWrite { addr, data }) if addr == REPORT => {
+                        let got = u64::from_le_bytes(data.try_into().expect("8 bytes"));
+                        panic!(
+                            "guest wrote and read back {got:#x} on Backing::None (PROT_NONE) page \
+                             instead of faulting!"
+                        );
+                    }
+                    Err(e) => {
+                        // A clean error (e.g. AccessRefused) terminates instead of spinning forever.
+                        eprintln!("cleanly stopped with error: {e}");
+                        return;
+                    }
+                    Ok(Exit::Done(reason)) => {
+                        eprintln!("exited with Done({reason:?})");
+                        return;
+                    }
+                    Ok(_) => {
+                        eprintln!("exited with other Ok exit");
+                        return;
+                    }
+                }
+            }
+            panic!("vCPU wedged in infinite AccessRetried loop ({retries} consecutive retries)");
+        });
+    });
+}
+
+/// A read-only `virtio-pmem` device (`Pmem { read_only: true }`) maps its host file `PROT_READ`,
+/// yet `hvf::Vm::map_memory` always maps device memory with `HV_MEMORY_READ | HV_MEMORY_WRITE`.
+/// Creating the device must succeed and a guest write must not silently corrupt the file or wedge.
+#[test]
+#[ignore = "board 15103: read-only virtio-pmem fails to map on macOS HVF (HV_ERROR 0xfae94001)"]
+fn read_only_pmem_must_map_and_enforce_read_only() {
+    use crate::arch::aarch64::layout::PMEM_ADDR;
+    use crate::devices::virtio::pmem::{Pmem, PmemDevice};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("ro.pmem");
+    std::fs::write(&path, vec![0xAAu8; 2 << 20]).unwrap();
+
+    let (vm, vcpus) = Vm::new(64 << 20, Platform::Bare, 1, Ram::Anonymous).expect("the VM");
+    let pmem = Pmem { path: path.clone(), read_only: true };
+    let _dev = PmemDevice::new(&pmem, &vm, PMEM_ADDR)
+        .expect("creating a read-only virtio-pmem device must succeed");
+
+    let mut ops =
+        dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
+    dynasm!(ops
+        ; .arch aarch64
+        ; movz x5, 0xBB
+        ; str x5, [x1]
+        ; str x5, [x0]
+        ; b 0
+    );
+    vm.write_memory(RAM_ADDR, &ops.finalize().unwrap()).unwrap();
+
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut vcpus = vcpus;
+            let vcpu = &mut vcpus[0];
+            let boot = BootCpu { pc: RAM_ADDR, x: [REPORT, PMEM_ADDR, 0, 0] };
+            vcpu.set_boot_cpu(&boot).unwrap();
+            let mut handled = 0u32;
+            for _ in 0..50 {
+                match vcpu.run_once() {
+                    Ok(Exit::MmioWrite { addr, .. }) if addr == REPORT => {
+                        let on_disk = std::fs::read(&path).unwrap();
+                        assert_eq!(
+                            on_disk[0], 0xAA,
+                            "guest write mutated read-only pmem backing file! byte[0]={:#x}",
+                            on_disk[0]
+                        );
+                        return;
+                    }
+                    Ok(Exit::Handled(_)) => handled += 1,
+                    Err(e) => {
+                        eprintln!("guest write to read-only pmem cleanly faulted: {e}");
+                        return;
+                    }
+                    Ok(Exit::Done(reason)) => {
+                        eprintln!("exited with Done({reason:?})");
+                        return;
+                    }
+                    Ok(_) => {
+                        eprintln!("exited with other Ok exit");
+                        return;
+                    }
+                }
+            }
+            panic!("vCPU wedged on read-only pmem write ({handled} handled exits)");
+        });
+    });
+}

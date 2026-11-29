@@ -376,3 +376,33 @@ impl Machines {
         futures::future::join_all(closing).await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Once `Machines::close` starts shutting down the server, new machines must not be accepted
+    /// by `insert` / `create` (which otherwise race with `close`'s `mem::take` on an active gRPC
+    /// connection, leaving a machine unstopped and able to boot a helper process after shutdown
+    /// begins).
+    #[tokio::test]
+    #[ignore = "board 15108: Machines::close does not reject concurrent/subsequent create/insert during shutdown"]
+    async fn close_rejects_subsequent_machine_insertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let machines = Machines {
+            images: dir.path().to_owned(),
+            helper: dir.path().join("machined-vm"),
+            cladefs_socket: dir.path().join("cladefs"),
+            vsock_dir: dir.path().join("vsock"),
+            entries: Mutex::default(),
+            next_socket: AtomicU32::new(1),
+        };
+        machines.close().await;
+        let res = machines.insert("after-close", proto::MachineSpec::default());
+        assert!(
+            res.is_err(),
+            "Machines::insert accepted a new machine after close() (entries={})",
+            machines.list().len()
+        );
+    }
+}

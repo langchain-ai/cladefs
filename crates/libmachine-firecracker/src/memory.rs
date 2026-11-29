@@ -334,3 +334,66 @@ pub(crate) unsafe fn snapshot_into_new(
     cell.close().map_err(failed)?;
     Ok(json!({ "tenant": version.tenant, "cell": version.cell, "version": version.version }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// If `CellMemory::write_diff` fails after computing dirty digests (e.g. creating, writing,
+    /// or syncing the diff file fails), `self.diffs.digests` must NOT be updated; otherwise
+    /// retrying `write_diff` silently drops all dirty pages from the failed attempt.
+    #[test]
+    #[ignore = "board 15105: CellMemory::write_diff advances diffs.digests before writing diff file, losing dirty pages on retry"]
+    fn write_diff_failure_must_not_lose_dirty_pages_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let socket = std::env::temp_dir().join(format!("lmfc-diff-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&socket);
+
+        // SAFETY: nextest runs each test in its own process before starting the daemon threads.
+        unsafe {
+            std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
+            std::env::set_var("CLADEFSD_TOKEN", "1");
+            std::env::remove_var("CLADEFSD_ROOTS");
+            std::env::set_var(
+                "CLADEFS_MASTER_KEY",
+                "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            );
+        }
+        let listener = cladefs::cladefsd::bind_owner_only(&socket).unwrap();
+        std::thread::spawn(move || {
+            let _ = cladefs::cladefsd::serve(listener);
+        });
+
+        let size: usize = 1 << 20;
+        let cell_dir = root.join("memcell");
+        let cell = MemoryCell::open(&socket, &cell_dir, size as u64).unwrap();
+        let ram = GuestRam::reserve(size).unwrap();
+        cell.window_in_ram(ram.clone()).unwrap();
+        let base = ram.host();
+        let mut mem = CellMemory { cell: Arc::new(cell), ram, diffs: Diffs::default() };
+
+        // Simulate guest writing a dirty page to guest RAM.
+        let p = page() as usize;
+        // SAFETY: Within the reserved guest RAM window; no vCPU is running.
+        unsafe { std::ptr::write_bytes(base.as_ptr(), 0x42, p) };
+
+        // First diff attempt fails (non-existent parent directory).
+        let bad_path = root.join("no-such-dir/diff1.mem");
+        assert!(
+            unsafe { mem.write_diff(base, &bad_path) }.is_err(),
+            "first write_diff to nonexistent dir must fail"
+        );
+
+        // Retry to a valid path: must still contain the dirty page written before the failure.
+        let retry_path = root.join("diff2.mem");
+        unsafe { mem.write_diff(base, &retry_path) }.expect("retry write_diff succeeds");
+        let bytes = std::fs::read(&retry_path).unwrap();
+        let _ = std::fs::remove_file(&socket);
+        assert_eq!(
+            &bytes[..16],
+            &[0x42u8; 16],
+            "retry diff silently lost guest dirty page after failed write_diff"
+        );
+    }
+}
