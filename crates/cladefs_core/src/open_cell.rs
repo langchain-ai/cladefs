@@ -479,7 +479,7 @@ pub fn errno(error: anyhow::Error) -> Errno {
 }
 
 /// cladefs: whether `error` is the host's disk saying it is full.
-fn full_disk(error: &anyhow::Error) -> bool {
+pub(crate) fn full_disk(error: &anyhow::Error) -> bool {
     error.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>()).any(|err| {
         err.raw_os_error() == Some(libc::ENOSPC) || err.kind() == std::io::ErrorKind::StorageFull
     })

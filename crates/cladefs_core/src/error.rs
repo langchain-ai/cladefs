@@ -34,7 +34,7 @@ impl Error {
     /// older one included, which is refused (`local_cell::Format`, TASK-165.6); `ENOENT` for one
     /// its maker never made whole, which is no cell (`local_cell::Unmade`, TASK-196); `ENOSPC` for
     /// one whose making its disk or its tenant's limits refused (`local_cell::footprint::DiskFull`,
-    /// doc-22).
+    /// doc-22), or whose host filesystem answered `ENOSPC` / `StorageFull` (board 15016).
     pub fn errno(&self) -> Option<Errno> {
         // An errno added as context is found by downcasting the error, not its causes.
         let errno = self.0.downcast_ref::<Errno>().copied();
@@ -52,9 +52,9 @@ impl Error {
                     .then_some(Errno::ENOENT)
             })
             .or_else(|| {
-                (self.0.chain())
-                    .any(|cause| cause.is::<local_cell::footprint::DiskFull>())
-                    .then_some(Errno::ENOSPC)
+                (self.0.chain().any(|cause| cause.is::<local_cell::footprint::DiskFull>())
+                    || crate::open_cell::full_disk(&self.0))
+                .then_some(Errno::ENOSPC)
             })
     }
 
@@ -119,5 +119,20 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.source()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Board 15016: a host filesystem `ENOSPC` or `StorageFull` in the error chain maps to
+    /// `Errno::ENOSPC`, not `None` (which `cladefsd` turns into `EIO`).
+    #[test]
+    fn host_enospc_maps_to_enospc() {
+        let raw = std::io::Error::from_raw_os_error(libc::ENOSPC);
+        assert_eq!(Error::new(raw).context("creating cell").errno(), Some(Errno::ENOSPC));
+        let full = std::io::Error::new(std::io::ErrorKind::StorageFull, "disk full");
+        assert_eq!(Error::new(full).context("creating cell").errno(), Some(Errno::ENOSPC));
     }
 }
