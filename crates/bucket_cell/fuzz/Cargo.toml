@@ -1,0 +1,41 @@
+# What fuzzes the decoders of a bucket's objects, which are untrusted until a MAC is checked and
+# which the keyless collector checks none of, with cargo-fuzz (MIT OR Apache-2.0) and libFuzzer:
+# objects' tails, checkpoints, and the small objects (heads, references, mirrors, leases). A
+# workspace of its own, as it needs nightly and libfuzzer-sys, which nothing else should: see
+# README.md here.
+[package]
+name = "bucket-cell-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+bucket_cell = { path = ".." }
+libfuzzer-sys = "0.4.13"
+
+[workspace]
+
+[[bin]]
+name = "object_tail"
+path = "fuzz_targets/object_tail.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "checkpoint"
+path = "fuzz_targets/checkpoint.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "small_objects"
+path = "fuzz_targets/small_objects.rs"
+test = false
+doc = false
+bench = false

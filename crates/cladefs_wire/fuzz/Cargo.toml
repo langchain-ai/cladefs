@@ -1,0 +1,27 @@
+# What fuzzes the daemon's decoding of what a VM process sends it, across the trust boundary, with
+# cargo-fuzz (MIT OR Apache-2.0) and libFuzzer: a message's header and payload, decoded as each of
+# the kinds a daemon or a VM process reads. A workspace of its own, as it needs nightly and
+# libfuzzer-sys, which nothing else should: see README.md here.
+[package]
+name = "cladefs-wire-fuzz"
+version = "0.1.0"
+edition = "2024"
+license = "BSD-3-Clause"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+cladefs_wire = { path = ".." }
+libfuzzer-sys = "0.4.13"
+zerocopy = "0.8"
+
+[workspace]
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+bench = false
