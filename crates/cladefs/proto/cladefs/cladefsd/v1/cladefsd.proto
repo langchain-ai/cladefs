@@ -315,6 +315,27 @@ service Cladefsd {
   // daemon begins draining. Serves ephemeral cells only; bucket-backed cells are refused
   // (FAILED_PRECONDITION, ENOTSUP).
   rpc WaitEphemeralHandOver(WaitEphemeralHandOverRequest) returns (WaitEphemeralHandOverResponse);
+  // Begins background pre-copy promotion of an ephemeral disk cell into its home bucket while the
+  // guest may still be running (board 14975): creates the cell's bucket head and clone reference
+  // (if forked), then periodically packs and uploads live sealed extents as an unfinished
+  // multi-segment commit so the final PromoteEphemeralCell cutover only uploads the delta since the
+  // last round. Serves ephemeral disk cells only (bucket-backed and memory cells are refused with
+  // FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another promotion is under
+  // way.
+  rpc PrepareEphemeralPromotion(PrepareEphemeralPromotionRequest)
+      returns (PrepareEphemeralPromotionResponse);
+  // Promotes a quiesced ephemeral disk cell into its home bucket (board 14975), preserving its
+  // cell ID and encryption keys. Refuses while a VM has the cell open (EBUSY: pause the VM and
+  // release_cell, or stop the VM first) or while a peer live migration is under way (EBUSY). If
+  // PrepareEphemeralPromotion is active, stops pre-copy rounds and uploads only the remaining delta
+  // before atomically swapping the bucket head + initial checkpoint, flipping the local cell
+  // directory to bucket-backed, and retiring the ephemeral reference. Serves ephemeral disk cells
+  // only (FAILED_PRECONDITION / ENOTSUP otherwise).
+  rpc PromoteEphemeralCell(PromoteEphemeralCellRequest) returns (PromoteEphemeralCellResponse);
+  // Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
+  // ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
+  rpc AbortEphemeralPromotion(AbortEphemeralPromotionRequest)
+      returns (AbortEphemeralPromotionResponse);
 }
 
 // A live migration of an ephemeral cell to begin. The target daemon chooses its own managed JBOD
@@ -1318,3 +1339,56 @@ message Forgotten {
   // The bytes of their pages evicted.
   uint64 bytes = 5;
 }
+
+// Begins background pre-copy promotion of an ephemeral disk cell into its home bucket.
+message PrepareEphemeralPromotionRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // Optional fencing token for the promoted cell's placement (0 uses this host's token).
+  uint64 token = 3;
+}
+
+// Background pre-copy promotion started.
+message PrepareEphemeralPromotionResponse {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+}
+
+// Promotes a quiesced ephemeral disk cell into its home bucket.
+message PromoteEphemeralCellRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // Optional fencing token for the promoted cell's placement (0 uses this host's token).
+  uint64 token = 3;
+}
+
+// The ephemeral disk cell is now bucket-backed.
+message PromoteEphemeralCellResponse {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // Number of bucket segments uploaded during this promotion (including any pre-copied segments).
+  uint64 segments_uploaded = 3;
+  // Number of live own extents uploaded during this promotion.
+  uint64 extents_uploaded = 4;
+  // Total logical bytes of live own extents uploaded during this promotion.
+  uint64 bytes_uploaded = 5;
+}
+
+// Cancels an in-progress PrepareEphemeralPromotion.
+message AbortEphemeralPromotionRequest {
+  // The cell's tenant.
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+}
+
+// The pre-copy promotion is aborted.
+message AbortEphemeralPromotionResponse {}

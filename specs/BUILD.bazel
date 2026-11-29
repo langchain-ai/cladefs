@@ -27,6 +27,7 @@ _SPECS = [
     "journal",
     "part-slabs",
     "placed-parts",
+    "promote",
 ]
 
 [

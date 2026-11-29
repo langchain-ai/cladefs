@@ -131,6 +131,7 @@ pub mod otel;
 pub mod peers;
 mod pool;
 pub mod process;
+pub mod promote;
 mod quota;
 mod reads;
 mod run;

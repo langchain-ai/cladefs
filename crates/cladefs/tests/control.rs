@@ -1766,4 +1766,61 @@ fn fork_cell_persistent_and_deprecated_ephemeral() {
         ..Default::default()
     }));
     assert_eq!(failure(no_ver), (Code::InvalidArgument, Errno::EINVAL));
+
+    // 7. PromoteEphemeralCell / PrepareEphemeralPromotion / AbortEphemeralPromotion over gRPC
+    // (board 14975): refuses persistent cells with ENOTSUP; prepares, aborts, re-prepares, and
+    // promotes an ephemeral disk cell so StatCell.ephemeral flips false and MakeVersion succeeds.
+    let bad_promote =
+        runtime.block_on(client.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+            tenant: dst_persistent.tenant,
+            cell: dst_persistent.cell,
+            token: 0,
+        }));
+    assert_eq!(failure(bad_promote), (Code::FailedPrecondition, Errno::ENOTSUP));
+
+    runtime
+        .block_on(client.prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+            token: 0,
+        }))
+        .unwrap();
+    runtime
+        .block_on(client.abort_ephemeral_promotion(AbortEphemeralPromotionRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+        }))
+        .unwrap();
+    assert!(
+        is_ephemeral_cell(&mut client, dst_non_persistent.tenant, dst_non_persistent.cell),
+        "aborted promotion leaves cell ephemeral"
+    );
+
+    let promoted = runtime
+        .block_on(client.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+            token: 0,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        (promoted.tenant, promoted.cell),
+        (dst_non_persistent.tenant, dst_non_persistent.cell)
+    );
+    assert!(promoted.segments_uploaded >= 1);
+    assert!(
+        !is_ephemeral_cell(&mut client, dst_non_persistent.tenant, dst_non_persistent.cell),
+        "promoted cell must report ephemeral=false"
+    );
+    let ver_after = runtime
+        .block_on(client.make_version(MakeVersionRequest {
+            tenant: dst_non_persistent.tenant,
+            cell: dst_non_persistent.cell,
+            keep_last: 0,
+        }))
+        .unwrap()
+        .into_inner()
+        .version;
+    assert_ne!(ver_after, 0, "promoted cell must support MakeVersion");
 }

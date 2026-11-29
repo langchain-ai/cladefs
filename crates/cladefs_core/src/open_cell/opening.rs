@@ -101,15 +101,17 @@ impl Opening {
         span.set_with(trace::STORE, || path.display().to_string());
         let opened = async {
             // cladefs: an ephemeral cell's, with no uploader (doc-25, TASK-698.3); and any cell
-            // given up to a live migration opens here no more (TASK-698.4, board 11369).
-            // A `stat` of its marker that fails refuses the opening: a cell given up opened again
-            // here, beside its target's, is two owners (board 14722).
-            let (ephemeral, migrating) = local_cell::upload::blocking(|| -> Result<_, Error> {
+            // given up to a live migration or mid-promotion opens here no more (TASK-698.4, board
+            // 11369, board 14975). A `stat` of its marker that fails refuses the opening: a cell
+            // given up opened again here, beside its target's, is two owners (board 14722).
+            let (ephemeral, busy) = local_cell::upload::blocking(|| -> Result<_, Error> {
                 let ephemeral = host_cell::is_ephemeral(path)?;
-                let migrating = host_fs::exists(path.join("migrating")).map_err(Error::new)?;
-                Ok((ephemeral, migrating))
+                let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
+                    || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
+                        .map_err(Error::new)?;
+                Ok((ephemeral, busy))
             })?;
-            if migrating {
+            if busy {
                 return Err(Errno::EBUSY.into());
             }
             let cell = match ephemeral {
@@ -213,8 +215,11 @@ impl Opening {
             if !host_fs::exists(path).map_err(Error::new)? {
                 return Ok(None);
             }
-            // cladefs: given up to a live migration, it opens or takes here no more (board 11530).
-            if host_fs::exists(path.join("migrating")).map_err(Error::new)? {
+            // cladefs: given up to a live migration or mid-promotion, it opens or takes here no
+            // more (board 11530, board 14975).
+            if host_fs::exists(path.join("migrating")).map_err(Error::new)?
+                || host_fs::exists(path.join(local_cell::PROMOTING_MARKER)).map_err(Error::new)?
+            {
                 return Err(Errno::EBUSY.into());
             }
             Ok(Some(local_cell::host_cell(path).map_err(Error::new)?))

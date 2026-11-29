@@ -125,6 +125,11 @@ pub struct Taking {
     /// every CAS attempt (including `Unwritten::Changed` retries) before writing the taken head
     /// (doc-29, Hotbed review 118).
     pub fast_wal_allowed: Option<std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>>,
+    /// cladefs: true only when taking an unpromoted ephemeral-promotion head (`head.end == 0`,
+    /// `head.token == u64::MAX`, board 14975 / review 231 finding 1171). Normal placements leave
+    /// this `false` and are refused with [`Error::Stale`] until cutover atomically swaps `end > 0`
+    /// and sets the real placement token.
+    pub for_promotion: bool,
 }
 
 impl std::fmt::Debug for Taking {
@@ -178,6 +183,15 @@ pub async fn take(
         head.writable()?;
         if head.shredded {
             return Err(crate::keys::shredded(cell));
+        }
+        // cladefs: an unpromoted ephemeral-promotion head holds `token == u64::MAX` while
+        // `end == 0` so no remote placement can take or write to it before cutover (board 14975,
+        // review 231 finding 1171).
+        if head.token == u64::MAX && !taking.for_promotion {
+            return Err(Error::Stale);
+        }
+        if taking.for_promotion && head.end > 0 {
+            return Err(Error::Stale);
         }
         if rules().tokens && head.token > token {
             return Err(Error::Stale);

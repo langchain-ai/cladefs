@@ -301,8 +301,11 @@ _Avoid_: clone (git's alone), restore (a VM snapshot's alone)
 The cell a fork came from, and the cell it made. Dropping a version that has children keeps its data until they go.
 
 **Ephemeral cell**:
-A host-local cell kept on one host's disk alone, never uploaded, with no versions of its own (doc-25): either forked from a parent version in a bucket (its parent's version its lower layer, held by a reference naming its host's incarnation) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference). It survives what keeps the host's disk, supports host-local in-place suspend/resume, and (when forked) moves to another host only by hand-over.
+A host-local cell kept on one host's disk alone, never uploaded until promoted, with no versions of its own (doc-25): either forked from a parent version in a bucket (its parent's version its lower layer, held by a reference naming its host's incarnation) or standalone (parentless, e.g. a host-local ephemeral memory cell with no bucket reference). It survives what keeps the host's disk, supports host-local in-place suspend/resume, moves to another host (when forked) by hand-over, and (for disk cells) may be **promoted** into its home bucket (`PromoteEphemeralCell`, board 14975).
 _Avoid_: local cell (`local_cell` is the extent store's crate, Local a level), scratch, overlay, upper
+
+**Promote** (an ephemeral cell):
+Migrating an ephemeral disk cell into its home bucket while preserving its cell ID and encryption keys (`PrepareEphemeralPromotion`, `PromoteEphemeralCell`, `AbortEphemeralPromotion`, board 14975): optionally pre-copying sealed live extents in the background while the VM runs, then at a paused/quiesced cutover uploading the delta, atomically swapping the cell's bucket head and initial checkpoint, flipping its cell directory to bucket-backed, and retiring its ephemeral reference.
 
 **Hand over**:
 Moving an ephemeral cell's writing from one host to another in a live migration: the source gives the cell up, then names its last commit, from which alone the target opens it.

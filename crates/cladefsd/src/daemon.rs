@@ -19,7 +19,9 @@
 
 #[cfg(not(madsim))]
 use crate::control;
-use crate::{cells, disk, drain, governor, memory, migration, peers, pool, process, server, stats};
+use crate::{
+    cells, disk, drain, governor, memory, migration, peers, pool, process, promote, server, stats,
+};
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::RoutedBucket;
 use std::future::Future;
@@ -113,6 +115,8 @@ pub struct Daemon {
     pub(super) peers_served: peers::PartsServed,
     /// Outgoing and incoming ephemeral cell migration state.
     pub(super) migrations: migration::State,
+    /// Active ephemeral-to-bucket promotion state (board 14975).
+    pub(super) promotions: promote::State,
     /// Active VM connection reports for `GetStats` and `/metrics`.
     pub(super) stats_reports: Mutex<Vec<Weak<stats::Report>>>,
     /// Process memory budget and RSS/CPU sample state.
@@ -172,6 +176,7 @@ impl Daemon {
             peers_generation: Mutex::new(0),
             peers_served: peers::PartsServed::default(),
             migrations: migration::State::new(),
+            promotions: promote::State::new(),
             stats_reports: Mutex::new(Vec::new()),
             process: process::State::new(),
             stats_written: AtomicU64::new(0),

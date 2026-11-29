@@ -165,6 +165,25 @@ async fn refer(
     Ok(Referred { owner, here: false })
 }
 
+/// cladefs: writes the regular clone reference of `child` to `origin` directly in `origin.parent`'s
+/// bucket (skipping any marked mirror in `child`'s bucket, board 14975 / review 231 finding 1172).
+/// Used when promoting an ephemeral fork whose parent version may already be dropped: a concurrent
+/// `collect_copy` pass in `child`'s bucket could already have listed a marked mirror as unreferenced
+/// and delete its mirror hold + copy, whereas writing directly in `origin.parent`'s bucket shares
+/// the same prefix as the live ephemeral reference so GC in the parent's bucket sees no gap.
+#[cfg(feature = "full")]
+async fn refer_in_parent(
+    bucket: &impl Bucket,
+    origin: Origin,
+    child: CellId,
+    owner: u64,
+) -> Result<(), Error> {
+    let key = layout::reference(origin.parent, origin.at, child);
+    let bytes = layout::encode(&layout::Reference::of(owner));
+    bucket::create(bucket, &key, bytes).await?;
+    Ok(())
+}
+
 /// cladefs: where a fork's reference went ([`refer`]): `here`, in the child's bucket, its version's
 /// mirror marked there; else in the parent's.
 #[cfg(feature = "full")]
@@ -331,6 +350,144 @@ mod full_ops {
                 Err(error)
             }
         }
+    }
+
+    /// cladefs: wrapped encryption keys carried from an ephemeral cell's local checkpoint into its
+    /// bucket [`Head`] during promotion ([`promote_ephemeral`], board 14975).
+    #[derive(Clone, Debug)]
+    pub struct PromoteKeys {
+        pub owner: u64,
+        pub kek: Option<crate::keys::Kek>,
+        pub deks: Vec<crate::keys::Dek>,
+        pub inherited: Vec<crate::keys::InheritedDek>,
+    }
+
+    /// cladefs: outcome of preparing an ephemeral cell's bucket [`Head`] and clone reference
+    /// ([`promote_ephemeral`], board 14975).
+    #[derive(Clone, Debug)]
+    pub enum Promoted {
+        /// The cell's head exists at `end == 0` and its clone reference (if forked) is in place;
+        /// a [`crate::Writer`] may now upload the cell's live extents and swap the head.
+        Ready(Head),
+        /// A prior promotion attempt already swapped the head past `end == 0`; the caller only
+        /// needs to finish flipping the local cell directory and retiring the ephemeral reference.
+        AlreadyUploaded(Head),
+    }
+
+    /// cladefs: prepares `child`, an ephemeral cell of kind `kind` and wrapped `keys`, to live in
+    /// its home bucket (board 14975):
+    ///
+    /// - For a forked ephemeral cell (`origin == Some(origin)`), checks that `incarnation` (if
+    ///   given) is not decommissioned and that `origin.parent` is not shredded, then creates
+    ///   `child`'s [`Head`] (`Made::Clone(origin)`) *before* writing its regular clone reference
+    ///   (`refs/<at>/<T>.<C>`) so a concurrent mirror GC pass (`collect_copy`) sees a live head
+    ///   while the existing ephemeral reference keeps `(origin.parent, origin.at)` pinned even if
+    ///   the parent dropped the version since fork. Re-checks the incarnation tombstone after the
+    ///   clone reference lands (Dekker barrier against concurrent [`decommission`]).
+    /// - For a standalone ephemeral cell (`origin == None`), creates `child`'s [`Head`]
+    ///   (`Made::Root`) idempotently.
+    pub async fn promote_ephemeral(
+        bucket: &impl Bucket,
+        child: CellId,
+        kind: crate::cell::Kind,
+        origin: Option<Origin>,
+        incarnation: Option<u64>,
+        keys: &PromoteKeys,
+    ) -> Result<Promoted, Error> {
+        if let Some(origin) = origin {
+            if let Some(incarnation) = incarnation
+                && decommissioned(bucket, incarnation, origin.parent).await?
+            {
+                return Err(Error::Decommissioned(incarnation));
+            }
+            if let Some(parent) = head::get(bucket, origin.parent).await?
+                && parent.shredded
+            {
+                return Err(crate::keys::shredded(origin.parent));
+            }
+        }
+        let made = match origin {
+            Some(origin) => Made::Clone(origin),
+            None => Made::Root,
+        };
+        let mut head = Head::of(made, keys.owner);
+        // cladefs: fence out remote placements (`TakeCell` / `Opening::take` / `delete`) while
+        // `end == 0` until cutover atomically swaps `end > 0` and installs the real placement
+        // token (board 14975, review 231 finding 1171).
+        head.token = u64::MAX;
+        head.kind = Some(kind);
+        head.keks.extend(keys.kek.clone());
+        head.deks = keys.deks.clone();
+        head.inherited = keys.inherited.clone();
+        let promoted = change(bucket, child, Start::Create, |found| match found {
+            None => Ok(Step::Write(head.clone(), Promoted::Ready(head.clone()))),
+            Some(found) if found.owner != keys.owner || found.origin() != origin => {
+                Err(Error::IdTaken(child))
+            }
+            Some(found) if found.deleted() => Err(Error::Deleted),
+            Some(found) if found.shredded => Err(crate::keys::shredded(child)),
+            Some(found) if found.end > 0 => Ok(Step::Stop(Promoted::AlreadyUploaded(found))),
+            Some(found) => Ok(Step::Stop(Promoted::Ready(found))),
+        })
+        .await?;
+        failpoint!("ephemeral::promote_head");
+        if let Some(origin) = origin {
+            refer_in_parent(bucket, origin, child, keys.owner).await?;
+            failpoint!("ephemeral::promote_referred");
+            if matches!(promoted, Promoted::Ready(_))
+                && let Some(incarnation) = incarnation
+                && decommissioned(bucket, incarnation, origin.parent).await?
+            {
+                if let Err(err) =
+                    delete_unpromoted(bucket, child, keys.owner, bucket.random_u64()).await
+                {
+                    log::warn!("cladefs: undoing promoted head for {child}: {err}");
+                }
+                let key = layout::reference(origin.parent, origin.at, child);
+                if let Err(err) = retire_one(bucket, &key).await {
+                    log::warn!("cladefs: undoing promoted clone ref for {child}: {err}");
+                }
+                return Err(Error::Decommissioned(incarnation));
+            }
+        }
+        Ok(promoted)
+    }
+
+    /// cladefs: ends `child`'s head during host decommissioning if and only if it is an unpromoted
+    /// ephemeral-promotion head (`!deleted && end == 0 && token == u64::MAX`, board 14975 / review
+    /// 231 finding 1175), so `cladefs-gc` reaps its staged segments and regular clone reference.
+    async fn delete_unpromoted_in_decommission(
+        bucket: &impl Bucket,
+        child: CellId,
+        holder: u64,
+    ) -> Result<bool, Error> {
+        change(bucket, child, Start::Read, |found| match found {
+            None => Ok(Step::Stop(false)),
+            Some(found) if found.deleted() || found.end > 0 || found.token != u64::MAX => {
+                Ok(Step::Stop(false))
+            }
+            Some(found) => Ok(Step::Write(ended(found, holder), true)),
+        })
+        .await
+    }
+
+    /// cladefs: ends `child`'s head if and only if it belongs to `owner` and has never completed a
+    /// promotion (`head.end == 0`) (board 14975). Used when deleting an ephemeral cell that
+    /// previously prepared and aborted a promotion, so `cladefs-gc` reclaims any pre-copied
+    /// segments and retires its clone reference without creating a head when none exists.
+    pub async fn delete_unpromoted(
+        bucket: &impl Bucket,
+        child: CellId,
+        owner: u64,
+        holder: u64,
+    ) -> Result<bool, Error> {
+        change(bucket, child, Start::Read, |found| match found {
+            None => Ok(Step::Stop(false)),
+            Some(found) if found.deleted() => Ok(Step::Stop(false)),
+            Some(found) if found.owner != owner || found.end > 0 => Ok(Step::Stop(false)),
+            Some(found) => Ok(Step::Write(ended(found, holder), true)),
+        })
+        .await
     }
 
     /// cladefs: writes the reference of `child`, an ephemeral cell of the host of incarnation
@@ -537,6 +694,24 @@ mod full_ops {
         }
         let references = ephemeral_references(bucket, &all, incarnation).await?;
         let (retiring, left) = references.split_at(most.min(references.len()));
+        // cladefs: end any unpromoted ephemeral-promotion head (`end == 0 && token == u64::MAX`)
+        // before retiring the incarnation's ephemeral references so GC reaps both the prepared
+        // head's staged segments and its regular clone reference (board 14975, review 231 #1175).
+        // Concurrently bounded (like `retire` / `delete_all`) so decommissioning thousands of
+        // ephemeral cells stays batched instead of issuing one serial GET per cell.
+        const UNPROMOTED_AT_ONCE: usize = 64;
+        let checks: Vec<_> = retiring
+            .iter()
+            .map(|&(_origin, child)| {
+                let holder = bucket.random_u64();
+                delete_unpromoted_in_decommission(bucket, child, holder)
+            })
+            .collect();
+        let cleaned: Vec<Result<bool, Error>> =
+            futures::stream::iter(checks).buffer_unordered(UNPROMOTED_AT_ONCE).collect().await;
+        for result in cleaned {
+            result?;
+        }
         let referred: Vec<String> = (retiring.iter())
             .map(|(origin, child)| {
                 layout::ephemeral_reference(origin.parent, origin.at, incarnation, *child)
@@ -770,9 +945,9 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    Decommissioned, EphemeralHost, decommission, ephemeral_buckets, ephemeral_hosts,
-    ephemeral_references, fork_ephemeral, fork_version, fork_version_keyed, refer_ephemeral,
-    referenced_at, unrefer_ephemeral,
+    Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission, delete_unpromoted,
+    ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral, fork_version,
+    fork_version_keyed, promote_ephemeral, refer_ephemeral, referenced_at, unrefer_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
@@ -1165,5 +1340,234 @@ mod tests {
              {in_batches:?}"
         );
         assert!(in_batches * 20 < one_by_one, "{in_batches:?} against {one_by_one:?}");
+    }
+
+    /// Board 14975: promoting an ephemeral fork survives a dropped parent version and collector
+    /// passes across the reference handoff, preserves `spent` in the initial checkpoint, refuses
+    /// decommissioned hosts and shredded parents, and `delete_unpromoted` cleans aborted heads
+    /// without touching promoted ones.
+    #[test]
+    fn promote_ephemeral_protocol_gc_and_refusals() {
+        use crate::Writer;
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::cell::Kind;
+        use crate::collector::Collector;
+        use crate::keys::testing as test_keys;
+        use crate::layout::NewVersion;
+        use crate::object_bucket::ObjectBucket;
+        use extent_frame::spent::Spent;
+        use object_store::memory::InMemory;
+        use std::sync::Arc;
+        use storage_device::ExtentId;
+
+        let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+        let parent = test_cell(1);
+        let child = test_cell(2);
+        let incarnation = 0x55u64;
+        let owner = 0xdead_beefu64;
+
+        block_on(async {
+            // Create parent, write 2 extents, cut version 0x10.
+            create(&*bucket, parent, 11).await.unwrap();
+            let pwriter = Writer::open(bucket.clone(), parent, 10, 1).await.unwrap();
+            let p_keep = ExtentId::new(parent.id, 1 << crate::EPOCH_SHIFT);
+            let p_free = ExtentId::new(parent.id, (1 << crate::EPOCH_SHIFT) + 1);
+            let mut batch = SegmentBuilder::default();
+            batch.commit(Commit {
+                tag: 1,
+                extents: vec![(p_keep, b"parent-keep".to_vec()), (p_free, b"parent-free".to_vec())],
+                root: Some(b"proot".to_vec()),
+                capacity: Some(1 << 20),
+                ..Commit::default()
+            });
+            let objects = batch
+                .cut(NewVersion { id: 0x10, keep_last: None }, &mut pwriter.chain())
+                .frame(pwriter.keys().encrypting());
+            let seg = pwriter.add_segment(objects).unwrap();
+            pwriter.upload(seg).await.unwrap();
+            pwriter.acknowledge().await.unwrap();
+            let origin = Origin { parent, at: seg, epoch: pwriter.epoch() };
+
+            // Ephemeral fork + drop parent version + GC pass: ephemeral ref keeps origin alive.
+            let pkeys = crate::keys::Parents::Held(pwriter.keys());
+            fork_ephemeral(&*bucket, child, 0x10, origin, (incarnation, pkeys)).await.unwrap();
+            pwriter.drop_versions(&BTreeSet::from([0x10])).await.unwrap();
+            let collector = Collector::new();
+            collector.collect_cell(&*bucket, parent, 100).await.unwrap();
+
+            // Build child's PromoteKeys inheriting parent's DEKs.
+            let kms = test_keys::host_kms();
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, child).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                child,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let inherited =
+                crate::keys::inherit(pwriter.keys(), child, (&kek_secret, kek.generation));
+            let pkeys_child = PromoteKeys { owner, kek: Some(kek), deks: vec![dek], inherited };
+
+            // Promote head + clone ref (succeeds even though version 0x10 was dropped!).
+            let promoted = promote_ephemeral(
+                &*bucket,
+                child,
+                Kind::Fxfs,
+                Some(origin),
+                Some(incarnation),
+                &pkeys_child,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(promoted, Promoted::Ready(_)));
+
+            // Review 231 #1171: a remote host cannot take or delete the prepared head before
+            // cutover (`token == u64::MAX` while `end == 0`).
+            assert_eq!(
+                Writer::open(bucket.clone(), child, 99, 100).await.err(),
+                Some(Error::Stale),
+                "remote Writer::open must be refused before cutover"
+            );
+            assert_eq!(
+                Writer::open(bucket.clone(), child, 99, u64::MAX).await.err(),
+                Some(Error::Stale),
+                "remote Writer::open even with u64::MAX must be refused before cutover"
+            );
+
+            // Take child head for promotion, upload multi-segment continued commit + checkpoint.
+            let cwriter = Writer::open_for_promotion(bucket.clone(), child, 20).await.unwrap();
+            let mut chain = cwriter.chain();
+            let ctag = chain.tag(1);
+            let c_ext1 = ExtentId::new(child.id, 1);
+            let c_ext2 = ExtentId::new(child.id, 2);
+            let c_precopied_freed = ExtentId::new(child.id, 3);
+            let seg0 = SegmentBuilder::continued(
+                ctag,
+                vec![(c_ext1, b"own-1".to_vec()), (c_precopied_freed, b"gone".to_vec())],
+                &mut chain,
+            )
+            .frame(cwriter.keys().encrypting());
+            let s0 = cwriter.add_segment(seg0).unwrap();
+            cwriter.upload(s0).await.unwrap();
+            // Head has not advanced yet while commit is continued.
+            assert_eq!(cwriter.acknowledge().await.unwrap(), None);
+
+            let seg1 = SegmentBuilder::from(Commit {
+                tag: ctag,
+                extents: vec![(c_ext2, b"own-2".to_vec())],
+                frees: vec![p_free, c_precopied_freed],
+                root: Some(b"croot".to_vec()),
+                capacity: Some(2 << 20),
+                next_sequence: 10,
+                ..Commit::default()
+            })
+            .close(&mut chain)
+            .frame(cwriter.keys().encrypting());
+            let s1 = cwriter.add_segment(seg1).unwrap();
+            cwriter.upload(s1).await.unwrap();
+            let mut extra_spent = Spent::default();
+            extra_spent.insert_run(4, 9);
+            assert_eq!(
+                cwriter.acknowledge_with_checkpoint(&extra_spent, 5).await.unwrap(),
+                Some(s1)
+            );
+            // After cutover, Head.token is atomically set to 5 so normal takeovers with token >= 5
+            // succeed while stale tokens < 5 are refused.
+            let chead = head::get(&*bucket, child).await.unwrap().unwrap();
+            assert_eq!(chead.token, 5);
+            assert_eq!(Writer::open(bucket.clone(), child, 99, 4).await.err(), Some(Error::Stale));
+
+            // Retire ephemeral reference; clone reference must now keep parent origin alive across GC.
+            unrefer_ephemeral(&*bucket, origin, incarnation, child).await.unwrap();
+            collector.collect_cell(&*bucket, parent, 101).await.unwrap();
+            collector.collect_cell(&*bucket, child, 102).await.unwrap();
+
+            // Retry promote_ephemeral sees AlreadyUploaded; delete_unpromoted leaves promoted head alone.
+            let retry = promote_ephemeral(
+                &*bucket,
+                child,
+                Kind::Fxfs,
+                Some(origin),
+                Some(incarnation),
+                &pkeys_child,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(retry, Promoted::AlreadyUploaded(_)));
+            assert!(!delete_unpromoted(&*bucket, child, owner, 99).await.unwrap());
+
+            // Recover promoted child from bucket and verify exact state & spent set.
+            let chead = head::get(&*bucket, child).await.unwrap().unwrap();
+            assert_eq!(chead.end, 2);
+            assert_eq!(chead.checkpoint, Some((s1, cwriter.epoch())));
+            let recovered = crate::recovery::recover_from(
+                &*bucket,
+                child,
+                chead.origin(),
+                Some(chead),
+                cwriter.keys(),
+            )
+            .await
+            .unwrap();
+            assert!(recovered.state.extents.contains_key(&p_keep));
+            assert!(!recovered.state.extents.contains_key(&p_free));
+            assert!(recovered.state.extents.contains_key(&c_ext1));
+            assert!(recovered.state.extents.contains_key(&c_ext2));
+            assert!(!recovered.state.extents.contains_key(&c_precopied_freed));
+            assert_eq!(recovered.state.root.as_deref(), Some(b"croot".as_slice()));
+            assert_eq!(recovered.state.capacity, Some(2 << 20));
+            for seq in 3..9 {
+                assert!(recovered.state.spent.contains(seq), "spent missing {seq}");
+            }
+
+            // Aborted promotion (`end == 0`) is cleaned up by `delete_unpromoted`.
+            let aborted = test_cell(3);
+            let pkeys_aborted = PromoteKeys { owner: 0x1234, ..pkeys_child.clone() };
+            let prep = promote_ephemeral(&*bucket, aborted, Kind::Fxfs, None, None, &pkeys_aborted)
+                .await
+                .unwrap();
+            assert!(matches!(prep, Promoted::Ready(_)));
+            assert!(delete_unpromoted(&*bucket, aborted, 0x1234, 88).await.unwrap());
+            assert!(head::get(&*bucket, aborted).await.unwrap().unwrap().deleted());
+
+            // Review 231 #1175: a prepared fork whose host loses its disk and is decommissioned
+            // has its unpromoted head ended so GC reaps both the prepared head and its clone ref.
+            let stranded = test_cell(5);
+            let stranded_inc = 0xBEEF_u64;
+            refer_ephemeral(&*bucket, origin, stranded_inc, stranded).await.unwrap();
+            let pkeys_stranded = PromoteKeys { owner: 0x5678, ..pkeys_child.clone() };
+            let prep = promote_ephemeral(
+                &*bucket,
+                stranded,
+                Kind::Fxfs,
+                Some(origin),
+                Some(stranded_inc),
+                &pkeys_stranded,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(prep, Promoted::Ready(_)));
+            let buckets = BTreeSet::from([crate::identity::NAMED]);
+            decommission(&*bucket, &buckets, stranded_inc, 100).await.unwrap();
+            assert!(
+                head::get(&*bucket, stranded).await.unwrap().unwrap().deleted(),
+                "decommission must end unpromoted prepared head"
+            );
+            // Promoted child (`end > 0`) must NOT be affected by decommissioning its old incarnation.
+            let decomm_child = test_cell(4);
+            decommission(&*bucket, &buckets, incarnation, 100).await.unwrap();
+            assert!(!head::get(&*bucket, child).await.unwrap().unwrap().deleted());
+            let err = promote_ephemeral(
+                &*bucket,
+                decomm_child,
+                Kind::Fxfs,
+                Some(origin),
+                Some(incarnation),
+                &pkeys_child,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, Error::Decommissioned(incarnation));
+        });
     }
 }

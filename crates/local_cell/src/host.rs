@@ -276,6 +276,41 @@ pub fn place_host_on(host: &Arc<Host>, path: &Path, token: u64, force: bool) -> 
     placed.with_context(|| format!("placing {}", path.display()))
 }
 
+/// cladefs: writes the `PROMOTE_PREPARED_MARKER` durably in `path` on `host` so deleting an
+/// ephemeral cell after an aborted promotion cleans up its unpromoted bucket `Head` (board 14975).
+pub fn mark_promote_prepared_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
+    let dir = HostDir::new_on(host, path)?;
+    dir.replace(crate::PROMOTE_PREPARED_MARKER, b"1")
+        .with_context(|| format!("marking {} promote-prepared", path.display()))?;
+    dir.sync_dir("").with_context(|| format!("syncing {} promote-prepared", path.display()))?;
+    Ok(())
+}
+
+/// cladefs: writes `PROMOTING_MARKER` durably in `path` on `host` before swapping the bucket
+/// `Head` so no VM can reopen and write new local commits to the ephemeral cell across the commit
+/// point if the daemon crashes before `promote_host_dir_on` flips `store` (board 14975).
+pub fn mark_promoting_on(host: &Arc<Host>, path: &Path) -> Result<(), Error> {
+    let dir = HostDir::new_on(host, path)?;
+    dir.replace(crate::PROMOTING_MARKER, b"1")
+        .with_context(|| format!("marking {} promoting", path.display()))?;
+    dir.sync_dir("").with_context(|| format!("syncing {} promoting", path.display()))?;
+    Ok(())
+}
+
+/// cladefs: converts an ephemeral cell directory at `path` on `host` into a bucket-backed cell
+/// directory after its bucket `Head` has been durably swapped to `last_commit` (board 14975).
+pub fn promote_host_dir_on(
+    host: &Arc<Host>,
+    path: &Path,
+    last_commit: Option<u64>,
+    token: Option<u64>,
+    capacity: Option<u64>,
+) -> Result<(), Error> {
+    let dir = HostDir::new_on(host, path)?;
+    crate::cell::ephemeral::promote_dir(dir, last_commit, token, capacity)
+        .with_context(|| format!("converting promoted cell directory {}", path.display()))
+}
+
 /// [`place_host_on`] on the process's default host outside `madsim`.
 #[cfg(not(madsim))]
 pub fn place_host(path: &Path, token: u64, force: bool) -> Result<(), Error> {

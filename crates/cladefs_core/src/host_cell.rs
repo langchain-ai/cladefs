@@ -1118,12 +1118,43 @@ pub async fn delete_on(
 ) -> Result<(), Error> {
     // cladefs: an ephemeral cell's reference retired, its note forgotten (doc-25, TASK-698.3);
     // standalone (parentless) ephemeral cells hold no bucket reference or journal entry.
+    // If a promotion was prepared and aborted earlier (`PROMOTE_PREPARED_MARKER` /
+    // `PROMOTING_MARKER`), end any unpromoted bucket `Head` (`end == 0`) first so `cladefs-gc`
+    // reclaims its pre-copied segments and clone reference (board 14975).
     if upload::blocking(|| is_ephemeral(path))? {
         return delete_with_on(host_ctx, path, async |dir, cell| {
             let checkpoint =
                 upload::blocking(|| local_cell::host_local_checkpoint_on(host_ctx.local(), dir))?;
             let checkpoint = checkpoint
                 .ok_or_else(|| Failure::msg(format!("{} has no checkpoint", dir.display())))?;
+            let had_promote = upload::blocking(|| -> anyhow::Result<bool> {
+                Ok(host_fs::exists(dir.join(local_cell::PROMOTE_PREPARED_MARKER))?
+                    || host_fs::exists(dir.join(local_cell::PROMOTING_MARKER))?)
+            })?;
+            if had_promote {
+                let promote_keys = upload::ephemeral_promote_keys(&checkpoint)?;
+                let opened_bucket = match bucket {
+                    Some(_) => None,
+                    None => match upload::blocking(|| local_cell::host_bucket(dir))? {
+                        Some(url) => Some(
+                            bucket_on(host_ctx, &url)
+                                .with_context(|| format!("opening bucket {url}"))?,
+                        ),
+                        None => None,
+                    },
+                };
+                let target_bucket = bucket.or(opened_bucket.as_deref());
+                if let Some(target_bucket) = target_bucket {
+                    let holder = bucket_cell::Bucket::random_u64(target_bucket);
+                    bucket_cell::lifecycle::delete_unpromoted(
+                        target_bucket,
+                        cell,
+                        promote_keys.owner,
+                        holder,
+                    )
+                    .await?;
+                }
+            }
             let Some(parent) = checkpoint.parent() else {
                 return Ok(());
             };

@@ -184,6 +184,27 @@ impl<B: Bucket> Writer<B> {
         Self::open_under(bucket, cell, (holder, token), &kms).await
     }
 
+    /// Takes an unpromoted ephemeral-promotion head (`end == 0`, `token == u64::MAX`) under the
+    /// tests' KMS (board 14975, review 231 finding 1171).
+    #[cfg(any(test, feature = "testing"))]
+    pub async fn open_for_promotion(
+        bucket: Arc<B>,
+        cell: CellId,
+        holder: u64,
+    ) -> Result<Self, Error> {
+        let kms = crate::keys::testing::host_kms();
+        let read = head::read(&*bucket, cell).await?;
+        let taking = head::Taking {
+            holder,
+            token: u64::MAX,
+            for_promotion: true,
+            ..head::Taking::default()
+        };
+        let (held, keys) = crate::keys::taking(&*bucket, &kms, cell, read, taking).await?;
+        let ring = crate::keys::ring(&*bucket, &keys, cell, &held.head, true).await?;
+        Self::holding(bucket, cell, held, None, ring).await
+    }
+
     /// The writer of `cell`, whose head its taking took, `held`, holding `keys`, its cell's ring
     /// (TASK-411.3): its state recovered from the head it took, anew, or on from `before`, a
     /// recovery of it made before the taking ([`recovery::recover_on`]), which reads only what came
@@ -570,6 +591,89 @@ impl<B: Bucket> Writer<B> {
                 }
                 inner.state.apply(&footer, data_len);
             }
+        }
+        failpoint!("writer::acknowledged");
+        Ok(self.inner().state.through)
+    }
+
+    /// cladefs: acknowledges all uploaded pending segments up to the last completed commit,
+    /// writes a checkpoint at that segment with `extra_spent` merged into `state.spent` *before*
+    /// swapping the head, and names the segments, checkpoint, and final placement `final_token` in
+    /// a single atomic [`head::swap`] (board 14975, review 231 finding 1171). Used when promoting
+    /// an ephemeral cell so its `Spent` set, full state, and hand-off from the `u64::MAX`
+    /// pre-cutover sentinel token to `final_token` land atomically in one head swap.
+    pub async fn acknowledge_with_checkpoint(
+        &self,
+        extra_spent: &extent_frame::spent::Spent,
+        final_token: u64,
+    ) -> Result<Option<u64>, Error> {
+        let Some(Naming { through, .. }) = self.naming()? else {
+            return Ok(self.inner().state.through);
+        };
+        let (state, checkpoint_bytes) = {
+            let inner = self.inner();
+            let mut state = inner.state.clone();
+            for pending in inner.pending.range(..=through).map(|(_, p)| p) {
+                state.apply(&pending.footer, pending.data_len);
+            }
+            for (start, end) in extra_spent.runs() {
+                state.spent.insert_run(start, end);
+            }
+            debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
+            let (checkpoint_bytes, _kept) =
+                crate::checkpoint::encode_kept(&state, self.keys.try_encrypting()?);
+            (state, checkpoint_bytes)
+        };
+        let key = layout::checkpoint(self.cell, through, self.epoch);
+        bucket::create(&*self.bucket, &key, checkpoint_bytes).await?;
+        failpoint!("writer::acknowledge");
+        self.bucket.rewritable(&layout::head(self.cell)).await;
+        {
+            let mut held = self.held.lock().await;
+            let Some(Naming { through: now_through, cuts, fast_wal_switch }) = self.naming()?
+            else {
+                return Ok(self.inner().state.through);
+            };
+            if now_through != through {
+                return Err(self.stop(Error::Corrupt(format!(
+                    "pending segments moved during promote checkpoint ({through} -> {now_through})"
+                ))));
+            }
+            if held.head.end <= through {
+                let named: Vec<_> = {
+                    let inner = self.inner();
+                    let kept = cuts.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
+                    kept.map(|(seq, cut)| (*seq, cut)).collect()
+                };
+                let mut next = held.head.clone().holding(self.epoch, through + 1).naming(named);
+                next.checkpoint = Some((through, self.epoch));
+                next.token = final_token;
+                if let Some(fast_wal) = &fast_wal_switch {
+                    next.fast_wal = fast_wal.clone();
+                }
+                match head::swap(&*self.bucket, self.cell, &held, next).await {
+                    Ok(swapped) => *held = swapped,
+                    Err(error) => return Err(self.stop(error)),
+                }
+                if fast_wal_switch.is_some() {
+                    self.inner().fast_wal_switch = None;
+                }
+            }
+        }
+        {
+            let mut inner = self.inner();
+            let inner = &mut *inner;
+            while let Some(entry) = inner.pending.first_entry() {
+                if *entry.key() > through {
+                    break;
+                }
+                let Pending { footer, .. } = entry.remove();
+                for (_, location) in footer.own() {
+                    inner.preuploaded_own.remove(&location.key);
+                }
+            }
+            inner.state = state;
+            inner.checkpoint = inner.checkpoint.max(Some(through));
         }
         failpoint!("writer::acknowledged");
         Ok(self.inner().state.through)

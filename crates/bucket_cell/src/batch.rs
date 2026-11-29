@@ -7,7 +7,7 @@
 //! the writer's next segment, framed as the cell frames its own ([`Unframed::frame`]), which the
 //! writer takes as it takes a cell's ([`Writer::add_segment`](crate::Writer::add_segment)).
 
-use crate::layout::{self, CellId, Chain, Contents, Footer, NewVersion, Segment};
+use crate::layout::{self, CellId, Chain, Contents, Continued, Footer, NewVersion, Segment};
 use crate::writer::Objects;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use storage_device::ExtentId;
@@ -218,6 +218,36 @@ impl SegmentBuilder {
         Unframed {
             footer,
             data: Data { segment: self.data, own: self.own, own_preframed: self.own_preframed },
+        }
+    }
+
+    /// cladefs: builds an intermediate segment of a multi-segment commit `commit` (`Continued`,
+    /// board 14975), packing `extents` into its data without ending the commit: acknowledged only
+    /// once a later segment ends `commit`.
+    pub fn continued(
+        commit: u64,
+        extents: Vec<(ExtentId, Vec<u8>)>,
+        chain: &mut Chain,
+    ) -> Unframed {
+        let mut data = Vec::new();
+        let mut runs = Vec::with_capacity(extents.len());
+        let mut next_sequence = 0u64;
+        for (extent, bytes) in extents {
+            let offset = data.len() as u64;
+            let len = bytes.len() as u64;
+            data.extend_from_slice(&bytes);
+            runs.push((extent, offset, len));
+            next_sequence = next_sequence.max(extent.sequence.saturating_add(1));
+        }
+        let contents = Contents {
+            next_sequence,
+            continued: Some(Continued { commit, extents: runs }),
+            ..Contents::default()
+        };
+        let footer = chain.close(contents);
+        Unframed {
+            footer,
+            data: Data { segment: data, own: BTreeMap::new(), own_preframed: BTreeMap::new() },
         }
     }
 }

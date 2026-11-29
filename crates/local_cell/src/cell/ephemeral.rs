@@ -34,10 +34,32 @@
 mod tests;
 
 use super::*;
+use crate::framed::Framed;
 use crate::layout::{LOCAL_CHECKPOINT, OPEN_SEGMENTS};
+use crate::raw::{RawEncryption, RawFile};
+use extent_frame::Keys as _;
 use extent_frame::spent::Spent;
 use fprint::TypeFingerprint;
 use serde::{Deserialize, Serialize};
+
+/// cladefs: marker file written in an ephemeral cell's directory while its local files are being
+/// flipped to a bucket-backed cell directory after the bucket head has been swapped (board 14975).
+/// Any opening refuses with `EBUSY` while it exists, and retrying `PromoteEphemeralCell` finishes
+/// the flip cleanly.
+pub const PROMOTING_MARKER: &str = "promoting";
+
+/// cladefs: marker file written in an ephemeral cell's directory when `PrepareEphemeralPromotion`
+/// has created an unpromoted bucket `Head` (`end == 0`), so deleting the ephemeral cell after an
+/// aborted promotion knows to end that head without extra bucket I/O on ordinary ephemeral deletes
+/// (board 14975).
+pub const PROMOTE_PREPARED_MARKER: &str = "promote-prepared";
+
+/// cladefs: marker file written durably in a promoted cell's directory once `store` has flipped to
+/// `ephemeral: false` (board 14975, review 231 finding 1176), so an idempotent retry of
+/// `PromoteEphemeralCell` after a lost RPC reply or daemon restart succeeds instead of returning
+/// `ENOTSUP`, while natively bucket-backed cells (which never carry this marker) still return
+/// `ENOTSUP`.
+pub const PROMOTED_MARKER: &str = "promoted";
 
 /// The version of a cell kept in the bucket an ephemeral cell was forked from: what its opener
 /// reads its parent's state of ([`EphemeralOpening::parent`]).
@@ -705,6 +727,253 @@ impl<D: Dir> Recovering<D> {
             assembled,
         ))
     }
+
+    /// cladefs: recovers an ephemeral cell's local delta (its live own extents, freed parent
+    /// extents, spent own sequences, root, capacity, next sequence, and last commit) without
+    /// reading its parent's version from the bucket, closing any open segment left by a crash
+    /// (board 14975). Used by `PromoteEphemeralCell` to re-pack live extents into bucket segments.
+    pub fn open_ephemeral_delta(self, keys: Arc<Ring>) -> Result<EphemeralDelta<D>, Error> {
+        let Self { dir, taken, claim, file, wal: mut recovered } = self;
+        let CellFile { cell, capacity, ephemeral, version, .. } = file;
+        ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
+        ensure!(version.is_none(), "an ephemeral cell is at no version");
+        let checkpoint = LocalCheckpoint::read_under(&*dir, &keys.of(cell.id))?;
+        // Close any segments left open at a crash in place as `Encryption::Sectors`.
+        recovered.close(&*dir, cell, &keys, true)?;
+
+        let mut replay = Ephemeral::of(cell, &checkpoint);
+        for (footer, number) in &recovered.segments {
+            replay.based.apply_contents(*number, 0, &footer.contents);
+        }
+        ensure!(replay.based.begun.is_none(), "cell {cell}'s log ends inside a commit");
+
+        let mut own = BTreeMap::new();
+        let mut next_sequence = 0u64;
+        for (extent, location) in replay.based.extents.own {
+            let seg = number_of(cell, &location.key).with_context(|| {
+                format!("bad segment key {:?} in cell {cell}'s ephemeral delta", location.key)
+            })?;
+            let after = extent.sequence.checked_add(1).with_context(|| {
+                format!("ephemeral cell {cell} extent sequence {} overflows u64", extent.sequence)
+            })?;
+            next_sequence = next_sequence.max(after);
+            own.insert(extent, (seg, location.offset, location.len));
+        }
+        let freed: Vec<ExtentId> = replay.based.extents.freed.into_iter().collect();
+        let capacity = replay.based.capacity.unwrap_or(capacity);
+        Ok(EphemeralDelta {
+            dir,
+            _taken: taken,
+            _claim: claim,
+            cell,
+            parent: checkpoint.parent,
+            own,
+            freed,
+            spent: replay.based.spent,
+            root: replay.based.root,
+            capacity,
+            next_sequence,
+            last_commit: replay.based.last_commit,
+            keys,
+            raw_files: HashMap::new(),
+        })
+    }
+}
+
+/// cladefs: an ephemeral cell's recovered local delta over its parent's version (or empty root),
+/// holding the directory lock and reading decrypted live own extents directly from its closed
+/// `Encryption::Sectors` segments (board 14975).
+pub struct EphemeralDelta<D: Dir> {
+    dir: Arc<D>,
+    _taken: Arc<TakenDir<D>>,
+    _claim: Claim<D>,
+    cell: CellId,
+    parent: Option<Parent>,
+    /// Live own extents: `(segment_number, offset_in_segment, len)`.
+    own: BTreeMap<ExtentId, (u64, u64, u64)>,
+    freed: Vec<ExtentId>,
+    spent: Spent,
+    root: Option<Vec<u8>>,
+    capacity: u64,
+    next_sequence: u64,
+    last_commit: Option<u64>,
+    keys: Arc<Ring>,
+    /// Bounded cache of opened sector-encrypted segment files (`OPEN_CACHE_CAP` entries max).
+    raw_files: HashMap<u64, Arc<RawFile<D::File>>>,
+}
+
+const OPEN_CACHE_CAP: usize = 32;
+
+impl<D: Dir> EphemeralDelta<D> {
+    pub fn cell(&self) -> CellId {
+        self.cell
+    }
+
+    pub fn parent(&self) -> Option<Parent> {
+        self.parent
+    }
+
+    /// All live own extents `(ExtentId, len)`, sorted by [`ExtentId`].
+    pub fn own_extents(&self) -> Vec<(ExtentId, u64)> {
+        self.own.iter().map(|(&extent, &(_, _, len))| (extent, len)).collect()
+    }
+
+    /// Whether `extent` is currently live among this cell's own extents.
+    pub fn contains_own(&self, extent: ExtentId) -> bool {
+        self.own.contains_key(&extent)
+    }
+
+    /// Parent extents freed by this ephemeral cell.
+    pub fn freed(&self) -> &[ExtentId] {
+        &self.freed
+    }
+
+    /// Own sequence numbers spent (freed) by this ephemeral cell.
+    pub fn spent(&self) -> &Spent {
+        &self.spent
+    }
+
+    pub fn root(&self) -> Option<&[u8]> {
+        self.root.as_deref()
+    }
+
+    pub fn capacity(&self) -> u64 {
+        self.capacity
+    }
+
+    pub fn next_sequence(&self) -> u64 {
+        self.next_sequence
+    }
+
+    pub fn last_commit(&self) -> Option<u64> {
+        self.last_commit
+    }
+
+    /// Reads and decrypts the full plaintext bytes of live own `extent` directly from its closed
+    /// sector-encrypted segment file (bypassing the host OS page cache via `Dir`).
+    pub fn read_own(&mut self, extent: ExtentId) -> Result<Vec<u8>, Error> {
+        let &(number, offset, len) = self
+            .own
+            .get(&extent)
+            .ok_or_else(|| anyhow!("ephemeral cell {} has no own extent {extent:?}", self.cell))?;
+        let mut buf = vec![0u8; usize::try_from(len).context("extent length exceeds usize")?];
+        if len == 0 {
+            return Ok(buf);
+        }
+        let raw = self.segment_raw(number)?;
+        raw.read_at(&mut buf, offset).with_context(|| {
+            format!("reading ephemeral extent {extent:?} from segment {number}")
+        })?;
+        Ok(buf)
+    }
+
+    fn segment_raw(&mut self, number: u64) -> Result<Arc<RawFile<D::File>>, Error> {
+        if let Some(raw) = self.raw_files.get(&number) {
+            return Ok(raw.clone());
+        }
+        if self.raw_files.len() >= OPEN_CACHE_CAP {
+            self.raw_files.clear();
+        }
+        let segment = SegmentId { cell: self.cell.id, number };
+        let path = segment_path(segment);
+        let keys = self.keys.of(self.cell.id);
+        let framed = Framed::open(
+            self.dir.open(&path, true)?,
+            &path,
+            &keys,
+            crate::framed::unpacked_for(self.dir.host()),
+        )?;
+        let extent_frame::Encryption::Sectors { key, salt } = framed.parts.frame.encryption else {
+            bail!("ephemeral segment {segment:?} is not sector-encrypted");
+        };
+        let dek = keys
+            .dek(key)
+            .ok_or_else(|| anyhow!("no key {key:?} for ephemeral segment {segment:?}"))?;
+        let encryption = Arc::new(RawEncryption::of(dek, key, salt));
+        let raw = Arc::new(RawFile::from_arc(framed.file.clone(), encryption));
+        self.raw_files.insert(number, raw.clone());
+        Ok(raw)
+    }
+}
+
+/// cladefs: flips an ephemeral cell directory `dir` into a bucket-backed cell directory after its
+/// bucket `Head` has been durably swapped to `last_commit` (board 14975).
+///
+/// Crash-safe ordering:
+/// 1. Acquire exclusive directory lock + claim (`dir.take()` + `dir.claim()`) so no concurrent
+///    writer or overlapping flip can mutate files (review 231 finding 1173).
+/// 2. Write `PROMOTING_MARKER` durably so no concurrent or restarted opener reads half-flipped state.
+/// 3. Remove ephemeral segment/log/extent files (keeping `local-checkpoint` intact until `store` flips).
+/// 4. Write `StartFile` to `last_commit`.
+/// 5. Atomically replace `store` (`ephemeral: false`, `token`, `capacity`).
+/// 6. Write `PROMOTED_MARKER` durably so lost-reply retries stay idempotent (review 231 finding 1176).
+/// 7. Remove `local-checkpoint`, `PROMOTE_PREPARED_MARKER`, and `PROMOTING_MARKER`.
+pub(crate) fn promote_dir<D: Dir>(
+    dir: D,
+    last_commit: Option<u64>,
+    token: Option<u64>,
+    capacity: Option<u64>,
+) -> Result<(), Error> {
+    dir.take().context("taking cell directory for promotion")?;
+    let dir = Arc::new(dir);
+    let _taken = TakenDir(dir.clone());
+    dir.claim().context("claiming cell directory for promotion")?;
+    let _claim = Claim(dir.clone());
+
+    dir.replace(PROMOTING_MARKER, b"1").context("writing promoting marker")?;
+    dir.sync_dir("").context("syncing promoting marker")?;
+
+    let file = dir.open(DESCRIPTION, false).context("opening cell description")?;
+    let mut text = vec![0; file.size()? as usize];
+    file.read_at(&mut text, 0).context("reading cell description")?;
+    let mut described = CellFile::parse(std::str::from_utf8(&text)?)?;
+    let cell_id = described.cell.id;
+
+    if described.ephemeral {
+        for kind in [OPEN_SEGMENTS, LOGS, SEGMENTS, EXTENTS] {
+            let sub = cell_dir(kind, cell_id);
+            let entries = match dir.list(&sub) {
+                Ok(entries) => entries,
+                Err(err) if not_found(&err) => continue,
+                Err(err) => return Err(err).with_context(|| format!("listing {sub}")),
+            };
+            let mut removed = false;
+            for name in entries {
+                let path = format!("{sub}/{name}");
+                match dir.remove(&path) {
+                    Err(err) if not_found(&err) => {}
+                    res => res.with_context(|| format!("removing {path}"))?,
+                }
+                removed = true;
+            }
+            if removed {
+                dir.sync_dir(&sub).with_context(|| format!("syncing {sub}"))?;
+            }
+        }
+        let (mut start, _) = StartFile::read(&*dir)?;
+        start.write(&*dir, last_commit)?;
+        described.ephemeral = false;
+        described.token = token;
+        if let Some(capacity) = capacity {
+            described.capacity = capacity;
+        }
+        described.forced = None;
+        described.forced_after = None;
+        described.writer_copies.clear();
+        dir.replace(DESCRIPTION, described.text().as_bytes())
+            .context("replacing cell description for promoted cell")?;
+        dir.sync_dir("").context("syncing promoted cell description")?;
+    }
+
+    dir.replace(PROMOTED_MARKER, b"1").context("writing promoted marker")?;
+    for marker in [LOCAL_CHECKPOINT, PROMOTE_PREPARED_MARKER, PROMOTING_MARKER] {
+        match dir.remove(marker) {
+            Err(err) if not_found(&err) => {}
+            res => res.with_context(|| format!("removing {marker}"))?,
+        }
+    }
+    dir.sync_dir("").context("syncing promoted cell directory")?;
+    Ok(())
 }
 
 /// Gives back the `len` bytes at `offset` of `file`, segment `segment`'s: logged, not failed, if
@@ -747,6 +1016,24 @@ impl<D: Dir> LocalCell<D> {
     /// cladefs: whether its cell is ephemeral (doc-25, TASK-698.2).
     pub fn is_ephemeral(&self) -> bool {
         self.ephemeral.is_some()
+    }
+
+    /// cladefs: returns all live sealed own extents `(ExtentId, len)` currently held by this
+    /// ephemeral cell, sorted by [`ExtentId`], for background pre-copy promotion into the bucket
+    /// (board 14975).
+    pub fn ephemeral_live_own(&self) -> Result<Vec<(ExtentId, u64)>, Error> {
+        ensure!(self.is_ephemeral(), "cell {} is no ephemeral cell's", self.cell);
+        let state = self.state()?;
+        let mut live: Vec<(ExtentId, u64)> = state
+            .extents
+            .own()
+            .filter_map(|(&extent, entry)| {
+                (extent.cell == self.cell.id && matches!(state.life(extent), Life::Held(_)))
+                    .then_some((extent, entry.len))
+            })
+            .collect();
+        live.sort_unstable_by_key(|(extent, _)| *extent);
+        Ok(live)
     }
 
     /// cladefs: of an ephemeral cell, covers the closed, framed segments whose commits are local,

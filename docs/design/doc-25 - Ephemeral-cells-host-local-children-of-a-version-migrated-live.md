@@ -32,8 +32,18 @@ bucket (CONTEXT.md, Cell), and its sync, syncfs and unmount wait for an upload (
    holding ephemeral cells as cells homed there (doc-23's cross-bucket fork), was rejected once
    promotion was ruled out (below). It would have framed, encrypted and checkpointed data that never
    leaves the host. It would also have spent a bucket number per host, and hosts come and go.
-3. *(decided)* **Never promoted.** No ephemeral cell becomes a bucket cell, and none is forked into
-   one.
+3. *(updated 2026-11-29, board 14975)* **Promotion to bucket (disk cells).** Originally ruled out
+   (never promoted), ephemeral disk cells (both forked and standalone; memory cells excluded for
+   now) may now be promoted into their home bucket via `PromoteEphemeralCell` (with optional
+   background pre-copy while running via `PrepareEphemeralPromotion` / `AbortEphemeralPromotion`).
+   Because ephemeral cells already allocate globally unique `CellId`s from their home bucket and
+   keep KMS-wrapped `EphemeralKeys`, promotion reuses the cell's `CellId` and keys with no storage
+   format bump: it creates the bucket `Head` (`Made::Clone(origin)` or `Made::Root`) and regular
+   clone reference (surviving a dropped parent version, Dekker-fenced against decommissioning),
+   re-packs live own extents from sector-encrypted/hole-punched local segments into framed bucket
+   segments under a single multi-segment commit (`Contents::continued`), atomically writes the
+   initial checkpoint (preserving `Spent`) and swaps `Head`, flips the local cell directory from
+   ephemeral to bucket-backed, and retires the ephemeral reference (`specs/promote`).
 4. *(decided)* **No versions; host-local in-place suspend/resume only.** An ephemeral cell is a
    leaf. It has no `MakeVersion` and no forks of it. A VM running on an ephemeral cell may still
    suspend and resume **in place on the same host** (`snapshot-extent-state` v3,

@@ -1,0 +1,280 @@
+----------------------------- MODULE Promote -----------------------------
+(***************************************************************************)
+(* Copyright 2026 The cladefs Authors. All rights reserved.                  *)
+(* Use of this source code is governed by a BSD-style license that can be *)
+(* found in the LICENSE file.                                              *)
+(*                                                                         *)
+(* Promoting an ephemeral disk cell into its home bucket (board 14975):    *)
+(* an ephemeral fork of a bucket version (which may already have been      *)
+(* dropped from the parent's head) transitions to a bucket-backed cell     *)
+(* with a regular clone reference while surviving collector passes, host   *)
+(* crashes, disk losses, and concurrent decommissioning.                   *)
+(*                                                                         *)
+(* Rules (each with a mutation in specs/promote/mutations/ that fails):    *)
+(* - cloneRefBeforeRetireEphemeral: write the clone reference before       *)
+(*   retiring the ephemeral reference (NoCloneRefBeforeRetireEphemeral).   *)
+(* - decommBarrier: re-check the incarnation tombstone after writing the   *)
+(*   clone reference (NoDecommBarrier).                                    *)
+(* - uploadBeforeFlip: swap the bucket head with all local commits before  *)
+(*   flipping the local cell directory to bucket-backed                    *)
+(*   (NoUploadBeforeFlip).                                                 *)
+(* - markerBeforeUpload: durably write PROMOTING_MARKER (blocking new      *)
+(*   guest opens/commits) before swapping the bucket head, so a crash      *)
+(*   between bucket swap and local flip cannot lose post-crash commits     *)
+(*   when retry sees AlreadyUploaded (NoMarkerBeforeUpload).               *)
+(* - retireOnlyAfterFlip: daemon startup retires the ephemeral reference   *)
+(*   only once the local cell directory is no longer ephemeral             *)
+(*   (NoRetireOnlyAfterFlip).                                              *)
+(***************************************************************************)
+EXTENDS Naturals, FiniteSets, TLC
+
+CONSTANTS
+    MaxCommits,     \* maximum commits before promotion
+    MaxCrashes,     \* maximum daemon crashes
+    MaxLosses,      \* maximum disk losses
+    MaxPasses,      \* maximum collector passes
+    Rules           \* rules enabled (all, except in mutations)
+
+AllRules == {"cloneRefBeforeRetireEphemeral", "decommBarrier",
+             "uploadBeforeFlip", "markerBeforeUpload", "retireOnlyAfterFlip"}
+
+ASSUME Rules \subseteq AllRules
+
+LocalStates == {"ephemeral", "head_created", "ref_written", "committing", "uploaded", "bucket", "lost"}
+HeadStates  == {"none", "ready", "uploaded", "deleted"}
+
+VARIABLES
+    named,      \* parent head still names the forked version
+    data,       \* parent version's data is whole in the bucket
+    eref,       \* ephemeral reference exists in the parent's bucket (for current inc)
+    eref_inc,   \* incarnation named by the ephemeral reference (0 if none)
+    cref,       \* regular clone reference exists in the bucket
+    decomm,     \* set of decommissioned incarnations
+    inc,        \* host's current incarnation (starts at 1)
+    phase,      \* host daemon: "serving", "down", "starting"
+    lst,        \* local state of the cell on host
+    llog,       \* commits committed locally on the ephemeral cell
+    told,       \* commits told Local to the guest
+    head,       \* bucket Head state of the promoted cell
+    hlog,       \* commits acknowledged in the bucket Head
+    gphase,     \* collector pass over parent: "idle", "read", "listed"
+    gnamed,     \* parent head named version when pass read it
+    grefs,      \* any reference (ephemeral or clone) existed when pass listed
+    passes, crashes, losses
+
+vars == <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+          head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+On(r) == r \in Rules
+
+TypeOK ==
+    /\ named \in BOOLEAN /\ data \in BOOLEAN
+    /\ eref \in BOOLEAN /\ cref \in BOOLEAN
+    /\ phase \in {"serving", "down", "starting"}
+    /\ lst \in LocalStates
+    /\ head \in HeadStates
+    /\ gphase \in {"idle", "read", "listed"}
+
+Init ==
+    \* Start right after an ephemeral fork succeeded on host incarnation 1.
+    /\ named = TRUE /\ data = TRUE
+    /\ eref = TRUE /\ eref_inc = 1
+    /\ cref = FALSE
+    /\ decomm = {}
+    /\ inc = 1
+    /\ phase = "serving"
+    /\ lst = "ephemeral"
+    /\ llog = 0 /\ told = 0
+    /\ head = "none" /\ hlog = 0
+    /\ gphase = "idle" /\ gnamed = TRUE /\ grefs = FALSE
+    /\ passes = 0 /\ crashes = 0 /\ losses = 0
+
+\* ---- Parent version drop and GC ----
+
+Drop ==
+    /\ named
+    /\ named' = FALSE
+    /\ UNCHANGED <<data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+GcRead ==
+    /\ gphase = "idle" /\ passes < MaxPasses /\ data
+    /\ gphase' = "read" /\ gnamed' = named /\ passes' = passes + 1
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, hlog, grefs, crashes, losses>>
+
+GcList ==
+    /\ gphase = "read"
+    /\ gphase' = "listed"
+    /\ grefs' = (eref \/ cref)
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, hlog, gnamed, passes, crashes, losses>>
+
+GcDelete ==
+    /\ gphase = "listed"
+    /\ data' = (data /\ (gnamed \/ grefs))
+    /\ gphase' = "idle"
+    /\ UNCHANGED <<named, eref, eref_inc, cref, decomm, inc, phase, lst, llog, told,
+                   head, hlog, gnamed, grefs, passes, crashes, losses>>
+
+\* ---- Guest commits while ephemeral ----
+
+Commit ==
+    /\ phase = "serving" /\ lst = "ephemeral" /\ llog < MaxCommits
+    /\ llog' = llog + 1
+    /\ told' = told + 1
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, lst,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* ---- Promotion steps ----
+
+\* Step 1: check not decommissioned, create Head (end == 0).
+PromoteHead ==
+    /\ phase = "serving" /\ lst \in {"ephemeral", "committing"}
+    /\ inc \notin decomm
+    /\ head \in {"none", "ready"}
+    /\ head' = "ready"
+    /\ lst' = "head_created"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
+                   hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Step 2: write regular clone ref, then Dekker re-check of decommissioned tombstone.
+PromoteRef ==
+    /\ phase = "serving" /\ lst = "head_created"
+    /\ cref' = TRUE
+    /\ IF On("decommBarrier") /\ inc \in decomm
+       THEN \* Detected concurrent decommission: abort and roll back.
+            /\ head' = "deleted"
+            /\ lst' = "lost"
+       ELSE
+            /\ head' = head
+            /\ lst' = "ref_written"
+    /\ UNCHANGED <<named, data, eref, eref_inc, decomm, inc, phase, llog, told,
+                   hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Step 2b: durably mark PROMOTING_MARKER on disk before swapping Head so no VM can reopen.
+PromoteMark ==
+    /\ phase = "serving" /\ lst = "ref_written"
+    /\ lst' = "committing"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Step 3: upload live extents & checkpoint and swap Head atomically.
+PromoteUpload ==
+    /\ phase = "serving"
+    /\ IF On("markerBeforeUpload")
+       THEN lst = "committing"
+       ELSE lst \in {"ref_written", "committing"}
+    /\ head' = "uploaded"
+    /\ hlog' = llog
+    /\ lst' = "uploaded"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
+                   gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Step 4: flip local cell directory from ephemeral to bucket-backed (or finish after a crash
+\* where the bucket Head is already uploaded, i.e., `Promoted::AlreadyUploaded`).
+PromoteFlip ==
+    /\ phase = "serving"
+    /\ IF On("uploadBeforeFlip")
+       THEN lst = "uploaded" \/ (lst \in {"ephemeral", "committing"} /\ head = "uploaded")
+       ELSE lst \in {"ref_written", "committing", "uploaded"} \/ (lst \in {"ephemeral", "committing"} /\ head = "uploaded")
+    /\ lst' = "bucket"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, phase, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Step 5: retire ephemeral reference once local directory is bucket-backed.
+PromoteRetireEphemeral ==
+    /\ phase = "serving" /\ eref
+    /\ IF On("cloneRefBeforeRetireEphemeral")
+       THEN lst = "bucket"
+       ELSE lst \in {"ephemeral", "head_created", "bucket"}
+    /\ eref' = FALSE /\ eref_inc' = 0
+    /\ UNCHANGED <<named, data, cref, decomm, inc, phase, lst, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* ---- Crashes, restarts, disk loss, and decommission ----
+
+Crash ==
+    /\ phase = "serving" /\ crashes < MaxCrashes
+    /\ crashes' = crashes + 1
+    /\ phase' = "down"
+    \* Durable markers survive crashes: PROMOTING_MARKER ("committing") and flipped "bucket" stay;
+    \* if markerBeforeUpload was enabled, "uploaded" already wrote PROMOTING_MARKER so it recovers
+    \* as "committing" (blocking new guest commits); if disabled, it falls back to "ephemeral".
+    /\ lst' = IF lst \in {"bucket", "lost", "committing"} THEN lst
+              ELSE IF lst = "uploaded" /\ On("markerBeforeUpload") THEN "committing"
+              ELSE "ephemeral"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, losses>>
+
+Start ==
+    /\ phase = "down"
+    \* Startup refuses to serve if its own incarnation was decommissioned while holding ephemeral cells.
+    /\ ~(inc \in decomm /\ lst \in {"ephemeral", "committing"})
+    /\ phase' = "starting"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, inc, lst, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+Retire ==
+    /\ phase = "starting"
+    /\ IF eref /\ eref_inc = inc /\ (~On("retireOnlyAfterFlip") \/ lst \in {"bucket", "lost"})
+       THEN eref' = FALSE /\ eref_inc' = 0
+       ELSE eref' = eref /\ eref_inc' = eref_inc
+    /\ phase' = "serving"
+    /\ UNCHANGED <<named, data, cref, decomm, inc, lst, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+\* Disk lost: host loses local files and returns in a new incarnation.
+LoseDisk ==
+    /\ losses < MaxLosses
+    /\ losses' = losses + 1
+    /\ inc' = inc + 1
+    /\ phase' = "down"
+    /\ lst' = "lost"
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, decomm, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes>>
+
+\* Decommission an incarnation (writes tombstone, then retires its ephemeral ref).
+\* In the real system, an operator may even mistakenly decommission a live host; the host must
+\* detect the tombstone via decommBarrier before completing promotion.
+DecommissionWriteTombstone ==
+    /\ \E k \in 1..inc :
+        /\ k \notin decomm
+        /\ (k < inc \/ lst = "head_created") \* allow racing with in-flight promotion too
+        /\ decomm' = decomm \cup {k}
+    /\ UNCHANGED <<named, data, eref, eref_inc, cref, inc, phase, lst, llog, told,
+                   head, hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+DecommissionRetireRef ==
+    /\ eref /\ eref_inc \in decomm
+    /\ eref' = FALSE /\ eref_inc' = 0
+    \* Decommission also ends any unpromoted prepared head (`head = "ready"`, i.e. end == 0 and
+    \* token == u64::MAX) so GC reaps its staged segments and regular clone ref (review 231 #1175).
+    /\ head' = IF head = "ready" THEN "deleted" ELSE head
+    /\ cref' = IF head = "ready" THEN FALSE ELSE cref
+    /\ UNCHANGED <<named, data, decomm, inc, phase, lst, llog, told,
+                   hlog, gphase, gnamed, grefs, passes, crashes, losses>>
+
+Next ==
+    \/ Drop \/ GcRead \/ GcList \/ GcDelete
+    \/ Commit
+    \/ PromoteHead \/ PromoteRef \/ PromoteMark \/ PromoteUpload \/ PromoteFlip \/ PromoteRetireEphemeral
+    \/ Crash \/ Start \/ Retire \/ LoseDisk
+    \/ DecommissionWriteTombstone \/ DecommissionRetireRef
+
+Spec == Init /\ [][Next]_vars
+
+\* ---- Invariants ----
+
+\* Any live non-decommissioned ephemeral cell or promoted bucket cell always has parent data whole.
+NothingNeededGone ==
+    /\ (lst \in {"ephemeral", "ref_written", "committing", "uploaded"} /\ inc \notin decomm) => data
+    /\ (lst = "bucket" \/ head = "uploaded") => data
+
+\* Once flipped to bucket-backed, the bucket head holds every commit told Local to the guest.
+PromotedLosesNothing ==
+    (lst = "bucket") => (head = "uploaded" /\ hlog >= told)
+
+\* Reachability check (violated in ReachesPromotedAfterDrop mutation).
+NoPromotedAfterDrop == ~(lst = "bucket" /\ ~named /\ ~eref /\ data)
+=============================================================================

@@ -870,9 +870,11 @@ fn peers_and_migrations_through_the_daemon() {
         listener.local_addr().unwrap().to_string()
     };
     let cache = dir.path().join("cache");
+    let ephemeral_dir = dir.path().join("ephemeral");
     let env = [
         ("CLADEFSD_PEER_ADDRESS", address.as_str()),
         ("CLADEFSD_PART_CACHE", cache.to_str().unwrap()),
+        ("CLADEFSD_EPHEMERAL", ephemeral_dir.to_str().unwrap()),
     ];
     let cladefsctl = Cladefsctl::through_daemon(dir.path(), &env);
     let run = |args: &[&str]| {
@@ -898,6 +900,32 @@ fn peers_and_migrations_through_the_daemon() {
     // Peer migration RPCs serve ephemeral cells only (board 14467): bucket-backed cells are
     // refused with ENOTSUP.
     assert!(refused.contains("ENOTSUP"), "{refused}");
+
+    // board 14975: ephemeral promotion commands refuse bucket-backed cells and promote a real
+    // ephemeral fork into the bucket.
+    let refused = run(&["prepare-promote-ephemeral", &cell]).unwrap_err();
+    assert!(
+        refused.contains(&format!("preparing promotion of ephemeral cell {cell}")),
+        "{refused}"
+    );
+    assert!(refused.contains("ENOTSUP"), "{refused}");
+    let refused = run(&["promote-ephemeral", &cell]).unwrap_err();
+    assert!(refused.contains(&format!("promoting ephemeral cell {cell} into bucket")), "{refused}");
+    assert!(refused.contains("ENOTSUP"), "{refused}");
+    let refused = run(&["abort-promote-ephemeral", &cell]).unwrap_err();
+    assert!(refused.contains(&format!("aborting promotion of ephemeral cell {cell}")), "{refused}");
+    assert!(refused.contains("ENOENT"), "{refused}");
+
+    let version = run(&["version", &cell]).unwrap().trim().to_owned();
+    let ephemeral =
+        run(&["fork-version", "--ephemeral", &cell, &version]).unwrap().trim().to_owned();
+    let prepared = run(&["prepare-promote-ephemeral", &ephemeral]).unwrap().trim().to_owned();
+    assert_eq!(prepared, ephemeral);
+    assert_eq!(run(&["abort-promote-ephemeral", &ephemeral]), Ok(String::new()));
+    let promoted = run(&["promote-ephemeral", &ephemeral]).unwrap();
+    assert!(promoted.starts_with(&format!("{ephemeral} segments=")), "{promoted}");
+    let version_after = run(&["version", &ephemeral]).unwrap().trim().to_owned();
+    assert!(!version_after.is_empty());
 }
 
 /// board 8585: `--timeout`, or CLADEFSCTL_TIMEOUT, bounds a call the daemon holds, here a GetStats
@@ -1026,6 +1054,9 @@ fn calls_of_the_daemon_need_it() {
         &["hand-over-ephemeral", "0/1"],
         &["wait-ephemeral-hand-over", "0/1"],
         &["abort-ephemeral-migration", "0/1"],
+        &["prepare-promote-ephemeral", "0/1"],
+        &["promote-ephemeral", "0/1"],
+        &["abort-promote-ephemeral", "0/1"],
         &["memory-limit", "none"],
         &["memory-weight", "a", "1"],
         &["in-flight", "default"],

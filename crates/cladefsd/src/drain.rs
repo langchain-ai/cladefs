@@ -130,6 +130,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.connections_work.done().await;
             daemon.embedded_work.done().await;
             daemon.calls_work.done().await;
+            crate::promote::stop_all(daemon).await;
             let mount = crate::mount::close_on(daemon).await;
             if let Err(err) = &mount {
                 log::error!("cladefsd: draining: {err:#}");

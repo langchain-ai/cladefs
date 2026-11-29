@@ -216,8 +216,9 @@ pub use cached::{CachedDir, CachedFile};
 #[cfg(any(test, feature = "unkept"))]
 pub use cell::UNKEPT_DEK;
 pub use cell::{
-    BucketData, DirHold, EphemeralOpening, Info, LastSequence, LocalCell, LocalCheckpoint, NoSpace,
-    NotQuiescent, Opening, Options, Parent, PartlyRelocated, Recovering, Relocated, Relocating,
+    BucketData, DirHold, EphemeralDelta, EphemeralOpening, Info, LastSequence, LocalCell,
+    LocalCheckpoint, NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER,
+    PROMOTED_MARKER, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating,
     SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write,
 };
 #[cfg(not(madsim))]
@@ -238,8 +239,9 @@ pub use framing::{
 pub use host::{
     Host, create_host_at_version_on, create_host_ephemeral_on, create_host_on, create_host_with_on,
     delete_host_on, deleting_host, host_bucket, host_cell, host_ephemeral, host_kind,
-    host_local_checkpoint_on, host_token, host_version, left_unmade_on, made_host_on, place,
-    place_host_on, remove_cell_dir_on, unmade_host_on,
+    host_local_checkpoint_on, host_token, host_version, left_unmade_on, made_host_on,
+    mark_promote_prepared_on, mark_promoting_on, place, place_host_on, promote_host_dir_on,
+    remove_cell_dir_on, unmade_host_on,
 };
 #[cfg(not(madsim))]
 pub use host::{

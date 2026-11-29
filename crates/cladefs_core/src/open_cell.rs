@@ -1899,6 +1899,27 @@ impl OpenCell {
         Self::create_at_version(path, (url, kind), self.local.description(), id)
     }
 
+    /// cladefs: returns all live sealed own extents `(ExtentId, len)` of an open ephemeral cell,
+    /// for background pre-copy promotion into the bucket (board 14975).
+    pub fn ephemeral_live_own(&self) -> Result<Vec<(ExtentId, u64)>, Error> {
+        self.halt.check()?;
+        self.local.ephemeral_live_own().map_err(Error::new)
+    }
+
+    /// cladefs: reads a live sealed own extent from an open ephemeral cell into `buf` for
+    /// background pre-copy promotion (board 14975). Returns `ENOENT` if the extent was freed
+    /// concurrently.
+    pub fn read_ephemeral_own(&self, extent: ExtentId, buf: &mut [u8]) -> Result<(), Error> {
+        self.halt.check()?;
+        self.local.read(extent, 0, buf).map_err(|err| {
+            if err.is::<NoExtent>() {
+                Error::new(err.context(Errno::ENOENT))
+            } else {
+                Error::new(err)
+            }
+        })
+    }
+
     /// cladefs: makes a cell directory at `path` on `host`, of the version `id` of `description`,
     /// running `extra` before removing the `unmade` marker so a failure in `extra` (such as copying
     /// attached bases or public markers, board 5388) discards the directory rather than leaving it

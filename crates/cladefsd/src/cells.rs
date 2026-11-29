@@ -1471,12 +1471,19 @@ async fn delete_alone(
     let _held = hold_alone(daemon, &path).await?;
     let key = cell_dir_key(&path);
     // Refuse deleting a cell with an active outgoing migration (preparing, moving, or handing
-    // over) and prevent any new MigrateCell from starting until removal completes (board 5376).
+    // over) or active promotion and prevent any new migration/promotion until removal completes
+    // (board 5376, board 14975).
     let _deleting = crate::migration::guard_delete(daemon, &key)?;
-    // Refuse deleting a cell given up to a live migration so a bucket cell is never deleted mid
-    // hand-over (board 11530).
+    let _deleting_promote = crate::promote::guard_delete(daemon, &key)?;
+    // Refuse deleting a cell given up to a live migration or mid-promotion so a bucket cell is
+    // never deleted mid hand-over (board 11530, board 14975).
     let check = path.clone();
-    if blocking(move || exists(&check.join(crate::migration::MARKER))).await? {
+    if blocking(move || {
+        Ok(exists(&check.join(crate::migration::MARKER))?
+            || exists(&check.join(local_cell::PROMOTING_MARKER))?)
+    })
+    .await?
+    {
         return Err(Errno::EBUSY);
     }
     let deleted = OpenCell::delete_on(&daemon.host, &path, bucket.as_deref()).await;

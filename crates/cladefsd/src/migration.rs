@@ -558,12 +558,17 @@ pub(super) async fn migrate_on(
 ) -> Result<u64, Status> {
     let to = String::new();
     let path = crate::cells::cell_dir_key(&path);
+    if daemon.promotions.is_busy(&path) {
+        return Err(control_errno(Errno::EBUSY));
+    }
     let reserved = Reserved::new(daemon, &path).map_err(control_errno)?;
     let read = path.clone();
     let local = Arc::clone(daemon.host.local());
     let (cell, parent) = crate::cells::blocking(move || {
-        // Given up to a migration already: that one's to hand over first.
-        if crate::cells::exists(&read.join(MARKER))? {
+        // Given up to a migration or mid-promotion already: refuse concurrently.
+        if crate::cells::exists(&read.join(MARKER))?
+            || crate::cells::exists(&read.join(local_cell::PROMOTING_MARKER))?
+        {
             return Err(Errno::EBUSY);
         }
         if local_cell::unmade_host_on(&local, &read)

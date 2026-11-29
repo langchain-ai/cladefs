@@ -37,6 +37,9 @@
 //! cladefsctl hand-over-ephemeral TENANT/CELL
 //! cladefsctl wait-ephemeral-hand-over [--migration ID] TENANT/CELL
 //! cladefsctl abort-ephemeral-migration TENANT/CELL
+//! cladefsctl prepare-promote-ephemeral [--token TOKEN] TENANT/CELL
+//! cladefsctl promote-ephemeral [--token TOKEN] TENANT/CELL
+//! cladefsctl abort-promote-ephemeral TENANT/CELL
 //! cladefsctl memory-limit [--tenant TENANT] BYTES|none
 //! cladefsctl memory-weight TENANT WEIGHT
 //! cladefsctl in-flight [--tenant TENANT] BYTES|default
@@ -514,6 +517,9 @@ mod cli {
          cladefsctl hand-over-ephemeral TENANT/CELL | \
          cladefsctl wait-ephemeral-hand-over [--migration ID] TENANT/CELL | \
          cladefsctl abort-ephemeral-migration TENANT/CELL | \
+         cladefsctl prepare-promote-ephemeral [--token TOKEN] TENANT/CELL | \
+         cladefsctl promote-ephemeral [--token TOKEN] TENANT/CELL | \
+         cladefsctl abort-promote-ephemeral TENANT/CELL | \
          cladefsctl memory-limit [--tenant TENANT] BYTES|none | \
          cladefsctl memory-weight TENANT WEIGHT | \
          cladefsctl in-flight [--tenant TENANT] BYTES|default | \
@@ -691,6 +697,22 @@ mod cli {
         },
         /// cladefs: a cell's migration ended (board 8577).
         AbortMigration {
+            cell: cladefs::CellId,
+        },
+        /// cladefs: begins background pre-copy promotion of an ephemeral disk cell into its home
+        /// bucket (board 14975).
+        PreparePromote {
+            cell: cladefs::CellId,
+            token: u64,
+        },
+        /// cladefs: promotes a quiesced ephemeral disk cell into its home bucket (board 14975).
+        Promote {
+            cell: cladefs::CellId,
+            token: u64,
+        },
+        /// cladefs: cancels an in-progress pre-copy promotion of an ephemeral disk cell
+        /// (board 14975).
+        AbortPromote {
             cell: cladefs::CellId,
         },
         /// cladefs: a tenant's memory limited, or every tenant's without one, or lifted without
@@ -1101,6 +1123,17 @@ mod cli {
                 ["abort-ephemeral-migration", cell] => {
                     Self::AbortMigration { cell: parse_cell(cell)? }
                 }
+                ["prepare-promote-ephemeral", cell] => {
+                    Self::PreparePromote { cell: parse_cell(cell)?, token: 0 }
+                }
+                ["prepare-promote-ephemeral", "--token", token, cell] => {
+                    Self::PreparePromote { cell: parse_cell(cell)?, token: number("TOKEN", token)? }
+                }
+                ["promote-ephemeral", cell] => Self::Promote { cell: parse_cell(cell)?, token: 0 },
+                ["promote-ephemeral", "--token", token, cell] => {
+                    Self::Promote { cell: parse_cell(cell)?, token: number("TOKEN", token)? }
+                }
+                ["abort-promote-ephemeral", cell] => Self::AbortPromote { cell: parse_cell(cell)? },
                 ["memory-limit", ref rest @ ..] => {
                     let (tenant, bytes) = of_tenant(rest)?;
                     Self::MemoryLimit { tenant, bytes: bytes_or(bytes, "none")? }
@@ -1507,6 +1540,44 @@ mod cli {
                         request
                     );
                 }
+                Self::PreparePromote { cell, token } => {
+                    let request = PrepareEphemeralPromotionRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        token,
+                    };
+                    let prepared = call!(
+                        format!("preparing promotion of ephemeral cell {cell}"),
+                        prepare_ephemeral_promotion,
+                        request
+                    );
+                    println!("{}", cladefs::CellId { tenant: prepared.tenant, id: prepared.cell });
+                }
+                Self::Promote { cell, token } => {
+                    let request =
+                        PromoteEphemeralCellRequest { tenant: cell.tenant, cell: cell.id, token };
+                    let promoted = call!(
+                        format!("promoting ephemeral cell {cell} into bucket"),
+                        promote_ephemeral_cell,
+                        request
+                    );
+                    println!(
+                        "{} segments={} extents={} bytes={}",
+                        cladefs::CellId { tenant: promoted.tenant, id: promoted.cell },
+                        promoted.segments_uploaded,
+                        promoted.extents_uploaded,
+                        promoted.bytes_uploaded
+                    );
+                }
+                Self::AbortPromote { cell } => {
+                    let request =
+                        AbortEphemeralPromotionRequest { tenant: cell.tenant, cell: cell.id };
+                    call!(
+                        format!("aborting promotion of ephemeral cell {cell}"),
+                        abort_ephemeral_promotion,
+                        request
+                    );
+                }
                 Self::MemoryLimit { tenant, bytes } => {
                     call!(
                         format!("limiting the memory of {}", whom(tenant, "every tenant")),
@@ -1780,6 +1851,9 @@ mod cli {
                 | Self::HandOver { .. }
                 | Self::WaitHandOver { .. }
                 | Self::AbortMigration { .. } => "migrations are",
+                Self::PreparePromote { .. } | Self::Promote { .. } | Self::AbortPromote { .. } => {
+                    "ephemeral promotions are"
+                }
                 Self::MemoryLimit { .. }
                 | Self::MemoryWeight { .. }
                 | Self::InFlight { .. }

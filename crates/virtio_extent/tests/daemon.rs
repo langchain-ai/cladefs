@@ -1436,3 +1436,116 @@ fn migration_snapshot_and_release_reopen_cell() {
     drop(device);
     assert_eq!(lost_count.load(Ordering::Relaxed), 0);
 }
+
+/// Board 14975: paused-VM ephemeral-to-bucket promotion via `PrepareEphemeralPromotion` (while
+/// live), `Device::release_cell`, `PromoteEphemeralCell`, and `Device::reopen_cell`. After reopen,
+/// previously mapped DAX pages stay intact, epoch-0 writes continue cleanly, and taking a
+/// versioned snapshot now emits a real bucket `CellSnapshot::Version` instead of `LocalEphemeral`.
+#[test]
+fn ephemeral_device_precopy_release_promote_and_reopen_as_bucket_cell() {
+    let dir = daemon();
+    let lost_count = Arc::new(AtomicUsize::new(0));
+    let lost_counter = lost_count.clone();
+    let lost: virtio_extent::OnLost = Arc::new(move || {
+        lost_counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let store = dir.0.join("ephemeral-promote");
+    let opening = cladefs::Opening::here().unwrap();
+    let created = futures::executor::block_on(cladefs::OpenCell::create_ephemeral_with(
+        &store,
+        4 << 20,
+        0,
+        opening,
+    ))
+    .unwrap();
+    let cell_id = created.cell();
+    futures::executor::block_on(created.close());
+
+    let vm = Arc::new(FakeVm::default());
+    let cfg = Config {
+        capacity: 4 << 20,
+        dax_window_size: Some(4 << 20),
+        ..config(&dir, "ephemeral-promote")
+    };
+    let mut device = Device::new(cfg, 1, vm.clone(), lost).unwrap();
+    device.activate(device.features(), Arc::new(Counted::default())).unwrap();
+
+    let id = |seq: u64| ExtentIdLe { cell: cell_id.id.to_le(), sequence: seq.to_le() };
+    let write_commit = |seq: u64, byte: u8| {
+        bytes(
+            VIRTIO_EXTENT_T_WRITE,
+            VIRTIO_EXTENT_WRITE_COMMIT,
+            Some(IoArgs { id: id(seq), offset: 0, len: (BLOCK as u32).to_le(), root_len: 0 }),
+            &[byte; BLOCK],
+        )
+    };
+    let map_at = |seq: u64, slot: u64| {
+        bytes(
+            VIRTIO_EXTENT_T_MAP,
+            0,
+            Some(MapArgs {
+                id: id(seq),
+                offset: 0,
+                len: (BLOCK as u64).to_le(),
+                window_offset: (slot * BLOCK as u64).to_le(),
+            }),
+            &[],
+        )
+    };
+
+    // Write extent 1 and map it into slot 0 of the DAX window while ephemeral.
+    assert_eq!(serve_with(&device, &write_commit(1, 0x2a), RESPONSE).1, 0);
+    assert_eq!(serve_with(&device, &map_at(1, 0), RESPONSE).1, 0);
+
+    // Start background pre-copy promotion while the VM device is live.
+    let d = cladefs::cladefsd::Daemon::process();
+    assert_eq!(
+        d.block_on(cladefs::cladefsd::promote::prepare_on(d, store.clone(), 0)).unwrap(),
+        cell_id
+    );
+    std::thread::sleep(std::time::Duration::from_millis(120));
+
+    // Write delta extent 2 while live, map into slot 1, freeze, and release the cell on the paused VM.
+    assert_eq!(serve_with(&device, &write_commit(2, 0x5c), RESPONSE).1, 0);
+    assert_eq!(serve_with(&device, &map_at(2, 1), RESPONSE).1, 0);
+    let freeze = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, VIRTIO_EXTENT_FREEZE_FROZEN, None, &[]);
+    assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
+    device.release_cell(|| {}).unwrap();
+    assert!(device.is_cell_released());
+    assert_eq!(lost_count.load(Ordering::Relaxed), 0);
+
+    // Promote the quiesced ephemeral disk cell into the bucket and reopen on the same paused VM.
+    let res = d.block_on(cladefs::cladefsd::promote::promote_on(d, store.clone(), 0)).unwrap();
+    assert_eq!(res.cell, cell_id);
+    device.reopen_cell().unwrap();
+    assert!(!device.is_cell_released());
+    assert_eq!(lost_count.load(Ordering::Relaxed), 0);
+
+    // Both mapped DAX pages still read identically after reopen as a bucket-backed cell.
+    let read_slot = |slot: usize| -> u8 {
+        let base = vm.host.load(Ordering::Relaxed) as *mut u8;
+        // SAFETY: Within the device's mapped DAX window.
+        unsafe { base.add(slot * BLOCK).read_volatile() }
+    };
+    assert_eq!((read_slot(0), read_slot(1)), (0x2a, 0x5c));
+
+    // Thaw, write another extent using epoch-0 sequence 3 (simulating a resident guest Fxfs),
+    // freeze again, and take a versioned snapshot — must now be a bucket Version, not LocalEphemeral.
+    let thaw = bytes::<Info>(VIRTIO_EXTENT_T_FREEZE, 0, None, &[]);
+    assert_eq!(serve_with(&device, &thaw, RESPONSE).1, 0);
+    assert_eq!(serve_with(&device, &write_commit(3, 0x7e), RESPONSE).1, 0);
+    assert_eq!(serve_with(&device, &map_at(3, 2), RESPONSE).1, 0);
+    assert_eq!(read_slot(2), 0x7e);
+    assert_eq!(serve_with(&device, &freeze, RESPONSE).1, 0);
+    device.take_snapshot(|| {}).unwrap();
+    let state = device.state();
+    match state.target {
+        cladefs::CellSnapshot::Version(v) => {
+            assert_eq!((v.tenant, v.cell), (cell_id.tenant, cell_id.id));
+            assert_ne!(v.version, 0, "promoted cell snapshot must cut a real bucket version");
+        }
+        other => panic!("expected bucket Version snapshot after promotion, got {other:?}"),
+    }
+    drop(device);
+    assert_eq!(lost_count.load(Ordering::Relaxed), 0);
+}

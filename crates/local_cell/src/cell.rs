@@ -50,7 +50,10 @@ use std::time::{Duration, Instant};
 use storage_device::{ExtentId, OtherCell, SealedExtent};
 
 pub(crate) mod ephemeral;
-pub use ephemeral::{EphemeralOpening, LocalCheckpoint, Parent};
+pub use ephemeral::{
+    EphemeralDelta, EphemeralOpening, LocalCheckpoint, PROMOTE_PREPARED_MARKER, PROMOTED_MARKER,
+    PROMOTING_MARKER, Parent,
+};
 
 /// The error of a write the cell has no room for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]

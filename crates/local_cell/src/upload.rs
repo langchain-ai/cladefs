@@ -685,6 +685,71 @@ pub async fn open_ephemeral<D: Dir>(
     Ok((Arc::new(open_cell), holding, forked))
 }
 
+/// cladefs: decodes the wrapped encryption keys (`owner`, `kek`, `deks`, `inherited`) stored in an
+/// ephemeral cell's [`crate::LocalCheckpoint`] for promotion into its home bucket (board 14975).
+pub fn ephemeral_promote_keys(
+    checkpoint: &crate::LocalCheckpoint,
+) -> Result<lifecycle::PromoteKeys, Failure> {
+    let EphemeralKeys { owner, kek, deks, inherited } =
+        crate::layout::read_versioned(checkpoint.keys())
+            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
+    Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
+}
+
+/// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into
+/// a [`Ring`] (using a fresh non-zero taking so a shredded tenant fails immediately), without
+/// reading the parent version's state from the bucket (board 14975).
+pub async fn open_ephemeral_ring(
+    bucket: &RoutedBucket,
+    runtime: &Runtime,
+    cell: CellId,
+    origin: Option<Origin>,
+    promote_keys: &lifecycle::PromoteKeys,
+) -> Result<Arc<Ring>, Failure> {
+    let made = match origin {
+        Some(origin) => bucket_cell::record::Made::Clone(origin),
+        None => bucket_cell::record::Made::Root,
+    };
+    let mut head = Head::of(made, promote_keys.owner);
+    head.epoch = 1;
+    head.holder = bucket_cell::Bucket::random_u64(bucket);
+    head.keks.extend(promote_keys.kek.clone());
+    head.deks = promote_keys.deks.clone();
+    head.inherited = promote_keys.inherited.clone();
+    let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
+    Ok(keys::ring(bucket, &cell_keys, cell, &head, true).await?)
+}
+
+/// cladefs: takes a freshly-prepared promoted cell's `Head` in `bucket` at `token` (creating a
+/// [`Writer`] bounded by `runtime.uploads` and holding its ring in `runtime.keys.ring`) so live
+/// extents can be uploaded and acknowledged atomically (board 14975).
+pub async fn promote_take_writer(
+    bucket: Arc<RoutedBucket>,
+    runtime: &Runtime,
+    cell: CellId,
+    kind: bucket_cell::cell::Kind,
+) -> Result<(Writer<RoutedBucket>, RingHold), Failure> {
+    let holder = bucket_cell::Bucket::random_u64(&*bucket);
+    let read = head::read(&*bucket, cell).await?;
+    // cladefs: hold the `u64::MAX` pre-cutover sentinel token until `acknowledge_with_checkpoint`
+    // atomically publishes `end > 0` and sets the caller's real placement token (board 14975,
+    // review 231 finding 1171).
+    let taking = head::Taking {
+        holder,
+        token: u64::MAX,
+        kind: Some(kind),
+        for_promotion: true,
+        ..head::Taking::default()
+    };
+    let (held, cell_keys) = keys::taking(&*bucket, &runtime.keys.kms, cell, read, taking).await?;
+    let ring = keys::ring(&*bucket, &cell_keys, cell, &held.head, true).await?;
+    let ring_hold = runtime.keys.ring.hold(ring.clone());
+    let writer = Writer::holding(bucket, cell, held, None, ring)
+        .await?
+        .uploading_within(runtime.uploads.clone());
+    Ok((writer, ring_hold))
+}
+
 /// cladefs: a cell of a fork of a version, as its read evidence needs it (TASK-702.2): the
 /// version, by its origin, and the cell's keys, which hold the version's cell's DEKs, inherited.
 #[derive(Clone, Debug)]
@@ -2264,6 +2329,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             keys: None,
             fast_wal: self.options.fast_wal,
             fast_wal_allowed,
+            for_promotion: false,
         };
         let (held, cell_keys) = keys::taking(&**bucket, kms, cell, read, taking).await?;
         // cladefs: the host serves a cell of the tenant's: its pool of new cell KEKs, which forks

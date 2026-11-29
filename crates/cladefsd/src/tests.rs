@@ -8993,3 +8993,375 @@ fn embedded_cells_pages_are_of_their_tenants_arenas() {
         "{nine:?}"
     );
 }
+
+/// Board 14975: promoting a forked ephemeral disk cell (even after its parent version was dropped)
+/// and a standalone ephemeral disk cell into their home bucket preserves every live extent, root,
+/// parent frees, and spent sequences, retires the ephemeral reference and journal note, and lets
+/// the promoted cell take on another directory and cut bucket versions.
+#[cfg(not(madsim))]
+#[test]
+fn promote_ephemeral_fork_and_standalone_into_bucket() {
+    host();
+    let ps = page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let daemon = crate::Daemon::process();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+    let buckets = control(bucket.ephemeral_buckets()).unwrap();
+
+    // Create parent with 2 extents and cut a version.
+    let parent_path = dir.path().join("parent");
+    let parent = CellClient::connect(&socket, &parent_path, 1 << 24).unwrap();
+    let p_keep = ExtentId { cell: parent.cell(), sequence: 1 };
+    let p_free = ExtentId { cell: parent.cell(), sequence: 2 };
+    write(&parent, p_keep, 0, &pattern(10, ps)).unwrap();
+    write(&parent, p_free, 0, &pattern(11, ps)).unwrap();
+    parent.commit(Some(b"parent-root")).unwrap();
+    let version = parent.make_version().unwrap();
+    control(crate::cells::sync(daemon, parent_path.clone())).unwrap();
+
+    // Fork ephemeral child from that version, then drop the version on the parent.
+    let child_path = dir.path().join("child");
+    let child = control(crate::cells::fork_ephemeral_of_version(
+        daemon,
+        version_cell(version),
+        version.version,
+        child_path.clone(),
+        None,
+    ))
+    .unwrap();
+    assert!(local_cell::host_ephemeral(&child_path).unwrap());
+    drop(parent);
+    control(crate::cells::drop_versions(
+        daemon,
+        parent_path.clone(),
+        std::collections::BTreeSet::from([version.version]),
+    ))
+    .unwrap();
+
+    // Write own extents, free one own extent (creating a spent epoch-0 sequence) and one parent
+    // extent, commit, and close.
+    let client = CellClient::connect(&socket, &child_path, 1 << 24).unwrap();
+    assert!(client.is_ephemeral());
+    let own_keep = ExtentId { cell: child.id, sequence: 1 };
+    let own_spent = ExtentId { cell: child.id, sequence: 2 };
+    write(&client, own_keep, 0, &pattern(20, ps)).unwrap();
+    write(&client, own_spent, 0, &pattern(21, ps)).unwrap();
+    client.commit(Some(b"mid-root")).unwrap();
+    client.free(own_spent).unwrap();
+    client.free(p_free).unwrap();
+    client.commit(Some(b"final-root")).unwrap();
+    drop(client);
+
+    // Promote into the bucket.
+    let res = control(crate::promote::promote_on(daemon, child_path.clone(), 0)).unwrap();
+    assert_eq!(res.cell, child);
+    assert!(res.segments_uploaded >= 1);
+    assert_eq!(res.extents_uploaded, 1);
+    assert_eq!(res.bytes_uploaded, ps as u64);
+
+    // Local directory is now bucket-backed; ephemeral reference & journal entry are gone.
+    assert!(!local_cell::host_ephemeral(&child_path).unwrap());
+    assert!(!child_path.join("local-checkpoint").exists());
+    assert!(!child_path.join(local_cell::PROMOTING_MARKER).exists());
+    assert!(ephemeral.entry(child).unwrap().is_none());
+    let refs = control(bucket_cell::lifecycle::ephemeral_references(
+        &*bucket,
+        &buckets,
+        ephemeral.incarnation(),
+    ))
+    .unwrap();
+    assert!(refs.iter().all(|(_, c)| *c != child), "ephemeral ref not retired: {refs:?}");
+
+    // Reopen locally as a bucket-backed cell: reads match, spent epoch-0 sequence is still refused,
+    // and new bucket versions work.
+    let client = CellClient::connect(&socket, &child_path, 1 << 24).unwrap();
+    assert!(!client.is_ephemeral());
+    assert_eq!(client.root().unwrap(), b"final-root");
+    assert_eq!(read(&client, p_keep, 0, ps).unwrap(), pattern(10, ps));
+    assert_eq!(read(&client, own_keep, 0, ps).unwrap(), pattern(20, ps));
+    assert_eq!(read(&client, p_free, 0, ps), Err(Errno::ENOENT));
+    assert_eq!(read(&client, own_spent, 0, ps), Err(Errno::ENOENT));
+    assert_eq!(
+        write(&client, own_spent, 0, &pattern(99, ps)),
+        Err(Errno::EPERM),
+        "spent epoch-0 sequence must stay rejected after promotion"
+    );
+    let post = ExtentId { cell: child.id, sequence: client.info().unwrap().sequence_floor + 1 };
+    write(&client, post, 0, &pattern(22, ps)).unwrap();
+    client.commit(Some(b"post-promote")).unwrap();
+    let v_after = client.make_version().unwrap();
+    assert_ne!(v_after.version, 0);
+    drop(client);
+    control(crate::cells::sync(daemon, child_path.clone())).unwrap();
+
+    // Take the promoted cell into a fresh directory (simulating another host) and verify full state.
+    let taken_path = dir.path().join("taken");
+    let taken = control(cladefs_core::open_cell::Opening::here().unwrap().take(
+        &taken_path,
+        1 << 24,
+        child,
+        Some(10),
+    ))
+    .unwrap();
+    assert!(!taken.is_ephemeral());
+    control(taken.close());
+    let taken_client = CellClient::connect(&socket, &taken_path, 1 << 24).unwrap();
+    assert!(!taken_client.is_ephemeral());
+    assert_eq!(taken_client.root().unwrap(), b"post-promote");
+    assert_eq!(read(&taken_client, p_keep, 0, ps).unwrap(), pattern(10, ps));
+    assert_eq!(read(&taken_client, own_keep, 0, ps).unwrap(), pattern(20, ps));
+    assert_eq!(read(&taken_client, post, 0, ps).unwrap(), pattern(22, ps));
+    assert_eq!(read(&taken_client, p_free, 0, ps), Err(Errno::ENOENT));
+    drop(taken_client);
+
+    // Standalone (parentless) ephemeral Fxfs cell promotes cleanly as Made::Root.
+    let solo_path = dir.path().join("solo");
+    let solo_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &solo_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let solo = CellClient::connect(&socket, &solo_path, 1 << 24).unwrap();
+    assert!(solo.is_ephemeral());
+    let solo_ext = ExtentId { cell: solo_id.id, sequence: 1 };
+    write(&solo, solo_ext, 0, &pattern(30, ps)).unwrap();
+    solo.commit(Some(b"solo-root")).unwrap();
+    drop(solo);
+
+    let solo_res = control(crate::promote::promote_on(daemon, solo_path.clone(), 0)).unwrap();
+    assert_eq!(solo_res.cell, solo_id);
+    assert!(!local_cell::host_ephemeral(&solo_path).unwrap());
+    let solo = CellClient::connect(&socket, &solo_path, 1 << 24).unwrap();
+    assert!(!solo.is_ephemeral());
+    assert_eq!(solo.root().unwrap(), b"solo-root");
+    assert_eq!(read(&solo, solo_ext, 0, ps).unwrap(), pattern(30, ps));
+    drop(solo);
+}
+
+/// Board 14975: background pre-copy promotion while a VM has an ephemeral disk cell open uploads
+/// sealed extents ahead of cutover, handles pre-copied extents freed before cutover, blocks
+/// concurrent deletion while active, supports abort + re-promote, and cleans up unpromoted bucket
+/// heads when an aborted ephemeral cell is deleted.
+#[cfg(not(madsim))]
+#[test]
+fn promote_ephemeral_precopy_while_open_and_abort() {
+    host();
+    let ps = page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let daemon = crate::Daemon::process();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+
+    // Standalone ephemeral cell opened by a VM client.
+    let path = dir.path().join("precopy");
+    let cell = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let client = CellClient::connect(&socket, &path, 1 << 24).unwrap();
+    let ext_pre_keep = ExtentId { cell: cell.id, sequence: 1 };
+    let ext_pre_free = ExtentId { cell: cell.id, sequence: 2 };
+    write(&client, ext_pre_keep, 0, &pattern(41, ps)).unwrap();
+    write(&client, ext_pre_free, 0, &pattern(42, ps)).unwrap();
+    client.commit(Some(b"before-precopy")).unwrap();
+
+    // Start pre-copy while VM has the cell open.
+    assert_eq!(control(crate::promote::prepare_on(daemon, path.clone(), 0)).unwrap(), cell);
+    // Deterministically wait for the first pre-copy round to upload both initial extents
+    // (review 231 finding 1170).
+    let precopied = control(crate::promote::wait_precopied(daemon, &path, 2));
+    assert_eq!(precopied, 2);
+
+    // Review 231 #1171: a remote host cannot take the prepared head before cutover (`ESTALE`).
+    let remote_dir = dir.path().join("remote-early-take");
+    let early_take = match control(cladefs_core::open_cell::Opening::here().unwrap().take(
+        &remote_dir,
+        1 << 24,
+        cell,
+        Some(100),
+    )) {
+        Ok(_) => panic!("remote take must be refused before cutover"),
+        Err(err) => err,
+    };
+    assert_eq!(early_take.errno(), Some(Errno::ESTALE));
+
+    // DeleteCell is refused with EBUSY while pre-copy promotion is active (review 231 #1170).
+    assert_eq!(delete_cell(&path).unwrap_err().errno(), Some(Errno::EBUSY));
+
+    // Promote refuses EBUSY while VM still holds the cell open (without killing active pre-copy).
+    let busy = control(crate::promote::promote_on(daemon, path.clone(), 0)).unwrap_err();
+    assert_eq!(crate::control::errno(&busy), Some(Errno::EBUSY));
+
+    // While running, free one pre-copied extent and write a delta extent.
+    let ext_delta = ExtentId { cell: cell.id, sequence: 3 };
+    write(&client, ext_delta, 0, &pattern(43, ps)).unwrap();
+    client.free(ext_pre_free).unwrap();
+    client.commit(Some(b"after-delta")).unwrap();
+    // Disconnect VM (simulating release_cell / stop) and run fast delta cutover.
+    drop(client);
+
+    let res = control(crate::promote::promote_on(daemon, path.clone(), 0)).unwrap();
+    assert_eq!(res.cell, cell);
+    // Exactly 2 pre-copied extents + 1 delta extent proves the pre-copy writer was reused and
+    // `ext_pre_free` was removed via `final_frees` (review 231 #1170).
+    assert_eq!(res.extents_uploaded, 3);
+    assert!(!local_cell::host_ephemeral(&path).unwrap());
+
+    // Reopen locally and take into a fresh directory from the bucket to verify exact state.
+    let client = CellClient::connect(&socket, &path, 1 << 24).unwrap();
+    assert!(!client.is_ephemeral());
+    assert_eq!(client.root().unwrap(), b"after-delta");
+    assert_eq!(read(&client, ext_pre_keep, 0, ps).unwrap(), pattern(41, ps));
+    assert_eq!(read(&client, ext_delta, 0, ps).unwrap(), pattern(43, ps));
+    assert_eq!(read(&client, ext_pre_free, 0, ps), Err(Errno::ENOENT));
+    drop(client);
+
+    let taken_path = dir.path().join("precopy-taken");
+    let taken = control(cladefs_core::open_cell::Opening::here().unwrap().take(
+        &taken_path,
+        1 << 24,
+        cell,
+        Some(100),
+    ))
+    .unwrap();
+    control(taken.close());
+    let taken_client = CellClient::connect(&socket, &taken_path, 1 << 24).unwrap();
+    assert_eq!(taken_client.root().unwrap(), b"after-delta");
+    assert_eq!(read(&taken_client, ext_pre_keep, 0, ps).unwrap(), pattern(41, ps));
+    assert_eq!(read(&taken_client, ext_delta, 0, ps).unwrap(), pattern(43, ps));
+    assert_eq!(read(&taken_client, ext_pre_free, 0, ps), Err(Errno::ENOENT));
+    drop(taken_client);
+
+    // Prepare -> abort -> prepare -> promote succeeds cleanly (review 231 #1170).
+    let repro_path = dir.path().join("abort-then-promote");
+    let repro_cell = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &repro_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    control(crate::promote::prepare_on(daemon, repro_path.clone(), 0)).unwrap();
+    control(crate::promote::abort_on(daemon, repro_path.clone())).unwrap();
+    control(crate::promote::prepare_on(daemon, repro_path.clone(), 0)).unwrap();
+    let repro_res = control(crate::promote::promote_on(daemon, repro_path.clone(), 0)).unwrap();
+    assert_eq!(repro_res.cell, repro_cell);
+    assert!(!local_cell::host_ephemeral(&repro_path).unwrap());
+
+    // Abort + DeleteCell cleans up the unpromoted bucket head.
+    let abort_path = dir.path().join("aborted");
+    let abort_cell = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &abort_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    control(crate::promote::prepare_on(daemon, abort_path.clone(), 0)).unwrap();
+    control(crate::promote::abort_on(daemon, abort_path.clone())).unwrap();
+    // Still ephemeral; deleting it ends the unpromoted Head in the bucket.
+    assert!(local_cell::host_ephemeral(&abort_path).unwrap());
+    delete_cell(&abort_path).unwrap();
+    let head = control(bucket_cell::head::get(&*bucket, abort_cell)).unwrap().unwrap();
+    assert!(
+        head.deleted(),
+        "deleting aborted promoted ephemeral cell must end its unpromoted head"
+    );
+}
+
+/// Board 14975: promotion refuses memory cells and already-bucket-backed cells (`ENOTSUP`), blocks
+/// opens while `PROMOTING_MARKER` is present (`EBUSY`), and recovers cleanly on retry if a crash
+/// interrupted local directory flipping after the bucket head swapped.
+#[cfg(not(madsim))]
+#[test]
+fn promote_ephemeral_crash_recovery_and_refusals() {
+    host();
+    let ps = page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let daemon = crate::Daemon::process();
+
+    // Ephemeral memory cell is refused (`ENOTSUP`, disk cells only).
+    let mem_path = dir.path().join("mem-ephemeral");
+    control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &mem_path,
+        1 << 20,
+        0,
+        Kind::Memory,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let err = control(crate::promote::promote_on(daemon, mem_path.clone(), 0)).unwrap_err();
+    assert_eq!(crate::control::errno(&err), Some(Errno::ENOTSUP));
+
+    // Bucket-backed cell is refused (`ENOTSUP`).
+    let bucket_path = dir.path().join("already-bucket");
+    let client = CellClient::connect(&socket, &bucket_path, 1 << 24).unwrap();
+    client.commit(Some(b"b")).unwrap();
+    drop(client);
+    let err = control(crate::promote::promote_on(daemon, bucket_path.clone(), 0)).unwrap_err();
+    assert_eq!(crate::control::errno(&err), Some(Errno::ENOTSUP));
+
+    // Crash recovery: simulate crash leaving `PROMOTING_MARKER` after `store` already flipped.
+    let crash_path = dir.path().join("crash-promote");
+    let crash_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &crash_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let client = CellClient::connect(&socket, &crash_path, 1 << 24).unwrap();
+    let ext = ExtentId { cell: crash_id.id, sequence: 1 };
+    write(&client, ext, 0, &pattern(55, ps)).unwrap();
+    client.commit(Some(b"crash-root")).unwrap();
+    drop(client);
+
+    control(crate::promote::promote_on(daemon, crash_path.clone(), 0)).unwrap();
+    // Review 231 #1176: repeating promote on an already-promoted standalone cell (e.g. lost reply)
+    // is idempotent and succeeds with zero additional uploads, whereas a natively bucket-backed
+    // cell above returned ENOTSUP.
+    let retry_ok = control(crate::promote::promote_on(daemon, crash_path.clone(), 0)).unwrap();
+    assert_eq!(retry_ok.cell, crash_id);
+    assert_eq!(retry_ok.segments_uploaded, 0);
+
+    // Put PROMOTING_MARKER back to simulate a crash between `store` flip and marker removal.
+    std::fs::write(crash_path.join(local_cell::PROMOTING_MARKER), b"1").unwrap();
+    let open_err = match control(cladefs_core::OpenCell::open(&crash_path)) {
+        Ok(_) => panic!("open must refuse while PROMOTING_MARKER is present"),
+        Err(err) => err,
+    };
+    assert_eq!(open_err.errno(), Some(Errno::EBUSY));
+    // Retrying promote clears the marker and restores openability.
+    control(crate::promote::promote_on(daemon, crash_path.clone(), 0)).unwrap();
+    assert!(!crash_path.join(local_cell::PROMOTING_MARKER).exists());
+    let client = CellClient::connect(&socket, &crash_path, 1 << 24).unwrap();
+    assert_eq!(read(&client, ext, 0, ps).unwrap(), pattern(55, ps));
+    drop(client);
+}

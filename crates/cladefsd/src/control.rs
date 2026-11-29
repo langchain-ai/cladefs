@@ -483,7 +483,7 @@ fn bucket_errno(what: &str, error: bucket_cell::Error) -> Errno {
 }
 
 /// The status of a call that failed with `errno`.
-fn status(errno: Errno) -> Status {
+pub(crate) fn status(errno: Errno) -> Status {
     saying(errno, format!("{errno:?}"))
 }
 
@@ -1154,6 +1154,45 @@ impl Cladefsd for Control {
             tenant: waited.cell.tenant,
             cell: waited.cell.id,
         }))
+    }
+
+    async fn prepare_ephemeral_promotion(
+        &self,
+        request: Request<PrepareEphemeralPromotionRequest>,
+    ) -> Result<Response<PrepareEphemeralPromotionResponse>, Status> {
+        let PrepareEphemeralPromotionRequest { tenant, cell, token } = request.into_inner();
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let promoted = crate::promote::prepare_on(&self.daemon, cell_dir, token).await?;
+        Ok(Response::new(PrepareEphemeralPromotionResponse {
+            tenant: promoted.tenant,
+            cell: promoted.id,
+        }))
+    }
+
+    async fn promote_ephemeral_cell(
+        &self,
+        request: Request<PromoteEphemeralCellRequest>,
+    ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
+        let PromoteEphemeralCellRequest { tenant, cell, token } = request.into_inner();
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        let promoted = crate::promote::promote_on(&self.daemon, cell_dir, token).await?;
+        Ok(Response::new(PromoteEphemeralCellResponse {
+            tenant: promoted.cell.tenant,
+            cell: promoted.cell.id,
+            segments_uploaded: promoted.segments_uploaded,
+            extents_uploaded: promoted.extents_uploaded,
+            bytes_uploaded: promoted.bytes_uploaded,
+        }))
+    }
+
+    async fn abort_ephemeral_promotion(
+        &self,
+        request: Request<AbortEphemeralPromotionRequest>,
+    ) -> Result<Response<AbortEphemeralPromotionResponse>, Status> {
+        let AbortEphemeralPromotionRequest { tenant, cell } = request.into_inner();
+        let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
+        crate::promote::abort_on(&self.daemon, cell_dir).await?;
+        Ok(Response::new(AbortEphemeralPromotionResponse {}))
     }
 
     async fn decommission_host(

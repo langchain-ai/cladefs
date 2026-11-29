@@ -1898,6 +1898,234 @@ async fn ephemeral_cells_survive_aborted_migrations() {
     }
 }
 
+/// Board 14975: an ephemeral disk cell forked on host 1, written across crashes and bucket faults,
+/// optionally pre-copied/aborted, promoted into the bucket on host 1 (surviving mid-promotion kill
+/// and retry), and then taken on host 2 from the bucket alone: every block told committed on host
+/// 1 and the inherited parent block read identically on host 2, and host 1's ephemeral journal
+/// note is retired.
+#[madsim::test]
+async fn ephemeral_promotion_survives_crashes_and_takeover() {
+    use cladefs::cladefsd::control::proto::{
+        AbortEphemeralPromotionRequest, CellKind, CreateCellRequest,
+        PrepareEphemeralPromotionRequest, PromoteEphemeralCellRequest, StatCellRequest,
+    };
+    use madsim::rand::Rng as _;
+
+    let (bucket, faults) = world();
+    let (nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2), None);
+    let handle = madsim::runtime::Handle::current();
+    let manager = manager();
+    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
+
+    let (parent, child) = fork_ephemeral(&node(0), &manager).await.unwrap();
+    let child_id = cladefs::CellId { tenant: 0, id: child };
+
+    // Write 4 ephemeral blocks with Commit::Local on host 1.
+    let mut expected: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
+    for seq in 1..=4u64 {
+        expected.insert(seq, block_of(1, seq));
+    }
+    node(0)
+        .spawn({
+            let expected = expected.clone();
+            async move {
+                let guest = guest().await;
+                let opened = guest.open_cell(child_id).await.unwrap();
+                assert_eq!(opened, child);
+                for (seq, block) in expected {
+                    let extent = cladefs::ExtentId { cell: child, sequence: seq };
+                    guest.write(extent, 0, &block).await.unwrap();
+                    guest.commit(cladefs::Commit::Local).await.unwrap();
+                }
+                guest.close();
+            }
+        })
+        .await
+        .unwrap();
+
+    // Prepare pre-copy, abort once, then write 2 more ephemeral blocks.
+    manager
+        .spawn(async move {
+            calling(1, || async move {
+                connect(1)
+                    .await
+                    .prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+                        tenant: 0,
+                        cell: child,
+                        token: 1,
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+            calling(1, || async move {
+                connect(1)
+                    .await
+                    .abort_ephemeral_promotion(AbortEphemeralPromotionRequest {
+                        tenant: 0,
+                        cell: child,
+                    })
+                    .await
+            })
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    for seq in 5..=6u64 {
+        expected.insert(seq, block_of(2, seq));
+    }
+    node(0)
+        .spawn({
+            let extra: Vec<(u64, Vec<u8>)> =
+                (5..=6u64).map(|seq| (seq, block_of(2, seq))).collect();
+            async move {
+                let guest = guest().await;
+                let opened = guest.open_cell(child_id).await.unwrap();
+                assert_eq!(opened, child);
+                for (seq, block) in extra {
+                    let extent = cladefs::ExtentId { cell: child, sequence: seq };
+                    guest.write(extent, 0, &block).await.unwrap();
+                    guest.commit(cladefs::Commit::Local).await.unwrap();
+                }
+                guest.close();
+            }
+        })
+        .await
+        .unwrap();
+
+    // Promote into the bucket, possibly killing host 1 mid-promotion and retrying after restart.
+    let kill_mid = madsim::rand::thread_rng().gen_bool(0.5);
+    let promoting = manager.spawn(async move {
+        let mut client = connect(1).await;
+        let call = client.promote_ephemeral_cell(PromoteEphemeralCellRequest {
+            tenant: 0,
+            cell: child,
+            token: 1,
+        });
+        if kill_mid {
+            madsim::time::timeout(Duration::from_secs(10), call).await
+        } else {
+            Ok(call.await)
+        }
+    });
+    if kill_mid {
+        let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(5..80));
+        madsim::time::sleep(after).await;
+        node_local::kill(nodes[0].id()).await;
+        node_local::restart(nodes[0].id()).await;
+    }
+    let first = promoting.await.unwrap();
+    // Heal bucket faults and retry promotion (must succeed idempotently whether the first RPC
+    // failed mid-flight or succeeded with a lost reply; review 231 #1176).
+    faults.set(bucket_cell::faults::Odds::NONE);
+    if !matches!(first, Ok(Ok(_))) {
+        manager
+            .spawn(async move {
+                calling(1, || async move {
+                    connect(1)
+                        .await
+                        .promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                            tenant: 0,
+                            cell: child,
+                            token: 1,
+                        })
+                        .await
+                })
+                .await
+                .unwrap();
+            })
+            .await
+            .unwrap();
+    }
+    // Second call on the already-promoted cell also succeeds idempotently (review 231 #1176).
+    manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                    tenant: 0,
+                    cell: child,
+                    token: 1,
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+    // Host 1 reports ephemeral=false and has retired its ephemeral journal note.
+    let ephemeral = manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .stat_cell(StatCellRequest { tenant: 0, cell: child })
+                .await
+                .unwrap()
+                .into_inner()
+                .ephemeral
+        })
+        .await
+        .unwrap();
+    assert!(!ephemeral, "promoted cell on host 1 must report ephemeral=false");
+    let cells_dir = roots[0].join("ephemeral/cells");
+    let has_note = node(0)
+        .spawn(async move {
+            host_fs::may_block(|| {
+                host_fs::read_dir(cells_dir).is_ok_and(|mut found| found.next().is_some())
+            })
+        })
+        .await
+        .unwrap();
+    assert!(!has_note, "ephemeral journal note on host 1 must be retired");
+
+    // Take the promoted cell on host 2 from the bucket (with fencing token 2) and verify all data.
+    manager
+        .spawn(async move {
+            connect(2)
+                .await
+                .create_cell(CreateCellRequest {
+                    tenant: 0,
+                    cell: child,
+                    capacity: 1 << 24,
+                    kind: CellKind::Fxfs.into(),
+                    token: Some(2),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+
+    assert!(!expected.is_empty());
+    let (inherited, read_back) = node(1)
+        .spawn({
+            let expected = expected.clone();
+            async move {
+                let guest = guest().await;
+                let opened =
+                    guest.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
+                assert_eq!(opened, child);
+                let inherited =
+                    guest.read(cladefs::ExtentId { cell: parent, sequence: 1 }, 0, 4096).await;
+                let mut got = Vec::new();
+                for &seq in expected.keys() {
+                    let ext = cladefs::ExtentId { cell: child, sequence: seq };
+                    got.push((seq, guest.read(ext, 0, 4096).await));
+                }
+                guest.close();
+                (inherited, got)
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(inherited.ok(), Some(block_of(99, 1)));
+    for (seq, block) in read_back {
+        assert_eq!(block.ok().as_ref(), expected.get(&seq), "mismatch at sequence {seq}");
+    }
+}
+
 /// The first block of `extent` of `cell`, read by a guest on `host`, as a guest started again does
 /// if its host is: a host whose daemon's boot fails, its disk failing as the seed says, is started
 /// again, and a guest of it ends with it (board 7050). `host` gives its node anew each try: a
