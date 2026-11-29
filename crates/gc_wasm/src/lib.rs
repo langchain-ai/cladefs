@@ -229,7 +229,16 @@ mod wasm_api {
         fn sleep(this: &R2Bridge, ms: u32) -> Result<Promise, JsValue>;
     }
 
-    struct JsBucket(R2Bridge);
+    struct JsBucket {
+        bridge: R2Bridge,
+        ratchet: bucket_cell::gates::Ratchet,
+    }
+
+    impl JsBucket {
+        fn new(bridge: R2Bridge) -> Self {
+            Self { bridge, ratchet: bucket_cell::gates::Ratchet::current() }
+        }
+    }
 
     fn classify_js_error(err: JsValue) -> BucketError {
         if let Ok(code) = Reflect::get(&err, &JsValue::from_str("code"))
@@ -295,7 +304,7 @@ mod wasm_api {
 
     impl Bucket for JsBucket {
         async fn get(&self, key: &str) -> Result<Object, BucketError> {
-            let val = await_promise(self.0.get(key)).await?;
+            let val = await_promise(self.bridge.get(key)).await?;
             if val.is_null() || val.is_undefined() {
                 return Err(BucketError::NotFound);
             }
@@ -310,7 +319,7 @@ mod wasm_api {
                 ByteRange::Bounded(r) => (Some(r.start as f64), Some(r.end as f64), None),
                 ByteRange::Suffix(n) => (None, None, Some(n as f64)),
             };
-            let val = await_promise(self.0.get_range(key, start, end, suffix)).await?;
+            let val = await_promise(self.bridge.get_range(key, start, end, suffix)).await?;
             if val.is_null() || val.is_undefined() {
                 return Err(BucketError::NotFound);
             }
@@ -318,7 +327,7 @@ mod wasm_api {
         }
 
         async fn head(&self, key: &str) -> Result<Meta, BucketError> {
-            let val = await_promise(self.0.head(key)).await?;
+            let val = await_promise(self.bridge.head(key)).await?;
             if val.is_null() || val.is_undefined() {
                 return Err(BucketError::NotFound);
             }
@@ -326,7 +335,7 @@ mod wasm_api {
         }
 
         async fn list(&self, prefix: &str) -> Result<Vec<Meta>, BucketError> {
-            let val = await_promise(self.0.list(prefix)).await?;
+            let val = await_promise(self.bridge.list(prefix)).await?;
             let arr = Array::from(&val);
             let mut out = Vec::with_capacity(arr.length() as usize);
             for item in arr.iter() {
@@ -342,7 +351,8 @@ mod wasm_api {
             page: Page<'_>,
         ) -> Result<Listing, BucketError> {
             let val =
-                await_promise(self.0.list_delimited(prefix, page.after, page.max as u32)).await?;
+                await_promise(self.bridge.list_delimited(prefix, page.after, page.max as u32))
+                    .await?;
             let prefixes_arr = Array::from(&prop(&val, "prefixes")?);
             let mut prefixes = Vec::with_capacity(prefixes_arr.length() as usize);
             for p in prefixes_arr.iter() {
@@ -369,7 +379,7 @@ mod wasm_api {
                 PutMode::Update(v) => ("update", v.e_tag.as_deref()),
             };
             let arr = Uint8Array::from(bytes.as_ref());
-            let val = await_promise(self.0.put(key, arr, mode_str, etag)).await?;
+            let val = await_promise(self.bridge.put(key, arr, mode_str, etag)).await?;
             if val.is_null() || val.is_undefined() {
                 return Err(match mode {
                     PutMode::Create => BucketError::AlreadyExists,
@@ -381,7 +391,7 @@ mod wasm_api {
         }
 
         async fn delete(&self, key: &str) -> Result<(), BucketError> {
-            let _ = await_promise(self.0.delete(key)).await?;
+            let _ = await_promise(self.bridge.delete(key)).await?;
             Ok(())
         }
 
@@ -393,12 +403,12 @@ mod wasm_api {
             for (i, key) in keys.iter().enumerate() {
                 arr.set(i as u32, JsValue::from_str(key));
             }
-            let _ = await_promise(self.0.delete_batch(arr)).await?;
+            let _ = await_promise(self.bridge.delete_batch(arr)).await?;
             Ok(())
         }
 
         fn now(&self) -> u64 {
-            let ms = self.0.now();
+            let ms = self.bridge.now();
             if ms.is_finite() && ms >= 0.0 { ms as u64 } else { 0 }
         }
 
@@ -407,9 +417,13 @@ mod wasm_api {
             let shift = failures.saturating_sub(1).min(6);
             let ms = (100u32 << shift).min(5_000);
             // Backoff sleep failure is non-fatal; retry proceeds immediately if JS timer fails.
-            if let Ok(promise) = self.0.sleep(ms) {
+            if let Ok(promise) = self.bridge.sleep(ms) {
                 let _ = JsFuture::from(promise).await;
             }
+        }
+
+        fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
+            &self.ratchet
         }
     }
 
@@ -429,7 +443,7 @@ mod wasm_api {
     /// JSON array of [`CellEntry`].
     #[wasm_bindgen(js_name = "listCells")]
     pub async fn list_cells(bridge: R2Bridge) -> Result<String, JsValue> {
-        let bucket = JsBucket(bridge);
+        let bucket = JsBucket::new(bridge);
         let own = own_number(&bucket).await?;
         let mut cells = std::pin::pin!(cell::listed(&bucket));
         let mut out = Vec::new();
@@ -446,7 +460,7 @@ mod wasm_api {
     /// tenant IDs.
     #[wasm_bindgen(js_name = "readShreddedTenants")]
     pub async fn read_shredded_tenants(bridge: R2Bridge) -> Result<String, JsValue> {
-        let bucket = JsBucket(bridge);
+        let bucket = JsBucket::new(bridge);
         let shredded: Vec<String> = match events::get(&bucket).await.map_err(err_to_js)? {
             Some(log) => log.shredded_set().into_iter().map(|t| Short(t).to_string()).collect(),
             None => Vec::new(),
@@ -475,7 +489,8 @@ mod wasm_api {
             Some(_) => return Err(JsValue::from_str("sweepSinceMs must be finite non-negative")),
             None => None,
         };
-        let bucket = JsBucket(bridge);
+        let bucket = JsBucket::new(bridge);
+        bucket_cell::gates::load_for_host(&bucket, bucket.ratchet()).await.map_err(err_to_js)?;
         let holding = Holding { lease: lease_ms as u64, since };
         let shared = Arc::new(bucket_cell::gc_metrics::Shared::<SweepReport>::default());
         let collector =
@@ -520,7 +535,7 @@ mod wasm_api {
     ) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
-        let bucket = JsBucket(bridge);
+        let bucket = JsBucket::new(bridge);
         let collector = Collector::new().shredded(shredded);
         let dry = collector.dry_run_cell(&bucket, cell).await.map_err(err_to_js)?;
         let doomed_bytes = dry.doomed.iter().map(|m| m.size).sum();
@@ -543,7 +558,7 @@ mod wasm_api {
     #[wasm_bindgen(js_name = "cellUsage")]
     pub async fn cell_usage(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
-        let bucket = JsBucket(bridge);
+        let bucket = JsBucket::new(bridge);
         let lease = passed::read(&bucket, cell).await.map_err(err_to_js)?;
         let usage = lease.as_ref().and_then(|l| l.passed.as_ref()).map(|p| &p.usage);
         let total = usage.map(passed::Usage::total);
@@ -567,7 +582,7 @@ mod wasm_api {
     #[wasm_bindgen(js_name = "liveCell")]
     pub async fn live_cell(bridge: R2Bridge, cell_id: &str) -> Result<String, JsValue> {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
-        let bucket = JsBucket(bridge);
+        let bucket = JsBucket::new(bridge);
         let record = head::live(&bucket, cell).await.map_err(err_to_js)?;
         let (live, origin_parent, origin_at) = match record {
             Some(head) => match head.origin() {

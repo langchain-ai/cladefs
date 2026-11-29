@@ -224,10 +224,11 @@ async fn registry_versioned(
 /// at once agree on the one that landed first; one that stopped short of the registry is finished.
 #[cfg(feature = "full")]
 pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity, Error> {
-    // Its gates made, or found to be ones this build reads: what they say is the ratchet's to
-    // read, not this formatting's.
-    crate::gates::ensure_formatted(bucket).await?;
-    let write_format = layout::format_for_storage(bucket.ratchet().storage());
+    // Its gates made, or found to be ones this build reads: encode identity and registry at the
+    // bucket's own gate version rather than the CLI handle's default (board 15048, review 241
+    // finding 1244).
+    let gates = crate::gates::ensure_formatted(bucket).await?;
+    let write_format = layout::format_for_storage(gates.storage);
     let identity = match get(bucket).await? {
         Some(found) => found,
         None => {
@@ -364,6 +365,17 @@ pub async fn record_master_key(
         Some(ours) if ours.number != ROOT => return Err(Error::NotRoot(ours.number)),
         _ => {}
     }
+    // Read the root bucket's own `formats` gate rather than trusting an uninitialized handle's
+    // build-current default (board 15048, review 241 finding 1245); pre-ratchet roots stay at
+    // `OLDEST_STORAGE`.
+    let storage = match crate::gates::get(root).await? {
+        Some(gates) => {
+            gates.validate()?;
+            gates.storage
+        }
+        None => formats::gates::OLDEST_STORAGE,
+    };
+    let write_format = layout::format_for_storage(storage);
     loop {
         let (registry, version) = registry_versioned(root)
             .await?
@@ -375,7 +387,7 @@ pub async fn record_master_key(
             Some(_) => {}
         }
         let mut changed = registry.clone();
-        changed.format = layout::format_for_storage(root.ratchet().storage());
+        changed.format = write_format;
         changed.version += 1;
         for entry in changed.buckets.iter_mut().filter(|entry| entry.number == number) {
             entry.details.master_key_id = Some(master_key_id.to_owned());
@@ -576,6 +588,10 @@ mod tests {
 
         fn now(&self) -> u64 {
             self.bucket.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.bucket.ratchet()
         }
     }
 

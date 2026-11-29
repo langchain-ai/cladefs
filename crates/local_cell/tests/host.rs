@@ -203,3 +203,58 @@ fn removed_files_are_gone() {
     host.remove("file").unwrap();
     assert_eq!(host.list("").unwrap(), Vec::<String>::new());
 }
+
+/// Board 15048 (review 241 finding 1241): an ephemeral cell's `local-checkpoint` written on a
+/// host whose storage ratchet is at 1 must be tagged with bucket layout version 35 (readable by
+/// v35 builds).
+#[test]
+fn ephemeral_local_checkpoint_respects_storage_v1_ratchet() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("eph-v1");
+    std::fs::create_dir(&path).unwrap();
+    let bhost = bucket_cell::Host::new();
+    bhost
+        .ratchet()
+        .load(formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS })
+        .unwrap();
+    let lhost = local_cell::Host::with_bucket(bhost);
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
+    let checkpoint = local_cell::LocalCheckpoint::root(1 << 20, Vec::new());
+    local_cell::create_host_ephemeral_on(
+        &lhost,
+        &path,
+        description,
+        "memory:///v1",
+        bucket_cell::cell::Kind::Fxfs,
+        &checkpoint,
+        bucket_cell::testing::encrypting(CELL),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let raw = std::fs::read(path.join("local-checkpoint")).unwrap();
+    let decoded = extent_frame::table::decode(
+        &raw,
+        &extent_frame::NoKeys,
+        formats::Format { name: "bucket layout (v35)", oldest: 31, current: 35 },
+    );
+    assert!(
+        decoded.is_ok(),
+        "ephemeral local-checkpoint at storage 1 must be readable by v35 (#1241): {decoded:?}"
+    );
+}
+
+/// Board 15048 (review 241 finding 1251): corrupt `promote-prepared` contents must return an error
+/// instead of silently weakening the persisted fencing token to `None`.
+#[test]
+fn corrupt_promote_prepared_marker_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let host = local_cell::Host::new();
+    local_cell::mark_promote_prepared_on(&host, dir.path(), None).unwrap();
+    assert_eq!(local_cell::read_promote_prepared_token_on(&host, dir.path()).unwrap(), None);
+    local_cell::mark_promote_prepared_on(&host, dir.path(), Some(50)).unwrap();
+    assert_eq!(local_cell::read_promote_prepared_token_on(&host, dir.path()).unwrap(), Some(50));
+    std::fs::write(dir.path().join(local_cell::PROMOTE_PREPARED_MARKER), b"xoken=50\n").unwrap();
+    assert!(local_cell::read_promote_prepared_token_on(&host, dir.path()).is_err());
+    std::fs::write(dir.path().join(local_cell::PROMOTE_PREPARED_MARKER), b"token=0\n").unwrap();
+    assert!(local_cell::read_promote_prepared_token_on(&host, dir.path()).is_err());
+}

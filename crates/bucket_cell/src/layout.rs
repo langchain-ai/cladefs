@@ -1101,7 +1101,7 @@ pub(crate) mod v31 {
                 }
             });
             super::Head {
-                format: super::FORMAT.current,
+                format: self.format,
                 owner: self.owner,
                 made: self.made,
                 kind: self.kind,
@@ -1186,7 +1186,7 @@ pub(crate) mod v32 {
                 }
             });
             super::Head {
-                format: super::FORMAT.current,
+                format: self.format,
                 owner: self.owner,
                 made: self.made,
                 kind: self.kind,
@@ -1242,7 +1242,7 @@ pub(crate) mod v35 {
     impl Head {
         pub(crate) fn into_current(self) -> super::Head {
             super::Head {
-                format: super::FORMAT.current,
+                format: self.format,
                 owner: self.owner,
                 made: self.made,
                 kind: self.kind,
@@ -1395,6 +1395,15 @@ impl Head {
                 head.runs, head.end
             )));
         }
+        // A promoting head is always staged empty (`end == 0`) and live (`!deleted()`); no valid
+        // state transition emits `promoting.is_some()` on a committed or deleted head (board 15048,
+        // review 241 finding 1258).
+        if head.promoting.is_some() && (head.end > 0 || head.deleted()) {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}'s head: promoting {:?} with end {} and epoch {}",
+                head.promoting, head.end, head.epoch
+            )));
+        }
         Ok(head)
     }
 
@@ -1517,7 +1526,9 @@ pub struct Reference {
 }
 
 impl Reference {
-    /// The reference of the fork whose child's owner is `owner`.
+    /// The reference of the fork whose child's owner is `owner` (tests only: production callers
+    /// must pass the bucket's storage-gated format via [`Reference::of_format`], board 15048).
+    #[cfg(any(test, feature = "testing"))]
     pub fn of(owner: u64) -> Self {
         Self::of_format(owner, FORMAT.current)
     }
@@ -1569,12 +1580,14 @@ pub struct Mirror {
 }
 
 impl Mirror {
+    #[cfg(any(test, feature = "testing"))]
     pub const NOW: Self = Self { format: FORMAT.current, state: MirrorState::Marked };
 
     pub const fn marked_as(format: u32) -> Self {
         Self { format, state: MirrorState::Marked }
     }
 
+    #[cfg(any(test, feature = "testing"))]
     pub const fn copying(owner: u64) -> Self {
         Self::copying_as(owner, FORMAT.current)
     }
@@ -1611,6 +1624,7 @@ pub struct Retired {
 }
 
 impl Retired {
+    #[cfg(any(test, feature = "testing"))]
     pub const NOW: Self = Self { format: FORMAT.current };
 
     pub const fn of_format(format: u32) -> Self {
@@ -1639,8 +1653,9 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
     options.deserialize(bytes).map_err(|error| crate::Error::Corrupt(error.to_string()))
 }
 
-/// Encodes `value` prefixed with the current bucket layout version ([`FORMAT`], doc-28, board
-/// 10038).
+/// Encodes `value` prefixed with the current bucket layout version (tests only: production callers
+/// must use [`encode_versioned_as`] with the bucket's storage-gated format, board 15048).
+#[cfg(any(test, feature = "testing"))]
 pub fn encode_versioned<T: Serialize>(value: &T) -> Vec<u8> {
     encode_versioned_as(value, FORMAT.current)
 }
@@ -1714,7 +1729,9 @@ pub fn with_footer<T: Serialize>(data: &[u8], footer: &T, encrypting: impl KeyAr
     extent_frame::framed(data, &encode(footer), encrypting.as_key())
 }
 
-/// cladefs: the versioned footer of a segment's object (doc-28, board 10038).
+/// cladefs: the versioned footer of a segment's object (tests only: production callers must use
+/// [`encode_segment_footer_as`] with the bucket's storage-gated format, board 15048).
+#[cfg(any(test, feature = "testing"))]
 pub fn encode_segment_footer(footer: &Footer) -> Vec<u8> {
     encode_segment_footer_as(footer, FORMAT.current)
 }
@@ -1730,8 +1747,9 @@ pub fn decode_segment_footer(bytes: &[u8]) -> Result<Footer, crate::Error> {
     Ok(Footer::decode(bytes, FORMAT)?)
 }
 
-/// cladefs: the versioned footer of an extent stored on its own: its version ([`FORMAT`]), then
-/// its [`ExtentId`] (TASK-411.3, doc-28, board 10038).
+/// cladefs: the versioned footer of an extent stored on its own (tests only: production callers
+/// must use [`own_extent_footer_as`] with the bucket's storage-gated format, board 15048).
+#[cfg(any(test, feature = "testing"))]
 pub fn own_extent_footer(extent: ExtentId) -> Vec<u8> {
     own_extent_footer_as(extent, FORMAT.current)
 }
@@ -1750,9 +1768,21 @@ pub fn decode_own_extent_footer(bytes: &[u8]) -> Result<ExtentId, crate::Error> 
 /// cladefs: the object of `extent`, stored on its own, of `data`: its footer names it and its
 /// bucket layout version, so that one copied to another key, encrypted, is refused (TASK-411.3,
 /// doc-28, board 10038), encrypted as `encrypting` says.
-#[cfg(feature = "full")]
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn own_extent(extent: ExtentId, data: &[u8], encrypting: impl KeyArg) -> Vec<u8> {
-    extent_frame::framed(data, &own_extent_footer(extent), encrypting.as_key())
+    own_extent_as(extent, data, encrypting, FORMAT.current)
+}
+
+/// cladefs: like [`own_extent`], tagging the own-extent footer with bucket layout `format`
+/// (doc-28, board 15048).
+#[cfg(feature = "full")]
+pub fn own_extent_as(
+    extent: ExtentId,
+    data: &[u8],
+    encrypting: impl KeyArg,
+    format: u32,
+) -> Vec<u8> {
+    extent_frame::framed(data, &own_extent_footer_as(extent, format), encrypting.as_key())
 }
 
 /// The data of a whole object [`with_footer`] made, checked against its CRCs, by a reader holding
@@ -1763,11 +1793,21 @@ pub fn data_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Vec<u8>
 }
 
 impl Segment {
-    /// Its object, cladefs: encrypted as `encrypting` says (TASK-411.3), its footer versioned
-    /// (doc-28, board 10038).
-    #[cfg(feature = "full")]
+    /// Its object (tests only: production callers must use [`Segment::encode_as`] with the
+    /// bucket's storage-gated format, board 15048).
+    #[cfg(all(feature = "full", any(test, feature = "testing")))]
     pub fn encode(&self, encrypting: impl KeyArg) -> Vec<u8> {
-        extent_frame::framed(&self.data, &encode_segment_footer(&self.footer), encrypting.as_key())
+        self.encode_as(encrypting, FORMAT.current)
+    }
+
+    /// Its object tagged with bucket layout version `format` (doc-28, board 15048).
+    #[cfg(feature = "full")]
+    pub fn encode_as(&self, encrypting: impl KeyArg, format: u32) -> Vec<u8> {
+        extent_frame::framed(
+            &self.data,
+            &encode_segment_footer_as(&self.footer, format),
+            encrypting.as_key(),
+        )
     }
 
     /// The footer of a segment's object, checked against its CRC and [`FORMAT`].

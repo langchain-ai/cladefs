@@ -81,8 +81,16 @@ const PEER_NAME: &str = "cladefs-peer";
 /// daemon advertises when talking to peers (doc-28, board 10054): its cell directories'
 /// (`local_cell::FORMAT`), its cell records' (`crate::cell_dir::FORMAT`), its extent frames'
 /// (`extent_frame::FORMAT`), and its bucket's layout's (`bucket_cell::layout::FORMAT`).
+#[cfg(test)]
 pub(crate) fn current_formats() -> proto::Formats {
     formats_for_ratchet(formats::Ratchet::default_current())
+}
+
+/// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
+/// so a storage-1 sender advertises `bucket_layout = 35` to v35 peers (board 15048, review 241
+/// finding 1242).
+pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
+    formats_for_ratchet(host.bucket_host().ratchet())
 }
 
 fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {

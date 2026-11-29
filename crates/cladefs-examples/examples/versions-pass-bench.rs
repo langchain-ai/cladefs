@@ -102,7 +102,9 @@ async fn fill(bucket: &Arc<ObjectBucket>, versions: usize) -> u64 {
             Some(cut) => segment.cut(cut, &mut chain),
             None => segment.close(&mut chain),
         };
-        let at = writer.add_segment(unframed.frame(writer.keys().encrypting())).unwrap();
+        let at = writer
+            .add_segment(unframed.frame_as(writer.keys().encrypting(), writer.bucket_format()))
+            .unwrap();
         writer.upload(at).await.unwrap();
         writer.acknowledge().await.unwrap();
         segments += 1;

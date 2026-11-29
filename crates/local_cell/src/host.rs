@@ -323,13 +323,26 @@ pub fn read_promote_prepared_token_on(host: &Arc<Host>, path: &Path) -> Result<O
     let text = std::str::from_utf8(&bytes)
         .with_context(|| format!("decoding {} promote-prepared", path.display()))?
         .trim();
-    let Some(raw) = text.strip_prefix("token=") else {
+    if text == "1" {
         return Ok(None);
+    }
+    let Some(raw) = text.strip_prefix("token=") else {
+        return Err(Error::msg(format!(
+            "corrupt promote-prepared marker in {}: {:?}",
+            path.display(),
+            text
+        )));
     };
     let token: u64 = raw
         .parse()
         .with_context(|| format!("parsing token in {} promote-prepared", path.display()))?;
-    Ok((token != 0).then_some(token))
+    if token == 0 {
+        return Err(Error::msg(format!(
+            "corrupt zero token in {} promote-prepared",
+            path.display()
+        )));
+    }
+    Ok(Some(token))
 }
 
 /// cladefs: writes `PROMOTING_MARKER` durably in `path` on `host` before swapping the bucket

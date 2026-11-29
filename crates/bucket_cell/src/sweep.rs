@@ -743,6 +743,10 @@ impl<B: Bucket> Bucket for Counted<B> {
         self.bucket.decoded()
     }
 
+    fn ratchet(&self) -> &formats::Ratchet {
+        self.bucket.ratchet()
+    }
+
     fn mirrors(&self) -> Option<&dyn crate::mirror::Here> {
         self.bucket.mirrors()
     }
@@ -986,6 +990,10 @@ mod tests {
         fn now(&self) -> u64 {
             self.0.now()
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.0.ratchet()
+        }
     }
 
     /// A bucket that tells `note` of each request's key as it is made.
@@ -1057,6 +1065,10 @@ mod tests {
 
         fn now(&self) -> u64 {
             self.bucket.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.bucket.ratchet()
         }
     }
 
@@ -1419,6 +1431,10 @@ mod tests {
 
         fn now(&self) -> u64 {
             self.0.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.0.ratchet()
         }
     }
 

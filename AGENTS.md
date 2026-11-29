@@ -265,6 +265,15 @@ for guest Linux kernels).
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
   `oldest` bounds in the commit-msg hook and in CI.
+- **Enforce ratchets at compile time and test upgrade boundaries.** `Bucket::ratchet()` has no
+  default implementation (wrappers must explicitly delegate or load the bucket's gate), and
+  production encoders must take an explicit format/storage version rather than defaulting to
+  `FORMAT.current` (default-to-current helpers stay `#[cfg(any(test, feature = "testing"))]`). Every
+  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers
+  (including pre-ratchet buckets lacking `formats`), (b) in-flight crash recovery across an upgrade
+  from `N` to `N+1`, and (c) `decode` rejecting illegal combinations of newly added fields. Any new
+  TLA+ rule/guard must ship with both a reachability config (`Reaches*.cfg`) and a failing mutation
+  (`No*.cfg`).
 
 Only what doc-28 explicitly leaves unfrozen (the VM process and daemon's intra-build wire,
 rebuildable caches, and diagnostics) stays unfrozen and exact (refused unless it is this build's).

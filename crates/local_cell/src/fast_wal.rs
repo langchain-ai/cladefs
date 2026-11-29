@@ -1683,7 +1683,8 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
                 .sum::<usize>()
                 .saturating_add(256);
             if !builder.is_empty() && builder_bytes + inline_bytes > RECOVERY_SEGMENT_BYTES {
-                let objects = builder.close(&mut chain).frame(&encrypting);
+                let objects =
+                    builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
                 let seg_num = writer.add_segment(objects)?;
                 writer.upload(seg_num).await?;
                 last_uploaded_seg = Some(seg_num);
@@ -1760,7 +1761,9 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
             builder_bytes += inline_bytes;
 
             if !versions.is_empty() {
-                let objects = builder.close_with_versions(&mut chain, versions).frame(&encrypting);
+                let objects = builder
+                    .close_with_versions(&mut chain, versions)
+                    .frame_as(&encrypting, writer.bucket_format());
                 let seg_num = writer.add_segment(objects)?;
                 writer.upload(seg_num).await?;
                 last_uploaded_seg = Some(seg_num);
@@ -1776,7 +1779,7 @@ pub async fn fence_and_recover<C: Bucket, F: Bucket>(
     }
 
     if !builder.is_empty() {
-        let objects = builder.close(&mut chain).frame(&encrypting);
+        let objects = builder.close(&mut chain).frame_as(&encrypting, writer.bucket_format());
         let seg_num = writer.add_segment(objects)?;
         writer.upload(seg_num).await?;
         last_uploaded_seg = Some(seg_num);
@@ -2218,6 +2221,10 @@ mod tests {
 
         fn now(&self) -> u64 {
             self.inner.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
         }
     }
 
@@ -2800,6 +2807,10 @@ mod tests {
 
         fn now(&self) -> u64 {
             self.inner.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.inner.ratchet()
         }
     }
 

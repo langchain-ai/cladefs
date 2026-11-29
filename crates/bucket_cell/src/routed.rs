@@ -651,6 +651,10 @@ mod tests {
         fn now(&self) -> u64 {
             self.objects.now()
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.objects.ratchet()
+        }
     }
 
     /// Opens bucket 2 as the one it holds.

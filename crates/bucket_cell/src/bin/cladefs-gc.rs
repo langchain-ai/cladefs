@@ -1535,6 +1535,14 @@ fn main() -> Result<(), String> {
         if let Command::DeleteCell { cell, missing: false } = command {
             refuse_missing(&*own, cell).await?;
         }
+        // Load and validate the bucket's storage format ratchet before writing leases, deletions,
+        // or updated registries so a storage-1 or pre-ratchet bucket stays compatible with older
+        // builds (doc-28, board 15048 / review 241 findings 1243, 1245, 1246).
+        if !matches!(command, Command::Cells { .. } | Command::Usage { .. }) {
+            bucket_cell::gates::load_for_host(&*own, own.ratchet())
+                .await
+                .map_err(|err| format!("loading bucket format gates: {err}"))?;
+        }
         // Read-only commands write nothing, and rely on no condition of a write's (board 8367).
         if !matches!(
             command,

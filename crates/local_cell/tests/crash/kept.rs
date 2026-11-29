@@ -206,6 +206,10 @@ impl bucket_cell::Bucket for Cut {
     fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
         self.bucket.pause(failures)
     }
+
+    fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
+        self.bucket.ratchet()
+    }
 }
 
 /// Passes of the collector over `cut`, one every `interval`, on a thread of their own, as the

@@ -305,6 +305,10 @@ impl bucket_cell::Bucket for Own {
     fn now(&self) -> u64 {
         self.0[0].now()
     }
+
+    fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
+        self.0[0].ratchet()
+    }
 }
 
 /// Cloud regions, their buckets, KMSes and hosts.

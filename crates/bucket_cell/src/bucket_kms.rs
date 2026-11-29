@@ -2526,6 +2526,10 @@ mod tests {
             fn now(&self) -> u64 {
                 self.inner.now()
             }
+
+            fn ratchet(&self) -> &::formats::Ratchet {
+                self.inner.ratchet()
+            }
         }
 
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();

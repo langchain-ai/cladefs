@@ -770,7 +770,7 @@ impl Collector {
                                 self.trim_evidence(
                                     bucket,
                                     cell,
-                                    Some(layout::FORMAT.current),
+                                    Some(layout::format_for_storage(bucket.ratchet().storage())),
                                     listed,
                                     skipped,
                                 )
@@ -1439,6 +1439,12 @@ async fn abandon(
 ) -> Result<(), Error> {
     let Some(head) = record.as_ref().filter(|head| !head.deleted()) else { return Ok(()) };
     if let Some(incarnation) = head.promoting {
+        // Defense-in-depth alongside `Head::decode`: never abandon a non-empty head (board 15048,
+        // review 241 finding 1258), and skip decommission lookup for standalone `incarnation == 0`
+        // (review 241 finding 1247).
+        if head.end != 0 || incarnation == 0 {
+            return Ok(());
+        }
         let mut gone = lifecycle::decommissioned(bucket, incarnation, cell).await?;
         if !gone
             && let Some(origin) = head.origin()
@@ -1451,7 +1457,15 @@ async fn abandon(
         }
         let abandoned = match writes {
             Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?,
-            Writes::None => Head { epoch: Head::FINAL, promoting: None, ..head.clone() },
+            Writes::None => {
+                let made = match head.made {
+                    crate::record::Made::Clone(origin) => {
+                        crate::record::Made::Forking { origin, version: 0 }
+                    }
+                    other => other,
+                };
+                Head { epoch: Head::FINAL, promoting: None, made, ..head.clone() }
+            }
         };
         *record = Some(abandoned);
         return Ok(());
@@ -2509,6 +2523,10 @@ mod tests {
 
         fn now(&self) -> u64 {
             self.bucket.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.bucket.ratchet()
         }
     }
 

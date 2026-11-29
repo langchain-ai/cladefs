@@ -111,8 +111,9 @@ impl Footer {
     }
 }
 
-/// The object of the recording of `units` at `key`, encrypted as `encrypting` says.
-#[cfg(feature = "full")]
+/// The object of the recording of `units` at `key` (tests only: production callers must use
+/// [`encode_as`] with the bucket's storage-gated format, board 15048).
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
 pub fn encode(key: &str, units: &[Unit], encrypting: impl layout::KeyArg) -> Vec<u8> {
     encode_as(key, units, encrypting, layout::FORMAT.current)
 }

@@ -631,7 +631,7 @@ pub(super) async fn migrate_on(
         epoch: entry.epoch,
         #[allow(deprecated)]
         formats: String::new(),
-        versions: Some(crate::peers::current_formats()),
+        versions: Some(crate::peers::formats_for_host(&daemon.host)),
         #[allow(deprecated)]
         bucket_backed: false,
     };

@@ -419,8 +419,9 @@ async fn write(
             Some(id) => batch.cut(NewVersion { id, keep_last: None }, &mut writer.chain()),
             None => batch.close(&mut writer.chain()),
         };
-        let segment =
-            writer.add_segment(closed.frame(writer.keys().encrypting())).map_err(failed)?;
+        let segment = writer
+            .add_segment(closed.frame_as(writer.keys().encrypting(), writer.bucket_format()))
+            .map_err(failed)?;
         writer.upload(segment).await.map_err(failed)?;
         writer.acknowledge().await.map_err(failed)?;
         if let Some(version) = version {

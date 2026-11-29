@@ -9600,3 +9600,198 @@ fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
         "DeleteCell permanently refused unpromoted cell with PROMOTING_MARKER: {res:?}"
     );
 }
+
+/// Board 15048 (review 241 finding 1247): standalone ephemeral disk cells can be created and
+/// promoted on a daemon where `CLADEFSD_EPHEMERAL` is NOT configured.
+#[cfg(not(madsim))]
+#[test]
+fn promote_standalone_without_ephemeral_journal() {
+    host();
+    let ps = page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    // Deliberately do NOT open `ephemeral_host` (`CLADEFSD_EPHEMERAL` unset).
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let daemon = crate::Daemon::process();
+
+    let cell_path = dir.path().join("standalone-no-journal");
+    let cell_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &cell_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let client = CellClient::connect(&socket, &cell_path, 1 << 24).unwrap();
+    write(&client, ExtentId { cell: cell_id.id, sequence: 1 }, 0, &pattern(44, ps)).unwrap();
+    client.commit(Some(b"solo-no-journal")).unwrap();
+    drop(client);
+
+    control(crate::promote::prepare_on(daemon, cell_path.clone(), 0)).unwrap();
+    let res = control(crate::promote::promote_on(daemon, cell_path.clone(), 0)).unwrap();
+    assert_eq!(res.cell, cell_id);
+    assert!(!local_cell::host_ephemeral(&cell_path).unwrap());
+
+    let reopened = CellClient::connect(&socket, &cell_path, 1 << 24).unwrap();
+    assert_eq!(reopened.root().unwrap(), b"solo-no-journal");
+    assert_eq!(
+        read(&reopened, ExtentId { cell: cell_id.id, sequence: 1 }, 0, ps).unwrap(),
+        pattern(44, ps)
+    );
+}
+
+/// Board 15048 (review 241 findings 1242, 1248, 1249, 1250, 1251):
+/// - Finding 1242: `peers::formats_for_host` advertises `bucket_layout == 35` at storage 1.
+/// - Finding 1248: `prepare_on` refused by storage-1 gate does NOT persist its fencing token.
+/// - Finding 1249: `abort_on` after daemon restart clears persisted prepare token.
+/// - Finding 1250: retry after crash between bucket head CAS (token 50) and local store flip
+///   with lower caller token (1) installs authoritative local token 50 so reopen succeeds.
+/// - Finding 1251: corrupt `promote-prepared` marker fails instead of weakening to host default.
+#[cfg(not(madsim))]
+#[test]
+fn promote_ephemeral_review_241_daemon_regressions() {
+    host();
+    let ps = page_size() as usize;
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let daemon = crate::Daemon::process();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+
+    // 1. Finding 1242 & 1248: gate daemon ratchet at storage 1 -> `formats_for_host` advertises
+    // v35, and `prepare_on(token=99)` fails with ENOTSUP WITHOUT persisting token 99.
+    daemon
+        .host
+        .bucket_host()
+        .ratchet()
+        .load(formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS })
+        .unwrap();
+    assert_eq!(
+        crate::peers::formats_for_host(&daemon.host).bucket_layout,
+        bucket_cell::layout::FORMAT_STORAGE_V1,
+        "storage-1 host must advertise v35 bucket_layout to peers (#1242)"
+    );
+    let gated_path = dir.path().join("gated-cell");
+    let gated_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &gated_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let err = control(crate::promote::prepare_on(daemon, gated_path.clone(), 99)).unwrap_err();
+    assert_eq!(crate::control::errno(&err), Some(Errno::ENOTSUP));
+    assert_eq!(
+        local_cell::read_promote_prepared_token_on(daemon.host.local(), &gated_path).unwrap(),
+        None,
+        "storage-gated prepare must not persist its fencing token (#1248)"
+    );
+    // Ratchet forward to storage 2 -> default-token promote must use host default (1), not 99.
+    daemon.host.bucket_host().ratchet().load(formats::Gates::current()).unwrap();
+    assert_eq!(
+        crate::peers::formats_for_host(&daemon.host).bucket_layout,
+        bucket_cell::layout::FORMAT.current
+    );
+    control(crate::promote::promote_on(daemon, gated_path.clone(), 0)).unwrap();
+    let head_gated = control(bucket_cell::head::get(&*bucket, gated_id)).unwrap().unwrap();
+    assert_eq!(head_gated.token, 1, "rejected prepare token 99 must not leak (#1248)");
+
+    // 2. Finding 1249: prepare(token=50), simulate restart (drop in-memory active), abort, then
+    // default-token promote -> must publish host default (1), not 50.
+    let restart_path = dir.path().join("restart-abort-cell");
+    let restart_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &restart_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    control(crate::promote::prepare_on(daemon, restart_path.clone(), 50)).unwrap();
+    control(crate::promote::clear_active_for_test(daemon, &restart_path));
+    control(crate::promote::abort_on(daemon, restart_path.clone())).unwrap();
+    assert_eq!(
+        local_cell::read_promote_prepared_token_on(daemon.host.local(), &restart_path).unwrap(),
+        None
+    );
+    control(crate::promote::promote_on(daemon, restart_path.clone(), 0)).unwrap();
+    let head_restart = control(bucket_cell::head::get(&*bucket, restart_id)).unwrap().unwrap();
+    assert_eq!(head_restart.token, 1, "abort after restart must clear prepare token (#1249)");
+
+    // 3. Finding 1251: corrupt `promote-prepared` marker (`xoken=50`) fails promotion with EIO
+    // rather than silently weakening fencing to host default.
+    let corrupt_path = dir.path().join("corrupt-marker-cell");
+    let _corrupt_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &corrupt_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    std::fs::write(corrupt_path.join(local_cell::PROMOTE_PREPARED_MARKER), b"xoken=50\n").unwrap();
+    let corrupt_err =
+        control(crate::promote::promote_on(daemon, corrupt_path.clone(), 0)).unwrap_err();
+    assert_eq!(
+        crate::control::errno(&corrupt_err),
+        Some(Errno::EIO),
+        "corrupt promote-prepared marker must fail rather than weaken fencing (#1251)"
+    );
+
+    // 4. Finding 1250: simulate crash after bucket Head CAS (token 50) and before local store
+    // flip (by restoring local ephemeral state + `PROMOTING_MARKER` while keeping the committed
+    // bucket head at token 50), then retry `promote_on(token=1)` -> local store gets authoritative
+    // token 50 and reopens cleanly!
+    let retry_path = dir.path().join("retry-token-cell");
+    let retry_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &retry_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let client = CellClient::connect(&socket, &retry_path, 1 << 24).unwrap();
+    write(&client, ExtentId { cell: retry_id.id, sequence: 1 }, 0, &pattern(91, ps)).unwrap();
+    client.commit(Some(b"tok50")).unwrap();
+    drop(client);
+    // Snapshot pre-flip directory into a sibling copy before promoting with token 50.
+    let pre_flip_copy = dir.path().join("retry-token-pre-flip");
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        std::fs::create_dir_all(dst).unwrap();
+        for entry in std::fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let to = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_dir(&entry.path(), &to);
+            } else {
+                std::fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+    copy_dir(&retry_path, &pre_flip_copy);
+    control(crate::promote::promote_on(daemon, retry_path.clone(), 50)).unwrap();
+    // Now `pre_flip_copy` has the ephemeral directory + `PROMOTING_MARKER`, while the bucket
+    // already holds the committed head at `token == 50`. Retrying with `token == 1` must install
+    // authoritative local token 50 so reopening succeeds instead of failing ESTALE!
+    local_cell::mark_promoting_on(daemon.host.local(), &pre_flip_copy).unwrap();
+    control(crate::promote::promote_on(daemon, pre_flip_copy.clone(), 1)).unwrap();
+    assert_eq!(
+        local_cell::host_token(&pre_flip_copy).unwrap(),
+        Some(50),
+        "AlreadyUploaded recovery must install bucket head's authoritative token 50 (#1250)"
+    );
+    let reopened = CellClient::connect(&socket, &pre_flip_copy, 1 << 24).unwrap();
+    assert_eq!(reopened.root().unwrap(), b"tok50");
+}

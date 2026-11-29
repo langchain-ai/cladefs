@@ -867,6 +867,10 @@ impl Bucket for Direct {
     fn random_u64(&self) -> u64 {
         self.0.random_u64()
     }
+
+    fn ratchet(&self) -> &formats::Ratchet {
+        self.0.ratchet()
+    }
 }
 
 /// cladefs: the ID of the version [`versioned`] names.

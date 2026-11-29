@@ -46,13 +46,19 @@ fn v31_heads_convert_to_current_and_map_local_to_ordered() {
     for (name, bytes) in cases {
         match name.as_str() {
             "head-root" => {
-                assert_eq!(Head::decode(CELL, &bytes).unwrap(), head_root());
+                assert_eq!(Head::decode(CELL, &bytes).unwrap(), Head { format: 31, ..head_root() });
             }
             "head-forking" => {
-                assert_eq!(Head::decode(CELL, &bytes).unwrap(), head_forking());
+                assert_eq!(
+                    Head::decode(CELL, &bytes).unwrap(),
+                    Head { format: 31, ..head_forking() }
+                );
             }
             "head-clone" => {
-                assert_eq!(Head::decode(CELL, &bytes).unwrap(), head_clone());
+                assert_eq!(
+                    Head::decode(CELL, &bytes).unwrap(),
+                    Head { format: 31, ..head_clone() }
+                );
             }
             _ => {}
         }
@@ -74,7 +80,7 @@ fn v31_heads_convert_to_current_and_map_local_to_ordered() {
         };
         let bytes = layout::encode(&old);
         let decoded = Head::decode(CELL, &bytes).unwrap();
-        assert_eq!(decoded.format, FORMAT.current);
+        assert_eq!(decoded.format, 31);
         assert_eq!(
             decoded.replication,
             Some(Replication { wish: Wish { f: 1, fsync: expected }, configuration: None })
@@ -83,8 +89,8 @@ fn v31_heads_convert_to_current_and_map_local_to_ordered() {
     }
 }
 
-/// Checks format 32, 33, and 34 heads decode into format 35 heads with `fast_wal: None` (doc-28,
-/// doc-29).
+/// Checks format 32, 33, and 34 heads decode into format 35+ heads with `fast_wal: None` while
+/// preserving their on-disk `format` version (doc-28, doc-29, board 15048).
 #[test]
 fn v32_through_v34_heads_convert_to_current_with_no_fast_wal() {
     for version in [32, 33, 34] {
@@ -92,13 +98,22 @@ fn v32_through_v34_heads_convert_to_current_with_no_fast_wal() {
         for (name, bytes) in cases {
             match name.as_str() {
                 "head-root" => {
-                    assert_eq!(Head::decode(CELL, &bytes).unwrap(), head_root());
+                    assert_eq!(
+                        Head::decode(CELL, &bytes).unwrap(),
+                        Head { format: version, ..head_root() }
+                    );
                 }
                 "head-forking" => {
-                    assert_eq!(Head::decode(CELL, &bytes).unwrap(), head_forking());
+                    assert_eq!(
+                        Head::decode(CELL, &bytes).unwrap(),
+                        Head { format: version, ..head_forking() }
+                    );
                 }
                 "head-clone" => {
-                    assert_eq!(Head::decode(CELL, &bytes).unwrap(), head_clone());
+                    assert_eq!(
+                        Head::decode(CELL, &bytes).unwrap(),
+                        Head { format: version, ..head_clone() }
+                    );
                 }
                 _ => {}
             }

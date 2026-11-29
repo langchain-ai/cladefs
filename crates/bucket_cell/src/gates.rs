@@ -12,7 +12,19 @@
 
 use crate::bucket::{self, Bucket, Created, IfChanged, Updated, Version};
 use crate::{Error, layout};
-use formats::{Gates, Ratchet};
+pub use formats::{Gates, Ratchet};
+
+/// Returns `true` if `bucket` already holds any objects or prefixes (i.e., a pre-ratchet bucket
+/// that predates `layout::FORMATS` rather than a brand-new empty bucket; board 15048, review 241
+/// finding 1246).
+async fn has_objects(bucket: &impl Bucket) -> Result<bool, Error> {
+    let listed = bucket::list_delimited(bucket, "").await?;
+    Ok(!listed.objects.is_empty() || !listed.prefixes.is_empty())
+}
+
+fn pre_ratchet_gates() -> Gates {
+    Gates { storage: formats::gates::OLDEST_STORAGE, fxfs: formats::gates::OLDEST_FXFS }
+}
 
 /// Reads and decodes [`layout::FORMATS`] from `bucket`, or `Ok(None)` if not yet created.
 pub async fn get(bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
@@ -91,7 +103,8 @@ pub async fn ratchet(
                 }
             }
             None => {
-                let base = Gates::current();
+                let base =
+                    if has_objects(bucket).await? { pre_ratchet_gates() } else { Gates::current() };
                 let (next, _) = base.ratchet(storage, fxfs)?;
                 match bucket::create(bucket, layout::FORMATS, next.encode()).await? {
                     Created::Created(_) => return Ok((next, true)),
@@ -107,8 +120,10 @@ pub async fn ratchet(
 ///
 /// - If `formats` exists: validates it against this build (failing hard if either knob was
 ///   ratcheted past what this build supports) and loads it into `ratchet`.
-/// - If `formats` is absent (an unformatted or pre-ratchet bucket): leaves `ratchet` at
-///   `Gates::current()` and returns `Ok(None)`.
+/// - If `formats` is absent on a non-empty (pre-ratchet) bucket: pins `ratchet` to
+///   `OLDEST_STORAGE`/`OLDEST_FXFS` so pre-ratchet buckets stay compatible with older builds until
+///   an operator explicitly ratchets forward (board 15048, review 241 finding 1246).
+/// - If `formats` is absent on a completely empty bucket: leaves `ratchet` at `Gates::current()`.
 pub async fn load_for_host(
     bucket: &impl Bucket,
     ratchet: &Ratchet,
@@ -116,6 +131,9 @@ pub async fn load_for_host(
     if let Some(gates) = get(bucket).await? {
         ratchet.load(gates)?;
         return Ok(Some(gates));
+    }
+    if has_objects(bucket).await? {
+        ratchet.load(pre_ratchet_gates())?;
     }
     Ok(None)
 }

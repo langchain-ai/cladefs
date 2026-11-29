@@ -261,6 +261,12 @@ impl<B: Bucket> Writer<B> {
         &self.budget
     }
 
+    /// The bucket layout format version gated by this writer's bucket ratchet (doc-28, board
+    /// 15048).
+    pub fn bucket_format(&self) -> u32 {
+        layout::format_for_storage(self.bucket.ratchet().storage())
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap()
     }
@@ -324,7 +330,14 @@ impl<B: Bucket> Writer<B> {
     }
 
     fn stop(&self, error: Error) -> Error {
-        self.inner().stopped.get_or_insert(error).clone()
+        let mut inner = self.inner();
+        // Release any retained framed segment bodies immediately so a failed writer never holds
+        // uncharged upload payloads in memory after its budget slot is dropped (board 15048,
+        // review 241 finding 1253).
+        for pending in inner.pending.values_mut() {
+            pending.objects = None;
+        }
+        inner.stopped.get_or_insert(error).clone()
     }
 
     /// Takes a segment, `objects`, as the next to upload ([`Writer::upload`]): one a cell closed,

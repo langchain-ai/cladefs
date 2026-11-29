@@ -410,6 +410,11 @@ mod full_ops {
             });
         }
         let check_decommissioned = async || -> Result<bool, Error> {
+            // `incarnation == 0` marks a standalone ephemeral cell promoted from a daemon without
+            // `CLADEFSD_EPHEMERAL` configured (board 15048, review 241 finding 1247).
+            if incarnation == 0 {
+                return Ok(false);
+            }
             if decommissioned(bucket, incarnation, child).await? {
                 return Ok(true);
             }
@@ -447,16 +452,27 @@ mod full_ops {
             }
             Some(found) if found.deleted() => Err(Error::Deleted),
             Some(found) if found.shredded => Err(crate::keys::shredded(child)),
-            Some(found) if found.promoting.is_none() => {
+            // Only a non-empty committed head (`end > 0`) with `promoting == None` is genuinely
+            // already uploaded; an empty v35 staged head (`end == 0 && token == u64::MAX`) from
+            // before storage v2 is upgraded in place to `promoting = Some(incarnation)` rather
+            // than mistaken for a completed upload (board 15048, review 241 finding 1238).
+            Some(found) if found.end > 0 && found.promoting.is_none() => {
                 Ok(Step::Stop(Promoted::AlreadyUploaded(found)))
             }
             Some(found) if found.promoting == Some(incarnation) => {
                 Ok(Step::Stop(Promoted::Ready(found)))
             }
-            Some(mut found) => {
+            Some(mut found)
+                if found.promoting.is_some()
+                    || (found.end == 0
+                        && found.format <= layout::FORMAT_STORAGE_V1
+                        && found.token == u64::MAX) =>
+            {
                 found.promoting = Some(incarnation);
+                found.token = 0;
                 Ok(Step::Write(found.clone(), Promoted::Ready(found)))
             }
+            Some(_) => Err(Error::IdTaken(child)),
         })
         .await?;
         failpoint!("ephemeral::promote_head");
@@ -492,11 +508,16 @@ mod full_ops {
     ) -> Result<bool, Error> {
         change(bucket, child, Start::Read, |found| match found {
             None => Ok(Step::Stop(false)),
-            Some(found) if found.deleted() => Ok(Step::Stop(false)),
-            Some(found) if found.owner != owner || found.promoting.is_none() => {
+            Some(found) if found.deleted() || found.end != 0 => Ok(Step::Stop(false)),
+            Some(found)
+                if found.owner != owner
+                    || (found.promoting.is_none()
+                        && !(found.format <= layout::FORMAT_STORAGE_V1
+                            && found.token == u64::MAX)) =>
+            {
                 Ok(Step::Stop(false))
             }
-            Some(found) => Ok(Step::Write(ended(found, holder), true)),
+            Some(found) => Ok(Step::Write(ended_abandoned_promotion(found, holder), true)),
         })
         .await
     }
@@ -965,7 +986,8 @@ pub(crate) async fn abandon(bucket: &impl Bucket, child: CellId) -> Result<Head,
 }
 
 /// cladefs: ends `child`'s unpromoted ephemeral-promotion head if and only if it is still staged
-/// by `incarnation` (`!deleted && promoting == Some(incarnation)`, board 15005 / review 236).
+/// empty by `incarnation` (`!deleted && end == 0 && promoting == Some(incarnation)`, board 15005 /
+/// review 236, board 15048 / review 241 findings 1254 & 1258).
 /// Called by the collector once `incarnation` is decommissioned and by [`promote_ephemeral`]'s
 /// post-write decommission rollback; if cutover already cleared `promoting` or another host took
 /// over after migration, leaves the head untouched and returns it.
@@ -976,16 +998,29 @@ pub(crate) async fn abandon_promotion(
 ) -> Result<Head, Error> {
     change(bucket, child, Start::Read, |found| match found {
         None => Err(Error::NoCell),
-        Some(found) if found.deleted() || found.promoting != Some(incarnation) => {
+        Some(found)
+            if found.deleted() || found.end != 0 || found.promoting != Some(incarnation) =>
+        {
             Ok(Step::Stop(found))
         }
         Some(found) => {
             let holder = found.holder;
-            let abandoned = ended(found, holder);
+            let abandoned = ended_abandoned_promotion(found, holder);
             Ok(Step::Write(abandoned.clone(), abandoned))
         }
     })
     .await
+}
+
+/// Ends an abandoned pre-cutover promotion head. For a forked cell (`Made::Clone(origin)`),
+/// downgrades `made` to `Made::Forking { origin, version: 0 }` so child GC retires its parent
+/// clone reference **with a retirement mark** (preventing a delayed `refer_in_parent` PUT from
+/// pinning parent data after child GC finishes; board 15048, review 241 finding 1254).
+fn ended_abandoned_promotion(mut head: Head, holder: u64) -> Head {
+    if let crate::record::Made::Clone(origin) = head.made {
+        head.made = crate::record::Made::Forking { origin, version: 0 };
+    }
+    ended(head, holder)
 }
 
 /// `head`, ended: its final epoch, which no writer takes, as `holder` ended it. What it names, it
@@ -1599,17 +1634,25 @@ mod tests {
                 Decommissioned { retired: 0, left: 0 }
             );
             collector.collect_cell(&*bucket, stranded, 105).await.unwrap();
+            let stranded_head = head::get(&*bucket, stranded)
+                .await
+                .unwrap()
+                .expect("abandoned promoting fork head stays as Made::Forking tombstone (#1254)");
             assert!(
-                head::get(&*bucket, stranded).await.unwrap().is_none(),
-                "child GC must abandon and remove stranded prepared head even after parent GC \
-                 deleted the ephemeral index (review 236 #1218)"
+                stranded_head.deleted() && stranded_head.forking().is_some(),
+                "child GC must end stranded prepared fork as Made::Forking so its ref retires \
+                 marked (review 236 #1218, review 241 #1254): {stranded_head:?}"
             );
+            let stranded_ref = layout::reference(origin.parent, origin.at, stranded);
             assert!(
-                bucket::head(&*bucket, &layout::reference(origin.parent, origin.at, stranded))
-                    .await
-                    .unwrap()
-                    .is_none(),
+                bucket::head(&*bucket, &stranded_ref).await.unwrap().is_none(),
                 "child GC must retire stranded prepared clone reference"
+            );
+            let stranded_mark = layout::retired_of(&stranded_ref).unwrap();
+            assert!(
+                bucket::head(&*bucket, &stranded_mark).await.unwrap().is_some(),
+                "abandoned promoting fork must leave a retirement mark so delayed refer_in_parent \
+                 PUTs cannot pin parent data (review 241 #1254)"
             );
 
             // Promoted child (`promoting == None`) must NOT be affected by decommissioning its old
@@ -2013,6 +2056,328 @@ mod tests {
             let loc = recovered.state.extents.get(&p_ext).expect("inherited extent must remain");
             let data = crate::fetch::read(&routed_b, cwriter.keys(), p_ext, loc).await.unwrap();
             assert_eq!(data, b"cross-bucket-parent-data");
+        });
+    }
+
+    /// Board 15048 (review 241 findings 1238, 1239, 1240, 1243, 1244, 1245, 1246, 1253, 1254,
+    /// 1256, 1258): storage v1 ratchet completeness, v35 interrupted-promotion upgrade safety,
+    /// malformed promoting head rejection, delayed clone-ref GC safety, and v35 head reporting.
+    #[test]
+    fn promote_ephemeral_review_241_regressions() {
+        use crate::Writer;
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::cell::Kind;
+        use crate::collector::Collector;
+        use crate::gc_metrics::{Shared, SweepReport};
+        use crate::keys::testing as test_keys;
+        use crate::object_bucket::ObjectBucket;
+        use crate::sweep::{Limits, Sweep};
+        use object_store::memory::InMemory;
+        use std::sync::Arc;
+        use storage_device::ExtentId;
+
+        futures::executor::block_on(async {
+            // 1. Finding 1238: an interrupted v35 staged promotion head (`format == 35, end == 0,
+            // token == u64::MAX`) must be upgraded in place to `Promoted::Ready` (`promoting =
+            // Some(inc), token = 0`) instead of mistaken for `AlreadyUploaded`.
+            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let kms = test_keys::host_kms();
+            let v35_cell = test_cell(60);
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, v35_cell).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                v35_cell,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let pkeys = PromoteKeys {
+                owner: 0x3535,
+                kek: Some(kek.clone()),
+                deks: vec![dek],
+                inherited: Vec::new(),
+            };
+            let mut legacy = Head::of(Made::Root, 0x3535);
+            legacy.kind = Some(Kind::Fxfs);
+            legacy.token = u64::MAX;
+            legacy.keks.push(kek);
+            legacy.deks = pkeys.deks.clone();
+            let (_, v35_bytes) = legacy.encode_for_storage(1).unwrap();
+            bucket::create(&*bucket, &layout::head(v35_cell), v35_bytes.clone()).await.unwrap();
+
+            // Finding 1256: decoding the on-disk v35 head preserves `format == 35`, so GC metrics
+            // report it in `head_versions[35]` and `lagging_heads[35]`.
+            let decoded_v35 = head::get(&*bucket, v35_cell).await.unwrap().unwrap();
+            assert_eq!(decoded_v35.format, layout::FORMAT_STORAGE_V1);
+            let metrics_shared = Arc::new(Shared::<SweepReport>::default());
+            Collector::new()
+                .observer(Some(metrics_shared.clone()))
+                .collect_cell(&*bucket, v35_cell, 1)
+                .await
+                .unwrap();
+            let report = metrics_shared.take();
+            assert_eq!(report.formats.head_versions.get(&layout::FORMAT_STORAGE_V1), Some(&1));
+            assert_eq!(
+                report.formats.lagging_heads.get(&layout::FORMAT_STORAGE_V1).map(Vec::len),
+                Some(1)
+            );
+
+            // Upgrading the legacy v35 staged head must yield `Promoted::Ready` (never
+            // `AlreadyUploaded`), upgrading it to v36 with `promoting = Some(inc), token = 0`.
+            let upgraded = promote_ephemeral(&*bucket, v35_cell, Kind::Fxfs, None, 0x777, &pkeys)
+                .await
+                .unwrap();
+            assert!(
+                matches!(upgraded, Promoted::Ready(ref h) if h.promoting == Some(0x777) && h.token == 0),
+                "interrupted v35 staged head must upgrade to Ready, got {upgraded:?} (#1238)"
+            );
+
+            // 2. Finding 1258: malformed v36 head with `promoting = Some(_)` and `end > 0` is
+            // rejected by `Head::decode` as `Corrupt`, and GC refuses the pass without modifying
+            // or deleting committed segments.
+            let corrupt_cell = test_cell(61);
+            create(&*bucket, corrupt_cell, 1).await.unwrap();
+            let cw = Writer::open(bucket.clone(), corrupt_cell, 1, 0).await.unwrap();
+            let mut cchain = cw.chain();
+            let cseg = SegmentBuilder::from(Commit {
+                tag: cchain.tag(1),
+                extents: vec![(ExtentId::new(corrupt_cell.id, 1), b"keep-me".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .close(&mut cchain)
+            .frame(cw.keys().encrypting());
+            let cs = cw.add_segment(cseg).unwrap();
+            cw.upload(cs).await.unwrap();
+            cw.acknowledge().await.unwrap();
+            let mut bad_head = head::get(&*bucket, corrupt_cell).await.unwrap().unwrap();
+            bad_head.promoting = Some(0xDEAD);
+            let bad_bytes = layout::encode(&bad_head);
+            assert!(
+                matches!(Head::decode(corrupt_cell, &bad_bytes), Err(Error::Corrupt(_))),
+                "Head::decode must reject promoting=Some with end>0 (#1258)"
+            );
+            bucket::create(
+                &*bucket,
+                &layout::decommissioned(crate::identity::NAMED, 0xDEAD),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            let seg_key = layout::segment(corrupt_cell, cs, cw.epoch());
+            bucket
+                .put(&layout::head(corrupt_cell), bad_bytes.into(), bucket::PutMode::Overwrite)
+                .await
+                .unwrap();
+            let gc_err =
+                Collector::new().collect_cell(&*bucket, corrupt_cell, 2).await.unwrap_err();
+            assert!(matches!(gc_err, Error::Corrupt(_)));
+            assert!(
+                bucket::head(&*bucket, &seg_key).await.unwrap().is_some(),
+                "committed segment must not be deleted on malformed promoting head (#1258)"
+            );
+
+            // 3. Finding 1239 & 1240 & 1243: at storage 1, `Unframed::frame_as(..., 35)` writes a
+            // v35 segment footer, `recovery::checkpoint_at` writes a v35 checkpoint, and `Sweep`
+            // (wrapping `Counted<B>`) writes a v35 collector lease.
+            let v1_store = Arc::new(InMemory::new());
+            let v1_ratchet = Arc::new(
+                formats::Ratchet::from_gates(formats::Gates {
+                    storage: 1,
+                    fxfs: formats::gates::CURRENT_FXFS,
+                })
+                .unwrap(),
+            );
+            let v1_bucket =
+                Arc::new(ObjectBucket::new(v1_store.clone(), "").with_ratchet(v1_ratchet));
+            let v1_cell = test_cell(62);
+            create(&*v1_bucket, v1_cell, 1).await.unwrap();
+            let w1 = Writer::open(v1_bucket.clone(), v1_cell, 1, 0).await.unwrap();
+            let mut ch1 = w1.chain();
+            let obj1 = SegmentBuilder::from(Commit {
+                tag: ch1.tag(1),
+                extents: vec![(ExtentId::new(v1_cell.id, 1), b"v1-data".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut ch1)
+            .frame_as(w1.keys().encrypting(), layout::FORMAT_STORAGE_V1);
+            let seg_bytes = obj1.segment.read().unwrap();
+            let footer_raw = extent_frame::footer(&seg_bytes, &extent_frame::NoKeys).unwrap();
+            let footer_ver: u32 = layout::decode(&footer_raw[..4]).unwrap();
+            assert_eq!(footer_ver, layout::FORMAT_STORAGE_V1, "segment footer must be v35 (#1239)");
+            let s1 = w1.add_segment(obj1).unwrap();
+            w1.upload(s1).await.unwrap();
+            w1.acknowledge().await.unwrap();
+            crate::recovery::checkpoint_at(
+                &*v1_bucket,
+                v1_cell,
+                s1,
+                crate::keys::Parents::Held(w1.keys()),
+            )
+            .await
+            .unwrap();
+            let cp_key = layout::checkpoint(v1_cell, s1, w1.epoch());
+            let cp_obj = bucket::get(&*v1_bucket, &cp_key).await.unwrap().unwrap();
+            let cp_decoded = extent_frame::table::decode(
+                &cp_obj.bytes,
+                &extent_frame::NoKeys,
+                formats::Format { name: "bucket layout (v35)", oldest: 31, current: 35 },
+            );
+            assert!(
+                cp_decoded.is_ok(),
+                "fork-created checkpoint at storage 1 must be readable by v35 (#1240): {cp_decoded:?}"
+            );
+            let sweep = Sweep {
+                mode: crate::sweep::Mode::Delete,
+                at_once: 1,
+                lease: 60_000,
+                slowest: 0,
+                spawned: false,
+            };
+            sweep
+                .run_limited(
+                    &v1_bucket,
+                    Option::<&Arc<ObjectBucket>>::None,
+                    None,
+                    &Limits::default(),
+                    |_| {},
+                )
+                .await;
+            let lease_obj =
+                bucket::get(&*v1_bucket, &layout::collector_lease(v1_cell)).await.unwrap().unwrap();
+            let lease_ver: u32 = layout::decode(&lease_obj.bytes[..4]).unwrap();
+            assert_eq!(
+                lease_ver,
+                layout::FORMAT_STORAGE_V1,
+                "Sweep/Counted must write v35 lease (#1243)"
+            );
+
+            // 4. Finding 1244 & 1245: interrupted format retry on a storage-1 bucket writes v35
+            // Identity and Registry even from a default-ratchet CLI handle, and `record_master_key`
+            // keeps the Registry at v35.
+            let fmt_bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            bucket::create(&fmt_bucket, layout::FORMATS, v1_gates.encode()).await.unwrap();
+            let id = crate::identity::format(
+                &fmt_bucket,
+                &crate::identity::Details {
+                    master_key_id: Some("k1".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                id.format,
+                layout::FORMAT_STORAGE_V1,
+                "format retry must write v35 identity (#1244)"
+            );
+            let reg_obj = bucket::get(&fmt_bucket, layout::BUCKETS).await.unwrap().unwrap();
+            let reg_ver: u32 = layout::decode(&reg_obj.bytes[..4]).unwrap();
+            assert_eq!(
+                reg_ver,
+                layout::FORMAT_STORAGE_V1,
+                "format retry must write v35 registry (#1244)"
+            );
+            let rotated = crate::identity::record_master_key(&fmt_bucket, id.number, "k2")
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                rotated.format,
+                layout::FORMAT_STORAGE_V1,
+                "record_master_key must write v35 registry at storage 1 (#1245)"
+            );
+
+            // 5. Finding 1246: pre-ratchet non-empty bucket with no `formats` object pins host
+            // ratchet to `OLDEST_STORAGE` (1) instead of silently enabling v36.
+            let pre_ratchet = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            bucket::create(&pre_ratchet, &layout::head(test_cell(63)), v35_bytes).await.unwrap();
+            let host_ratchet = formats::Ratchet::current();
+            assert_eq!(
+                crate::gates::load_for_host(&pre_ratchet, &host_ratchet).await.unwrap(),
+                None
+            );
+            assert_eq!(
+                host_ratchet.storage(),
+                formats::gates::OLDEST_STORAGE,
+                "non-empty pre-ratchet bucket without formats must stay at OLDEST_STORAGE (#1246)"
+            );
+
+            // 6. Finding 1254: even if a delayed `refer_in_parent` PUT lands AFTER child GC has
+            // abandoned and swept a promoting fork, the retirement mark stays and parent GC still
+            // reclaims the dropped parent version's data.
+            let p54 = test_cell(64);
+            let c54 = test_cell(65);
+            create(&*bucket, p54, 1).await.unwrap();
+            let pw54 = Writer::open(bucket.clone(), p54, 1, 0).await.unwrap();
+            let mut pch54 = pw54.chain();
+            let pseg54 = SegmentBuilder::from(Commit {
+                tag: pch54.tag(1),
+                extents: vec![(ExtentId::new(p54.id, 1), b"p54-data".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut pch54)
+            .frame(pw54.keys().encrypting());
+            let ps54 = pw54.add_segment(pseg54).unwrap();
+            pw54.upload(ps54).await.unwrap();
+            pw54.acknowledge().await.unwrap();
+            pw54.checkpoint().await.unwrap();
+            let origin54 = Origin { parent: p54, at: ps54, epoch: pw54.epoch() };
+            let inc54 = 0x5454_u64;
+            let (ks54, kek54) = crate::keys::new_cell_kek(&kms, c54).await.unwrap();
+            let dek54 = crate::keys::wrap_dek(
+                (&ks54, kek54.generation),
+                c54,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let inh54 = crate::keys::inherit(pw54.keys(), c54, (&ks54, kek54.generation));
+            let pk54 =
+                PromoteKeys { owner: 0x54, kek: Some(kek54), deks: vec![dek54], inherited: inh54 };
+            promote_ephemeral(&*bucket, c54, Kind::Fxfs, Some(origin54), inc54, &pk54)
+                .await
+                .unwrap();
+            pw54.drop_versions(&BTreeSet::from([1])).await.unwrap();
+            // Decommission inc54 and sweep child c54 -> retires ref WITH mark.
+            bucket::create(
+                &*bucket,
+                &layout::decommissioned(crate::identity::NAMED, inc54),
+                Vec::new(),
+            )
+            .await
+            .unwrap();
+            Collector::new().collect_cell(&*bucket, c54, 10).await.unwrap();
+            let late_ref = layout::reference(p54, origin54.at, c54);
+            let mark_key = layout::retired_of(&late_ref).unwrap();
+            assert!(
+                bucket::head(&*bucket, &mark_key).await.unwrap().is_some(),
+                "abandoned promoting fork must leave a retirement mark (#1254)"
+            );
+            // Deliver a delayed `refer_in_parent` PUT AFTER child GC completed.
+            bucket::create(&*bucket, &late_ref, layout::encode(&layout::Reference::of(0x54)))
+                .await
+                .unwrap();
+            // Delete parent and sweep parent: pass 1 reaps the stale delayed reference via the
+            // retirement mark, and pass 2 reclaims parent's data.
+            delete(&*bucket, p54, 99, 10).await.unwrap();
+            Collector::new().collect_cell(&*bucket, p54, 11).await.unwrap();
+            assert!(
+                bucket::head(&*bucket, &late_ref).await.unwrap().is_none(),
+                "parent GC pass 1 must reap delayed reference marked retired (#1254)"
+            );
+            Collector::new().collect_cell(&*bucket, p54, 12).await.unwrap();
+            assert!(
+                bucket::head(&*bucket, &layout::segment(p54, ps54, pw54.epoch()))
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "parent data must be collected despite delayed refer_in_parent PUT (#1254)"
+            );
         });
     }
 }

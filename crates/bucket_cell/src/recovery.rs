@@ -1444,7 +1444,8 @@ pub async fn checkpoint_at(
                 // meanwhile, revoked in place (board 14744).
                 let encrypting = keys.try_encrypting()?;
                 debug_assert_eq!(encrypting.1.cell, cell.id);
-                let checkpoint = crate::checkpoint::encode(&state, encrypting);
+                let format = layout::format_for_storage(bucket.ratchet().storage());
+                let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format);
                 bucket::create(bucket, &key, checkpoint).await?;
                 return Ok(());
             }

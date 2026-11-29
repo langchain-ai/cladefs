@@ -259,10 +259,17 @@ pub struct Unframed {
 }
 
 impl Unframed {
-    /// Its objects, framed: the segment's, and its extents of their own's, at their keys. cladefs:
-    /// encrypted as `encrypting` says, its writer's DEK (TASK-411.3).
+    /// Its objects, framed (tests only: production callers must use [`Unframed::frame_as`] with
+    /// the bucket's storage-gated format, board 15048).
+    #[cfg(any(test, feature = "testing"))]
     pub fn frame(self, encrypting: impl layout::KeyArg) -> Objects {
-        self.data.frame(&self.footer, encrypting.as_key())
+        self.frame_as(encrypting, layout::FORMAT.current)
+    }
+
+    /// Like [`Unframed::frame`], tagging segment and own-extent footers with bucket layout version
+    /// `format` (doc-28, board 15048) and moving the unframed buffer without cloning it.
+    pub fn frame_as(self, encrypting: impl layout::KeyArg, format: u32) -> Objects {
+        self.data.into_frame_as(self.footer, encrypting.as_key(), format)
     }
 }
 
@@ -279,10 +286,21 @@ pub struct Data {
 }
 
 impl Data {
-    /// The objects of the segment `footer` stamps, holding this data: the segment's, and its
-    /// extents of their own's, at the keys `footer` names them at. cladefs: encrypted as
-    /// `encrypting` says (TASK-411.3).
+    /// The objects of the segment `footer` stamps (tests only: production callers must use
+    /// [`Data::frame_as`] with the bucket's storage-gated format, board 15048).
+    #[cfg(any(test, feature = "testing"))]
     pub fn frame(&self, footer: &Footer, encrypting: impl layout::KeyArg) -> Objects {
+        self.frame_as(footer, encrypting, layout::FORMAT.current)
+    }
+
+    /// Like [`Data::frame`], tagging segment and own-extent footers with bucket layout version
+    /// `format` (doc-28, board 15048).
+    pub fn frame_as(
+        &self,
+        footer: &Footer,
+        encrypting: impl layout::KeyArg,
+        format: u32,
+    ) -> Objects {
         let encrypting = encrypting.as_key();
         let own = (footer.own())
             .map(|(extent, location)| {
@@ -290,7 +308,7 @@ impl Data {
                     Some(framed) => framed.clone(),
                     None => {
                         let data = self.own.get(&extent.sequence).expect("sealed on its own");
-                        layout::own_extent(extent, data, encrypting)
+                        layout::own_extent_as(extent, data, encrypting, format)
                     }
                 };
                 (location.key.clone(), framed.into())
@@ -300,10 +318,37 @@ impl Data {
         let segment = Segment { data: self.segment.clone(), footer: footer.clone() };
         Objects {
             footer: footer.clone(),
-            segment: segment.encode(encrypting).into(),
+            segment: segment.encode_as(encrypting, format).into(),
             own,
             data_len,
         }
+    }
+
+    /// Consuming variant of [`Data::frame_as`] that moves `self.segment` without cloning it
+    /// (board 15048, review 241 finding 1252).
+    fn into_frame_as(
+        mut self,
+        footer: Footer,
+        encrypting: impl layout::KeyArg,
+        format: u32,
+    ) -> Objects {
+        let encrypting = encrypting.as_key();
+        let own = (footer.own())
+            .map(|(extent, location)| {
+                let framed = match self.own_preframed.remove(&extent.sequence) {
+                    Some(framed) => framed,
+                    None => {
+                        let data = self.own.get(&extent.sequence).expect("sealed on its own");
+                        layout::own_extent_as(extent, data, encrypting, format)
+                    }
+                };
+                (location.key.clone(), framed.into())
+            })
+            .collect();
+        let data_len = self.segment.len() as u64;
+        let segment = Segment { data: self.segment, footer };
+        let encoded = segment.encode_as(encrypting, format);
+        Objects { footer: segment.footer, segment: encoded.into(), own, data_len }
     }
 }
 

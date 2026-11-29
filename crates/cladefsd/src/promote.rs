@@ -19,6 +19,7 @@
 
 use crate::Daemon;
 use crate::control::saying;
+use bucket_cell::Bucket as _;
 use bucket_cell::Writer;
 use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::cell::Kind;
@@ -90,7 +91,7 @@ struct ActivePromotion {
     /// a subsequent default-token `PromoteEphemeralCell` publishes it (board 15005, review 236
     /// finding 1224).
     requested_token: u64,
-    writer: Arc<Writer<RoutedBucket>>,
+    writer: Mutex<Option<Arc<Writer<RoutedBucket>>>>,
     _ring_hold: RingHold,
     commit_tag: u64,
     chain: tokio::sync::Mutex<Chain>,
@@ -300,19 +301,6 @@ fn read_meta(daemon: &Daemon, path: &Path, rpc: &str) -> Result<EphemeralMeta, S
         crate::cells::exists(&path.join(local_cell::PROMOTED_MARKER)).map_err(control_errno)?;
     let ephemeral = local_cell::host_ephemeral(path).map_err(|_| control_errno(Errno::ENOENT))?;
     let cell = local_cell::host_cell(path).map_err(|_| control_errno(Errno::ENOENT))?;
-    // Refuse promoting an ephemeral cell whose journal entry still records an incoming
-    // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
-    // migration (board 15005, review 236 finding 1216).
-    if ephemeral {
-        let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
-        let entry = host.entry(cell).map_err(|err| {
-            log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
-            control_errno(Errno::EIO)
-        })?;
-        if entry.is_some_and(|e| e.migrating.is_some()) {
-            return Err(control_errno(Errno::EBUSY));
-        }
-    }
     let kind = local_cell::host_kind(path)
         .map_err(|_| control_errno(Errno::EINVAL))?
         .ok_or_else(|| control_errno(Errno::EINVAL))?;
@@ -352,6 +340,25 @@ fn read_meta(daemon: &Daemon, path: &Path, rpc: &str) -> Result<EphemeralMeta, S
         at: parent.at,
         epoch: parent.epoch,
     });
+    // Refuse promoting an ephemeral cell whose journal entry still records an incoming
+    // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
+    // migration (board 15005, review 236 finding 1216). Forked cells require `CLADEFSD_EPHEMERAL`;
+    // standalone disk cells may be created and promoted even when `CLADEFSD_EPHEMERAL` is unset
+    // (board 15048, review 241 finding 1247).
+    let host_res = ephemeral_host::host_on(&daemon.host);
+    match host_res {
+        Ok(host) => {
+            let entry = host.entry(cell).map_err(|err| {
+                log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
+                control_errno(Errno::EIO)
+            })?;
+            if entry.is_some_and(|e| e.migrating.is_some()) {
+                return Err(control_errno(Errno::EBUSY));
+            }
+        }
+        Err(Errno::ENOTSUP) if origin.is_none() => {}
+        Err(err) => return Err(control_errno(err)),
+    }
     Ok(EphemeralMeta {
         cell,
         kind,
@@ -371,9 +378,50 @@ fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> 
     })
 }
 
-fn ephemeral_incarnation(daemon: &Daemon) -> Result<u64, Status> {
-    let host = ephemeral_host::host_on(&daemon.host).map_err(control_errno)?;
-    Ok(host.incarnation())
+fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64, Status> {
+    match ephemeral_host::host_on(&daemon.host) {
+        Ok(host) => Ok(host.incarnation()),
+        // Standalone ephemeral disk cells can be created and promoted on daemons without
+        // `CLADEFSD_EPHEMERAL` (board 15048, review 241 finding 1247).
+        Err(Errno::ENOTSUP) if origin.is_none() => Ok(0),
+        Err(err) => Err(control_errno(err)),
+    }
+}
+
+/// Checks that `bucket`'s storage format ratchet supports v36 `Head::promoting` BEFORE writing
+/// any local prepare markers or tokens (board 15048, review 241 finding 1248).
+fn check_storage_gate(bucket: &RoutedBucket, context: &str) -> Result<(), Status> {
+    let storage = bucket.ratchet().storage();
+    if storage < bucket_cell::layout::STORAGE_PROMOTING_HEAD {
+        return Err(bucket_err_status(
+            context,
+            bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_PROMOTING_HEAD,
+                gated: storage,
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Conservative upload-budget reservation for one staged promotion segment: accounts for raw
+/// extents, segment footer metadata (extents, frees, spent set, root, framing overhead), and the
+/// concurrent `Body::read()` copy held during the bucket PUT (board 15048, review 241 #1252).
+fn segment_budget_bytes(
+    raw_extent_bytes: u64,
+    extents: usize,
+    frees: usize,
+    spent_runs: usize,
+    root_len: usize,
+) -> u64 {
+    let footer_est = (extents as u64)
+        .saturating_mul(64)
+        .saturating_add((frees as u64).saturating_mul(32))
+        .saturating_add((spent_runs as u64).saturating_mul(24))
+        .saturating_add(root_len as u64)
+        .saturating_add(4096);
+    raw_extent_bytes.saturating_add(footer_est).saturating_mul(2).max(1)
 }
 
 fn spawn_mirror_if_needed(
@@ -433,7 +481,8 @@ pub async fn prepare_on(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url)?;
-    let incarnation = ephemeral_incarnation(daemon)?;
+    check_storage_gate(&bucket, &format!("preparing promotion of {}", meta.cell))?;
+    let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
 
@@ -485,7 +534,7 @@ pub async fn prepare_on(
     let active = Arc::new(ActivePromotion {
         cell: meta.cell,
         requested_token,
-        writer: Arc::new(writer),
+        writer: Mutex::new(Some(Arc::new(writer))),
         _ring_hold: ring_hold,
         commit_tag,
         chain: tokio::sync::Mutex::new(chain),
@@ -519,6 +568,9 @@ async fn precopy_loop(
         }
         if let Err(err) = precopy_round(&daemon, &active, &path).await {
             active.healthy.store(false, Ordering::Release);
+            // Drop the failed writer immediately so it retains no segment buffers while waiting
+            // for abort or cutover (board 15048, review 241 finding 1253).
+            *active.writer.lock().unwrap() = None;
             log::warn!("cladefsd: pre-copy round for {} stopped: {err}", active.cell);
             break;
         }
@@ -538,6 +590,9 @@ async fn precopy_round(
     active: &ActivePromotion,
     path: &Path,
 ) -> Result<(), String> {
+    let Some(writer) = active.writer.lock().unwrap().clone() else {
+        return Ok(());
+    };
     let Some(oc) = daemon.table.instance(path) else {
         return Ok(());
     };
@@ -561,7 +616,7 @@ async fn precopy_round(
         return Ok(());
     }
 
-    let segment_limit = PROMOTE_SEGMENT_BYTES.min(active.writer.budget().limits().bytes.max(1));
+    let segment_limit = PROMOTE_SEGMENT_BYTES.min((writer.budget().limits().bytes / 2).max(1));
     let mut chunks: Vec<Vec<(ExtentId, u64)>> = Vec::new();
     let mut cur: Vec<(ExtentId, u64)> = Vec::new();
     let mut cur_bytes = 0u64;
@@ -582,7 +637,8 @@ async fn precopy_round(
             break;
         }
         let est_bytes: u64 = chunk.iter().map(|(_, len)| *len).sum();
-        let slot = active.writer.budget().hold(Priority::Ahead, est_bytes.max(1)).await;
+        let grant_bytes = segment_budget_bytes(est_bytes, chunk.len(), 0, 0, 0);
+        let slot = writer.budget().hold(Priority::Ahead, grant_bytes).await;
         let mut batch: Vec<(ExtentId, Vec<u8>)> = Vec::with_capacity(chunk.len());
         for (extent, len) in chunk {
             if *active.stop.borrow() {
@@ -615,7 +671,7 @@ async fn precopy_round(
             }
         }
         if !batch.is_empty() && !*active.stop.borrow() {
-            upload_continued_batch(active, batch, slot).await?;
+            upload_continued_batch(active, &writer, batch, slot).await?;
         }
     }
     Ok(())
@@ -623,27 +679,23 @@ async fn precopy_round(
 
 async fn upload_continued_batch(
     active: &ActivePromotion,
+    writer: &Writer<RoutedBucket>,
     batch: Vec<(ExtentId, Vec<u8>)>,
     slot: bucket_cell::fetch::Slot,
 ) -> Result<(), String> {
     let batch_ids: Vec<ExtentId> = batch.iter().map(|(id, _)| *id).collect();
     let batch_bytes: u64 = batch.iter().map(|(_, b)| b.len() as u64).sum();
-    let encrypting = active
-        .writer
-        .keys()
-        .try_encrypting()
-        .map_err(|err| format!("getting encrypting key: {err}"))?;
+    let encrypting =
+        writer.keys().try_encrypting().map_err(|err| format!("getting encrypting key: {err}"))?;
+    let bucket_format = writer.bucket_format();
     let objects = {
         let mut chain = active.chain.lock().await;
         let unframed = SegmentBuilder::continued(active.commit_tag, batch, &mut chain);
-        unframed.frame(encrypting)
+        unframed.frame_as(encrypting, bucket_format)
     };
-    let segment = active
-        .writer
-        .add_segment(objects)
-        .map_err(|err| format!("staging pre-copy segment: {err}"))?;
-    active
-        .writer
+    let segment =
+        writer.add_segment(objects).map_err(|err| format!("staging pre-copy segment: {err}"))?;
+    writer
         .upload_pregranted(segment, slot)
         .await
         .map_err(|err| format!("uploading pre-copy segment {segment}: {err}"))?;
@@ -770,23 +822,33 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url)?;
-    let incarnation = ephemeral_incarnation(&daemon)?;
+    check_storage_gate(&bucket, &format!("promoting {}", meta.cell))?;
+    let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
 
     // Mark promote-prepared before creating the bucket Head so deleting after a failed upload
     // always knows to end any unpromoted Head (`promoting.is_some()`) and retire its clone ref.
-    let mark_path = path.clone();
-    let local = Arc::clone(daemon.host.local());
-    let persisted_token = (effective_requested != 0).then_some(effective_requested);
-    crate::cells::blocking(move || {
-        local_cell::mark_promote_prepared_on(&local, &mark_path, persisted_token).map_err(|err| {
-            log::warn!("cladefsd: marking promote-prepared on {}: {err:#}", mark_path.display());
-            Errno::EIO
+    // Skip overwriting `promote-prepared` once `meta.promoting` is already set (cutover already
+    // crossed the commit barrier; board 15048, review 241 finding 1250).
+    if !meta.promoting {
+        let mark_path = path.clone();
+        let local = Arc::clone(daemon.host.local());
+        let persisted_token = (effective_requested != 0).then_some(effective_requested);
+        crate::cells::blocking(move || {
+            local_cell::mark_promote_prepared_on(&local, &mark_path, persisted_token).map_err(
+                |err| {
+                    log::warn!(
+                        "cladefsd: marking promote-prepared on {}: {err:#}",
+                        mark_path.display()
+                    );
+                    Errno::EIO
+                },
+            )
         })
-    })
-    .await
-    .map_err(control_errno)?;
+        .await
+        .map_err(control_errno)?;
+    }
 
     let promoted = lifecycle::promote_ephemeral(
         &*bucket,
@@ -799,19 +861,24 @@ async fn promote_inner(
     .await
     .map_err(|err| bucket_err_status(&format!("promoting {}", meta.cell), err))?;
 
-    let (final_commit, final_capacity, stats) = match promoted {
+    let (final_commit, final_capacity, final_token, stats) = match promoted {
         Promoted::AlreadyUploaded(head) => {
             // Only treat an already-uploaded bucket head as our own crash recovery if this host
-            // previously crossed the durable `PROMOTING_MARKER` commit barrier (review 231 #1171).
-            if !meta.promoting {
+            // previously crossed the durable `PROMOTING_MARKER` commit barrier AND the head
+            // actually holds committed segments (`head.end > 0`; review 231 #1171, review 241
+            // #1238).
+            if !meta.promoting || head.end == 0 {
                 return Err(saying(
                     Errno::EEXIST,
                     format!(
-                        "cell {} is already uploaded in the bucket without a local promoting marker",
+                        "cell {} is already present in the bucket without a recoverable committed promotion",
                         meta.cell
                     ),
                 ));
             }
+            // Authoritative token already committed in the bucket head (board 15048, review 241
+            // finding 1250).
+            let committed_token = head.token;
             let ring = upload::open_ephemeral_ring(
                 &bucket,
                 &runtime,
@@ -831,21 +898,25 @@ async fn promote_inner(
             .await
             .map_err(|err| bucket_err_status("recovering already-uploaded promoted cell", err))?;
             let capacity = recovered.state.capacity;
-            (recovered.state.last_commit, capacity, Progress::default())
+            (recovered.state.last_commit, capacity, committed_token, Progress::default())
         }
         Promoted::Ready(_) => {
             // Reuse active pre-copy writer if it is healthy; otherwise take a fresh writer at the
             // next epoch (cleanly discarding any stopped/fenced/failed pre-copy).
-            let reusable = active
-                .as_ref()
-                .filter(|p| p.healthy.load(Ordering::Acquire) && p.writer.stopped().is_none());
+            let reusable = active.as_ref().and_then(|p| {
+                if !p.healthy.load(Ordering::Acquire) {
+                    return None;
+                }
+                let writer = p.writer.lock().unwrap().clone()?;
+                writer.stopped().is_none().then_some((p, writer))
+            });
             let (writer, _fresh_hold, mut chain, commit_tag, precopied, mut stats) = match reusable
             {
-                Some(promo) => {
+                Some((promo, writer)) => {
                     let chain = *promo.chain.lock().await;
                     let precopied = promo.uploaded.lock().await.clone();
                     let stats = *promo.stats.lock().unwrap();
-                    (Arc::clone(&promo.writer), None, chain, promo.commit_tag, precopied, stats)
+                    (writer, None, chain, promo.commit_tag, precopied, stats)
                 }
                 None => {
                     let (writer, ring_hold) = upload::promote_take_writer(
@@ -912,11 +983,13 @@ async fn promote_inner(
                 .keys()
                 .try_encrypting()
                 .map_err(|err| bucket_err_status("getting encrypting key", err))?;
+            let bucket_format = writer.bucket_format();
 
             // Partition `remaining` into budget-bounded segment chunks. Every chunk except the
             // last is an intermediate `Continued` segment; the last chunk (even if empty) ends
             // `commit_tag` with `final_frees`, `root`, `capacity`, and `next_sequence`.
-            let segment_limit = PROMOTE_SEGMENT_BYTES.min(writer.budget().limits().bytes.max(1));
+            let segment_limit =
+                PROMOTE_SEGMENT_BYTES.min((writer.budget().limits().bytes / 2).max(1));
             let mut chunks: Vec<Vec<(ExtentId, u64)>> = Vec::new();
             let mut cur: Vec<(ExtentId, u64)> = Vec::new();
             let mut cur_bytes = 0u64;
@@ -931,15 +1004,16 @@ async fn promote_inner(
             let last_chunk = cur;
 
             // Stream each segment under `writer.budget()` BEFORE reading or framing its extents
-            // (board 15005, review 236 finding 1223) so cutover never retains unbounded framed
-            // segment bodies ahead of upload memory admission.
+            // (board 15005, review 236 finding 1223; board 15048, review 241 finding 1252) so
+            // cutover accounts for framed bodies, footer metadata, and concurrent PUT copies.
             let mut uploads: VecDeque<tokio::task::JoinHandle<Result<(), Status>>> =
                 VecDeque::new();
             let mut first_err: Option<Status> = None;
 
             for chunk in chunks {
                 let est_bytes: u64 = chunk.iter().map(|(_, len)| *len).sum();
-                let slot = writer.budget().hold(Priority::Demand, est_bytes.max(1)).await;
+                let grant_bytes = segment_budget_bytes(est_bytes, chunk.len(), 0, 0, 0);
+                let slot = writer.budget().hold(Priority::Demand, grant_bytes).await;
                 let (delta_back, extents) = match read_chunk_blocking(delta, chunk).await {
                     Ok(pair) => pair,
                     Err(err) => {
@@ -951,8 +1025,8 @@ async fn promote_inner(
                 delta = delta_back;
                 let chunk_extents = extents.len() as u64;
                 let chunk_bytes: u64 = extents.iter().map(|(_, b)| b.len() as u64).sum();
-                let objects =
-                    SegmentBuilder::continued(commit_tag, extents, &mut chain).frame(&encrypting);
+                let objects = SegmentBuilder::continued(commit_tag, extents, &mut chain)
+                    .frame_as(&encrypting, bucket_format);
                 let seg = match writer.add_segment(objects) {
                     Ok(seg) => seg,
                     Err(err) => {
@@ -985,9 +1059,17 @@ async fn promote_inner(
                 }
             }
 
-            // Read & stage the final commit-ending segment under `writer.budget()`.
+            // Read & stage the final commit-ending segment under `writer.budget()`, including its
+            // frees, spent runs, and root metadata in the budget grant (review 241 finding 1252).
             let last_est: u64 = last_chunk.iter().map(|(_, len)| *len).sum();
-            let last_slot = writer.budget().hold(Priority::Demand, last_est.max(1)).await;
+            let last_grant = segment_budget_bytes(
+                last_est,
+                last_chunk.len(),
+                final_frees.len(),
+                spent.runs().count(),
+                root.as_ref().map_or(0, Vec::len),
+            );
+            let last_slot = writer.budget().hold(Priority::Demand, last_grant).await;
             let (delta_back, last_extents) = match read_chunk_blocking(delta, last_chunk).await {
                 Ok(pair) => pair,
                 Err(err) => {
@@ -1010,7 +1092,9 @@ async fn promote_inner(
                 capacity: Some(capacity),
                 next_sequence,
             };
-            let objects = SegmentBuilder::from(final_commit).close(&mut chain).frame(encrypting);
+            let objects = SegmentBuilder::from(final_commit)
+                .close(&mut chain)
+                .frame_as(encrypting, bucket_format);
             let last_seg = match writer.add_segment(objects) {
                 Ok(seg) => seg,
                 Err(err) => {
@@ -1053,8 +1137,8 @@ async fn promote_inner(
             .await
             .map_err(control_errno)?;
 
-            // Atomically write the initial bucket checkpoint (preserving `spent`) and swap `Head`
-            // from the `u64::MAX` pre-cutover sentinel token to `token`.
+            // Atomically write the initial bucket checkpoint (preserving `spent`) and swap `Head`,
+            // clearing `Head::promoting = None` and publishing `token`.
             let acked = writer.acknowledge_with_checkpoint(&spent, token).await.map_err(|err| {
                 bucket_err_status(&format!("acknowledging promotion of {}", meta.cell), err)
             })?;
@@ -1065,7 +1149,7 @@ async fn promote_inner(
                 ));
             }
 
-            (Some(commit_tag), Some(capacity), stats)
+            (Some(commit_tag), Some(capacity), token, stats)
         }
     };
 
@@ -1077,7 +1161,7 @@ async fn promote_inner(
             &local,
             &flip_path,
             final_commit,
-            Some(token),
+            Some(final_token),
             final_capacity,
         )
         .map_err(|err| {
@@ -1171,36 +1255,59 @@ async fn retire_if_noted(daemon: &Daemon, cell: CellId) -> Result<bool, Status> 
 
 /// Cancels an in-progress `PrepareEphemeralPromotion` on `path` while the ephemeral cell keeps
 /// running ephemerally (`AbortEphemeralPromotion`, board 14975).
+/// Runs blocking filesystem work while transferring ownership of `guard` into the blocking closure,
+/// so cancelling the awaiting RPC future can never drop a `SlotGuard` / `DeleteGuard` before the
+/// blocking write finishes (review 231 #1173, review 241 #1257, board 15048).
+async fn blocking_guarded<G, T>(
+    guard: G,
+    work: impl FnOnce() -> Result<T, Errno> + Send + 'static,
+) -> Result<T, Errno>
+where
+    G: Send + 'static,
+    T: Send + 'static,
+{
+    crate::cells::blocking(move || {
+        let _guard = guard;
+        work()
+    })
+    .await
+}
+
 pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status> {
     let path = crate::cells::cell_dir_key(&path);
+    // Hold `Entry::Deleting` for both active and post-restart abort paths so concurrent
+    // `prepare_on` / `promote_on` / `migrate_on` cannot race with abort cleanup (board 15048,
+    // review 241 findings 1249 & 1257).
     let (slot, active) = {
         let mut entries = daemon.promotions.entries.lock().unwrap();
         match entries.get(&path) {
             Some(Entry::Active(active)) => {
                 let promo = Arc::clone(active);
-                // Hold `Entry::Deleting` while stopping pre-copy and clearing the persisted
-                // prepare token so a concurrent `prepare_on` / `promote_on` / `migrate_on`
-                // cannot race with abort cleanup.
                 entries.insert(path.clone(), Entry::Deleting);
                 (
-                    Some(SlotGuard { daemon: Arc::clone(daemon), path: path.clone(), armed: true }),
+                    SlotGuard { daemon: Arc::clone(daemon), path: path.clone(), armed: true },
                     Some(promo),
                 )
             }
             Some(Entry::Promoting) => return Err(control_errno(Errno::EEXIST)),
             Some(Entry::Preparing | Entry::Deleting) => return Err(control_errno(Errno::EBUSY)),
-            None => (None, None),
+            None => {
+                entries.insert(path.clone(), Entry::Deleting);
+                (SlotGuard { daemon: Arc::clone(daemon), path: path.clone(), armed: true }, None)
+            }
         }
     };
+    let had_active = active.is_some();
     if let Some(promo) = active {
-        let _slot = slot;
         stop_active(&promo).await;
-        // Clear any persisted prepare token while keeping `promote-prepared` on disk so
-        // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted prepare's
-        // token into a later fresh promote (board 15005, review 236 finding 1224).
-        let reset_path = path.clone();
-        let local = Arc::clone(daemon.host.local());
-        crate::cells::blocking(move || {
+    }
+    let reset_path = path.clone();
+    let local = Arc::clone(daemon.host.local());
+    blocking_guarded(slot, move || {
+        if had_active {
+            // Clear any persisted prepare token while keeping `promote-prepared` on disk so
+            // `DeleteCell` still cleans up the unpromoted Head, without leaking the aborted
+            // prepare's token into a later fresh promote (board 15005, review 236 finding 1224).
             if crate::cells::exists(&reset_path.join(local_cell::PROMOTE_PREPARED_MARKER))? {
                 local_cell::mark_promote_prepared_on(&local, &reset_path, None).map_err(|err| {
                     log::warn!(
@@ -1210,23 +1317,39 @@ pub async fn abort_on(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Status>
                     Errno::EIO
                 })?;
             }
-            Ok(())
-        })
-        .await
-        .map_err(control_errno)?;
-        return Ok(());
-    }
-    let check = path.clone();
-    let already = crate::cells::blocking(move || {
-        Ok(crate::cells::exists(&check.join(local_cell::PROMOTING_MARKER))?
-            || crate::cells::exists(&check.join(local_cell::PROMOTED_MARKER))?)
+            return Ok(());
+        }
+        if crate::cells::exists(&reset_path.join(local_cell::PROMOTING_MARKER))?
+            || crate::cells::exists(&reset_path.join(local_cell::PROMOTED_MARKER))?
+        {
+            return Err(Errno::EEXIST);
+        }
+        // After daemon restart (no in-memory `Active` entry), still allow aborting a persisted
+        // prepare token so the next default-token promotion uses the host default (board 15048,
+        // review 241 finding 1249).
+        let persisted =
+            local_cell::read_promote_prepared_token_on(&local, &reset_path).map_err(|err| {
+                log::warn!(
+                    "cladefsd: reading prepared token on {} during abort: {err:#}",
+                    reset_path.display()
+                );
+                Errno::EIO
+            })?;
+        if persisted.is_some() {
+            local_cell::mark_promote_prepared_on(&local, &reset_path, None).map_err(|err| {
+                log::warn!(
+                    "cladefsd: clearing persisted prepared token on {}: {err:#}",
+                    reset_path.display()
+                );
+                Errno::EIO
+            })?;
+            return Ok(());
+        }
+        Err(Errno::ENOENT)
     })
     .await
     .map_err(control_errno)?;
-    if already {
-        return Err(control_errno(Errno::EEXIST));
-    }
-    Err(control_errno(Errno::ENOENT))
+    Ok(())
 }
 
 /// Test helper: waits until an active pre-copy promotion on `path` has uploaded at least `count`
@@ -1256,5 +1379,46 @@ pub(crate) async fn wait_precopied(daemon: &Daemon, path: &Path, count: usize) -
             path.display()
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Test helper: removes any in-memory active promotion entry for `path` (simulating a daemon
+/// restart while on-disk markers remain; board 15048, review 241 finding 1249).
+#[cfg(test)]
+pub(crate) async fn clear_active_for_test(daemon: &Daemon, path: &Path) {
+    let key = crate::cells::cell_dir_key(path);
+    let active = {
+        let mut entries = daemon.promotions.entries.lock().unwrap();
+        match entries.remove(&key) {
+            Some(Entry::Active(active)) => Some(active),
+            other => {
+                if let Some(other) = other {
+                    entries.insert(key, other);
+                }
+                None
+            }
+        }
+    };
+    if let Some(promo) = active {
+        stop_active(&promo).await;
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::segment_budget_bytes;
+
+    /// Review 241 finding 1252: memory budget grant covers framing + PUT copy (2x) and
+    /// non-trivial final-segment metadata (frees/spent/root) even with 0 raw extent bytes.
+    #[test]
+    fn segment_budget_bytes_accounts_for_copies_and_metadata() {
+        let raw = 1 << 20;
+        let with_extents = segment_budget_bytes(raw, 16, 0, 0, 0);
+        assert!(with_extents > raw * 2, "must cover 2x raw bytes plus footer overhead");
+        let frees_only = segment_budget_bytes(0, 0, 10_000, 100, 512);
+        assert!(
+            frees_only >= 10_000 * 64,
+            "final segment with 10k frees and 0 new extents must reserve proportional footer budget"
+        );
     }
 }

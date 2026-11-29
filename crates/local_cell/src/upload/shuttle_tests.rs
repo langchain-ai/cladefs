@@ -142,6 +142,10 @@ impl bucket_cell::Bucket for Turns {
     fn now(&self) -> u64 {
         self.direct.now()
     }
+
+    fn ratchet(&self) -> &formats::Ratchet {
+        self.direct.ratchet()
+    }
 }
 
 /// The bytes of the extent at `at`, `blocks` of them.

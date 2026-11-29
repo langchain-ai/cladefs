@@ -417,11 +417,11 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         None
     }
 
-    /// cladefs: the active storage-version ratchet for writes through this bucket (doc-28).
-    /// Defaults to `Format::current` for standalone buckets without a host ratchet.
-    fn ratchet(&self) -> &formats::Ratchet {
-        formats::Ratchet::default_current()
-    }
+    /// cladefs: the active storage-version ratchet for writes through this bucket (doc-28, board
+    /// 15048). Required on every `Bucket` implementation so wrappers (e.g. `Counted`, `JsBucket`,
+    /// `Watched`) must explicitly delegate or load their ratchet rather than silently falling back
+    /// to `Ratchet::default_current()`.
+    fn ratchet(&self) -> &formats::Ratchet;
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].
@@ -1056,6 +1056,10 @@ macro_rules! delegate_bucket_methods {
         fn now(&self) -> u64 {
             self.$inner.now()
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.$inner.ratchet()
+        }
     };
     (except_put $inner:tt) => {
         fn get(
@@ -1104,6 +1108,10 @@ macro_rules! delegate_bucket_methods {
 
         fn now(&self) -> u64 {
             self.$inner.now()
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.$inner.ratchet()
         }
     };
 }
@@ -1321,6 +1329,10 @@ mod tests {
             self.pauses.lock().unwrap().push(failures);
             std::future::ready(())
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            formats::Ratchet::default_current()
+        }
     }
 
     /// A request the backend failed goes again, after a pause that counts the failures in a row.
@@ -1384,6 +1396,10 @@ mod tests {
 
         fn pause(&self, failures: u32) -> impl Future<Output = ()> + Send {
             async move { panic!("a request goes again, failed {failures} times") }
+        }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.0.ratchet()
         }
     }
 

@@ -2477,6 +2477,10 @@ pub(crate) mod tests {
         fn now(&self) -> u64 {
             self.own.now() + self.ahead
         }
+
+        fn ratchet(&self) -> &formats::Ratchet {
+            self.own.ratchet()
+        }
     }
 
     /// TASK-633.8: a mirror's hold keeps, in the parent's bucket, what the version inherits from
@@ -3353,6 +3357,9 @@ pub(crate) mod tests {
             }
             fn now(&self) -> u64 {
                 self.inner.now()
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.inner.ratchet()
             }
         }
 

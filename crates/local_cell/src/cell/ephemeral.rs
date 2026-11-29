@@ -293,7 +293,11 @@ impl LocalCheckpoint {
         &self.keys
     }
 
-    fn encode(&self, encrypting: impl bucket_cell::layout::KeyArg) -> Vec<u8> {
+    fn encode_as(
+        &self,
+        encrypting: impl bucket_cell::layout::KeyArg,
+        bucket_format: u32,
+    ) -> Vec<u8> {
         let mut own = self.own.clone();
         own.sort_unstable_by_key(|(id, _)| *id);
         let rest = Rest {
@@ -310,13 +314,14 @@ impl LocalCheckpoint {
         };
         let entries = own.iter().map(|(id, at)| (*id, at.key.as_str(), at.offset, at.len));
         // Its rest says the cell directory's version (doc-28): the table around it is the bucket
-        // layout's checkpoints', and its frame the extent frames'.
+        // layout's checkpoints', tagged with the bucket's storage-gated format (board 15048,
+        // review 241 finding 1241), and its frame the extent frames'.
         extent_frame::table::encode(
             entries,
             crate::layout::versioned(&rest),
             &[],
             encrypting.as_key(),
-            bucket_cell::layout::FORMAT.current,
+            bucket_format,
         )
     }
 
@@ -380,7 +385,8 @@ impl LocalCheckpoint {
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<(), Error> {
-        dir.replace(LOCAL_CHECKPOINT, &self.encode(encrypting))
+        let bucket_format = super::bucket_layout_format(dir.host());
+        dir.replace(LOCAL_CHECKPOINT, &self.encode_as(encrypting, bucket_format))
             .context("writing an ephemeral cell's local checkpoint")?;
         dir.sync_dir("").context("syncing an ephemeral cell's local checkpoint")?;
         Ok(())
