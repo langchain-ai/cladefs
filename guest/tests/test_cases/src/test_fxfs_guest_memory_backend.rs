@@ -14,7 +14,9 @@
 //!    both: each VM process holds the buffer's worth of pages shared (`Shared_Clean` and
 //!    `Shared_Dirty`: the arena's pages are shared memory's, which counts them dirty), and less
 //!    than the buffer's worth private, as it would hold its buffer copied, or of arena pages of
-//!    its own (`Private_Clean` and `Private_Dirty`).
+//!    its own (`Private_Clean` and `Private_Dirty`). On macOS, where libmachine-firecracker is
+//!    the VMM, its memory listed whole as it starts (board 15017), what it shares is its resident
+//!    pages less its footprint, and what it holds its own its footprint.
 //! 3. **Balloon.** The first fills `SCRATCH_PAGES` more pages, private to it, then frees them:
 //!    free page reporting (the balloon's) hands them back, and the VM process's private memory
 //!    drops by most of them.
@@ -79,7 +81,54 @@ mod host {
         UnixListener::bind(&path).with_context(|| format!("binding {path}"))
     }
 
+    /// How much of the VM process `pid`'s memory is shared with other processes, and how much is
+    /// its own, in bytes: on Linux, its memory totals' (`/proc/<pid>/smaps_rollup`: the arena's
+    /// pages are shared memory's, dirty as it counts them); on macOS, its resident pages less its
+    /// footprint, and its footprint (`proc_pid_rusage`: what it wrote, its own, resident or
+    /// compressed), as a file's pages it maps and never wrote are resident and no footprint's
+    /// (board 15017).
+    fn shared_and_private(pid: u32) -> anyhow::Result<(u64, u64)> {
+        #[cfg(target_os = "linux")]
+        {
+            let shared = rollup(pid, "Shared_Clean")? + rollup(pid, "Shared_Dirty")?;
+            Ok((shared, rollup(pid, "Private_Clean")? + rollup(pid, "Private_Dirty")?))
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let usage = rusage(pid)?;
+            Ok((usage.ri_resident_size.saturating_sub(usage.ri_phys_footprint), usage.ri_phys_footprint))
+        }
+    }
+
+    /// How much the VM process `pid` wrote of its memory, its own: on Linux, its dirty private
+    /// pages; on macOS, its footprint.
+    fn written(pid: u32) -> anyhow::Result<u64> {
+        #[cfg(target_os = "linux")]
+        return rollup(pid, "Private_Dirty");
+        #[cfg(target_os = "macos")]
+        return Ok(rusage(pid)?.ri_phys_footprint);
+    }
+
+    /// The VM process `pid`'s resource usage (`proc_pid_rusage`, `RUSAGE_INFO_V2`).
+    #[cfg(target_os = "macos")]
+    fn rusage(pid: u32) -> anyhow::Result<nix::libc::rusage_info_v2> {
+        use nix::libc;
+        // SAFETY: A plain C struct, all zeros valid, filled below.
+        let mut usage: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+        // SAFETY: Fills `usage`, of the flavor's size, which outlives the call.
+        let got = unsafe {
+            libc::proc_pid_rusage(
+                pid as libc::c_int,
+                libc::RUSAGE_INFO_V2,
+                (&raw mut usage).cast::<libc::rusage_info_t>(),
+            )
+        };
+        ensure!(got == 0, "proc_pid_rusage of {pid}: {}", std::io::Error::last_os_error());
+        Ok(usage)
+    }
+
     /// A field of the VM process `pid`'s memory totals (`/proc/<pid>/smaps_rollup`), in bytes.
+    #[cfg(target_os = "linux")]
     fn rollup(pid: u32, field: &str) -> anyhow::Result<u64> {
         let rollup = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))?;
         let line = (rollup.lines())
@@ -90,7 +139,15 @@ mod host {
     }
 
     /// The VM process `pid`'s mappings holding a MiB or more (`/proc/<pid>/smaps`): each one's
+    /// header and its memory totals, for a failure to say what it held; nothing on macOS.
+    #[cfg(target_os = "macos")]
+    fn mappings(_pid: u32) -> anyhow::Result<String> {
+        Ok(String::new())
+    }
+
+    /// The VM process `pid`'s mappings holding a MiB or more (`/proc/<pid>/smaps`): each one's
     /// header and its memory totals, for a failure to say what it held.
+    #[cfg(target_os = "linux")]
     fn mappings(pid: u32) -> anyhow::Result<String> {
         let smaps = std::fs::read_to_string(format!("/proc/{pid}/smaps"))?;
         let mut out = String::new();
@@ -225,8 +282,7 @@ mod host {
             hear(&mut two_guest, "checked")?;
             let buffer = (BUF_PAGES * PAGE) as u64;
             for (name, fc) in [("one", &one), ("two", &two)] {
-                // The arena's pages are shared memory's, dirty as it counts them.
-                let shared = rollup(fc.pid(), "Shared_Clean")? + rollup(fc.pid(), "Shared_Dirty")?;
+                let (shared, private) = shared_and_private(fc.pid())?;
                 eprintln!("VM {name}: {shared} bytes shared");
                 ensure!(
                     shared >= buffer,
@@ -235,8 +291,6 @@ mod host {
                 );
                 // What it shares might be all else (its kernel, its page cache, Firecracker's
                 // code), its buffer copied or of arena pages its own: then held private.
-                let private =
-                    rollup(fc.pid(), "Private_Clean")? + rollup(fc.pid(), "Private_Dirty")?;
                 eprintln!("VM {name}: {private} bytes private");
                 ensure!(
                     private < buffer,
@@ -248,13 +302,13 @@ mod host {
             // 3. The first fills scratch pages, private, and frees them: given back.
             writeln!(one_guest.get_mut(), "scratch")?;
             hear(&mut one_guest, "scratch-filled")?;
-            let filled = rollup(one.pid(), "Private_Dirty")?;
+            let filled = written(one.pid())?;
             writeln!(one_guest.get_mut(), "free")?;
             hear(&mut one_guest, "freed")?;
             let scratch = (SCRATCH_PAGES * PAGE) as u64;
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
-                let now = rollup(one.pid(), "Private_Dirty")?;
+                let now = written(one.pid())?;
                 if filled.saturating_sub(now) >= scratch * 3 / 4 {
                     eprintln!("VM one: {filled} bytes private filled, {now} freed");
                     break;

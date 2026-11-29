@@ -618,7 +618,7 @@ fn reply<T>(done: Result<T, Errno>) -> Result<Response<T>, Status> {
 /// gid; its VM process connecting within `connect_deadline`, its persists taking
 /// `persist_deadline` at most, or the memory backend's defaults of each.
 #[cfg_attr(
-    not(all(target_os = "linux", not(madsim))),
+    not(all(any(target_os = "linux", target_os = "macos"), not(madsim))),
     allow(dead_code, reason = "no VM's memory is served there")
 )]
 struct MemoryServed {
@@ -630,7 +630,7 @@ struct MemoryServed {
 
 /// cladefs: serves the memory cell at `cell_dir`, `tenant`'s, as the memory of the VM process that
 /// connects as `served` says (`ServeMemory`, board 14698): held as its writer, then listened for.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
 async fn serve_memory(
     daemon: &Arc<Daemon>,
     tenant: u64,
@@ -661,8 +661,8 @@ async fn serve_memory(
     Ok(ServeMemoryResponse {})
 }
 
-/// cladefs: no VM's memory is served outside Linux, nor in the simulation.
-#[cfg(not(all(target_os = "linux", not(madsim))))]
+/// cladefs: no VM's memory is served outside Linux and macOS, nor in the simulation.
+#[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
 async fn serve_memory(
     _: &Arc<Daemon>,
     _: u64,

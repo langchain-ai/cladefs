@@ -174,7 +174,7 @@ fn arena_of(daemon: &Arc<Daemon>, tenant: u64) -> Result<Arc<Arena>, Errno> {
 /// cladefs: the existing cell at `path`, its pages in `arena`, open in this process: a VM's memory
 /// cell, which its memory backend serves (`crate::memory_backend`, board 14630). `EBUSY` if a
 /// writer has it open, past a writer going.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
 pub(crate) async fn embed_at(
     daemon: &Arc<Daemon>,
     path: &std::path::Path,

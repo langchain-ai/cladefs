@@ -21,6 +21,17 @@ use crate::error::{Error, Result};
 /// `offset` in the RAM, whole host pages.
 type GivenBack = Box<dyn Fn(u64, u64) -> std::result::Result<(), String> + Send + Sync>;
 
+/// What a range of guest RAM is mapped from ([`GuestRam::map`]).
+#[derive(Debug, Clone, Copy)]
+pub enum Backing<'a> {
+    /// A file's bytes from `offset`, mapped private: the guest's writes copied.
+    File { fd: std::os::fd::BorrowedFd<'a>, offset: u64 },
+    /// Anonymous memory.
+    Zeros,
+    /// Nothing: an access faults.
+    None,
+}
+
 /// Guest RAM of host memory its caller fills (see the module docs): a reservation of the RAM's
 /// size, anonymous zeros until something maps over it.
 pub struct GuestRam {
@@ -99,6 +110,109 @@ impl GuestRam {
         taken: impl Fn(u64, u64) -> std::result::Result<(), String> + Send + Sync + 'static,
     ) {
         let _ = self.given_back.set(Box::new(taken));
+    }
+
+    /// Maps `len` bytes at `offset` in the RAM, whole host pages, from `backing`, over whatever
+    /// was there, its pages the guest's private copies too, then maps them into the VM anew
+    /// ([`rebind`](cladefs::GuestRam::rebind)): what cladefsd's memory backend lists the RAM as
+    /// (board 15017). `EINVAL` for a range not whole pages of the RAM.
+    ///
+    /// # Safety
+    ///
+    /// The machine is not running, or the range is one the guest may find changed under it.
+    pub unsafe fn map(&self, offset: u64, len: u64, backing: Backing<'_>) -> Result<()> {
+        let page = crate::sys::page_size() as u64;
+        let whole = offset.is_multiple_of(page) && len.is_multiple_of(page);
+        if !whole || offset.checked_add(len).is_none_or(|end| end > self.size as u64) {
+            return Err(Error::MemoryAllocation(format!(
+                "{len:#x} bytes at {offset:#x}, not whole pages of RAM of {:#x}",
+                self.size
+            )));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let (prot, flags, fd, file_offset) = match backing {
+            Backing::File { fd, offset } => (
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE,
+                std::os::fd::AsRawFd::as_raw_fd(&fd),
+                offset,
+            ),
+            Backing::Zeros => (
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE,
+                -1,
+                0,
+            ),
+            Backing::None => {
+                (libc::PROT_NONE, libc::MAP_PRIVATE | libc::MAP_ANON | libc::MAP_NORESERVE, -1, 0)
+            }
+        };
+        let file_offset = libc::off_t::try_from(file_offset)
+            .map_err(|_| Error::MemoryAllocation(format!("a file offset of {file_offset:#x}")))?;
+        // SAFETY: Within the RAM's reservation, which it owns: replaced in place (`MAP_FIXED`),
+        // as the caller promises the guest may see.
+        let mapped = unsafe {
+            libc::mmap(
+                self.host.as_ptr().add(offset as usize).cast(),
+                len as usize,
+                prot,
+                flags | libc::MAP_FIXED,
+                fd,
+                file_offset,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(Error::MemoryAllocation(format!(
+                "mapping {len:#x} bytes of RAM at {offset:#x}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        cladefs::GuestRam::rebind(self, offset, len);
+        Ok(())
+    }
+
+    /// The runs of the RAM's private pages, by offset: those the machine wrote, its kernel's copies
+    /// or anonymous pages, resident or compressed (`mincore`), whatever maps the RAM
+    /// ([`map`](GuestRam::map)). A page never written, a file's or zeros, is none.
+    pub fn private_runs(&self) -> Vec<std::ops::Range<u64>> {
+        const MINCORE_INCORE: u8 = 0x1;
+        const MINCORE_PAGED_OUT: u8 = 0x20;
+        const MINCORE_ANONYMOUS: u8 = 0x80;
+        // A chunk's bits at a time: a byte a page.
+        const CHUNK: u64 = 1 << 30;
+        let page = crate::sys::page_size() as u64;
+        let size = self.size as u64;
+        let mut runs: Vec<std::ops::Range<u64>> = Vec::new();
+        let mut start = 0;
+        while start < size {
+            let end = (start + CHUNK).min(size);
+            let mut bits = vec![0u8; ((end - start) / page) as usize];
+            // SAFETY: Whole pages of the RAM's reservation, which it owns; a byte for each.
+            let ret = unsafe {
+                libc::mincore(
+                    self.host.as_ptr().add(start as usize).cast(),
+                    (end - start) as usize,
+                    bits.as_mut_ptr().cast(),
+                )
+            };
+            assert_eq!(ret, 0, "mincore of the RAM: {}", std::io::Error::last_os_error());
+            for (i, bits) in bits.into_iter().enumerate() {
+                let written = bits & MINCORE_ANONYMOUS != 0
+                    && bits & (MINCORE_INCORE | MINCORE_PAGED_OUT) != 0;
+                if !written {
+                    continue;
+                }
+                let at = start + i as u64 * page;
+                match runs.last_mut() {
+                    Some(run) if run.end == at => run.end += page,
+                    _ => runs.push(at..at + page),
+                }
+            }
+            start = end;
+        }
+        runs
     }
 
     /// What takes the pages the guest gives back, if anything does.

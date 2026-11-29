@@ -2,13 +2,16 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! One VM's memory backend: its memory cell's image served as the VM's guest memory, lazily.
-//! See the module docs ([`super`]).
+//! One VM's memory backend: its memory cell's image served as the VM's guest memory, lazily
+//! through its userfaultfd, or eagerly to a VM process with none. See the module docs
+//! ([`super`]).
 
+#[cfg(target_os = "linux")]
 use super::pagemap;
 use super::peer::Peer;
-use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
+use super::protocol::{self, Entry, FromVmm, GuestRegion, PrivatePages, ToVmm};
 use super::record::{self, Mapped, Ranges, Record};
+#[cfg(target_os = "linux")]
 use super::uffd::{Fault, Next, Uffd};
 use super::window::{self, WindowEntry};
 use crate::embedded::EmbeddedCell;
@@ -21,10 +24,14 @@ use cladefs_core::pages::page_size;
 use cladefs_core::slabs::{ArenaId, PhysLocation};
 use cladefs_core::{CellVersion, Errno, ExtentId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::File;
 use std::net::Shutdown;
 use std::ops::Range;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -290,21 +297,25 @@ struct Listing {
     placed: Placed,
 }
 
-/// The parts a node's map, or a window's entry, placed, each a run of an extent's pages:
-/// unplaced as it goes, once nothing maps them.
+/// The parts a node's map, or a window's entry, placed, each a run of an extent's pages, and
+/// whether its placement pins it: unplaced as it goes, once nothing maps them.
 #[derive(Default)]
-struct Placed(Mutex<Vec<(Arc<CachedExtent>, Range<u64>)>>);
+struct Placed(Mutex<Vec<(Arc<CachedExtent>, Range<u64>, bool)>>);
 
 impl Placed {
-    fn add(&self, cached: Arc<CachedExtent>, pages: Range<u64>) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((cached, pages));
+    fn add(&self, cached: Arc<CachedExtent>, pages: Range<u64>, pinned: bool) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((cached, pages, pinned));
     }
 }
 
 impl Drop for Placed {
     fn drop(&mut self) {
-        for (cached, pages) in self.0.get_mut().unwrap_or_else(PoisonError::into_inner).drain(..) {
-            cached.unplace(pages);
+        let placed = self.0.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for (cached, pages, pinned) in placed.drain(..) {
+            match pinned {
+                true => cached.unplace_pinned(pages),
+                false => cached.unplace(pages),
+            }
         }
     }
 }
@@ -400,41 +411,92 @@ impl Deadline {
     }
 }
 
-/// What the reader rings as it passes an event on, or goes: an eventfd, which the fault thread
-/// waits on with its faults, so that a persist starts at once.
-pub(super) struct Bell(OwnedFd);
+/// What the reader rings as it passes an event on, or goes: a pipe, which the fault thread waits
+/// on with its faults, so that a persist starts at once; a pipe, not an eventfd, as macOS has
+/// none.
+pub(super) struct Bell {
+    read: OwnedFd,
+    write: OwnedFd,
+}
 
 impl Bell {
     fn new() -> std::io::Result<Self> {
-        // SAFETY: Makes an eventfd, which this process owns at once.
-        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
-        if fd < 0 {
+        let mut fds = [-1; 2];
+        // SAFETY: Makes a pipe into `fds`, whose two descriptors this process owns at once.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: The descriptor just made.
-        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        // SAFETY: The descriptors just made.
+        let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        for fd in [&read, &write] {
+            // SAFETY: Sets flags of a descriptor it owns.
+            let set = unsafe {
+                libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) < 0
+                    || libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) < 0
+            };
+            if set {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(Self { read, write })
     }
 
     pub(super) fn ring(&self) {
-        let one = 1u64.to_ne_bytes();
-        // SAFETY: Writes 8 bytes to the eventfd it owns. Full (it never is), it is rung already.
-        unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
+        // SAFETY: Writes a byte to the pipe it owns. Full, it is rung already.
+        unsafe { libc::write(self.write.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
+    }
+
+    /// What waits for it to ring.
+    #[cfg(target_os = "linux")]
+    fn fd(&self) -> BorrowedFd<'_> {
+        self.read.as_fd()
+    }
+
+    /// Waits for it to ring, at most `timeout_ms`, and silences it.
+    fn wait(&self, timeout_ms: i32) -> std::io::Result<()> {
+        let mut poll = libc::pollfd { fd: self.read.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        // SAFETY: Polls the descriptor it owns.
+        if unsafe { libc::poll(&mut poll, 1, timeout_ms) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+        self.answer();
+        Ok(())
     }
 
     /// Silences it.
     fn answer(&self) {
-        let mut count = [0u8; 8];
-        // SAFETY: Reads the eventfd's count, 8 bytes, which resets it; not rung, nothing.
-        unsafe { libc::read(self.0.as_raw_fd(), count.as_mut_ptr().cast(), count.len()) };
+        let mut rung = [0u8; 64];
+        // SAFETY: Reads what was rung into `rung`, which outlives each call; empty, nothing.
+        while unsafe { libc::read(self.read.as_raw_fd(), rung.as_mut_ptr().cast(), rung.len()) } > 0
+        {
+        }
     }
 }
+
+/// How the VM process's memory is filled (`protocol`'s module docs, board 15017).
+enum Filling {
+    /// Through its userfaultfd, Firecracker's on Linux: listed lazy, its faults served here, its
+    /// private pages read here at a persist.
+    #[cfg(target_os = "linux")]
+    Faults(Uffd),
+    /// A VM process with no userfaultfd (libmachine-firecracker's, on macOS): every region listed
+    /// resolved before it may start, so that nothing faults; its private pages read by it, and
+    /// sent with its persist.
+    Eager,
+}
+
+/// A persist asked: with the private pages a VM process with no userfaultfd sent with it.
+type PersistAsked = Option<(PrivatePages, File)>;
 
 /// What the reader passes on of the VM process's frames.
 enum Event {
     /// Firecracker's answer to a map, by its ID.
     Answer(u64, Result<(), String>),
     /// Persist guest memory: device state is saved, the vCPUs paused.
-    Persist,
+    Persist(PersistAsked),
 }
 
 /// One VM's memory, served.
@@ -444,7 +506,7 @@ struct Vm {
     blocks: Arc<BlockDevice>,
     /// Frames to the VM process, from this thread and the reader.
     writer: Arc<Mutex<UnixStream>>,
-    uffd: Uffd,
+    filling: Filling,
     regions: Vec<Region>,
     /// What the reader passes on: Firecracker's answers to maps, and persists.
     events: Receiver<Event>,
@@ -454,8 +516,8 @@ struct Vm {
     registered: Option<window::Registered>,
     /// What the reader rings as it passes one on.
     bell: Arc<Bell>,
-    /// Whether a persist came as a map waited for its answer: served after.
-    persist_due: bool,
+    /// A persist that came as a map waited for its answer: served after.
+    persist_due: Option<PersistAsked>,
     next_id: u64,
     /// Whether the VM process went, which the reader says.
     gone: Arc<AtomicBool>,
@@ -471,9 +533,9 @@ struct Vm {
 }
 
 impl Vm {
-    /// Takes the VM process that connects to `listener`: its handshake, its userfaultfd, its
-    /// memory cell opened (a new one, empty, made its memory of zeros), its regions listed lazy,
-    /// and it told it may start.
+    /// Takes the VM process that connects to `listener`: its handshake, its userfaultfd if it has
+    /// one, its memory cell opened (a new one, empty, made its memory of zeros), its regions listed
+    /// (lazy, or resolved to a VM process with no userfaultfd), and it told it may start.
     fn connect(
         listening: Listening,
         tenant: Arc<Tenant>,
@@ -490,15 +552,23 @@ impl Vm {
         drop(listener);
         remove_socket(&socket);
         let peer = Peer::of(&stream).map_err(|err| format!("the VM process connected: {err}"))?;
-        let (handshake, mut fds) =
-            protocol::recv::<FromVmm>(&stream).map_err(|err| err.to_string())?;
+        let (handshake, fds) = protocol::recv::<FromVmm>(&stream).map_err(|err| err.to_string())?;
         let FromVmm::Handshake { regions } = handshake else {
             return Err(format!("{handshake:?} in place of a handshake"));
         };
-        if fds.len() != 1 {
-            return Err(format!("{} descriptors with the handshake, not a userfaultfd", fds.len()));
+        let filling = match fds.len() {
+            0 => Filling::Eager,
+            #[cfg(target_os = "linux")]
+            1 => Filling::Faults(
+                Uffd::new(fds.into_iter().next().expect("one descriptor"))
+                    .map_err(|err| format!("its userfaultfd: {err}"))?,
+            ),
+            n => return Err(format!("{n} descriptors with the handshake")),
+        };
+        if matches!(filling, Filling::Eager) && regions.iter().any(|r| r.pmem_id.is_some()) {
+            // Its windows' extents come and go as the guest maps them, its faults served here.
+            return Err("windows for a VM process with no userfaultfd (board 15017)".into());
         }
-        let uffd = Uffd::new(fds.remove(0)).map_err(|err| format!("its userfaultfd: {err}"))?;
         let ps = page_size();
         for region in &regions {
             let aligned = |n: u64| n.is_multiple_of(ps);
@@ -544,7 +614,7 @@ impl Vm {
             cell,
             blocks,
             writer: writer.clone(),
-            uffd,
+            filling,
             regions: (regions.into_iter())
                 .zip(image_at)
                 .map(|(region, image_at)| Region::new(region, image_at))
@@ -552,8 +622,8 @@ impl Vm {
             events: mpsc::sync_channel(0).1,
             windows,
             registered: None,
-            bell: Arc::new(Bell::new().map_err(|err| format!("an eventfd: {err}"))?),
-            persist_due: false,
+            bell: Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?),
+            persist_due: None,
             next_id: 0,
             gone: Arc::default(),
             peer,
@@ -563,8 +633,10 @@ impl Vm {
             runtime,
         };
         // Its regions listed before anything reads its socket but this thread: guest memory's
-        // lazy, the window's (a pmem device's) nothing yet.
-        for index in 0..vm.regions.len() {
+        // lazy, the window's (a pmem device's) nothing yet. Filled eagerly, they are listed
+        // resolved once the reader passes on its answers, below.
+        let lazy = !matches!(vm.filling, Filling::Eager);
+        for index in (0..vm.regions.len()).filter(|_| lazy) {
             let described = &vm.regions[index].described;
             let len = described.size as u64;
             let entry = match described.pmem_id {
@@ -585,13 +657,16 @@ impl Vm {
             .filter_map(|r| Some((r.described.pmem_id.clone()?, r.described.size as u64)))
             .collect();
         if !lens.is_empty() {
-            let identity = (window::identity(vm.peer.pidfd()))
+            let identity = (vm.peer.identity())
                 .map_err(|err| format!("the VM process of its windows: {err}"))?;
             let window = window::Window::new(lens, requests, vm.bell.clone());
             let registered = vm.tenant.memory_windows().register(identity, window);
             vm.registered = Some(registered.ok_or("its VM process has another memory backend")?);
         }
         vm.events = read_on(stream, vm.gone.clone(), vm.bell.clone());
+        if !lazy {
+            vm.list_resolved()?;
+        }
         // Its windows as its record says, before it is told it may start, so before its streams
         // change them: what maps extents waits for each stream's cell (hotbed review 225).
         if let Some(record) = record {
@@ -780,22 +855,15 @@ impl Vm {
             if crate::drain::draining(self.tenant.daemon()) {
                 return Err("the daemon drains".into());
             }
-            if std::mem::take(&mut self.persist_due) {
-                self.persist()?;
+            if let Some(asked) = self.persist_due.take() {
+                self.persist(asked)?;
                 continue;
             }
-            let next = self.uffd.next(100, Some(self.bell.0.as_fd()));
-            match next.map_err(|err| format!("its faults: {err}"))? {
-                Next::Fault(fault) => {
-                    self.fault(fault)?;
-                    continue;
-                }
-                // Rung as the reader passed an event on: what shortens the wait for it.
-                Next::Also => self.bell.answer(),
-                Next::Nothing => {}
+            if self.wait()? {
+                continue;
             }
             match self.events.try_recv() {
-                Ok(Event::Persist) => self.persist()?,
+                Ok(Event::Persist(asked)) => self.persist(asked)?,
                 // Between maps, no answer is due.
                 Ok(Event::Answer(id, _)) => {
                     return Err(format!("an answer to map {id}, which none waited for"));
@@ -810,10 +878,61 @@ impl Vm {
         Ok(())
     }
 
+    /// Waits a while for a fault, which it serves, or the reader's bell, which it silences: whether
+    /// it served a fault.
+    fn wait(&mut self) -> Result<bool, String> {
+        match &self.filling {
+            #[cfg(target_os = "linux")]
+            Filling::Faults(uffd) => {
+                match uffd
+                    .next(100, Some(self.bell.fd()))
+                    .map_err(|e| format!("its faults: {e}"))?
+                {
+                    Next::Fault(fault) => {
+                        self.fault(fault)?;
+                        return Ok(true);
+                    }
+                    // Rung as the reader passed an event on: what shortens the wait for it.
+                    Next::Also => self.bell.answer(),
+                    Next::Nothing => {}
+                }
+            }
+            // Nothing faults: what it waits for is the reader's.
+            Filling::Eager => self.bell.wait(100).map_err(|err| format!("its bell: {err}"))?,
+        }
+        Ok(false)
+    }
+
+    /// Its userfaultfd, which a VM process filled lazily has.
+    #[cfg(target_os = "linux")]
+    fn uffd(&self) -> &Uffd {
+        match &self.filling {
+            Filling::Faults(uffd) => uffd,
+            Filling::Eager => unreachable!("a userfaultfd's call for a VM process with none"),
+        }
+    }
+
+    /// Lists every node of its guest memory resolved, ahead of any touch, for a VM process with no
+    /// userfaultfd, which nothing of its memory may be missing for (board 15017).
+    fn list_resolved(&mut self) -> Result<(), String> {
+        for index in 0..self.regions.len() {
+            let described = &self.regions[index].described;
+            if described.pmem_id.is_some() || described.size == 0 {
+                continue;
+            }
+            let last = described.size as u64 - 1;
+            for node in self.node_of(index, 0)..=self.node_of(index, last) {
+                self.map_node(index, node)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Resolves `fault`: of a lazy range of guest memory, the image's node around it mapped, its
     /// pages installed, and every fault on the node woken; of a node mapped, its page installed if
     /// a file entry maps it, and the fault woken. A fault this reads may be one woken already: a
     /// second of a node, before its map, on a page the map installed, or zeros.
+    #[cfg(target_os = "linux")]
     fn fault(&mut self, fault: Fault) -> Result<(), String> {
         let ps = page_size();
         let address = fault.address & !(ps - 1);
@@ -828,7 +947,7 @@ impl Vm {
             // A window's: of a page a file entry maps, as its zeros and nothing fault nowhere.
             // One a change remapped since the fault finds its new mapping, woken.
             self.install(index, offset, ps)?;
-            return self.uffd.wake(address, ps).map_err(|err| format!("waking a fault: {err}"));
+            return self.uffd().wake(address, ps).map_err(|err| format!("waking a fault: {err}"));
         }
         let node = self.node_of(index, offset);
         let woken = if self.regions[index].nodes.contains_key(&node) {
@@ -840,12 +959,12 @@ impl Vm {
             self.map_node(index, node)?
         };
         let (start, len) = (woken.start, woken.end - woken.start);
-        self.uffd.wake(start, len).map_err(|err| format!("waking faults: {err}"))
+        self.uffd().wake(start, len).map_err(|err| format!("waking faults: {err}"))
     }
 
     /// The image's node holding region `index`'s byte `offset`.
     fn node_of(&self, index: usize, offset: u64) -> u64 {
-        (self.regions[index].described.offset + offset) / self.blocks.node_bytes()
+        (self.regions[index].described.offset + offset) / node_bytes(&self.blocks)
     }
 
     /// Maps image node `node`'s part of region `index` anew, over its lazy entry, or, in a
@@ -859,7 +978,7 @@ impl Vm {
     /// mapped all the same, said once: the host's `vm.max_map_count` is too small for the VM.
     fn map_node(&mut self, index: usize, node: u64) -> Result<Range<u64>, String> {
         let described = self.regions[index].described.clone();
-        let node_bytes = self.blocks.node_bytes();
+        let node_bytes = node_bytes(&self.blocks);
         let start = (node * node_bytes).max(described.offset);
         let end = ((node + 1) * node_bytes).min(described.offset + described.size as u64);
         let (from, to) = (start - described.offset, end - described.offset);
@@ -946,10 +1065,16 @@ impl Vm {
         }
         if within > 0 {
             let pages = at / ps..(at + within).div_ceil(ps);
-            let placements = self.runtime.block_on(cached.place(pages.clone()))?;
+            // To a VM process with no userfaultfd, kept in memory as long as it maps them: nothing
+            // would fault them in again (board 15017).
+            let pinned = matches!(self.filling, Filling::Eager);
+            let placements = match pinned {
+                true => self.runtime.block_on(cached.place_pinned(pages.clone()))?,
+                false => self.runtime.block_on(cached.place(pages.clone()))?,
+            };
             match placed {
-                Some(placed) => placed.add(cached.clone(), pages),
-                None => listing.placed.add(cached.clone(), pages),
+                Some(placed) => placed.add(cached.clone(), pages, pinned),
+                None => listing.placed.add(cached.clone(), pages, pinned),
             }
             for placement in placements {
                 let part = placement.pages.start * ps..placement.pages.end * ps;
@@ -1140,7 +1265,7 @@ impl Vm {
                     return Err(format!("an answer to map {answered}, waiting for {id}'s"));
                 }
                 // Served once this map is done.
-                Ok(Event::Persist) => self.persist_due = true,
+                Ok(Event::Persist(asked)) => self.persist_due = Some(asked),
                 Err(RecvTimeoutError::Timeout) => return Err(format!("no answer to map {id}")),
                 Err(RecvTimeoutError::Disconnected) => return Err("the VM process went".into()),
             }
@@ -1158,15 +1283,13 @@ impl Vm {
     /// layout, and the record of what its windows map with them ([`record`], board 14696), which
     /// a VM restored from the version maps its windows from; then each range of them mapped anew
     /// from the image, shared again, as its windows' budget allows.
-    fn persist(&mut self) -> Result<(), String> {
+    fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
         let _deadline = Deadline::arm(&self.peer, self.persist_deadline)
             .map_err(|err| format!("a persist's deadline: {err}"))?;
-        let kept = (self.grow_image())
-            .and_then(|()| self.keep_private_pages_serving_faults())
-            .and_then(|kept| {
-                self.commit_image(&kept.windows)?;
-                Ok((kept, self.version()?))
-            });
+        let kept = (self.grow_image()).and_then(|()| self.keep_private(asked)).and_then(|kept| {
+            self.commit_image(&kept.windows)?;
+            Ok((kept, self.version()?))
+        });
         let result = match kept {
             Ok((kept, version)) => {
                 for (index, node) in kept.nodes {
@@ -1186,11 +1309,31 @@ impl Vm {
         protocol::send(&self.writer.lock().unwrap(), &persisted, &[]).map_err(|err| err.to_string())
     }
 
+    /// Writes its private pages into its image ([`Kept`]): read here, from a VM process whose faults
+    /// are served here; sent with the persist by one with no userfaultfd, which must send them.
+    fn keep_private(&self, asked: PersistAsked) -> Result<Kept, String> {
+        match (&self.filling, asked) {
+            #[cfg(target_os = "linux")]
+            (Filling::Faults(_), None) => self.keep_private_pages_serving_faults(),
+            #[cfg(target_os = "linux")]
+            (Filling::Faults(_), Some(_)) => {
+                Err("private pages sent by a VM process whose memory is read here".into())
+            }
+            (Filling::Eager, Some((pages, file))) => {
+                keep_sent_pages(&self.regions, &self.blocks, pages, &file)
+            }
+            (Filling::Eager, None) => {
+                Err("a persist without its private pages, from a VM process that sends them".into())
+            }
+        }
+    }
+
     /// [`keep_private_pages`], on a thread of its own, this one serving the faults its reads
     /// meet meanwhile: none, its vCPUs paused, unless the VM process discarded a page it had since
     /// its scan (`MADV_DONTNEED`), whose read would wait on the userfaultfd that only this thread
     /// serves, for ever, a kill of the VM process ending nothing. Each such page is installed
     /// zeros, so that the read ends, and the persist fails.
+    #[cfg(target_os = "linux")]
     fn keep_private_pages_serving_faults(&self) -> Result<Kept, String> {
         let ps = page_size();
         let zeros = vec![0u8; ps as usize];
@@ -1200,7 +1343,7 @@ impl Vm {
             let mut faulted: Result<(), String> = Ok(());
             // No return while it runs: the scope would wait for it.
             while !keeping.is_finished() {
-                let address = match self.uffd.next(10, None) {
+                let address = match self.uffd().next(10, None) {
                     Ok(Next::Fault(fault)) => fault.address & !(ps - 1),
                     Ok(Next::Nothing | Next::Also) => continue,
                     Err(err) => {
@@ -1210,9 +1353,9 @@ impl Vm {
                         break;
                     }
                 };
-                let installed = match self.uffd.copy(address, &zeros) {
+                let installed = match self.uffd().copy(address, &zeros) {
                     Err(err) if err.raw_os_error() != Some(libc::EEXIST) => Err(err),
-                    _ => self.uffd.wake(address, ps),
+                    _ => self.uffd().wake(address, ps),
                 };
                 let at = format!("a fault at {address:#x} as its memory was persisted");
                 faulted = faulted.and(Err(match installed {
@@ -1322,6 +1465,40 @@ impl Vm {
     /// that nothing moves it between the look and the install (specs/placed-parts,
     /// checkUnderLock).
     fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
+        match &self.filling {
+            #[cfg(target_os = "linux")]
+            Filling::Faults(uffd) => self.install_with(uffd, index, offset, len),
+            // Its mapping's own to fault in, the kernel's, from the arena's pages: paged in.
+            Filling::Eager => self.page_in(index, offset, len),
+        }
+    }
+
+    /// Pages in the parts the pieces of region `index` from `offset`, `len` bytes, map, each at its
+    /// placement, for a VM process with no userfaultfd, whose kernel faults its pages in from them
+    /// (board 15017): pinned as they were placed, they stay.
+    fn page_in(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
+        let ps = page_size();
+        let region = &self.regions[index];
+        let end = offset + len;
+        let start = region.pieces.range(..=offset).next_back().map_or(offset, |(&at, _)| at);
+        for (&at, piece) in region.pieces.range(start..end) {
+            let (from, to) = (at.max(offset), (at + piece.len).min(end));
+            if from >= to {
+                continue;
+            }
+            let pages = piece.page + (from - at) / ps..piece.page + (to - at).div_ceil(ps);
+            for page in pages {
+                (self.runtime)
+                    .block_on(piece.cached.clone().bring_in(page))
+                    .map_err(|errno| format!("paging in: {errno:?}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Vm::install`] through `uffd`.
+    #[cfg(target_os = "linux")]
+    fn install_with(&self, uffd: &Uffd, index: usize, offset: u64, len: u64) -> Result<(), String> {
         let ps = page_size();
         let region = &self.regions[index];
         let base = region.described.base_host_virt_addr;
@@ -1353,7 +1530,7 @@ impl Vm {
                         {
                             // In the VM's page tables from now on: punched as it is freed.
                             slab.list();
-                            self.uffd.continue_(address, ps)
+                            uffd.continue_(address, ps)
                         } else {
                             let mut bytes = vec![0; ps as usize];
                             present
@@ -1364,7 +1541,7 @@ impl Vm {
                                         &mut bytes,
                                     )
                                 })
-                                .and_then(|()| self.uffd.copy(address, &bytes))
+                                .and_then(|()| uffd.copy(address, &bytes))
                         },
                     );
                 });
@@ -1406,8 +1583,8 @@ fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiv
         .name("cladefsd memory reader".into())
         .spawn(move || {
             loop {
-                let message = match protocol::recv::<FromVmm>(&stream) {
-                    Ok((message, _)) => message,
+                let (message, mut fds) = match protocol::recv::<FromVmm>(&stream) {
+                    Ok(received) => received,
                     Err(protocol::FrameError::Gone) => break,
                     Err(err) => {
                         log::error!("cladefsd: a VM's memory backend: {err}");
@@ -1417,7 +1594,14 @@ fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiv
                 let event = match message {
                     FromVmm::Mapped { id } => Event::Answer(id, Ok(())),
                     FromVmm::MapRefused { id, error } => Event::Answer(id, Err(error)),
-                    FromVmm::Persist => Event::Persist,
+                    FromVmm::Persist { private: None } if fds.is_empty() => Event::Persist(None),
+                    FromVmm::Persist { private: Some(pages) } if fds.len() == 1 => {
+                        Event::Persist(Some((pages, fds.remove(0))))
+                    }
+                    FromVmm::Persist { .. } => {
+                        log::error!("cladefsd: a VM's persist with {} descriptors", fds.len());
+                        break;
+                    }
                     FromVmm::Handshake { .. } => {
                         log::error!("cladefsd: a VM's memory backend: a second handshake");
                         break;
@@ -1446,6 +1630,7 @@ struct Kept {
 /// cell's image, `blocks`, an all-zero one as a hole, uncommitted: guest memory's at its place in
 /// the image, a window's at the window's part of the layout, which the image holds
 /// ([`Vm::grow_image`]). What it wrote.
+#[cfg(target_os = "linux")]
 fn keep_private_pages(
     peer: &Peer,
     regions: &[Region],
@@ -1475,12 +1660,59 @@ fn keep_private_pages(
                 kept.windows.push((index, run.start - base..run.end - base));
                 continue;
             }
-            let node_of = |at: u64| (described.offset + (at - base)) / blocks.node_bytes();
+            let node_of = |at: u64| (described.offset + (at - base)) / node_bytes(blocks);
             let nodes = node_of(run.start)..=node_of(run.end - 1);
             kept.nodes.extend(nodes.map(|node| (index, node)));
         }
     }
     Ok(kept)
+}
+
+/// Writes the private pages a VM process with no userfaultfd sent with its persist, `pages` runs
+/// in `file` ([`protocol::PrivatePages`]), into its memory cell's image, `blocks`, as
+/// [`keep_private_pages`] writes what it reads: each run within one region of guest memory, of
+/// `regions`. What it wrote.
+fn keep_sent_pages(
+    regions: &[Region],
+    blocks: &BlockDevice,
+    pages: PrivatePages,
+    file: &File,
+) -> Result<Kept, String> {
+    let ps = page_size();
+    let end = regions.iter().map(|r| r.described.offset + r.described.size as u64).max();
+    let runs = protocol::read_private_runs(file, pages, ps, end.unwrap_or(0))
+        .map_err(|err| format!("its private pages: {err}"))?;
+    let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
+    let mut buf = vec![0u8; PERSIST_CHUNK];
+    for (run, mut from) in runs {
+        let (index, region) = (regions.iter().enumerate())
+            .find(|(_, r)| {
+                let start = r.described.offset;
+                start <= run.start && run.end <= start + r.described.size as u64
+            })
+            .filter(|(_, r)| !r.is_window())
+            .ok_or_else(|| format!("private pages {run:#x?}, in no region of guest memory"))?;
+        let mut at = run.start;
+        while at < run.end {
+            let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
+            (file.read_exact_at(bytes, from))
+                .map_err(|err| format!("reading its private pages at {from:#x}: {err}"))?;
+            write_pages(blocks, region.image_at + (at - region.described.offset), bytes, ps)?;
+            at += bytes.len() as u64;
+            from += bytes.len() as u64;
+        }
+        let node_of = |at: u64| at / node_bytes(blocks);
+        let nodes = node_of(run.start)..=node_of(run.end - 1);
+        kept.nodes.extend(nodes.map(|node| (index, node)));
+    }
+    Ok(kept)
+}
+
+/// The bytes of guest memory listed as one node: a block device tree node, rounded up to whole
+/// host pages (as on 16 KiB hosts, where `BlockDevice::node_bytes` is 170 4 KiB blocks, not a
+/// multiple of the host page size; board 15017).
+fn node_bytes(blocks: &BlockDevice) -> u64 {
+    blocks.node_bytes().next_multiple_of(page_size())
 }
 
 /// The record of what a VM's windows map, which a persist kept in its memory cell's image,

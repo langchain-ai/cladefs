@@ -20,6 +20,8 @@ pub use cladefs_core::{
 };
 pub use cladefs_core::{signals, thread};
 pub use cladefs_fs::import;
+#[cfg(unix)]
+pub use cladefs_wire::memory_backend;
 pub use cladefs_wire::memory_cell;
 
 pub use cladefsd;

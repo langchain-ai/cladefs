@@ -31,15 +31,17 @@
 //! going ends them, and its placements.
 
 mod handler;
+#[cfg(target_os = "linux")]
 mod pagemap;
 mod peer;
-mod protocol;
+use cladefs_wire::memory_backend as protocol;
 mod record;
+#[cfg(target_os = "linux")]
 mod uffd;
 mod window;
 
 pub use handler::{Budget, Limits, Listening, serve};
 pub use window::{Window, WindowEntry, Windows};
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests;

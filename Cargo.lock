@@ -1222,6 +1222,8 @@ dependencies = [
  "madsim-tokio",
  "proptest",
  "rand 0.10.3",
+ "serde",
+ "serde_json",
  "storage_device",
  "tempfile",
  "zerocopy",

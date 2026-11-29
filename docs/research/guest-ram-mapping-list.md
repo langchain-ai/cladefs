@@ -299,8 +299,33 @@ Two format changes, both decided by the user on 2026-11-28:
   stage installs a node's pages ahead the same way.
 - **Pausing** for a version covers device state, the scan of every region, the read, the commit
   and the remap. Today's `snapshot_window` writes, commits and reclaims inside the pause too.
-- **macOS.** libmachine-firecracker has no userfaultfd. It can take the same lists and fill
-  eagerly, as `MemoryCell::window_in_ram` maps the whole image now. Later.
+- **macOS.** libmachine-firecracker has no userfaultfd. It takes the same lists and fills
+  eagerly (see macOS below), as `MemoryCell::window_in_ram` maps the whole image now.
+
+## macOS (user, 2026-11-29)
+
+libmachine-firecracker's guest memory comes from cladefsd's memory backend too, so that Linux and
+macOS share one implementation of what a VM's memory maps, its persist and its restore, and the
+cladefs memory-cell code leaves libmachine-firecracker as it leaves the fork. Only two things
+differ by platform, behind one interface in the handler:
+
+1. **Filling.** macOS has no userfaultfd, and the VMM's devices touch guest RAM at the addresses
+   the guest's RAM is mapped from, so nothing of RAM may be missing when they do. The handshake
+   carries no userfaultfd. The handler lists every region's nodes at connect, resolved: file and
+   zeros entries only, no lazy ones, so RAM never faults (the whole image, as `window_in_ram` maps
+   it today). Every part a list names is placed, as on Linux. libmachine applies each entry with
+   `MAP_PRIVATE | MAP_FIXED` of the arena's descriptor, then `GuestRam::rebind`, which
+   Hypervisor.framework needs after any change of the host mapping. A DAX window keeps its own
+   second stage for now (`HvfSecondStage`, `F_STREAM_WINDOW`), whose faults are the guest's exits.
+2. **Private pages at persist.** cladefsd can't read another process's memory on macOS. The VMM
+   finds the RAM's private pages (`mincore`, as `HvfRamStage::private_runs` does) and sends their
+   runs and bytes with `persist`. The handler writes them as it writes what `PAGEMAP_SCAN` and
+   `process_vm_readv` found, commits, makes the version, and remaps. Pages of zeros stay holes.
+
+The peer is its socket's PID (`LOCAL_PEERPID`) and that process's start time, in place of a pidfd:
+checked before a persist past its deadline kills it, so that a PID taken since is never killed. The
+mode is the handshake's, not the platform's: a VM process with no userfaultfd is served eagerly on
+Linux too, which is how cladefsd's tests cover it.
 
 ## Upstreaming
 
@@ -334,6 +359,9 @@ named for no one. An upstream issue proposing them comes first, filed only with 
 6. **Guest: the cladefs driver binds the window's virtio-pmem device** (board 14666), and retries a
    `MAP` that fails with `ENOMEM` after reclaiming window ranges. Its requests come over vsock with
    board 14663, which also edits doc-4. The extent device's snapshot state leaves with 14663 too.
-7. **Remove the fork's memory and window code** (board 14631), guest tests through the backend,
+7. **macOS: libmachine-firecracker's guest memory from the memory backend** (board 15017, see macOS above),
+   so the guest tests take one path on both systems.
+8. **Remove the fork's memory and window code** (board 14631), and libmachine-firecracker's
+   memory-cell code, guest tests through the backend,
    measured against plan v3's step 0 baseline (a fresh boot, a restore, the bench's first touch of
    1 GiB, `b73e6d1ab`).

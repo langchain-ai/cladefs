@@ -56,6 +56,8 @@
 //! refused for good (`AccessRefused`), 1 otherwise, saying why on standard error and in its log.
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod backend;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod hvf;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod memory;

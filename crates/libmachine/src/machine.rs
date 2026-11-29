@@ -646,6 +646,27 @@ impl Machine {
     ///
     /// [`run`]: Machine::run
     pub fn boot_linux(config: MachineConfig, boot: &LinuxBoot) -> Result<Self> {
+        Self::boot_linux_with(config, boot, None)
+    }
+
+    /// [`boot_linux`](Machine::boot_linux), its RAM `ram`, which its caller fills and keeps as the
+    /// machine runs (cladefsd's memory backend's, board 15017), rather than anonymous memory of
+    /// its own: of `config`'s memory size, the kernel loaded into it as into its own.
+    pub fn boot_linux_onto(
+        config: MachineConfig,
+        boot: &LinuxBoot,
+        ram: Arc<crate::GuestRam>,
+    ) -> Result<Self> {
+        Self::boot_linux_with(config, boot, Some(ram))
+    }
+
+    /// [`boot_linux`](Machine::boot_linux), onto `ram` if given
+    /// ([`boot_linux_onto`](Machine::boot_linux_onto)).
+    fn boot_linux_with(
+        config: MachineConfig,
+        boot: &LinuxBoot,
+        ram: Option<Arc<crate::GuestRam>>,
+    ) -> Result<Self> {
         use crate::arch::aarch64::{boot as linux, fdt, layout};
         use crate::devices::virtio::vsock::{GUEST_CID, VsockDevice};
         use crate::devices::virtio::{VirtioDevice, rng::Rng};
@@ -654,11 +675,15 @@ impl Machine {
         check_vcpus(config.vcpus)?;
         let network =
             config.network.as_ref().map(|n| crate::net::Network::new(n.clone())).transpose()?;
+        let ram = match &ram {
+            Some(ram) => backend::Ram::Given(ram),
+            None => backend::Ram::Anonymous,
+        };
         let (vm, mut vcpus) = backend::Vm::with_el2(
             config.mem_size,
             Platform::Board,
             config.vcpus,
-            backend::Ram::Anonymous,
+            ram,
             config.nested_virtualization,
         )?;
         let loaded = linux::load(

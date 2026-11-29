@@ -16,6 +16,7 @@ use libmachine::{
 };
 use serde_json::{Value, json};
 
+use crate::backend::BackendMemory;
 use crate::memory::CellMemory;
 
 /// Firecracker's exit code once its extent daemon goes (`FcExitCode::CladefsdLost`).
@@ -77,6 +78,8 @@ struct Plan {
     boot: LinuxBoot,
     vsock: Option<PathBuf>,
     cladefsd_socket: Option<String>,
+    /// cladefsd's memory backend's socket, if its memory is the backend's (board 15017).
+    memory_backend: Option<PathBuf>,
 }
 
 pub(crate) fn main() -> i32 {
@@ -164,6 +167,8 @@ enum MemoryTo {
     /// was restored from one, else a new one at `path_on_host` of the daemon at
     /// `cladefsd_socket`.
     Cell { path_on_host: Option<PathBuf>, cladefsd_socket: Option<PathBuf>, ephemeral: bool },
+    /// Persisted by its memory backend (`Mappings`, board 15017), as no memory file is named.
+    Backend,
 }
 
 /// A snapshot to load, as `PUT /snapshot/load` says.
@@ -184,6 +189,8 @@ enum MemoryFrom {
     /// cladefs's `Cell` memory backend (TASK-456.3): a memory cell, at the backend's path, the
     /// guest's RAM its window.
     Cell(crate::memory::LoadCell),
+    /// cladefsd's memory backend listening at the path (`Mappings`, board 15017).
+    Backend(PathBuf),
 }
 
 /// An extent store device's cell in the loaded machine, and its daemon's socket.
@@ -239,6 +246,8 @@ struct Vmm {
     paused: bool,
     /// Its memory as a memory cell's window, if it was restored from one.
     memory: Option<CellMemory>,
+    /// Its memory as cladefsd's memory backend serves it, if it does (board 15017).
+    backend: Option<BackendMemory>,
     /// Whether its extent store devices' cells are let go of: it stays paused until they are
     /// taken back.
     released: bool,
@@ -276,23 +285,33 @@ impl Vmm {
         let config: Value =
             serde_json::from_slice(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let plan = plan(&config)?;
-        let machine =
-            Machine::boot_linux(plan.config, &plan.boot).map_err(|e| ending("booting", e))?;
+        let backend = (plan.memory_backend.as_deref())
+            .map(|path| BackendMemory::connect(path, plan.config.mem_size))
+            .transpose()?;
+        let machine = match &backend {
+            Some(backend) => {
+                Machine::boot_linux_onto(plan.config, &plan.boot, backend.ram().clone())
+            }
+            None => Machine::boot_linux(plan.config, &plan.boot),
+        }
+        .map_err(|e| ending("booting", e))?;
         let kept = Kept { vsock: plan.vsock, cladefsd_socket: plan.cladefsd_socket };
-        Ok(Self::serving(machine, kept, false, None)?)
+        Ok(Self::serving(machine, kept, false, None, backend)?)
     }
 
     /// The microVM around `machine`: its console on standard output (a file, as the tests give
-    /// it), its vsock served, paused if `paused`, its memory `memory`'s window if given.
+    /// it), its vsock served, paused if `paused`, its memory `memory`'s window if given, or what
+    /// `backend` serves.
     fn serving(
         mut machine: Machine,
         kept: Kept,
         paused: bool,
         memory: Option<CellMemory>,
+        backend: Option<BackendMemory>,
     ) -> Result<Self, String> {
         machine.set_console(std::io::stdout());
         let vsock = kept.vsock.as_deref().map(|path| serve_vsock(&machine, path)).transpose()?;
-        Ok(Self { machine, kept, _vsock: vsock, paused, memory, released: false })
+        Ok(Self { machine, kept, _vsock: vsock, paused, memory, backend, released: false })
     }
 
     /// Waits for the API's `PUT /snapshot/load`, refusing every other request meanwhile, and
@@ -327,7 +346,9 @@ impl Vmm {
     fn load(load: Load) -> Result<Self, Ending> {
         let snapshot = match &load.memory {
             MemoryFrom::File(memory) => Snapshot::open_split(&load.snapshot, memory),
-            MemoryFrom::Cell(_) => Snapshot::open_without_ram(&load.snapshot),
+            MemoryFrom::Cell(_) | MemoryFrom::Backend(_) => {
+                Snapshot::open_without_ram(&load.snapshot)
+            }
         }
         .map_err(|e| format!("opening the snapshot: {e}"))?;
         let mut kept: Kept = serde_json::from_slice(snapshot.caller_data()).map_err(|e| {
@@ -358,19 +379,24 @@ impl Vmm {
         if let Some(vsock) = load.vsock {
             kept.vsock = Some(vsock);
         }
-        let (machine, memory) = match load.memory {
-            MemoryFrom::File(_) => (Machine::restore(&snapshot, config), None),
+        let (machine, memory, backend) = match load.memory {
+            MemoryFrom::File(_) => (Machine::restore(&snapshot, config), None, None),
             MemoryFrom::Cell(cell) => {
                 let memory = CellMemory::open(&cell, config.mem_size)?;
                 let machine = Machine::restore_onto(&snapshot, config, memory.ram().clone());
-                (machine, Some(memory))
+                (machine, Some(memory), None)
+            }
+            MemoryFrom::Backend(path) => {
+                let backend = BackendMemory::connect(&path, config.mem_size)?;
+                let machine = Machine::restore_onto(&snapshot, config, backend.ram().clone());
+                (machine, None, Some(backend))
             }
         };
         let machine = machine.map_err(|e| ending("loading the snapshot", e))?;
         if let Some(memory) = &memory {
             memory.take_given_back();
         }
-        Ok(Self::serving(machine, kept, !load.resume, memory)?)
+        Ok(Self::serving(machine, kept, !load.resume, memory, backend)?)
     }
 
     /// Runs the microVM, serving the API's requests between its runs, until it ends: 0 once
@@ -486,17 +512,28 @@ impl Vmm {
                     .into());
             }
             (MemoryTo::File(_) | MemoryTo::Diff(_), _) => {}
+            (MemoryTo::Backend, _) if self.backend.is_none() => {
+                return Err("a snapshot of a microVM with no memory backend names mem_file_path \
+                            or memory_cell"
+                    .into());
+            }
+            (MemoryTo::Backend, _) => {}
         }
         let ram = match &create.memory {
             MemoryTo::File(path) => SnapshotRam::File(path),
-            MemoryTo::Diff(_) | MemoryTo::Cell { .. } => SnapshotRam::Kept,
+            MemoryTo::Diff(_) | MemoryTo::Cell { .. } | MemoryTo::Backend => SnapshotRam::Kept,
         };
         let kept = serde_json::to_vec(&self.kept).map_err(|e| e.to_string())?;
         let options =
             SnapshotOptions { ram, for_migration: create.for_migration, caller_data: &kept };
         let memory = &mut self.memory;
+        let backend = &self.backend;
         // The memory as of the state's moment, the devices held meanwhile: none writes it.
         let made = self.machine.snapshot_with_ram(&create.snapshot, &options, |base, size| {
+            if let MemoryTo::Backend = create.memory {
+                let backend = backend.as_ref().expect("checked above");
+                return backend.persist().map(Some);
+            }
             // SAFETY (each below): The microVM is paused and its devices held; `base` is its RAM,
             // `size` bytes, its memory cell's window if it has one.
             match (&create.memory, memory) {
@@ -522,7 +559,9 @@ impl Vmm {
                     crate::memory::snapshot_into_new(socket, path, base, size, *ephemeral)
                 }
                 .map(Some),
-                (MemoryTo::Diff(_) | MemoryTo::Cell { .. }, _) => unreachable!("checked above"),
+                (MemoryTo::Diff(_) | MemoryTo::Cell { .. } | MemoryTo::Backend, _) => {
+                    unreachable!("checked above")
+                }
             }
         });
         let made = made.map_err(|e| format!("creating the snapshot: {e}"))?;
@@ -549,11 +588,19 @@ fn plan(config: &Value) -> Result<Plan, String> {
             "pmem",
             "logger",
             "metrics",
+            "memory-backend",
         ];
         if !known.contains(&key.as_str()) {
             return Err(format!("the configuration's {key:?} isn't supported"));
         }
     }
+    let memory_backend = match &config["memory-backend"] {
+        Value::Null => None,
+        backend => match backend["backend_type"].as_str() {
+            Some("Mappings") => Some(string(backend, "backend_path")?.into()),
+            other => return Err(format!("no memory backend {other:?} at boot")),
+        },
+    };
     let mut pmems = Vec::new();
     for device in array(config, "pmem")? {
         if device["root_device"].as_bool().unwrap_or(false) {
@@ -626,7 +673,7 @@ fn plan(config: &Value) -> Result<Plan, String> {
         ..Default::default()
     };
     let boot = LinuxBoot { kernel: kernel.into(), initrd, cmdline };
-    Ok(Plan { config, boot, vsock, cladefsd_socket: daemon_socket })
+    Ok(Plan { config, boot, vsock, cladefsd_socket: daemon_socket, memory_backend })
 }
 
 fn array<'a>(config: &'a Value, key: &str) -> Result<&'a [Value], String> {
@@ -769,8 +816,10 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                         ephemeral: cell["ephemeral"].as_bool().unwrap_or(false),
                     }
                 }
+                // Its memory backend's to persist (`Mappings`), as Firecracker's is.
+                (Value::Null, Value::Null) if !diff => MemoryTo::Backend,
                 (Value::Null, Value::Null) => {
-                    return Err("a snapshot names mem_file_path or memory_cell".into());
+                    return Err("a Diff snapshot names mem_file_path".into());
                 }
                 _ => return Err("mem_file_path and memory_cell exclude each other".into()),
             };
@@ -789,6 +838,9 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                         &string(backend, "backend_path")?,
                         &body["memory_cell"],
                     )?),
+                    Some("Mappings") => {
+                        MemoryFrom::Backend(string(backend, "backend_path")?.into())
+                    }
                     other => return Err(format!("no memory backend {other:?}")),
                 },
             };

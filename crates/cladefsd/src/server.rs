@@ -376,7 +376,7 @@ struct Memory {
     in_flight: Arc<crate::memory::InFlight>,
     /// cladefs: its VMs' DAX windows, by VM process, which their memory backends serve and their
     /// extent devices' streams change (board 14696).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     windows: Arc<crate::memory_backend::Windows>,
 }
 
@@ -401,7 +401,7 @@ impl Memory {
             public,
             connections,
             in_flight,
-            #[cfg(all(target_os = "linux", not(madsim)))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             windows: Arc::default(),
         })
     }
@@ -672,7 +672,7 @@ impl Tenant {
     }
 
     /// cladefs: the daemon it is a tenant of (the memory backend's, board 14630).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(crate) fn daemon(&self) -> &Arc<Daemon> {
         &self.daemon
     }
@@ -680,7 +680,7 @@ impl Tenant {
     /// cladefs: the read-only descriptor of arena `arena`'s memory, which a VM process of its may
     /// map: its own arena's, or the default's, which public bases' parts are of; none of another
     /// tenant's (the memory backend's lists, board 14630).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub(crate) fn arena_memory(
         &self,
         arena: cladefs_core::pages::ArenaId,
@@ -697,7 +697,7 @@ impl Tenant {
 
     /// cladefs: its VMs' DAX windows, by VM process ([`crate::memory_backend::Windows::of`]): what
     /// an extent device's stream changes its VM's window through (board 14696).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     pub fn memory_windows(&self) -> &Arc<crate::memory_backend::Windows> {
         &self.memory.windows
     }

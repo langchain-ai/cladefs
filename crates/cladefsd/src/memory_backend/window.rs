@@ -17,6 +17,7 @@ use super::handler::Bell;
 use cladefs_core::open_cell::OpenCell;
 use cladefs_core::{Errno, ExtentId};
 use std::collections::HashMap;
+#[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::sync::{Arc, Mutex, mpsc};
 
@@ -143,6 +144,7 @@ pub struct Windows(Mutex<HashMap<u64, Window>>);
 
 impl Windows {
     /// The windows of the VM process whose pidfd is `pidfd`, if its memory backend serves it.
+    #[cfg(target_os = "linux")]
     pub fn of(&self, pidfd: BorrowedFd<'_>) -> std::io::Result<Option<Window>> {
         let identity = identity(pidfd)?;
         Ok(self.0.lock().unwrap().get(&identity).cloned())
@@ -175,11 +177,13 @@ impl Drop for Registered {
 }
 
 /// `PIDFS_MAGIC` (`include/uapi/linux/magic.h`).
+#[cfg(target_os = "linux")]
 const PIDFS_MAGIC: libc::c_long = 0x5049_4446;
 
 /// What names the process `pidfd` is a pidfd of, among all processes ever: its inode, of pidfs
 /// (Linux 6.9 and later), which numbers each process's anew. Refused for a pidfd of an older
 /// kernel's, whose pidfds share one inode.
+#[cfg(target_os = "linux")]
 pub(super) fn identity(pidfd: BorrowedFd<'_>) -> std::io::Result<u64> {
     // SAFETY: Fills `fs` from the descriptor's filesystem, which the call outlives.
     let mut fs: libc::statfs = unsafe { std::mem::zeroed() };

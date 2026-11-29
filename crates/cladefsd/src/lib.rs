@@ -122,7 +122,7 @@ pub mod guest;
 mod http;
 pub mod logging;
 pub mod memory;
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
 pub mod memory_backend;
 pub mod metrics;
 pub mod migration;

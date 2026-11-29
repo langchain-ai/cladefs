@@ -1481,6 +1481,9 @@ struct Parts {
     /// cladefs: per part, how many lists place it ([`CachedExtent::place`], board 14629): while
     /// any does, it is paged in at one place, its home, kept as it is evicted.
     placements: Vec<u32>,
+    /// cladefs: per part, how many of its placements pin it ([`CachedExtent::place_pinned`],
+    /// board 15017): while any does, nothing evicts it.
+    pins: Vec<u32>,
     /// cladefs: per part placed, its home while its slot holds no slab: placed, holding no memory
     /// (`slabs::HostSlabs::place`), or depopulated as it was evicted. A page-in takes it, filling
     /// it where it is; a part present holds its home in its slot.
@@ -1562,6 +1565,7 @@ impl CachedExtent {
             next: 0,
             revoked: false,
             placements: vec![0; count],
+            pins: vec![0; count],
             homes: std::iter::repeat_with(|| None).take(count).collect(),
         };
         let eviction_id = cache.next_eviction_id.fetch_add(1, Ordering::Relaxed);
@@ -1953,6 +1957,11 @@ impl CachedExtent {
             let mut parts = self.parts.with(Mutex::lock);
             let mut evictions = Vec::new();
             for part in self.parts_of(pages) {
+                // One pinned stays in memory, where its lists' VM process maps it with nothing
+                // to fault it in again (board 15017); revocation still evicts it.
+                if parts.pins[part] > 0 && !parts.revoked {
+                    continue;
+                }
                 let slot = &mut parts.slots[part];
                 if !matches!(slot, PartSlot::Present(_)) {
                     continue;
@@ -2258,6 +2267,47 @@ impl CachedExtent {
             };
             listener.await;
         }
+    }
+
+    /// cladefs: [`CachedExtent::place`], and pins its parts as well, so that nothing evicts them
+    /// while it is placed, once paged in (board 15017): for a list to a VM process with no
+    /// userfaultfd, which maps them with nothing to fault them in again. Each call to be matched by
+    /// an [`CachedExtent::unplace_pinned`] of the same pages.
+    pub async fn place_pinned(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
+        let placed = self.place(pages.clone()).await?;
+        let mut table = self.parts.with(Mutex::lock);
+        for part in self.parts_of(pages) {
+            table.pins[part] += 1;
+        }
+        Ok(placed)
+    }
+
+    /// cladefs: ends a [`CachedExtent::place_pinned`] of its pages `pages`: unpinned, then
+    /// unplaced ([`CachedExtent::unplace`]). If an eviction popped this extent while pinned,
+    /// puts it back in the eviction index so its present parts can be evicted again.
+    pub fn unplace_pinned(self: &Arc<Self>, pages: Range<u64>) {
+        let reindex = {
+            let mut table = self.parts.with(Mutex::lock);
+            let mut unpinned = false;
+            for part in self.parts_of(pages.clone()) {
+                let pins = &mut table.pins[part];
+                *pins = pins.checked_sub(1).expect("a part unpinned, not pinned");
+                if *pins == 0 {
+                    unpinned = true;
+                }
+            }
+            unpinned && !table.revoked && self.present.load(Ordering::Relaxed) > 0
+        };
+        if reindex && let Some(cache) = self.cache.upgrade() {
+            cache.eviction_upsert(
+                self.eviction_id,
+                self.arena,
+                self.mapped.load(Ordering::Relaxed),
+                self.used.load(Ordering::Relaxed),
+                Arc::downgrade(self),
+            );
+        }
+        self.unplace(pages);
     }
 
     /// cladefs: ends a [`CachedExtent::place`] of its pages `pages` (board 14629): a part no list

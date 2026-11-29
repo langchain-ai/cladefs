@@ -53,7 +53,7 @@ mod sys;
 mod vcpus;
 pub mod vsock_unix;
 
-pub use backend::GuestRam;
+pub use backend::{Backing, GuestRam};
 pub use devices::virtio::balloon::Balloon;
 pub use devices::virtio::blk::Disk;
 pub use devices::virtio::pmem::Pmem;

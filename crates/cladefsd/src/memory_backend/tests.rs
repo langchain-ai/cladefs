@@ -137,7 +137,9 @@ struct FakeVmm {
     size: u64,
     /// Each window's memory and size, region 1 on.
     windows: Vec<(NonNull<u8>, u64)>,
-    uffd: File,
+    /// Its userfaultfd, handed to the backend; none of a VM process filled eagerly, as
+    /// libmachine-firecracker is on macOS (board 15017).
+    uffd: Option<File>,
     stream: UnixStream,
 }
 
@@ -172,11 +174,22 @@ impl FakeVmm {
     /// Guest memory of `size` bytes and `windows`, each a pmem device's region of its ID and size,
     /// handed to the backend at `socket`, mapped as it lists them.
     fn start_with(socket: &Path, size: u64, windows: &[(&str, u64)]) -> Self {
+        Self::connect(socket, size, windows, Some(userfaultfd()))
+    }
+
+    /// Guest memory of `size` bytes, handed to the backend at `socket` with no userfaultfd, as
+    /// libmachine-firecracker hands it on macOS: mapped as it lists it, every page, before it
+    /// may start.
+    fn start_eager(socket: &Path, size: u64) -> Self {
+        Self::connect(socket, size, &[], None)
+    }
+
+    /// [`FakeVmm::start_with`], its userfaultfd `uffd` if any.
+    fn connect(socket: &Path, size: u64, windows: &[(&str, u64)], uffd: Option<File>) -> Self {
         let base = reserve(size);
         let windows: Vec<(NonNull<u8>, u64, &str)> =
             windows.iter().map(|&(id, len)| (reserve(len), len, id)).collect();
         let stream = UnixStream::connect(socket).unwrap();
-        let uffd = userfaultfd();
         let mut regions = vec![GuestRegion {
             base_host_virt_addr: base.as_ptr() as u64,
             size: size as usize,
@@ -197,7 +210,8 @@ impl FakeVmm {
             offset += len;
         }
         let handshake = FromVmm::Handshake { regions };
-        protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
+        let fds: Vec<_> = uffd.iter().map(File::as_raw_fd).collect();
+        protocol::send(&stream, &handshake, &fds).unwrap();
         let windows = windows.into_iter().map(|(at, len, _)| (at, len)).collect();
         let vmm = Self { base, size, windows, uffd, stream };
         // Its maps until it is ready.
@@ -236,6 +250,13 @@ impl FakeVmm {
                 Entry::None { offset, len } => (offset, len, -1, 0, None, false),
                 Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING), true),
             };
+            let mode = mode.filter(|_| {
+                assert!(
+                    self.uffd.is_some() || !matches!(entry, Entry::Lazy { .. }),
+                    "a lazy entry for a VM process with no userfaultfd"
+                );
+                self.uffd.is_some()
+            });
             assert!(offset + len <= size);
             let addr = base.as_ptr() as u64 + offset;
             let anonymous = if fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
@@ -263,7 +284,7 @@ impl FakeVmm {
                 let request = (3u64 << 30) | ((size_of::<Register>() as u64) << 16) | (0xaa << 8);
                 // SAFETY: UFFDIO_REGISTER of the range just mapped.
                 let done =
-                    unsafe { libc::ioctl(self.uffd.as_raw_fd(), request as _, &mut register) };
+                    unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut register) };
                 assert_eq!(done, 0, "registering {entry:?}: {}", std::io::Error::last_os_error());
             }
             if open {
@@ -297,8 +318,37 @@ impl FakeVmm {
     /// Asks the backend to persist its memory, as Firecracker does making a snapshot, its vCPUs
     /// paused: what it answers, which `results` (its [`FakeVmm::serve_maps`]) passes on.
     fn persist(&self, results: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
-        protocol::send(&self.stream, &FromVmm::Persist, &[]).unwrap();
+        if self.uffd.is_some() {
+            protocol::send(&self.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+            return results.recv().unwrap();
+        }
+        // Filled eagerly, it sends its private pages, as libmachine-firecracker does.
+        let pagemap = File::open("/proc/self/pagemap").unwrap();
+        let start = self.base.as_ptr() as u64;
+        let runs: Vec<std::ops::Range<u64>> =
+            (super::pagemap::private_runs(&pagemap, start, start + self.size).unwrap())
+                .into_iter()
+                .map(|run| run.start - start..run.end - start)
+                .collect();
+        let file = tempfile::tempfile().unwrap();
+        let pages = protocol::write_private(&file, &runs, page_size(), |run| {
+            // SAFETY: Its guest memory, which nothing changes as it persists.
+            unsafe {
+                std::slice::from_raw_parts(
+                    self.base.as_ptr().add(run.start as usize),
+                    (run.end - run.start) as usize,
+                )
+            }
+        })
+        .unwrap();
+        let persist = FromVmm::Persist { private: Some(pages) };
+        protocol::send(&self.stream, &persist, &[file.as_raw_fd()]).unwrap();
         results.recv().unwrap()
+    }
+
+    /// Its userfaultfd, which a test of faults gives it.
+    fn uffd(&self) -> &File {
+        self.uffd.as_ref().expect("a VM process with a userfaultfd")
     }
 
     /// Stores `bytes` at `at` in its guest memory, as the guest would.
@@ -416,6 +466,17 @@ impl Versions {
     ) -> (std::sync::Arc<FakeVmm>, std::thread::JoinHandle<Result<(), String>>) {
         let (backend, serving) = self.serve_fork_limited(version, name, limits, self.size);
         (std::sync::Arc::new(FakeVmm::start_with(&backend, self.size, windows)), serving)
+    }
+
+    /// A VM restored from the version, as [`Versions::restore`] does, with no userfaultfd, filled
+    /// eagerly, as libmachine-firecracker is on macOS (board 15017).
+    fn restore_eager(
+        &self,
+        name: &str,
+    ) -> (std::sync::Arc<FakeVmm>, std::thread::JoinHandle<Result<(), String>>) {
+        let limits = super::Limits { persist: PERSIST_DEADLINE, ..super::Limits::default() };
+        let (backend, serving) = self.serve_fork_limited(self.version, name, limits, self.size);
+        (std::sync::Arc::new(FakeVmm::start_eager(&backend, self.size)), serving)
     }
 
     /// A VM restored from version `version`, as [`Versions::restore_with`] does, made by a persist
@@ -581,7 +642,7 @@ fn faults_on_a_node_mapping_are_all_woken() {
     let ToVmm::Map { id, entries, .. } = map else { panic!("{map:?} in place of a map") };
     let second = touch(2);
     // The second's fault waits in the userfaultfd, unread, the handler waiting for the map.
-    let mut poll = libc::pollfd { fd: vmm.uffd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let mut poll = libc::pollfd { fd: vmm.uffd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: Polls the test's own copy of the userfaultfd.
     assert_eq!(unsafe { libc::poll(&mut poll, 1, -1) }, 1);
     vmm.apply(id, 0, &entries, &fds);
@@ -607,7 +668,7 @@ fn blocking_userfaultfds_end_the_memory_backend() {
     let versions = Versions::of(&pattern(4, (16 * page_size()) as usize), 0..0);
     let (vmm, serving) = versions.restore("one");
     // SAFETY: Clears the flags of the test's own userfaultfd, O_NONBLOCK among them.
-    assert_eq!(unsafe { libc::fcntl(vmm.uffd.as_raw_fd(), libc::F_SETFL, 0) }, 0);
+    assert_eq!(unsafe { libc::fcntl(vmm.uffd().as_raw_fd(), libc::F_SETFL, 0) }, 0);
     let ended = serving.join().unwrap();
     assert_eq!(ended, Err("its faults: the userfaultfd polls as an error: made blocking".into()));
 }
@@ -678,6 +739,76 @@ fn persists_keep_what_guests_stored_shared_again() {
         assert!(maps_file_page(at_c), "page {page} is private in the VM restored");
         assert_eq!(mapped_from(at_a), mapped_from(at_c), "page {page} isn't shared");
     }
+}
+
+/// A VM process with no userfaultfd, as libmachine-firecracker is on macOS (board 15017), has its
+/// whole memory listed before it may start, every page there with no fault, shared with a VM
+/// filled lazily; its persist sends the pages it stored, which the version holds, and maps them
+/// anew from it, shared again.
+#[test]
+fn eager_vms_are_listed_whole_and_send_their_private_pages() {
+    let ps = page_size();
+    const PAGES: u64 = 400;
+    let size = PAGES * ps;
+    let mut image = Vec::with_capacity(size as usize);
+    for page in 0..PAGES {
+        image.extend(pattern(page as u8, ps as usize));
+    }
+    let versions = Versions::of(&image, 200..230);
+    image[(200 * ps) as usize..(230 * ps) as usize].fill(0);
+    let (a, a_serving) = versions.restore_eager("eager");
+    let persisted = a.serve_maps();
+    // Before any touch: every data page mapped from the arena, every hole zeros, nothing lazy;
+    // in memory only once touched, the kernel's fault, with nothing installed by the backend.
+    for page in [0, 150, 340, 399] {
+        let (file, _) = mapped_from(a.addr(page * ps));
+        assert_ne!(file, "00:00 0", "page {page} isn't mapped from the arena as it starts");
+        assert!(!installed(a.addr(page * ps)), "page {page} was installed");
+    }
+    assert_eq!(mapped_from(a.addr(210 * ps)).0, "00:00 0", "a hole maps zeros");
+    assert!(a.read(0, size) == image, "the VM's memory holds the image");
+    for page in [0, 150, 340, 399] {
+        assert!(maps_file_page(a.addr(page * ps)), "page {page} isn't the arena's once read");
+    }
+    // Its parts pinned: nothing evicts what it maps, which nothing would fault in again.
+    cladefs_core::cache::evict_least_used(None, |_| false);
+    for page in [0, 150, 340, 399] {
+        assert!(resident(a.addr(page * ps)), "page {page} was evicted under the eager VM");
+    }
+    assert!(a.read(0, size) == image, "the VM's memory holds the image after an eviction");
+    let (b, _b_serving) = versions.restore("lazy");
+    b.serve_maps();
+    assert!(b.read(0, size) == image, "the lazy VM's memory holds the image");
+    assert_eq!(mapped_from(a.addr(150 * ps)), mapped_from(b.addr(150 * ps)), "not shared");
+
+    let mut expected = image.clone();
+    for (page, bytes) in [(5, pattern(0xa5, ps as usize)), (210, pattern(0x77, ps as usize))] {
+        a.store(page * ps, &bytes);
+        expected[(page * ps) as usize..((page + 1) * ps) as usize].copy_from_slice(&bytes);
+    }
+    assert!(!maps_file_page(a.addr(5 * ps)), "a store wrote the shared page");
+    let result = a.persist(&persisted);
+    let version: cladefs_core::CellVersion =
+        serde_json::from_value(result.clone()).unwrap_or_else(|_| panic!("{result}"));
+    assert!(a.read(0, size) == expected, "the VM persisted reads what it stored");
+    for page in [5, 210] {
+        assert!(maps_file_page(a.addr(page * ps)), "page {page} is private still");
+    }
+
+    let (c, _c_serving) = versions.restore_from(version, "restored");
+    c.serve_maps();
+    assert!(c.read(0, size) == expected, "the VM restored reads what was stored");
+    assert_eq!(mapped_from(a.addr(5 * ps)), mapped_from(c.addr(5 * ps)), "page 5 isn't shared");
+
+    // Once the eager VM exits, its parts are unpinned and evictable again even though an
+    // eviction ran while they were pinned.
+    a.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    drop(a);
+    let _ = a_serving.join();
+    assert!(
+        cladefs_core::cache::evict_least_used(None, |_| false) > 0,
+        "parts stayed un-evictable after the eager VM exited"
+    );
 }
 
 /// This process's pidfd, as a stream's server takes its VM process's (`SO_PEERPIDFD`).
@@ -1008,7 +1139,7 @@ fn child_vmm() {
             // A page of its own to persist, its fault served.
             vmm.store(0, &[1]);
             stalled.store(true, Ordering::Release);
-            protocol::send(&vmm.stream, &FromVmm::Persist, &[]).unwrap();
+            protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
             loop {
                 std::thread::park();
             }
@@ -1090,7 +1221,7 @@ fn persists_asked_as_a_map_waits_are_served_after_it() {
     let touched = std::thread::spawn(move || toucher.read(0, 1));
     let (map, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     let ToVmm::Map { id, entries, .. } = map else { panic!("{map:?} in place of a map") };
-    protocol::send(&vmm.stream, &FromVmm::Persist, &[]).unwrap();
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
     vmm.apply(id, 0, &entries, &fds);
     let persisted = vmm.serve_maps();
     assert_eq!(touched.join().unwrap(), [image[0]]);

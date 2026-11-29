@@ -1230,6 +1230,8 @@ dependencies = [
  "log",
  "madsim-tokio",
  "rand 0.10.3",
+ "serde",
+ "serde_json",
  "storage_device",
  "zerocopy",
 ]
