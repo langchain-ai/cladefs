@@ -623,6 +623,88 @@ pub fn cell_disk_path(disk_root: &Path, cell: cladefs::CellId) -> PathBuf {
         .join(base32_id::Padded(cell.id).to_string())
 }
 
+/// cladefs: what a VM's memory backend persisted (board 14698): the memory cell, and the version
+/// made of it, `/snapshot/create`'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+pub struct PersistedMemory {
+    pub tenant: u64,
+    pub cell: u64,
+    pub version: u64,
+}
+
+/// cladefs: a short path for VM `name`'s memory socket, as a socket's path is short: in the
+/// temporary directory, which a jail binds.
+pub fn memory_socket(name: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("cladefs-{}-{name}.mem", std::process::id()))
+}
+
+/// cladefs: a new memory cell of `capacity` bytes, the default tenant's, on the daemon at
+/// `cladefsd`, served at `socket` as a booting VM's memory backend (board 14698): the cell.
+pub fn serve_new_memory(
+    cladefsd: &Path,
+    capacity: u64,
+    socket: &Path,
+) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
+    let control = control(cladefsd)?;
+    let made = control.call(async |client| {
+        let kind = CellKind::Memory.into();
+        client.create_cell(CreateCellRequest { capacity, kind, ..Default::default() }).await
+    })?;
+    let cell = cladefs::CellId { tenant: made.tenant, id: made.cell };
+    serve_memory(&control, cell, socket)?;
+    Ok(cell)
+}
+
+/// cladefs: a fork of the version `persisted` names, on the daemon at `cladefsd`, served at
+/// `socket` as a restored VM's memory backend (board 14698): the fork.
+pub fn serve_forked_memory(
+    cladefsd: &Path,
+    persisted: PersistedMemory,
+    socket: &Path,
+) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::ForkCellRequest;
+    let control = control(cladefsd)?;
+    let PersistedMemory { tenant, cell, version } = persisted;
+    let forked = control.call(async |client| {
+        client.fork_cell(ForkCellRequest { version, tenant, cell, ..Default::default() }).await
+    })?;
+    let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
+    serve_memory(&control, fork, socket)?;
+    Ok(fork)
+}
+
+/// cladefs: serves `cell` as the memory of the VM process that connects to `socket`, given to the
+/// jail's user if Firecracker runs in one (CLADEFS_JAIL_UID, CLADEFS_JAIL_GID).
+fn serve_memory(
+    control: &cladefs::testing::Control,
+    cell: cladefs::CellId,
+    socket: &Path,
+) -> anyhow::Result<()> {
+    use cladefs::cladefsd::control::proto::ServeMemoryRequest;
+    let jailed = std::env::var_os("CLADEFS_FIRECRACKER_JAILER").is_some();
+    let id = |name: &str| -> anyhow::Result<Option<u32>> {
+        match jailed {
+            false => Ok(None),
+            true => Ok(Some(std::env::var(name).with_context(|| name.to_owned())?.parse()?)),
+        }
+    };
+    let (uid, gid) = (id("CLADEFS_JAIL_UID")?, id("CLADEFS_JAIL_GID")?);
+    let socket = socket.to_str().context("a memory socket's path is UTF-8")?.to_owned();
+    control.call(async |client| {
+        let request = ServeMemoryRequest {
+            tenant: cell.tenant,
+            cell: cell.id,
+            socket,
+            uid,
+            gid,
+            ..Default::default()
+        };
+        client.serve_memory(request).await
+    })?;
+    Ok(())
+}
+
 /// Creates a new Fxfs cell of `capacity` bytes on the daemon at `cladefsd` (default tenant 0) and
 /// returns its assigned [`cladefs::CellId`].
 pub fn create_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::CellId> {

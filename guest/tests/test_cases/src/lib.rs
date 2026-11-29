@@ -47,6 +47,8 @@ use test_fxfs_guest_pgbench::{
 mod test_fxfs_guest_bigmap;
 mod test_fxfs_guest_ephemeral_suspend;
 use test_fxfs_guest_ephemeral_suspend::TestFxfsGuestEphemeralSuspend;
+mod test_fxfs_guest_memory_backend;
+use test_fxfs_guest_memory_backend::TestFxfsGuestMemoryBackend;
 mod test_fxfs_guest_memory_cell;
 use test_fxfs_guest_memory_cell::TestFxfsGuestMemoryCell;
 mod test_fxfs_guest_park_resume;
@@ -589,6 +591,11 @@ pub fn test_cases() -> Vec<TestCase> {
                 read_only: SnapshotReadOnly::Nothing,
                 memory: SnapshotMemory::Cell,
             }),
+        ),
+        TestCase::new(
+            "fxfs-guest-memory-backend",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestFxfsGuestMemoryBackend),
         ),
         TestCase::new(
             "fxfs-guest-memory-cell-snapshot-and-dirty",

@@ -70,6 +70,9 @@ pub struct Vm {
     kill_instead: Option<u32>,
     /// cladefs: the loop devices its disks are on, held until the VM is done ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
+    /// cladefs: the extent daemon whose memory backend its memory is, if it is
+    /// ([`Vm::memory_backend`]).
+    memory_backend: Option<PathBuf>,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -150,6 +153,7 @@ impl Vm {
             stops_with: None,
             kill_instead: None,
             loops: Vec::new(),
+            memory_backend: None,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_cell(Path::new("0/0"), Path::new(&cladefsd), false);
@@ -171,6 +175,29 @@ impl Vm {
                 "ephemeral": ephemeral,
             });
         }
+    }
+
+    /// cladefs: makes the VM's memory a new memory cell of the extent daemon at `cladefsd`, which
+    /// serves it as Firecracker's `Mappings` memory backend (board 14698), in place of a memory
+    /// cell's window ([`Vm::memory_cell`]): the cell made as it boots, and served then.
+    pub fn memory_backend(&mut self, cladefsd: &Path) {
+        if let Some(config) = self.config.as_object_mut() {
+            config.remove("memory-cell");
+        }
+        self.memory_backend = Some(cladefsd.to_owned());
+    }
+
+    /// cladefs: its memory cell made and served, as VM `name`'s memory backend, if its memory is
+    /// one ([`Vm::memory_backend`]): the cell.
+    fn serve_memory(&mut self, name: &str) -> anyhow::Result<Option<cladefs::CellId>> {
+        let Some(cladefsd) = self.memory_backend.clone() else { return Ok(None) };
+        let mib = self.config["machine-config"]["mem_size_mib"].as_u64();
+        let size = mib.context("its memory's size")? << 20;
+        let socket = crate::common::memory_socket(name);
+        let cell = crate::common::serve_new_memory(&cladefsd, size, &socket)?;
+        self.config["memory-backend"] =
+            serde_json::json!({ "backend_type": "Mappings", "backend_path": socket });
+        Ok(Some(cell))
     }
 
     /// Boots the kernel cladefs's scripts/build-guest-kernel.sh builds, which CLADEFS_GUEST_KERNEL
@@ -427,6 +454,7 @@ impl Vm {
         let (kill_on, kill_instead) = (self.kill_on.clone(), self.kill_instead);
         let stops_with = self.stops_with;
         let loops = std::mem::take(&mut self.loops);
+        self.serve_memory("firecracker")?;
         let config = self.prepare(root, test_case)?;
         let config_path = dir.join("firecracker.json");
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
@@ -468,11 +496,13 @@ impl Vm {
         let dir = root.parent().context("the root has no parent")?.to_owned();
         let cpus = self.cpus.clone();
         let loops = std::mem::take(&mut self.loops);
+        let memory = self.serve_memory(name)?;
         let config = self.prepare(root, test_case)?;
         let config_path = dir.join(format!("{name}.json"));
         std::fs::write(&config_path, serde_json::to_vec_pretty(&config)?)?;
         let mut firecracker = Firecracker::spawn(&dir, name, api, Some(&config_path), &cpus)?;
         firecracker.loops = loops;
+        firecracker.memory = memory;
         Ok(firecracker)
     }
 
@@ -484,9 +514,11 @@ impl Vm {
             "Firecracker boots cladefs's guest kernel only"
         );
         ensure!(
-            cfg!(not(target_os = "linux")) || self.config["memory-cell"].is_object(),
-            "Firecracker boots a VM whose memory is a memory cell's window only: set CLADEFSD, or \
-             Vm::memory_cell"
+            cfg!(not(target_os = "linux"))
+                || self.config["memory-cell"].is_object()
+                || self.config["memory-backend"].is_object(),
+            "Firecracker boots a VM whose memory is a memory cell's only: set CLADEFSD, or \
+             Vm::memory_cell, or Vm::memory_backend"
         );
         let mut boot_args = match &self.fxfs_root {
             // Not a block device's: the kernel mounts it by its source, the device's tag.
@@ -629,6 +661,9 @@ pub struct Firecracker {
     console: PathBuf,
     /// cladefs: the loop devices its disks are on, held as long as it is ([`Vm::loop_disk`]).
     loops: Vec<LoopDevice>,
+    /// cladefs: the memory cell its memory backend serves, if it boots on one
+    /// ([`Vm::memory_backend`]).
+    pub memory: Option<cladefs::CellId>,
 }
 
 impl Firecracker {
@@ -652,7 +687,7 @@ impl Firecracker {
         args.extend(log_args(&dir.join(format!("{name}.log"))));
         let console = dir.join(format!("{name}.console.txt"));
         let child = spawn(&args, &console, cpus, &written)?;
-        let this = Self { child, api: api.to_owned(), console, loops: Vec::new() };
+        let this = Self { child, api: api.to_owned(), console, loops: Vec::new(), memory: None };
         // Once it listens.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::os::unix::net::UnixStream::connect(api).is_err() {
@@ -664,6 +699,19 @@ impl Firecracker {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         Ok(this)
+    }
+
+    /// cladefs: snapshots the VM, paused, to `snapshot`, its memory persisted by its memory
+    /// backend (board 14698), no memory file written: what the backend made, its version.
+    pub fn persist_memory(
+        &self,
+        snapshot: &Path,
+    ) -> anyhow::Result<crate::common::PersistedMemory> {
+        let body = serde_json::json!({ "snapshot_type": "Full", "snapshot_path": snapshot });
+        let answer: serde_json::Value = self.request_json("PUT", "/snapshot/create", &body)?;
+        ensure!(answer.get("error").is_none(), "the memory backend's persist failed: {answer}");
+        serde_json::from_value(answer.clone())
+            .with_context(|| format!("the memory backend's persist answered {answer}"))
     }
 
     /// The process ID of the VM's process, whose threads' times a test may sample.
@@ -1366,7 +1414,7 @@ mod tests {
         let console = dir.join(format!("{}.console.txt", program[0]));
         std::fs::write(&console, "the guest's panic\n").unwrap();
         let child = std::process::Command::new(program[0]).args(&program[1..]).spawn().unwrap();
-        Firecracker { child, api: dir.join("api"), console, loops: Vec::new() }
+        Firecracker { child, api: dir.join("api"), console, loops: Vec::new(), memory: None }
     }
 
     /// TASK-79.59: a VM that exits before its guest connects is an error at once, which names its
