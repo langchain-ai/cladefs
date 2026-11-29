@@ -917,12 +917,10 @@ impl PartMemory {
         self.kept.lock().unwrap().forget_gen
     }
 
-    fn put_bucket(&self, key: &str, part: u64, fetched: Fetched) {
-        self.kept.lock().unwrap().put(PartKey::Bucket(Arc::from(key), part), fetched);
-    }
-
     /// Inserts `fetched` only if no `forget_bucket` has run since `expected_gen` was captured
-    /// (atomic under `self.kept` mutex, closing the shred/revocation re-insertion race).
+    /// (atomic under `self.kept` mutex, closing the shred/revocation re-insertion race): taken
+    /// before the read that fetched it began, its GET's included (board 14751). Every part kept
+    /// goes through a generation, so that none read across a forget is kept.
     fn put_bucket_at_gen(&self, key: &str, part: u64, fetched: Fetched, expected_gen: u64) {
         let mut kept = self.kept.lock().unwrap();
         if kept.forget_gen != expected_gen {
@@ -931,9 +929,19 @@ impl PartMemory {
         kept.put(PartKey::Bucket(Arc::from(key), part), fetched);
     }
 
-    /// Stores `fetched` if no unpacked plaintext entry already occupies `(key, part)`.
-    fn put_bucket_if_not_unpacked(&self, key: &str, part: u64, fetched: Fetched) {
+    /// Stores `fetched` if no unpacked plaintext entry already occupies `(key, part)`, and no
+    /// `forget_bucket` has run since `expected_gen` ([`PartMemory::put_bucket_at_gen`]).
+    fn put_bucket_if_not_unpacked(
+        &self,
+        key: &str,
+        part: u64,
+        fetched: Fetched,
+        expected_gen: u64,
+    ) {
         let mut kept = self.kept.lock().unwrap();
+        if kept.forget_gen != expected_gen {
+            return;
+        }
         let id = PartKey::Bucket(Arc::from(key), part);
         if matches!(kept.parts.peek(&id), Some(Fetched::Unpacked(_))) {
             return;
@@ -1564,6 +1572,9 @@ impl<B: Bucket> Fetching<B> {
         owner: Option<Arc<dyn Peer>>,
         need_stored: bool,
     ) -> Result<FetchedPart, Error> {
+        // Before anything is read, its GET's await among it: a forget meanwhile keeps nothing
+        // of it (board 14751), its flight's tail opened under the keys forgotten.
+        let forget_gen = self.memory.recent.forget_gen();
         let opened = tail.part(key, part)?;
         let stored = opened.stored;
         let cached = if need_stored {
@@ -1645,7 +1656,6 @@ impl<B: Bucket> Fetching<B> {
                 .get(&id)
                 .is_some_and(|w| w.priority == Priority::Demand);
         if demand {
-            let forget_gen = self.memory.recent.forget_gen();
             match tail.opened(&self.memory.keys, key) {
                 Ok(opened_parts) => {
                     let opened_part = part_of(&opened_parts, key, part)?;
@@ -1670,10 +1680,11 @@ impl<B: Bucket> Fetching<B> {
         }
         let fetched = Fetched::Stored { bytes: bytes.into() };
         if self.cache.is_some() {
+            let recent = &self.memory.recent;
             if need_stored {
-                self.memory.recent.put_bucket_if_not_unpacked(key, part, fetched.clone());
+                recent.put_bucket_if_not_unpacked(key, part, fetched.clone(), forget_gen);
             } else {
-                self.memory.recent.put_bucket(key, part, fetched.clone());
+                recent.put_bucket_at_gen(key, part, fetched.clone(), forget_gen);
             }
         }
         Ok(FetchedPart::Data(fetched))
@@ -2196,7 +2207,6 @@ mod tests {
     /// are already opened: the shredded cell's part goes back into the host's memory, unpacked,
     /// after `forget_kept` returned (the class of TASK-630 and board 5544).
     #[test]
-    #[ignore = "board 14751: a part GET in flight across forget_kept puts its plaintext back in memory"]
     fn parts_in_flight_as_their_cell_is_forgotten_stay_forgotten() {
         let data = noise(2 * PART);
         let bucket = bucket(&data);
