@@ -56,6 +56,7 @@ const RENAME2: u32 = 45;
 const SETUPMAPPING: u32 = 48;
 
 // Linux errno values.
+const EPERM: i32 = 1;
 const EBADF: i32 = 9;
 const EEXIST: i32 = 17;
 const EISDIR: i32 = 21;
@@ -1151,5 +1152,50 @@ fn concurrent_read_and_truncate_never_panics_or_errors() {
             // Grow back to 8192 for the next race round.
             assert_eq!(u32_at(&client.write(file, 0, &full, 0).await.ok(), 0), 8192);
         }
+    })
+}
+
+/// board 14792: a no-op chown(-1, -1) reaches the server, with HANDLE_KILLPRIV_V2 and
+/// WRITEBACK_CACHE, as a SETATTR of FATTR_CTIME alone (`fuse_setattr` drops the ATTR_MODE that
+/// `notify_change` added to kill setuid, so the kernel's `setattr_prepare` checks no ownership).
+/// Linux's local filesystems refuse it to a caller who doesn't own a setuid file (`EPERM`, from
+/// `setattr_prepare`'s ATTR_MODE check), its mode kept: no other user strips a file's setuid.
+#[test]
+#[ignore = "board 14792: a no-op chown by another user strips a file's setuid and setgid"]
+fn a_no_op_chown_by_another_user_keeps_setuid() {
+    block_on(async {
+        let mut client = Client::init_new().await;
+        let (file, _) = client.create(ROOT, b"file", 0o755).await;
+        let setuid = SetattrFields { mode: 0o6755, ..Default::default() };
+        assert_eq!(client.setattr(file, 1, setuid).await.mode, 0o106755);
+        (client.uid, client.gid) = (2000, 200);
+        let chown = client.setattr_reply(file, 1 << 10, SetattrFields::default()).await;
+        assert_eq!(attr_out(&client.getattr(file).await.ok()).mode, 0o106755);
+        assert_eq!(chown.error, EPERM);
+    })
+}
+
+/// board 14793: Linux's VFS refuses `trusted.*` names' values to callers without
+/// CAP_SYS_ADMIN before FUSE sees the request, but `fuse_listxattr` returns the server's list
+/// unfiltered; ext4, xfs, btrfs and tmpfs list `trusted.*` names to privileged callers alone (the
+/// trusted handler's `list`). Root sets `trusted.t` and `user.u`; uid 1000 lists `user.u` alone.
+#[test]
+#[ignore = "board 14793: listxattr lists trusted.* names to unprivileged callers"]
+fn listxattr_hides_trusted_names_from_unprivileged_callers() {
+    block_on(async {
+        let mut client = Client::init_new().await;
+        (client.uid, client.gid) = (0, 0);
+        let (file, _) = client.create(ROOT, b"file", 0o644).await;
+        for name in [&b"trusted.t"[..], b"user.u"] {
+            let set = Body::default().u32(1).u32(0).name(name).bytes(b"v");
+            assert_eq!(client.call(SETXATTR, file, set).await.ok(), b"");
+        }
+        let list = || Body::default().u32(64).u32(0);
+        let listed = client.call(LISTXATTR, file, list()).await.ok();
+        let mut names: Vec<&[u8]> = listed.split_inclusive(|&byte| byte == 0).collect();
+        names.sort();
+        assert_eq!(names, [&b"trusted.t\0"[..], b"user.u\0"], "root lists both");
+        (client.uid, client.gid) = (1000, 100);
+        assert_eq!(client.call(LISTXATTR, file, list()).await.ok(), b"user.u\0");
     })
 }

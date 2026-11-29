@@ -595,3 +595,27 @@ fn undelivered_replies_release_lookups_so_detach_completes() {
     block_on(server.detach("t/cell", false)).unwrap();
     block_on(server.unmount()).unwrap();
 }
+
+/// board 14794: a cell forgotten (`forget_cells`, as `ShredCell` and `ForgetTenantKeys` call
+/// it) while it is being attached, after its slot is reserved and before its opening returns, is
+/// halted as one attached: its slot's cell is unknown (`Slot::cell` is set only by
+/// `Reserved::attach`), so `forget_cells` passes it by, and the attach then serves it.
+#[test]
+#[ignore = "board 14794: a cell forgotten while it is being attached is served unhalted"]
+fn a_cell_forgotten_while_it_is_attached_is_halted() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = block_on(Storage::create(&dir.path().join("cell"), STORAGE_SIZE)).unwrap();
+    let cell = storage.cell().expect("image storage exposes its CellId");
+    let fs = block_on(Filesystem::format(storage)).unwrap();
+    block_on(fs.root().create(b"secret", 0o644, OWNER)).unwrap();
+    let server = Server::cells(OWNER, Box::new(|_| Ok(())));
+    let opening = async {
+        super::forget_cells(&|c| c == cell);
+        Ok(fs)
+    };
+    block_on(server.attach("t/cell", opening)).unwrap();
+    let t = lookup(&server, ROOT_ID, "t").unwrap();
+    assert_eq!(lookup(&server, t.nodeid, "cell").unwrap_err(), Errno::EACCES);
+    assert!(!super::live_cells().contains(&cell), "a forgotten cell is live");
+    block_on(server.unmount()).unwrap();
+}
