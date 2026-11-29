@@ -4005,5 +4005,91 @@ pub(super) mod target {
                 }
             }
         }
+
+        /// Reproducer: `target::take_over` validates staged files only with
+        /// `ephemeral_host::not_its_on`, which checks `description` (`ephemeral`, `child`,
+        /// `bucket`) and never checks `local-checkpoint` presence, decodability, or whether
+        /// `local-checkpoint`'s parent origin matches the prepared `entry.origin`. An untrusted
+        /// peer can thus hand over (a) a cell missing `local-checkpoint` (accepted despite being
+        /// unopenable and `host.holds(&entry) == false`), or (b) a cell whose `local-checkpoint`
+        /// names a different parent origin than the bucket GC reference registered in `Prepare`.
+        #[test]
+        #[ignore = "board 15174: target::take_over accepts staged ephemeral cell missing local-checkpoint or with mismatched origin"]
+        fn hand_over_must_refuse_missing_or_mismatched_local_checkpoint_origin() {
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            // Sub-case A: valid ephemeral `description` only, NO `local-checkpoint` at all.
+            let m_missing = 0x61;
+            let cell_missing = root.join("vm-missing-ckpt");
+            let child_missing = CellId { tenant: 1, id: 7 };
+            let (incarnation, token) =
+                runtime.block_on(prepare(&daemon, prepare_of(m_missing, &cell_missing))).unwrap();
+            let desc = format!(
+                "{}{}\nblock_size 4096\ncell {child_missing}\ncapacity 4096\nbucket memory:///cells\n\
+                 ephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            )
+            .into_bytes();
+            let desc_len = desc.len() as u64;
+            let desc_crc = Some(extent_frame::crc(&desc));
+            runtime
+                .block_on(file(
+                    &daemon,
+                    MigrateFileRequest {
+                        migration: m_missing,
+                        path: local_cell::DESCRIPTION.to_owned(),
+                        offset: 0,
+                        bytes: desc,
+                        len: desc_len,
+                        holes: Vec::new(),
+                    },
+                ))
+                .unwrap();
+            let req_missing = MigrateHandOverRequest {
+                migration: m_missing,
+                incarnation,
+                files: vec![FileDigest {
+                    path: local_cell::DESCRIPTION.to_owned(),
+                    len: desc_len,
+                    crc: desc_crc,
+                }],
+                token,
+                #[allow(deprecated)]
+                placement_token: None,
+                #[allow(deprecated)]
+                bucket_backed: false,
+            };
+            let ans_missing = runtime.block_on(hand_over(&daemon, req_missing)).unwrap();
+            let missing_holds = host
+                .entry(child_missing)
+                .unwrap()
+                .as_ref()
+                .map(|e| host.holds(e).map_err(|err| format!("{err:#}")));
+
+            // Sub-case B: real ephemeral cell whose `local-checkpoint` has `parent() == None`
+            // (different from `prepare_of`'s declared origin `parent_cell = 9`).
+            let m_mismatch = 0x62;
+            let cell_mismatch = root.join("vm-mismatch-origin");
+            let (_child_mismatch, req_mismatch) = stage_real_ephemeral(
+                &daemon,
+                &runtime,
+                &root.join("src-mismatch"),
+                m_mismatch,
+                &cell_mismatch,
+                1,
+            );
+            let ans_mismatch = runtime.block_on(hand_over(&daemon, req_mismatch)).unwrap();
+            assert!(
+                !ans_missing && !ans_mismatch,
+                "target::hand_over accepted invalid staged ephemeral cell(s): \
+                 missing_local_checkpoint_accepted={ans_missing} (host.holds={missing_holds:?}, \
+                 exists={}), mismatched_origin_accepted={ans_mismatch}",
+                cell_missing.exists()
+            );
+        }
     }
 }

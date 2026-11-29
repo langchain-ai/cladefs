@@ -1806,3 +1806,245 @@ fn window_prefault_flood_must_not_starve_persist() {
          self.windows channel (Vm::run drains try_recv() without checking self.events)"
     );
 }
+
+#[test]
+#[ignore = "board 15170: UFFD fault during persist installs private zero page and resumes VM with corrupted RAM"]
+fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
+    let ps = page_size();
+    // 3 MiB spans multiple block-device tree nodes on both 4 KiB (~680 KiB/node) and 16 KiB
+    // (~704 KiB/node) hosts: offset 0 is in node 0, 1 MiB in node 1, 2 MiB in node 2.
+    const RAM_SIZE: u64 = 3 << 20;
+    const NODE1_AT: u64 = 1 << 20;
+    const NODE2_AT: u64 = 2 << 20;
+    let image: Vec<u8> = (0..RAM_SIZE / ps)
+        .flat_map(|page| {
+            // Every byte non-zero so zero-page corruption is unambiguous.
+            let fill = ((page % 250) as u8) + 1;
+            vec![fill; ps as usize]
+        })
+        .collect();
+    let versions = Versions::of(&image, 0..0);
+    let (vmm, serving) = versions.restore("persist-fault");
+
+    // 1. Fault node 0 normally and dirty 128 pages (512 KiB) so `keep_private_pages` has real
+    //    work to do during Persist while the fault thread polls the userfaultfd.
+    let vmm_boot = vmm.clone();
+    let reader = std::thread::spawn(move || vmm_boot.read(0, ps));
+    let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Map { id, region, entries } = msg else {
+        panic!("expected node 0 Map, got {msg:?}")
+    };
+    vmm.apply(id, region, &entries, &fds);
+    assert_eq!(reader.join().unwrap(), image[..ps as usize]);
+    let dirty = vec![0xA5u8; (128 * ps) as usize];
+    vmm.store(0, &dirty);
+
+    // 2. Trigger a fault on node 1 and receive its `ToVmm::Map`, holding back `FromVmm::Mapped`
+    //    so `Vm::fault` stays inside `Vm::answered(map1_id)` while we enqueue a second fault on
+    //    node 2 and a `Persist` frame (modeling a vCPU faulting on node 2 right as Firecracker
+    //    pauses vCPUs and sends `Persist`).
+    let vmm_n1 = vmm.clone();
+    let t1 = std::thread::spawn(move || vmm_n1.read(NODE1_AT, NODE1_AT + ps));
+    let (msg1, fds1) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Map { id: map1_id, region: region1, entries: entries1 } = msg1 else {
+        panic!("expected node 1 Map, got {msg1:?}");
+    };
+
+    // Enqueue a UFFD page fault on node 2 (still Entry::Lazy, containing non-zero image bytes).
+    let vmm_n2 = vmm.clone();
+    let t2 = std::thread::spawn(move || vmm_n2.read(NODE2_AT, NODE2_AT + ps));
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    // Send `Persist` BEFORE answering `map1_id` so `Vm::answered` records `self.persist_due`,
+    // causing `Vm::run` to enter `self.persist()` immediately on the next loop iteration before
+    // draining the queued UFFD fault for node 2.
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    vmm.apply(map1_id, region1, &entries1, &fds1);
+
+    // Receive `ToVmm::Persisted`: `keep_private_pages_serving_faults` observes node 2's fault,
+    // installs a private all-zero page via `uffd.copy(address, &zeros)`, fails the persist, and
+    // lets the VM keep running.
+    let (persisted_msg, _) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Persisted { result } = persisted_msg else {
+        panic!("expected Persisted, got {persisted_msg:?}");
+    };
+    assert!(result.get("error").is_some(), "persist was expected to fail on fault: {result}");
+    assert_eq!(t1.join().unwrap(), image[NODE1_AT as usize..(NODE1_AT + ps) as usize]);
+
+    // Thread 2 woke up from the `uffd.copy(&zeros)` installed during the failed persist, AND the
+    // live VM page at `NODE2_AT` is now permanently populated with zeros instead of the real image.
+    let observed_by_t2 = t2.join().unwrap();
+    let observed_after = vmm.read(NODE2_AT, NODE2_AT + ps);
+    let expected = &image[NODE2_AT as usize..(NODE2_AT + ps) as usize];
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    assert_eq!(
+        observed_by_t2,
+        expected,
+        "UFFD fault during persist silently corrupted live VM RAM with zeros (first 8 bytes: \
+         {:?}, expected: {:?})",
+        &observed_by_t2[..8],
+        &expected[..8]
+    );
+    assert_eq!(
+        observed_after, expected,
+        "live VM RAM remained corrupted with zeros after failed persist returned"
+    );
+}
+
+#[test]
+#[ignore = "board 15173: Vm::commit_image mutates region.mapped before blocks.flush(), corrupting subsequent snapshots"]
+fn failed_commit_image_must_not_corrupt_window_mapped_state() {
+    use std::os::fd::AsFd;
+
+    struct ClearLimit(std::sync::Arc<local_cell::footprint::Allotment>);
+    impl Drop for ClearLimit {
+        fn drop(&mut self) {
+            self.0.set_limit(None);
+        }
+    }
+
+    let ps = page_size();
+    const PAGES: u64 = 8;
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let image: Vec<u8> =
+        (0..PAGES).flat_map(|page| pattern(0x40 ^ page as u8, ps as usize)).collect();
+    let (device, extents) = versions.device("commit-image-dev", &image);
+    let windows = [("extents", PAGES * ps)];
+    let (a, a_serving) = versions.restore_with(versions.version, "commit-image-a", &windows);
+    let persisted = a.serve_maps();
+    let tenant = default_tenant().unwrap();
+    let allotment =
+        local_cell::footprint::allotment_on(tenant.daemon().host.local(), versions.dir.path())
+            .unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let cell = device.open_cell().clone();
+    let window = || tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+
+    let entries: Vec<WindowEntry> = extents
+        .iter()
+        .map(|(range, extent, offset)| WindowEntry::Extent {
+            at: range.start,
+            len: range.end - range.start,
+            extent: *extent,
+            offset: *offset,
+        })
+        .collect();
+    assert_eq!(runtime.block_on(window().map("extents", cell.clone(), entries)), Ok(()));
+
+    // Dirty page 0 of the window so `keep_private` stages it into `blocks` and `commit_image`
+    // rewrites `region.mapped[0..ps]` from `Mapped::Extent` to `Mapped::Image`.
+    let dirty = pattern(0xA1, ps as usize);
+    store_window(&a, 0, 0, &dirty);
+
+    // Force `blocks.flush()` inside `commit_image` to fail transiently with ENOSPC while
+    // `keep_private` (which only stages in-memory `BlockDevice` writes) and `region.mapped`
+    // mutation have already run.
+    let failed = {
+        let _guard = ClearLimit(allotment.clone());
+        allotment.set_limit(Some(1));
+        a.persist(&persisted)
+    };
+    assert!(
+        failed.get("error").is_some(),
+        "Persist #1 must fail at blocks.flush() under disk cap, got: {failed}"
+    );
+
+    // `persist()` reopened `self.blocks` (discarding the uncommitted dirty page) and never called
+    // `share_window_range`, so the VMA in the VM process is still `MAP_PRIVATE` backed by the
+    // original `Extent`. Discarding the private COW page cleanly reverts the live VM's window
+    // page 0 back to the extent's bytes (`image[..ps]`).
+    // SAFETY: Valid page-aligned window address owned by `a`.
+    let advised = unsafe {
+        libc::madvise(a.window_addr(0, 0) as *mut libc::c_void, ps as usize, libc::MADV_DONTNEED)
+    };
+    assert_eq!(advised, 0, "madvise(MADV_DONTNEED): {}", std::io::Error::last_os_error());
+    assert_eq!(
+        a.read_window(0, 0, ps),
+        image[..ps as usize],
+        "live VM window page 0 must hold the underlying extent bytes"
+    );
+
+    // Now the disk cap is cleared and Persist #2 succeeds.
+    let succeeded = a.persist(&persisted);
+    let version: cladefs_core::CellVersion =
+        serde_json::from_value(succeeded.clone()).unwrap_or_else(|_| panic!("{succeeded}"));
+
+    a.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    assert_eq!(joined_within(a_serving, std::time::Duration::from_secs(30)), Ok(()));
+
+    // Restore a new VM from `version` and restore its window extents.
+    let (c, c_serving) = versions.restore_persisted(version, "commit-image-c", &windows);
+    c.serve_maps();
+    assert_eq!(runtime.block_on(window().restore("extents", cell)), Ok(()));
+    let restored_page0 = c.read_window(0, 0, ps);
+
+    c.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let _ = joined_within(c_serving, std::time::Duration::from_secs(30));
+
+    assert_eq!(
+        restored_page0,
+        image[..ps as usize],
+        "restored window page 0 was silently corrupted (first 8 bytes: {:?}, expected: {:?}) \
+         because failed commit_image left stale Mapped::Image in region.mapped",
+        &restored_page0[..8],
+        &image[..8]
+    );
+}
+
+#[test]
+#[ignore = "board 15171: Vm::answered ignores daemon drain and resets ANSWER timeout on Event::Persist"]
+fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(3, (16 * ps) as usize), 0..0);
+    let (vmm, serving) = versions.restore("answered-wedge");
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon().clone();
+
+    // Trigger a fault on page 0 so the backend sends `ToVmm::Map` and enters `Vm::answered(id)`.
+    let vmm_fault = vmm.clone();
+    let fault_thread = std::thread::spawn(move || {
+        let _ = vmm_fault.read(0, ps);
+    });
+    let (msg, _fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    assert!(matches!(msg, ToVmm::Map { .. }), "expected Map, got {msg:?}");
+
+    // Untrusted VM never answers `Map`, instead sending periodic `Persist` frames. Because
+    // `Vm::answered` never checks `drain::draining(daemon)` and resets its 30s `ANSWER` timeout
+    // on every `Event::Persist`, `drain_daemon` wedges indefinitely.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_sender = stop.clone();
+    let stream = vmm.stream.try_clone().unwrap();
+    let sender = std::thread::spawn(move || {
+        while !stop_sender.load(Ordering::Relaxed) {
+            if protocol::send(&stream, &FromVmm::Persist { private: None }, &[]).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    });
+
+    let drained = daemon
+        .runtime()
+        .handle()
+        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(2)));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = sender.join();
+    let _ = joined_within(serving, std::time::Duration::from_secs(10));
+    drop(fault_thread);
+
+    assert_eq!(
+        drained.map_err(|left| format!("{left:?}")),
+        Ok(()),
+        "drain_daemon wedged because Vm::answered ignores drain::draining and resets ANSWER \
+         timeout on Event::Persist"
+    );
+}
