@@ -1140,7 +1140,11 @@ impl<D: Dir> Uploader<D> {
     /// a KEK from the host's pool, its DEK and those it inherits, rewrapped under that KEK
     /// (TASK-411.4). Failing, the fork fails, which its host deletes. It says what it left of the
     /// child's head to the child's cell's first opening here ([`Learned`], TASK-449).
-    pub async fn forked(&self, child: Child, inheriting: keys::Inheriting) -> Result<(), Failure> {
+    pub async fn forked(
+        &self,
+        child: Child,
+        mut inheriting: keys::Inheriting,
+    ) -> Result<(), Failure> {
         failing!("upload::forked");
         let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
         let keys = keys::Parents::Held(&at.sealing);
@@ -1149,7 +1153,7 @@ impl<D: Dir> Uploader<D> {
             child.cell,
             at.version,
             at.origin,
-            (child.owner, Some(&inheriting)),
+            (child.owner, Some(&mut inheriting)),
             keys,
         );
         match forking.await {
@@ -1168,7 +1172,7 @@ impl<D: Dir> Uploader<D> {
         &self,
         version: u64,
         child: Child,
-        inheriting: keys::Inheriting,
+        mut inheriting: keys::Inheriting,
     ) -> Result<(), Failure> {
         failing!("upload::forked");
         let cell = self.cell().description().cell;
@@ -1187,7 +1191,7 @@ impl<D: Dir> Uploader<D> {
             child.cell,
             version,
             origin,
-            (child.owner, Some(&inheriting)),
+            (child.owner, Some(&mut inheriting)),
             keys,
         );
         match forking.await {
@@ -1208,11 +1212,14 @@ impl<D: Dir> Uploader<D> {
     pub async fn forked_ephemeral(
         &self,
         child: Child,
-        inheriting: keys::Inheriting,
+        mut inheriting: keys::Inheriting,
         incarnation: u64,
     ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
         failing!("upload::forked_ephemeral");
         let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
+        // What it gives, before anything of the fork is made: refused, it makes nothing (board
+        // 14744).
+        let given = inheriting.spend()?;
         let forking = lifecycle::fork_ephemeral(
             &*self.bucket,
             child.cell,
@@ -1225,9 +1232,10 @@ impl<D: Dir> Uploader<D> {
             Err(err) => return Err(err.into()),
             Ok(()) => {}
         }
-        let given = inheriting.spend();
         let (deks, inherited) = given.deks.unwrap_or_default();
         let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
+        // Its head, below, holds the KEK given.
+        inheriting.left(keys.kek.as_slice());
         inheriting.made();
         let mut head = Head::of(bucket_cell::record::Made::Clone(at.origin), child.owner);
         head.keks.extend(keys.kek.clone());

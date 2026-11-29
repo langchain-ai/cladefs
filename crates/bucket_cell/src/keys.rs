@@ -437,7 +437,11 @@ impl RingState {
 /// generation of `child`'s cell's KEK, as `child`'s record keeps them ([`InheritedDek`]), in the
 /// order of their cells and generations (TASK-411.4).
 pub fn inherit(source: &Ring, child: CellId, kek: (&Secret, u32)) -> Vec<InheritedDek> {
-    let state = source.state.read().unwrap();
+    inherit_of(&source.state.read().unwrap(), child, kek)
+}
+
+/// [`inherit`]'s keys, of a ring's state as read.
+fn inherit_of(state: &RingState, child: CellId, kek: (&Secret, u32)) -> Vec<InheritedDek> {
     let mut inherited: Vec<InheritedDek> = (state.deks.iter())
         .filter_map(|(id, dek)| {
             let of = *state.places.get(&id.cell).expect("a ring knows its DEKs' cells");
@@ -2021,22 +2025,44 @@ pub struct Inheriting {
     source: Arc<Ring>,
     kek: (Arc<Secret>, Kek),
     issued: (Tenancy, Epoch),
+    /// Whether the child's head, as the fork left it, holds its KEK ([`Inheriting::left`]): what
+    /// [`Inheriting::made`] keeps the KEK for, and only then.
+    taken: bool,
 }
 
 impl Inheriting {
     /// Builds what the child's head is made with ([`crate::lifecycle::fork_version_keyed`]): the
     /// KEK from the pool, its first DEK wrapped under it, and the keys it inherits rewrapped under
-    /// it.
-    pub fn spend(&self) -> head::Given {
+    /// it. Refused (`Error::Kms`) once its source's ring is revoked, its tenant's keys forgotten
+    /// since [`inheriting`] checked: it would inherit nothing (board 14744).
+    pub fn spend(&self) -> Result<head::Given, Error> {
         let (secret, kek) = &self.kek;
+        // Its revocation and its keys read under one read of the ring: a revocation between would
+        // leave it inheriting nothing (Codex's review, hotbed review 212).
+        let state = self.source.state.read().unwrap();
+        if state.revoked {
+            return Err(Error::Kms("key ring revoked".to_owned()));
+        }
+        let inherited = inherit_of(&state, self.child, (secret, kek.generation));
+        drop(state);
         let deks = vec![wrap_dek((secret, kek.generation), self.child, FIRST, &Secret::random())];
-        let inherited = inherit(&self.source, self.child, (secret, kek.generation));
-        head::Given { kek: Some(kek.clone()), deks: Some((deks, inherited)) }
+        Ok(head::Given { kek: Some(kek.clone()), deks: Some((deks, inherited)) })
     }
 
-    /// The child's head made with what it gave: the host keeps its KEK for the child's first
-    /// taking here, which unwraps nothing then.
+    /// The fork left the child's head holding `keks`: whether that took this one's KEK, its own
+    /// write's, or not, a fork resumed finding an earlier attempt's head, made under another KEK
+    /// (board 14773).
+    pub fn left(&mut self, keks: &[Kek]) {
+        self.taken = matches!(keks, [only] if *only == self.kek.1);
+    }
+
+    /// The child's head made: the host keeps its KEK for the child's first taking here, which
+    /// unwraps nothing then, if the head took it ([`Inheriting::left`]); else the taking unwraps
+    /// the KEK the head holds, as any does, this one dropped (board 14773).
     pub fn made(self) {
+        if !self.taken {
+            return;
+        }
         let (secret, kek) = self.kek;
         self.kms.made(self.child, None, &kek, secret, self.issued);
     }
@@ -2094,6 +2120,7 @@ pub async fn inheriting(
         source: source.clone(),
         kek: (secret, kek),
         issued: (tenancy, epoch),
+        taken: false,
     })
 }
 
@@ -2973,7 +3000,6 @@ mod tests {
     /// child left a `Forking` head; where the checkpoint was there already, the fork answers `Ok`,
     /// and the child never opens (`Error::Inherited`). Refused, `Error::Kms`.
     #[test]
-    #[ignore = "board 14744: a tenant's keys forgotten amid a fork panic checkpoint_at or make an unopenable child"]
     fn forks_whose_tenant_is_forgotten_midway_are_refused() {
         let bucket = Arc::new(Direct(SimBucket::new()));
         let extent = storage_device::ExtentId::new(TEST_CELL.id, 1);
@@ -3014,7 +3040,6 @@ mod tests {
     /// the host's KMS keeps the second KEK as the child's first taking's, which the head never took.
     /// The child, opened here first, must unwrap its DEKs under the KEK its head holds.
     #[test]
-    #[ignore = "board 14773: a resumed fork caches a KEK its child's head never took"]
     fn resumed_forks_keep_the_kek_their_childs_head_took() {
         let bucket = Arc::new(Direct(SimBucket::new()));
         let extent = storage_device::ExtentId::new(TEST_CELL.id, 1);

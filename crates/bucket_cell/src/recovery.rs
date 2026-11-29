@@ -1436,12 +1436,15 @@ pub async fn checkpoint_at(
         return Ok(());
     }
     let keys = keys.ring(bucket, cell).await?;
-    debug_assert_eq!(keys.encrypting().1.cell, cell.id);
     let checkpoints = Checkpoints::new(bucket, 0);
     for _ in 0..RESTARTS {
         match state_at(&checkpoints, cell, at, &mut BTreeSet::new(), false).await {
             Ok(state) => {
-                let checkpoint = crate::checkpoint::encode(&state, keys.encrypting());
+                // cladefs: refused, not a panic, for a ring its tenant's keys were forgotten from
+                // meanwhile, revoked in place (board 14744).
+                let encrypting = keys.try_encrypting()?;
+                debug_assert_eq!(encrypting.1.cell, cell.id);
+                let checkpoint = crate::checkpoint::encode(&state, encrypting);
                 bucket::create(bucket, &key, checkpoint).await?;
                 return Ok(());
             }

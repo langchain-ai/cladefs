@@ -588,7 +588,7 @@ mod full_ops {
         child: CellId,
         version: u64,
         origin: Origin,
-        (owner, inheriting): (u64, Option<&crate::keys::Inheriting>),
+        (owner, mut inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         keys: Parents<'_>,
     ) -> Result<(), Error> {
         failpoint!("version::record");
@@ -622,6 +622,18 @@ mod full_ops {
                 return Err(Error::NotShared(origin.parent));
             }
         }
+        // The child's head, with its keys, before anything of the fork is made: a refusal of them
+        // makes nothing (board 14744).
+        let made = match rules().forks_pending {
+            true => Made::Forking { origin, version },
+            false => Made::Clone(origin),
+        };
+        let mut head = Head::of(made, owner);
+        if let Some(inheriting) = &inheriting {
+            let given = inheriting.spend()?;
+            head.keks.extend(given.kek);
+            (head.deks, head.inherited) = given.deks.unwrap_or_default();
+        }
         let refers = rules().references && rules().clones_refer_first;
         // Without the rule, as a test shows it needed: the reference before the head.
         let refers_first = refers && !rules().clones_record_first;
@@ -630,20 +642,16 @@ mod full_ops {
             referred = Some(refer(bucket, origin, child, owner).await?);
             failpoint!("version::referred");
         }
-        let made = match rules().forks_pending {
-            true => Made::Forking { origin, version },
-            false => Made::Clone(origin),
-        };
-        let mut head = Head::of(made, owner);
-        if let Some(inheriting) = inheriting {
-            let given = inheriting.spend();
-            head.keks.extend(given.kek);
-            (head.deks, head.inherited) = given.deks.unwrap_or_default();
-        }
         // A head found that refused the fork.
         let mut refused = None;
+        // The KEKs of the child's head as the fork leaves it: its own write's, or, resumed, an
+        // earlier attempt's, made under another KEK of the pool's (board 14773).
+        let mut left_keks = Vec::new();
         let making = change_leaving(bucket, child, Start::Create, |found| match found {
-            None => Ok(Step::Write(head.clone(), true)),
+            None => {
+                left_keks.clone_from(&head.keks);
+                Ok(Step::Write(head.clone(), true))
+            }
             // Another's, deleted or not: its ID taken, as a read of the head before found.
             Some(found) if !found.is_child_of(head.owner) => {
                 refused = Some(found);
@@ -654,13 +662,19 @@ mod full_ops {
                 refused = Some(found);
                 Err(Error::Deleted)
             }
-            Some(found) => Ok(Step::Stop(found.forking().is_some())),
+            Some(found) => {
+                left_keks.clone_from(&found.keks);
+                Ok(Step::Stop(found.forking().is_some()))
+            }
         })
         .await;
         if let Some(found) = refused.filter(|_| refers_first) {
             take_back(bucket, origin, child, &found).await?;
         }
         let (making, left) = making?;
+        if let Some(inheriting) = inheriting.as_deref_mut() {
+            inheriting.left(&left_keks);
+        }
         if making {
             failpoint!("version::recorded");
             if refers && !refers_first {
