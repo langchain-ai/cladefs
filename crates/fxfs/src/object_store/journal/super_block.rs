@@ -1719,4 +1719,44 @@ mod tests {
             assert_eq!(raw.root().await.expect("root failed"), root);
         }
     }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15148: SuperBlockHeader serialized in 4073..=4096 bytes commits but fails mount"]
+    async fn test_super_block_header_near_block_size_round_trips() {
+        let device = DeviceHolder::new(FakeDevice::new(TEST_DEVICE_BLOCK_COUNT, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let mut header = fs.super_block_header();
+        header.generation += 1;
+
+        // Populate `journal_file_offsets` until `SuperBlockHeader` serializes within
+        // `DEFAULT_MAX_SERIALIZED_RECORD_SIZE` (4096) but past the single-block read buffer
+        // remaining after 8-byte magic + 8-byte version (4088 - 16 = 4072 bytes).
+        let mut oid = 1000u64;
+        loop {
+            header.journal_file_offsets.insert(oid, (1u64 << 40) + oid * 4096);
+            oid += 1;
+            let mut probe = Vec::new();
+            header.serialize_into(&mut probe).expect("serialize_into should stay <= 4096");
+            if probe.len() > 4072 {
+                assert!(probe.len() <= 4096, "expected 4073..=4096, got {}", probe.len());
+                break;
+            }
+        }
+
+        let root_parent = fs.object_manager().root_parent_store();
+        let layers = root_parent.tree().layer_set();
+        let known = Arc::new(fuchsia_sync::Mutex::new(super::KnownSystem::default()));
+        let extent = super::write_to_extent(&header, layers, &fs, known)
+            .await
+            .expect("write_to_extent succeeded for <=4096-byte SuperBlockHeader");
+
+        // Reading back the super-block extent just written must succeed instead of failing with
+        // UnexpectedEof because `read_header_from_extent` only called `fill_buf` once (4088 bytes).
+        let (decoded, _) =
+            SuperBlockHeader::read_header_from_extent(fs.device(), extent).await.expect(
+                "read_header_from_extent must decode a SuperBlockHeader written by write_to_extent",
+            );
+        assert_eq!(decoded.journal_file_offsets.len(), header.journal_file_offsets.len());
+        fs.close().await.expect("close failed");
+    }
 }

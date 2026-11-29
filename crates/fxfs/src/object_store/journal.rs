@@ -3579,6 +3579,217 @@ mod tests {
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
     }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15145: uncommitted DeleteVolume bricks subsequent mount"]
+    async fn test_uncommitted_delete_volume_does_not_brick_subsequent_mount() {
+        use super::JournalRecord;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let vol_id = {
+            let root = root_volume(fs.clone()).await.expect("root_volume failed");
+            let vol = root
+                .new_volume("vol", NewChildStoreOptions::default())
+                .await
+                .expect("new_volume failed");
+            vol.store_object_id()
+        };
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        // Simulate a crash mid-transaction where `DeleteVolume` landed in the journal stream
+        // without a matching `Commit` record.
+        {
+            let mut inner = fs.journal().inner.lock();
+            inner
+                .writer
+                .write_record(&JournalRecord::Mutation {
+                    object_id: vol_id,
+                    mutation: Mutation::DeleteVolume,
+                })
+                .expect("write_record failed");
+        }
+        fs.close().await.expect("close 0 failed");
+
+        // Mount 1: replay discards the uncommitted `DeleteVolume` transaction, so `"vol"` is still
+        // alive. Write a new committed transaction to `"vol"` (written after the journal RESET).
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device).await.expect("mount 1 should succeed");
+        {
+            let root = root_volume(fs.clone()).await.expect("root_volume 1 failed");
+            let vol = root.volume("vol").await.expect("vol should still exist after mount 1");
+            let dir =
+                Directory::open(&vol, vol.root_directory_object_id()).await.expect("open root dir");
+            let mut txn = vol
+                .new_transaction(
+                    lock_keys![LockKey::object(vol.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut txn, "alive").await.expect("create_child_file failed");
+            txn.commit().await.expect("commit failed");
+        }
+        fs.close().await.expect("close 1 failed");
+
+        // Mount 2: replay must revert `stores_deleted` on `ReadResult::Reset` for the discarded
+        // uncommitted transaction rather than failing permanently with
+        // "Encountered mutations for deleted store".
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let fs = FxFilesystem::open(device)
+            .await
+            .expect("mount 2 must succeed after uncommitted DeleteVolume + Reset");
+        let root = root_volume(fs.clone()).await.expect("root_volume 2 failed");
+        let vol = root.volume("vol").await.expect("vol should still exist after mount 2");
+        let dir =
+            Directory::open(&vol, vol.root_directory_object_id()).await.expect("open root dir");
+        assert!(dir.lookup("alive").await.expect("lookup").is_some());
+        fs.close().await.expect("close 2 failed");
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15146: writable mount fails permanently when Root holds MAX_ROOT_SPANS spans"]
+    async fn test_writable_mount_with_max_root_spans_succeeds() {
+        use super::super_block::{MAX_ROOT_SPANS, Root};
+
+        let device = DeviceHolder::new(FakeDevice::new(65536, 4096));
+        let fs = FxFilesystemBuilder::new()
+            .format(true)
+            .journal_options(JournalOptions {
+                chunk_size: 4 * 4096,
+                reclaim_size: 16 << 20,
+                ..Default::default()
+            })
+            .open(device)
+            .await
+            .expect("format failed");
+        fs.journal().pause_compactions().await;
+
+        let store = fs.root_store();
+        let dir =
+            Directory::open(&store, store.root_directory_object_id()).await.expect("open root dir");
+
+        // Advance the journal until `ensure_span_room` legitimately reaches `MAX_ROOT_SPANS` (64).
+        let mut i = 0u64;
+        while fs.journal().span_count() < MAX_ROOT_SPANS {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut txn, &format!("file_{i:05}_padding_for_journal_fill"))
+                .await
+                .expect("create_child_file failed");
+            txn.commit().await.expect("commit failed");
+            fs.sync(SyncOptions::default()).await.expect("sync failed");
+            i += 1;
+        }
+        assert_eq!(fs.journal().span_count(), MAX_ROOT_SPANS);
+
+        // Write into the 64th span so `replay_end` lies inside span 64 (not at its start),
+        // keeping all 64 spans live after `truncate_spans_at(replay_end)`.
+        let last_span_start =
+            fs.journal().handle_for_test().last_span().expect("last span").start_offset;
+        while fs.journal().file_offset() <= last_span_start {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            dir.create_child_file(&mut txn, &format!("file_{i:05}_padding_for_journal_fill"))
+                .await
+                .expect("create_child_file failed");
+            txn.commit().await.expect("commit failed");
+            fs.sync(SyncOptions::default()).await.expect("sync failed");
+            i += 1;
+        }
+        assert_eq!(fs.journal().span_count(), MAX_ROOT_SPANS);
+
+        // Clean close writes the 64 valid spans into `Root`.
+        fs.close().await.expect("close failed");
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let root = Root::read(&**device).await.expect("Root with MAX_ROOT_SPANS must be valid");
+        assert_eq!(root.journal_spans.len(), MAX_ROOT_SPANS);
+
+        // Reopening writable must succeed instead of pushing a 65th span before compaction can run.
+        let fs = FxFilesystem::open(device)
+            .await
+            .expect("writable mount with MAX_ROOT_SPANS live spans must succeed");
+        fs.close().await.expect("close after remount failed");
+    }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15147: untrusted journal stream accepts unbounded JournalSpan records"]
+    async fn test_crafted_journal_stream_spans_are_bounded() {
+        use super::JournalRecord;
+        use super::super_block::{JournalSpan, MAX_ROOT_SPANS, MAX_SPAN_BLOCKS};
+        use crate::errors::FxfsError;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        // Inject 200 chained `JournalRecord::JournalSpan` records (>> MAX_ROOT_SPANS = 64), each
+        // claiming `MAX_SPAN_BLOCKS` (4096 blocks = 16 MiB), into ~2 journal blocks.
+        let last = fs.journal().handle_for_test().last_span().expect("initial span");
+        let mut prev_cell = last.cell;
+        let mut prev_end_sequence = last.end_sequence();
+        let mut next_start = last.end_offset();
+        let crafted_spans = MAX_ROOT_SPANS * 3;
+        {
+            let mut inner = fs.journal().inner.lock();
+            for _ in 0..crafted_spans {
+                let span = JournalSpan {
+                    start_offset: next_start,
+                    block_count: MAX_SPAN_BLOCKS,
+                    cell: prev_cell,
+                    base_sequence: prev_end_sequence,
+                };
+                inner
+                    .writer
+                    .write_record(&JournalRecord::JournalSpan {
+                        span: span.clone(),
+                        prev_cell,
+                        prev_end_sequence,
+                    })
+                    .expect("write_record failed");
+                prev_cell = span.cell;
+                prev_end_sequence = span.end_sequence();
+                next_start = span.end_offset();
+            }
+        }
+        fs.close().await.expect("close failed");
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        // Replay of an untrusted journal (even read-only) must reject streams pushing more than
+        // `MAX_ROOT_SPANS` spans rather than accepting all of them and allocating `unused_tail`
+        // over `crafted_spans * MAX_SPAN_BLOCKS` extents.
+        let result = FxFilesystemBuilder::new().read_only(true).open(device).await;
+        let err = match result {
+            Ok(fs) => {
+                let count = fs.journal().span_count();
+                fs.close().await.expect("close failed");
+                panic!(
+                    "expected replay to reject crafted journal with {crafted_spans} stream spans, \
+                     but mount succeeded with span_count={count} (> MAX_ROOT_SPANS={MAX_ROOT_SPANS})"
+                );
+            }
+            Err(err) => err,
+        };
+        assert!(FxfsError::Inconsistent.matches(&err), "expected Inconsistent, got {err:?}");
+    }
 }
 
 // cladefs: plain functions, which the targets of crates/fxfs/fuzz call, in place of Fuchsia's `fuzz`

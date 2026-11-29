@@ -2899,6 +2899,40 @@ mod tests {
         }
         assert!(iter.get().is_none());
     }
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15143: LayerData::open panics when untrusted header.block_size > handle.block_size"]
+    async fn test_open_layer_with_header_block_size_gt_handle_block_size_does_not_panic() {
+        let object = Arc::new(FakeObject::new());
+        // Write a valid 8 KiB-block layer file.
+        let write_handle =
+            FakeObjectHandle::new_with_block_size(object.clone(), BlockSize::SIZE_8KIB);
+        {
+            let mut writer = PersistentLayerWriter::<_, i32, i32>::new(
+                Writer::new(&write_handle).await,
+                4,
+                BlockSize::SIZE_8KIB,
+            )
+            .await
+            .expect("writer new");
+            for i in 0..4 {
+                writer.write(Item::new(i, i).as_item_ref()).await.expect("write failed");
+            }
+            writer.complete().await.expect("complete failed");
+        }
+
+        // Open the same layer bytes through a 4 KiB handle (as on a normal 4 KiB Fxfs volume when
+        // reading an untrusted layer whose `LayerHeader.block_size` is 8 KiB).
+        // `LayerData::open` allocates `buffer` sized to `handle_block_size` (4096) and then slices
+        // `buffer.subslice_mut(0..8192)`, panicking out-of-bounds.
+        let read_handle = FakeObjectHandle::new_with_block_size(object, BlockSize::SIZE_4KIB);
+        let result = PersistentLayer::<i32, i32>::open(read_handle).await;
+        // Either clean support or a clean error is acceptable; panicking is a bug.
+        if let Ok(layer) = result {
+            let iter = layer.seek(Bound::Unbounded).await.expect("seek");
+            assert_eq!(*iter.get().expect("first item").key, 0);
+        }
+    }
 }
 
 /// cladefs: a `KeptWriter` keeps what it writes, or nothing once that is more than it keeps.

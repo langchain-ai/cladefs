@@ -124,3 +124,57 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::object_handle::{ObjectHandle, ReadObjectHandle, WriteObjectHandle};
+    use crate::object_store::data_object_handle::tests::{create_test_object, test_filesystem};
+
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15144: zero_tail reads stale size before lock and wipes concurrent extending write"]
+    async fn test_zero_tail_does_not_wipe_concurrent_extending_write() {
+        let fs = test_filesystem().await;
+        let handle = create_test_object(fs.clone(), false).await;
+        let bs = fs.block_size().get() as usize;
+
+        // Write one full block of 0xAA, then shrink to 100 bytes (leaving tail unzeroed until
+        // `zero_tail` runs, matching `fxfs_posix::Fxfs::setattr`).
+        let mut initial = handle.allocate_buffer(bs).await;
+        initial.as_mut_slice().fill(0xAA);
+        handle.write_or_append(Some(0), initial.as_ref()).await.expect("initial write failed");
+        handle.truncate(100).await.expect("truncate failed");
+        assert_eq!(handle.get_size(), 100);
+
+        // Hold the file's transaction locks (simulating a concurrent extending write).
+        let mut writer_txn = handle.new_transaction().await.expect("writer new_transaction failed");
+
+        // Start `zero_tail()`: it reads `size = 100` before acquiring locks, then blocks waiting on
+        // `writer_txn`'s locks.
+        let mut zero_fut = Box::pin(handle.zero_tail());
+        assert!(futures::poll!(&mut zero_fut).is_pending(), "zero_tail should block on lock");
+
+        // Concurrent extending write writes 0xBB across bytes 100..bs and extends size to `bs`.
+        let mut extended = handle.allocate_buffer(bs).await;
+        extended.as_mut_slice()[..100].fill(0xAA);
+        extended.as_mut_slice()[100..].fill(0xBB);
+        handle
+            .txn_write(&mut writer_txn, 0, extended.as_ref())
+            .await
+            .expect("extending txn_write failed");
+        writer_txn.commit().await.expect("writer commit failed");
+        assert_eq!(handle.get_size(), bs as u64);
+
+        // Now let `zero_tail()` acquire the lock and finish.
+        zero_fut.await.expect("zero_tail failed");
+
+        // Verify the committed extending write was not wiped to zeros.
+        let mut read_back = handle.allocate_buffer(bs).await;
+        assert_eq!(handle.read_aligned(0, read_back.as_mut()).await.expect("read"), bs);
+        assert_eq!(
+            &read_back.as_slice()[100..],
+            &vec![0xBB; bs - 100][..],
+            "zero_tail silently wiped committed data written by a concurrent extending write"
+        );
+        fs.close().await.expect("close failed");
+    }
+}
