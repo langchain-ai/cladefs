@@ -8,7 +8,7 @@
 //! and a read of a process gone is thrown away.
 
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 /// `SO_PEERPIDFD` (`include/uapi/asm-generic/socket.h`).
@@ -32,6 +32,11 @@ impl Peer {
         let peer = Self { pid: cred.pid, pidfd };
         peer.check()?;
         Ok(peer)
+    }
+
+    /// Its pidfd.
+    pub fn pidfd(&self) -> BorrowedFd<'_> {
+        self.pidfd.as_fd()
     }
 
     /// It again: its own pidfd, for another thread.

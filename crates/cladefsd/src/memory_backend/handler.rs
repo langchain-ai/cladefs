@@ -9,6 +9,7 @@ use super::pagemap;
 use super::peer::Peer;
 use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
 use super::uffd::{Fault, Next, Uffd};
+use super::window::{self, WindowEntry};
 use crate::embedded::EmbeddedCell;
 use crate::server::Tenant;
 use block_device::{BlockDevice, Contents};
@@ -17,7 +18,7 @@ use cladefs_core::dax::Source;
 use cladefs_core::open_cell::OpenCell;
 use cladefs_core::pages::page_size;
 use cladefs_core::slabs::{ArenaId, PhysLocation};
-use cladefs_core::{CellVersion, ExtentId};
+use cladefs_core::{CellVersion, Errno, ExtentId};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::Shutdown;
 use std::ops::Range;
@@ -89,16 +90,73 @@ struct Piece {
     page: u64,
     /// Where that page is, in its arena: the part's home, or its slab, as it was placed.
     at: PhysLocation,
+    /// Of a window's piece, the placements of the window entry it is of, which its pieces hold
+    /// together: unplaced once none maps them. Guest memory's pieces' are their node's.
+    placed: Option<Arc<Placed>>,
 }
 
-/// The parts a node's map placed, each a run of an extent's pages: unplaced as it goes, once
-/// nothing maps them.
+impl Piece {
+    /// It cut `at` bytes in, whole pages: its head, and its tail.
+    fn split(self, at: u64) -> (Self, Self) {
+        let ps = page_size();
+        debug_assert!(at.is_multiple_of(ps) && 0 < at && at < self.len);
+        let tail = Piece {
+            len: self.len - at,
+            cached: self.cached.clone(),
+            page: self.page + at / ps,
+            at: PhysLocation { arena: self.at.arena, offset: self.at.offset + at },
+            placed: self.placed.clone(),
+        };
+        (Piece { len: at, ..self }, tail)
+    }
+}
+
+/// Takes `at..end` out of a region's pieces: each piece within it gone; one reaching past an end
+/// cut there, what is outside kept as a piece of its own.
+fn cut(pieces: &mut BTreeMap<u64, Piece>, at: u64, end: u64) {
+    if let Some((&start, piece)) = pieces.range(..at).next_back()
+        && start + piece.len > at
+    {
+        let (head, rest) = pieces.remove(&start).expect("the piece found").split(at - start);
+        pieces.insert(start, head);
+        pieces.insert(at, rest);
+    }
+    let within: Vec<u64> = pieces.range(at..end).map(|(start, _)| *start).collect();
+    for start in within {
+        let piece = pieces.remove(&start).expect("the piece found");
+        if start + piece.len > end {
+            let (_, tail) = piece.split(end - start);
+            pieces.insert(end, tail);
+        }
+    }
+}
+
+/// A map being made: its entries, the descriptors they name, the pieces its file entries map, and
+/// what it placed.
 #[derive(Default)]
-struct Placed(Vec<(Arc<CachedExtent>, Range<u64>)>);
+struct Listing {
+    entries: Vec<Entry>,
+    fds: Vec<RawFd>,
+    /// Each arena's descriptor, by its index in `fds`.
+    arenas: HashMap<ArenaId, usize>,
+    pieces: Vec<(u64, Piece)>,
+    placed: Placed,
+}
+
+/// The parts a node's map, or a window's entry, placed, each a run of an extent's pages:
+/// unplaced as it goes, once nothing maps them.
+#[derive(Default)]
+struct Placed(Mutex<Vec<(Arc<CachedExtent>, Range<u64>)>>);
+
+impl Placed {
+    fn add(&self, cached: Arc<CachedExtent>, pages: Range<u64>) {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((cached, pages));
+    }
+}
 
 impl Drop for Placed {
     fn drop(&mut self) {
-        for (cached, pages) in self.0.drain(..) {
+        for (cached, pages) in self.0.get_mut().unwrap_or_else(PoisonError::into_inner).drain(..) {
             cached.unplace(pages);
         }
     }
@@ -136,7 +194,7 @@ impl Deadline {
 
 /// What the reader rings as it passes an event on, or goes: an eventfd, which the fault thread
 /// waits on with its faults, so that a persist starts at once.
-struct Bell(OwnedFd);
+pub(super) struct Bell(OwnedFd);
 
 impl Bell {
     fn new() -> std::io::Result<Self> {
@@ -149,7 +207,7 @@ impl Bell {
         Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
     }
 
-    fn ring(&self) {
+    pub(super) fn ring(&self) {
         let one = 1u64.to_ne_bytes();
         // SAFETY: Writes 8 bytes to the eventfd it owns. Full (it never is), it is rung already.
         unsafe { libc::write(self.0.as_raw_fd(), one.as_ptr().cast(), one.len()) };
@@ -182,6 +240,10 @@ struct Vm {
     regions: Vec<Region>,
     /// What the reader passes on: Firecracker's answers to maps, and persists.
     events: Receiver<Event>,
+    /// Changes to its windows, from its extent devices' streams ([`window::Window::map`]).
+    windows: Receiver<window::Request>,
+    /// Its windows, registered for its streams to find, while it serves them.
+    registered: Option<window::Registered>,
     /// What the reader rings as it passes one on.
     bell: Arc<Bell>,
     /// Whether a persist came as a map waited for its answer: served after.
@@ -259,6 +321,7 @@ impl Vm {
             return Err(format!("{past:?} is past its image, of {image} bytes"));
         }
         let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
+        let (requests, windows) = mpsc::channel();
         let mut vm = Self {
             tenant,
             cell,
@@ -273,6 +336,8 @@ impl Vm {
                 })
                 .collect(),
             events: mpsc::sync_channel(0).1,
+            windows,
+            registered: None,
             bell: Arc::new(Bell::new().map_err(|err| format!("an eventfd: {err}"))?),
             persist_due: false,
             next_id: 0,
@@ -297,6 +362,17 @@ impl Vm {
                 FromVmm::Mapped { id: answered } if answered == id => {}
                 answer => return Err(format!("{answer:?} in answer to listing region {index}")),
             }
+        }
+        // Its windows found by its streams before any vCPU runs, so before any guest asks.
+        let lens: HashMap<String, u64> = (vm.regions.iter())
+            .filter_map(|r| Some((r.described.pmem_id.clone()?, r.described.size as u64)))
+            .collect();
+        if !lens.is_empty() {
+            let identity = (window::identity(vm.peer.pidfd()))
+                .map_err(|err| format!("the VM process of its windows: {err}"))?;
+            let window = window::Window::new(lens, requests, vm.bell.clone());
+            let registered = vm.tenant.memory_windows().register(identity, window);
+            vm.registered = Some(registered.ok_or("its VM process has another memory backend")?);
         }
         protocol::send(&stream, &ToVmm::Ready, &[]).map_err(|err| err.to_string())?;
         vm.events = read_on(stream, vm.gone.clone(), vm.bell.clone());
@@ -337,6 +413,10 @@ impl Vm {
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
             }
+            // Every change waiting: one ring may be of several.
+            while let Ok(request) = self.windows.try_recv() {
+                self.window(request)?;
+            }
         }
         Ok(())
     }
@@ -356,9 +436,10 @@ impl Vm {
             .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
         if self.regions[index].described.pmem_id.is_some() {
-            return Err(format!(
-                "a fault at {address:#x} of a pmem region, which maps nothing yet"
-            ));
+            // A window's: of a page a file entry maps, as its zeros and nothing fault nowhere.
+            // One a change remapped since the fault finds its new mapping, woken.
+            self.install(index, offset, ps)?;
+            return self.uffd.wake(address, ps).map_err(|err| format!("waking a fault: {err}"));
         }
         let node = self.node_of(index, offset);
         let woken = if self.regions[index].nodes.contains_key(&node) {
@@ -383,97 +464,212 @@ impl Vm {
     /// zeros; then installs its pages ahead of the guest's touches. What the node's mapping
     /// placed before, it unplaces. Returns where it maps, in the VM process.
     fn map_node(&mut self, index: usize, node: u64) -> Result<Range<u64>, String> {
-        let ps = page_size();
         let described = self.regions[index].described.clone();
         let node_bytes = self.blocks.node_bytes();
         let start = (node * node_bytes).max(described.offset);
         let end = ((node + 1) * node_bytes).min(described.offset + described.size as u64);
         let runs = self.blocks.runs(start, end - start).map_err(|err| format!("{err:#}"))?;
-        let mut entries = Vec::new();
-        let mut fds: Vec<RawFd> = Vec::new();
-        let mut arenas: HashMap<ArenaId, usize> = HashMap::new();
-        let mut pieces = Vec::new();
-        let mut placed_parts = Placed::default();
+        let mut listing = Listing::default();
         for (range, contents) in runs {
             let offset = range.start - described.offset;
             let len = range.end - range.start;
             let (extent, at) = match contents {
                 None | Some(Contents::Zeros) => {
-                    entries.push(Entry::Zeros { offset, len });
+                    listing.entries.push(Entry::Zeros { offset, len });
                     continue;
                 }
                 Some(Contents::Extent { extent, offset: at }) => {
                     (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
                 }
             };
-            let (cached, within) = (self.runtime)
-                .block_on(self.cell.extent_for_list(extent, at, len))
+            (self.list_extent(&mut listing, &self.cell.clone(), extent, at, len, offset, None))
                 .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
-            if within > 0 {
-                let pages = at / ps..(at + within).div_ceil(ps);
-                let placed = (self.runtime)
-                    .block_on(cached.place(pages.clone()))
-                    .map_err(|errno| format!("placing {extent:?}: {errno:?}"))?;
-                placed_parts.0.push((cached.clone(), pages));
-                for placement in placed {
-                    let part = placement.pages.start * ps..placement.pages.end * ps;
-                    let (from, to) = (part.start.max(at), part.end.min(at + within));
-                    if from >= to {
-                        continue;
-                    }
-                    let fd = match arenas.get(&placement.at.arena) {
-                        Some(fd) => *fd,
-                        None => {
-                            let memory = (self.tenant.arena_memory(placement.at.arena))
-                                .ok_or_else(|| format!("{extent:?} of another arena"))?;
-                            fds.push(memory.as_raw_fd());
-                            arenas.insert(placement.at.arena, fds.len() - 1);
-                            fds.len() - 1
-                        }
-                    };
-                    let file_offset = placement.at.offset + (from - part.start);
-                    let piece_offset = offset + (from - at);
-                    entries.push(Entry::File {
-                        fd,
-                        file_offset,
-                        offset: piece_offset,
-                        len: to - from,
-                    });
-                    let first = PhysLocation { arena: placement.at.arena, offset: file_offset };
-                    let piece = Piece {
-                        len: to - from,
-                        cached: cached.clone(),
-                        page: from / ps,
-                        at: first,
-                    };
-                    pieces.push((piece_offset, piece));
-                }
-            }
-            if within < len {
-                entries.push(Entry::Zeros { offset: offset + within, len: len - within });
-            }
         }
-        let id = self.next_id();
-        let map = ToVmm::Map { id, region: index, entries };
-        protocol::send(&self.writer.lock().unwrap(), &map, &fds).map_err(|err| err.to_string())?;
-        self.answered(id)?;
+        let Listing { entries, fds, pieces, placed, .. } = listing;
+        self.send_map(index, entries, &fds)?;
         let region = &mut self.regions[index];
         let (from, to) = (start - described.offset, end - described.offset);
-        let stale: Vec<u64> = region.pieces.range(from..to).map(|(offset, _)| *offset).collect();
-        for offset in stale {
-            region.pieces.remove(&offset);
-        }
+        cut(&mut region.pieces, from, to);
         let installs: Vec<(u64, u64)> =
             pieces.iter().map(|(offset, piece)| (*offset, piece.len)).collect();
         region.pieces.extend(pieces);
         // What it mapped before, mapped no more.
-        drop(region.nodes.insert(node, placed_parts));
+        drop(region.nodes.insert(node, placed));
         // Ahead of the guest's touches: each piece's pages in, installed.
         for (offset, len) in installs {
             self.install(index, offset, len)?;
         }
         let host = |at: u64| described.base_host_virt_addr + (at - described.offset);
         Ok(host(start)..host(end))
+    }
+
+    /// Lists `len` bytes of extent `extent` of `cell`'s, from its byte `at`, mapped at `offset` in
+    /// a region: its parts placed, each a file entry of its arena, the pieces they map held by
+    /// `placed` if a window's; what of `len` is past the extent, zeros.
+    #[allow(clippy::too_many_arguments)]
+    fn list_extent(
+        &self,
+        listing: &mut Listing,
+        cell: &Arc<OpenCell>,
+        extent: ExtentId,
+        at: u64,
+        len: u64,
+        offset: u64,
+        placed: Option<&Arc<Placed>>,
+    ) -> Result<(), Errno> {
+        let ps = page_size();
+        let (cached, within) = self.runtime.block_on(cell.extent_for_list(extent, at, len))?;
+        // An extent ending inside a host page, as on a host of pages past 4 KiB: its last page
+        // would be part extent and part zeros, which no entry maps, and the VM process would
+        // refuse the map, ending the backend. Refused here, until such pages are composed in the
+        // arena (board 14855).
+        if !within.is_multiple_of(ps) {
+            return Err(Errno::ENOTSUP);
+        }
+        if within > 0 {
+            let pages = at / ps..(at + within).div_ceil(ps);
+            let placements = self.runtime.block_on(cached.place(pages.clone()))?;
+            match placed {
+                Some(placed) => placed.add(cached.clone(), pages),
+                None => listing.placed.add(cached.clone(), pages),
+            }
+            for placement in placements {
+                let part = placement.pages.start * ps..placement.pages.end * ps;
+                let (from, to) = (part.start.max(at), part.end.min(at + within));
+                if from >= to {
+                    continue;
+                }
+                let fd = match listing.arenas.get(&placement.at.arena) {
+                    Some(fd) => *fd,
+                    None => {
+                        let Some(memory) = self.tenant.arena_memory(placement.at.arena) else {
+                            log::error!("cladefsd: {extent:?} placed in another tenant's arena");
+                            return Err(Errno::EIO);
+                        };
+                        listing.fds.push(memory.as_raw_fd());
+                        listing.arenas.insert(placement.at.arena, listing.fds.len() - 1);
+                        listing.fds.len() - 1
+                    }
+                };
+                let file_offset = placement.at.offset + (from - part.start);
+                let piece_offset = offset + (from - at);
+                let len = to - from;
+                listing.entries.push(Entry::File { fd, file_offset, offset: piece_offset, len });
+                let piece = Piece {
+                    len,
+                    cached: cached.clone(),
+                    page: from / ps,
+                    at: PhysLocation { arena: placement.at.arena, offset: file_offset },
+                    placed: placed.cloned(),
+                };
+                listing.pieces.push((piece_offset, piece));
+            }
+        }
+        if within < len {
+            listing.entries.push(Entry::Zeros { offset: offset + within, len: len - within });
+        }
+        Ok(())
+    }
+
+    /// Sends Firecracker a map of `entries` over region `index`, naming `fds`, and waits for it to
+    /// be applied.
+    fn send_map(&mut self, index: usize, entries: Vec<Entry>, fds: &[RawFd]) -> Result<(), String> {
+        let id = self.next_id();
+        let map = ToVmm::Map { id, region: index, entries };
+        protocol::send(&self.writer.lock().unwrap(), &map, fds).map_err(|err| err.to_string())?;
+        self.answered(id)
+    }
+
+    /// Changes a window as `request` asks, and answers it: refused, with what refused it, if the
+    /// change is of no window or not whole pages of it, or an extent fails to be placed, nothing
+    /// changed then; failed with `EIO` if the VM process refuses the map, which ends the backend,
+    /// as a map of guest memory refused does.
+    fn window(&mut self, request: window::Request) -> Result<(), String> {
+        let window::Request { device, cell, entries, answer } = request;
+        let (answered, ended) = match self.map_window(&device, &cell, &entries) {
+            Ok(Ok(())) => (Ok(()), Ok(())),
+            Ok(Err(errno)) => (Err(errno), Ok(())),
+            Err(err) => (Err(Errno::EIO), Err(err)),
+        };
+        // A stream gone, none waits for the answer.
+        let _ = answer.send(answered);
+        ended
+    }
+
+    /// Maps `entries` over the window of extent device `device`, the cell it serves `cell`: each
+    /// extent's parts placed, held while any piece of the entry is mapped, its pages installed
+    /// as the guest touches them. What refuses the change, or, outside, what ends the backend.
+    fn map_window(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+        entries: &[WindowEntry],
+    ) -> Result<Result<(), Errno>, String> {
+        let ps = page_size();
+        let Some(index) =
+            self.regions.iter().position(|r| r.described.pmem_id.as_deref() == Some(device))
+        else {
+            return Ok(Err(Errno::ENOENT));
+        };
+        let size = self.regions[index].described.size as u64;
+        let whole = |entry: &WindowEntry| {
+            let (at, len) = entry.range();
+            let offset = match entry {
+                WindowEntry::Extent { offset, .. } => *offset,
+                _ => 0,
+            };
+            len > 0
+                && at.is_multiple_of(ps)
+                && len.is_multiple_of(ps)
+                && offset.is_multiple_of(ps)
+                && at.checked_add(len).is_some_and(|end| end <= size)
+        };
+        if !entries.iter().all(whole) {
+            return Ok(Err(Errno::EINVAL));
+        }
+        let mut listing = Listing::default();
+        // Where each entry's pieces end in the listing's.
+        let mut ends = Vec::with_capacity(entries.len());
+        for entry in entries {
+            match *entry {
+                WindowEntry::Zeros { at, len } => {
+                    listing.entries.push(Entry::Zeros { offset: at, len });
+                }
+                WindowEntry::Unmap { at, len } => {
+                    listing.entries.push(Entry::None { offset: at, len });
+                }
+                WindowEntry::Extent { at, len, extent, offset } => {
+                    let placed = Arc::new(Placed::default());
+                    let listed = self.list_extent(
+                        &mut listing,
+                        cell,
+                        extent,
+                        offset,
+                        len,
+                        at,
+                        Some(&placed),
+                    );
+                    // Refused, what it placed so far is unplaced as the listing goes.
+                    if let Err(errno) = listed {
+                        return Ok(Err(errno));
+                    }
+                }
+            }
+            ends.push(listing.pieces.len());
+        }
+        let Listing { entries: map, fds, pieces, .. } = listing;
+        self.send_map(index, map, &fds)?;
+        // As the VM process applied them: in order, a later entry over an earlier.
+        let region = &mut self.regions[index];
+        let mut pieces = pieces.into_iter();
+        let mut taken = 0;
+        for (entry, end) in entries.iter().zip(ends) {
+            let (at, len) = entry.range();
+            cut(&mut region.pieces, at, at + len);
+            region.pieces.extend(pieces.by_ref().take(end - taken));
+            taken = end;
+        }
+        Ok(Ok(()))
     }
 
     /// Waits for Firecracker's answer to map `id`.

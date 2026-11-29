@@ -21,6 +21,11 @@
 //! image, so that they are shared again (board 14695). What reads the VM process's memory is
 //! checked against its pidfd, which a PID recycled doesn't fool.
 //!
+//! A VM's DAX windows are its pmem devices' regions, listed nothing at first: its extent devices'
+//! streams change them as the guest maps and unmaps ([`Window::map`], board 14696), each change a
+//! map of file entries of the extents' placed parts, whose pages are installed as the guest
+//! touches them, as guest memory's are.
+//!
 //! A VM's memory is served on threads of its own, which block on its faults and its socket: one
 //! reading its faults and serving them, and its persists; one reading its socket. The VM process
 //! going ends them, and its placements.
@@ -30,8 +35,10 @@ mod pagemap;
 mod peer;
 mod protocol;
 mod uffd;
+mod window;
 
 pub use handler::{Limits, Listening, serve};
+pub use window::{Window, WindowEntry, Windows};
 
 #[cfg(test)]
 mod tests;

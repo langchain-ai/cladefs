@@ -2330,8 +2330,7 @@ fn restores_are_of_the_capacity_they_ask_for() {
     client.commit(Some(b"root")).unwrap();
     let version = client.make_version().unwrap();
     let restored =
-        CellClient::connect_forked(&socket, dir.path().join("restored"), version, 1 << 25)
-            .unwrap();
+        CellClient::connect_forked(&socket, dir.path().join("restored"), version, 1 << 25).unwrap();
     assert_eq!(
         (restored.capacity(), restored.info().unwrap().capacity),
         (1 << 25, 1 << 25),

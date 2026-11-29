@@ -8,8 +8,10 @@
 //! map answered.
 
 use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
+use super::window::WindowEntry;
 use crate::server::{default_tenant, serve};
 use cladefs_core::pages::page_size;
+use cladefs_core::{Errno, ExtentId};
 use cladefs_wire::memory_cell::MemoryCell;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -118,12 +120,32 @@ fn userfaultfd() -> File {
     uffd
 }
 
-/// A VM process of the test's: its guest memory, one region, and its connection to the backend.
+/// A VM process of the test's: its guest memory, one region, its DAX windows, a pmem region each,
+/// and its connection to the backend.
 struct FakeVmm {
     base: NonNull<u8>,
     size: u64,
+    /// Each window's memory and size, region 1 on.
+    windows: Vec<(NonNull<u8>, u64)>,
     uffd: File,
     stream: UnixStream,
+}
+
+/// Reserves `size` bytes of anonymous memory, the test's.
+fn reserve(size: u64) -> NonNull<u8> {
+    // SAFETY: Reserves anonymous memory, which the test owns.
+    let base = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(base, libc::MAP_FAILED);
+    NonNull::new(base.cast()).unwrap()
 }
 
 // SAFETY: Its memory is the test's, which its threads read as a guest would.
@@ -134,36 +156,45 @@ unsafe impl Sync for FakeVmm {}
 impl FakeVmm {
     /// Guest memory of `size` bytes, handed to the backend at `socket`, mapped as it lists it.
     fn start(socket: &Path, size: u64) -> Self {
-        // SAFETY: Reserves anonymous memory, which the test owns.
-        let base = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-                -1,
-                0,
-            )
-        };
-        assert_ne!(base, libc::MAP_FAILED);
-        let base = NonNull::new(base.cast()).unwrap();
+        Self::start_with(socket, size, &[])
+    }
+
+    /// Guest memory of `size` bytes and `windows`, each a pmem device's region of its ID and size,
+    /// handed to the backend at `socket`, mapped as it lists them.
+    fn start_with(socket: &Path, size: u64, windows: &[(&str, u64)]) -> Self {
+        let base = reserve(size);
+        let windows: Vec<(NonNull<u8>, u64, &str)> =
+            windows.iter().map(|&(id, len)| (reserve(len), len, id)).collect();
         let stream = UnixStream::connect(socket).unwrap();
         let uffd = userfaultfd();
-        let region = GuestRegion {
+        let mut regions = vec![GuestRegion {
             base_host_virt_addr: base.as_ptr() as u64,
             size: size as usize,
             offset: 0,
             page_size: page_size() as usize,
             pmem_id: None,
-        };
-        let handshake = FromVmm::Handshake { regions: vec![region] };
+        }];
+        // Laid out after guest memory, one after another.
+        let mut offset = size;
+        for &(at, len, id) in &windows {
+            regions.push(GuestRegion {
+                base_host_virt_addr: at.as_ptr() as u64,
+                size: len as usize,
+                offset,
+                page_size: page_size() as usize,
+                pmem_id: Some(id.to_owned()),
+            });
+            offset += len;
+        }
+        let handshake = FromVmm::Handshake { regions };
         protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
-        let vmm = Self { base, size, uffd, stream };
+        let windows = windows.into_iter().map(|(at, len, _)| (at, len)).collect();
+        let vmm = Self { base, size, windows, uffd, stream };
         // Its maps until it is ready.
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
             match message {
-                ToVmm::Map { id, entries, .. } => vmm.apply(id, &entries, &fds),
+                ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
                 ToVmm::Ready => break,
                 ToVmm::Persisted { .. } => panic!("persisted before ready"),
             }
@@ -171,9 +202,18 @@ impl FakeVmm {
         vmm
     }
 
-    /// Maps `entries` as Firecracker does: inaccessible, registered, opened; and answers map
-    /// `id`.
-    fn apply(&self, id: u64, entries: &[Entry], fds: &[File]) {
+    /// Region `index`'s memory and size: guest memory's, or a window's.
+    fn region(&self, index: usize) -> (NonNull<u8>, u64) {
+        match index {
+            0 => (self.base, self.size),
+            _ => self.windows[index - 1],
+        }
+    }
+
+    /// Maps `entries` over region `region` as Firecracker does: inaccessible, registered, opened;
+    /// and answers map `id`.
+    fn apply(&self, id: u64, region: usize, entries: &[Entry], fds: &[File]) {
+        let (base, size) = self.region(region);
         // UFFDIO_REGISTER_MODE_MISSING, and MINOR.
         const MISSING: u64 = 1;
         const MINOR: u64 = 4;
@@ -186,8 +226,8 @@ impl FakeVmm {
                 Entry::None { offset, len } => (offset, len, -1, 0, None, false),
                 Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING), true),
             };
-            assert!(offset + len <= self.size);
-            let addr = self.base.as_ptr() as u64 + offset;
+            assert!(offset + len <= size);
+            let addr = base.as_ptr() as u64 + offset;
             let anonymous = if fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
             // SAFETY: Replaces the test's own reservation.
             let mapped = unsafe {
@@ -235,7 +275,7 @@ impl FakeVmm {
         std::thread::spawn(move || {
             while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm.stream) {
                 match message {
-                    ToVmm::Map { id, entries, .. } => vmm.apply(id, &entries, &fds),
+                    ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
                     ToVmm::Persisted { result } => persisted.send(result).unwrap(),
                     ToVmm::Ready => panic!("ready twice"),
                 }
@@ -267,6 +307,18 @@ impl FakeVmm {
 
     fn addr(&self, at: u64) -> usize {
         self.base.as_ptr() as usize + at as usize
+    }
+
+    /// Where byte `at` of window `window` (0 on) is, in its memory.
+    fn window_addr(&self, window: usize, at: u64) -> usize {
+        self.windows[window].0.as_ptr() as usize + at as usize
+    }
+
+    /// Window `window`'s bytes from `at` to `end`, as the guest reads them.
+    fn read_window(&self, window: usize, at: u64, end: u64) -> Vec<u8> {
+        let base = self.windows[window].0.as_ptr();
+        // SAFETY: Its window's memory, whose faults the backend serves.
+        (at..end).map(|at| unsafe { base.add(at as usize).read_volatile() }).collect()
     }
 }
 
@@ -320,8 +372,50 @@ impl Versions {
         version: cladefs_core::CellVersion,
         name: &str,
     ) -> (std::sync::Arc<FakeVmm>, std::thread::JoinHandle<Result<(), String>>) {
+        self.restore_with(version, name, &[])
+    }
+
+    /// A VM restored from version `version`, as [`Versions::restore`] does, with `windows`, each
+    /// a pmem device's region of its ID and size.
+    fn restore_with(
+        &self,
+        version: cladefs_core::CellVersion,
+        name: &str,
+        windows: &[(&str, u64)],
+    ) -> (std::sync::Arc<FakeVmm>, std::thread::JoinHandle<Result<(), String>>) {
         let (backend, serving) = self.serve_fork(version, name, PERSIST_DEADLINE);
-        (std::sync::Arc::new(FakeVmm::start(&backend, self.size)), serving)
+        (std::sync::Arc::new(FakeVmm::start_with(&backend, self.size, windows)), serving)
+    }
+
+    /// A cell of the daemon's, named `name`, holding `image`, as an extent device's cell is,
+    /// whose extents a window maps: embedded, and the extents of its image, each run of the image
+    /// an extent's bytes from its offset, by where the run is in it.
+    fn device(
+        &self,
+        name: &str,
+        image: &[u8],
+    ) -> (std::sync::Arc<crate::embedded::EmbeddedCell>, Vec<(std::ops::Range<u64>, ExtentId, u64)>)
+    {
+        let path = self.dir.path().join(name);
+        let cell = MemoryCell::open(&self.socket, &path, image.len() as u64).unwrap();
+        cell.write(0, image).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+        let tenant = default_tenant().unwrap();
+        let embed =
+            crate::embedded::embed_at(tenant.daemon(), &path, tenant.memory_arena().clone());
+        let embedded = tenant.daemon().runtime().handle().block_on(embed).unwrap();
+        let device = storage_device::DeviceHolder::new(embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(device, Default::default()).unwrap();
+        let extents = (blocks.runs(0, image.len() as u64).unwrap().into_iter())
+            .filter_map(|(range, contents)| match contents {
+                Some(block_device::Contents::Extent { extent, offset }) => {
+                    Some((range, ExtentId { cell: extent.cell, sequence: extent.sequence }, offset))
+                }
+                _ => None,
+            })
+            .collect();
+        (embedded, extents)
     }
 
     /// A fork of version `version` of the memory cell, named `name`, served by a memory backend,
@@ -433,7 +527,7 @@ fn faults_on_a_node_mapping_are_all_woken() {
     let mut poll = libc::pollfd { fd: vmm.uffd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     // SAFETY: Polls the test's own copy of the userfaultfd.
     assert_eq!(unsafe { libc::poll(&mut poll, 1, -1) }, 1);
-    vmm.apply(id, &entries, &fds);
+    vmm.apply(id, 0, &entries, &fds);
     vmm.serve_maps();
     assert_eq!(first.join().unwrap(), [image[0]]);
     assert_eq!(second.join().unwrap(), [0], "a hole's page");
@@ -529,6 +623,108 @@ fn persists_keep_what_guests_stored_shared_again() {
     }
 }
 
+/// This process's pidfd, as a stream's server takes its VM process's (`SO_PEERPIDFD`).
+fn own_pidfd() -> std::os::fd::OwnedFd {
+    // SAFETY: pidfd_open of this process, whose descriptor this process owns at once.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    assert!(fd >= 0, "pidfd_open: {}", std::io::Error::last_os_error());
+    // SAFETY: The descriptor just made.
+    unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) }
+}
+
+/// Whether the page at `addr` is mapped inaccessible, as /proc/self/maps says: an entry of
+/// nothing's.
+fn inaccessible(addr: usize) -> bool {
+    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
+    for line in maps.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (start, end) = fields[0].split_once('-').unwrap();
+        let (start, end) =
+            (usize::from_str_radix(start, 16).unwrap(), usize::from_str_radix(end, 16).unwrap());
+        if (start..end).contains(&addr) {
+            return fields[1].starts_with("---");
+        }
+    }
+    panic!("{addr:#x} isn't mapped");
+}
+
+/// Board 14696: a VM's window, a pmem region its memory backend lists nothing at first, changed
+/// as its extent device's stream asks. Extents mapped read their bytes from the arena's pages,
+/// shared. Zeros and nothing mapped over some of them leave the rest as it was, its pages
+/// installed where they were after an eviction too. A change of a window the VM hasn't, or not
+/// of whole pages of it, is refused, nothing changed.
+#[test]
+fn windows_map_what_their_streams_ask() {
+    use std::os::fd::AsFd;
+    let ps = page_size();
+    const PAGES: u64 = 32;
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let image: Vec<u8> =
+        (0..PAGES).flat_map(|page| pattern(0x40 ^ page as u8, ps as usize)).collect();
+    let (device, extents) = versions.device("device", &image);
+    let window_len = 2 * PAGES * ps;
+    let (vmm, _serving) =
+        versions.restore_with(versions.version, "one", &[("extents", window_len)]);
+    vmm.serve_maps();
+    let tenant = default_tenant().unwrap();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap();
+    let window = window.expect("the VM's windows");
+    assert_eq!(window.len("extents"), Some(window_len));
+    assert_eq!(window.len("root"), None);
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let cell = device.open_cell().clone();
+    let map = |device: &str, entries: Vec<WindowEntry>| {
+        runtime.block_on(window.map(device, cell.clone(), entries))
+    };
+    assert!(inaccessible(vmm.window_addr(0, 0)), "a window maps nothing at first");
+
+    // The image's extents, mapped from the window's page PAGES on.
+    let base = PAGES * ps;
+    let entries = (extents.iter())
+        .map(|(range, extent, offset)| WindowEntry::Extent {
+            at: base + range.start,
+            len: range.end - range.start,
+            extent: *extent,
+            offset: *offset,
+        })
+        .collect();
+    assert_eq!(map("extents", entries), Ok(()));
+    let read = |range: std::ops::Range<u64>| vmm.read_window(0, range.start, range.end);
+    assert!(read(base..base + PAGES * ps) == image, "the window reads the extents' bytes");
+    for page in [0, 7, PAGES - 1] {
+        assert!(maps_file_page(vmm.window_addr(0, base + page * ps)), "page {page} is a copy");
+    }
+
+    // Zeros and nothing over some of it: the rest as it was, after an eviction too.
+    let (zeros, none) = (base + 4 * ps..base + 8 * ps, base + 12 * ps..base + 14 * ps);
+    let changes = vec![
+        WindowEntry::Zeros { at: zeros.start, len: zeros.end - zeros.start },
+        WindowEntry::Unmap { at: none.start, len: none.end - none.start },
+    ];
+    assert_eq!(map("extents", changes), Ok(()));
+    cladefs_core::cache::evict_least_used(None, |_| false);
+    for page in [0, 8, 14] {
+        let at = vmm.window_addr(0, base + page * ps);
+        assert!(!resident(at), "page {page} wasn't evicted");
+    }
+    let mut expected = image.clone();
+    expected[(4 * ps) as usize..(8 * ps) as usize].fill(0);
+    assert!(read(base..none.start) == expected[..(12 * ps) as usize], "before the unmapped range");
+    assert!(read(none.end..base + PAGES * ps) == expected[(14 * ps) as usize..], "after it");
+    assert!(inaccessible(vmm.window_addr(0, none.start)), "an unmapped range maps nothing");
+    for page in [0, 3, 8, 11, 14, PAGES - 1] {
+        let at = vmm.window_addr(0, base + page * ps);
+        assert!(maps_file_page(at), "page {page} is a copy after the change");
+    }
+
+    // Refused: a window it hasn't, a change not of whole pages, or past the window.
+    let one = |at: u64, len: u64| vec![WindowEntry::Zeros { at, len }];
+    assert_eq!(map("root", one(0, ps)), Err(Errno::ENOENT));
+    assert_eq!(map("extents", one(base + 1, ps)), Err(Errno::EINVAL));
+    assert_eq!(map("extents", one(window_len - ps, 2 * ps)), Err(Errno::EINVAL));
+    assert!(read(base..base + 4 * ps) == image[..(4 * ps) as usize], "a refusal changed it");
+}
+
 /// What a VM process of the test's in a process of its own does ([`child_vmm`]): its role, then
 /// what it needs, `:` apart.
 const CHILD_VMM: &str = "CLADEFSD_TEST_CHILD_VMM";
@@ -560,7 +756,9 @@ fn child_vmm() {
                 while let Ok((message, fds)) = protocol::recv::<ToVmm>(&server.stream) {
                     match message {
                         ToVmm::Map { .. } if stalls.load(Ordering::Acquire) => {}
-                        ToVmm::Map { id, entries, .. } => server.apply(id, &entries, &fds),
+                        ToVmm::Map { id, region, entries } => {
+                            server.apply(id, region, &entries, &fds)
+                        }
                         other => panic!("{other:?} before the persist's maps"),
                     }
                 }
@@ -651,7 +849,7 @@ fn persists_asked_as_a_map_waits_are_served_after_it() {
     let (map, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     let ToVmm::Map { id, entries, .. } = map else { panic!("{map:?} in place of a map") };
     protocol::send(&vmm.stream, &FromVmm::Persist, &[]).unwrap();
-    vmm.apply(id, &entries, &fds);
+    vmm.apply(id, 0, &entries, &fds);
     let persisted = vmm.serve_maps();
     assert_eq!(touched.join().unwrap(), [image[0]]);
     let result = persisted.recv().unwrap();

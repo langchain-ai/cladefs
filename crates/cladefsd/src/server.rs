@@ -374,6 +374,10 @@ struct Memory {
     /// cladefs: what its connections have the daemon hold of its VM processes' requests together,
     /// within the bytes in flight they share (TASK-149.35).
     in_flight: Arc<crate::memory::InFlight>,
+    /// cladefs: its VMs' DAX windows, by VM process, which their memory backends serve and their
+    /// extent devices' streams change (board 14696).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    windows: Arc<crate::memory_backend::Windows>,
 }
 
 impl Memory {
@@ -391,7 +395,15 @@ impl Memory {
         let connections = Default::default();
         // cladefs: within every tenant's together (board 8465).
         let in_flight = Arc::new(crate::memory::in_flight_of_a_tenant(daemon));
-        Ok(Self { arena, memory, public, connections, in_flight })
+        Ok(Self {
+            arena,
+            memory,
+            public,
+            connections,
+            in_flight,
+            #[cfg(all(target_os = "linux", not(madsim)))]
+            windows: Arc::default(),
+        })
     }
 }
 
@@ -681,6 +693,13 @@ impl Tenant {
         } else {
             None
         }
+    }
+
+    /// cladefs: its VMs' DAX windows, by VM process ([`crate::memory_backend::Windows::of`]): what
+    /// an extent device's stream changes its VM's window through (board 14696).
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    pub fn memory_windows(&self) -> &Arc<crate::memory_backend::Windows> {
+        &self.memory.windows
     }
 
     /// cladefs: its arena itself, which its cells' own pages are of: an embedded cell's, outside
