@@ -6,8 +6,8 @@
 # Killer: cladefsd::tests::soak::a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound
 --- a/crates/bucket_cell/src/object_bucket.rs
 +++ b/crates/bucket_cell/src/object_bucket.rs
-@@ -1267,11 +1267,6 @@ impl ObjectBucket {
-         async move {
+@@ -1696,11 +1696,6 @@ impl ObjectBucket {
+             }
              // cladefs: as long after its last write of the key as the backend needs (TASK-690).
              self.rewrites.wait(&path).await;
 -            // cladefs: its turn, once a write of its kind failed (TASK-382).

@@ -6,10 +6,10 @@
 # Killer: bucket::write_budgets::a_hosts_cell_writes_what_its_design_says
 --- a/crates/local_cell/src/cell.rs
 +++ b/crates/local_cell/src/cell.rs
-@@ -2758,10 +2758,6 @@ impl<D: Dir> LocalCell<D> {
-             }
-             let end = packer.end();
-             let packed = packer.push(buf);
+@@ -2995,10 +2995,6 @@ impl<D: Dir> LocalCell<D> {
+             let packed = packer.push_with(buf, |first, parts, key| {
+                 crate::framing::pack_parts(first, parts, key, concurrent)
+             });
 -            // As they are, where they are, as those before.
 -            if framed.is_none() && in_place && packer.stored_raw() {
 -                continue;

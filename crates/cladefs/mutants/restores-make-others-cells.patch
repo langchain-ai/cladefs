@@ -6,11 +6,7 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefsd/src/server.rs
 +++ b/crates/cladefsd/src/server.rs
-@@ -2221,11 +2221,11 @@
-                 // call). A host crash before leaves it unmade, as if the restore never was.
-                 // cladefs: a crash of the daemon's too, its VM processes going with it.
-                 let deferring = local_cell::defer_durability_on(daemon.host.local(), path);
-                 cells::fork_version(
+@@ -2627,7 +2627,7 @@
                      daemon,
                      forked,
                      capacity,
@@ -19,4 +15,3 @@
                  )
                  .await?;
                  let open_cell = open_cell_at(daemon, path, None, Some(arena)).await?;
-                 deferring.opened();

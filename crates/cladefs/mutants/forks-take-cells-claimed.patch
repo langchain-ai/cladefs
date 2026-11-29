@@ -6,10 +6,10 @@
 # Killer: bucket::tests::forks_to_a_cell_the_bucket_has_fail_with_eexist
 --- a/crates/bucket_cell/src/lifecycle.rs
 +++ b/crates/bucket_cell/src/lifecycle.rs
-@@ -629,11 +629,6 @@
-         let mut refused = None;
-         let making = change_leaving(bucket, child, Start::Create, |found| match found {
-             None => Ok(Step::Write(head.clone(), true)),
+@@ -827,11 +827,6 @@
+                 left_keks.clone_from(&head.keks);
+                 Ok(Step::Write(head.clone(), true))
+             }
 -            // Another's, deleted or not: its ID taken, as a read of the head before found.
 -            Some(found) if !found.is_child_of(head.owner) => {
 -                refused = Some(found);

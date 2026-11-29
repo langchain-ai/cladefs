@@ -4,12 +4,12 @@
 # Killer: cladefsd::tests::hostile::page_ins_in_flight_are_bounded
 --- a/crates/cladefsd/src/server.rs
 +++ b/crates/cladefsd/src/server.rs
-@@ -595,7 +595,7 @@
+@@ -924,7 +924,7 @@
          requests: SharedLock::new("connection requests", Mutex::new(Requests::default())),
          drained: Arc::new(event_listener::Event::new()),
          report: stats::Report::new(&daemon, &peer.sender),
--        page_ins: tokio::sync::Semaphore::new(PAGE_INS),
-+        page_ins: tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS),
+-        page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
++        page_ins: Arc::new(tokio::sync::Semaphore::new(tokio::sync::Semaphore::MAX_PERMITS)),
          named: OnceLock::new(),
          alive: Some(alive),
      });

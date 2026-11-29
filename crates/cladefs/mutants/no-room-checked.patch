@@ -4,9 +4,9 @@
 # Killer: cladefsd::tests::hostile::a_compromised_vm_process_harms_no_tenant_beside_it
 --- a/crates/cladefsd/src/server.rs
 +++ b/crates/cladefsd/src/server.rs
-@@ -1065,7 +1065,7 @@
+@@ -1823,7 +1823,7 @@
              let requests = self.requests.with(Mutex::lock);
-             let in_flight = requests.in_flight();
+             let in_flight = requests.in_flight().saturating_sub(self.stream_requests());
              let held = requests.stream_bytes + bytes + self.peer.sender.queued();
 -            if in_flight >= MAX_REQUESTS || held > self.peer.credit() {
 +            if in_flight >= MAX_REQUESTS {
