@@ -732,7 +732,7 @@ struct Held {
     run: Run,
     /// cladefs: whether its pages are populated, counted against the caps: a run placed is not
     /// until it is populated, nor one depopulated after (board 14629).
-    populated: AtomicBool,
+    run_populated: AtomicBool,
     /// cladefs: whether a VM process's memory backend installed its pages in the VM's page tables
     /// ([`PartSlab::list`], board 14630): freed, it is punched, which takes them out of those.
     listed: AtomicBool,
@@ -741,7 +741,7 @@ struct Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let listed = self.listed.load(Ordering::Acquire);
-        self.arena.free(self.run, self.populated.load(Ordering::Acquire), !listed);
+        self.arena.free(self.run, self.run_populated.load(Ordering::Acquire), !listed);
     }
 }
 
@@ -760,7 +760,7 @@ impl PartSlab {
         let held = Held {
             arena,
             run,
-            populated: AtomicBool::new(populated),
+            run_populated: AtomicBool::new(populated),
             listed: AtomicBool::new(false),
         };
         Self { held: Some(held), staged: Default::default() }
@@ -769,7 +769,7 @@ impl PartSlab {
     /// cladefs: whether its pages are populated: a run allocated is; one placed is not until
     /// populated, nor one depopulated after (board 14629).
     pub fn is_populated(&self) -> bool {
-        self.held().populated.load(Ordering::Acquire)
+        self.held().run_populated.load(Ordering::Acquire)
     }
 
     /// cladefs: populates it, placed ([`HostSlabs::place`]) or depopulated, before a part is
@@ -777,11 +777,11 @@ impl PartSlab {
     /// if it may `wait`. Nothing to do of one populated.
     pub fn populate(&self, wait: Wait) -> Result<(), NoMemory> {
         let held = self.held();
-        if held.populated.load(Ordering::Acquire) {
+        if held.run_populated.load(Ordering::Acquire) {
             return Ok(());
         }
         held.arena.populate(held.run, wait)?;
-        held.populated.store(true, Ordering::Release);
+        held.run_populated.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -791,7 +791,7 @@ impl PartSlab {
     /// hole: no VM process it was staged to.
     pub fn depopulate(&self) {
         let held = self.held();
-        if held.populated.swap(false, Ordering::AcqRel) {
+        if held.run_populated.swap(false, Ordering::AcqRel) {
             held.arena.depopulate(held.run);
         }
     }

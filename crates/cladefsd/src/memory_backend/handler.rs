@@ -97,6 +97,7 @@ pub fn serve(
     cell: Arc<EmbeddedCell>,
     limits: Limits,
 ) -> std::thread::JoinHandle<Result<(), String>> {
+    // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory".into())
         .spawn(move || {
@@ -407,6 +408,7 @@ impl Deadline {
         let peer = peer.try_clone()?;
         let socket = writer.lock().unwrap().try_clone()?;
         let (armed, watch) = mpsc::channel::<()>();
+        // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
         std::thread::Builder::new().name("cladefsd persist deadline".into()).spawn(move || {
             if watch.recv_timeout(deadline) == Err(RecvTimeoutError::Timeout) {
                 log::error!("cladefsd: a VM's persist passed its deadline, {deadline:?}: ended");
@@ -1099,6 +1101,7 @@ impl Vm {
         placed: Option<&Arc<Placed>>,
     ) -> Result<(), Errno> {
         let ps = page_size();
+        // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let (cached, within) = self.runtime.block_on(cell.extent_for_list(extent, at, len))?;
         // An extent ending inside a host page, as on a host of pages past 4 KiB: its last page
         // would be part extent and part zeros, which no entry maps, and the VM process would
@@ -1113,7 +1116,9 @@ impl Vm {
             // would fault them in again (board 15017).
             let pinned = matches!(self.filling, Filling::Eager);
             let placements = match pinned {
+                // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
                 true => self.runtime.block_on(cached.place_pinned(pages.clone()))?,
+                // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
                 false => self.runtime.block_on(cached.place(pages.clone()))?,
             };
             match placed {
@@ -1489,6 +1494,7 @@ impl Vm {
     fn version(&self) -> Result<serde_json::Value, String> {
         let cell = self.cell.cell();
         if self.cell.is_ephemeral() {
+            // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             let committed = (self.runtime)
                 .block_on(Box::pin(self.cell.quiesce_ephemeral()))
                 .map_err(|err| format!("checkpointing its memory cell: {err:#}"))?;
@@ -1497,6 +1503,7 @@ impl Vm {
                 "committed": committed, "ephemeral": true,
             }));
         }
+        // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let version = (self.runtime)
             .block_on(Box::pin(self.cell.make_version(None)))
             .map_err(|err| format!("making a version of its memory cell: {err:#}"))?;
@@ -1533,6 +1540,7 @@ impl Vm {
         for (_, piece) in pieces {
             let pages = piece.page..piece.page + piece.len.div_ceil(ps);
             for page in pages {
+                // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
                 (self.runtime)
                     .block_on(piece.cached.clone().bring_in(page))
                     .map_err(|errno| format!("paging in: {errno:?}"))?;
@@ -1563,6 +1571,7 @@ impl Vm {
                 offset: piece.at.offset + (at - piece_offset),
             };
             loop {
+                // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
                 (self.runtime)
                     .block_on(piece.cached.clone().bring_in(page))
                     .map_err(|errno| format!("paging in: {errno:?}"))?;
@@ -1624,6 +1633,7 @@ impl Drop for Vm {
 /// daemon's memory.
 fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiver<Event> {
     let (events, passed) = mpsc::sync_channel(0);
+    // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory reader".into())
         .spawn(move || {

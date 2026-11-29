@@ -122,6 +122,7 @@ pub(super) struct Admitted(Arc<AtomicUsize>);
 
 impl Admitted {
     fn new(count: &Arc<AtomicUsize>) -> Self {
+        // Relaxed: a count alone, publishing nothing, read only for a bound.
         count.fetch_add(1, Ordering::Relaxed);
         Self(count.clone())
     }
@@ -129,6 +130,7 @@ impl Admitted {
 
 impl Drop for Admitted {
     fn drop(&mut self) {
+        // Relaxed: a count alone, as in `Admitted::new`.
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
@@ -500,6 +502,7 @@ impl Connection {
             let streams = Arc::new(Mutex::new(Vec::new()));
             let (connection, accepting, accepted) =
                 (self.clone(), listener.clone(), streams.clone());
+            // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
             std::thread::Builder::new()
                 .name("cladefsd stream accept".into())
                 .spawn(move || {
@@ -631,10 +634,12 @@ impl Connection {
         let credit = Arc::new(Credit::new(self.streaming.clone()));
         let writer = Arc::new(Writer { stream: reading.stream.clone(), writing: Mutex::default() });
         let (writing, giving) = (writer.clone(), credit.clone());
+        // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
         std::thread::Builder::new()
             .name("cladefsd stream replies".into())
             .spawn(move || write_replies(&writing, &queued, &giving))?;
         let replies = Replies { sender, credit, writer, slot: Arc::default() };
+        // cladefs: outside the simulation, as the replies' thread is.
         std::thread::Builder::new()
             .name("cladefsd stream requests".into())
             .spawn(move || self.read_requests(reading, &replies, ordered_only, token))?;
