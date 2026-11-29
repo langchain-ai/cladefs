@@ -2557,4 +2557,88 @@ mod tests {
             fs.close().await.expect("close failed");
         }
     }
+
+    #[ignore = "board 15180: multiple large xattrs in one transaction collide on AttributeId"]
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_multiple_large_xattrs_in_same_transaction_do_not_collide() {
+        let (fs, object) = test_filesystem_and_empty_object().await;
+        let basic = StoreObjectHandle::new(
+            object.owner().clone(),
+            object.object_id(),
+            HandleOptions::default(),
+        );
+        let store = fs.root_store();
+        let mut transaction = store
+            .new_transaction(
+                lock_keys![LockKey::object(store.store_object_id(), object.object_id())],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+
+        let first = vec![0xAA; 512];
+        let second = vec![0xBB; 512];
+        basic
+            .set_extended_attribute_impl(
+                b"user.first".to_vec(),
+                first.clone(),
+                SetExtendedAttributeMode::Create,
+                &mut transaction,
+            )
+            .await
+            .expect("set first xattr failed");
+        basic
+            .set_extended_attribute_impl(
+                b"user.second".to_vec(),
+                second.clone(),
+                SetExtendedAttributeMode::Create,
+                &mut transaction,
+            )
+            .await
+            .expect("set second xattr failed");
+        transaction.commit().await.expect("commit failed");
+
+        assert_eq!(
+            basic.get_extended_attribute(b"user.first".to_vec()).await.expect("get first"),
+            first,
+            "first large xattr was overwritten by second large xattr in same transaction"
+        );
+        assert_eq!(
+            basic.get_extended_attribute(b"user.second".to_vec()).await.expect("get second"),
+            second
+        );
+        crate::fsck::fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    #[ignore = "board 15183: read_aligned at final block of u64::MAX attribute overflows u64"]
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_read_aligned_at_final_block_of_u64_max_attribute_does_not_overflow() {
+        let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(16384, 4096)))
+            .await
+            .expect("new_empty failed");
+        let store = fs.root_store();
+        let mut transaction = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let handle = ObjectStore::create_object(&store, &mut transaction, HandleOptions::default())
+            .await
+            .expect("create_object failed");
+        let key =
+            ObjectKey::attribute(handle.object_id(), AttributeId::DATA, AttributeKey::Attribute);
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(key, ObjectValue::attribute(u64::MAX)),
+        );
+        transaction.commit().await.expect("commit failed");
+
+        let basic =
+            StoreObjectHandle::new(store.clone(), handle.object_id(), HandleOptions::default());
+        let mut buf = basic.allocate_buffer(4096).await;
+        // Offset 0xfffffffffffff000 is 4 KiB block-aligned and < u64::MAX.
+        // Reading 4 KiB here must not panic on `offset + buf.len() as u64` overflow.
+        let _ = basic.read_aligned(AttributeId::DATA, u64::MAX - 4095, buf.as_mut()).await;
+        fs.close().await.expect("close failed");
+    }
 }

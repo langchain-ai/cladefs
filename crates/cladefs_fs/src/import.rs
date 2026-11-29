@@ -1853,4 +1853,53 @@ mod tests {
             assert_eq!(meta.xattrs, vec![(b"user.origin".to_vec(), local_val.to_vec())]);
         }
     }
+
+    #[ignore = "board 15181: untrusted tar PAX cladefs.symlink.* xattr hijacks/corrupts long symlink"]
+    #[test]
+    fn untrusted_tar_pax_xattr_cannot_hijack_or_corrupt_long_symlink() {
+        use crate::import::testing::{Entry, Kind, layer};
+        let original_target = "a".repeat(300);
+        let hijack_xattrs = [("cladefs.symlink.0", b"/etc/shadow".as_slice())];
+        let crafted =
+            layer(&[Entry::new("link", Kind::Symlink(&original_target)).xattrs(&hijack_xattrs)])
+                .unwrap();
+
+        block_on(async {
+            let fs = Filesystem::format(Storage::memory(8 << 20)).await.unwrap();
+            let mut importer = Importer::new(&fs);
+            if importer.apply(&crafted[..]).await.is_ok() {
+                importer.finish().await.unwrap();
+                let (node, _) = fs.root().lookup(b"link").await.unwrap();
+                let actual = node.readlink().await.expect("readlink failed");
+                assert_eq!(
+                    actual,
+                    original_target.as_bytes(),
+                    "untrusted PAX SCHILY.xattr.cladefs.symlink.0 hijacked long symlink target"
+                );
+            }
+            fs.close().await.unwrap();
+        });
+    }
+
+    #[ignore = "board 15182: OciImage follows intermediate symlinks at blobs/ or blobs/sha256/"]
+    #[test]
+    fn oci_layout_with_symlinked_blobs_dir_is_refused_with_einval() {
+        use crate::import::testing::{Entry, Kind, layer, oci_layout};
+        let dir = tempfile::tempdir().unwrap();
+        let layout = dir.path().join("layout");
+        let tar = layer(&[Entry::new("hello", Kind::File(b"world"))]).unwrap();
+        oci_layout(&layout, "test:latest", &[tar]).unwrap();
+
+        let outside = dir.path().join("outside_blobs");
+        std::fs::rename(layout.join("blobs"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, layout.join("blobs")).unwrap();
+
+        let opened = OciImage::open(&layout, Some("test:latest"));
+        let err = opened.err().expect("OciImage::open followed symlinked blobs/ outside layout");
+        assert_eq!(
+            err.errno(),
+            Some(Errno::EINVAL),
+            "expected EINVAL for symlinked blobs/ dir, got: {err:#}"
+        );
+    }
 }

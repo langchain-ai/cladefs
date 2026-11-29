@@ -1456,4 +1456,62 @@ mod tests {
         assert_eq!(manager.cached_layer_chunks(), 0);
         assert_eq!(manager.evict_layer_chunks(16), 0);
     }
+
+    #[ignore = "board 15179: close_volume drops store reservation without reconciling metadata_reservation"]
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_close_volume_reconciles_metadata_reservation() {
+        let device = DeviceHolder::new(FakeDevice::new(16384, 4096));
+        let fs = FxFilesystemBuilder::new()
+            .lazy_volumes(true)
+            .format(true)
+            .open(device)
+            .await
+            .expect("open failed");
+        let volumes = root_volume(fs.clone()).await.expect("root_volume failed");
+        let big = volumes
+            .new_volume("big", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume big failed");
+        let other = volumes
+            .new_volume("other", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume other failed");
+        let big_id = big.store_object_id();
+
+        // Populate `big` so its flushed layer reservation exceeds all other stores.
+        let big_dir =
+            Directory::open(&big, big.root_directory_object_id()).await.expect("open failed");
+        for batch in 0..25 {
+            let mut transaction = big
+                .new_transaction(
+                    lock_keys![LockKey::object(big_id, big_dir.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            for i in 0..20 {
+                let name = format!("f_{batch:02}_{i:02}_{:<180}", "x");
+                big_dir.create_child_file(&mut transaction, &name).await.expect("create failed");
+            }
+            transaction.commit().await.expect("commit failed");
+        }
+        big.flush().await.expect("flush big failed");
+        let objects = fs.object_manager();
+        let big_res = objects.reservation(big_id).expect("big reservation");
+        let root_res = objects.reservation(objects.root_store_object_id()).unwrap_or_default();
+        assert!(
+            big_res > root_res,
+            "expected big reservation ({big_res}) > root reservation ({root_res})"
+        );
+        assert_balanced(&fs, "before close_volume");
+
+        drop((big_dir, big));
+        objects.close_volume(big_id).await.expect("close_volume failed");
+        assert_balanced(&fs, "after close_volume");
+        create_file(&other, "after_close").await;
+        assert_balanced(&fs, "after transaction post close_volume");
+
+        drop((other, volumes));
+        fs.close().await.expect("close failed");
+    }
 }

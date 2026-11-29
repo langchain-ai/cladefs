@@ -849,4 +849,56 @@ mod tests {
         assert!(active.len() <= limit);
         assert!(caches.iter().skip(1).all(|c| c.len() == 0));
     }
+
+    #[ignore = "board 15184: TreeCache::drop racing TreeCacheBudget::enforce underflows budget.used"]
+    #[test]
+    fn test_drop_racing_with_budget_enforce_does_not_underflow_budget_used() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+
+        let budget = super::TreeCacheBudget::new(1);
+        let cache1 = TreeCache::sharing(&budget);
+        let cache2 = TreeCache::sharing(&budget);
+        let now = Timestamp::now();
+        let value = ObjectValue::file(1, 0, now, now, now, now, None);
+
+        cache1.invalidate(&ObjectKey::object(1), Some(value.clone()));
+        assert_eq!(cache1.len(), 1);
+        assert_eq!(budget.used.load(Ordering::SeqCst), 1);
+
+        let cache1_shards = Arc::clone(&cache1.shards);
+        // Hold cache1's shard lock so `enforce()` deterministically pauses after checking
+        // `cache1.len != 0` and before calling `pop_front()`.
+        let shard_guard = cache1_shards[0].lock();
+
+        let enforcer_val = value.clone();
+        let enforcer = std::thread::spawn(move || {
+            cache2.invalidate(&ObjectKey::object(2), Some(enforcer_val));
+            cache2
+        });
+
+        while budget.shards_visited.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
+
+        // Now drop `cache1` while `enforce()` holds `budget.active.read()` and waits on the shard.
+        let dropper = std::thread::spawn(move || drop(cache1));
+        while cache1_shards.len.load(Ordering::SeqCst) != 0 {
+            std::thread::yield_now();
+        }
+
+        drop(shard_guard);
+        let cache2 = enforcer.join().expect("enforcer panicked");
+        dropper.join().expect("dropper panicked");
+        drop(cache2);
+
+        assert_eq!(
+            budget.used.load(Ordering::SeqCst),
+            0,
+            "budget.used underflowed after TreeCache::drop raced TreeCacheBudget::enforce"
+        );
+        let cache3 = TreeCache::sharing(&budget);
+        cache3.invalidate(&ObjectKey::object(3), Some(value));
+        assert_eq!(cache3.len(), 1, "cache3 must retain 1 item within budget limit 1");
+    }
 }
