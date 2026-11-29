@@ -569,7 +569,9 @@ impl Connection {
 
     /// Accepts its guest's streams on `listener`, recording each in `streams`, and serves each on
     /// threads of its own: any connection from another process closed, until the connection's stop
-    /// shuts the listener down, or it fails.
+    /// shuts the listener down, or it fails permanently. Transient resource exhaustion
+    /// (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) backs off and retries (board 14983, matching
+    /// `server::serve_as`).
     fn accept_streams(
         self: Arc<Self>,
         listener: &OwnedFd,
@@ -577,6 +579,13 @@ impl Connection {
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) {
+        let stopped = || {
+            matches!(
+                *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
+                GuestStream::Stopped
+            )
+        };
+        let mut failing = false;
         loop {
             // Waited for here, not in the accept, which the VM process may make return at once
             // (`O_NONBLOCK`, the listener's file its too), which would spin; woken by a shutdown.
@@ -586,6 +595,15 @@ impl Connection {
             if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.raw_os_error() == Some(libc::ENOMEM) && !stopped() {
+                    if !failing {
+                        log::warn!("cladefsd: waiting for a guest's stream: {err}: trying again");
+                        failing = true;
+                    }
+                    self.tenant.daemon.stream_accept_retries.fetch_add(1, Ordering::Relaxed);
+                    std::thread::sleep(super::ACCEPT_AGAIN);
                     continue;
                 }
                 log::error!("cladefsd: waiting for a guest's stream: {err}");
@@ -599,16 +617,24 @@ impl Connection {
                     Some(libc::EINTR | libc::EAGAIN | libc::ECONNABORTED | libc::EPROTO) => {
                         continue;
                     }
-                    // Shut down by the connection's stop, or failing, as of no descriptors left:
-                    // shut down, its guest's next connections refused rather than waiting for an
-                    // accept that won't come.
+                    // Transient resource exhaustion: back off and retry while the connection is
+                    // still open so one fd-starved moment never kills a VM's disk for good
+                    // (board 14983).
+                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                        if !stopped() =>
+                    {
+                        if !failing {
+                            log::warn!("cladefsd: accepting a guest stream: {err}: trying again");
+                            failing = true;
+                        }
+                        self.tenant.daemon.stream_accept_retries.fetch_add(1, Ordering::Relaxed);
+                        std::thread::sleep(super::ACCEPT_AGAIN);
+                        continue;
+                    }
+                    // Shut down by the connection's stop, or a permanent listener error: shut down
+                    // so any guest reconnect fails immediately rather than hanging in the queue.
                     _ => {
-                        // As its connection's stop shuts it down, the end it should come to.
-                        let stopped = matches!(
-                            *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
-                            GuestStream::Stopped
-                        );
-                        match stopped {
+                        match stopped() {
                             true => log::info!("cladefsd: no more guest streams accepted: {err}"),
                             false => log::warn!("cladefsd: no more guest streams accepted: {err}"),
                         }
@@ -618,6 +644,7 @@ impl Connection {
                     }
                 }
             }
+            failing = false;
             // SAFETY: Just accepted, owned here.
             let socket = unsafe { OwnedFd::from_raw_fd(accepted) };
             let (theirs, ours) = (peer_pid(&socket), self.vm_pid());

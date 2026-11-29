@@ -157,6 +157,8 @@
 //! - `cladefsd_otel_spans_exported_total`, `cladefsd_otel_spans_dropped_total` and
 //!   `cladefsd_otel_spans_failed_total`: the spans exported over OTLP, dropped (the exporter's
 //!   queue full) and whose export failed (`super::otel::batch`).
+//! - `cladefsd_stream_accept_retries_total`: guest stream listener accepts backed off and retried
+//!   on transient resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
 
 use crate::Daemon;
 use crate::wire::*;
@@ -1093,6 +1095,13 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
     for (name, help, value) in spans {
         single(out, name, "counter", help, value);
     }
+    single(
+        out,
+        "cladefsd_stream_accept_retries_total",
+        "counter",
+        "Guest stream listener accepts backed off and retried on transient resource exhaustion.",
+        daemon.stream_accept_retries.load(Ordering::Relaxed),
+    );
 }
 
 /// cladefs: a gauge of each VM process, if it has it.

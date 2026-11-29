@@ -542,14 +542,11 @@ fn connect_at(socket: &std::os::fd::OwnedFd, path: &std::path::Path) -> std::io:
     }
 }
 
-/// A daemon out of descriptors for a moment, as a guest's stream connects (`accept4` failing
-/// `EMFILE`), accepts its guest's streams again once it has them: a guest connecting again then,
-/// as its driver does once its connection is lost, is served. Not, as the accepting thread shuts
-/// its listener down for good at any `accept4` error but a few, after which the guest's every
-/// connection is refused and its device fails every request (`EIO`), however soon descriptors free
-/// up; and the connection that came as they ran out waits, never accepted, never closed.
+/// Board 14983: a daemon out of descriptors for a moment, as a guest's stream connects (`accept4`
+/// failing `EMFILE`), backs off and retries instead of shutting the listener down: a guest
+/// connecting again once descriptors free is served, and stopping the connection still ends the
+/// accepting thread cleanly.
 #[test]
-#[ignore = "board 14983: an accept4 EMFILE shuts a VM's stream listener down for good"]
 fn streams_are_accepted_again_once_descriptors_free() {
     let rig = Rig::new();
     let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
@@ -571,7 +568,7 @@ fn streams_are_accepted_again_once_descriptors_free() {
     // SAFETY: Lowers this process's limit.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &out) }, 0);
     connect_at(&pending, &rig.listener).unwrap();
-    // The accepting thread woke and tried to accept it: it slept again, or ended.
+    // The accepting thread woke, hit EMFILE, and backed off.
     while voluntary_switches(&accepting).is_some_and(|now| now == slept) {
         std::thread::yield_now();
     }
@@ -580,6 +577,7 @@ fn streams_are_accepted_again_once_descriptors_free() {
     // Descriptors free again: the guest connecting again is served.
     connect_at(&again, &rig.listener).expect("a guest's stream connecting once descriptors free");
     let mut again = UnixStream::from(again);
+    again.write_all(&TOKEN).unwrap();
     assert_eq!(request(&mut again, &info, size_of::<Info>() + RESPONSE).1, 0);
     drop(pending);
     rig.finish();
