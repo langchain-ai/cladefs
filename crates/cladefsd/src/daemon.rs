@@ -126,6 +126,10 @@ pub struct Daemon {
     /// FUSE mount state: nothing, of a daemon that mounts no cells ([`crate::mount`]).
     #[allow(dead_code, reason = "nothing to read of a daemon that mounts no cells")]
     pub(super) mount: crate::mount::State,
+    /// Temporary `cladefs-versions/` directories whose removal failed (e.g. transient `EIO`) and
+    /// must be retried by the disk governor and never reused without re-checking the bucket head
+    /// (board 15050).
+    pub(super) pending_version_discards: Mutex<std::collections::BTreeSet<PathBuf>>,
     /// Number of times `kept_or_open` opened a version/kept cell store (TASK-549, board 2494).
     #[cfg(test)]
     pub(super) kept_opens: AtomicU64,
@@ -181,6 +185,7 @@ impl Daemon {
             process: process::State::new(),
             stats_written: AtomicU64::new(0),
             mount: crate::mount::State::default(),
+            pending_version_discards: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(test)]
             kept_opens: AtomicU64::new(0),
         });

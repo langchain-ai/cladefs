@@ -627,6 +627,16 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         }
     }
 
+    /// Attempts to hold the cell `key` names for the daemon without waiting; returns `None` if
+    /// another holder currently claims it.
+    pub fn try_hold(&self, key: &Path) -> Option<Hold<C, S, P>> {
+        match self.try_claim(key, &Claim::Daemon, Some(Instant::now())) {
+            Ok(Ok(Claimed::Held { .. })) => Some(self.held(key)),
+            Ok(Ok(Claimed::Writer(_))) => unreachable!("the daemon's claim got a writer"),
+            Ok(Err(_)) | Err(_) => None,
+        }
+    }
+
     /// Holds the cell `key` names, for `connection` to write it, as [`CellTable::hold_async`]
     /// does; with the cell kept open of it, if one was, which the connection closes before it
     /// opens the cell. `EBUSY` at once while others have the cell open.

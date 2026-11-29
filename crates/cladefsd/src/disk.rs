@@ -535,6 +535,7 @@ fn govern_disks(
     if let Some(cache) = &cache {
         cache.probe_unhealthy();
     }
+    crate::cells::drain_pending_version_discards(daemon);
 }
 
 /// cladefs: each host's disk's gauges on `daemon`, by name.

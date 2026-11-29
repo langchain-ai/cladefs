@@ -395,17 +395,78 @@ async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
 /// cladefs: removes `dir`, the directory of a cell at a version the daemon opened for forks, which
 /// its holder holds, nothing open there: one closed, or that failed to open. It holds nothing of
 /// its own, and leaving it would leave one directory on the host's disk per version ever asked
-/// for, until a restart (board 14767); the next fork of the version makes it anew.
+/// for, until a restart (board 14767); the next fork of the version makes it anew. If removal
+/// fails (e.g. transient `EIO`), records `dir` in `daemon.pending_version_discards` so the disk
+/// governor retries it and [`opened_version`] never reuses the stale directory without re-checking
+/// the bucket head (board 15050).
 async fn discard_version(daemon: &Daemon, dir: PathBuf) {
+    let key = cell_dir_key(&dir);
     let host = daemon.host.clone();
-    let removed = blocking(move || {
-        if let Err(err) = local_cell::remove_cell_dir_on(host.local(), &dir) {
-            log::warn!("cladefsd: removing {}, a cell at a version: {err:#}", dir.display());
+    let target = dir.clone();
+    let removed = blocking(move || match local_cell::remove_cell_dir_on(host.local(), &target) {
+        Ok(()) => Ok(true),
+        Err(err) => {
+            let gone = matches!(host_fs::exists(&target), Ok(false));
+            if !gone {
+                log::warn!("cladefsd: removing {}, a cell at a version: {err:#}", target.display());
+            }
+            Ok(gone)
         }
-        Ok(())
-    });
-    // Its own failure said in it; the runtime's, by `blocking`.
-    let _ = removed.await;
+    })
+    .await;
+    let mut pending =
+        daemon.pending_version_discards.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match removed {
+        Ok(true) => {
+            pending.remove(&key);
+        }
+        _ => {
+            pending.insert(key);
+        }
+    }
+}
+
+/// Retries removing temporary `cladefs-versions/` directories whose [`discard_version`] previously
+/// failed (board 15050), called periodically from the disk governor alongside part-cache probes.
+pub(crate) fn drain_pending_version_discards(daemon: &Daemon) {
+    let pending: Vec<PathBuf> = daemon
+        .pending_version_discards
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .cloned()
+        .collect();
+    if pending.is_empty() {
+        return;
+    }
+    for dir in pending {
+        let Some(hold) = daemon.table.try_hold(&dir) else { continue };
+        if hold.instance().is_some() || kept(daemon, hold.key()).is_some() {
+            continue;
+        }
+        let removed = host_fs::may_block(|| {
+            match local_cell::remove_cell_dir_on(daemon.host.local(), &dir) {
+                Ok(()) => true,
+                Err(err) => {
+                    let gone = matches!(host_fs::exists(&dir), Ok(false));
+                    if !gone {
+                        log::warn!(
+                            "cladefsd: retrying removal of {}, a cell at a version: {err:#}",
+                            dir.display()
+                        );
+                    }
+                    gone
+                }
+            }
+        });
+        if removed {
+            daemon
+                .pending_version_discards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&dir);
+        }
+    }
 }
 
 /// cladefs: closes every cell kept open for forks on `daemon`, as the daemon drains (TASK-141.4).
@@ -932,13 +993,38 @@ async fn opened_version(
 ) -> Result<PathBuf, Errno> {
     let capacity = capacity.max(OpenCell::BLOCK_SIZE as u64);
     let dir = version_dir(daemon, cell, version)?;
+    let key = cell_dir_key(&dir);
     // Fast path: if the version store is already kept open, its directory exists and is made
     // whole; return without taking a hold or closing it (TASK-549, board 2494).
-    if kept(daemon, &cell_dir_key(&dir)).is_some() {
+    if kept(daemon, &key).is_some() {
         return Ok(dir);
     }
     let held = hold_to_fork_within(daemon, &dir, VERSION_WAIT).await?;
-    if local_cell::upload::blocking(|| {
+    let pending_discard = daemon
+        .pending_version_discards
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains(&key);
+    if pending_discard {
+        // A prior discard failed (e.g. transient EIO, board 15050): remove the stale directory
+        // rather than reusing it and bypassing the bucket head / access check below.
+        let host = daemon.host.clone();
+        let target = dir.clone();
+        blocking(move || {
+            local_cell::remove_cell_dir_on(host.local(), &target).map_err(|err| {
+                errno_of(
+                    format_args!("removing stale version dir {}", target.display()),
+                    cladefs_core::Error::new(err),
+                )
+            })
+        })
+        .await?;
+        daemon
+            .pending_version_discards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&key);
+    } else if local_cell::upload::blocking(|| {
         Ok::<_, Errno>(exists(&dir)? && !unmade_on(&daemon.host, &dir)?)
     })? {
         return Ok(dir);
@@ -982,10 +1068,21 @@ async fn opened_version(
     }
     let kind = object.kind.ok_or(Errno::ENOENT)?;
     let made = dir.clone();
-    let host = daemon.host.clone();
+    let made_key = key;
+    let daemon_for_create = daemon.clone();
     blocking(move || {
         let _held = held;
-        removed_if_unmade_on(&host, &made)?;
+        let host = &daemon_for_create.host;
+        if let Err(errno) = removed_if_unmade_on(host, &made) {
+            if !matches!(host_fs::exists(&made), Ok(false)) {
+                daemon_for_create
+                    .pending_version_discards
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert(made_key);
+            }
+            return Err(errno);
+        }
         if let Some(root) = made.parent() {
             host_fs::create_dir_all(root).map_err(|_| Errno::EIO)?;
         }
@@ -995,19 +1092,39 @@ async fn opened_version(
         // What is public of the cell the version was made of, if made here, is inherited before
         // the version directory is marked made (board 5388), so a failed copy discards the
         // directory rather than leaving later restores/forks missing public markers.
-        OpenCell::create_at_version_with_on(
-            &host,
+        let created = OpenCell::create_at_version_with_on(
+            host,
             &made,
             (&url, kind),
             description,
             version,
-            || match cladefs_core::host_cell::version_made_of_on(&host, cell, version) {
+            || match cladefs_core::host_cell::version_made_of_on(host, cell, version) {
                 Some(of) => cladefs_core::cell_dir::inherit_public_on(host.local(), &of, &made)
                     .map_err(cladefs_core::Error::new),
                 None => Ok(()),
             },
-        )
-        .map_err(|err| errno_of(format_args!("opening version {version} of {cell} here"), err))
+        );
+        match created {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                // Clean up any partial version directory while holding `_held`; if cleanup also
+                // fails (e.g. EIO), record it for background retry (board 15050).
+                if let Err(rm_err) = local_cell::remove_cell_dir_on(host.local(), &made)
+                    && !matches!(host_fs::exists(&made), Ok(false))
+                {
+                    log::warn!(
+                        "cladefsd: cleaning up failed version dir {}: {rm_err:#}",
+                        made.display()
+                    );
+                    daemon_for_create
+                        .pending_version_discards
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(made_key);
+                }
+                Err(errno_of(format_args!("opening version {version} of {cell} here"), err))
+            }
+        }
     })
     .await?;
     Ok(dir)

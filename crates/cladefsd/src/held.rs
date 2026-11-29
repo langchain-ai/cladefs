@@ -39,6 +39,9 @@ pub struct Held {
     pub part_cache: Option<bucket_cell::cache::Holdings>,
     /// The cells' KEKs its KMS keeps, by cell and generation, in order: each its cell's head's.
     pub keks: Vec<(CellId, u32, Arc<Secret>)>,
+    /// Temporary `cladefs-versions/` directories whose discard failed (e.g. `EIO`) and is pending
+    /// background retry (board 15050).
+    pub pending_version_discards: BTreeSet<PathBuf>,
 }
 
 /// What a daemon holds of a cell open ([`Held::cells`]).
@@ -78,7 +81,12 @@ impl Daemon {
             cladefs_core::bucket::made_kms_on(&self.host).map_or_else(Vec::new, |kms| kms.keks());
         // In order, as a test reads them: the simulation's runs the same, whatever a map's hasher.
         keks.sort_by_key(|&(cell, generation, _)| (cell, generation));
-        Held { cells, failed, open, part_cache, keks }
+        let pending_version_discards = self
+            .pending_version_discards
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        Held { cells, failed, open, part_cache, keks, pending_version_discards }
     }
 
     /// What it holds of `open`, the cell at `path`: why not, if the cell failed.
