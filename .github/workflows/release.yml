@@ -4,8 +4,9 @@
 
 # Build and publish static musl Linux release binaries (cladefsd, firecracker with --features
 # cladefs + seccomp) and Firecracker guest kernels (x86_64 vmlinux, arm64 Image) for amd64 and
-# arm64, machined and its machined-vm helper for macOS on Apple silicon, along with SHA256SUMS. Triggered by pushing a cladefs-* tag or manually via
-# workflow_dispatch.
+# arm64, machined and its machined-vm helper for macOS on Apple silicon, and the bucket collector as
+# a library for a Cloudflare Worker to embed (cladefs-gc-collector.tar.gz), along with SHA256SUMS.
+# Triggered by pushing a cladefs-* tag or manually via workflow_dispatch.
 name: Release
 
 on:
@@ -172,10 +173,56 @@ jobs:
             release-out/machined-darwin-arm64
             release-out/machined-vm-darwin-arm64
 
+  # The collector as a library (workers/cladefs-gc/src/collector.ts, its R2 bridge and gc_wasm's
+  # wasm-bindgen output), which hotbed's controller embeds, pinning a release's by its SHA-256:
+  # the collector is then the build of cladefs the fleet runs, never behind the bucket layout its
+  # nodes write.
+  gc-collector:
+    name: gc collector (wasm32)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      # The workspace's manifest names vendor/firecracker's crates, which cargo reads to resolve.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+      - name: Rust, as rust-toolchain.toml pins it
+        run: rustup toolchain install
+      - name: wasm-bindgen, at Cargo.lock's version
+        id: wasm-bindgen
+        run: |
+          version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' Cargo.lock)
+          echo "tool=wasm-bindgen@$version" >> "$GITHUB_OUTPUT"
+      - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
+        with:
+          tool: ${{ steps.wasm-bindgen.outputs.tool }}
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: release-gc-collector-${{ hashFiles('Cargo.lock') }}
+          restore-keys: release-gc-collector-
+      - name: Build and pack the collector
+        run: |
+          set -euo pipefail
+          pkg=$(mktemp -d)
+          workers/cladefs-gc/scripts/wasm.sh "$pkg/wasm"
+          cp workers/cladefs-gc/src/collector.ts workers/cladefs-gc/src/r2-bridge.ts "$pkg/"
+          mkdir -p release-out
+          tar -czf release-out/cladefs-gc-collector.tar.gz --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$(git log -1 --format=%ct)" -C "$pkg" .
+          tar -tzvf release-out/cladefs-gc-collector.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-gc-collector
+          path: release-out/cladefs-gc-collector.tar.gz
+
   publish:
     name: publish GitHub release
-    needs: [binaries, guest-kernel, machined-macos]
-    if: ${{ !cancelled() && needs.binaries.result == 'success' && (inputs.binaries-only == true || (needs.guest-kernel.result == 'success' && needs.machined-macos.result == 'success')) }}
+    needs: [binaries, guest-kernel, machined-macos, gc-collector]
+    if: ${{ !cancelled() && needs.binaries.result == 'success' && needs.gc-collector.result == 'success' && (inputs.binaries-only == true || (needs.guest-kernel.result == 'success' && needs.machined-macos.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # Needs contents: write solely to create/update the GitHub Release and upload its assets.
@@ -201,6 +248,7 @@ jobs:
             cladefsd-linux-arm64
             firecracker-linux-amd64
             firecracker-linux-arm64
+            cladefs-gc-collector.tar.gz
           )
           if [[ ${BINARIES_ONLY:-false} != "true" ]]; then
             assets+=(vmlinux-linux-amd64 Image-linux-arm64 machined-darwin-arm64 machined-vm-darwin-arm64)

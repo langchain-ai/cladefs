@@ -1,5 +1,13 @@
 # cladefs-gc Cloudflare Worker (WASM)
 
+hotbed's controller runs this collector: it embeds `src/collector.ts` (the collector as a library:
+`sweep` for its cron trigger, `collectBatch` for its queue, `handle` for the HTTP API below) from a
+cladefs release's `cladefs-gc-collector.tar.gz`, pinned by SHA-256, so the collector is the build
+of cladefs the fleet runs and moves with it. A collector deployed apart from the fleet fell behind
+the bucket layout its nodes wrote and skipped every cell while it reported healthy (board 1109).
+This directory's own Worker (`src/index.ts`, the API behind a bearer token) is what CI tests the
+library through; it is not deployed.
+
 Runs `bucket_cell::collector::Collector` compiled to `wasm32-unknown-unknown` (`crates/gc_wasm`)
 inside Cloudflare Workers against a native `R2Bucket` binding, fanning out one cell per Cloudflare
 Queue message (`cladefs-gc-cells`) on a 6-hour cron trigger (`0 */6 * * *`).
@@ -33,7 +41,7 @@ Queue message (`cladefs-gc-cells`) on a 6-hour cron trigger (`0 */6 * * *`).
   - `GET /usage/:tenant/:cell` — read recorded usage for one cell
   - `GET /live/:tenant/:cell` — check whether a cell's head is live
 
-## Build, Test, and Deploy
+## Build and Test
 
 ```bash
 # 1. Build WASM via hotbed (from repo root or workers/cladefs-gc)
@@ -44,7 +52,11 @@ pnpm install
 pnpm run typecheck
 pnpm test -- --run
 pnpm run build
-
-# 3. Deploy to Cloudflare
-cf deploy
 ```
+
+## Release
+
+The release workflow (`.github/workflows/release.yml`, job `gc-collector`) builds the WASM
+(`scripts/wasm.sh`) and packs it with `src/collector.ts` and `src/r2-bridge.ts` into
+`cladefs-gc-collector.tar.gz`, in the release's `SHA256SUMS`. hotbed takes a release's with
+`cf-controller/scripts/update-cladefs-gc.sh TAG`.
