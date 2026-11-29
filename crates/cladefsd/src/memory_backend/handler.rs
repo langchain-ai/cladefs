@@ -198,7 +198,8 @@ struct Vm {
 
 impl Vm {
     /// Takes the VM process that connects to `listener`: its handshake, its userfaultfd, its
-    /// memory cell opened, its regions listed lazy, and it told it may start.
+    /// memory cell opened (a new one, empty, made its memory of zeros), its regions listed lazy,
+    /// and it told it may start.
     fn connect(
         listening: Listening,
         tenant: Arc<Tenant>,
@@ -248,8 +249,13 @@ impl Vm {
         )
         .map_err(|err| format!("its memory cell's image: {err:#}"))?;
         let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
-        let mut ram = regions.iter().filter(|r| r.pmem_id.is_none());
-        if let Some(past) = ram.find(|r| r.offset + r.size as u64 > image) {
+        let ram = || regions.iter().filter(|r| r.pmem_id.is_none());
+        let end = ram().map(|r| r.offset + r.size as u64).max().unwrap_or(0);
+        if image == 0 && end > 0 {
+            // A new memory cell, a booting VM's: made its memory, of zeros.
+            blocks.resize(end).map_err(|err| format!("its image made {end} bytes: {err:#}"))?;
+            blocks.flush().map_err(|err| format!("its image made {end} bytes: {err:#}"))?;
+        } else if let Some(past) = ram().find(|r| r.offset + r.size as u64 > image) {
             return Err(format!("{past:?} is past its image, of {image} bytes"));
         }
         let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
