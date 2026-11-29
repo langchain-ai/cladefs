@@ -1988,12 +1988,6 @@ mod tests {
     use object_store::memory::InMemory;
     use std::sync::Arc;
 
-    /// TASK-453: a map of extents made of another, `rebased`, holds no more of the heap past the
-    /// other's than its changes count (`Changes::within` it): of maps of 1,024, 32,768 and 300,000
-    /// entries, each its location's key a string of its own, as a checkpoint decodes them, changed
-    /// every 3rd to every 16,384th entry, by turns removed, placed anew and joined by a new one
-    /// after it; in one block of an eighth of them; and grown by as many new at its end.
-
     /// A segment's footer is decoded with nothing of what it names checked (`Footer::decode`,
     /// bincode alone), and replayed so (`State::apply_contents`): a footer freeing an extent of the
     /// last sequence panics the replay (`Spent::insert`'s "no extent is of the last sequence"), as
@@ -2030,6 +2024,11 @@ mod tests {
         );
     }
 
+    /// TASK-453: a map of extents made of another, `rebased`, holds no more of the heap past the
+    /// other's than its changes count (`Changes::within` it): of maps of 1,024, 32,768 and 300,000
+    /// entries, each its location's key a string of its own, as a checkpoint decodes them, changed
+    /// every 3rd to every 16,384th entry, by turns removed, placed anew and joined by a new one
+    /// after it; in one block of an eighth of them; and grown by as many new at its end.
     #[test]
     fn changes_bound_what_maps_made_of_others_copy() {
         let cell = test_cell(1);

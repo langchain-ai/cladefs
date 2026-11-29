@@ -1158,6 +1158,7 @@ struct Requests {
     stream_bytes: u64,
     /// cladefs: whether its guest's streams stopped, after which none of their requests is
     /// admitted, so that none reaches the cell once the connection drains (board 14663).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     streams_stopped: bool,
 }
 

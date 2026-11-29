@@ -2802,8 +2802,8 @@ mod tests {
         punch(&file, 3 * PART, PART).unwrap();
         let data = data(&file, 4 * PART).unwrap();
         match cfg!(target_os = "macos") {
-            true => assert_eq!(data, [0..3 * PART]),
-            false => assert_eq!(data, [PART..2 * PART]),
+            true => assert_eq!(data, std::slice::from_ref(&(0..3 * PART))),
+            false => assert_eq!(data, std::slice::from_ref(&(PART..2 * PART))),
         }
     }
 
