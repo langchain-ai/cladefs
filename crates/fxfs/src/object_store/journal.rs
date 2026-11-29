@@ -109,6 +109,11 @@ pub const RESERVED_SPACE: u64 = 1_048_576;
 /// initdb failed with ENOSPC). Nothing waits for the compaction: a transaction waiting for it may
 /// hold what it needs, as a guest's DAX store holds the extent device's gate a commit waits for.
 const METADATA_LOW_MARGIN: u64 = RESERVED_SPACE / 2;
+/// cladefs: remaining journal + free-budget headroom below which `check_journal_space` waits for
+/// compaction so borrowing transactions and `fsync` padding on a full host grant cannot advance
+/// the journal past `RESERVED_SPACE` (board 14982, hotbed review 253). Strictly less than
+/// `METADATA_LOW_MARGIN` so `should_compact` is always true whenever `check_journal_space` waits.
+const JOURNAL_LOW_HEADROOM: u64 = METADATA_LOW_MARGIN / 2;
 const MIN_COMPACTION_BYTES: u64 = RESERVED_SPACE / 8;
 
 // Whenever the journal is replayed (i.e. the system is unmounted and remounted), we reset the
@@ -1570,6 +1575,17 @@ impl Journal {
                 .context("flush failed when writing superblock")?;
         }
 
+        // cladefs: on a granted device, wait for replaced layers freed by this compaction to leave
+        // the host before writing the new super-block extent so host usage stays within `granted`
+        // (board 14982, hotbed review 253).
+        if self.objects.root_parent_store().filesystem().device().grants() {
+            self.objects
+                .allocator()
+                .freed()
+                .await
+                .context("freeing dead extents before writing superblock")?;
+        }
+
         new_super_block_header = self.inner.lock().super_block_header.clone();
 
         new_super_block_header.generation = new_super_block_header.generation.wrapping_add(1);
@@ -1787,13 +1803,25 @@ impl Journal {
         self.inner.lock().super_block_header.clone()
     }
 
+    /// cladefs: remaining room for upcoming journal blocks inside the current budget — both the
+    /// unused portion of `ObjectManager`'s `reserved_space` and any unreserved free budget — so
+    /// borrowing transactions and `fsync`s compact before exceeding a full host grant (board
+    /// 14982, hotbed review 253).
+    fn journal_headroom(&self) -> u64 {
+        self.objects
+            .journal_room(self.journal_bytes())
+            .saturating_add(self.objects.allocator().free_budget())
+    }
+
     /// Waits for there to be sufficient space in the journal.
     pub async fn check_journal_space(&self) -> Result<(), Error> {
         // cladefs: when it began waiting, if it did (`stats`).
         let mut waited: Option<std::time::Instant> = None;
+        let mut tried_grant = false;
         let result = loop {
+            let mut grow_grant = false;
             let listener = {
-                let inner = self.inner.lock();
+                let mut inner = self.inner.lock();
                 if inner.terminate {
                     // If the flush error is set, this will never make progress, since we can't
                     // extend the journal any more.
@@ -1804,19 +1832,38 @@ impl Journal {
                         .unwrap_or_else(|| "Journal closed".to_string());
                     break Err(anyhow!(FxfsError::JournalFlushError).context(context));
                 }
-                if self.objects.last_end_offset()
-                    - inner.super_block_header.journal_checkpoint.file_offset
-                    < inner.reclaim_size
-                {
+                let journal_bytes = self.objects.last_end_offset()
+                    - inner.super_block_header.journal_checkpoint.file_offset;
+                let low_headroom = !inner.compactions_paused
+                    && journal_bytes >= MIN_COMPACTION_BYTES
+                    && self.journal_headroom() <= JOURNAL_LOW_HEADROOM;
+                if journal_bytes < inner.reclaim_size && !low_headroom {
                     break Ok(());
                 }
-                if inner.disable_compactions {
-                    break Err(
-                        anyhow!(FxfsError::JournalFlushError).context("Compactions disabled")
-                    );
+                if low_headroom && journal_bytes < inner.reclaim_size && !tried_grant {
+                    grow_grant = true;
+                    None
+                } else {
+                    if inner.disable_compactions {
+                        break Err(
+                            anyhow!(FxfsError::JournalFlushError).context("Compactions disabled")
+                        );
+                    }
+                    if low_headroom
+                        && !inner.compaction_running
+                        && let Some(waker) = inner.flush_waker.take()
+                    {
+                        waker.wake();
+                    }
+                    Some(self.reclaim_event.listen())
                 }
-                self.reclaim_event.listen()
             };
+            if grow_grant {
+                tried_grant = true;
+                self.objects.allocator().make_room(METADATA_LOW_MARGIN).await?;
+                continue;
+            }
+            let listener = listener.unwrap();
             waited.get_or_insert_with(std::time::Instant::now);
             self.hooks.on_waiting_for_journal_space();
             debug_assert_not_too_long!(listener);
@@ -2220,8 +2267,9 @@ impl Journal {
             || self.handle.get().is_some_and(|h| h.span_count() >= COMPACT_SPAN_THRESHOLD)
             || flush_charges > half_reclaimed.max(RESERVED_SPACE)
             || (journal_bytes >= MIN_COMPACTION_BYTES
-                && self.objects.metadata_reservation().amount()
-                    <= self.objects.max_store_reservation() + flush_charges + METADATA_LOW_MARGIN)
+                && (self.objects.metadata_reservation().amount()
+                    <= self.objects.max_store_reservation() + flush_charges + METADATA_LOW_MARGIN
+                    || self.journal_headroom() <= METADATA_LOW_MARGIN))
     }
 
     fn should_force_major_compaction(&self) -> ForceMajor {

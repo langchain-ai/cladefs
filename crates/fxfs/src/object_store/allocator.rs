@@ -662,6 +662,10 @@ pub struct Allocator {
     /// cladefs: held while the host is asked for a grant: one ask at a time, so that one asked
     /// later, for less, never arrives after one asked for more ([`Allocator::make_room`]).
     granting: futures::lock::Mutex<()>,
+    /// cladefs: incremented under `self.inner` whenever [`Allocator::set_cell`] resets the cell
+    /// and grant, so an in-flight `make_room` from before a freeze/restore can never overwrite the
+    /// reset grant (board 14982, hotbed review 253).
+    grant_epoch: AtomicU64,
     /// The cell whose extents the allocator mints. cladefs: it changes as the filesystem thaws in
     /// a VM restored from a snapshot, whose store is a fork of its own ([`Allocator::set_cell`]).
     cell: AtomicU64,
@@ -941,6 +945,7 @@ impl Allocator {
             device_size: AtomicU64::new(device_size),
             granted: AtomicU64::new(if filesystem.device().grants() { 0 } else { u64::MAX }),
             granting: futures::lock::Mutex::new(()),
+            grant_epoch: AtomicU64::new(0),
             cell: AtomicU64::new(filesystem.device().cell()),
             object_id,
             max_extent_size_bytes,
@@ -1388,20 +1393,45 @@ impl Allocator {
             len = r.amount();
             Left(r)
         } else {
-            // cladefs: room in the device's host's grant for an unreserved allocation, asked for
-            // here, where it may wait (board 14982).
-            self.make_room(len).await?;
-            let system_bytes = self.system_bytes();
-            let mut inner = self.inner.lock();
-            assert!(inner.opened);
-            // Do not exceed the device size.
-            let device_used = inner.used_bytes() + system_bytes;
-            // We must take care not to use up space that might be reserved.
-            let limit = self.budget().saturating_sub(device_used);
-            len = self.block_size.align_down(std::cmp::min(len, limit));
-            let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
-            owner_entry.reserved_bytes += len;
-            Right(ReservationImpl::<_, Self>::new(&**self, Some(owner_object_id), len))
+            // cladefs: reserve atomically against the host grant so concurrent writers or
+            // `give_back` cannot consume newly granted room between `make_room` and reservation;
+            // if the full `len` cannot be granted, fall back to a partial block-aligned extent
+            // (board 14982, hotbed review 253).
+            let try_reserve = |min_len: u64| {
+                let system_bytes = self.system_bytes();
+                let mut inner = self.inner.lock();
+                assert!(inner.opened);
+                let device_used = inner.used_bytes() + system_bytes;
+                let limit = self.budget().saturating_sub(device_used);
+                let got = self.block_size.align_down(std::cmp::min(len, limit));
+                if got < min_len {
+                    return None;
+                }
+                let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
+                owner_entry.reserved_bytes += got;
+                Some((
+                    got,
+                    Right(ReservationImpl::<_, Self>::new(&**self, Some(owner_object_id), got)),
+                ))
+            };
+            let reserved = match self.with_grant(len, || try_reserve(len)).await? {
+                Some(got) => Some(got),
+                None if len > self.block_size.get() => {
+                    self.with_grant(self.block_size.get(), || try_reserve(self.block_size.get()))
+                        .await?
+                }
+                None => None,
+            };
+            match reserved {
+                Some((got, r)) => {
+                    len = got;
+                    r
+                }
+                None => {
+                    len = 0;
+                    Right(ReservationImpl::<_, Self>::new(&**self, Some(owner_object_id), 0))
+                }
+            }
         };
 
         if len == 0 {
@@ -1434,59 +1464,69 @@ impl Allocator {
         // when journal locks are held, and sync takes those same locks. Sync holds its own lock to
         // guard against multiple syncs occurring at the same time, and we can supply a precondition
         // that is evaluated under that lock to ensure we don't sync twice if we don't need to.
-        let mut syncs = 0;
-        while self.needs_sync(len) {
-            // Cap number of sync attempts before giving up on finding free space.
-            ensure!(
-                syncs < 10,
-                anyhow!(FxfsError::NoSpace).context("Sync failed to yield sufficient free space.")
-            );
-            syncs += 1;
-            // cladefs: box rare `sync` in a non-inlined frame so `allocate_in` stays small on
-            // 16 KiB guest kernel stacks (TASK-26.9).
-            let fs = self.filesystem.upgrade().unwrap();
-            crate::boxed_pin(|| {
-                fs.sync(SyncOptions {
-                    flush_device: true,
-                    precondition: Some(Box::new(|| self.needs_sync(len))),
-                    // cladefs: the journal's own transaction's, as a commit makes room (TASK-233).
-                    holding_commits: transaction.holding_commits,
-                    ..Default::default()
-                })
-            })
-            .await?;
-        }
-
-        let reservation_owner = reservation.either(
-            // Left means we got an outside reservation.
-            |l| {
-                l.forget_some(len);
-                l.owner_object_id()
-            },
-            |r| {
-                r.forget_some(len);
-                r.owner_object_id()
-            },
-        );
-
+        // cladefs: check `needs_sync` and mint/account `uncommitted_allocated_bytes` under the
+        // same `self.inner` lock so concurrent allocations with dead extents cannot both pass
+        // `needs_sync` and push host usage past `budget()` (board 14982, hotbed review 253).
+        let reservation_owner =
+            reservation.as_ref().either(|l| l.owner_object_id(), |r| r.owner_object_id());
         let device = self.filesystem.upgrade().unwrap().device();
-        let result = {
-            let mut inner = self.inner.lock();
-            let result = if shared {
-                let (range, records) =
-                    inner.extents.stage(self.cell(), owner_object_id, len, &*device);
-                self.record(records);
-                range
-            } else {
-                ExtentRange::new(inner.extents.mint(self.cell(), &*device), 0..len)
+        let mut syncs = 0;
+        let result = loop {
+            let sync_needed = {
+                let system_bytes =
+                    self.filesystem.upgrade().map_or(0, |fs| fs.journal().sync_headroom_bytes());
+                let mut inner = self.inner.lock();
+                if inner.extents.dead_bytes() > 0
+                    && inner.unavailable_bytes().saturating_add(system_bytes).saturating_add(len)
+                        > self.budget()
+                {
+                    true
+                } else {
+                    let result = if shared {
+                        let (range, records) =
+                            inner.extents.stage(self.cell(), owner_object_id, len, &*device);
+                        self.record(records);
+                        range
+                    } else {
+                        ExtentRange::new(inner.extents.mint(self.cell(), &*device), 0..len)
+                    };
+                    let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
+                    owner_entry.uncommitted_allocated_bytes += len;
+                    // If the reservation has an owner, ensure they are the same.
+                    assert_eq!(owner_object_id, reservation_owner.unwrap_or(owner_object_id));
+                    inner.remove_reservation(reservation_owner, len);
+                    break result;
+                }
             };
-            let owner_entry = inner.owner_bytes.entry(owner_object_id).or_default();
-            owner_entry.uncommitted_allocated_bytes += len;
-            // If the reservation has an owner, ensure they are the same.
-            assert_eq!(owner_object_id, reservation_owner.unwrap_or(owner_object_id));
-            inner.remove_reservation(reservation_owner, len);
-            result
+            if sync_needed {
+                // Cap number of sync attempts before giving up on finding free space.
+                ensure!(
+                    syncs < 10,
+                    anyhow!(FxfsError::NoSpace)
+                        .context("Sync failed to yield sufficient free space.")
+                );
+                syncs += 1;
+                // cladefs: box rare `sync` in a non-inlined frame so `allocate_in` stays small on
+                // 16 KiB guest kernel stacks (TASK-26.9).
+                let fs = self.filesystem.upgrade().unwrap();
+                crate::boxed_pin(|| {
+                    fs.sync(SyncOptions {
+                        flush_device: true,
+                        precondition: Some(Box::new(|| self.needs_sync(len))),
+                        // cladefs: the journal's own transaction's, as a commit makes room (TASK-233).
+                        holding_commits: transaction.holding_commits,
+                        ..Default::default()
+                    })
+                })
+                .await?;
+            }
         };
+
+        reservation.either(
+            // Left means we got an outside reservation.
+            |l| l.forget_some(len),
+            |r| r.forget_some(len),
+        );
 
         debug!(device_range:? = result; "allocate");
         let mutation =
@@ -1834,10 +1874,68 @@ impl Allocator {
         self.device_size().min(self.granted.load(Ordering::Acquire))
     }
 
+    /// cladefs: unreserved free bytes currently available inside [`Self::budget`] (board 14982,
+    /// hotbed review 253).
+    pub(crate) fn free_budget(&self) -> u64 {
+        let system_bytes = self.system_bytes();
+        self.budget().saturating_sub(self.inner.lock().used_bytes().saturating_add(system_bytes))
+    }
+
     /// cladefs: what the device's host granted it to hold, `u64::MAX` of one that grants nothing
     /// (board 14982).
     pub fn granted(&self) -> u64 {
         self.granted.load(Ordering::Acquire)
+    }
+
+    /// cladefs: core grant-growth step with `self.granting` already held. Returns `Ok(true)` if
+    /// `self.granted` strictly increased, `Ok(false)` if already sufficient, if the host refused
+    /// `NoRoom`, or if a concurrent [`Self::set_cell`] changed `grant_epoch`.
+    async fn make_room_locked(
+        &self,
+        device: &dyn storage_device::Device,
+        amount: u64,
+    ) -> Result<bool, Error> {
+        let system_bytes = self.system_bytes();
+        let (epoch, target, asks) = {
+            let inner = self.inner.lock();
+            let epoch = self.grant_epoch.load(Ordering::Acquire);
+            let needed = inner
+                .used_bytes()
+                .saturating_add(system_bytes)
+                .saturating_add(amount)
+                .max(inner.unavailable_bytes().saturating_add(system_bytes));
+            let size = self.device_size();
+            let target = needed.min(size);
+            if target <= self.granted() {
+                return Ok(false);
+            }
+            let chunk = GRANT_CHUNK.max(target / 8);
+            let roomy = target.saturating_add(chunk).min(size);
+            let asks =
+                if roomy > target { [Some(roomy), Some(target)] } else { [Some(target), None] };
+            (epoch, target, asks)
+        };
+        let _ = target;
+        for ask in asks.into_iter().flatten() {
+            match device.grant(ask).await {
+                Ok(()) => {
+                    let _inner = self.inner.lock();
+                    if self.grant_epoch.load(Ordering::Acquire) != epoch {
+                        return Ok(false);
+                    }
+                    let next = ask.min(self.device_size());
+                    let prev = self.granted();
+                    if next > prev {
+                        self.granted.store(next, Ordering::Release);
+                        return Ok(true);
+                    }
+                    return Ok(false);
+                }
+                Err(error) if error.is::<storage_device::NoRoom>() => continue,
+                Err(error) => return Err(error.context("asking the host for a grant")),
+            }
+        }
+        Ok(false)
     }
 
     /// cladefs: has the device's host grant room for `amount` bytes more reserved, asking it for
@@ -1855,34 +1953,76 @@ impl Allocator {
             return Ok(());
         }
         let _granting = self.granting.lock().await;
+        let _ = self.make_room_locked(&*device, amount).await?;
+        Ok(())
+    }
+
+    /// cladefs: like [`Self::make_room`], but fails with [`FxfsError::NoSpace`] if the host
+    /// refuses to grant enough room for the allocator's current usage plus `amount` (capped at
+    /// `device_size`), rather than leaving `granted` short (board 14982, hotbed review 253).
+    pub async fn ensure_room(&self, amount: u64) -> Result<(), Error> {
+        let Some(filesystem) = self.filesystem.upgrade() else { return Ok(()) };
+        let device = filesystem.device();
+        if !device.grants() {
+            return Ok(());
+        }
+        let _granting = self.granting.lock().await;
+        let _ = self.make_room_locked(&*device, amount).await?;
         let system_bytes = self.system_bytes();
-        let needed = {
+        let (target, granted) = {
             let inner = self.inner.lock();
-            inner
+            let needed = inner
                 .used_bytes()
                 .saturating_add(system_bytes)
                 .saturating_add(amount)
-                .max(inner.unavailable_bytes().saturating_add(system_bytes))
+                .max(inner.unavailable_bytes().saturating_add(system_bytes));
+            (needed.min(self.device_size()), self.granted())
         };
-        let size = self.device_size();
-        let target = needed.min(size);
-        if target <= self.granted() {
-            return Ok(());
+        ensure!(
+            granted >= target,
+            anyhow!(FxfsError::NoSpace)
+                .context(format!("host refused grant for {target} bytes (granted {granted})"))
+        );
+        Ok(())
+    }
+
+    /// cladefs: runs `try_reserve` against the current grant; if it finds no room on a granted
+    /// device, acquires `self.granting` (blocking concurrent `give_back` and serializing grant
+    /// growth), retries, asks the host for `amount` more, and retries while still holding
+    /// `self.granting` so concurrent writers or `give_back` cannot race newly granted room away
+    /// (board 14982, hotbed review 253).
+    pub async fn with_grant<T>(
+        &self,
+        amount: u64,
+        mut try_reserve: impl FnMut() -> Option<T>,
+    ) -> Result<Option<T>, Error> {
+        if let Some(got) = try_reserve() {
+            return Ok(Some(got));
         }
-        let chunk = GRANT_CHUNK.max(target / 8);
-        let roomy = target.saturating_add(chunk).min(size);
-        let asks = if roomy > target { [Some(roomy), Some(target)] } else { [Some(target), None] };
-        for ask in asks.into_iter().flatten() {
-            match device.grant(ask).await {
-                Ok(()) => {
-                    self.granted.store(ask, Ordering::Release);
-                    return Ok(());
-                }
-                Err(error) if error.is::<storage_device::NoRoom>() => continue,
-                Err(error) => return Err(error.context("asking the host for a grant")),
+        let Some(filesystem) = self.filesystem.upgrade() else { return Ok(None) };
+        let device = filesystem.device();
+        if !device.grants() {
+            return Ok(None);
+        }
+        let _granting = self.granting.lock().await;
+        loop {
+            if let Some(got) = try_reserve() {
+                return Ok(Some(got));
+            }
+            if !self.make_room_locked(&*device, amount).await? {
+                return Ok(try_reserve());
             }
         }
-        Ok(())
+    }
+
+    /// cladefs: reserves `amount` bytes, growing the host grant atomically under `self.granting`
+    /// if needed (board 14982, hotbed review 253).
+    pub async fn reserve_with_grant(
+        self: Arc<Self>,
+        owner_object_id: Option<u64>,
+        amount: u64,
+    ) -> Result<Option<Reservation>, Error> {
+        self.with_grant(amount, || self.clone().reserve(owner_object_id, amount)).await
     }
 
     /// cladefs: lowers the host's grant once free space within it has grown past two chunks
@@ -1928,9 +2068,11 @@ impl Allocator {
     /// cladefs: the allocator mints extents of `cell` from now on: the device's, as the filesystem
     /// thaws in a VM restored from a snapshot, whose store is a fork of its own, and nothing is
     /// open. Extents staged before, sealed, are not staged in again. A restored cell holds no grant
-    /// until asked again (board 14982).
+    /// until asked again (board 14982, hotbed review 253).
     pub fn set_cell(&self, cell: u64) {
+        let _inner = self.inner.lock();
         self.cell.store(cell, Ordering::Release);
+        self.grant_epoch.fetch_add(1, Ordering::AcqRel);
         if self.filesystem.upgrade().is_some_and(|fs| fs.device().grants()) {
             self.granted.store(0, Ordering::Release);
         }
@@ -1951,6 +2093,12 @@ impl Allocator {
                 .context(format!("the allocator holds {held} bytes, more than {size}"))
         );
         self.device_size.store(size, Ordering::Release);
+        // cladefs: clamp any active grant ceiling to the shrunk device size (board 14982, hotbed
+        // review 253). Every writer to `self.granted` holds `self.inner`.
+        let granted = self.granted();
+        if granted != u64::MAX && granted > size {
+            self.granted.store(size, Ordering::Release);
+        }
         Ok(())
     }
 

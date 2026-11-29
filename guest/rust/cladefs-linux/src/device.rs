@@ -217,6 +217,10 @@ pub struct ExtentDevice {
     gate: Arc<Gate>,
     /// cladefs: the guest's cell, which thawing may change (`Freezer`).
     cell: Arc<AtomicU64>,
+    /// cladefs: incremented on every `FrozenDevice::unfreeze` while `gate` is still closed, so a
+    /// pre-freeze `grant` blocked on `gate` sees it went stale across freeze/thaw (board 14982,
+    /// hotbed review 253).
+    freeze_epoch: Arc<AtomicU64>,
     /// cladefs: whether its filesystem writes nothing, mounted read-only (-o ro):
     /// then it commits nothing either, as it flushes or closes (`writing_nothing`).
     writes_nothing: bool,
@@ -499,6 +503,7 @@ impl ExtentDevice {
             uploading: Arc::default(),
             gate: Arc::default(),
             cell: Arc::new(AtomicU64::new(info.cell)),
+            freeze_epoch: Arc::default(),
             writes_nothing: false,
         };
         // Synchronize the host's frozen state to unfrozen on open: if a previous unmount's final
@@ -541,6 +546,7 @@ impl ExtentDevice {
             writes_nothing: self.writes_nothing,
             gate: self.gate.clone(),
             cell: self.cell.clone(),
+            freeze_epoch: self.freeze_epoch.clone(),
         }
     }
 
@@ -800,6 +806,7 @@ pub struct Freezer {
     writes_nothing: bool,
     gate: Arc<Gate>,
     cell: Arc<AtomicU64>,
+    freeze_epoch: Arc<AtomicU64>,
 }
 
 // SAFETY: The device's requests work from any thread.
@@ -821,6 +828,7 @@ pub struct FrozenDevice {
     freeze: bool,
     gate: Option<Arc<Gate>>,
     cell: Arc<AtomicU64>,
+    freeze_epoch: Arc<AtomicU64>,
 }
 
 impl Freezer {
@@ -836,6 +844,7 @@ impl Freezer {
             freeze: self.freeze,
             gate: Some(self.gate.clone()),
             cell: self.cell.clone(),
+            freeze_epoch: self.freeze_epoch.clone(),
         };
         let device = self.sealer.device;
         if !self.writes_nothing {
@@ -874,6 +883,7 @@ impl FrozenDevice {
         }
         let cell = self.cell.load(Ordering::Acquire);
         on_cell(cell);
+        self.freeze_epoch.fetch_add(1, Ordering::AcqRel);
         if let Some(gate) = self.gate.take() {
             gate.open();
         }
@@ -1172,9 +1182,19 @@ impl Device for ExtentDevice {
         self.info.flags & DEVICE_GRANT != 0
     }
 
-    /// cladefs: `RESERVE`, the grant asked for, whole: its `ENOSPC` the host's having no room for
-    /// it, the grant as it was (board 14982).
+    /// cladefs: `RESERVE`, the grant asked for, whole: passes the freeze gate so no `RESERVE` is
+    /// sent while frozen, and rejects stale calls that waited across a freeze/thaw cycle (board
+    /// 14982, hotbed review 253). Its `ENOSPC` is the host's having no room for it, the grant as
+    /// it was.
     async fn grant(&self, ceiling: u64) -> Result<(), Error> {
+        if self.writes_nothing {
+            return Ok(());
+        }
+        let epoch = self.freeze_epoch.load(Ordering::Acquire);
+        let _passage = self.gate.pass().await;
+        if self.freeze_epoch.load(Ordering::Acquire) != epoch {
+            return Err(storage_device::NoRoom(ceiling).into());
+        }
         let reserve = op(T_RESERVE, 0, None, ceiling, std::ptr::null_mut(), 0);
         match call(self.device, reserve, None).await {
             Err(error) if error.downcast_ref::<FxfsError>() == Some(&FxfsError::NoSpace) => {

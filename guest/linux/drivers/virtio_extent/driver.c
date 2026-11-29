@@ -168,6 +168,13 @@ struct vext_stream {
 	 * connection, the one they were sent on lost.
 	 */
 	atomic64_t sent, replies, resent;
+	/*
+	 * cladefs: the last grant ceiling accepted by the host on this stream, replayed before
+	 * resending in-flight requests on reconnect (live migration / reopen_cell), and cleared on
+	 * T_FREEZE so a restored fork re-establishes its own grant on thaw (board 14982, hotbed
+	 * review 253).
+	 */
+	atomic64_t last_grant;
 };
 
 struct virtio_extent {
@@ -609,6 +616,8 @@ static void vext_stream_complete(struct virtio_extent *vext, struct vext_request
 	atomic64_add(took, &vext->request_ns[req->type]);
 	recent = &vext->recent_ns[req->type];
 	WRITE_ONCE(*recent, READ_ONCE(*recent) - (READ_ONCE(*recent) >> 3) + (took >> 3));
+	if (req->type == VIRTIO_EXTENT_T_RESERVE && !status)
+		atomic64_set(&vext->stream.last_grant, le64_to_cpu(req->args.reserve.grant));
 	req->status = status;
 	vext_busy_end(vext);
 	req->done(req);
@@ -863,6 +872,75 @@ static int vext_stream_receiver(void *data)
 }
 
 /*
+ * cladefs: replays the last accepted grant onto a newly connected stream socket before the
+ * receiver starts and before any in-flight request is resent, so a live migration or host daemon
+ * `reopen_cell` restores the host grant without a guest freeze/thaw (board 14982, hotbed review
+ * 253). Returns 0 on success or host status rejection (logged), or a socket -errno so reconnect
+ * retries.
+ */
+static int vext_stream_regrant(struct virtio_extent *vext, struct socket *sock)
+{
+	struct vext_stream *stream = &vext->stream;
+	struct {
+		struct virtio_extent_stream_req stream_hdr;
+		struct virtio_extent_req hdr;
+		struct virtio_extent_reserve args;
+	} __packed req;
+	struct {
+		struct virtio_extent_stream_reply reply;
+		struct virtio_extent_resp resp;
+	} __packed ans;
+	struct kvec send_vec = { &req, sizeof(req) };
+	struct kvec recv_vec = { &ans.reply, sizeof(ans.reply) };
+	u64 grant;
+	u32 written, status;
+	int err;
+
+	if (!virtio_extent_grant(vext))
+		return 0;
+	grant = atomic64_read(&stream->last_grant);
+	if (!grant)
+		return 0;
+
+	req.stream_hdr = (struct virtio_extent_stream_req) {
+		.tag = cpu_to_le64(U64_MAX),
+		.readable = cpu_to_le32(sizeof(req.hdr) + sizeof(req.args)),
+		.writable = cpu_to_le32(sizeof(ans.resp)),
+	};
+	req.hdr = (struct virtio_extent_req) {
+		.type = cpu_to_le32(VIRTIO_EXTENT_T_RESERVE),
+		.flags = 0,
+		.unique = cpu_to_le64(atomic64_inc_return(&vext->unique)),
+	};
+	req.args = (struct virtio_extent_reserve) {
+		.grant = cpu_to_le64(grant),
+	};
+	err = vext_stream_io(sock, &send_vec, 1, sizeof(req), true);
+	if (err)
+		return err;
+	err = vext_stream_io(sock, &recv_vec, 1, sizeof(ans.reply), false);
+	if (err)
+		return err;
+	written = le32_to_cpu(ans.reply.written);
+	if (le64_to_cpu(ans.reply.tag) != U64_MAX || (written && written != sizeof(ans.resp)))
+		return -EPROTO;
+	if (!written) {
+		dev_warn(&vext->vdev->dev, "replaying grant of %llu bytes returned empty reply\n",
+			 grant);
+		return 0;
+	}
+	recv_vec = (struct kvec) { &ans.resp, sizeof(ans.resp) };
+	err = vext_stream_io(sock, &recv_vec, 1, sizeof(ans.resp), false);
+	if (err)
+		return err;
+	status = le32_to_cpu(ans.resp.status);
+	if (status)
+		dev_warn(&vext->vdev->dev, "replaying grant of %llu bytes failed (status %u)\n",
+			 grant, status);
+	return 0;
+}
+
+/*
  * cladefs: connects the stream to the host's port `stream_port`, its socket's buffers
  * VEXT_STREAM_BUFFER, sends the device's `stream_token` first, and starts its receiver: 0, or a
  * -errno, when the next request tries again. Both read from the device again, as a restore of its
@@ -908,6 +986,8 @@ static int vext_stream_connect(struct virtio_extent *vext)
 	if (!err)
 		err = vext_stream_io(sock, &vec, 1, sizeof(token), true);
 	memzero_explicit(token, sizeof(token));
+	if (!err)
+		err = vext_stream_regrant(vext, sock);
 	if (err)
 		goto release;
 	mutex_lock(&stream->sock_lock);
@@ -1295,6 +1375,7 @@ static int vext_stream_start(struct virtio_extent *vext)
 	init_waitqueue_head(&stream->wake);
 	init_waitqueue_head(&stream->sent_wait);
 	stream->sending = U64_MAX;
+	atomic64_set(&stream->last_grant, 0);
 	xa_init_flags(&stream->in_flight, XA_FLAGS_ALLOC);
 	if (!virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STREAM))
 		return 0;
@@ -1475,6 +1556,8 @@ static unsigned int vext_reap(struct virtio_extent *vext, struct vext_queue *que
 		recent = &vext->recent_ns[req->type];
 		WRITE_ONCE(*recent, READ_ONCE(*recent) - (READ_ONCE(*recent) >> 3) + (took >> 3));
 		req->status = -(int)le32_to_cpu(req->resp.status);
+		if (req->type == VIRTIO_EXTENT_T_FREEZE && !req->status)
+			atomic64_set(&vext->stream.last_grant, 0);
 		if (req->cpu != raw_smp_processor_id())
 			atomic64_inc(&queue->cross);
 		vext_busy_end(vext);

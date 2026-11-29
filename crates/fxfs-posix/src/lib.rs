@@ -998,6 +998,13 @@ impl<P: Platform> Fxfs<P> {
         self.dirty.make_room(bytes).await
     }
 
+    /// cladefs: reserves room for `bytes` more of the file `ino`'s data, growing the host grant
+    /// atomically if needed so concurrent writers cannot race the grant away (board 14982, hotbed
+    /// review 253).
+    pub async fn reserve_dirty_with_grant(&self, ino: u64, bytes: u64) -> Result<(), Error> {
+        self.dirty.reserve_with_grant(ino, bytes).await
+    }
+
     /// cladefs: reserves room for `bytes` more of the file `ino`'s data, whole pages, which the page
     /// cache dirties: NoSpace if the filesystem hasn't it (TASK-80).
     pub fn reserve_dirty(&self, ino: u64, bytes: u64) -> Result<(), Error> {

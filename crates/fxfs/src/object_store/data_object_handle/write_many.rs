@@ -280,21 +280,28 @@ impl<S: HandleOwner> DataObjectHandle<S> {
         let (allocator, owner) = (store.allocator(), Some(store.store_object_id()));
         let short =
             (data + transaction::TRANSACTION_METADATA_MAX_AMOUNT).saturating_sub(reserved.amount());
-        if short > 0 {
-            // cladefs: room in the device's host's grant before topping up (board 14982).
-            allocator.make_room(short).await?;
-        }
-        let holds = short == 0
-            || allocator
-                .clone()
-                .reserve(owner, short)
-                .map(|more| more.move_to(reserved, short))
-                .is_some();
+        // cladefs: top up atomically against the host grant so concurrent writers or `give_back`
+        // cannot consume newly granted room before the reservation succeeds (board 14982, hotbed
+        // review 253).
+        let holds = if short == 0 {
+            true
+        } else if let Some(more) = allocator.clone().reserve_with_grant(owner, short).await? {
+            more.move_to(reserved, short);
+            true
+        } else {
+            false
+        };
         if !holds {
             let short = data.saturating_sub(reserved.amount());
-            let more = allocator.reserve_with(owner, |limit| short.min(limit));
-            let got = more.amount();
-            more.move_to(reserved, got);
+            if short > 0 {
+                if let Some(more) = allocator.clone().reserve_with_grant(owner, short).await? {
+                    more.move_to(reserved, short);
+                } else {
+                    let more = allocator.reserve_with(owner, |limit| short.min(limit));
+                    let got = more.amount();
+                    more.move_to(reserved, got);
+                }
+            }
         }
         Ok(Options {
             borrow_metadata_space: !holds,

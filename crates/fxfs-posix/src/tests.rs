@@ -1548,3 +1548,155 @@ async fn failed_give_back_retries_and_does_not_leak_host_grant() {
     );
     fs.stop_delayed().await.unwrap();
 }
+
+/// cladefs hotbed review 253 (findings 1367, 1369, 1371, 1372):
+/// - Concurrent writers crossing a 64 MiB grant boundary on an ample host never get spurious
+///   `NoSpace` (TOCTOU between `make_room` and reservation).
+/// - `set_device_size` shrink clamps `allocator.granted()`.
+/// - `rotate_journal_span` fails `NoSpace` if the host refuses a grant for existing usage.
+/// - Mounting onto a host that refuses even already-held usage fails `NoSpace` instead of
+///   mounting with `granted == 0`.
+#[fuchsia_async::run_singlethreaded(test)]
+async fn grant_concurrent_writers_shrink_and_refusals() {
+    use std::sync::atomic::Ordering;
+    use storage_device::fake_device::Grants;
+    const MIB: u64 = 1 << 20;
+
+    let grants = Arc::new(Grants::default());
+    grants.room.store(u64::MAX, Ordering::Release);
+    grants.granted.store(u64::MAX, Ordering::Release);
+    let device = DeviceHolder::new(FakeDevice::new(65536, 4096).with_grants(grants.clone()));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    drop(root);
+    filesystem.close().await.expect("closing");
+    let device = filesystem.take_device().await;
+    device.reopen(false);
+
+    // Finding 1369: remounting with zero host room must fail NoSpace rather than mounting with
+    // granted == 0 via borrowing.
+    grants.granted.store(0, Ordering::Release);
+    grants.room.store(0, Ordering::Release);
+    let err = match FxFilesystem::open(device).await {
+        Ok(_) => panic!("mount with zero host room must fail"),
+        Err(err) => err,
+    };
+    assert!(FxfsError::NoSpace.matches(&err), "expected NoSpace on zero-room mount, got {err:#}");
+
+    // Re-create a fresh device for concurrent writers, shrink clamping, and rotate_journal_span.
+    let grants = Arc::new(Grants::default());
+    grants.room.store(u64::MAX, Ordering::Release);
+    grants.granted.store(0, Ordering::Release);
+    let device = DeviceHolder::new(FakeDevice::new(65536, 4096).with_grants(grants.clone()));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    let dir = volume.root_directory_object_id();
+    let fs = Arc::new(Fxfs::new((*filesystem).clone(), volume, false, Tested));
+
+    // Finding 1367: concurrent writers crossing the 64 MiB grant boundary must all succeed.
+    let mut writers = Vec::new();
+    for w in 0..4u64 {
+        let fs = fs.clone();
+        writers.push(async move {
+            let name = format!("w{w}");
+            let ino = fs.new_file(dir, name.as_bytes()).await;
+            let chunk = vec![(w as u8) ^ 0xaa; (4 * MIB) as usize];
+            for i in 0..5u64 {
+                fs.write(ino, i * 4 * MIB, &chunk)
+                    .await
+                    .unwrap_or_else(|e| panic!("writer {w} chunk {i} failed: {e:#}"));
+            }
+            // Exercise dirty-reservation grant path concurrently too.
+            fs.reserve_dirty_with_grant(ino, MIB)
+                .await
+                .unwrap_or_else(|e| panic!("writer {w} reserve_dirty failed: {e:#}"));
+            fs.release_dirty(ino, MIB);
+        });
+    }
+    futures::future::join_all(writers).await;
+    assert!(filesystem.allocator().granted() >= 80 * MIB);
+
+    // Finding 1372: shrinking device size clamps `allocator.granted()`.
+    let shrunk = 128 * MIB;
+    filesystem.allocator().set_device_size(shrunk).expect("shrink device size");
+    assert!(
+        filesystem.allocator().granted() <= shrunk,
+        "granted {} > shrunk {shrunk}",
+        filesystem.allocator().granted()
+    );
+
+    // Finding 1369: `rotate_journal_span` after `set_cell` must fail NoSpace if host refuses grant.
+    grants.granted.store(0, Ordering::Release);
+    grants.room.store(0, Ordering::Release);
+    filesystem.allocator().set_cell(2);
+    assert_eq!(filesystem.allocator().granted(), 0);
+    let err = filesystem.rotate_journal_span().await.expect_err("rotate with full host must fail");
+    assert!(FxfsError::NoSpace.matches(&err), "expected NoSpace from rotate_journal_span: {err:#}");
+
+    grants.room.store(u64::MAX, Ordering::Release);
+    fs.stop_delayed().await.unwrap();
+}
+
+/// cladefs hotbed review 253 (finding 1371): with guest-sized `reclaim_size` (8 MiB > 1 MiB
+/// `RESERVED_SPACE`), repeated borrowing transactions (`setattr`) + `fsync` on a full grant must
+/// trigger compaction cleanly and never push journal bytes past the host grant ceiling.
+#[fuchsia_async::run_singlethreaded(test)]
+async fn borrowing_transactions_with_large_reclaim_size_stay_within_grant() {
+    use fxfs::filesystem::FxFilesystemBuilder;
+    use fxfs::object_store::journal::JournalOptions;
+    use std::sync::atomic::Ordering;
+    use storage_device::fake_device::Grants;
+    const MIB: u64 = 1 << 20;
+
+    let grants = Arc::new(Grants::default());
+    grants.room.store(u64::MAX, Ordering::Release);
+    grants.granted.store(u64::MAX, Ordering::Release);
+    let device = DeviceHolder::new(FakeDevice::new(32768, 4096).with_grants(grants.clone()));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    drop(root);
+    filesystem.close().await.expect("closing");
+    let device = filesystem.take_device().await;
+    device.reopen(false);
+
+    // Mount with guest-like 8 MiB `reclaim_size` and a tight 16 MiB host room.
+    grants.granted.store(0, Ordering::Release);
+    grants.room.store(16 * MIB, Ordering::Release);
+    let filesystem = FxFilesystemBuilder::new()
+        .journal_options(JournalOptions { reclaim_size: 8 * MIB, ..Default::default() })
+        .open(device)
+        .await
+        .expect("opening");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.volume("test").await.unwrap();
+    let dir = volume.root_directory_object_id();
+    let fs = Fxfs::new((*filesystem).clone(), volume, false, Tested);
+
+    // Fill the filesystem until the host grant refuses further data writes.
+    let ino = fs.new_file(dir, b"filler").await;
+    let mut at = 0;
+    loop {
+        match fs.write(ino, at, &vec![0x42; MIB as usize]).await {
+            Ok(()) => at += MIB,
+            Err(err) if FxfsError::NoSpace.matches(&err) => break,
+            Err(err) => panic!("unexpected error while filling: {err:#}"),
+        }
+    }
+    fs.fsync().await.expect("initial fsync when full");
+
+    // Now run 400 borrowing `setattr` + `fsync` cycles (> 1.6 MiB of padded 4 KiB journal blocks,
+    // exceeding 1 MiB `RESERVED_SPACE`). Compaction must keep journal bytes inside the grant.
+    for i in 0..400u32 {
+        let set =
+            SetAttr { valid: SET_MODE, mode: S_IFREG | 0o600 | (i & 0o77), ..SetAttr::default() };
+        fs.setattr(ino, &set)
+            .await
+            .unwrap_or_else(|e| panic!("borrowing setattr {i} failed on full grant: {e:#}"));
+        fs.fsync().await.unwrap_or_else(|e| panic!("fsync {i} failed on full grant: {e:#}"));
+    }
+    assert!(grants.granted.load(Ordering::Acquire) <= 16 * MIB);
+    fs.stop_delayed().await.unwrap();
+}

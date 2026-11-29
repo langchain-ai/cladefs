@@ -301,7 +301,6 @@ async fn writes_within_a_grant_are_never_refused() {
     assert_eq!(footprint.pledged(), 0, "{held} held for the grant, given back");
 }
 
-#[ignore = "board 15062: grant + free of inherited extents bypasses disk allowance and starves disk"]
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_grant_free_inherited_bypasses_disk_cap_and_starves_disk() {
     use bucket_cell::layout::{Location, test_cell};
@@ -380,7 +379,6 @@ async fn audit_grant_free_inherited_bypasses_disk_cap_and_starves_disk() {
     );
 }
 
-#[ignore = "board 15062: overwriting an open extent within a small grant bypasses disk allowance"]
 #[tokio::test(flavor = "multi_thread")]
 async fn audit_grant_overwrite_open_extent_bypasses_disk_cap() {
     const MIB: u64 = 1 << 20;
@@ -405,7 +403,6 @@ async fn audit_grant_overwrite_open_extent_bypasses_disk_cap() {
     );
 }
 
-#[ignore = "board 15063: closing a granted cell and removing its dir permanently leaks allotment/total pledged"]
 #[test]
 fn audit_closed_cell_grant_leaks_allotment_pledge_across_remove() {
     use local_cell::{Host, HostDir, footprint, remove_cell_dir_on};
@@ -440,4 +437,55 @@ fn audit_closed_cell_grant_leaks_allotment_pledge_across_remove() {
         allotment.pledged(),
         footprint::total_on(&host).pledged(),
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_clamps_on_capacity_shrink() {
+    const MIB: u64 = 1 << 20;
+    let dir = MemDir::with_capacity(1 << 30);
+    let cell = new_cell_of(&dir, Kept::Ephemeral, Options::default());
+    let footprint = dir.footprint();
+    cell.grant(16 * MIB).unwrap();
+    let before = footprint.pledged();
+    assert_eq!(cell.granted().unwrap(), Some(16 * MIB));
+    cell.set_capacity(4 * MIB).await.unwrap();
+    assert_eq!(cell.granted().unwrap(), Some(4 * MIB));
+    let after = footprint.pledged();
+    assert!(
+        after < before && after <= footprint.admitted(4 * MIB, 4 * MIB),
+        "capacity shrink should release excess grant pledge: before={before}, after={after}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn grant_free_kept_churn_respects_allowance() {
+    const MIB: u64 = 1 << 20;
+    let dir = MemDir::with_capacity(1 << 30);
+    // Bucket-kept cell: freed sealed extents remain on disk in `kept` until uploaded.
+    let cell = new_cell_of(&dir, Kept::Bucket, Options::default());
+    let (disk, footprint) = (dir.disk().disk().clone(), dir.footprint());
+    let allowance = disk.cells.charged() + footprint.admitted(2 * MIB, 2 * MIB);
+    disk.govern(allowance, RECORDS, false);
+
+    cell.grant(2 * MIB).unwrap();
+    for seq in 1..=12u64 {
+        let ext = ExtentId::new(CELL.id, seq);
+        let written = cell.write(ext, 0, &noise(seq, MIB as usize)).await;
+        assert!(
+            disk.cells.charged() <= allowance && footprint.bytes() <= allowance,
+            "seq {seq}: charged={} bytes={} > allowance {allowance}",
+            disk.cells.charged(),
+            footprint.bytes(),
+        );
+        if written.is_ok() {
+            cell.commit(None).await.unwrap();
+            cell.flush().await.unwrap();
+            cell.free(ext).unwrap();
+            assert!(
+                disk.cells.charged() <= allowance,
+                "seq {seq} after free: charged={} > allowance {allowance}",
+                disk.cells.charged(),
+            );
+        }
+    }
 }

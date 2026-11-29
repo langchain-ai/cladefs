@@ -305,6 +305,7 @@ impl<F: File> State<F> {
     /// cladefs: fails the cell, for `error`, unless it failed before ([`Standing::fail`]).
     pub fn fail(&mut self, error: &Error) {
         self.standing.fail(error);
+        self.granted = None;
     }
 
     /// cladefs: where `extent` is in its life ([`Life`], TASK-160.18).

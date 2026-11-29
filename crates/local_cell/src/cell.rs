@@ -445,7 +445,7 @@ pub struct Write<'a, D: Dir> {
     grows: u64,
     finished: bool,
     /// cladefs: what it holds of its cell's disk, admitted, until it lands (doc-22).
-    _pledge: Option<Pledge>,
+    pledge: Option<Pledge>,
 }
 
 impl<D: Dir> Write<'_, D> {
@@ -467,7 +467,8 @@ impl<D: Dir> Write<'_, D> {
         // cladefs: what was written to the open segment, its writing back begun once a MiB or more
         // waits, and waited for once more than WRITTEN_BEHIND_MOST is begun: holding no lock
         // (TASK-221). Failing, it is the flush's sync that fails.
-        let Some(Behind { raw, begin: (offset, len), wait }) = self.cell.finish_write(&self) else {
+        let Some(Behind { raw, begin: (offset, len), wait }) = self.cell.finish_write(&mut self)
+        else {
             return;
         };
         if let Err(err) = raw.write_behind(offset, len) {
@@ -484,6 +485,7 @@ impl<D: Dir> Write<'_, D> {
 impl<D: Dir> Drop for Write<'_, D> {
     fn drop(&mut self) {
         if !self.finished {
+            drop(self.pledge.take());
             self.cell.abandon_write(self);
         }
     }
@@ -2183,7 +2185,14 @@ impl<D: Dir> LocalCell<D> {
                 }
                 flushed = Err(error);
             }
-            self.lock().standing.close();
+            {
+                let mut state = self.lock();
+                state.standing.close();
+                // cladefs: release any active host grant pledge before dropping the directory
+                // claim so a closed cell held by a stale Arc never leaks tenant or disk quota
+                // (board 15063).
+                state.granted = None;
+            }
             // cladefs: and for a look ahead reading its part, holding no lock (TASK-400), which
             // read on after close returned, maybe once the raw files below were gone, while a cell
             // opened on the directory meanwhile counted its I/O as that cell's own (TASK-426).
@@ -2349,51 +2358,82 @@ impl<D: Dir> LocalCell<D> {
         state.check_room(grows, overwrites)?;
         // cladefs: within its disk's allowance and its tenant's limits, with room left for what the
         // cell's own work adds for it, which nothing refuses (doc-22, TASK-539.8); or within what
-        // its guest was granted, whose room its grant holds, refused never (board 14982).
+        // its guest was granted, transferring from its grant's already-admitted pledge so total
+        // pledged bytes never exceed admission limits (board 14982, hotbed review 253).
         let wasted = state.uncommitted.wasted() + overwrites;
-        let granted = state
-            .granted
-            .as_ref()
-            .is_some_and(|granted| state.space.unavailable(wasted) + grows <= granted.ceiling);
+        let mut from_grant = false;
         let pledge = match self.dir.footprint() {
-            Some(footprint) if granted => Some(footprint.admit_granted(len, grows)),
-            Some(footprint) => Some(footprint.admit(len, grows)?),
+            Some(footprint) => {
+                let write_cost = footprint.admitted(len, grows);
+                let unavailable = state.space.unavailable(wasted);
+                let split = (overwrites == 0 && len <= grows)
+                    .then(|| {
+                        let granted = state.granted.as_mut()?;
+                        if unavailable + grows > granted.ceiling {
+                            return None;
+                        }
+                        granted.pledge.as_mut()?.split(write_cost)
+                    })
+                    .flatten();
+                match split {
+                    Some(pledge) => {
+                        from_grant = true;
+                        Some(pledge)
+                    }
+                    None => Some(footprint.admit(len, grows)?),
+                }
+            }
             None => None,
         };
-        if to_segment {
-            self.make_room(&mut state, len)?;
-        }
-        let (packing, opening) = match state.uncommitted.opening(extent) {
-            Some(opened) => opened,
-            None => {
-                let packing = if to_segment {
-                    Packing::Segment
-                } else {
-                    // Raw until it is sealed, when it is framed in its own file.
-                    Packing::Own(Arc::new(self.create_raw(extent)?))
-                };
-                let opening = state.uncommitted.open(extent, packing.clone());
-                (packing, opening)
+        let reserved = (|| -> Result<_, Error> {
+            if to_segment {
+                self.make_room(&mut state, len)?;
             }
-        };
-        let (file, file_offset, segment) = match packing {
-            Packing::Own(file) => {
-                // If an aborted in-place seal wrote a framing tail past the extent's former end,
-                // overwrite it with encrypted zeros before any sparse extension can expose those
-                // bytes as guest data (board 15015, review 250 #1337).
-                if let Some((dirty_start, dirty_len)) = state.uncommitted.dirty_tail(extent)
-                    && end > dirty_start
-                {
-                    let aligned_len = dirty_len.next_multiple_of(SECTOR) as usize;
-                    let zeros = Aligned::new(aligned_len);
-                    file.write_at(zeros.as_slice(), dirty_start)?;
-                    state.uncommitted.clear_dirty_tail(extent);
+            let (packing, opening) = match state.uncommitted.opening(extent) {
+                Some(opened) => opened,
+                None => {
+                    let packing = if to_segment {
+                        Packing::Segment
+                    } else {
+                        // Raw until it is sealed, when it is framed in its own file.
+                        Packing::Own(Arc::new(self.create_raw(extent)?))
+                    };
+                    let opening = state.uncommitted.open(extent, packing.clone());
+                    (packing, opening)
                 }
-                (file, offset, None)
-            }
-            Packing::Segment => {
-                let (number, file, at) = state.segments.reserve(len)?;
-                (file, at, Some(number))
+            };
+            let (file, file_offset, segment) = match packing {
+                Packing::Own(file) => {
+                    // If an aborted in-place seal wrote a framing tail past the extent's former
+                    // end, overwrite it with encrypted zeros before any sparse extension can
+                    // expose those bytes as guest data (board 15015, review 250 #1337).
+                    if let Some((dirty_start, dirty_len)) = state.uncommitted.dirty_tail(extent)
+                        && end > dirty_start
+                    {
+                        let aligned_len = dirty_len.next_multiple_of(SECTOR) as usize;
+                        let zeros = Aligned::new(aligned_len);
+                        file.write_at(zeros.as_slice(), dirty_start)?;
+                        state.uncommitted.clear_dirty_tail(extent);
+                    }
+                    (file, offset, None)
+                }
+                Packing::Segment => {
+                    let (number, file, at) = state.segments.reserve(len)?;
+                    (file, at, Some(number))
+                }
+            };
+            Ok((opening, file, file_offset, segment))
+        })();
+        let (opening, file, file_offset, segment) = match reserved {
+            Ok(parts) => parts,
+            Err(err) => {
+                if from_grant
+                    && let Some(pledge) = pledge
+                    && let Some(Granted { pledge: Some(grant_pledge), .. }) = state.granted.as_mut()
+                {
+                    grant_pledge.join(pledge);
+                }
+                return Err(err);
             }
         };
         state.space.reserve(grows);
@@ -2410,7 +2450,7 @@ impl<D: Dir> LocalCell<D> {
             segment,
             grows,
             finished: false,
-            _pledge: pledge,
+            pledge,
         })
     }
 
@@ -2483,7 +2523,7 @@ impl<D: Dir> LocalCell<D> {
 
     /// Records `write`, done; returns what of the open segment's raw file to write back, if
     /// anything ([`Segments::write_behind`]).
-    fn finish_write(&self, write: &Write<'_, D>) -> Option<Behind<D::File>> {
+    fn finish_write(&self, write: &mut Write<'_, D>) -> Option<Behind<D::File>> {
         let mut state = self.lock();
         let state = &mut *state;
         // A write to an extent freed since it began is dropped, as though it finished before the
@@ -2493,6 +2533,7 @@ impl<D: Dir> LocalCell<D> {
         if rules().drop_writes_to_freed_extents
             && !state.uncommitted.is_open_in(write.extent, write.opening)
         {
+            drop(write.pledge.take());
             self.drop_write(state, write);
             return None;
         }
@@ -2539,7 +2580,13 @@ impl<D: Dir> LocalCell<D> {
         }
         // Not the last sequence, which writes refuse ([`LastSequence`]).
         state.next_sequence = state.next_sequence.max(extent.sequence.saturating_add(1));
-        self.count_open(state);
+        // Update open bytes first so `tally.reserve` already accounts for this write before its
+        // pledge is released, then replenish the grant pledge without double-counting it.
+        if let Some(footprint) = self.dir.footprint() {
+            footprint.set_open(state.uncommitted.open_bytes());
+        }
+        drop(write.pledge.take());
+        Self::regrant(state);
         self.written(state);
         self.see_ahead(state);
         let number = write.segment?;
@@ -2565,13 +2612,13 @@ impl<D: Dir> LocalCell<D> {
     /// next commit (TASK-79.2).
     fn drop_write(&self, state: &mut State<D::File>, write: &Write<'_, D>) {
         state.space.unreserve(write.grows);
-        Self::regrant(state);
         if let Some(number) = write.segment {
             state.uncommitted.let_go(write.len);
             if state.segments.dropped(number, (write.offset, write.len)) {
                 self.idle.notify(usize::MAX);
             }
         }
+        Self::regrant(state);
         self.written(state);
         self.see_ahead(state);
     }
@@ -2743,16 +2790,28 @@ impl<D: Dir> LocalCell<D> {
         footprint.admitted(rest, rest)
     }
 
-    /// cladefs: has its grant's pledge hold the rest of its grant, as `state` holds it now: less
-    /// as writes take it, more as frees give it back, which its grant was admitted for (board
-    /// 14982).
+    /// cladefs: has its grant's pledge hold the rest of its grant, as `state` holds it now: shrinks
+    /// unconditionally as writes consume it, and only grows back through [`Footprint::admit_held`]
+    /// so freed extents still kept on disk cannot expand the pledge past doc-22 limits (board
+    /// 14982, hotbed review 253).
     fn regrant(state: &mut State<D::File>) {
-        let Some(Granted { ceiling, pledge: Some(pledge) }) = state.granted.as_ref() else {
+        let Some((ceiling, footprint, current)) = state.granted.as_ref().and_then(|granted| {
+            let pledge = granted.pledge.as_ref()?;
+            Some((granted.ceiling, pledge.footprint().clone(), pledge.bytes()))
+        }) else {
             return;
         };
-        let rest = Self::granted_rest(state, pledge.footprint(), *ceiling);
-        if let Some(Granted { pledge: Some(pledge), .. }) = state.granted.as_mut() {
-            pledge.hold(rest);
+        let rest = Self::granted_rest(state, &footprint, ceiling);
+        if rest <= current {
+            if let Some(Granted { pledge: Some(pledge), .. }) = state.granted.as_mut() {
+                pledge.shrink(rest);
+            }
+            return;
+        }
+        if let Ok(more) = footprint.admit_held(rest - current)
+            && let Some(Granted { pledge: Some(pledge), .. }) = state.granted.as_mut()
+        {
+            pledge.join(more);
         }
     }
 
@@ -2768,14 +2827,15 @@ impl<D: Dir> LocalCell<D> {
         let Some(entry) = state.extents.remove(&extent) else { return Ok(()) };
         if packing.is_some() {
             state.uncommitted.shrank(entry.len);
-            self.count_open(state);
+            if let Some(footprint) = self.dir.footprint() {
+                footprint.set_open(state.uncommitted.open_bytes());
+            }
         }
         // cladefs: sealed, the cell's own is written no more (TASK-79.6).
         if packing.is_none() && extent.cell == self.cell.id {
             state.spent.insert(extent.sequence);
         }
         state.space.removed(entry.len, extent.cell == self.cell.id);
-        Self::regrant(state);
         state.uncommitted.push(Change::Free(extent));
         // A sealed one's data stays until the uploader has what it needs of it. cladefs: an open
         // one's goes at once:
@@ -2791,18 +2851,21 @@ impl<D: Dir> LocalCell<D> {
             // segment holding its seal is by then (TASK-165.9).
             let uploader = rules().keep_frees;
             state.kept.insert(extent, Kept { entry, freed: kept::PENDING, uploader });
-            return Ok(());
-        }
-        match &entry.data {
-            Data::Pieces(pieces) => {
-                for piece in pieces {
-                    state.segments.let_go(piece);
-                    state.uncommitted.let_go(piece.len);
+        } else {
+            match &entry.data {
+                Data::Pieces(pieces) => {
+                    for piece in pieces {
+                        state.segments.let_go(piece);
+                        state.uncommitted.let_go(piece.len);
+                    }
+                }
+                Data::Own => state.uncommitted.let_go(entry.len),
+                Data::Bucket(_) => {
+                    unreachable!("an open extent's data is in segments or a raw file")
                 }
             }
-            Data::Own => state.uncommitted.let_go(entry.len),
-            Data::Bucket(_) => unreachable!("an open extent's data is in segments or a raw file"),
         }
+        Self::regrant(state);
         Ok(())
     }
 
@@ -5237,6 +5300,12 @@ impl<D: Dir> LocalCell<D> {
             let committed = crate::upload::blocking(|| {
                 state.failing(|state| {
                     state.space.set_capacity(capacity);
+                    // cladefs: clamp any active grant ceiling to the shrunk capacity and release
+                    // excess grant pledge immediately (board 14982, hotbed review 253).
+                    if let Some(granted) = state.granted.as_mut() {
+                        granted.ceiling = granted.ceiling.min(capacity);
+                    }
+                    Self::regrant(state);
                     state.uncommitted.take_capacity();
                     let epoch = state.epoch + 1;
                     state.trim_kept(epoch);

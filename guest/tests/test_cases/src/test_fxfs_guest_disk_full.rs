@@ -83,24 +83,35 @@ mod host {
         Ok(())
     }
 
-    /// Cleans up the test tenant's disk limit and grant on exit, best effort.
-    struct TenantCleanup {
-        cladefsd: PathBuf,
-    }
-
-    impl Drop for TenantCleanup {
-        fn drop(&mut self) {
-            if let Ok(daemon) = crate::common::control(&self.cladefsd) {
-                let _ = daemon.call(async |client| {
-                    client
-                        .set_disk_limit(SetDiskLimitRequest { tenant: Some(TENANT), bytes: None })
-                        .await
-                });
-                let _ = daemon
-                    .call(async |client| client.revoke(RevokeRequest { tenant: TENANT }).await);
-            }
+    /// Best-effort cleanup of the test tenant's disk limit, grant, and host vsock socket.
+    fn cleanup_host(cladefsd: &Path, socket_path: Option<&Path>) {
+        if let Some(socket_path) = socket_path {
+            let _ = std::fs::remove_file(socket_path);
+        }
+        if let Ok(daemon) = crate::common::control(cladefsd) {
+            let _ = daemon.call(async |client| {
+                client
+                    .set_disk_limit(SetDiskLimitRequest { tenant: Some(TENANT), bytes: None })
+                    .await
+            });
+            let _ =
+                daemon.call(async |client| client.revoke(RevokeRequest { tenant: TENANT }).await);
         }
     }
+
+    /// Cleans up the test tenant and vsock socket if `start_vm` fails before `Vm::enter` exits.
+    struct PreBootCleanup {
+        cladefsd: PathBuf,
+        socket_path: Option<PathBuf>,
+    }
+
+    impl Drop for PreBootCleanup {
+        fn drop(&mut self) {
+            cleanup_host(&self.cladefsd, self.socket_path.as_deref());
+        }
+    }
+
+    const VSOCK_PATH_FILE: &str = "vsock-path";
 
     impl Test for TestFxfsGuestDiskFull {
         fn should_run(&self) -> ShouldRun {
@@ -126,7 +137,7 @@ mod host {
                 client.grant(GrantRequest { tenant: TENANT, uid, gid }).await
             })?;
             let tenant_socket = PathBuf::from(granted.socket);
-            let _cleanup = TenantCleanup { cladefsd: cladefsd.clone() };
+            let mut cleanup = PreBootCleanup { cladefsd: cladefsd.clone(), socket_path: None };
 
             // Clear any earlier limit while creating the cell, then apply LOW_LIMIT before boot.
             daemon.call(async |client| {
@@ -163,25 +174,39 @@ mod host {
             vm.cell_id_served("extents", cell, CAPACITY, 0, &tenant_socket);
             vm.stream();
 
+            // Short, as Unix sockets' paths must be: the test's directory may be deep. Record the
+            // bound socket path in `test_setup.tmp_dir` so `Test::check` in the parent runner
+            // process always cleans up both the socket and tenant 15 after `Vm::enter` exits
+            // (hotbed review 253).
             let uds = std::env::temp_dir()
                 .join(format!("cladefs-disk-full-{}.vsock", std::process::id()));
-            let listener = UnixListener::bind(format!("{}_{PORT}", uds.display()))?;
+            let socket_path = PathBuf::from(format!("{}_{PORT}", uds.display()));
+            let listener = UnixListener::bind(&socket_path)?;
+            cleanup.socket_path = Some(socket_path.clone());
+            std::fs::write(
+                test_setup.tmp_dir.join(VSOCK_PATH_FILE),
+                socket_path.to_string_lossy().as_bytes(),
+            )?;
             vm.vsock(&uds);
             let cladefsd_for_thread = cladefsd.clone();
-            let coord =
-                std::thread::spawn(move || raise_on_request(listener, cell, &cladefsd_for_thread));
-
-            let entered = vm.enter(&root, &test_setup.test_case);
-            let _ = std::fs::remove_file(format!("{}_{PORT}", uds.display()));
-            if let Ok(Err(err)) = coord.join() {
-                if entered.is_ok() {
-                    return Err(err);
+            std::thread::spawn(move || {
+                if let Err(err) = raise_on_request(listener, cell, &cladefsd_for_thread) {
+                    eprintln!("disk-full coordinator: {err:#}");
                 }
-            }
-            entered
+            });
+
+            vm.enter(&root, &test_setup.test_case)
         }
 
-        fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
+        fn check(self: Box<Self>, stdout: Vec<u8>, test_setup: TestSetup) -> TestOutcome {
+            let socket_path = std::fs::read_to_string(test_setup.tmp_dir.join(VSOCK_PATH_FILE))
+                .ok()
+                .map(PathBuf::from);
+            if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
+                cleanup_host(Path::new(&cladefsd), socket_path.as_deref());
+            } else if let Some(socket_path) = socket_path {
+                let _ = std::fs::remove_file(socket_path);
+            }
             let output = String::from_utf8(stdout).unwrap();
             if output != "OK\n" {
                 return TestOutcome::Fail(format!("expected exactly \"OK\\n\", got {output:?}"));

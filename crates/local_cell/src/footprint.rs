@@ -265,13 +265,6 @@ impl Footprint {
         reserve.admitted_onto((self.unframed(), self.open(), unflushed), len, grows)
     }
 
-    /// A write of `len` bytes growing its extent by `grows`, within its cell's grant, which its
-    /// grant's pledge held room for: held as [`Footprint::admit`] holds one, refused never (board
-    /// 14982).
-    pub(crate) fn admit_granted(self: &Arc<Self>, len: u64, grows: u64) -> Pledge {
-        Pledge::new(self.clone(), self.admitted(len, grows))
-    }
-
     /// Admits `bytes` more held for a grant, as [`Footprint::admit`] does a write (board 14982).
     /// Zero adds nothing and is never refused, so lowering a grant while full still returns room.
     pub(crate) fn admit_held(self: &Arc<Self>, bytes: u64) -> Result<Pledge, DiskFull> {
@@ -456,7 +449,19 @@ impl Footprint {
             self.counting(|tally| tally.cell(false));
         }
         opened.forgotten = true;
-        self.charging.lock().unwrap().allotment = None;
+        // cladefs: clear any remaining unflushed reserve and discharge any still-live pledges from
+        // the allotment and global total before detaching `charging.allotment`, so a Pledge
+        // outliving `forget()` can never permanently leak tenant or global quota (board 15063).
+        let mut charging = self.charging.lock().unwrap();
+        charging.unflushed = 0;
+        self.counted(&charging, |_| {});
+        if let Some(allotment) = charging.allotment.take() {
+            let pledged = self.tally.pledged();
+            if pledged > 0 {
+                allotment.tally.pledge(pledged, false);
+                allotment.total.tally.pledge(pledged, false);
+            }
+        }
     }
 
     /// The file at `path`, made anew, its length nothing yet.
@@ -984,18 +989,29 @@ impl Pledge {
     }
 
     /// The footprint it holds room of.
-    pub(crate) fn footprint(&self) -> &Footprint {
+    pub(crate) fn footprint(&self) -> &Arc<Footprint> {
         &self.footprint
     }
 
-    /// Holds `bytes` from now on, more or fewer, refused nothing: a grant's, whose rest it holds
-    /// as its guest's writes take it, or frees give it back (board 14982).
-    pub(crate) fn hold(&mut self, bytes: u64) {
-        if bytes != self.bytes {
-            let (delta, more) = (bytes.abs_diff(self.bytes), bytes > self.bytes);
-            self.footprint.counting(|tally| tally.pledge(delta, more));
+    /// Lowers what it holds to `bytes` if fewer, releasing the difference (board 14982, hotbed
+    /// review 253). Never grows: growing a grant's pledge must go through [`Footprint::admit_held`]
+    /// so doc-22 disk/tenant admission is never bypassed.
+    pub(crate) fn shrink(&mut self, bytes: u64) {
+        if bytes < self.bytes {
+            let delta = self.bytes - bytes;
+            self.footprint.counting(|tally| tally.pledge(delta, false));
             self.bytes = bytes;
         }
+    }
+
+    /// Transfers `bytes` from this pledge into a new pledge without changing the tally's pledged
+    /// total, returning `None` if fewer than `bytes` are held (board 14982, hotbed review 253).
+    pub(crate) fn split(&mut self, bytes: u64) -> Option<Pledge> {
+        if bytes > self.bytes {
+            return None;
+        }
+        self.bytes -= bytes;
+        Some(Pledge { footprint: self.footprint.clone(), bytes })
     }
 
     /// Holds what `more`, admitted, held besides.

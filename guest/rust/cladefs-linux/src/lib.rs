@@ -979,9 +979,8 @@ pub unsafe extern "C" fn cladefs_write_many(
 pub unsafe extern "C" fn cladefs_reserve_dirty(fs: *const Fxfs, ino: u64, bytes: u64) -> c_int {
     // SAFETY: As the caller promises.
     let fs = unsafe { &*fs };
-    // cladefs: room in the host's grant first, where waiting for it is allowed (board 14982).
-    let reserved = block_on(fs.make_room_dirty(bytes)).and_then(|()| fs.reserve_dirty(ino, bytes));
-    match reserved {
+    // cladefs: reserve atomically against the host's grant (board 14982, hotbed review 253).
+    match block_on(fs.reserve_dirty_with_grant(ino, bytes)) {
         Ok(()) => 0,
         Err(error) => -errno(&error),
     }
@@ -997,12 +996,17 @@ pub unsafe extern "C" fn cladefs_reserve_dirty(fs: *const Fxfs, ino: u64, bytes:
 pub unsafe extern "C" fn cladefs_reserve_dirty_what_fits(fs: *const Fxfs, ino: u64, bytes: u64) {
     // SAFETY: As the caller promises.
     let fs = unsafe { &*fs };
-    // cladefs: room in the host's grant first, if it has it (board 14982): what fits, whatever
-    // it answers.
-    if let Err(error) = block_on(fs.make_room_dirty(bytes)) {
-        log::warn!("cladefs: asking the host for room for dirty data: {error:#}");
+    // cladefs: try reserving atomically against the host grant first; if the host is full, record
+    // whatever fits and owe the rest (board 14982, hotbed review 253).
+    match block_on(fs.reserve_dirty_with_grant(ino, bytes)) {
+        Ok(()) => {}
+        Err(error) => {
+            if !fxfs::errors::FxfsError::NoSpace.matches(&error) {
+                log::warn!("cladefs: asking the host for room for dirty data: {error:#}");
+            }
+            fs.reserve_dirty_what_fits(ino, bytes);
+        }
     }
-    fs.reserve_dirty_what_fits(ino, bytes)
 }
 
 /// cladefs: releases the room of `bytes` of the file `ino`'s dirty data, which the page cache

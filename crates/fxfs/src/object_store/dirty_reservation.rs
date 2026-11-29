@@ -101,6 +101,17 @@ impl DirtyReservation {
         self.allocator.make_room(self.cost(bytes) + SPARE).await
     }
 
+    /// cladefs: reserves room for `bytes` more of the file `ino`'s data, growing the host grant
+    /// atomically under `Allocator::granting` if needed so concurrent writers or `give_back`
+    /// cannot race newly granted room away (board 14982, hotbed review 253).
+    pub async fn reserve_with_grant(&self, ino: u64, bytes: u64) -> Result<(), Error> {
+        let ask = self.cost(bytes) + SPARE;
+        self.allocator
+            .with_grant(ask, || self.reserve(ino, bytes).ok())
+            .await?
+            .ok_or_else(|| FxfsError::NoSpace.into())
+    }
+
     pub fn reserve(&self, ino: u64, bytes: u64) -> Result<(), Error> {
         let mut inner = self.inner.lock();
         let file = inner.files.entry(ino).or_default();

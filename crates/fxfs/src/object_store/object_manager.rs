@@ -596,9 +596,11 @@ impl ObjectManager {
             self.open_store(&root_store, object_id).await?;
             let more = self.required_reservation() - required;
             if more > 0 && !read_only {
-                // cladefs: room in the device's host's grant for it, asked first (board 14982).
-                filesystem.allocator().make_room(more).await?;
-                let Some(reservation) = filesystem.allocator().reserve(None, more) else {
+                // cladefs: reserve atomically against the host grant (board 14982, hotbed review
+                // 253).
+                let Some(reservation) =
+                    filesystem.allocator().reserve_with_grant(None, more).await?
+                else {
                     self.forget_store(object_id);
                     bail!(FxfsError::NoSpace);
                 };
@@ -1015,17 +1017,30 @@ impl ObjectManager {
 
     /// cladefs: has the device's host grant room for the metadata reservation
     /// [`Self::init_metadata_reservation`] makes, asked for first, where it may wait (board 14982).
+    /// If the host cannot grant the full reservation, falls back to the non-borrowable minimum so
+    /// remounting onto a tight host still establishes a grant covering existing usage and
+    /// non-borrowable metadata (hotbed review 253).
     pub async fn make_room_for_metadata(&self) -> Result<(), Error> {
         if self.root_parent_store().filesystem().options().read_only {
             return Ok(());
         }
         let journal_bytes = self.root_parent_store().filesystem().journal().journal_bytes();
-        let wanted = {
+        let (wanted, minimum) = {
             let mut inner = self.inner.write();
             inner.journal_held = journal_bytes;
-            inner.required_reservation().saturating_sub(inner.borrowed_metadata_space)
+            let wanted = inner.required_reservation().saturating_sub(inner.borrowed_metadata_space);
+            let charges =
+                inner.reserved_space.saturating_sub(inner.journal_held) + inner.flush_charges();
+            (wanted, wanted.saturating_sub(charges))
         };
-        self.allocator().make_room(wanted).await
+        let allocator = self.allocator();
+        allocator.make_room(wanted).await?;
+        let used = allocator.get_used_bytes().0;
+        let budget = allocator.budget();
+        if (budget < used || budget.saturating_sub(used) < wanted) && minimum < wanted {
+            allocator.make_room(minimum).await?;
+        }
+        Ok(())
     }
 
     pub fn init_metadata_reservation(&self) -> Result<(), Error> {
@@ -1041,6 +1056,17 @@ impl ObjectManager {
         let required = inner.required_reservation();
         ensure!(required >= inner.borrowed_metadata_space, FxfsError::Inconsistent);
         let allocator = inner.allocator.as_ref().cloned().unwrap();
+        let used = allocator.get_used_bytes().0;
+        let budget = allocator.budget();
+        // cladefs: refuse to mount if the host's grant does not even cover already-held extents
+        // and system bytes, rather than borrowing the entire metadata reservation with `granted ==
+        // 0` and crashing on the first flush or unlink (board 14982, hotbed review 253).
+        ensure!(
+            budget >= used,
+            anyhow!(FxfsError::NoSpace).context(format!(
+                "host grant ({budget} bytes) does not cover existing filesystem usage ({used} bytes)"
+            ))
+        );
         let wanted = required - inner.borrowed_metadata_space;
         // cladefs: what the filesystem has no room for is borrowed, as far as the filesystem running
         // may have lacked it too, which compacting repays:
@@ -1145,6 +1171,14 @@ impl ObjectManager {
     /// alone (see `Inner::journal_borrowed`).
     pub fn journal_borrowed(&self) -> u64 {
         self.inner.read().journal_borrowed
+    }
+
+    /// cladefs: reserved room still left inside `reserved_space` for upcoming journal blocks (not
+    /// yet consumed by `journal_bytes` or `journal_borrowed`), so the journal compacts before
+    /// exceeding a full host grant (board 14982, hotbed review 253).
+    pub(crate) fn journal_room(&self, journal_bytes: u64) -> u64 {
+        let inner = self.inner.read();
+        inner.reserved_space.saturating_sub(journal_bytes).saturating_sub(inner.journal_borrowed)
     }
 
     pub fn set_borrowed_metadata_space(&self, v: u64) {
