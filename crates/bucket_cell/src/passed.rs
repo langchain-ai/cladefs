@@ -292,6 +292,7 @@ pub(crate) async fn take(
 ) -> Result<LeaseTaking, Error> {
     let start = lifecycle::Start::Found(found);
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
+    let lease_format = crate::layout::format_for_storage(bucket.storage_for(cell).await?);
     lifecycle::transition(bucket, &layout::collector_lease(cell), start, decode, |found| {
         // The time as it decides, after its read: a lease's expiry is never taken for later than
         // the read found it.
@@ -310,7 +311,7 @@ pub(crate) async fn take(
             lease => now.saturating_add(lease),
         };
         let lease = CollectorLease {
-            format: crate::layout::format_for_storage(bucket.ratchet().storage()),
+            format: lease_format,
             epoch,
             holder,
             until,

@@ -573,6 +573,24 @@ impl Collector {
         Ok(report)
     }
 
+    /// cladefs: returns `true` when `bucket` is a single-bucket handle (not routing across
+    /// buckets) whose `identity` shows `cell` belongs to a different bucket (a mirrored copy,
+    /// board 15134). Such copies belong to [`Collector::collect_copy`] and must never be collected
+    /// by a single-bucket `collect_cell` or `dry_run_cell` pass.
+    async fn is_foreign_in_single_bucket(
+        bucket: &impl Bucket,
+        cell: CellId,
+    ) -> Result<bool, Error> {
+        if bucket.mirrors().is_some() {
+            return Ok(false);
+        }
+        let Some(of) = layout::routed_to(&cell.prefix()) else {
+            return Ok(false);
+        };
+        let own = crate::identity::get(bucket).await?.map(|id| id.number);
+        Ok(own.is_some_and(|number| number != of))
+    }
+
     /// cladefs: one pass over `cell`, as `holder`, which must differ from every other pass's over
     /// the cell: [`Error::Left`] if it leaves the cell to another, as its lease says.
     ///
@@ -586,6 +604,9 @@ impl Collector {
         cell: CellId,
         holder: u64,
     ) -> Result<Report, Error> {
+        if Self::is_foreign_in_single_bucket(bucket, cell).await? {
+            return Ok(Report { skipped: 1, ..Report::default() });
+        }
         if cell.tenant != layout::DEFAULT_TENANT && self.shredded.contains(&cell.tenant) {
             lifecycle::delete_existing(bucket, cell, holder, u64::MAX).await?;
         }
@@ -766,11 +787,13 @@ impl Collector {
                     match self.check_retired_ephemeral(bucket, cell, &listed.objects).await? {
                         None => {
                             let skipped = Report { skipped: 1, ..Report::default() };
+                            let lease_format =
+                                layout::format_for_storage(bucket.storage_for(cell).await?);
                             return Ok((
                                 self.trim_evidence(
                                     bucket,
                                     cell,
-                                    Some(layout::format_for_storage(bucket.ratchet().storage())),
+                                    Some(lease_format),
                                     listed,
                                     skipped,
                                 )
@@ -790,6 +813,9 @@ impl Collector {
         let Some(pass) = survey.await? else {
             return Ok((Report::default(), None));
         };
+        if pass.is_mirrored_copy() {
+            return Ok((Report { skipped: 1, ..Report::default() }, None));
+        }
         let mut report = Report::default();
         if !self.renew(bucket, cell, taken).await? {
             return Ok((report, None));
@@ -855,7 +881,7 @@ impl Collector {
         // then its lease (TASK-455), the collector's own, which the report counts not, as it counts
         // not its taking. It records nothing: nothing is left to record it in.
         if let Some(removal) = removal {
-            let lease_format = layout::format_for_storage(bucket.ratchet().storage());
+            let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?);
             report.removed += removal.remove(bucket).await?;
             report.deleted += usize::from(removal.head.is_some());
             report.deleted_bytes += removal.head.map_or(0, |meta| meta.size);
@@ -870,7 +896,7 @@ impl Collector {
             );
             return Ok((report, None));
         }
-        let lease_format = layout::format_for_storage(bucket.ratchet().storage());
+        let lease_format = layout::format_for_storage(bucket.storage_for(cell).await?);
         self.observe_pass(
             bucket,
             cell,
@@ -981,6 +1007,9 @@ impl Collector {
     /// writing its record, it takes the fork as given up on, as a pass mostly finds it. It goes
     /// over the cell in full, whatever the last pass recorded.
     pub async fn dry_run_cell(&self, bucket: &impl Bucket, cell: CellId) -> Result<DryRun, Error> {
+        if Self::is_foreign_in_single_bucket(bucket, cell).await? {
+            return Ok(DryRun::default());
+        }
         let epoch = passed::epoch(bucket, cell).await?;
         let listed = first_listing(bucket, cell).await?;
         let mut remembered = Remembered::default();
@@ -991,6 +1020,9 @@ impl Collector {
         else {
             return Ok(DryRun { fenced: true, ..DryRun::default() });
         };
+        if pass.is_mirrored_copy() {
+            return Ok(DryRun::default());
+        }
         let doomed_refs = pass.doomed(bucket, &self.shredded)?;
         self.observe_pass(bucket, cell, None, &pass, &doomed_refs, &[], None);
         let doomed = doomed_refs.into_iter().cloned().collect();
@@ -1942,10 +1974,24 @@ impl Pass {
         Ok(doomed)
     }
 
+    /// Returns `true` if this prefix has no local `Head` and holds mirror markers/pins (a
+    /// foreign-bucket mirrored copy that only [`Collector::collect_copy`] may decide, board
+    /// 15134).
+    fn is_mirrored_copy(&self) -> bool {
+        self.record.is_none()
+            && self
+                .objects
+                .keys()
+                .any(|key| matches!(layout::kind(key), Kind::Mirror { .. } | Kind::Pin { .. }))
+    }
+
     /// What goes, as [`Pass::doomed`] says, in the order of its keys. cladefs: a cell with no live
     /// cell and no reference, all of it but its records and its object, and the collector's own,
     /// goes. A cell holding moves, of formats before 28, is refused ([`Error::Format`]).
     fn fates(&self, bucket: &impl Bucket, shredded: &BTreeSet<u64>) -> Result<Vec<&Meta>, Error> {
+        if self.is_mirrored_copy() {
+            return Ok(Vec::new());
+        }
         let now = bucket.now();
         let goes = Fate::of;
         // cladefs: the read evidence that goes (TASK-702.2): of versions the head names no more,
@@ -5113,7 +5159,6 @@ mod tests {
 
     #[cfg(feature = "full")]
     #[test]
-    #[ignore = "board 15134: Collector::collect_cell (and gc_wasm::collect_cell) deletes live foreign-bucket mirrored copy while leaving Kind::Mirror marker behind"]
     fn collect_cell_must_not_delete_live_foreign_bucket_mirrored_copy() {
         use crate::batch::{Commit, SegmentBuilder};
         use crate::object_bucket::ObjectBucket;
@@ -5221,6 +5266,35 @@ mod tests {
                  (report={report:?}, mirror_marker_left_behind={mirror_still_present}, \
                   before={data_before:?}, after={data_after:?})"
             );
+
+            // Also verify dry_run_cell reports nothing doomed on bucket B's mirrored copy, and
+            // that Pass::fates / collect_held also protect an unformatted bucket (no `identity`)
+            // holding `Kind::Mirror` + copied data.
+            let dry = Collector::new().dry_run_cell(&*bucket_b, parent).await.unwrap();
+            assert!(dry.doomed.is_empty(), "dry_run_cell must not doom mirrored copy: {dry:?}");
+
+            // Remove `identity` from bucket B to exercise the `Pass::is_mirrored_copy` fallback.
+            bucket_b.delete(layout::IDENTITY).await.unwrap();
+            let report2 = Collector::new().collect_cell(&*bucket_b, parent, 100).await.unwrap();
+            assert_eq!(report2.deleted, 0, "unformatted mirrored copy must not be deleted");
+            let dry2 = Collector::new().dry_run_cell(&*bucket_b, parent).await.unwrap();
+            assert!(
+                dry2.doomed.is_empty(),
+                "dry_run_cell on unformatted mirrored copy must not doom objects"
+            );
+            let after2: Vec<String> = bucket::list(&*bucket_b, &parent.prefix())
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|m| {
+                    matches!(
+                        layout::kind(&m.key),
+                        Kind::Segment { .. } | Kind::Checkpoint { .. } | Kind::Extent { .. }
+                    )
+                })
+                .map(|m| m.key)
+                .collect();
+            assert_eq!(after2, data_before, "unformatted mirrored copy data must stay intact");
         });
     }
 }

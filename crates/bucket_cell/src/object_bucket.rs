@@ -1094,6 +1094,10 @@ impl Registered {
             .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?;
         let bucket = ObjectBucket::reached(reached);
         crate::identity::verified(entry, crate::identity::get_once(&bucket).await?)?;
+        // Load and validate the member bucket's storage format gate (board 15151): rejects
+        // future-ratcheted member buckets with `Error::Gates` and pins storage-1 / pre-ratchet
+        // member buckets so `member.ratchet()` never silently defaults to v36.
+        crate::gates::load_once_for_host(&bucket, bucket.ratchet()).await?;
         Ok(bucket)
     }
 
@@ -3499,8 +3503,9 @@ pub(crate) mod tests {
             let by_bucket = routed.stats_by_bucket();
             let numbers: Vec<u16> = by_bucket.iter().map(|(number, _)| *number).collect();
             assert_eq!(numbers, [1, 2]);
-            // Its identity's, read as it was opened, and the head's.
-            assert_eq!(by_bucket[1].1.requests(Request::Get), 2, "bucket 2's reads");
+            // Its identity's and its formats gate's (board 15151), read as it was opened, and the
+            // head's.
+            assert_eq!(by_bucket[1].1.requests(Request::Get), 3, "bucket 2's reads");
             assert_eq!(by_bucket[1].1.requests(Request::Create), 1, "bucket 2's one write");
 
             let unrecorded = layout::head(layout::CellId { tenant: 1, id: 9 << 48 | 1 });
@@ -5091,7 +5096,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    #[ignore = "board 15151: Registered::reach ignores member bucket formats gate and writes v36 Retired marks into storage-1 buckets"]
     fn routed_retire_and_reach_respect_member_bucket_storage_gate() {
         use crate::identity::{self, Details};
         use crate::mirror::Here as _;
@@ -5157,6 +5161,81 @@ pub(crate) mod tests {
                 "member bucket gate must be enforced: expected Retired mark v{} (got v{mark_fmt}) \
                  and future-ratcheted reach Err(Gates) (got {reached:?})",
                 layout::FORMAT_STORAGE_V1,
+            );
+        });
+    }
+
+    /// Board 15151 AC #2 (mixed-ratchet routing): when `home` is ratcheted to storage 2 while a
+    /// member bucket (`other`) is still gated at storage 1, cross-bucket writes routed through
+    /// `RoutedBucket` (`lifecycle::retire`, `evidence::write`, and `head::write`) must encode v35
+    /// objects in `other`.
+    #[test]
+    fn mixed_ratchet_cross_bucket_writes_respect_member_storage_gate() {
+        use crate::identity::{self, Details};
+
+        futures::executor::block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let make_url = |name: &str| {
+                std::fs::create_dir(dir.path().join(name)).unwrap();
+                format!("file://{}", dir.path().join(name).display())
+            };
+            let home_url = make_url("home");
+            let other_url = make_url("other");
+            let home = ObjectBucket::from_url(&home_url).unwrap();
+            let other = ObjectBucket::from_url(&other_url).unwrap();
+
+            // `home` is storage 2 (`CURRENT_STORAGE`); `other` stays at storage 1 (v35).
+            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            crate::bucket::create(&other, layout::FORMATS, v1_gates.encode()).await.unwrap();
+            identity::format(&home, &Details::default()).await.unwrap();
+            let details_other = Details { url: Some(other_url.clone()), ..Details::default() };
+            let (id_other, registry) =
+                identity::add(&home, &Details::default(), &other, details_other).await.unwrap();
+            assert_eq!(id_other.number, 2);
+            // Keep `other`'s `formats` gate at storage 1 (simulating rolling upgrade where home
+            // ratcheted ahead of a member bucket).
+            other
+                .object_put(layout::FORMATS, v1_gates.encode().into(), PutMode::Overwrite)
+                .await
+                .unwrap();
+            identity::spread(&registry, &other).await.unwrap();
+
+            let home_host = ObjectBucket::from_url(&home_url).unwrap();
+            crate::gates::load_for_host(&home_host, home_host.ratchet()).await.unwrap();
+            assert_eq!(home_host.ratchet().storage(), formats::gates::CURRENT_STORAGE);
+            let resolve = Arc::new(Registered::new(Vec::<(String, String)>::new()));
+            let routed = Arc::new(home_host.routed(resolve));
+
+            // 1. Cross-bucket `lifecycle::retire` targeting a parent in storage-1 `other`.
+            let parent = layout::CellId { tenant: 0, id: (2u64 << 48) | 1 };
+            let child = layout::CellId { tenant: 0, id: (1u64 << 48) | 2 };
+            let ref_key = layout::reference(parent, 1, child);
+            crate::lifecycle::retire(&*routed, &[ref_key.as_str()]).await.unwrap();
+            let mark_key = layout::retired_of(&ref_key).unwrap();
+            let mark_obj = other.object_get(&mark_key).await.unwrap();
+            let mark_fmt: u32 = layout::decode(&mark_obj.bytes[..4]).unwrap();
+            assert_eq!(
+                mark_fmt,
+                layout::FORMAT_STORAGE_V1,
+                "cross-bucket lifecycle::retire must encode v35 in storage-1 member bucket"
+            );
+
+            // 2. Cross-bucket `evidence::write` targeting a parent in storage-1 `other`.
+            let origin = layout::Origin { parent, at: 1, epoch: 1 };
+            let of = crate::evidence::Of { origin, tenant: 0 };
+            let ring = crate::keys::Ring::writing_under(
+                parent,
+                extent_frame::Secret::from_bytes(&[0x55u8; 32]),
+            );
+            let ev_key =
+                crate::evidence::write(&*routed, of, &[], ring.encrypting()).await.unwrap();
+            let ev_obj = other.object_get(&ev_key).await.unwrap();
+            let ev_footer = extent_frame::footer(&ev_obj.bytes, &extent_frame::NoKeys).unwrap();
+            let ev_fmt: u32 = layout::decode(&ev_footer[..4]).unwrap();
+            assert_eq!(
+                ev_fmt,
+                layout::FORMAT_STORAGE_V1,
+                "cross-bucket evidence::write must encode v35 in storage-1 member bucket"
             );
         });
     }

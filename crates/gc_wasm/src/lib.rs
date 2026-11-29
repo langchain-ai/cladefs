@@ -490,6 +490,14 @@ mod wasm_api {
             None => None,
         };
         let bucket = JsBucket::new(bridge);
+        let own = own_number(&bucket).await?;
+        if is_foreign_bucket(own, cell) {
+            return to_json(&CollectResult {
+                cell: cell.to_string(),
+                skipped: 1,
+                ..CollectResult::default()
+            });
+        }
         if bucket_cell::gates::load_for_host(&bucket, bucket.ratchet())
             .await
             .map_err(err_to_js)?
@@ -542,6 +550,16 @@ mod wasm_api {
         let cell = parse_cell_id(cell_id).map_err(err_to_js)?;
         let shredded = Arc::new(parse_shredded(shredded_json).map_err(err_to_js)?);
         let bucket = JsBucket::new(bridge);
+        let own = own_number(&bucket).await?;
+        if is_foreign_bucket(own, cell) {
+            return to_json(&DryRunResult {
+                cell: cell.to_string(),
+                doomed: Vec::new(),
+                doomed_bytes: 0,
+                retired: Vec::new(),
+                fenced: false,
+            });
+        }
         let collector = Collector::new().shredded(shredded);
         let dry = collector.dry_run_cell(&bucket, cell).await.map_err(err_to_js)?;
         let doomed_bytes = dry.doomed.iter().map(|m| m.size).sum();

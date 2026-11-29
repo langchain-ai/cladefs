@@ -144,6 +144,32 @@ pub async fn load_for_host(
     Ok(None)
 }
 
+/// Single-shot version of [`load_for_host`] for reaching another bucket in a multi-bucket
+/// registry (`Registered::reach`, board 15151): asks once (never retrying an unreachable bucket
+/// forever, board 5528), rejects future-ratcheted buckets with `Error::Gates`, and pins
+/// pre-ratchet member buckets (already verified to hold `identity`) to `OLDEST_STORAGE`.
+#[cfg(feature = "full")]
+pub(crate) async fn load_once_for_host(
+    bucket: &impl Bucket,
+    ratchet: &Ratchet,
+) -> Result<Option<Gates>, Error> {
+    match bucket.get(layout::FORMATS).await {
+        Ok(object) => {
+            let gates = Gates::decode(&object.bytes)?;
+            ratchet.load(gates)?;
+            Ok(Some(gates))
+        }
+        Err(bucket::Error::NotFound) => {
+            ratchet.load(pre_ratchet_gates())?;
+            Ok(None)
+        }
+        Err(bucket::Error::Refused(refusal)) => {
+            Err(bucket::Refused { key: layout::FORMATS.to_owned(), refusal }.into())
+        }
+        Err(err) => Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
+    }
+}
+
 /// Conditional poller (`If-None-Match` -> 304 Not Modified) for [`layout::FORMATS`] in a host's
 /// home bucket.
 #[derive(Clone, Debug, Default)]

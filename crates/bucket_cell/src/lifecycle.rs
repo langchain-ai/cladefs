@@ -151,17 +151,20 @@ async fn refer(
     owner: u64,
 ) -> Result<Referred, Error> {
     let key = layout::reference(origin.parent, origin.at, child);
-    let format = layout::format_for_storage(bucket.ratchet().storage());
-    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     if let Some(here) = bucket.mirrors()
         && here.marked(origin.parent, origin.at).await?
     {
+        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let bytes = layout::encode(&layout::Reference::of_format(owner, format));
         here.create(&key, bytes).await?;
         return Ok(Referred { owner, here: true });
     }
     // A fork stopped here read no marker, and refers in the parent's bucket once it goes on, its
-    // version's mirror marked meanwhile or not (a test's).
+    // version's mirror marked meanwhile or not (a test's). Encode using the parent bucket's own
+    // storage gate rather than home's (board 15151).
     failpoint!("version::unmarked");
+    let format = layout::format_for_storage(bucket.storage_for(origin.parent).await?);
+    let bytes = layout::encode(&layout::Reference::of_format(owner, format));
     bucket::create(bucket, &key, bytes).await?;
     Ok(Referred { owner, here: false })
 }
@@ -238,17 +241,55 @@ async fn leave_parents(
 }
 
 /// cladefs: retires the references at `keys` ([`layout::reference`]), garbage for good, under any
-/// cells: marks each ([`layout::retired`]), then deletes them, many at once (TASK-395.13,
-/// TASK-395.14). One a writer whose read of its child's head came before writes again after, the
-/// pass over its parent's cell deletes, by its mark. Without the rule, as a test shows it needed,
-/// deleted alone.
-pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), bucket::Refused> {
+/// cells: marks each ([`layout::retired`]) encoded at the destination bucket's storage format
+/// (board 15151), then deletes them, many at once (TASK-395.13, TASK-395.14). One a writer whose
+/// read of its child's head came before writes again after, the pass over its parent's cell
+/// deletes, by its mark. Without the rule, as a test shows it needed, deleted alone.
+pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), Error> {
     if rules().retirements_marked {
-        let marks: Vec<String> = keys.iter().filter_map(|key| layout::retired_of(key)).collect();
+        let mut marks: Vec<(String, u32)> = Vec::with_capacity(keys.len());
+        let mut by_parent: std::collections::BTreeMap<CellId, u32> =
+            std::collections::BTreeMap::new();
+        for &key in keys {
+            let Some(mark) = layout::retired_of(key) else { continue };
+            let storage = match layout::kind(key) {
+                layout::Kind::Reference { parent, .. } => match by_parent.get(&parent) {
+                    Some(&storage) => storage,
+                    None => {
+                        let storage = bucket.storage_for(parent).await?;
+                        by_parent.insert(parent, storage);
+                        storage
+                    }
+                },
+                _ => bucket.ratchet().storage(),
+            };
+            marks.push((mark, layout::format_for_storage(storage)));
+        }
         // The creates' futures made first, as `bucket::delete_all`'s batches are: a stream mapping
         // them in holds the closure in its type, which a future awaiting this one is then not seen
         // to be `Send` with.
-        let marking: Vec<_> = marks.iter().map(|mark| mark_retired(bucket, mark)).collect();
+        let marking: Vec<_> =
+            marks.iter().map(|(mark, format)| mark_retired_as(bucket, mark, *format)).collect();
+        let marked: Vec<Result<(), bucket::Refused>> =
+            futures::stream::iter(marking).buffer_unordered(MARKS_AT_ONCE).collect().await;
+        marked.into_iter().collect::<Result<(), _>>()?;
+    }
+    bucket::delete_all(bucket, keys).await?;
+    Ok(())
+}
+
+/// [`retire`] on a single already-resolved non-routed bucket (`self.home` or a reached member in
+/// `RoutedBucket::retire`), using that bucket's own loaded ratchet directly (board 15151).
+#[cfg(feature = "full")]
+pub(crate) async fn retire_direct(
+    bucket: &impl Bucket,
+    keys: &[&str],
+) -> Result<(), bucket::Refused> {
+    if rules().retirements_marked {
+        let format = layout::format_for_storage(bucket.ratchet().storage());
+        let marks: Vec<String> = keys.iter().filter_map(|key| layout::retired_of(key)).collect();
+        let marking: Vec<_> =
+            marks.iter().map(|mark| mark_retired_as(bucket, mark, format)).collect();
         let marked: Vec<Result<(), bucket::Refused>> =
             futures::stream::iter(marking).buffer_unordered(MARKS_AT_ONCE).collect().await;
         marked.into_iter().collect::<Result<(), _>>()?;
@@ -259,22 +300,31 @@ pub(crate) async fn retire(bucket: &impl Bucket, keys: &[&str]) -> Result<(), bu
 /// How many references' marks [`retire`] writes at once.
 const MARKS_AT_ONCE: usize = 16;
 
-/// Writes the mark `key` ([`layout::retired`]): there already, it stands, its bytes everyone's.
-async fn mark_retired(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
-    let format = layout::format_for_storage(bucket.ratchet().storage());
+/// Writes the mark `key` ([`layout::retired`]) encoded at `format`: there already, it stands, its
+/// bytes everyone's.
+async fn mark_retired_as(
+    bucket: &impl Bucket,
+    key: &str,
+    format: u32,
+) -> Result<(), bucket::Refused> {
     bucket::create(bucket, key, layout::encode(&layout::Retired::of_format(format))).await.map(drop)
 }
 
 /// [`retire`]s the reference at `key` alone, a request a step, with no stream of batches, so that a
 /// writer's future, which the uploader's runtime needs `Send`, may await it (TASK-395.10).
 #[cfg(feature = "full")]
-async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
+async fn retire_one(bucket: &impl Bucket, key: &str) -> Result<(), Error> {
     if rules().retirements_marked
         && let Some(mark) = layout::retired_of(key)
     {
-        mark_retired(bucket, &mark).await?;
+        let storage = match layout::kind(key) {
+            layout::Kind::Reference { parent, .. } => bucket.storage_for(parent).await?,
+            _ => bucket.ratchet().storage(),
+        };
+        mark_retired_as(bucket, &mark, layout::format_for_storage(storage)).await?;
     }
-    bucket::delete(bucket, key).await
+    bucket::delete(bucket, key).await?;
+    Ok(())
 }
 
 /// cladefs: whether the host of incarnation `incarnation` was decommissioned, as the bucket of
@@ -304,7 +354,7 @@ mod full_ops {
         origin: Origin,
         child: CellId,
         found: &Head,
-    ) -> Result<(), bucket::Refused> {
+    ) -> Result<(), Error> {
         if rules().references && found.origin() != Some(origin) {
             retire_one(bucket, &layout::reference(origin.parent, origin.at, child)).await?;
         }
@@ -405,7 +455,7 @@ mod full_ops {
         incarnation: u64,
         keys: &PromoteKeys,
     ) -> Result<Promoted, Error> {
-        let storage = bucket.ratchet().storage();
+        let storage = bucket.storage_for(child).await?;
         if storage < layout::STORAGE_PROMOTING_HEAD {
             return Err(Error::FormatGated {
                 family: "storage",

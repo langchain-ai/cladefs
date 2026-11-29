@@ -344,6 +344,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 Err(Error::Refused(refusal)) => {
                     return Err(crate::bucket::Refused { key, refusal }.into());
                 }
+                // Transient member lookup failure: back off and retry, matching `bucket::get`.
                 Err(_) => {
                     failures += 1;
                     self.home.pause(failures).await;
@@ -571,10 +572,10 @@ impl<B: Bucket> crate::mirror::Here for RoutedBucket<B> {
             let mut retired = 0;
             for (target, group) in by_bucket {
                 if target == number {
-                    crate::lifecycle::retire(&*self.home, &group).await?;
+                    crate::lifecycle::retire_direct(&*self.home, &group).await?;
                 } else {
                     let member = self.numbered_answered(target, group[0]).await?;
-                    crate::lifecycle::retire(&*member, &group).await?;
+                    crate::lifecycle::retire_direct(&*member, &group).await?;
                 }
                 retired += group.len();
             }

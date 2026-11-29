@@ -196,7 +196,7 @@ pub async fn registry_once(bucket: &impl Bucket) -> Result<Option<Registry>, Err
 #[cfg(feature = "full")]
 pub(crate) fn unreached(err: &Error) -> bool {
     let read = |key: &str| matches!(err, Error::Read(why) if why.starts_with(key));
-    read(layout::IDENTITY) || read(layout::BUCKETS)
+    read(layout::IDENTITY) || read(layout::BUCKETS) || read(layout::FORMATS)
 }
 
 /// The object at `key` in `bucket`, if any, asked for once.

@@ -771,7 +771,7 @@ impl crate::mirror::Here for SimBucket {
         Box::pin(async move {
             let mut retired = 0;
             for (own, group) in targets {
-                crate::lifecycle::retire(&*own, &group).await?;
+                crate::lifecycle::retire_direct(&*own, &group).await?;
                 retired += group.len();
             }
             Ok(retired)
