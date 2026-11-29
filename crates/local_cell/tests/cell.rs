@@ -4140,3 +4140,422 @@ async fn large_flushes_use_runs_synced_without_reading_raw_segments_back() {
         assert_eq!(read(&reopened, extent(seq), 0, BLOCK), pattern(seq as u8, 0, BLOCK));
     }
 }
+
+/// Backing directory wrapper over [`local_cell::MemDisk`] that injects a transient `StorageFull`
+/// error on `write_at` for one configured path while `fail_write` is armed.
+#[derive(Clone)]
+struct FailPathWriteDir {
+    disk: local_cell::MemDisk,
+    target: Arc<String>,
+    fail_write: Arc<std::sync::atomic::AtomicBool>,
+    failed_writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct FailPathWriteFile {
+    file: local_cell::MemDiskFile,
+    fail: bool,
+    fail_write: Arc<std::sync::atomic::AtomicBool>,
+    failed_writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FailPathWriteDir {
+    fn new(target: String) -> Self {
+        Self {
+            disk: local_cell::MemDisk::new(),
+            target: Arc::new(target),
+            fail_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            failed_writes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    fn wrap(&self, path: &str, file: local_cell::MemDiskFile) -> FailPathWriteFile {
+        FailPathWriteFile {
+            file,
+            fail: path == self.target.as_str(),
+            fail_write: Arc::clone(&self.fail_write),
+            failed_writes: Arc::clone(&self.failed_writes),
+        }
+    }
+}
+
+impl local_cell::File for FailPathWriteFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.file.read_at(buf, offset)
+    }
+
+    fn write_at(&self, buf: &[u8], offset: u64) -> std::io::Result<()> {
+        if self.fail && self.fail_write.load(std::sync::atomic::Ordering::Acquire) {
+            self.failed_writes.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected transient ENOSPC on backing write-back",
+            ));
+        }
+        self.file.write_at(buf, offset)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        self.file.size()
+    }
+
+    fn sync(&self) -> std::io::Result<()> {
+        self.file.sync()
+    }
+}
+
+impl Dir for FailPathWriteDir {
+    type File = FailPathWriteFile;
+
+    fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+        Ok(self.wrap(path, self.disk.create(path, data)?))
+    }
+
+    fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+        Ok(self.wrap(path, self.disk.open(path, data)?))
+    }
+
+    fn remove(&self, path: &str) -> std::io::Result<()> {
+        self.disk.remove(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.disk.rename(from, to)
+    }
+
+    fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.disk.link(from, to)
+    }
+
+    fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.disk.replace(path, bytes)
+    }
+
+    fn create_dir(&self, path: &str) -> std::io::Result<()> {
+        self.disk.create_dir(path)
+    }
+
+    fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
+        self.disk.list(path)
+    }
+
+    fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+        self.disk.sync_dir(path)
+    }
+
+    fn barrier(&self) -> std::io::Result<()> {
+        self.disk.barrier()
+    }
+}
+
+/// When `Segments::fill` evicts an unsynced full segment's raw handle past `FULL_OPEN_LIMIT`
+/// (board 12887), `Cached::drop` calls `Shared::closed()`, which swallows write-back errors and
+/// discards the segment's dirty pages from memory. `Syncs::sync_files` then reopens the empty
+/// backing file by path, `sync()` succeeds, and `commit()` returns `Ok(())` while framing all
+/// zeros into the committed segment.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15159: Shared::closed swallows write-back error on FULL_OPEN_LIMIT eviction causing silent data corruption"]
+async fn evicted_segment_writeback_failure_does_not_silently_corrupt_committed_extent() {
+    let seg0_path = format!("{}/0000000000000", of("open-segments", CELL.id));
+    let backing = FailPathWriteDir::new(seg0_path);
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    // segment_limit() = segment_size + max_extent = 8 KiB (2 blocks per segment).
+    let options = Options {
+        max_extent: BLOCK as u64,
+        segment_size: BLOCK as u64,
+        large_extent: 32 << 10,
+        open_files: 2,
+        ..OPTIONS
+    };
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir, description, options).unwrap();
+
+    // Fill segments 0 and 1, and fill segment 2 up to segment_limit() without committing yet.
+    for seq in 1..=6u64 {
+        cell.write(extent(seq), 0, &pattern(seq as u8, 0, BLOCK)).await.unwrap();
+    }
+
+    // Arm transient ENOSPC on segment 0's raw file right before the write that fills segment 2
+    // (making `full.len() == 3 > FULL_OPEN_LIMIT == 2`) and evicts segment 0's raw handle.
+    backing.fail_write.store(true, std::sync::atomic::Ordering::Release);
+    cell.write(extent(7), 0, &pattern(7, 0, BLOCK)).await.unwrap();
+    backing.fail_write.store(false, std::sync::atomic::Ordering::Release);
+    assert!(
+        backing.failed_writes.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "segment 0 eviction must trigger backing write-back failure"
+    );
+
+    // Either commit must report the failure, or every committed extent must read back intact.
+    if cell.commit(None).await.is_ok() {
+        assert_eq!(
+            read(&cell, extent(1), 0, BLOCK),
+            pattern(1, 0, BLOCK),
+            "commit succeeded after evicted segment write-back failure, but extent 1 is silently corrupted"
+        );
+    }
+}
+
+/// Companion reproducer for the `OwnFiles::sealed` LRU eviction path (board 12887): when a single
+/// commit seals more large extents than `Options::open_files`, `OwnFiles::open` evicts earlier
+/// unsynced framed own-extent handles while `OwnFiles::unsynced` holds only `Weak<F>`. If
+/// `Shared::closed()` hits a transient write-back error, dirty pages are discarded, `Syncs` syncs
+/// the 0-byte backing file with `Ok(())`, and `commit()` succeeds with a permanently lost extent.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15159: Shared::closed swallows write-back error on OwnFiles LRU eviction causing silent data loss on commit"]
+async fn evicted_own_extent_writeback_failure_does_not_silently_commit_empty_file() {
+    let ext1_path = format!("{}/0000000000001", of("extents", CELL.id));
+    let backing = FailPathWriteDir::new(ext1_path);
+    let cache =
+        local_cell::pages::PageCache::without_flusher(local_cell::pages::Options::default());
+    let dir = local_cell::CachedDir::over(backing.clone(), cache);
+    let options = Options { large_extent: BLOCK as u64, open_files: 1, ..OPTIONS };
+    let description = Description { block_size: BLOCK as u32, capacity: 64 << 20, cell: CELL };
+    let cell = LocalCell::create(dir, description, options).unwrap();
+
+    // Two compressible large extents sealed in one commit; `open_files == 1` evicts extent 1's
+    // framed file handle as soon as extent 2 is sealed, before `flush()` runs `Syncs`.
+    let ext1_data = vec![0x5Au8; 2 * BLOCK];
+    let ext2_data = vec![0x6Bu8; 2 * BLOCK];
+    cell.write(extent(1), 0, &ext1_data).await.unwrap();
+    cell.write(extent(2), 0, &ext2_data).await.unwrap();
+
+    backing.fail_write.store(true, std::sync::atomic::Ordering::Release);
+    let committed = cell.commit(None).await;
+    backing.fail_write.store(false, std::sync::atomic::Ordering::Release);
+    assert!(
+        backing.failed_writes.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "own-extent LRU eviction must trigger backing write-back failure"
+    );
+
+    if committed.is_ok() {
+        let mut got = vec![0u8; 2 * BLOCK];
+        cell.read(extent(1), 0, &mut got).expect(
+            "commit succeeded after evicted own-extent write-back failure, but extent 1 is unreadable",
+        );
+        assert_eq!(got, ext1_data);
+    }
+}
+
+/// Directory wrapper over [`MemDir`] that pauses deterministically inside `Dir::settle()` when
+/// armed, letting a test interleave a concurrent `commit_ordered()` between `LocalCell::close`'s
+/// `flush_locked` and `standing.close()`.
+#[derive(Clone)]
+struct PauseSettleDir {
+    dir: MemDir,
+    pause: Arc<std::sync::atomic::AtomicBool>,
+    entered: Arc<std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>>,
+    resume: Arc<std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+}
+
+impl Dir for PauseSettleDir {
+    type File = <MemDir as Dir>::File;
+
+    fn create(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+        self.dir.create(path, data)
+    }
+
+    fn open(&self, path: &str, data: bool) -> std::io::Result<Self::File> {
+        self.dir.open(path, data)
+    }
+
+    fn remove(&self, path: &str) -> std::io::Result<()> {
+        self.dir.remove(path)
+    }
+
+    fn rename(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.dir.rename(from, to)
+    }
+
+    fn link(&self, from: &str, to: &str) -> std::io::Result<()> {
+        self.dir.link(from, to)
+    }
+
+    fn replace(&self, path: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.dir.replace(path, bytes)
+    }
+
+    fn create_dir(&self, path: &str) -> std::io::Result<()> {
+        self.dir.create_dir(path)
+    }
+
+    fn list(&self, path: &str) -> std::io::Result<Vec<String>> {
+        self.dir.list(path)
+    }
+
+    fn sync_dir(&self, path: &str) -> std::io::Result<()> {
+        self.dir.sync_dir(path)
+    }
+
+    fn barrier(&self) -> std::io::Result<()> {
+        self.dir.barrier()
+    }
+
+    fn settle(&self) -> std::io::Result<()> {
+        if self.pause.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.resume.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }
+        self.dir.settle()
+    }
+
+    fn take(&self) -> std::io::Result<()> {
+        self.dir.take()
+    }
+
+    fn let_go(&self) {
+        self.dir.let_go();
+    }
+
+    fn claim(&self) -> std::io::Result<()> {
+        self.dir.claim()
+    }
+
+    fn closing(&self) {
+        self.dir.closing();
+    }
+
+    fn unclaim(&self) {
+        self.dir.unclaim();
+    }
+}
+
+/// `LocalCell::close` flushes pending commits and drops `self.flushing` before calling
+/// `self.dir.settle()`, `checkpoint`, `wait_framed`, and `standing.close()`. A concurrent
+/// `commit_ordered` arriving in that window succeeds (`Ok(())`), yet `close()` never flushes it
+/// before releasing the directory claim and returning `Ok(())` — silently losing the acknowledged
+/// commit on reopen (and leaving it pending for `Drop` to flush without holding the claim).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15161: LocalCell::close drops flushing before standing.close, losing concurrent commit_ordered on reopen"]
+async fn close_does_not_lose_concurrent_commit_ordered() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+    let mem = MemDir::new();
+    let dir = PauseSettleDir {
+        dir: mem.clone(),
+        pause: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        entered: Arc::new(std::sync::Mutex::new(Some(entered_tx))),
+        resume: Arc::new(std::sync::Mutex::new(Some(resume_rx))),
+    };
+    let cell = Arc::new(create(dir.clone(), 64 << 20));
+    cell.write(extent(1), 0, &pattern(1, 0, BLOCK)).await.unwrap();
+    cell.commit(Some(b"v1")).await.unwrap();
+
+    // Pause `close()` right after its flush, inside `self.dir.settle()`, before `standing.close()`.
+    dir.pause.store(true, std::sync::atomic::Ordering::Release);
+    let closer = {
+        let cell = Arc::clone(&cell);
+        tokio::spawn(async move { cell.close().await })
+    };
+    entered_rx.recv().unwrap();
+
+    // A concurrent write + ordered commit arrives while `close()` is past its flush.
+    cell.write(extent(2), 0, &pattern(2, 0, BLOCK)).await.unwrap();
+    let concurrent = cell.commit_ordered(Some(b"v2")).await;
+
+    resume_tx.send(()).unwrap();
+    closer.await.unwrap().unwrap();
+
+    // Reopen immediately while the closed `Arc<LocalCell>` is still alive (explicitly allowed by
+    // `LocalCell::close`'s contract).
+    let reopened = LocalCell::open(mem, OPTIONS).unwrap();
+    if concurrent.is_ok() {
+        assert_eq!(
+            reopened.root().unwrap(),
+            b"v2",
+            "concurrent commit_ordered returned Ok(()) and close() returned Ok(()), yet reopened cell lost commit v2"
+        );
+        assert_eq!(read(&reopened, extent(2), 0, BLOCK), pattern(2, 0, BLOCK));
+    }
+    drop(reopened);
+    drop(cell);
+}
+
+/// `Recovering::open_ephemeral` and `Recovering::open_ephemeral_delta` compute `next_sequence`
+/// solely from live own extents, ignoring `replay.next_sequence` and `spent`. Because ephemeral
+/// cells have no uploader/writer-epoch floor (`sequence_floor == 0`), freeing the highest-sequence
+/// own extent and reopening causes `info().next_sequence` (and `EphemeralDelta::next_sequence`) to
+/// regress into `spent`, causing subsequent writes using `info().next_sequence` to fail with
+/// `SpentExtent`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15160: open_ephemeral and open_ephemeral_delta regress next_sequence into spent after freeing highest own extent"]
+async fn reopened_ephemeral_cell_does_not_regress_next_sequence_into_spent() {
+    let child = bucket_cell::layout::test_cell(202);
+    let keys = bucket_cell::keys::Ring::writing_under(
+        child,
+        extent_frame::Secret::from_bytes(&[0x42u8; 32]),
+    );
+    let dir = MemDir::new();
+    let checkpoint = local_cell::LocalCheckpoint::root(1 << 30, b"wrapped".to_vec());
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: child };
+    LocalCell::make_ephemeral(
+        &dir,
+        description,
+        Some("memory:///p"),
+        Some(local_cell::Kind::Fxfs),
+        &checkpoint,
+        keys.encrypting(),
+        |_| Ok(()),
+    )
+    .unwrap();
+
+    let options = Options { segment_size: BLOCK as u64, ..Options::default() };
+    let open_eph = || {
+        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let opening = local_cell::EphemeralOpening {
+            parent: None,
+            keys: Arc::clone(&keys),
+            cache: None,
+            held: None,
+        };
+        let cell = recovering.open_ephemeral(options, opening).unwrap();
+        cell.made().unwrap();
+        cell
+    };
+
+    let own = |seq: u64| ExtentId::new(child.id, seq);
+    let cell = open_eph();
+    cell.write(own(0), 0, &[1; BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    cell.write(own(1), 0, &[2; BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    assert_eq!(cell.info().unwrap().next_sequence, 2);
+
+    // Free the highest-sequence own extent (1) and commit; sequence 1 is now spent.
+    cell.free(own(1)).unwrap();
+    cell.commit(None).await.unwrap();
+    assert_eq!(cell.info().unwrap().next_sequence, 2);
+    cell.close().await.unwrap();
+    drop(cell);
+
+    // Check promotion delta (`open_ephemeral_delta`): next_sequence must stay past spent.
+    {
+        let delta = LocalCell::recover_unmade(dir.clone())
+            .unwrap()
+            .open_ephemeral_delta(Arc::clone(&keys))
+            .unwrap();
+        assert!(
+            delta.next_sequence() >= 2 && !delta.spent().contains(delta.next_sequence()),
+            "EphemeralDelta::next_sequence() regressed to spent sequence {}",
+            delta.next_sequence()
+        );
+    }
+
+    // Check normal reopen (`open_ephemeral`): minting `info().next_sequence` must succeed.
+    let reopened = open_eph();
+    let next = reopened.info().unwrap().next_sequence;
+    assert!(
+        next >= 2,
+        "reopened ephemeral cell returned spent next_sequence {next} (expected >= 2)"
+    );
+    reopened
+        .write(own(next), 0, &[3; BLOCK])
+        .await
+        .expect("writing at reopened info().next_sequence must not fail with SpentExtent");
+    reopened.commit(None).await.unwrap();
+    assert_eq!(read(&reopened, own(next), 0, BLOCK), [3; BLOCK]);
+}

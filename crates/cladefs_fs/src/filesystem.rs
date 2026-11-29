@@ -2372,4 +2372,48 @@ mod tests {
             fs.close().await.unwrap().check().await.unwrap();
         });
     }
+
+    /// `Node::write_slice` (`write_fuse`) passes `is_last && kill_priv` and `is_last && kill_cap`
+    /// to `fxfs.write_at`, clearing `S_ISUID`/`S_ISGID`/`security.capability` only on the last
+    /// 1 MiB chunk. If a multi-chunk write (`> WRITE_CHUNK`) fails on a later chunk (e.g. ENOSPC),
+    /// chunk 0's attacker-controlled bytes remain persisted in the file while its setuid bit and
+    /// `security.capability` xattr remain intact.
+    #[test]
+    #[ignore = "board 15162: multi-chunk write_fuse leaves S_ISUID and security.capability intact on partial ENOSPC failure"]
+    fn partial_multi_chunk_write_fuse_clears_setuid_and_capabilities() {
+        block_on(async {
+            let fs = Filesystem::format(Storage::memory(4 << 20)).await.unwrap();
+            let (file, _) = fs.root().create(b"suid", 0o755, OWNER).await.unwrap();
+            file.setattr(&SetAttr { perm: Some(0o4755), ..Default::default() }).await.unwrap();
+            file.setxattr(b"security.capability", b"\x01\x00\x00\x02", XattrMode::Set)
+                .await
+                .unwrap();
+            assert_eq!(file.getattr().await.unwrap().mode() & 0o4000, 0o4000);
+            assert_eq!(file.getxattr(b"security.capability").await.unwrap(), b"\x01\x00\x00\x02");
+
+            // Multi-chunk write (> 1 MiB WRITE_CHUNK): chunk 0 persists 1 MiB of 0xAA, then a
+            // later chunk fails with ENOSPC on the 4 MiB filesystem.
+            let payload = vec![0xAA; 3 << 20];
+            let err = file.write_fuse(0, &payload, true, true).await.unwrap_err();
+            assert_eq!(err, Errno::ENOSPC);
+
+            // Confirm chunk 0 was persisted into the file.
+            assert_eq!(file.read_vec(0, 4096).await.unwrap(), vec![0xAA; 4096]);
+
+            // Because file contents were modified, S_ISUID and security.capability must be cleared.
+            let mode = file.getattr().await.unwrap().mode();
+            assert_eq!(
+                mode & 0o6000,
+                0,
+                "partial multi-chunk write_fuse modified file data while leaving mode {mode:#o} privileged"
+            );
+            assert_eq!(
+                file.getxattr(b"security.capability").await,
+                Err(Errno::ENODATA),
+                "partial multi-chunk write_fuse modified file data while leaving security.capability intact"
+            );
+            drop(file);
+            fs.close().await.unwrap().check().await.unwrap();
+        });
+    }
 }
