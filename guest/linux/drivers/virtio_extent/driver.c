@@ -770,7 +770,8 @@ static int vext_stream_receiver(void *data)
 		 */
 		for (;;) {
 			spin_lock_irq(&stream->lock);
-			sending = READ_ONCE(stream->sending) == tag;
+			/* A request's tag is a u32: U64_MAX, `sending` between sends, waits for none. */
+			sending = tag <= U32_MAX && READ_ONCE(stream->sending) == tag;
 			if (!sending || stream->error || stream->broken) {
 				req = !sending && tag <= U32_MAX ? xa_erase(&stream->in_flight, tag) : NULL;
 				spin_unlock_irq(&stream->lock);
