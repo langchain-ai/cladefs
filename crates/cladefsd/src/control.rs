@@ -607,6 +607,7 @@ fn stat_response(state: cells::CellState) -> StatCellResponse {
         placement_token: state.placement.unwrap_or(0),
         disk_bytes: state.disk.bytes,
         disk_charged_bytes: state.disk.charged,
+        disk_granted_bytes: state.disk.granted,
     }
 }
 

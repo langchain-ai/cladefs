@@ -73,6 +73,9 @@ pub struct Vm {
     /// cladefs: the extent daemon whose memory backend its memory is, if it is
     /// ([`Vm::memory_backend`]).
     memory_backend: Option<PathBuf>,
+    /// cladefs: send extent-store requests over vsock (`VIRTIO_EXTENT_F_STREAM` + `F_GRANT`)
+    /// regardless of `CLADEFS_EXTENT_STREAM` ([`Vm::stream`], board 14982).
+    force_stream: bool,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -154,6 +157,7 @@ impl Vm {
             kill_instead: None,
             loops: Vec::new(),
             memory_backend: None,
+            force_stream: false,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_cell(Path::new("0/0"), Path::new(&cladefsd), false);
@@ -577,10 +581,16 @@ impl Vm {
         boot_args.push_str(" -- ");
         boot_args.push_str(test_case);
         self.config["boot-source"]["boot_args"] = boot_args.into();
-        if extent_stream()? || self.has_pmem_window() {
+        if self.force_stream || extent_stream()? || self.has_pmem_window() {
             self.stream_extents();
         }
         Ok(self.config)
+    }
+
+    /// cladefs: forces the stream transport (`F_STREAM` and `F_GRANT`) on every extent-store
+    /// device of this VM regardless of `CLADEFS_EXTENT_STREAM` (board 14982).
+    pub fn stream(&mut self) {
+        self.force_stream = true;
     }
 
     /// cladefs: `overrides`, a snapshot load's `cladefs_overrides`, with each of the extent-store

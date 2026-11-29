@@ -75,6 +75,7 @@ fn cells_through_the_control_api() {
             placement_token: 1,
             disk_bytes: stat.disk_bytes,
             disk_charged_bytes: stat.disk_charged_bytes,
+            disk_granted_bytes: 0,
         }
     );
     // Closed, framed and uploaded: what it takes, and of no data to frame or seal, a reserve of

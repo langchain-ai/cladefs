@@ -2090,6 +2090,7 @@ mod cli {
             placement_token,
             disk_bytes,
             disk_charged_bytes,
+            disk_granted_bytes,
         } = stat;
         serde_json::json!({
             "tenant": base32_id::Short(*tenant).to_string(),
@@ -2119,6 +2120,7 @@ mod cli {
             "ephemeral": ephemeral,
             "disk_bytes": disk_bytes,
             "disk_charged_bytes": disk_charged_bytes,
+            "disk_granted_bytes": disk_granted_bytes,
         })
     }
 

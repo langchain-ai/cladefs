@@ -437,3 +437,40 @@ Each cell's charge (`Footprint::charged`: bytes, reserve, pledges) is reported i
 (`disk_bytes`, `disk_charged_bytes`) and as `cladefsd_cell_disk_bytes{cell}` and
 `cladefsd_cell_disk_charged_bytes{cell}`, so that a placement can weigh a fork by what it costs.
 `Tally::committed` is `Tally::charged`.
+
+## Host-admitted grants (2026-11-29, board 14982, hotbed question 663)
+
+Refusing guest writes directly at host admission (`Footprint::admit`) refused the guest Fxfs's own
+journal and compaction writes too, because the host cannot distinguish them from data writes. Fxfs
+assumes its block/extent device never fails a write for lack of space; a refused journal flush calls
+`Journal::terminate`, after which every later write and sync fails `EIO` until remount.
+
+The user chose **host-admitted grants** (hotbed question 663): the host admits a **grant** ceiling
+ahead of writes, and the guest Fxfs budgets every reservation and allocation against
+`min(device_size, granted)`.
+
+- **Wire (doc-4 v6):** `VIRTIO_EXTENT_F_GRANT` (offered with `VIRTIO_EXTENT_F_STREAM`) and
+  `VIRTIO_EXTENT_T_RESERVE` (`ReserveArgs { grant: le64 }`), an absolute ceiling of bytes the cell
+  may hold as `INFO`'s `used` counts them. An absolute ceiling makes resends idempotent. Raising it
+  past the disk allowance or tenant limit returns `ENOSPC` and leaves the old grant in force;
+  lowering it returns room and is never refused even while full.
+- **Host (`LocalCell::grant`):** holds a standing pledge on the cell's `Footprint` equal to
+  `footprint.admitted(rest, rest)` where `rest = ceiling - unavailable` (the worst-case charge of
+  filling the unspent grant with new extents). As writes begin and land and as frees and commits
+  happen, `LocalCell::regrant` updates the standing pledge on the cell's current counts. Any write
+  whose cell stays within its grant (`unavailable + grows <= ceiling`) takes an unrefusable
+  `Footprint::admit_granted` pledge instead of `Footprint::admit`. A write past the grant still goes
+  through `Footprint::admit` and may be refused `ENOSPC`. The grant drops when the cell closes (and
+  on snapshot restore onto a new fork), not on stream reconnects within one opening.
+- **Guest (`fxfs` `Allocator`):** keeps `granted` and budgets `reserve`, `reserve_with`,
+  `allocate_in`, `needs_sync`, and `init_metadata_reservation` against `budget() = min(device_size,
+  granted)`. Before sync reservations (`new_transaction`, `commit_and_continue`,
+  `dirty_reservation`, `object_manager` metadata setup, unreserved `allocate_in`, and
+  `rotate_journal_span` after thaw), async `make_room(amount)` serializes `RESERVE` asks and
+  requests `target + max(64 MiB, target / 8)` (falling back to exact `target` on `NoRoom`). If the
+  host refuses even `target`, the subsequent Fxfs reservation returns `NoSpace` cleanly while
+  already-reserved journal and compaction writes remain strictly within `granted`. After
+  `did_flush_device` frees dead extents, `give_back` lowers `granted` back to `held + chunk` once
+  spare exceeds two chunks, returning unused pledges to the host.
+- **Observability:** each cell's current grant ceiling is reported in `StatCell`
+  (`disk_granted_bytes`) and `cladefsd_cell_disk_granted_bytes{cell}`.

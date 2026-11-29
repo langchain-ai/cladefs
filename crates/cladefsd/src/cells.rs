@@ -1711,12 +1711,17 @@ pub(super) struct CellState {
 pub(super) struct Charged {
     pub bytes: u64,
     pub charged: u64,
+    pub granted: u64,
 }
 
 impl Charged {
     /// `open_cell`'s.
     pub fn of(open_cell: &OpenCell) -> Self {
-        Self { bytes: open_cell.disk_bytes(), charged: open_cell.disk_charged() }
+        Self {
+            bytes: open_cell.disk_bytes(),
+            charged: open_cell.disk_charged(),
+            granted: open_cell.granted().ok().flatten().unwrap_or(0),
+        }
     }
 }
 

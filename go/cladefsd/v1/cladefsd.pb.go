@@ -3370,6 +3370,9 @@ type StatCellResponse struct {
 	// reserve, which an ephemeral cell's in-place framing keeps small), and its writes admitted but
 	// not landed. What a placement weighs a fork's cost by (board 14868).
 	DiskChargedBytes uint64 `protobuf:"varint,35,opt,name=disk_charged_bytes,json=diskChargedBytes,proto3" json:"disk_charged_bytes,omitempty"`
+	// The grant ceiling its guest currently holds (doc-4's `F_GRANT` / `RESERVE`, board 14982),
+	// in bytes of cell usage (`INFO`'s `used`), or 0 if the cell holds no grant.
+	DiskGrantedBytes uint64 `protobuf:"varint,36,opt,name=disk_granted_bytes,json=diskGrantedBytes,proto3" json:"disk_granted_bytes,omitempty"`
 	unknownFields    protoimpl.UnknownFields
 	sizeCache        protoimpl.SizeCache
 }
@@ -3589,6 +3592,13 @@ func (x *StatCellResponse) GetDiskBytes() uint64 {
 func (x *StatCellResponse) GetDiskChargedBytes() uint64 {
 	if x != nil {
 		return x.DiskChargedBytes
+	}
+	return 0
+}
+
+func (x *StatCellResponse) GetDiskGrantedBytes() uint64 {
+	if x != nil {
+		return x.DiskGrantedBytes
 	}
 	return 0
 }
@@ -6566,7 +6576,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x10SyncCellResponse\"C\n" +
 	"\x0fStatCellRequest\x12\x16\n" +
 	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x03 \x01(\x04R\x04cellJ\x04\b\x01\x10\x02\"\x8a\b\n" +
+	"\x04cell\x18\x03 \x01(\x04R\x04cellJ\x04\b\x01\x10\x02\"\xb8\b\n" +
 	"\x10StatCellResponse\x12\x1a\n" +
 	"\bcapacity\x18\x02 \x01(\x04R\bcapacity\x12\x12\n" +
 	"\x04used\x18\x03 \x01(\x04R\x04used\x12\x1c\n" +
@@ -6599,7 +6609,8 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x0fplacement_token\x18! \x01(\x04R\x0eplacementToken\x12\x1d\n" +
 	"\n" +
 	"disk_bytes\x18\" \x01(\x04R\tdiskBytes\x12,\n" +
-	"\x12disk_charged_bytes\x18# \x01(\x04R\x10diskChargedBytesJ\x04\b\x01\x10\x02J\x04\b\x15\x10\x16J\x04\b\x16\x10\x17J\x04\b\x18\x10\x19J\x04\b\x19\x10\x1aJ\x04\b\x1a\x10\x1bJ\x04\b\x1b\x10\x1cJ\x04\b\x1c\x10\x1dR\breplicasR\rconfigurationR\bdegradedR\n" +
+	"\x12disk_charged_bytes\x18# \x01(\x04R\x10diskChargedBytes\x12,\n" +
+	"\x12disk_granted_bytes\x18$ \x01(\x04R\x10diskGrantedBytesJ\x04\b\x01\x10\x02J\x04\b\x15\x10\x16J\x04\b\x16\x10\x17J\x04\b\x18\x10\x19J\x04\b\x19\x10\x1aJ\x04\b\x1a\x10\x1bJ\x04\b\x1b\x10\x1cJ\x04\b\x1c\x10\x1dR\breplicasR\rconfigurationR\bdegradedR\n" +
 	"members_upR\x0factive_replicasR\fforced_after\"\x12\n" +
 	"\x10ListCellsRequest\"L\n" +
 	"\x11ListCellsResponse\x127\n" +

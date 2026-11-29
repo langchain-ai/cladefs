@@ -953,6 +953,9 @@ message StatCellResponse {
   // reserve, which an ephemeral cell's in-place framing keeps small), and its writes admitted but
   // not landed. What a placement weighs a fork's cost by (board 14868).
   uint64 disk_charged_bytes = 35;
+  // The grant ceiling its guest currently holds (doc-4's `F_GRANT` / `RESERVE`, board 14982),
+  // in bytes of cell usage (`INFO`'s `used`), or 0 if the cell holds no grant.
+  uint64 disk_granted_bytes = 36;
 }
 
 // Asks for the cells the daemon serves.

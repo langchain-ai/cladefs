@@ -68,10 +68,11 @@
 //!   allowance, and the `other` bytes used on it that the daemon counts as none of its own, an
 //!   uncounted writer's on a dedicated disk; `cladefsd_host_disk_pressure{device}`, 1 while under
 //!   pressure.
-//! - cladefs: `cladefsd_cell_disk_bytes{cell}` and `cladefsd_cell_disk_charged_bytes{cell}`: for
-//!   each open cell, what its files take of its host disk, and what it is charged there, its
-//!   reserve and writes admitted too, which the disk's allowance and its tenant's limit and share
-//!   weigh (doc-22, board 14868).
+//! - cladefs: `cladefsd_cell_disk_bytes{cell}`, `cladefsd_cell_disk_charged_bytes{cell}`, and
+//!   `cladefsd_cell_disk_granted_bytes{cell}`: for each open cell, what its files take of its host
+//!   disk, what it is charged there (its reserve and writes admitted too, which the disk's
+//!   allowance and its tenant's limit and share weigh), and its guest's current host-admitted
+//!   grant ceiling (doc-22, boards 14868, 14982).
 //! - `cladefsd_upload_pending_bytes{cell}`, `cladefsd_upload_oldest_pending_seconds
 //!   {cell}` and `cladefsd_upload_stalls_total{cell}`: for each open cell whose commits
 //!   upload, its commits' bytes not yet uploaded, how long the oldest of them has waited, and how
@@ -757,9 +758,10 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
 
     laps.lap("uploads");
 
-    // cladefs: what each open cell takes of its host disk and is charged there (board 14868).
+    // cladefs: what each open cell takes of its host disk, is charged there, and holds as its
+    // guest's grant ceiling (boards 14868, 14982).
     let charges = crate::cells::disk_charges(daemon);
-    let series: [(&str, &str, fn(&crate::cells::Charged) -> u64); 2] = [
+    let series: [(&str, &str, fn(&crate::cells::Charged) -> u64); 3] = [
         ("cell_disk_bytes", "Bytes a cell's files take of its host disk, by its cell.", |c| {
             c.bytes
         }),
@@ -768,6 +770,12 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
             "What a cell is charged against its host disk's allowance and its tenant's limit: what \
              it takes, its reserve and its writes admitted, by its cell.",
             |c| c.charged,
+        ),
+        (
+            "cell_disk_granted_bytes",
+            "The host-admitted grant ceiling a cell's guest holds (doc-4's RESERVE), in bytes of \
+             cell usage, by its cell.",
+            |c| c.granted,
         ),
     ];
     for (name, help, value) in series {

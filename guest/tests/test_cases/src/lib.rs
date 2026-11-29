@@ -36,6 +36,8 @@ mod test_fxfs_guest_resize;
 use test_fxfs_guest_resize::TestFxfsGuestResize;
 mod test_fxfs_guest_pressure;
 use test_fxfs_guest_pressure::TestFxfsGuestPressure;
+mod test_fxfs_guest_disk_full;
+use test_fxfs_guest_disk_full::TestFxfsGuestDiskFull;
 mod test_fxfs_guest_stats;
 use test_fxfs_guest_stats::TestFxfsGuestStats;
 mod test_fxfs_guest_live_fork;
@@ -363,6 +365,11 @@ pub fn test_cases() -> Vec<TestCase> {
             "fxfs-guest-pressure",
             &[Tag::Kernel, Tag::Nightly],
             Box::new(TestFxfsGuestPressure),
+        ),
+        TestCase::new(
+            "fxfs-guest-disk-full",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestFxfsGuestDiskFull),
         ),
         TestCase::new(
             "fxfs-guest-stats",
