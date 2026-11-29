@@ -4806,6 +4806,51 @@ fn tenants_take_no_cell_by_naming_it() {
     assert_eq!(read(&client, extent, 0, BLOCK), Ok(pattern(4, BLOCK)));
 }
 
+/// Board 2770 (TASK-664): a granted tenant restoring another tenant's version not shared into a
+/// cell of its own already there is refused, as a restore into a new cell is, and the version's
+/// cell is never opened for it. `open_held` asks `cells::at_version` whether the cell there holds
+/// the version's state before any check that the version is shared (`lifecycle`'s, on forks
+/// alone): it opens and recovers the other tenant's version, and answers `Ok` if the cell holds
+/// what the version does and `EEXIST` if not, an oracle of another tenant's state.
+#[test]
+#[ignore = "board 2770: a restore into an existing cell opens another tenant's unshared version, answering whether it holds it"]
+fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let (their_socket, our_socket) =
+        (serve_tenant_at(dir.path(), 1), serve_tenant_at(dir.path(), 2));
+    let theirs = CellClient::connect(&their_socket, "0/0", 1 << 24).unwrap();
+    theirs.commit(Some(b"theirs")).unwrap();
+    let version = theirs.make_version().unwrap();
+    assert_eq!(version.tenant, 1);
+    // Tenant 2's cells: one holding what the version does, one another state.
+    let ours = |root: &[u8]| {
+        let client = CellClient::connect(&our_socket, "0/0", 1 << 24).unwrap();
+        client.commit(Some(root)).unwrap();
+        let cell = cladefs_core::CellId { tenant: 2, id: client.cell() }.to_string();
+        drop(client);
+        cell
+    };
+    let (same, other) = (ours(b"theirs"), ours(b"ours"));
+
+    let opens = daemon.kept_opens.load(std::sync::atomic::Ordering::Relaxed);
+    let restored = |at: &str| {
+        let restored = CellClient::connect_forked(&our_socket, at, version, 1 << 24);
+        restored.map(drop).map_err(|error| error.errno())
+    };
+    let answers = (restored(&same), restored(&other));
+    let opened = daemon.kept_opens.load(std::sync::atomic::Ordering::Relaxed) - opens;
+    assert_eq!(
+        (answers, opened),
+        ((Err(Some(Errno::EACCES)), Err(Some(Errno::EACCES))), 0),
+        "(restores into the cell holding the version's state, into the other), the version's \
+         cell opened"
+    );
+    drop(theirs);
+}
+
 /// TASK-150.5: a connection has one cell, however many `OPEN`s its VM process has in flight: the
 /// second, as the first waits for its cell's last holder to let it go, is refused, holding
 /// nothing, and both cells open for others once the connection goes.
