@@ -88,7 +88,7 @@ impl ManagedDisk {
             Some(cap) => allowance.min(cap),
             None => allowance,
         };
-        effective.saturating_sub(self.host_disk.cells.committed())
+        effective.saturating_sub(self.host_disk.cells.charged())
     }
 }
 

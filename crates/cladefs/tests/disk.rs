@@ -25,10 +25,13 @@ use tonic::Code;
 /// The extents VMs write, of a MiB each.
 const EXTENT: u64 = 1 << 20;
 
-/// What a write of one, a new extent's, is admitted as until its commit: it, and what its cell's
-/// own work may add for it as raw data and as an extent open (doc-22); once committed, the open
-/// extent's share goes.
-const ADMITTED: u64 = (1 + 2 * bucket_cell::host_disk::RESERVE_FACTOR) * EXTENT;
+/// The most a write of one, a new extent's, is admitted as until its commit: it, and what its
+/// cell's own work may add for it as raw data and as an extent open (doc-22); once committed, the
+/// open extent's share goes.
+const ADMITTED: u64 = RESERVE.admitted(EXTENT, EXTENT);
+
+/// How the cells of these tests, kept in the bucket, reserve.
+const RESERVE: local_cell::footprint::Reserve = local_cell::footprint::Reserve::BUCKET;
 
 /// Extent `seed`'s bytes, which don't compress: as a closed segment's framing would otherwise
 /// shrink them.
@@ -123,12 +126,14 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
         assert!(counted(&path) <= STORE_MADE, "{} takes {} bytes", path.display(), counted(&path));
     }
 
-    // 16 MiB more, its VMs writing its forks, uncommitted, which none uploads: room for them as
-    // admitted, past what its cells, open, take and reserve.
+    // 16 MiB more, its VMs writing its forks, uncommitted, which none uploads: room for them, four
+    // for each fork, and each fork's reserve for its four, past what its cells, open, take and
+    // reserve.
     let vms: Vec<_> =
         forks.iter().map(|&fork| CellClient::connect_cell(&acme_socket, fork).unwrap()).collect();
     let (open, _) = daemon.tenant_disk(Some(1)).unwrap();
-    let limit = open + daemon.tenant_reserved(Some(1)) + 16 * ADMITTED;
+    let four = 4 * EXTENT;
+    let limit = open + daemon.tenant_reserved(Some(1)) + 4 * (four + RESERVE.of(four, four));
     daemon.set_disk_limit(Some(1), Some(limit)).unwrap();
     assert_eq!(daemon.tenant_disk(Some(1)).unwrap(), (open, Some(limit)));
     let mut written = 0;
@@ -172,7 +177,7 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
     for vm in &vms {
         vm.commit(None).unwrap();
     }
-    let open_share = ADMITTED - (1 + bucket_cell::host_disk::RESERVE_FACTOR) * EXTENT;
+    let freed = 4 * (RESERVE.of(four, four) - RESERVE.of(four, 0));
     let mut more = 0;
     let refused = loop {
         let vm = &vms[more as usize % vms.len()];
@@ -182,7 +187,7 @@ fn tenants_past_their_disk_limits_are_refused_while_others_write() {
         }
     };
     assert_eq!(refused, Errno::ENOSPC);
-    assert!((16 * open_share / ADMITTED..=16).contains(&more), "{more} more admitted");
+    assert!((freed / ADMITTED..=16).contains(&more), "{more} more admitted");
 
     // What it wrote, freed and uploaded, leaves the disk: it writes again.
     let connected = vms.len();

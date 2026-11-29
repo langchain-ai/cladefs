@@ -324,6 +324,37 @@ struct Pending<F> {
     entries: BTreeSet<SegmentId>,
 }
 
+/// cladefs: the bytes what a flush took sealed, its footprint's reserve covering what the flush
+/// may hold of them in its log's records until it goes: the flush done, or failed, as the cell
+/// then is (doc-22, board 14868).
+struct Flushing<'a> {
+    footprint: Option<&'a Arc<crate::footprint::Footprint>>,
+    sealed: u64,
+}
+
+impl<'a> Flushing<'a> {
+    fn of<F>(
+        footprint: Option<&'a Arc<crate::footprint::Footprint>>,
+        commits: &[Pending<F>],
+    ) -> Self {
+        let sealed = commits.iter().map(|pending| sealed_bytes(&pending.records)).sum();
+        Self { footprint, sealed }
+    }
+}
+
+impl Drop for Flushing<'_> {
+    fn drop(&mut self) {
+        if let Some(footprint) = self.footprint {
+            footprint.unflushed(self.sealed, false);
+        }
+    }
+}
+
+/// cladefs: the bytes of the runs a commit, recorded as `records`, sealed.
+fn sealed_bytes(records: &[(SegmentId, u64, Contents)]) -> u64 {
+    records.iter().map(|(_, _, contents)| LogRecord::run_bytes(contents)).sum()
+}
+
 /// cladefs: the logs a flush appends commits' records to, by their segments ([`LocalCell::flush`]).
 /// cladefs: what flushes keep between them: the logs they append commits' records to, by their
 /// segments, and the raw files a flush holding its commits' runs left unsynced, which the next
@@ -1181,6 +1212,14 @@ impl<D: Dir> LocalCell<D> {
             keys,
             ephemeral,
         } = assembled;
+        // cladefs: its footprint reserves for its own work as it frames and seals: in place, if it
+        // is ephemeral (doc-22, board 14868).
+        if let Some(footprint) = dir.footprint() {
+            footprint.set_reserve(match ephemeral.is_some() {
+                true => crate::footprint::Reserve::ephemeral(options.held_most),
+                false => crate::footprint::Reserve::bucket(options.held_most),
+            });
+        }
         let mut uncommitted = Uncommitted::default();
         // cladefs: a cell saying no capacity has the cell's, which its next commit sets in it
         // (TASK-165.3).
@@ -2661,6 +2700,11 @@ impl<D: Dir> LocalCell<D> {
             .map(|(number, key)| (segment_path(number), key))
             .collect();
         state.epoch = epoch;
+        // cladefs: what it sealed, which its flush may hold in its log's records: its footprint's
+        // reserve covers it until then (doc-22, board 14868).
+        if let Some(footprint) = self.dir.footprint() {
+            footprint.unflushed(sealed_bytes(&records), true);
+        }
         // Queued while the state is locked, so that commits queue in their order.
         let pending = Pending { epoch, syncs, records, doomed, leaving, entries };
         self.durability.with(Mutex::lock).push(epoch, pending);
@@ -3472,6 +3516,7 @@ impl<D: Dir> LocalCell<D> {
             let durable = match batch {
                 None => self.durability.with(Mutex::lock).local(),
                 Some(Due { last, commits }) => {
+                    let _flushing = Flushing::of(self.dir.footprint(), &commits);
                     timed.commits = commits.len();
                     let staged = match self.stage_fast_wal(&commits) {
                         Ok(staged) => staged,
@@ -3514,6 +3559,7 @@ impl<D: Dir> LocalCell<D> {
         let durable = match batch {
             None => self.durability.with(Mutex::lock).local(),
             Some(Due { last, mut commits }) => {
+                let _flushing = Flushing::of(self.dir.footprint(), &commits);
                 let records = match self.make_durable(logs, &mut commits, timed) {
                     Ok(records) => records,
                     Err(error) => {

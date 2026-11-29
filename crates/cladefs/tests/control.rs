@@ -73,7 +73,17 @@ fn cells_through_the_control_api() {
             ephemeral: false,
             // Never placed: the daemon's placement's, CLADEFSD_TOKEN (board 13879).
             placement_token: 1,
+            disk_bytes: stat.disk_bytes,
+            disk_charged_bytes: stat.disk_charged_bytes,
         }
+    );
+    // Closed, framed and uploaded: what it takes, and of no data to frame or seal, a reserve of
+    // the one open cell's alone, as the stat opened it (board 14868).
+    assert!(stat.disk_bytes > 64 << 10, "{stat:?}");
+    assert_eq!(
+        stat.disk_charged_bytes,
+        stat.disk_bytes + bucket_cell::host_disk::RESERVE_PER_STORE,
+        "{stat:?}"
     );
 
     daemon.resize(cell, 2 * CAPACITY).unwrap();

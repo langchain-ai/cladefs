@@ -7980,7 +7980,7 @@ fn failed_writeback_preserves_disk_admission() {
     let file = dir.create("data", true).unwrap();
     let page = local_cell::pages::PAGE;
     // Room for one page admitted: it, and what its cell's own work may add for it (doc-22).
-    let admitted = (1 + bucket_cell::host_disk::RESERVE_FACTOR) * page;
+    let admitted = local_cell::footprint::Reserve::BUCKET.admitted(page, 0);
     let footprint = dir.footprint();
     let limit = disk.used() + footprint.reserved() + admitted;
     crate::disk::set_limit(Some(tenant), Some(limit)).unwrap();

@@ -498,7 +498,7 @@ fn govern_disks(
         let effective_size = disk.effective_capacity(sample.size);
         let cap_headroom = crate::governor::disk_headroom(effective_size, headroom_spec);
         let headroom = fs_headroom.min(cap_headroom);
-        let spare = allowance.saturating_sub(disk.cells.committed());
+        let spare = allowance.saturating_sub(disk.cells.charged());
         // Derived first: each part cache shard on this disk keeps what the cells leave (capped by
         // any per-disk `cache_cap`), down a band below it once it must give back, so that it
         // doesn't evict at every look.
@@ -589,7 +589,7 @@ pub(super) fn host_disks_on(
         (
             "cladefsd_host_disk_spare_bytes",
             "What the cells on a disk leave of its allowance.",
-            |disk, _| disk.allowance().saturating_sub(disk.cells.committed()),
+            |disk, _| disk.allowance().saturating_sub(disk.cells.charged()),
         ),
         (
             "cladefsd_host_disk_other_bytes",
@@ -671,8 +671,8 @@ fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) 
         on_disk.iter().for_each(|allotment| allotment.set_share(None));
         return;
     }
-    let allotted: u64 = on_disk.iter().map(|allotment| allotment.committed()).sum();
-    let others = disk.cells.committed().saturating_sub(allotted);
+    let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
+    let others = disk.cells.charged().saturating_sub(allotted);
     let weighted: Vec<_> =
         on_disk.iter().enumerate().map(|(at, allotment)| (at as u64, allotment.weight())).collect();
     for (at, share) in crate::governor::shares(allowance.saturating_sub(others), &weighted) {
@@ -702,8 +702,9 @@ mod tests {
         let opened = HostDir::new(&cell_dir).unwrap();
         let footprint = opened.footprint().clone();
         let empty = disk.used();
-        // A MiB written to no file the cell frames is admitted as four: it, and its reserve.
-        let admitted = (1 + bucket_cell::host_disk::RESERVE_FACTOR) * MIB;
+        // A MiB written to no file the cell frames is admitted as two: it, and its framing.
+        let admitted = local_cell::footprint::Reserve::BUCKET.admitted(MIB, 0);
+        assert_eq!(admitted, 2 * MIB);
         set_limit(Some(0xace), Some(empty + footprint.reserved() + 2 * admitted)).unwrap();
         let writing = footprint.admit(MIB, 0).unwrap();
         assert_eq!(footprint.admit(2 * MIB, 0).map(drop), Err(DiskFull::Allotment));
@@ -780,18 +781,18 @@ mod tests {
         let weak: std::sync::Weak<dyn super::host_disk::Urge> = Arc::downgrade(&urged) as _;
         disk.on_pressure(weak);
         let urgings = || urged.0.load(std::sync::atomic::Ordering::Relaxed);
-        let committed = disk.cells.committed();
+        let charged = disk.cells.charged();
 
-        governing(committed + 10 * MIB);
+        governing(charged + 10 * MIB);
         assert_eq!((cache.capacity(), disk.under_pressure(), urgings()), (10 * MIB, false, 0));
-        assert_eq!(disk.allowance(), committed + 10 * MIB);
-        governing(committed + MIB / 2);
+        assert_eq!(disk.allowance(), charged + 10 * MIB);
+        governing(charged + MIB / 2);
         assert_eq!((cache.capacity(), disk.under_pressure(), urgings()), (MIB / 2, true, 1));
-        governing(committed + MIB / 2);
+        governing(charged + MIB / 2);
         assert_eq!(urgings(), 1, "urged as pressure began alone");
-        governing(committed + MIB + MIB / 8);
+        governing(charged + MIB + MIB / 8);
         assert!(disk.under_pressure(), "let go within a quarter past the headroom");
-        governing(committed + 2 * MIB);
+        governing(charged + 2 * MIB);
         assert!(!disk.under_pressure());
     }
 
@@ -813,17 +814,20 @@ mod tests {
             HostDir::new(&light.join("store")).unwrap(),
         );
         let disk = heavy_cell.footprint().disk().unwrap().clone();
-        let committed = disk.cells.committed();
+        let charged = disk.cells.charged();
         let others =
-            committed - heavy_disk.allotments[0].committed() - light_disk.allotments[0].committed();
+            charged - heavy_disk.allotments[0].charged() - light_disk.allotments[0].charged();
 
-        governing(committed + MIB / 2);
+        governing(charged + MIB / 2);
         assert!(disk.under_pressure());
-        let base = committed + MIB / 2 - others;
+        let base = charged + MIB / 2 - others;
         assert_eq!(heavy_disk.allotments[0].share(), Some(base * 3 / 4));
         assert_eq!(light_disk.allotments[0].share(), Some(base / 4));
-        let light_room = base / 4 - light_disk.allotments[0].committed();
-        let past = light_room / (1 + bucket_cell::host_disk::RESERVE_FACTOR) + MIB / 64;
+        let light_room = base / 4 - light_disk.allotments[0].charged();
+        // Admitted as twice itself, it and its framing, a little past the room.
+        let past = light_room / 2 + MIB / 64;
+        let admitted = local_cell::footprint::Reserve::BUCKET.admitted(past, 0);
+        assert!((light_room..light_room + MIB / 16).contains(&admitted), "{admitted}");
         let refused = light_cell.footprint().admit(past, 0).map(drop);
         assert_eq!(refused, Err(DiskFull::Share));
         assert!(heavy_cell.footprint().admit(4096, 0).is_ok());
@@ -839,14 +843,14 @@ mod tests {
         };
         let sample = disk.sample().unwrap();
         assert_eq!(gauge("cladefsd_host_disk_size_bytes"), sample.size);
-        assert_eq!(gauge("cladefsd_host_disk_allowance_bytes"), committed + MIB / 2);
+        assert_eq!(gauge("cladefsd_host_disk_allowance_bytes"), charged + MIB / 2);
         assert_eq!(gauge("cladefsd_host_disk_headroom_bytes"), MIB);
         assert_eq!(gauge("cladefsd_host_disk_stores_bytes"), disk.cells.bytes());
         assert_eq!(gauge("cladefsd_host_disk_unframed_bytes"), disk.cells.unframed());
         assert_eq!(gauge("cladefsd_host_disk_reserved_bytes"), disk.cells.reserved());
         assert_eq!(gauge("cladefsd_host_disk_pledged_bytes"), disk.cells.pledged());
         assert_eq!(gauge("cladefsd_host_disk_cache_bytes"), disk.cache.get());
-        let spare = (committed + MIB / 2).saturating_sub(disk.cells.committed());
+        let spare = (charged + MIB / 2).saturating_sub(disk.cells.charged());
         assert_eq!(gauge("cladefsd_host_disk_spare_bytes"), spare);
         assert_eq!(gauge("cladefsd_host_disk_pressure"), 1);
         // What its filesystem holds of others': within what others wrote between the samples.
@@ -866,7 +870,7 @@ mod tests {
             ))
         );
 
-        governing(committed + 64 * MIB);
+        governing(charged + 64 * MIB);
         assert_eq!(
             (heavy_disk.allotments[0].share(), light_disk.allotments[0].share()),
             (None, None)
@@ -909,7 +913,7 @@ mod tests {
         assert!(!disk_b.under_pressure(), "Disk A's dirty pages must not pressure Disk B");
 
         // Disk A has 12 MiB held and 12 MiB dirty not yet on disk: free(20) - in_flight(12) +
-        // held(12) - headroom(10) = 10 MiB < committed(12 MiB + reserve) => under pressure.
+        // held(12) - headroom(10) = 10 MiB < charged(12 MiB) => under pressure.
         assert_eq!(disk_a.allowance(), (free - dirty_bytes) + dirty_bytes - headroom);
         assert!(disk_a.under_pressure());
 

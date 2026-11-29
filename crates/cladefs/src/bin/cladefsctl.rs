@@ -2088,6 +2088,8 @@ mod cli {
             fast_wal_degraded,
             ephemeral,
             placement_token,
+            disk_bytes,
+            disk_charged_bytes,
         } = stat;
         serde_json::json!({
             "tenant": base32_id::Short(*tenant).to_string(),
@@ -2115,6 +2117,8 @@ mod cli {
             "fast_wal_bucket": fast_wal_bucket,
             "fast_wal_degraded": fast_wal_degraded,
             "ephemeral": ephemeral,
+            "disk_bytes": disk_bytes,
+            "disk_charged_bytes": disk_charged_bytes,
         })
     }
 

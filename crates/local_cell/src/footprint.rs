@@ -16,8 +16,13 @@
 //! ([`crate::File::punch`], doc-25, TASK-698.2), which their blocks allocated say; and, of that,
 //! its **unframed** bytes: files with a name under `open-segments/` or `open-extents/`, raw data
 //! whose framing, or sealing in place, is still to come, which the cell's own work, never refused,
-//! may add to. A footprint charges its disk's counters as its own ([`HostDisk::cells`],
-//! [`HostDisk::unframed`]).
+//! may add to. A footprint charges its disk's counters as its own ([`HostDisk::cells`]).
+//!
+//! **What is charged.** What a cell takes, its [`Reserve`], what its own work may still add for its
+//! unframed bytes and its extents open, never refused, by how its cell frames and seals them, and
+//! the writes admitted and not landed yet ([`Footprint::charged`]): what its disk's allowance, its
+//! tenant's limit and share weigh. A cell kept in the bucket frames in copies; an ephemeral cell
+//! frames in place, so its unframed bytes reserve next to nothing (doc-25, board 14868).
 //!
 //! **While a cell is open, and closed.** The first opening of a cell, while no other opening of
 //! it is alive, lists its directory once and counts what it finds, against what was counted of
@@ -53,8 +58,8 @@ pub struct Footprint {
     tally: Tally,
     /// The most `tally` counted since it was last asked ([`Footprint::take_peak`]).
     peak: AtomicU64,
-    /// The allotment it charges as it is charged, if any's directory holds it.
-    allotment: Mutex<Option<Arc<Allotment>>>,
+    /// The allotment it charges as it is charged, and its reserve's rule.
+    charging: Mutex<Charging>,
     /// Its files and directories by name, while its cell is open.
     opened: Mutex<Opened>,
 }
@@ -84,7 +89,11 @@ impl Footprint {
             disk,
             tally: Tally::default(),
             peak: AtomicU64::new(0),
-            allotment: Mutex::new(None),
+            charging: Mutex::new(Charging {
+                allotment: None,
+                reserve: Reserve::BUCKET,
+                unflushed: 0,
+            }),
             opened: Mutex::default(),
         })
     }
@@ -109,9 +118,44 @@ impl Footprint {
         self.tally.reserved()
     }
 
+    /// What writes admitted and not yet landed hold of it.
+    pub fn pledged(&self) -> u64 {
+        self.tally.pledged()
+    }
+
+    /// What its cell is charged: what it takes, reserves and holds admitted ([`Tally::charged`]).
+    pub fn charged(&self) -> u64 {
+        self.tally.charged()
+    }
+
+    /// Its reserve's rule.
+    pub fn reserve(&self) -> Reserve {
+        self.charging.lock().unwrap().reserve
+    }
+
+    /// Has its reserve follow `reserve`, its cell's rule, as its cell opens: [`Reserve::BUCKET`]
+    /// until then, which reserves the most.
+    pub fn set_reserve(&self, reserve: Reserve) {
+        let mut charging = self.charging.lock().unwrap();
+        charging.reserve = reserve;
+        self.counted(&charging, |_| {});
+    }
+
+    /// Counts `bytes` more sealed by commits whose flush is still to come, or fewer, if not
+    /// `more`, flushed: which their flush may hold in its log's records, its reserve's to cover
+    /// until then.
+    pub(crate) fn unflushed(&self, bytes: u64, more: bool) {
+        let mut charging = self.charging.lock().unwrap();
+        charging.unflushed = match more {
+            true => charging.unflushed.saturating_add(bytes),
+            false => charging.unflushed.saturating_sub(bytes),
+        };
+        self.counted(&charging, |_| {});
+    }
+
     /// The allotment it is in, if any is.
     pub fn allotment(&self) -> Option<Arc<Allotment>> {
-        self.allotment.lock().unwrap().clone()
+        self.charging.lock().unwrap().allotment.clone()
     }
 
     /// Its directory's path, canonical, if it is the host's.
@@ -128,14 +172,29 @@ impl Footprint {
     /// and its disk's: under its allotment's lock, so that a cell moved to another allotment moves
     /// what it counted whole.
     fn counting(&self, change: impl Fn(&Tally)) {
-        let allotment = self.allotment.lock().unwrap();
-        change(&self.tally);
-        if let Some(allotment) = &*allotment {
-            change(&allotment.tally);
-            change(&allotment.total.tally);
-        }
-        if let Some(disk) = &self.disk {
-            change(&disk.cells);
+        let charging = self.charging.lock().unwrap();
+        self.counted(&charging, change);
+    }
+
+    /// Has `change` count in every tally it counts in, as [`Footprint::counting`] says, holding
+    /// `charging`; then its reserve, as its rule says of what it counts now.
+    fn counted(&self, charging: &Charging, change: impl Fn(&Tally)) {
+        let each = |change: &dyn Fn(&Tally)| {
+            change(&self.tally);
+            if let Some(allotment) = &charging.allotment {
+                change(&allotment.tally);
+                change(&allotment.total.tally);
+            }
+            if let Some(disk) = &self.disk {
+                change(&disk.cells);
+            }
+        };
+        each(&change);
+        let was = self.tally.reserve();
+        let counts = (self.tally.unframed(), self.tally.open(), charging.unflushed);
+        let now = charging.reserve.of_counts(counts);
+        if now != was {
+            each(&|tally| tally.reserving(was, now));
         }
     }
 
@@ -163,45 +222,42 @@ impl Footprint {
 
     /// Counts it in `allotment`'s, in place of the one it was in.
     fn allot(&self, allotment: &Arc<Allotment>) {
-        let mut allotted = self.allotment.lock().unwrap();
-        if let Some(was) = allotted.take() {
+        let mut charging = self.charging.lock().unwrap();
+        if let Some(was) = charging.allotment.take() {
             moved(&self.tally, &was.tally, false);
             moved(&self.tally, &was.total.tally, false);
         }
         moved(&self.tally, &allotment.tally, true);
         moved(&self.tally, &allotment.total.tally, true);
-        *allotted = Some(allotment.clone());
+        charging.allotment = Some(allotment.clone());
     }
 
     /// cladefs: its cell's extents open take `open` bytes, each as far as it goes: what the commit
-    /// sealing them may copy, which its reserve covers ([`host_disk::RESERVE_FACTOR`]). Reads and
-    /// updates the tally under the allotment lock so concurrent updates never race and underflow
-    /// (board 5442).
+    /// sealing them may copy, which its reserve covers ([`Reserve`]). Reads and updates the tally
+    /// under the charging lock so concurrent updates never race and underflow (board 5442).
     pub(crate) fn set_open(&self, open: u64) {
-        let allotment = self.allotment.lock().unwrap();
+        let charging = self.charging.lock().unwrap();
         let was = self.tally.open();
         if open == was {
             return;
         }
-        let delta = open.abs_diff(was);
-        let more = open > was;
-        self.tally.opened(delta, more);
-        if let Some(allotment) = &*allotment {
-            allotment.tally.opened(delta, more);
-            allotment.total.tally.opened(delta, more);
-        }
-        if let Some(disk) = &self.disk {
-            disk.cells.opened(delta, more);
-        }
+        let (delta, more) = (open.abs_diff(was), open > was);
+        self.counted(&charging, |tally| tally.opened(delta, more));
     }
 
     /// Admits a write of `len` bytes, which grows its extent by `grows`, if the cell's disk, its
     /// allotment, if it is in one, and every allotment have room for them and what its cell's own
-    /// work may add for them: held until the returned pledge goes, the write landed, counted as it
-    /// lands ([`DiskFull`] otherwise, logged as refusals begin). Every one admitted leaves room for
-    /// every commit, flush and framing of every cell, which nothing refuses (doc-22).
+    /// work may add for them ([`Reserve::admitted`]): held until the returned pledge goes, the
+    /// write landed, counted as it lands ([`DiskFull`] otherwise, logged as refusals begin). Every
+    /// one admitted leaves room for every commit, flush and framing of every cell, which nothing
+    /// refuses (doc-22).
     pub fn admit(self: &Arc<Self>, len: u64, grows: u64) -> Result<Pledge, DiskFull> {
-        self.admit_bytes(len + host_disk::RESERVE_FACTOR * (len + grows))
+        let (reserve, unflushed) = {
+            let charging = self.charging.lock().unwrap();
+            (charging.reserve, charging.unflushed)
+        };
+        let counts = (self.unframed(), self.open(), unflushed);
+        self.admit_bytes(reserve.admitted_onto(counts, len, grows))
     }
 
     /// Admits the making of a cell, as [`Footprint::admit`] does a write: what its files take
@@ -216,12 +272,12 @@ impl Footprint {
         let pledge = Pledge::new(self.clone(), bytes);
         let allotment = self.allotment();
         let over =
-            |tally: &Tally, limit: &AtomicU64| tally.committed() > limit.load(Ordering::Relaxed);
+            |tally: &Tally, limit: &AtomicU64| tally.charged() > limit.load(Ordering::Relaxed);
         let full = match &allotment {
             Some(allotment)
                 if over(&allotment.tally, &allotment.limit)
                     || allotment.group().is_some_and(|group| {
-                        group.committed() > group.limit.load(Ordering::Relaxed)
+                        group.charged() > group.limit.load(Ordering::Relaxed)
                     }) =>
             {
                 Some(DiskFull::Allotment)
@@ -358,8 +414,12 @@ impl Footprint {
         if opened.openings == 0 {
             opened.files.clear();
             opened.dirs.clear();
-            if !opened.forgotten {
-                self.counting(|tally| tally.cell(false));
+            // Closed, no flush of its is to come.
+            let mut charging = self.charging.lock().unwrap();
+            charging.unflushed = 0;
+            match opened.forgotten {
+                true => self.counted(&charging, |_| {}),
+                false => self.counted(&charging, |tally| tally.cell(false)),
             }
         }
     }
@@ -378,7 +438,7 @@ impl Footprint {
             self.counting(|tally| tally.cell(false));
         }
         opened.forgotten = true;
-        *self.allotment.lock().unwrap() = None;
+        self.charging.lock().unwrap().allotment = None;
     }
 
     /// The file at `path`, made anew, its length nothing yet.
@@ -470,6 +530,96 @@ impl Footprint {
     }
 }
 
+/// A footprint's allotment, its reserve's rule, and what its reserve counts beside its tally:
+/// which its counts change under.
+struct Charging {
+    allotment: Option<Arc<Allotment>>,
+    reserve: Reserve,
+    /// The bytes the commits whose flush is still to come sealed, which that flush may hold in its
+    /// log's records ([`Footprint::unflushed`]).
+    unflushed: u64,
+}
+
+/// What a cell's own work, never refused, may still add to its directory for what its guest wrote
+/// (doc-22): its reserve, of its unframed bytes, its extents open, and what its commits sealed
+/// whose flush is still to come, by how its cell frames and seals them. Before its raw file goes, a
+/// byte written raw may be written once more by the commit sealing its extent
+/// (`written::Kind::Copied`, a sparse extent whole, holes and all, so open extents count as far as
+/// they go), once into a log's record by that commit's flush (`Runs::Held`, only when a flush seals
+/// no more than [`crate::Options::held_most`], so never more than that of what is open or sealed
+/// and not flushed), and once framed: in a copy, in a cell kept in the bucket, its commit's copy
+/// framed so too, and the segment's raw bytes whole, dead or alive; in place, in an ephemeral cell
+/// (`Encryption::Sectors`, doc-25), which adds its tags and footers alone. An ephemeral cell's
+/// checkpoints, rewriting its local checkpoint whole, are no byte's: its headroom covers them.
+/// `local_cell/tests/reserve.rs` holds both rules to what a cell's own work took at random points
+/// of random lives (TASK-539.7, board 14868).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reserve {
+    /// Sixteenths of a byte for each unframed byte: its framing.
+    framing: u64,
+    /// Sixteenths of a byte for each byte of an extent open: the commit's copy, and its framing.
+    sealing: u64,
+    /// The most of what is open a flush holds in its log's records.
+    held: u64,
+}
+
+impl Reserve {
+    /// A cell kept in the bucket: framed in copies, its commits' copies too.
+    pub const BUCKET: Self = Self::bucket(256 << 10);
+
+    /// A cell kept in the bucket whose flushes hold `held_most` bytes in their records at most.
+    pub const fn bucket(held_most: u64) -> Self {
+        Self { framing: 16, sealing: 32, held: held_most }
+    }
+
+    /// An ephemeral cell whose flushes hold `held_most` bytes in their records at most: framed in
+    /// place, which writes no byte twice; its commits' copies alone.
+    pub const fn ephemeral(held_most: u64) -> Self {
+        Self { framing: 1, sealing: 16, held: held_most }
+    }
+
+    /// What a cell's own work may still add for `unframed` bytes and extents open as far as
+    /// `open`, no commit's flush to come.
+    pub const fn of(&self, unframed: u64, open: u64) -> u64 {
+        self.of_counts((unframed, open, 0))
+    }
+
+    /// What a cell's own work may still add for `unframed` bytes, extents open as far as `open`,
+    /// and `unflushed` bytes its commits sealed whose flush is still to come.
+    pub const fn of_counts(&self, (unframed, open, unflushed): (u64, u64, u64)) -> u64 {
+        let sixteenths =
+            self.framing.saturating_mul(unframed).saturating_add(self.sealing.saturating_mul(open));
+        let logged = open.saturating_add(unflushed);
+        let held = if logged < self.held { logged } else { self.held };
+        sixteenths.div_ceil(16).saturating_add(held)
+    }
+
+    /// The most a write of `len` bytes growing its extent by `grows` is admitted as, onto any
+    /// cell: as onto one holding nothing unframed, open or unflushed
+    /// ([`Reserve::admitted_onto`]).
+    pub const fn admitted(&self, len: u64, grows: u64) -> u64 {
+        self.admitted_onto((0, 0, 0), len, grows)
+    }
+
+    /// What a write of `len` bytes growing its extent by `grows` is admitted as, onto a cell
+    /// counting `(unframed, open, unflushed)` ([`Reserve::of_counts`]): what it takes, and what it
+    /// adds to its cell's reserve as it lands. Its file grows by `len`, appended to a segment, or by
+    /// as much as its extent does, holes and all, in a raw file of its own: by the larger at most.
+    /// Counts read racing other writes' landings are older, smaller ones, which this is no less
+    /// for.
+    pub const fn admitted_onto(
+        &self,
+        (unframed, open, unflushed): (u64, u64, u64),
+        len: u64,
+        grows: u64,
+    ) -> u64 {
+        let landed = if len > grows { len } else { grows };
+        let before = self.of_counts((unframed, open, unflushed));
+        let after = (unframed.saturating_add(landed), open.saturating_add(grows), unflushed);
+        landed.saturating_add(self.of_counts(after).saturating_sub(before))
+    }
+}
+
 /// No limit.
 const NONE: u64 = u64::MAX;
 
@@ -517,9 +667,9 @@ impl Group {
         self.members.lock().unwrap().iter().map(|m| m.pledged()).sum()
     }
 
-    /// What all cells in the group take, reserve and hold admitted.
-    pub fn committed(&self) -> u64 {
-        self.members.lock().unwrap().iter().map(|m| m.committed()).sum()
+    /// What all cells in the group are charged: what they take, reserve and hold admitted.
+    pub fn charged(&self) -> u64 {
+        self.members.lock().unwrap().iter().map(|m| m.charged()).sum()
     }
 
     /// What all cells' own work may still add, and writes admitted hold.
@@ -738,9 +888,10 @@ impl Allotment {
         self.share.store(bytes.unwrap_or(NONE), Ordering::Relaxed);
     }
 
-    /// What its cells take, reserve and hold admitted: what its limit and share weigh.
-    pub fn committed(&self) -> u64 {
-        self.tally.committed()
+    /// What its cells are charged, what they take, reserve and hold admitted: what its limit and
+    /// share weigh.
+    pub fn charged(&self) -> u64 {
+        self.tally.charged()
     }
 
     /// What its cells' own work may still add, and its writes admitted hold.
@@ -788,12 +939,12 @@ fn disk_full(disk: &HostDisk) -> Option<DiskFull> {
         return Some(DiskFull::Disk);
     }
     let (allowance, cache) = (disk.allowance(), disk.cache.get());
-    let committed = disk.cells.committed();
-    if committed.saturating_add(cache) > allowance {
+    let charged = disk.cells.charged();
+    if charged.saturating_add(cache) > allowance {
         disk.wake_governor();
     }
     let band = disk.headroom() / 4;
-    (committed.saturating_add(cache.saturating_sub(band)) > allowance).then_some(DiskFull::Disk)
+    (charged.saturating_add(cache.saturating_sub(band)) > allowance).then_some(DiskFull::Disk)
 }
 
 /// A write admitted ([`Footprint::admit`]): what it holds of its cell's disk, allotment and every
@@ -869,6 +1020,10 @@ fn moved(own: &Tally, tally: &Tally, more: bool) {
         }
     }
     tally.opened(own.open(), more);
+    match more {
+        true => tally.reserving(0, own.reserve()),
+        false => tally.reserving(own.reserve(), 0),
+    }
     (0..own.cells()).for_each(|_| tally.cell(more));
     tally.pledge(own.pledged(), more);
 }
@@ -994,6 +1149,15 @@ pub(crate) fn of_host_on(
         return Ok(footprint.clone());
     }
     let footprint = Footprint::new(Some(host_fs::canonicalize(path)?), Some(disk.clone()));
+    // An ephemeral cell, closed, counted before any opening says its rule, as a daemon starting
+    // counts the cells of a tenant's directory: as its description says it is, of the options'
+    // default flushes (board 14868). One with no description yet, being made, or unreadable,
+    // reserves as a bucket cell does, the most, until its opening says.
+    if let Ok(described) = crate::host::cell_file(path)
+        && described.ephemeral
+    {
+        footprint.set_reserve(Reserve::ephemeral(crate::Options::default().held_most));
+    }
     footprints.insert(id, footprint.clone());
     drop(ledger);
     allot_nearest_on(host, &footprint);
@@ -1319,10 +1483,10 @@ mod tests {
         assert_eq!(allot_b.bytes(), 4 * GRANULE);
         assert_eq!(group.bytes(), 8 * GRANULE);
 
-        // Set aggregate limit just above current committed bytes so an additional write on either
+        // Set aggregate limit just above what it is charged so an additional write on either
         // directory is refused by the shared group limit.
-        let committed = group.committed();
-        group.set_limit(Some(committed + GRANULE));
+        let charged = group.charged();
+        group.set_limit(Some(charged + GRANULE));
         assert_eq!(
             dir_a.footprint().admit(2 * GRANULE, 0).err(),
             Some(DiskFull::Allotment),
@@ -1338,8 +1502,8 @@ mod tests {
         // revoke + re-grant with [A, B, C]): all three must enforce the new group's limit.
         let allot_c = allotment_on(&host, root_c.path()).unwrap();
         let group2 = Group::for_allotments(vec![allot_a.clone(), allot_b.clone(), allot_c.clone()]);
-        let committed2 = group2.committed();
-        group2.set_limit(Some(committed2 + GRANULE));
+        let charged2 = group2.charged();
+        group2.set_limit(Some(charged2 + GRANULE));
         assert_eq!(
             dir_c.footprint().admit(2 * GRANULE, 0).err(),
             Some(DiskFull::Allotment),

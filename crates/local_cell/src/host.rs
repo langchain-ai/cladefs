@@ -626,7 +626,7 @@ pub fn create_host_ephemeral(
 }
 
 /// The description of the cell whose directory is `cell_dir`.
-fn cell_file(cell_dir: &Path) -> Result<CellFile, Error> {
+pub(crate) fn cell_file(cell_dir: &Path) -> Result<CellFile, Error> {
     let text = host_fs::read_to_string(cell_dir.join(DESCRIPTION))
         .with_context(|| format!("reading {}'s description", cell_dir.display()))?;
     CellFile::parse(&text)

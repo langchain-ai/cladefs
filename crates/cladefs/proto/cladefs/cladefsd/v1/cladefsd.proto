@@ -946,6 +946,13 @@ message StatCellResponse {
   // host's placement has a greater one. taken_token is the same, but only while uploading. 0 for
   // an ephemeral cell, which no placement holds.
   uint64 placement_token = 33;
+  // The bytes its files take of its host disk, as its footprint counts them (doc-22).
+  uint64 disk_bytes = 34;
+  // What it is charged against its host disk's allowance and its tenant's limit and share: its
+  // disk_bytes, what its own work may still add for its data not yet framed or sealed (its
+  // reserve, which an ephemeral cell's in-place framing keeps small), and its writes admitted but
+  // not landed. What a placement weighs a fork's cost by (board 14868).
+  uint64 disk_charged_bytes = 35;
 }
 
 // Asks for the cells the daemon serves.

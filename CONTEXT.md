@@ -201,7 +201,14 @@ A granted tenant directory's footprints summed, with the tenant's disk limit, we
 
 **Reserve**:
 What an open cell's own work may still add for what was written, never refused: its commits copying it,
-its logs holding it, its framings copying it. Admission weighs a write with it.
+its logs holding it, its framings copying it. Its rule is its cell's kind's: a cell kept in the bucket
+frames in copies, an ephemeral cell in place, which reserves next to nothing (`footprint::Reserve`).
+Admission weighs a write with it.
+
+**Charge**:
+What a footprint is weighed at against its host disk's allowance and its tenant's limit and share: what
+it takes, its reserve, and its writes admitted not yet landed. What `StatCell` says a cell costs.
+_Avoid_: committed (a commit's)
 
 **Headroom**:
 What a governor leaves free of the memory, or of a host disk: room for others between its looks.

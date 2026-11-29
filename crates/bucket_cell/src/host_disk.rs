@@ -201,14 +201,6 @@ impl Count {
     }
 }
 
-/// How many times what an open cell's own work may still add, never refused, its unframed bytes and
-/// its open extents' are: each byte of an open extent copied once by the commit that seals it, held
-/// once in a log's record, and framed once in a copy, and each raw byte framed once in a copy
-/// (backlog doc-22). What an open cell's own work took, its guest's writes stopped, was at most 2.5
-/// times those, or 1.08 times past [`RESERVE_PER_STORE`] (`local_cell/tests/reserve.rs`,
-/// TASK-539.7).
-pub const RESERVE_FACTOR: u64 = 3;
-
 /// What each open cell may still add, never refused, whatever it holds unframed or open: a
 /// segment's log's header, its framed file being made durable, its write-ahead log's records; at
 /// most 28 KiB as measured (TASK-539.7).
@@ -216,14 +208,16 @@ pub const RESERVE_PER_STORE: u64 = 64 << 10;
 
 /// What cells take of a disk, counted, and may still take: their files' bytes, and of them their
 /// unframed files', raw data whose framing, or sealing in place, is still to come; the bytes of
-/// their extents open, each as far as it goes, which the commits sealing them copy; the cells
-/// open; and the writes admitted and not yet landed. One per open cell, summed by each allotment,
-/// every allotment and each disk.
+/// their extents open, each as far as it goes, which the commits sealing them copy; their reserve,
+/// what their own work may still add for those, by how each cell frames and seals
+/// (`local_cell::footprint::Reserve`); the cells open; and the writes admitted and not yet landed.
+/// One per open cell, summed by each allotment, every allotment and each disk.
 #[derive(Debug, Default)]
 pub struct Tally {
     bytes: Count,
     unframed: Count,
     open: Count,
+    reserve: Count,
     cells: Count,
     pledged: Count,
 }
@@ -235,6 +229,7 @@ impl Tally {
             bytes: Count::new(),
             unframed: Count::new(),
             open: Count::new(),
+            reserve: Count::new(),
             cells: Count::new(),
             pledged: Count::new(),
         }
@@ -265,13 +260,21 @@ impl Tally {
         self.pledged.get()
     }
 
-    /// What the cells' own work may still add, never refused ([`RESERVE_FACTOR`]).
-    pub fn reserved(&self) -> u64 {
-        RESERVE_FACTOR * (self.unframed() + self.open()) + RESERVE_PER_STORE * self.cells.get()
+    /// What the cells' own work may still add for their unframed and open bytes, each cell's as
+    /// its footprint says ([`Tally::reserving`]).
+    pub fn reserve(&self) -> u64 {
+        self.reserve.get()
     }
 
-    /// What is taken, reserved and pledged: what an admission weighs a write against.
-    pub fn committed(&self) -> u64 {
+    /// What the cells' own work may still add, never refused: their reserve, and
+    /// [`RESERVE_PER_STORE`] for each cell open.
+    pub fn reserved(&self) -> u64 {
+        self.reserve() + RESERVE_PER_STORE * self.cells.get()
+    }
+
+    /// What its cells are charged: what they take, reserve and hold admitted, which an admission
+    /// weighs a write against, and the allowance, limits and shares they are held to.
+    pub fn charged(&self) -> u64 {
         self.bytes() + self.reserved() + self.pledged()
     }
 
@@ -304,6 +307,14 @@ impl Tally {
         match more {
             true => self.open.add(bytes),
             false => self.open.sub(bytes),
+        }
+    }
+
+    /// Counts a cell's reserve as `now` where it was `was`.
+    pub fn reserving(&self, was: u64, now: u64) {
+        match now >= was {
+            true => self.reserve.add(now - was),
+            false => self.reserve.sub(was - now),
         }
     }
 
@@ -663,7 +674,7 @@ impl HostDisk {
             Some(cap) => allowance.min(cap),
             None => allowance,
         };
-        effective.saturating_sub(self.cells.committed())
+        effective.saturating_sub(self.cells.charged())
     }
 
     /// Whether new cells may be placed on this disk (`Online` and `ReadWrite`).

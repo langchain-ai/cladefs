@@ -1584,6 +1584,23 @@ pub(super) struct CellState {
     /// The fencing token of this host's placement of it, open or not ([`placement_token`]): none
     /// for an ephemeral cell, which no bucket keeps.
     pub placement: Option<u64>,
+    /// The bytes its files take of its host disk, and what it is charged there (doc-22).
+    pub disk: Charged,
+}
+
+/// What a cell takes of its host disk, and what it is charged there: what it takes, its reserve
+/// and its writes admitted (doc-22, board 14868).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Charged {
+    pub bytes: u64,
+    pub charged: u64,
+}
+
+impl Charged {
+    /// `open_cell`'s.
+    pub fn of(open_cell: &OpenCell) -> Self {
+        Self { bytes: open_cell.disk_bytes(), charged: open_cell.disk_charged() }
+    }
 }
 
 /// What `open_cell`, the cell at `path`, is, and holds; `open` if a connection has it open.
@@ -1599,6 +1616,7 @@ fn state_of(open_cell: &OpenCell, path: &Path, open: bool) -> Result<CellState, 
         upload: open_cell.upload_status()?,
         ephemeral,
         placement: (!ephemeral).then(|| placement_token(path)).transpose()?,
+        disk: Charged::of(open_cell),
     })
 }
 
@@ -1684,6 +1702,15 @@ pub(super) fn upload_statuses(daemon: &Daemon) -> Vec<(CellId, local_cell::uploa
                 // An uploader that stopped on error has no live status to show.
                 Some((cell.cell(), cell.upload_status().ok()??))
             })
+        })
+        .collect()
+}
+
+/// cladefs: what each open cell on `daemon` takes of its host disk and is charged there.
+pub(super) fn disk_charges(daemon: &Daemon) -> Vec<(CellId, Charged)> {
+    (daemon.table.instances().into_iter())
+        .filter_map(|(_, cell)| {
+            inspect(daemon, cell, |cell| Some((cell.cell(), Charged::of(cell))))
         })
         .collect()
 }

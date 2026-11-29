@@ -3,17 +3,22 @@
 // found in the LICENSE file.
 
 //! TASK-539.7: what a cell's own work, never refused, adds to its directory for what its guest
-//! wrote is within what its footprint reserves for it (`local_cell::footprint`, backlog doc-22): at
-//! any point of a cell's life, its guest's writes stopped there, its commits, closings, framings
-//! and flushes, run to their end, take its directory past what it took by no more than its
-//! reserve. And a disk the admission weighs writes against, as full as it lets it be, refuses only
-//! guests' writes: its cells' own work always finds room.
+//! wrote is within what its footprint reserves for it (`local_cell::footprint::Reserve`, backlog
+//! doc-22): at any point of a cell's life, its guest's writes stopped there, its commits, closings,
+//! framings, flushes and, of an ephemeral cell, checkpoints, run to their end, take its directory
+//! past what it took by no more than its reserve. And a disk the admission weighs writes against,
+//! as full as it lets it be, refuses only guests' writes: its cells' own work always finds room.
+//! Both kinds of cell: one kept in the bucket, which frames in copies, and an ephemeral one, which
+//! frames in place and so reserves next to nothing for its unframed bytes (board 14868).
 
 mod common;
 
+use bucket_cell::keys::Ring;
 use common::noise;
-use local_cell::footprint::DiskFull;
-use local_cell::{Description, LocalCell, MemDir, Options};
+use local_cell::footprint::{DiskFull, Reserve};
+use local_cell::{
+    Description, EphemeralOpening, LocalCell, LocalCheckpoint, MemDir, Options, UNKEPT_DEK,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
 use std::collections::BTreeMap;
@@ -62,7 +67,7 @@ impl Guest {
     }
 
     /// Does a guest's next thing to `cell`: writes small and large, sparse or not, to a new extent
-    /// or one open; commits; frees; closes the open segment. Returns what a write was refused by.
+    /// or one open; commits, durable or ordered; frees; closes the open segment. Returns what a write was refused by.
     async fn step(&mut self, cell: &LocalCell<MemDir>) -> Option<DiskFull> {
         let rng = &mut self.rng;
         match rng.random_range(0..10) {
@@ -95,16 +100,48 @@ impl Guest {
         None
     }
 
+    /// Commits, made durable at once, or ordered alone, its flush to come later: what that flush
+    /// may hold in its log's records reserved until then (board 14868).
     async fn commit(&mut self, cell: &LocalCell<MemDir>) {
-        cell.commit(None).await.unwrap();
+        match self.rng.random() {
+            true => cell.commit(None).await.unwrap(),
+            false => cell.commit_ordered(None).await.unwrap(),
+        }
         self.sealed.extend(std::mem::take(&mut self.open).into_keys());
     }
 }
 
-/// A cell in `dir` of the tests' options.
-fn new_cell(dir: &MemDir) -> LocalCell<MemDir> {
+/// The kinds of cell, as they frame.
+#[derive(Clone, Copy, Debug)]
+enum Kept {
+    /// In the bucket: framed in copies.
+    Bucket,
+    /// Ephemeral, on its host's disk alone: framed in place (doc-25).
+    Ephemeral,
+}
+
+/// A cell in `dir` of the tests' options, kept as `kept` says.
+fn new_cell(dir: &MemDir, kept: Kept) -> LocalCell<MemDir> {
+    new_cell_of(dir, kept, OPTIONS)
+}
+
+/// A cell in `dir` of `options`, kept as `kept` says.
+fn new_cell_of(dir: &MemDir, kept: Kept, options: Options) -> LocalCell<MemDir> {
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
-    LocalCell::create(dir.clone(), description, OPTIONS).unwrap()
+    let Kept::Ephemeral = kept else {
+        return LocalCell::create(dir.clone(), description, options).unwrap();
+    };
+    let keys = Ring::writing_under(CELL, extent_frame::Secret::from_bytes(&UNKEPT_DEK));
+    let checkpoint = LocalCheckpoint::root(description.capacity, Vec::new());
+    LocalCell::make_ephemeral(dir, description, None, None, &checkpoint, keys.encrypting(), |_| {
+        Ok(())
+    })
+    .unwrap();
+    let opening = EphemeralOpening { parent: None, keys, cache: None, held: None };
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let cell = recovering.open_ephemeral(options, opening).unwrap();
+    cell.made().unwrap();
+    cell
 }
 
 /// Runs a cell's own work to its end, as if its guest wrote nothing more: what it took at its
@@ -118,20 +155,19 @@ async fn drain(cell: &LocalCell<MemDir>, dir: &MemDir) -> u64 {
     cell.commit(None).await.unwrap();
     cell.wait_framed().await.unwrap();
     cell.flush().await.unwrap();
+    cell.checkpoint(true).await.unwrap();
     footprint.take_peak() - before
 }
 
 /// A cell's own work grows it within its reserve, measured at random points of random lives:
 /// sparse extents, which a commit copies whole, holes and all, compressible data framed in copies,
-/// large extents in raw files of their own. The worst found, with its reserve's constant, was
-/// 1.08 times its unframed and open bytes (`host_disk::RESERVE_FACTOR`); and its footprint counts
-/// its open extents as its guest wrote them.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_cells_own_work_grows_it_within_its_reserve() {
+/// large extents in raw files of their own; and its footprint counts its open extents as its guest
+/// wrote them. Returns the most it took of its reserve.
+async fn grows_within_its_reserve(kept: Kept) -> f64 {
     let mut worst: f64 = 0.0;
     for seed in 0..100 {
         let dir = MemDir::new();
-        let cell = new_cell(&dir);
+        let cell = new_cell(&dir, kept);
         let mut guest = Guest::new(seed);
         for at in 0..200 {
             assert_eq!(guest.step(&cell).await, None);
@@ -140,13 +176,45 @@ async fn a_cells_own_work_grows_it_within_its_reserve() {
             if guest.rng.random_range(0..8) == 0 {
                 let reserved = footprint.reserved();
                 let grew = drain(&cell, &dir).await;
-                assert!(grew <= reserved, "seed {seed}, {at}: grew {grew}, reserved {reserved}");
+                assert!(grew <= reserved, "{kept:?}, seed {seed}, {at}: grew {grew} of {reserved}");
                 worst = worst.max(grew as f64 / reserved as f64);
                 guest.sealed.extend(std::mem::take(&mut guest.open).into_keys());
             }
         }
     }
-    eprintln!("the most a cell's own work took of its reserve: {:.0}%", worst * 100.0);
+    eprintln!("the most a {kept:?} cell's own work took of its reserve: {:.0}%", worst * 100.0);
+    worst
+}
+
+/// A cell kept in the bucket reserves `Reserve::bucket`'s, enough for its own work.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cells_own_work_grows_it_within_its_reserve() {
+    let dir = MemDir::new();
+    new_cell(&dir, Kept::Bucket);
+    assert_eq!(dir.footprint().reserve(), Reserve::bucket(OPTIONS.held_most));
+    grows_within_its_reserve(Kept::Bucket).await;
+}
+
+/// An ephemeral cell reserves `Reserve::ephemeral`'s, enough for its own work, which frames in
+/// place: and a write of a new extent's, of the daemon's options, is charged about twice itself
+/// until its commit, and once and a sixteenth after, not seven and four times as both kinds once
+/// were (board 14868).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ephemeral_cells_own_work_grows_it_within_its_reserve() {
+    let dir = MemDir::new();
+    let options = Options::default();
+    let cell = new_cell_of(&dir, Kept::Ephemeral, options);
+    let footprint = dir.footprint();
+    assert_eq!(footprint.reserve(), Reserve::ephemeral(options.held_most));
+    let (len, before) = (4 << 20, footprint.charged());
+    cell.write(ExtentId::new(CELL.id, 1), 0, &noise(1, len as usize)).await.unwrap();
+    let open = footprint.charged() - before;
+    assert_eq!(open, len + len / 16 + len + options.held_most, "open");
+    cell.commit(None).await.unwrap();
+    cell.flush().await.unwrap();
+    let committed = footprint.charged() - before;
+    assert!(committed <= len + len / 8, "committed: charged {committed} for {len}");
+    grows_within_its_reserve(Kept::Ephemeral).await;
 }
 
 /// What each commit's records add to its open segment's log, as measured: 115 bytes or so, about
@@ -161,11 +229,22 @@ const RECORDS: u64 = 256 << 10;
 /// lives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_disk_refuses_guests_and_never_its_cells_own_work() {
+    refuses_guests_alone(Kept::Bucket).await;
+}
+
+/// [`a_full_disk_refuses_guests_and_never_its_cells_own_work`], of an ephemeral cell.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_disk_refuses_an_ephemeral_cells_guest_and_never_its_own_work() {
+    refuses_guests_alone(Kept::Ephemeral).await;
+}
+
+/// A disk as full as admission lets a cell kept as `kept` take it refuses its guest alone.
+async fn refuses_guests_alone(kept: Kept) {
     for seed in 0..40 {
         let capacity = 2 << 20;
         let dir = MemDir::with_capacity(capacity);
         dir.disk().disk().govern(capacity - RECORDS, RECORDS, false);
-        let cell = new_cell(&dir);
+        let cell = new_cell(&dir, kept);
         let mut guest = Guest::new(seed);
         let mut refused = 0;
         for _ in 0..600 {

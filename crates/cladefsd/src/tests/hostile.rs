@@ -2129,13 +2129,13 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             LIMIT.store(limit as usize, Ordering::Relaxed);
             // Its disk limited a few MiB past what it takes and reserves, which its fills reach
             // (TASK-94): each MiB written into an extent of its own admitted with what its cell's
-            // own work may add for it (doc-22, `RESERVE_FACTOR`); but as a connection of its
+            // own work may add for it (doc-22, `Reserve`); but as a connection of its
             // floods, whose write, which its reads read, is to be admitted.
             let disk::Counted { bytes: taken, reserved, .. } = disk::count(Some(MALLORY)).unwrap();
             let files_before = files_taking(&vms);
             let flooding = hostiles.iter().any(|hostile| hostile.flood);
-            let admitted = 1 + 2 * bucket_cell::host_disk::RESERVE_FACTOR;
-            let disk_limit = (!flooding).then_some(taken + reserved + admitted * FILL_ROOM);
+            let admitted = local_cell::footprint::Reserve::BUCKET.admitted(FILL_ROOM, FILL_ROOM);
+            let disk_limit = (!flooding).then_some(taken + reserved + admitted);
             disk::set_limit(Some(MALLORY), disk_limit).unwrap();
 
             // Mallory's connections at once, and alice beside them.
@@ -3536,12 +3536,13 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 #[test]
 fn a_tenant_filling_its_disk_leaves_others_committing() {
     use crate::disk::STORE_MADE;
-    use bucket_cell::host_disk::{RESERVE_FACTOR, RESERVE_PER_STORE};
+    use bucket_cell::host_disk::RESERVE_PER_STORE;
+    use local_cell::footprint::Reserve;
     const CONNECTIONS: u64 = 8;
     const MIB: u64 = 1 << 20;
     /// What a MiB written to an extent of its own is admitted as: it, and what its cell's own
     /// work may add for it, as raw data and as an extent open (doc-22).
-    const ADMITTED: u64 = (1 + 2 * RESERVE_FACTOR) * MIB;
+    const ADMITTED: u64 = Reserve::BUCKET.admitted(MIB, MIB);
     /// Room for 16 such MiB, and for each cell made and open, what its making is admitted as and
     /// what each cell open reserves.
     const ROOM: u64 = 16 * ADMITTED + CONNECTIONS * (STORE_MADE + RESERVE_PER_STORE);

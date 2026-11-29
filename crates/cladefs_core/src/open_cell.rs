@@ -970,6 +970,14 @@ impl OpenCell {
         self.local.dir().footprint().bytes()
     }
 
+    /// cladefs: what the cell is charged against its host disk's allowance and its tenant's limit
+    /// and share: what its files take, what its own work may still add for them, by how it frames
+    /// and seals ([`local_cell::footprint::Reserve`]), and its writes admitted not yet landed
+    /// (doc-22, board 14868).
+    pub fn disk_charged(&self) -> u64 {
+        self.local.dir().footprint().charged()
+    }
+
     /// What the open cell holds (`INFO`).
     pub fn info(&self) -> Result<ExtentInfo> {
         let info = self.local.info().map_err(errno)?;

@@ -399,3 +399,41 @@ tasks' notes say why each time.
   its test.
 - **Cost:** a cell-bench A/B on ubu1, RAM-backed loop ext4, interleaved rounds (B/A of medians):
   durable flush 0.993, burst writes 0.992, burst durable 0.908 (scripts/cell-bench-ab.sh).
+
+## Reserve by kind of cell (2026-11-29, board 14868)
+
+The reserve above, `3 × (unframed + open)`, charged a byte both unframed and open three times for
+each, so a new extent's write was charged seven times itself until its commit and four times
+until framed. An ephemeral cell frames in place (doc-25) and keeps its data in open segments
+longer, so a hotbed workspace's cell was charged about 7× what it wrote: 1.46 GB took a 10.24 GB
+allowance, and builds failed `ENOSPC` with tens of GiB free.
+
+Each footprint now charges its own reserve, by its cell's rule (`local_cell::footprint::Reserve`,
+set as the cell assembles, or, for a closed cell counted before any opening, as its description
+says it is; one with no description reserves as a bucket cell, the most), summed into its tallies
+as `Tally::reserve`. Each byte reserves once for each write still to come:
+
+| | unframed byte | byte of an extent open |
+|---|---|---|
+| bucket cell | 1 (framed in a copy: the segment's raw bytes whole, dead or alive) | 2 (the commit's copy, and its framing in a copy) |
+| ephemeral cell | 1/16 (framed in place: its tags and footers) | 1 (the commit's copy, framed in place) |
+
+and both add `min(open + unflushed, held_most)`, `unflushed` the bytes sealed by commits whose
+flush is still to come: a flush holds runs in its records only when it seals no more than
+`held_most`, so that is the most its log takes of them, and the commit sealing them leaves them
+unflushed until its flush (`Footprint::unflushed`, released by the flush that took them, done or
+failed, or as the cell closes). An ephemeral cell's checkpoints, which rewrite its local checkpoint
+whole, are no byte's and no rule's: the disk's headroom covers them, as it does commits' records.
+
+A write of `len` growing its extent by `grows` is admitted as what its file grows by, `len`
+appended to a segment or `grows` in a raw file of its own, so the larger of the two, and what that
+adds to its cell's reserve, computed on the cell's counts (`Reserve::admitted_onto`): so the held
+term is pledged once per cell, not once per write. `local_cell/tests/reserve.rs` holds both rules
+to what a cell's own work took at random points of random lives, durable and ordered commits
+alike, and to a full disk refusing guests alone. A new ephemeral extent's write, of the daemon's
+options, is charged about 2× until its commit and 1.06× after.
+
+Each cell's charge (`Footprint::charged`: bytes, reserve, pledges) is reported in `StatCell`
+(`disk_bytes`, `disk_charged_bytes`) and as `cladefsd_cell_disk_bytes{cell}` and
+`cladefsd_cell_disk_charged_bytes{cell}`, so that a placement can weigh a fork by what it costs.
+`Tally::committed` is `Tally::charged`.
