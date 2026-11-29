@@ -226,8 +226,18 @@ impl Deferral {
             Err(io::Error::other("failpoint deferral::settle"))
         });
         let settled = self.make_durable();
-        // Its error, if it failed, is the settling's answer, below.
-        self.ended(if settled.is_ok() { State::Settled } else { State::Failed });
+        // Transient OS errors leave the directory unmade and retryable on the next flush
+        // (board 15015); non-transient errors (such as failpoints or unrecoverable failures)
+        // poison the deferral permanently as before.
+        match &settled {
+            Ok(()) => self.ended(State::Settled),
+            Err(err) if crate::cell::is_transient_os_error(err) => {
+                self.state.lock().unwrap().state = State::Made;
+                self.settled.notify_all();
+            }
+            // Non-transient failure: poison the deferral; `settled` itself is returned below.
+            Err(_) => self.ended(State::Failed),
+        }
         settled
     }
 
@@ -259,7 +269,21 @@ impl Deferral {
                 sync(path, *dir)
                     .map_err(|err| anyhow::Error::new(err).context(path.display().to_string()))
             });
-        synced.map_err(io::Error::other)?;
+        // Preserve any underlying OS errno so callers classifying transient host errors
+        // (`is_transient_os_error`, `full_disk`) see the real errno instead of `ErrorKind::Other`
+        // (board 15015, review 245).
+        synced.map_err(|err| {
+            if let Some(code) = err
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<io::Error>())
+                .and_then(io::Error::raw_os_error)
+            {
+                log::warn!("extent store: settling deferred directory failed: {err:#}");
+                io::Error::from_raw_os_error(code)
+            } else {
+                io::Error::other(err)
+            }
+        })?;
         match host_fs::remove_file(self.path.join(crate::cell::UNMADE)) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}

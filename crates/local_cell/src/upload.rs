@@ -1639,6 +1639,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// commits too, unless cut short ([`Uploader::cut_short`]).
     pub(crate) fn stop(&self) {
         self.progress().stop = true;
+        if let Some(cell) = self.cell.get() {
+            cell.stop_framing_retries();
+        }
         if let Some(sink) = self.fast_wal_sink.get() {
             sink.stop();
         }
@@ -1894,17 +1897,32 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // cladefs: and whether a commit waits for it, or a fork, or the uploader stops: closing
         // whatever it holds, not only once the guest is filling it no more (TASK-92.41).
         let (mut close, mut more, mut urgent) = (false, self.options.upload_closed, false);
+        let mut waiting_for_framing = false;
+        let mut waiting_for_ack_framing = false;
+        let mut gather_eio_attempts: u32 = 0;
+        let mut gather_retry_wait: Option<BoxFuture<'static, ()>> = None;
+        let mut ack_retry_wait: Option<BoxFuture<'static, ()>> = None;
         loop {
             // cladefs: a test's uploader panicking (board 8507).
             fail::fail_point!("upload::turn");
             if let Err(err) = self.observe() {
                 return self.fail(&writer, err);
             }
-            // cladefs: acknowledgements the cell's disk refused before, tried again.
+            // cladefs: acknowledgements the cell's disk refused before, tried again once the
+            // dedicated retry deadline elapses or local framing durability completes
+            // (board 15015, review 245, review 255 #1391).
             if !in_flight.acknowledging.is_empty()
-                && let Err(err) = self.acknowledge_pending(&mut in_flight).await
+                && ack_retry_wait.is_none()
+                && !waiting_for_ack_framing
             {
-                return self.fail(&writer, err);
+                match self.acknowledge_pending(&mut in_flight).await {
+                    Ok(AckOutcome::Done) => {}
+                    Ok(AckOutcome::WaitingForFraming) => waiting_for_ack_framing = true,
+                    Ok(AckOutcome::RetryLater) => {
+                        ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                    }
+                    Err(err) => return self.fail(&writer, err),
+                }
             }
             let (stop, cut, failed) = {
                 let mut progress = self.progress();
@@ -1920,70 +1938,112 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return;
             }
             // cladefs: stopping relocates nothing more, which keeps a drain short (doc-27): what a
-            // round under way committed, the write-ahead log keeps.
+            // round under way committed, the write-ahead log keeps. Also stop unbounded local
+            // framing retries so graceful shutdown cannot stall behind a full disk.
             if stop {
                 self.abort_round();
+                self.cell().stop_framing_retries();
             }
             // Cut short (TASK-216): what it has in flight, and what it would have taken, the
             // cell's log keeps, for the cell's next opening.
             if stop && cut {
                 return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
             }
-            if (close || more || stop) && in_flight.len() < IN_FLIGHT {
+            if (close || more || stop)
+                && !waiting_for_framing
+                && in_flight.len() < IN_FLIGHT
+                && (gather_retry_wait.is_none() || stop)
+            {
                 let closing = (close || stop, urgent || stop);
                 let gathered = self.gather(&writer, &mut in_flight, closing).await;
                 let gathered = match gathered {
-                    Ok(gathered) => gathered,
+                    Ok(gathered) => {
+                        gather_eio_attempts = 0;
+                        gather_retry_wait = None;
+                        Some(gathered)
+                    }
+                    Err(Failure::Local(ref err)) if !stop && transient_resource(err) => {
+                        log::warn!(
+                            "cladefs: gathering cell {}: {err:#}: trying again",
+                            writer.cell()
+                        );
+                        // Arm a non-blocking backoff timer and fall through to poll in-flight
+                        // uploads and acknowledgements that may free disk space (review 245).
+                        gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                        None
+                    }
+                    Err(Failure::Local(ref err))
+                        if !stop && is_eio(err) && gather_eio_attempts < MAX_LOCAL_EIO_RETRIES =>
+                    {
+                        gather_eio_attempts += 1;
+                        log::warn!(
+                            "cladefs: gathering cell {} (attempt {gather_eio_attempts}): \
+                             {err:#}: trying again",
+                            writer.cell()
+                        );
+                        gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                        None
+                    }
                     Err(err) => return self.fail(&writer, err),
                 };
-                // Done with once closed; the segments the cell had closed taking the room, it
-                // closes the next time.
-                if gathered.closed {
-                    interval_wait = None;
-                }
-                // An urgent close stays wanted until done. An interval's is tried once, by this
-                // gather, and the interval armed again: one that found nothing to close (no commit
-                // since the segment opened) or the guest filling it waits for the next, rather
-                // than leave the interval unarmed for good (board 14752).
-                close &= urgent && !gathered.closed;
-                urgent &= !gathered.closed;
-                more = gathered.took;
-                freed = freed.max(gathered.freed);
-                credit.uploaded(gathered.data);
-                if more {
-                    continue;
-                }
-                if stop
-                    && in_flight.is_empty()
-                    && ack_work.is_none()
-                    && checkpoint_work.is_none()
-                    && !ack_wanted
-                    && relocating.is_none()
-                {
-                    // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
-                    // `checkpoint_min_on_close` once the cell already has a checkpoint and the
-                    // head's checkpoint covers every segment that freed extents and every named
-                    // version (hotbed question 535, board 11995, board 13938, hotbed question
-                    // 584). Checking each by its segment against `head.checkpoint` covers those
-                    // in flight during a periodic checkpoint, or past a failed one; versions,
-                    // named in the head, also those persisted across an unclean stop.
-                    let uncheckpointed = segments.saturating_sub(checkpointed);
-                    let head = writer.head().await;
-                    let checkpoint_at = head.checkpoint.map(|(at, _)| at);
-                    let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
-                    let no_checkpoint_yet = checkpoint_at.is_none();
-                    let uncheckpointed_free = freed.is_some_and(uncovered);
-                    let uncheckpointed_version =
-                        head.versions.iter().any(|version| uncovered(version.at));
-                    if (uncheckpointed >= self.options.checkpoint_min_on_close
-                        || (uncheckpointed > 0 && no_checkpoint_yet)
-                        || uncheckpointed_free
-                        || uncheckpointed_version)
-                        && let Err(err) = writer.checkpoint().await
-                    {
-                        log::warn!("cladefs: checkpointing cell {}: {err}", writer.cell());
+                if let Some(gathered) = gathered {
+                    // Done with once closed; the segments the cell had closed taking the room, it
+                    // closes the next time.
+                    if gathered.closed {
+                        interval_wait = None;
                     }
-                    return self.fail(&writer, Failure::msg("the uploader stopped"));
+                    // An urgent close stays wanted until done. An interval's is tried once, by this
+                    // gather, and the interval armed again: one that found nothing to close (no
+                    // commit since the segment opened) or the guest filling it waits for the next,
+                    // rather than leave the interval unarmed for good (board 14752).
+                    close &= urgent && !gathered.closed;
+                    urgent &= !gathered.closed;
+                    more = gathered.took || gathered.deferred_retry;
+                    waiting_for_framing = gathered.waiting_for_framing;
+                    if gathered.deferred_retry {
+                        gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                    }
+                    freed = freed.max(gathered.freed);
+                    credit.uploaded(gathered.data);
+                    if gathered.took && !gathered.deferred_retry {
+                        continue;
+                    }
+                    if stop
+                        && !waiting_for_framing
+                        && !waiting_for_ack_framing
+                        && !gathered.deferred_retry
+                        && in_flight.is_empty()
+                        && (in_flight.acknowledging.is_empty() || ack_retry_wait.is_some())
+                        && ack_work.is_none()
+                        && checkpoint_work.is_none()
+                        && !ack_wanted
+                        && relocating.is_none()
+                    {
+                        // A checkpoint on clean shutdown (doc-7, Checkpoints), skipped below
+                        // `checkpoint_min_on_close` once the cell already has a checkpoint and the
+                        // head's checkpoint covers every segment that freed extents and every named
+                        // version (hotbed question 535, board 11995, board 13938, hotbed question
+                        // 584). Checking each by its segment against `head.checkpoint` covers those
+                        // in flight during a periodic checkpoint, or past a failed one; versions,
+                        // named in the head, also those persisted across an unclean stop.
+                        let uncheckpointed = segments.saturating_sub(checkpointed);
+                        let head = writer.head().await;
+                        let checkpoint_at = head.checkpoint.map(|(at, _)| at);
+                        let uncovered = |segment: u64| checkpoint_at.is_none_or(|at| segment > at);
+                        let no_checkpoint_yet = checkpoint_at.is_none();
+                        let uncheckpointed_free = freed.is_some_and(uncovered);
+                        let uncheckpointed_version =
+                            head.versions.iter().any(|version| uncovered(version.at));
+                        if (uncheckpointed >= self.options.checkpoint_min_on_close
+                            || (uncheckpointed > 0 && no_checkpoint_yet)
+                            || uncheckpointed_free
+                            || uncheckpointed_version)
+                            && let Err(err) = writer.checkpoint().await
+                        {
+                            log::warn!("cladefs: checkpointing cell {}: {err}", writer.cell());
+                        }
+                        return self.fail(&writer, Failure::msg("the uploader stopped"));
+                    }
                 }
             }
             let ack_due = ack_urgent
@@ -2016,7 +2076,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if interval_wait.is_none() && !close && !stop {
                 interval_wait = Some(self.interval_sleep(interval));
             }
-            let watch_closed = self.options.upload_closed && !more;
+            let watch_closed = waiting_for_ack_framing
+                || ((waiting_for_framing || (self.options.upload_closed && !more))
+                    && gather_retry_wait.is_none());
             let mut wake = std::pin::pin!(self.wake.notified());
             let mut segment_ready = std::pin::pin!(self.segment_ready.notified());
             let happened = futures::future::poll_fn(|cx| {
@@ -2037,6 +2099,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     && let Poll::Ready(()) = wait.poll_unpin(cx)
                 {
                     return Poll::Ready(Happened::AckDue);
+                }
+                if let Some(wait) = ack_retry_wait.as_mut()
+                    && let Poll::Ready(()) = wait.poll_unpin(cx)
+                {
+                    return Poll::Ready(Happened::AckRetry);
+                }
+                if let Some(wait) = gather_retry_wait.as_mut()
+                    && let Poll::Ready(()) = wait.poll_unpin(cx)
+                {
+                    return Poll::Ready(Happened::GatherRetry);
                 }
                 if let Some((allowance, round)) = relocating.as_mut()
                     && let Poll::Ready(ended) = round.poll_unpin(cx)
@@ -2061,7 +2133,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let done = match happened {
                 Happened::Woken => Ok(()),
                 Happened::SegmentReady => {
-                    more = true;
+                    let was_waiting = std::mem::replace(&mut waiting_for_framing, false);
+                    waiting_for_ack_framing = false;
+                    if self.options.upload_closed || was_waiting {
+                        more = true;
+                    }
                     Ok(())
                 }
                 Happened::Interval => {
@@ -2071,6 +2147,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 Happened::AckDue => {
                     ack_wait = None;
+                    Ok(())
+                }
+                Happened::AckRetry => {
+                    ack_retry_wait = None;
+                    Ok(())
+                }
+                Happened::GatherRetry => {
+                    gather_retry_wait = None;
                     Ok(())
                 }
                 Happened::Uploaded(uploaded) => uploaded.map_err(Failure::from).map(|()| {
@@ -2091,7 +2175,25 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                     ack_work = None;
                     match done {
                         Ok(through) => {
-                            let acked = self.acknowledged(through, &mut in_flight).await;
+                            let acked = match self
+                                .acknowledged(
+                                    through,
+                                    &mut in_flight,
+                                    ack_retry_wait.is_some() || waiting_for_ack_framing,
+                                )
+                                .await
+                            {
+                                Ok(AckOutcome::Done) => Ok(()),
+                                Ok(AckOutcome::WaitingForFraming) => {
+                                    waiting_for_ack_framing = true;
+                                    Ok(())
+                                }
+                                Ok(AckOutcome::RetryLater) => {
+                                    ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                                    Ok(())
+                                }
+                                Err(err) => Err(err),
+                            };
                             // A checkpoint every so many segments, after the commits it covers
                             // returned, running concurrently with subsequent acknowledgements.
                             // cladefs: BUGGIFY (doc-24, board 14567): one after any segment, as a
@@ -2448,9 +2550,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let opening = Opening { state, layer, taken, cache, keys: keys.clone(), held: parts };
         let open_cell = blocking(|| recovering.open(options, opening))?;
         assert!(self.cell.set(Arc::new(open_cell)).is_ok(), "an uploader opens its cell once");
-        if self.options.upload_closed {
-            self.cell().wake_on_segment_written(self.segment_ready.clone());
-        }
+        // Always register segment-written/durable notifications (not only when `upload_closed` is
+        // true) so `waiting_for_framing` and `waiting_for_ack_framing` wake reliably when an
+        // urgent/interval/shutdown close rotates a segment (review 255 #1388/#1391).
+        self.cell().wake_on_segment_written(self.segment_ready.clone());
         self.hold_ring(&keys);
         self.token.set(placement).expect("an uploader's writers take one placement's token");
         self.took(&writer, placement, &head_now);
@@ -2559,22 +2662,63 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         in_flight: &mut InFlight,
         (close, urgent): (bool, bool),
     ) -> Result<Gathered, Failure> {
+        // Restores any WAL segments taken from `cell` if a later step in `gather` fails (or is
+        // cancelled) before handing them to `writer` (board 15015, review 245).
+        struct UntakeOnDrop<'a, D: Dir> {
+            cell: &'a LocalCell<D>,
+            numbers: Vec<u64>,
+        }
+        impl<D: Dir> Drop for UntakeOnDrop<'_, D> {
+            fn drop(&mut self) {
+                if !self.numbers.is_empty() {
+                    self.cell.untake_closed(&self.numbers);
+                }
+            }
+        }
+
         failing!("upload::gather");
         let cell = self.cell();
+        let mut untake = UntakeOnDrop { cell, numbers: Vec::new() };
         let room = IN_FLIGHT.saturating_sub(in_flight.len());
         // What a waiter wants is durable; then closed, if fewer segments wait than may upload, and
         // what the closing closed durable too. Skip when nothing is pending so the uploader's
         // startup probe (`upload_closed = true`) does not immediately settle a freshly restored
-        // fork's deferred durability (board 7420).
-        if cell.flush_pending() {
-            cell.flush().await?;
+        // fork's deferred durability (board 7420). If flushing a newer commit fails transiently,
+        // still try taking any already-durable earlier WAL prefix first so uploads can release
+        // local storage before retrying the flush (review 257 #1405).
+        let mut flush_err: Option<Failure> = None;
+        if cell.flush_pending()
+            && let Err(err) = cell.flush().await
+        {
+            if transient_resource(&err) || is_eio(&err) {
+                flush_err = Some(err.into());
+            } else {
+                return Err(err.into());
+            }
         }
-        let mut closed = if close || !self.options.upload_closed {
-            cell.closed(room).await?
-        } else {
-            cell.closed_ready(room).await?
-        };
-        let mut closing = close && closed.len() < room;
+        // Take ready segments without blocking inside `wait_for_writings` so the uploader run loop
+        // keeps polling in-flight uploads and acknowledgements while a background framer retries
+        // transient disk errors (review 250 #1343, review 255 #1389).
+        let crate::cell::ClosedForUpload {
+            mut closed,
+            mut waiting_for_background_framer,
+            mut deferred_retry,
+        } = cell.take_closed_or_pending(room).await?;
+        if let Some(err) = flush_err {
+            if closed.is_empty() {
+                return Err(err);
+            }
+            log::warn!(
+                "cladefs: deferring flush error for cell {} while uploading {} already-durable \
+                 WAL segment(s): {err}",
+                cell.description().cell,
+                closed.len()
+            );
+            deferred_retry = true;
+        }
+        untake.numbers.extend(closed.iter().map(|seg| seg.number));
+        let mut closing =
+            close && closed.len() < room && !waiting_for_background_framer && !deferred_retry;
         if closing {
             let waited = {
                 let progress = self.progress();
@@ -2582,19 +2726,49 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 let oldest = progress.seen.front().and_then(|(_, seen)| seen.elapsed().ok());
                 oldest.is_some_and(|waited| waited >= self.options.filling_wait)
             };
-            // cladefs: until its framed file is written, not durable, which its upload waits for no
-            // more (TASK-384). Asked again at the next interval, if the guest still hasn't
-            // committed.
-            match urgent || waited {
-                true => drop(cell.close_for_upload(false).await?),
-                false => closing = cell.close_for_upload(true).await?,
+            // cladefs: kick closing the open segment without blocking on its background framer
+            // (TASK-384, review 250 #1343). If we already hold a ready WAL prefix and rotating
+            // the open segment fails with a transient OS error (e.g. ENOSPC creating the next
+            // raw segment), keep and submit the ready prefix rather than unwinding it so older
+            // segments can upload and free local storage (review 256 #1400).
+            let rotated = async {
+                let closed_now = match urgent || waited {
+                    true => {
+                        let _closed: bool = cell.start_close_for_upload(false).await?;
+                        true
+                    }
+                    false => cell.start_close_for_upload(true).await?,
+                };
+                cell.flush().await?;
+                let more_ready = cell.take_closed_or_pending(room - closed.len()).await?;
+                Ok::<_, anyhow::Error>((closed_now, more_ready))
             }
-            cell.flush().await?;
-            closed.extend(cell.closed(room - closed.len()).await?);
+            .await;
+            match rotated {
+                Ok((closed_now, more_ready)) => {
+                    closing = closed_now;
+                    untake.numbers.extend(more_ready.closed.iter().map(|seg| seg.number));
+                    closed.extend(more_ready.closed);
+                    waiting_for_background_framer = more_ready.waiting_for_background_framer;
+                    deferred_retry |= more_ready.deferred_retry;
+                }
+                Err(err) if !closed.is_empty() && (transient_resource(&err) || is_eio(&err)) => {
+                    log::warn!(
+                        "cladefs: deferring segment rotation for cell {} while uploading {} \
+                         ready WAL segment(s): {err:#}",
+                        cell.description().cell,
+                        closed.len()
+                    );
+                    closing = false;
+                    deferred_retry = true;
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
-        let mut segments = Vec::with_capacity(closed.len());
+        // Complete all fallible local file sizing before mutating `writer`'s segment chain so a
+        // transient local error never leaves a half-admitted prefix in `writer` (review 245).
         let data = closed.iter().map(|closed| closed.data_len).sum();
-        let mut freed = None;
+        let mut prepared = Vec::with_capacity(closed.len());
         for closed in closed {
             let (number, tag) = (closed.number, closed.tag());
             let continues = closed.footer.contents.continued.is_some();
@@ -2617,7 +2791,20 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let (footer, data_len) = (closed.footer.clone(), closed.data_len);
             let closed = Arc::new(closed);
             let body = Body::new(size, move || blocking(|| closed.bytes()));
-            let segment = writer.add_segment(Objects { footer, segment: body, own, data_len })?;
+            prepared.push((
+                Objects { footer, segment: body, own, data_len },
+                number,
+                tag,
+                continues,
+                frees,
+            ));
+        }
+        // All fallible local work succeeded; hand segments to `writer` and disarm rollback.
+        untake.numbers.clear();
+        let mut segments = Vec::with_capacity(prepared.len());
+        let mut freed = None;
+        for (objects, number, tag, continues, frees) in prepared {
+            let segment = writer.add_segment(objects)?;
             if frees {
                 freed = Some(segment);
             }
@@ -2625,7 +2812,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         }
         let took = !segments.is_empty();
         in_flight.upload(writer, segments);
-        Ok(Gathered { took, data, closed: closing, freed })
+        Ok(Gathered {
+            took,
+            data,
+            closed: closing,
+            freed,
+            waiting_for_framing: waiting_for_background_framer,
+            deferred_retry,
+        })
     }
 
     /// Acknowledges what the writer has uploaded: the commits of the segments it acknowledges are
@@ -2636,7 +2830,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         &self,
         through: Option<u64>,
         in_flight: &mut InFlight,
-    ) -> Result<(), Failure> {
+        retry_waiting: bool,
+    ) -> Result<AckOutcome, Failure> {
         failing!("upload::acknowledged");
         let acked = in_flight.acknowledged(through);
         // Notify Fast WAL immediately once the cold head CAS succeeds, without blocking degraded
@@ -2647,6 +2842,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             sink.head_acknowledged(last_epoch);
         }
         in_flight.acknowledging.extend(acked);
+        if retry_waiting {
+            return Ok(AckOutcome::Done);
+        }
         self.acknowledge_pending(in_flight).await
     }
 
@@ -2656,20 +2854,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// before it whole (`wal::StartFile`), and the cell goes on; any other failure is the
     /// uploader's (TASK-539.12). Before, the cell failed for it. A disk failing otherwise (EIO) is
     /// no full one: tried again for ever, it left every wait on an upload hanging (board 5359).
-    async fn acknowledge_pending(&self, in_flight: &mut InFlight) -> Result<(), Failure> {
+    /// Non-blocking when a background framer/syncer has not yet finished local durability for the
+    /// segments, so the uploader keeps polling other in-flight uploads (review 255 #1391).
+    async fn acknowledge_pending(&self, in_flight: &mut InFlight) -> Result<AckOutcome, Failure> {
         if in_flight.acknowledging.is_empty() {
-            return Ok(());
+            return Ok(AckOutcome::Done);
         }
         let numbers: Vec<u64> =
             in_flight.acknowledging.iter().map(|segment| segment.number).collect();
-        let epoch = match self.cell().acknowledged_batch(&numbers).await {
-            Ok(()) => {
-                in_flight.acknowledging_failed = false;
-                let epoch = in_flight.acknowledging.back().map(Uploading::epoch);
-                in_flight.acknowledging.clear();
-                epoch
+        let (epoch, worker_running) = match self.cell().try_acknowledged_batch(&numbers).await {
+            Ok((0, worker_running)) => {
+                return Ok(if worker_running {
+                    AckOutcome::WaitingForFraming
+                } else {
+                    AckOutcome::RetryLater
+                });
             }
-            Err(err) if full(&err) => {
+            Ok((done, worker_running)) => {
+                in_flight.acknowledging_failed = false;
+                in_flight.acknowledging_eio_attempts = 0;
+                let epoch = in_flight.acknowledging.drain(..done).last().map(|seg| seg.epoch());
+                (epoch, worker_running)
+            }
+            Err(err) if transient_resource(&err) => {
                 if !std::mem::replace(&mut in_flight.acknowledging_failed, true) {
                     log::warn!(
                         "cladefs: cell {} records no acknowledgement for now, tried again \
@@ -2677,19 +2884,55 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                         self.cell().description().cell
                     );
                 }
-                None
+                return Ok(AckOutcome::RetryLater);
+            }
+            Err(err)
+                if is_eio(&err) && in_flight.acknowledging_eio_attempts < MAX_LOCAL_EIO_RETRIES =>
+            {
+                in_flight.acknowledging_eio_attempts += 1;
+                if !std::mem::replace(&mut in_flight.acknowledging_failed, true) {
+                    log::warn!(
+                        "cladefs: cell {} records no acknowledgement on transient EIO, \
+                         retrying: {err:#}",
+                        self.cell().description().cell
+                    );
+                }
+                return Ok(AckOutcome::RetryLater);
             }
             Err(err) => return Err(err.into()),
         };
-        let Some(epoch) = epoch else { return Ok(()) };
-        failing!("upload::released");
-        if let Some(sink) = self.fast_wal_sink.get() {
-            sink.head_acknowledged(epoch);
+        let still_waiting = !in_flight.acknowledging.is_empty();
+        if let Some(epoch) = epoch {
+            failing!("upload::released");
+            if let Some(sink) = self.fast_wal_sink.get() {
+                sink.head_acknowledged(epoch);
+            }
+            self.progress().uploaded_through(epoch);
+            self.changed.notify(usize::MAX);
         }
-        self.progress().uploaded_through(epoch);
-        self.changed.notify(usize::MAX);
-        Ok(())
+        Ok(if !still_waiting {
+            AckOutcome::Done
+        } else if worker_running {
+            AckOutcome::WaitingForFraming
+        } else {
+            // Caller-thread framing deferred the remaining suffix with no background worker
+            // running: arm `ack_retry_wait` so it retries automatically (review 257 #1408).
+            AckOutcome::RetryLater
+        })
     }
+}
+
+/// Outcome of attempting to record bucket-acknowledged segments locally (`acknowledge_pending`,
+/// review 255 #1391).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AckOutcome {
+    /// All pending acknowledgements were recorded (or none were pending).
+    Done,
+    /// A background framer/syncer thread is still making a segment locally durable; wake on
+    /// `segment_ready`.
+    WaitingForFraming,
+    /// Local WAL start-file update failed with a transient OS error; retry after backoff.
+    RetryLater,
 }
 
 /// What an opening of the cell of `cell` reads first (TASK-165.11, board 6020): its head, which
@@ -2723,6 +2966,12 @@ struct Gathered {
     /// cladefs: the newest segment taken that freed extents, by its number in the cell, which
     /// `cladefs-gc` reclaims once a checkpoint covers it (hotbed question 535, board 13938).
     freed: Option<u64>,
+    /// Whether an untaken durable WAL segment is still being framed in the background and will
+    /// notify `segment_ready` when its framed file is ready (or fails) (review 250 #1343).
+    waiting_for_framing: bool,
+    /// Whether caller-thread framing deferred a transient error with no background framer running
+    /// and needs a timer-driven retry even if a ready prefix was admitted (review 255 #1389).
+    deferred_retry: bool,
 }
 
 /// A segment uploading: its number in the cell, and in the open cell; the tag of the open cell's
@@ -2756,6 +3005,11 @@ enum Happened {
     Checkpointed,
     /// The head-swap coalescing window elapsed (hotbed question 535).
     AckDue,
+    /// Backoff after a transient local error recording acknowledgements elapsed (board 15015,
+    /// review 245).
+    AckRetry,
+    /// Backoff after a transient local error in `gather` elapsed (board 15015, review 245).
+    GatherRetry,
     /// A closed segment finished framing and is ready to upload without closing the open segment.
     SegmentReady,
     /// The uploader was explicitly woken (`ask`, `stop`, `urge`, etc.).
@@ -2779,6 +3033,8 @@ struct InFlight {
     acknowledging: VecDeque<Uploading>,
     /// cladefs: whether the cell's last try failed so: said once until one succeeds.
     acknowledging_failed: bool,
+    /// Bounded retry count for transient EIO recording acknowledgements (board 15015, board 5359).
+    acknowledging_eio_attempts: u32,
 }
 
 impl InFlight {
@@ -2849,10 +3105,41 @@ impl InFlight {
     }
 }
 
-/// cladefs: whether `err` is a full disk's: ENOSPC, or a quota's EDQUOT, which room made later
-/// lets pass (board 5359).
-fn full(err: &anyhow::Error) -> bool {
+/// Backoff between uploader retries on transient local OS errors (`gather` / `acknowledge_pending`,
+/// board 15015).
+const LOCAL_RETRY_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Maximum retries on local `EIO` in the uploader before failing permanently so a dead disk never
+/// hangs `uploader.uploaded()` forever (board 5359) while brief `EIO` hiccups recover (board 15015,
+/// hotbed question 666).
+const MAX_LOCAL_EIO_RETRIES: u32 = 20;
+
+/// cladefs: whether `err` is a transient host resource shortage (`ENOSPC`, `EDQUOT`, `EMFILE`,
+/// `ENFILE`, `ENOMEM`, `ENOBUFS`, `EAGAIN`), which passes once disk room or descriptors free up
+/// (board 5359, board 15015).
+fn transient_resource(err: &anyhow::Error) -> bool {
     use std::io::ErrorKind::{QuotaExceeded, StorageFull};
-    let mut io = err.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>());
-    io.any(|io| matches!(io.kind(), StorageFull | QuotaExceeded))
+    err.chain().filter_map(|cause| cause.downcast_ref::<std::io::Error>()).any(|io| {
+        matches!(io.kind(), StorageFull | QuotaExceeded)
+            || matches!(
+                io.raw_os_error(),
+                Some(
+                    libc::ENOSPC
+                        | libc::EDQUOT
+                        | libc::EMFILE
+                        | libc::ENFILE
+                        | libc::ENOMEM
+                        | libc::ENOBUFS
+                        | libc::EAGAIN
+                )
+            )
+    })
+}
+
+/// cladefs: whether `err` is a host `EIO` (retried with a bounded budget in the uploader so brief
+/// I/O hiccups recover while permanent disk failure still fails waiters; board 5359, board 15015).
+fn is_eio(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<std::io::Error>())
+        .any(|io| io.raw_os_error() == Some(libc::EIO))
 }

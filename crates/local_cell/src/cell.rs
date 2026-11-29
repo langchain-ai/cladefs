@@ -22,7 +22,9 @@ use crate::making::Making;
 use crate::pool::spawn_or_return;
 use crate::raw::{RawEncryption, RawFile};
 use crate::seals;
-use crate::segments::{self, Behind, LogInit, SECTOR, Segments, Unframed, Unsectored, footer_last};
+use crate::segments::{
+    self, Behind, LogInit, PreparedOpen, SECTOR, Segments, Unframed, Unsectored, footer_last,
+};
 use crate::shared::SharedLock;
 use crate::state::{
     Framing, Gate, Granted, Holding, Job, Life, Locked, OwnFiles, Packing, Readable, Reader, Space,
@@ -273,6 +275,9 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: true when local disk files are cache-only (fast WAL mode, doc-29) so `Framer`
     /// skips local disk `fsync`s/barriers in `segments::make_durable`.
     cache_only: Arc<std::sync::atomic::AtomicBool>,
+    /// Set when the cell is closing or its uploader is stopping so background framing retries
+    /// terminate instead of holding up shutdown (board 15015, review 245).
+    stop_retries: Arc<std::sync::atomic::AtomicBool>,
     /// cladefs: of an ephemeral cell, its local checkpoint as it stands, and what its next
     /// checkpoint covers (doc-25, TASK-698.2): held by a checkpoint, one at a time.
     ephemeral: Option<std::sync::Mutex<ephemeral::Ephemeral>>,
@@ -325,9 +330,59 @@ struct Pending<F> {
     entries: BTreeSet<SegmentId>,
 }
 
+/// cladefs: whether `err` is a transient host resource or I/O failure (`ENOSPC`, `EDQUOT`,
+/// `EMFILE`, `ENFILE`, `ENOMEM`, `ENOBUFS`, `EAGAIN`, or `EIO`; board 15015, hotbed question 666)
+/// that should be returned to the caller and retried on the next commit/flush/framing rather than
+/// poisoning the open cell (`Standing::Failed`).
+///
+/// Safe for `EIO` too because `local_cell` opens files `O_DIRECT` and keeps dirty pages in its own
+/// userspace `PageCache` (`crate::pages`), which leaves pages dirty on write-back failure instead
+/// of discarding them like the Linux page cache.
+pub(crate) fn is_transient_os_error(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::StorageFull {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(
+            libc::ENOSPC
+                | libc::EDQUOT
+                | libc::EMFILE
+                | libc::ENFILE
+                | libc::ENOMEM
+                | libc::ENOBUFS
+                | libc::EAGAIN
+                | libc::EIO
+        )
+    )
+}
+
+/// cladefs: whether any `io::Error` in `error`'s chain is a transient host resource or I/O
+/// failure ([`is_transient_os_error`]; board 15015, hotbed question 666).
+pub(crate) fn is_transient_io(error: &Error) -> bool {
+    error.chain().filter_map(|cause| cause.downcast_ref::<io::Error>()).any(is_transient_os_error)
+}
+
+/// Whether any `io::Error` in `error`'s chain carries raw OS `EIO`.
+fn is_eio_io(error: &Error) -> bool {
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<io::Error>())
+        .any(|err| err.raw_os_error() == Some(libc::EIO))
+}
+
+/// How long background framing / durable-sync threads back off before retrying a transient OS
+/// error (board 15015).
+const FRAMING_RETRY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Maximum consecutive transient `EIO` retries in background framing / durable-sync loops so
+/// permanent disk failures terminate instead of looping forever (board 15015, review 245).
+const MAX_FRAMING_EIO_RETRIES: u32 = 20;
+
 /// cladefs: the bytes what a flush took sealed, its footprint's reserve covering what the flush
-/// may hold of them in its log's records until it goes: the flush done, or failed, as the cell
-/// then is (doc-22, board 14868).
+/// may hold of them in its log's records until it goes: the flush done, or failed permanently
+/// (doc-22, board 14868). On a transient flush failure where the commits are put back in
+/// `Durability`, [`Flushing::keep`] leaves the reserve charged until a retry finishes (board 15015).
 struct Flushing<'a> {
     footprint: Option<&'a Arc<Footprint>>,
     sealed: u64,
@@ -337,6 +392,11 @@ impl<'a> Flushing<'a> {
     fn of<F>(footprint: Option<&'a Arc<Footprint>>, commits: &[Pending<F>]) -> Self {
         let sealed = commits.iter().map(|pending| sealed_bytes(&pending.records)).sum();
         Self { footprint, sealed }
+    }
+
+    /// Leaves the unflushed reserve charged because the commits were re-queued for retry.
+    fn keep(mut self) {
+        self.footprint = None;
     }
 }
 
@@ -361,6 +421,9 @@ fn sealed_bytes(records: &[(SegmentId, u64, Contents)]) -> u64 {
 struct Logs<F> {
     by_segment: BTreeMap<SegmentId, SegmentLog<F>>,
     unsynced: Syncs<F>,
+    /// Segments whose log files were created by `ensure_logs` and whose `logs/` directory entry
+    /// still awaits a successful `dir.barrier()` before `log_entries_synced` (board 15015).
+    unsynced_log_entries: Vec<SegmentId>,
 }
 
 /// A write in progress (see [`LocalCell::begin_write`]): its data goes to its file, by
@@ -487,6 +550,81 @@ impl<D: Dir> Drop for HeldWrites<'_, D> {
     }
 }
 
+/// Deferred mutations collected during `seal_open` so a transient failure on a later extent leaves
+/// no stale `own_files` entry, no `Data::Pieces -> Data::Own` mismatch with `Packing::Segment`, no
+/// renamed-away raw file, no framing tail bytes inside a writable extent, no prematurely unlinked
+/// abandoned raw file, no unbounded staged FDs, and no premature `segment.sealed` entry
+/// (board 15015, reviews 245 & 250).
+enum StagedOwn<F> {
+    /// Framed copy written to `path` from an open raw file (`Packing::Own`), already fallibly
+    /// written back and closed so staged sealing holds at most one extra FD at a time and
+    /// `OwnFiles` LRU eviction can never lose dirty pages (review 256 #1395/#1396).
+    CopyFromRaw { extent: ExtentId, size: u64, raw_path: String, path: String },
+    /// Deferred in-place seal of an open raw file (`Packing::Own`): tail write and hard-link run
+    /// only in the final phase after all copies succeed (review 250 #1337/#1338).
+    InPlaceFromRaw {
+        extent: ExtentId,
+        raw: Arc<RawFile<F>>,
+        parts: extent_frame::Parts,
+        tail: Vec<u8>,
+        end: u64,
+        raw_path: String,
+        path: String,
+    },
+    /// Framed copy written to `path` from segment pieces (`Packing::Segment` grown >= `large_extent`),
+    /// already fallibly written back and closed (review 256 #1395/#1396).
+    FromPieces { extent: ExtentId, size: u64, old_pieces: Vec<Piece>, path: String },
+}
+
+/// Maximum pending unsynced/unframed segments allowed when framing or durable segment syncing is
+/// backed up on a transient OS error before commit admission and the framing worker apply
+/// backpressure (review 255 #1392, review 256 #1397/#1399).
+const MAX_PENDING_DURABLE_SEGMENTS: usize = 4;
+
+/// Result of `LocalCell::take_closed_or_pending`: distinguishes segments actively being framed on
+/// a background thread from caller-thread framing work deferred after a transient OS error
+/// (review 255 #1389).
+pub(crate) struct ClosedForUpload<F> {
+    pub closed: Vec<Closed<F>>,
+    /// A background framer thread is running and will notify `segment_written` when done or failed.
+    pub waiting_for_background_framer: bool,
+    /// Caller-thread framing deferred a transient error with no background worker running; the
+    /// uploader should schedule a retry timer even if a ready prefix was returned.
+    pub deferred_retry: bool,
+}
+
+/// Phase-2 result for a `StagedOwn::InPlaceFromRaw` entry: either an open handle (reusing `raw`'s
+/// FD after fallible write-back on hard-link) or an already written-back closed fallback copy
+/// whose size is recorded (review 255 #1386/#1387, review 256 #1395/#1396).
+enum FinalizedInPlace<F> {
+    Open(Arc<Framed<F>>),
+    Evicted(u64),
+}
+
+impl<F> StagedOwn<F> {
+    /// Path created on disk during phase 1 (to unlink on rollback), if any.
+    fn created_path(&self) -> Option<&str> {
+        match self {
+            Self::InPlaceFromRaw { .. } => None,
+            Self::CopyFromRaw { path, .. } | Self::FromPieces { path, .. } => Some(path),
+        }
+    }
+}
+
+struct StagedSeal<F> {
+    own: Vec<StagedOwn<F>>,
+    to_place: Vec<ExtentId>,
+    /// Open raw files of extents whose only write was abandoned; removed only after all seals in
+    /// the batch succeed (review 250 #1339).
+    abandoned_raw: Vec<String>,
+}
+
+impl<F> Default for StagedSeal<F> {
+    fn default() -> Self {
+        Self { own: Vec::new(), to_place: Vec::new(), abandoned_raw: Vec::new() }
+    }
+}
+
 /// cladefs: what a cell's segments are framed with, behind what closed them
 /// ([`LocalCell::frame_behind`]): its directory, its state, which each framing ends itself in, and
 /// what is notified as one does. A framer frames the segments closed, one after another, in the
@@ -503,6 +641,7 @@ struct Framer<D: Dir> {
     segment_written: Arc<std::sync::OnceLock<Arc<tokio::sync::Notify>>>,
     held: Arc<HeldParts>,
     cache_only: Arc<std::sync::atomic::AtomicBool>,
+    stop_retries: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl<D: Dir> Clone for Framer<D> {
@@ -516,6 +655,7 @@ impl<D: Dir> Clone for Framer<D> {
             segment_written: self.segment_written.clone(),
             held: self.held.clone(),
             cache_only: self.cache_only.clone(),
+            stop_retries: self.stop_retries.clone(),
         }
     }
 }
@@ -525,11 +665,33 @@ impl<D: Dir> Framer<D> {
         Locked::new(self.state.with(Mutex::lock))
     }
 
+    fn retries_stopped(&self) -> bool {
+        self.stop_retries.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// The framer's thread: frames the segments queued, one after another, and looks ahead at the
     /// parts queued between, until none is.
     fn frame_queued(&self) {
         let mut state = self.lock();
-        while let Some(job) = state.framing.queue.pop_front() {
+        let mut eio_attempts: u32 = 0;
+        loop {
+            // Always bound queued + in-flight unsynced framed segments (even on the first sync
+            // before any retry) so open `Framed` FDs cannot exhaust descriptors needed by
+            // `sync_dir` (review 255 #1392, review 256 #1397, review 257 #1407).
+            if matches!(state.framing.queue.front(), Some(Job::Frame(_)))
+                && state.framing.pending_sync_len() >= MAX_PENDING_DURABLE_SEGMENTS
+                && !self.retries_stopped()
+                && state.standing.whole().is_ok()
+                && !state.standing.is_closed()
+            {
+                drop(state);
+                std::thread::sleep(FRAMING_RETRY_BACKOFF);
+                state = self.lock();
+                continue;
+            }
+            let Some(job) = state.framing.queue.pop_front() else {
+                break;
+            };
             let unframed = match job {
                 Job::See(number, part) => {
                     state = self.see(state, number, part);
@@ -546,6 +708,29 @@ impl<D: Dir> Framer<D> {
             let bucket_format = bucket_layout_format(self.dir.host());
             let framed = whole.and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format));
             state = self.lock();
+            if framed.is_ok() {
+                eio_attempts = 0;
+                state.framing.clear_frame_requeued();
+            } else if let Err(ref error) = framed
+                && !self.retries_stopped()
+                && state.standing.whole().is_ok()
+                && !state.standing.is_closed()
+                && is_transient_io(error)
+                && (!is_eio_io(error) || eio_attempts < MAX_FRAMING_EIO_RETRIES)
+            {
+                if is_eio_io(error) {
+                    eio_attempts += 1;
+                }
+                log::warn!("extent store: framing segment {number:?}: {error:#}: trying again");
+                state.framing.mark_frame_requeued(error);
+                state.framing.queue.push_front(Job::Frame(unframed));
+                drop(state);
+                std::thread::sleep(FRAMING_RETRY_BACKOFF);
+                state = self.lock();
+                continue;
+            } else {
+                state.framing.clear_frame_requeued();
+            }
             if self.wrote(&mut state, number, framed) {
                 // The host refused a thread to make it durable: on this one, as it would.
                 drop(state);
@@ -554,6 +739,7 @@ impl<D: Dir> Framer<D> {
             }
         }
         state.framing.running = false;
+        self.idle.notify(usize::MAX);
     }
 
     /// cladefs: looks ahead at part `part` of segment `number`, written whole, holding no lock, as
@@ -594,7 +780,7 @@ impl<D: Dir> Framer<D> {
         state: &State<D::File>,
         number: SegmentId,
     ) -> Option<(Arc<RawFile<D::File>>, Look, bool)> {
-        let open = state.standing.whole().is_ok() && !state.standing.is_closed();
+        let open = state.standing.whole().is_ok() && !state.standing.is_closing();
         open.then(|| state.segments.see(number)).flatten()
     }
 
@@ -659,6 +845,9 @@ impl<D: Dir> Framer<D> {
             Err(error) => {
                 framing_ended(state, number, Err(&error));
                 self.idle.notify(usize::MAX);
+                if let Some(wake) = self.segment_written.get() {
+                    wake.notify_one();
+                }
                 return false;
             }
         };
@@ -680,6 +869,7 @@ impl<D: Dir> Framer<D> {
     /// until none is left, each of whose framings it ends.
     fn make_written_durable(&self) {
         let mut state = self.lock();
+        let mut eio_attempts: u32 = 0;
         while !state.framing.written.is_empty() {
             let (written, since) = state.framing.take_written();
             let entries =
@@ -691,8 +881,33 @@ impl<D: Dir> Framer<D> {
             let durable =
                 whole.and_then(|()| self.make_durable(&written, &entries, &logged, since));
             state = self.lock();
+            if durable.is_ok() {
+                eio_attempts = 0;
+            } else if let Err(ref error) = durable
+                && !self.retries_stopped()
+                && state.standing.whole().is_ok()
+                && !state.standing.is_closed()
+                && is_transient_io(error)
+                && (!is_eio_io(error) || eio_attempts < MAX_FRAMING_EIO_RETRIES)
+            {
+                if is_eio_io(error) {
+                    eio_attempts += 1;
+                }
+                log::warn!("extent store: making framed segments durable: {error:#}: trying again");
+                state.framing.put_back_written(written, since, error);
+                drop(state);
+                std::thread::sleep(FRAMING_RETRY_BACKOFF);
+                state = self.lock();
+                continue;
+            }
             Self::made_durable(&mut state, written, &entries, &durable);
             self.idle.notify(usize::MAX);
+            // Notify on both success and failure so an uploader awaiting local framing durability
+            // for `acknowledge_pending` wakes promptly without blocking its poll loop
+            // (review 255 #1391).
+            if let Some(wake) = self.segment_written.get() {
+                wake.notify_one();
+            }
         }
         state.framing.syncing = false;
         self.idle.notify(usize::MAX);
@@ -701,9 +916,33 @@ impl<D: Dir> Framer<D> {
     /// On the caller's thread, holding `state`, as before TASK-41, if the directory's I/O is its
     /// callers' alone, or the host refuses a thread to frame on: frames the segments queued, then
     /// makes them durable together, unless a thread does already, which takes them. No framer runs
-    /// meanwhile.
-    fn frame_here(&self, state: &mut State<D::File>) {
-        while let Some(job) = state.framing.queue.pop_front() {
+    /// meanwhile. Transient OS errors leave the failed job queued without poisoning the cell
+    /// (board 15015, review 245) and return the error so waiters can retry.
+    fn frame_here(&self, state: &mut State<D::File>) -> Option<Error> {
+        let mut deferred = None;
+        loop {
+            // Always bound queued + in-flight unsynced framed segments on the caller-thread path
+            // too: flush the current batch before framing more so open `Framed` FDs stay capped
+            // even on the first sync (review 256 #1397, review 257 #1407).
+            if matches!(state.framing.queue.front(), Some(Job::Frame(_)))
+                && state.framing.pending_sync_len() >= MAX_PENDING_DURABLE_SEGMENTS
+                && !self.retries_stopped()
+                && state.standing.whole().is_ok()
+                && !state.standing.is_closed()
+            {
+                if !state.framing.syncing && !state.framing.written.is_empty() {
+                    if let Some(sync_err) = self.make_written_durable_here(state) {
+                        deferred = Some(sync_err);
+                        break;
+                    }
+                    continue;
+                }
+                deferred = state.framing.sync_error();
+                break;
+            }
+            let Some(job) = state.framing.queue.pop_front() else {
+                break;
+            };
             let unframed = match job {
                 Job::See(number, part) => {
                     self.see_here(state, number, part);
@@ -720,28 +959,81 @@ impl<D: Dir> Framer<D> {
                 .and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format))
             {
                 Ok(framed) => {
+                    state.framing.clear_frame_requeued();
                     state.segments.written(number, framed.clone());
                     state.framing.wrote(number, framed);
                     if let Some(wake) = self.segment_written.get() {
                         wake.notify_one();
                     }
                 }
-                Err(error) => framing_ended(state, number, Err(&error)),
+                Err(error)
+                    if !self.retries_stopped()
+                        && state.standing.whole().is_ok()
+                        && !state.standing.is_closed()
+                        && is_transient_io(&error) =>
+                {
+                    log::warn!(
+                        "extent store: framing segment {number:?} on caller thread: {error:#}: \
+                         deferring retry"
+                    );
+                    state.framing.mark_frame_requeued(&error);
+                    state.framing.queue.push_front(Job::Frame(unframed));
+                    // Drop speculative look-ahead jobs queued behind the deferred frame so
+                    // `wait_looked_ahead` never stalls behind a deferred `Job::Frame`
+                    // (review 255 #1390).
+                    state.framing.queue.retain(|job| matches!(job, Job::Frame(_)));
+                    deferred = Some(error);
+                    break;
+                }
+                Err(error) => {
+                    state.framing.clear_frame_requeued();
+                    framing_ended(state, number, Err(&error));
+                }
             }
         }
         state.framing.running = false;
         if !state.framing.syncing && !state.framing.written.is_empty() {
-            let (written, since) = state.framing.take_written();
-            let entries =
-                state.segments.unsynced_entries(written.iter().map(|(number, _)| *number));
-            let logged: Vec<bool> =
-                written.iter().map(|(number, _)| state.segments.has_durable_log(*number)).collect();
-            let whole = state.standing.whole();
-            let durable =
-                whole.and_then(|()| self.make_durable(&written, &entries, &logged, since));
-            Self::made_durable(state, written, &entries, &durable);
+            let durable_err = self.make_written_durable_here(state);
+            if deferred.is_none() {
+                deferred = durable_err;
+            }
         }
         self.idle.notify(usize::MAX);
+        deferred
+    }
+
+    /// Makes framed segments durable on the caller's thread, holding `state`; transient OS errors
+    /// requeue `written` without failing the cell unless retries are stopped (board 15015,
+    /// review 245).
+    fn make_written_durable_here(&self, state: &mut State<D::File>) -> Option<Error> {
+        let (written, since) = state.framing.take_written();
+        let entries = state.segments.unsynced_entries(written.iter().map(|(number, _)| *number));
+        let logged: Vec<bool> =
+            written.iter().map(|(number, _)| state.segments.has_durable_log(*number)).collect();
+        let whole = state.standing.whole();
+        let durable = whole.and_then(|()| self.make_durable(&written, &entries, &logged, since));
+        match durable {
+            Err(error)
+                if !self.retries_stopped()
+                    && state.standing.whole().is_ok()
+                    && !state.standing.is_closed()
+                    && is_transient_io(&error) =>
+            {
+                log::warn!(
+                    "extent store: making framed segments durable on caller thread: {error:#}: \
+                     deferring retry"
+                );
+                state.framing.put_back_written(written, since, &error);
+                Some(error)
+            }
+            durable => {
+                Self::made_durable(state, written, &entries, &durable);
+                if let Some(wake) = self.segment_written.get() {
+                    wake.notify_one();
+                }
+                None
+            }
+        }
     }
 
     /// Makes `written`, segments framed, the first of them written at `since`, durable together;
@@ -766,6 +1058,7 @@ impl<D: Dir> Framer<D> {
         entries: &BTreeSet<SegmentId>,
         durable: &Result<(), Error>,
     ) {
+        state.framing.finish_sync(written.len());
         if durable.is_ok() {
             state.segments.entries_synced(entries);
         }
@@ -1281,7 +1574,11 @@ impl<D: Dir> LocalCell<D> {
             durability: SharedLock::new("store durability", Mutex::new(Durability::new(epoch))),
             flushing: AsyncMutex::new(
                 "store flush",
-                Logs { by_segment: BTreeMap::new(), unsynced: Syncs::default() },
+                Logs {
+                    by_segment: BTreeMap::new(),
+                    unsynced: Syncs::default(),
+                    unsynced_log_entries: Vec::new(),
+                },
             ),
             start: SharedLock::new("store log start", Mutex::new(start_file)),
             cache,
@@ -1291,6 +1588,7 @@ impl<D: Dir> LocalCell<D> {
             keys,
             fast_wal: std::sync::Mutex::new(None),
             cache_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stop_retries: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             ephemeral: ephemeral.map(std::sync::Mutex::new),
         }
     }
@@ -1649,7 +1947,7 @@ impl<D: Dir> LocalCell<D> {
     /// take too: none lands between the check and the commit. Returns the commit's number: the
     /// version is local until the bucket acknowledges it ([`LocalCell::local_versions`]).
     pub async fn commit_version(&self, cut: NewVersion, quiescent: bool) -> Result<u64, Error> {
-        let committing = self.committing.lock().await;
+        let committing = self.acquire_committing().await?;
         let epoch = {
             let mut state = self.between_writes(&committing).await?;
             if quiescent && !state.uncommitted.is_quiet() {
@@ -1659,7 +1957,12 @@ impl<D: Dir> LocalCell<D> {
                 return Err(anyhow::Error::new(NotQuiescent)
                     .context("its guest filled a segment since its last commit"));
             }
-            let cut_in = crate::upload::blocking(|| state.failing(|state| self.cut_in(state, cut)));
+            let cut_in = crate::upload::blocking(|| self.cut_in(&mut state, cut));
+            if let Err(error) = &cut_in
+                && !is_transient_io(error)
+            {
+                state.fail(error);
+            }
             cut_in.context("committing the extent store's version")?;
             state.epoch
         };
@@ -1759,11 +2062,18 @@ impl<D: Dir> LocalCell<D> {
         state
     }
 
+    /// Stops any in-progress transient framing retries so close or uploader stop never hangs
+    /// behind a persistent host error (board 15015, review 245).
+    pub(crate) fn stop_framing_retries(&self) {
+        self.stop_retries.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// cladefs: says the cell is closing, as [`LocalCell::close`] does first, or what closes it
     /// before it, its uploader's last uploads (TASK-644): an opening of the cell in this process
     /// meanwhile waits for it, rather than fail as at a second opening (TASK-648), as does what
     /// waits for its close ([`crate::closed`]).
     pub fn closing(&self) {
+        self.stop_framing_retries();
         if let Some((claim, _)) = self.opened.with(Mutex::lock).as_ref() {
             claim.0.closing();
         }
@@ -1773,8 +2083,28 @@ impl<D: Dir> LocalCell<D> {
     /// making durable among them: another opening may follow, and this one reads what it holds, as
     /// caches of its extents may still, and changes nothing.
     pub async fn close(&self) -> Result<(), Error> {
+        // Once closed and unclaimed, a repeat close (such as Drop on a reader handle kept alive
+        // across reopen) must not replay stale flushes against the directory (review 245).
+        if self.lock().standing.is_closed() {
+            return Ok(());
+        }
         self.closing();
         fail::fail_point!("cell::closing");
+        // Fence new commit, write, and segment-rotation admission under `committing` BEFORE
+        // flushing and draining framers so no concurrent `commit_ordered` or rotation can slip in
+        // after the drain and before `standing.close()` (review 255 #1384).
+        {
+            let _committing = self.committing.lock().await;
+            let mut state = self.lock();
+            if state.standing.is_closed() {
+                return Ok(());
+            }
+            state.standing.begin_closing();
+        }
+        // Kick any deferred caller-thread framing right away (now that `stop_retries` is set) so
+        // ephemeral close-time checkpoints and `close_waits_for_framings` never stall behind a
+        // deferred job (review 250 #1342).
+        let _ = self.kick_deferred_framing();
         // After a flush in flight: its commits are durable, and the files they made unreferenced
         // gone, before the cell may be opened again.
         let mut flushing = match rules().close_waits_for_flushes {
@@ -1790,12 +2120,11 @@ impl<D: Dir> LocalCell<D> {
             None if !self.durability.with(Mutex::lock).queued() => Ok(()),
             None => self.flush().await,
         };
-        drop(flushing);
         // cladefs: its durability deferred, and no flush to make it durable, made durable as it
         // closes, whether or not its flush failed, as a fork's making would have: whole on the
         // disk for its next opening (board 7420).
         let settled = crate::upload::blocking(|| self.dir.settle());
-        let flushed = match (flushed, settled) {
+        let mut flushed = match (flushed, settled) {
             (Ok(()), settled) => {
                 settled.context("making the cell durable as it closes, its durability deferred")
             }
@@ -1808,15 +2137,25 @@ impl<D: Dir> LocalCell<D> {
             }
             (flushed, Ok(())) => flushed,
         };
+        // If final durability failed, poison this closing opening and discard its requeued batch
+        // while STILL holding `flushing`: no concurrent `flush()` can sneak past the closed check
+        // to write after ownership transfers, and any caller awaiting durability of an ordered
+        // epoch sees the failure instead of false `Ok(())` (review 250 #1335/#1336).
+        if let Err(error) = &flushed {
+            self.lock().fail(error);
+            if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
+                drop(Flushing::of(self.dir.footprint(), &commits));
+            }
+        }
+        drop(flushing);
         // cladefs: an ephemeral cell's closed segments covered, all of them, its local checkpoint
         // what its next opening starts from (TASK-698.2).
-        let flushed = match flushed {
-            Ok(()) if self.ephemeral.is_some() && !self.lock().standing.is_closed() => {
-                self.checkpoint(true).await.map(drop)
-            }
-            flushed => flushed,
-        };
+        if flushed.is_ok() && self.ephemeral.is_some() && !self.lock().standing.is_closed() {
+            flushed = self.checkpoint(true).await.map(drop);
+        }
         if !self.lock().standing.is_closed() {
+            // Kick again in case a flush/checkpoint closed another segment on the caller-thread path.
+            let _ = self.kick_deferred_framing();
             // cladefs: once no segment is being framed, whatever closed it, a commit no flush took
             // or one that failed among them, which another opening of the cell would frame
             // again meanwhile from its raw file (TASK-41.1, TASK-79.99): each framing ends itself,
@@ -1824,6 +2163,25 @@ impl<D: Dir> LocalCell<D> {
             // files, if whole, or frames their raw files anew.
             if rules().close_waits_for_framings {
                 drop(self.lock_when(|state| state.segments.framings().is_empty()).await);
+            }
+            // Hold `flushing` across `standing.close()` and directory unclaim so no concurrent
+            // flush can still be performing I/O against the directory after ownership transfers to
+            // a subsequent opening (review 250 #1335).
+            let mut final_flushing = match rules().close_waits_for_flushes {
+                true => Some(self.flushing.lock().await),
+                false => None,
+            };
+            if flushed.is_ok()
+                && let Some(flushing) = &mut final_flushing
+                && self.flush_pending()
+                && let Err(error) =
+                    crate::upload::blocking(|| self.flush_locked(flushing, &mut Flush::default()))
+            {
+                self.lock().fail(&error);
+                if let Some(Due { commits, .. }) = self.durability.with(Mutex::lock).take() {
+                    drop(Flushing::of(self.dir.footprint(), &commits));
+                }
+                flushed = Err(error);
             }
             self.lock().standing.close();
             // cladefs: and for a look ahead reading its part, holding no lock (TASK-400), which
@@ -1849,6 +2207,7 @@ impl<D: Dir> LocalCell<D> {
                 }
                 drop(opened.take());
             }
+            drop(final_flushing);
         }
         flushed
     }
@@ -2018,7 +2377,20 @@ impl<D: Dir> LocalCell<D> {
             }
         };
         let (file, file_offset, segment) = match packing {
-            Packing::Own(file) => (file, offset, None),
+            Packing::Own(file) => {
+                // If an aborted in-place seal wrote a framing tail past the extent's former end,
+                // overwrite it with encrypted zeros before any sparse extension can expose those
+                // bytes as guest data (board 15015, review 250 #1337).
+                if let Some((dirty_start, dirty_len)) = state.uncommitted.dirty_tail(extent)
+                    && end > dirty_start
+                {
+                    let aligned_len = dirty_len.next_multiple_of(SECTOR) as usize;
+                    let zeros = Aligned::new(aligned_len);
+                    file.write_at(zeros.as_slice(), dirty_start)?;
+                    state.uncommitted.clear_dirty_tail(extent);
+                }
+                (file, offset, None)
+            }
             Packing::Segment => {
                 let (number, file, at) = state.segments.reserve(len)?;
                 (file, at, Some(number))
@@ -2098,6 +2470,7 @@ impl<D: Dir> LocalCell<D> {
             segment_written: self.segment_written.clone(),
             held: self.held.clone(),
             cache_only: self.cache_only.clone(),
+            stop_retries: self.stop_retries.clone(),
         }
     }
 
@@ -2453,8 +2826,48 @@ impl<D: Dir> LocalCell<D> {
     /// written before it. A crash keeps a prefix of the commits, which [`LocalCell::flush`] makes
     /// durable in order: doc-4's `COMMIT` without `COMMIT_UPLOADED`.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<(), Error> {
-        let committing = self.committing.lock().await;
+        let committing = self.acquire_committing().await?;
         self.commit_locked(&committing, root).await
+    }
+
+    /// Flushes any requeued WAL backlog, acquires `committing`, re-verifies that no intervening
+    /// commit requeued the WAL, and checks framing/durable-sync backpressure while holding
+    /// `committing` so queued waiters cannot bypass backpressure limits
+    /// (board 15015, review 245, review 255 #1392, review 256 #1398/#1399).
+    async fn acquire_committing(&self) -> Result<AsyncMutexGuard<'_, ()>, Error> {
+        loop {
+            if self.durability.with(Mutex::lock).requeued() {
+                self.flush().await?;
+            }
+            let committing = self.committing.lock().await;
+            if self.durability.with(Mutex::lock).requeued() {
+                drop(committing);
+                continue;
+            }
+            crate::upload::blocking(|| self.check_framing_backpressure())?;
+            return Ok(committing);
+        }
+    }
+
+    /// Rejects new commits with the underlying transient OS error when framing or durable segment
+    /// syncing is backed up past `MAX_PENDING_DURABLE_SEGMENTS`, bounding queued raw/framed FDs
+    /// and memory (review 255 #1392, review 256 #1397/#1399).
+    fn check_framing_backpressure(&self) -> Result<(), Error> {
+        let mut state = self.lock();
+        if state.framing.has_retry_backlog()
+            && state.segments.framings().len() >= MAX_PENDING_DURABLE_SEGMENTS
+        {
+            // Deferred error is already captured in `frame_requeued` / `sync_requeued` and
+            // surfaced below if still backed up.
+            let _ = self.kick_framing(&mut state);
+            if state.framing.has_retry_backlog()
+                && state.segments.framings().len() >= MAX_PENDING_DURABLE_SEGMENTS
+                && let Some(err) = state.framing.retry_error()
+            {
+                return Err(err);
+            }
+        }
+        Ok(())
     }
 
     /// Commits, as [`LocalCell::commit_ordered`] does, holding `committing`.
@@ -2464,10 +2877,14 @@ impl<D: Dir> LocalCell<D> {
         root: Option<&[u8]>,
     ) -> Result<(), Error> {
         let mut state = self.between_writes(committing).await?;
-        // From its first seal on, the state runs ahead of the files: a commit failing part way
-        // fails the cell.
-        let committed =
-            crate::upload::blocking(|| state.failing(|state| self.commit_in(state, root)));
+        // Transient host I/O/resource failures in `commit_in` leave `state` consistent and
+        // retryable (board 15015, hotbed question 666); non-transient failures fail the cell.
+        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root));
+        if let Err(error) = &committed
+            && !is_transient_io(error)
+        {
+            state.fail(error);
+        }
         committed.context("committing the extent store")
     }
 
@@ -2542,7 +2959,7 @@ impl<D: Dir> LocalCell<D> {
         let _pledge =
             self.dir.footprint().map(|footprint| footprint.admit(bytes, 0)).transpose()?;
         let (relocated, failed) = {
-            let committing = self.committing.lock().await;
+            let committing = self.acquire_committing().await?;
             let mut state = self.between_writes(&committing).await?;
             // Its commit's record on, the state runs ahead of the files, as a commit's does.
             let relocated = crate::upload::blocking(|| {
@@ -2668,6 +3085,9 @@ impl<D: Dir> LocalCell<D> {
     /// end; what the guest has open written in it is copied out by the commit that seals it, as
     /// after any closing between commits.
     fn cut_in(&self, state: &mut State<D::File>, cut: NewVersion) -> Result<(), Error> {
+        // Reserve the next open segment on disk BEFORE mutating any cut/window/capacity state so
+        // a transient OS error creating it leaves the cell completely untouched (review 245).
+        let prepared = state.segments.prepare_next(&*self.dir)?;
         let epoch = state.epoch + 1;
         state.trim_kept(epoch);
         state.segments.close_for_version(cut);
@@ -2675,7 +3095,7 @@ impl<D: Dir> LocalCell<D> {
         // A capacity set since the last commit, the cell's, not the guest's, as a commit records it.
         let capacity = state.uncommitted.take_capacity();
         let records = state.segments.record_cut(epoch, capacity, &state.extents, next_sequence)?;
-        self.committed(state, epoch, records)
+        self.committed(state, epoch, records, Some(prepared))
     }
 
     fn commit_in(&self, state: &mut State<D::File>, root: Option<&[u8]>) -> Result<(), Error> {
@@ -2713,18 +3133,22 @@ impl<D: Dir> LocalCell<D> {
         if let Some(root) = root {
             state.root = root.to_vec();
         }
-        self.committed(state, epoch, records)
+        self.committed(state, epoch, records, None)
     }
 
     /// cladefs: what follows commit `epoch`, whose contents are `records`, by the segments it
     /// spans, in the state: the segments filled since the last commit closed and framed, which it
     /// sealed in, the open segment closed if it is due, the segments it let go of, and what its
-    /// flush makes durable, queued.
+    /// flush makes durable, queued. When `prepared` is `Some` (version cuts), closing uses that
+    /// already-prepared successor infallibly; otherwise a transient OS error creating the next
+    /// open segment defers rotation (`want_close`) rather than failing the commit or cell
+    /// (board 15015, review 245).
     fn committed(
         &self,
         state: &mut State<D::File>,
         epoch: u64,
         records: Vec<(SegmentId, Contents)>,
+        prepared: Option<PreparedOpen<D::File>>,
     ) -> Result<(), Error> {
         // cladefs: with the rule off, the segments the last commit closed are framed only now, by a
         // commit that may never come (TASK-150.2).
@@ -2742,12 +3166,34 @@ impl<D: Dir> LocalCell<D> {
         }
         // cladefs: framed together, made durable together once framed (TASK-310), whether or not
         // the open segment's closing fails.
-        let due = self.close_if_due(state, epoch).map(|due| {
-            if let Some(unframed) = due {
+        let due = match prepared {
+            Some(prepared) => {
+                let unframed =
+                    state.segments.close_with_prepared(prepared, epoch, state.next_sequence);
+                self.enqueue(state, &unframed);
                 closed_bucket_segs.push((unframed.number(), unframed.footer.segment));
                 closed.push(unframed);
+                Ok(())
             }
-        });
+            None => match self.close_if_due(state, epoch) {
+                Ok(Some(unframed)) => {
+                    closed_bucket_segs.push((unframed.number(), unframed.footer.segment));
+                    closed.push(unframed);
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(err) if is_transient_io(&err) => {
+                    // `Segments::close` changed nothing on error; keep the open segment open for
+                    // this commit and retry closing it on the next commit (board 15015).
+                    log::warn!(
+                        "extent store: deferring segment close after commit {epoch}: {err:#}"
+                    );
+                    state.segments.want_close();
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            },
+        };
         let open_bucket_seg = state.segments.next_bucket_segment();
         let records: Vec<(SegmentId, u64, Contents)> = records
             .into_iter()
@@ -2799,6 +3245,10 @@ impl<D: Dir> LocalCell<D> {
 
     /// Seals the extents open, as a commit does, each in one run, or a file of its own if large
     /// (doc-7, Segments); cladefs: saying on `span` how many, and the bytes it copied.
+    ///
+    /// Own-extent seals and `segment.sealed` placements are staged and only committed into `state`
+    /// once every open extent in the batch succeeds, so a transient failure on a later extent
+    /// leaves earlier extents cleanly writable and re-framable on retry (board 15015, review 245).
     fn seal_open(&self, state: &mut State<D::File>, span: &trace::Span) -> Result<(), Error> {
         let sealing = state.uncommitted.open_extents();
         // cladefs: what sealing copied, which the commit's flush syncs: said once past 8 MiB, which
@@ -2806,16 +3256,123 @@ impl<D: Dir> LocalCell<D> {
         let (mut copies, mut copied, mut largest) = (0, 0, 0);
         // cladefs: why it copies what it copies, with CLADEFS_SEAL_STATS set (TASK-92.41).
         let mut why = seals::enabled().then(seals::Sealing::default);
+        let mut staged = StagedSeal::default();
         for &extent in &sealing {
             if let Some(why) = &mut why
                 && let Some((sealed, len, pieces)) = self.why_sealed(state, extent)
             {
                 why.sealed(sealed, len, pieces);
             }
-            let bytes = self.seal(state, extent)?;
+            let bytes = match self.seal(state, extent, &mut staged) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.abort_staged_seal(staged);
+                    return Err(err);
+                }
+            };
             copies += u64::from(bytes > 0);
             copied += bytes;
             largest = largest.max(bytes);
+        }
+        // Phase 2: finalize deferred in-place seals (hard-link first, then write framing tail and
+        // fallibly write back dirty pages; if `Dir::link` is unsupported, fall back to a copy that
+        // writes back and closes immediately so `raw_path` stays intact on failure and at most one
+        // extra FD is open at a time; review 250 #1337/#1338, review 256 #1395/#1396).
+        let mut finalized_in_place: Vec<Option<FinalizedInPlace<D::File>>> =
+            std::iter::repeat_with(|| None).take(staged.own.len()).collect();
+        let mut linked_in_place: Vec<String> = Vec::new();
+        let mut tail_touched: Vec<(ExtentId, u64, u64)> = Vec::new();
+        for (i, item) in staged.own.iter().enumerate() {
+            let StagedOwn::InPlaceFromRaw { extent, raw, parts, tail, end, raw_path, path } = item
+            else {
+                continue;
+            };
+            let result = match self.link_fresh_own(raw_path, path) {
+                Ok(()) => {
+                    linked_in_place.push(path.clone());
+                    let file = raw.file().clone();
+                    tail_touched.push((*extent, *end, tail.len() as u64));
+                    file.write_at(tail, *end)
+                        .and_then(|()| file.write_back(0, *end + tail.len() as u64))
+                        .map_err(Error::new)
+                        .map(|()| {
+                            written::wrote(written::Kind::Own, tail.len());
+                            // Reuses `raw`'s already-open FD: zero new descriptors opened, and all
+                            // dirty pages are already written back fallibly so `OwnFiles` LRU
+                            // eviction in phase 3 cannot lose data (review 256 #1395).
+                            FinalizedInPlace::Open(Arc::new(Framed::new(
+                                file,
+                                parts.clone(),
+                                crate::framed::unpacked_for(self.dir.host()),
+                            )))
+                        })
+                }
+                Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                    // Directory does not support hard-linking: copy into a fresh framed file,
+                    // write back fallibly, and close immediately so `raw_path` remains intact on
+                    // any failure and peak extra FDs stay <= 1 (review 250 #1338, review 256
+                    // #1395/#1396).
+                    self.write_own_framed(*extent, *end, |at, buf| raw.read_at(buf, at)).map(
+                        |size| {
+                            linked_in_place.push(path.clone());
+                            FinalizedInPlace::Evicted(size)
+                        },
+                    )
+                }
+                Err(err) => Err(Error::new(err).context(format!("linking {raw_path} {path}"))),
+            };
+            match result {
+                Ok(finalized) => finalized_in_place[i] = Some(finalized),
+                Err(err) => {
+                    for (ext, offset, len) in tail_touched {
+                        state.uncommitted.mark_tail_dirty(ext, offset, len);
+                    }
+                    for path in linked_in_place {
+                        // Best-effort cleanup; create/link helpers handle leftovers on retry.
+                        let _ = self.dir.remove(&path);
+                    }
+                    self.abort_staged_seal(staged);
+                    return Err(err);
+                }
+            }
+        }
+        // Phase 3: infallibly apply all staged own-extent seals, abandoned raw cleanups, and
+        // segment placements.
+        for (item, in_place_framed) in staged.own.into_iter().zip(finalized_in_place) {
+            match item {
+                StagedOwn::CopyFromRaw { extent, size, raw_path, .. } => {
+                    state.own_files.sealed_evicted(extent, size);
+                    state.unreferenced.doomed.push(raw_path);
+                }
+                StagedOwn::InPlaceFromRaw { extent, raw_path, .. } => {
+                    match in_place_framed.expect("in-place seal finalized in phase 2") {
+                        FinalizedInPlace::Open(framed) => state.own_files.sealed(extent, framed),
+                        FinalizedInPlace::Evicted(size) => {
+                            state.own_files.sealed_evicted(extent, size)
+                        }
+                    }
+                    state.unreferenced.doomed.push(raw_path);
+                }
+                StagedOwn::FromPieces { extent, size, old_pieces, .. } => {
+                    for piece in &old_pieces {
+                        state.segments.let_go(piece);
+                    }
+                    state.extents.place(&extent, Data::Own);
+                    state.own_files.sealed_evicted(extent, size);
+                    state.uncommitted.push(Change::MoveOwn { extent });
+                }
+            }
+        }
+        for path in staged.abandoned_raw {
+            if let Err(err) = self.dir.remove(&path) {
+                log::warn!("extent store: failed to remove {path}: {err}");
+            }
+        }
+        for extent in staged.to_place {
+            if let Some(entry) = state.extents.get(&extent).and_then(Entry::own) {
+                let data = entry.data.clone();
+                state.segments.place(extent, &data);
+            }
         }
         if copied > 8 << 20 {
             log::warn!(
@@ -2833,6 +3390,16 @@ impl<D: Dir> LocalCell<D> {
         span.set_count(trace::EXTENTS, sealing.len() as u64);
         span.set_count(trace::BYTES, copied);
         Ok(())
+    }
+
+    /// Removes newly created own-extent files from a partially completed `seal_open`.
+    fn abort_staged_seal(&self, staged: StagedSeal<D::File>) {
+        for item in staged.own {
+            if let Some(path) = item.created_path() {
+                // Best-effort cleanup; `create_fresh_own` / `link_fresh_own` handle leftovers.
+                let _ = self.dir.remove(path);
+            }
+        }
     }
 
     /// cladefs: why sealing `extent` copies it, or not, its length and how many pieces it is in;
@@ -2874,17 +3441,18 @@ impl<D: Dir> LocalCell<D> {
     /// if one run of a segment filled since the last commit, which the commit goes on with
     /// (`Segments::fill`, TASK-92.41); a copy past the open segment's room filling it, and going in
     /// the next. Returns the bytes it copied, if it copied them.
-    fn seal(&self, state: &mut State<D::File>, extent: ExtentId) -> Result<u64, Error> {
+    fn seal(
+        &self,
+        state: &mut State<D::File>,
+        extent: ExtentId,
+        staged: &mut StagedSeal<D::File>,
+    ) -> Result<u64, Error> {
         let Some(entry) = state.extents.get(&extent) else {
-            // cladefs: opened by a write abandoned, none since: its raw file, if it has one, holds
-            // nothing, and goes now, as the commit waited for the writes in progress; not with the
-            // commit's flush, which the extent's next write, making another, may come before
-            // (TASK-79.5). Opening the cell removes it, failing here.
+            // cladefs: opened by a write abandoned, none since: defer removing its raw file until
+            // the whole `seal_open` batch succeeds so a partial-seal abort never leaves an
+            // unlinked open inode behind (TASK-79.5, review 250 #1339).
             if let Some(Packing::Own(_)) = state.uncommitted.packing(extent) {
-                let path = open_extent_path(extent);
-                if let Err(err) = self.dir.remove(&path) {
-                    log::warn!("extent store: failed to remove {path}: {err}");
-                }
+                staged.abandoned_raw.push(open_extent_path(extent));
             }
             return Ok(0);
         };
@@ -2896,14 +3464,16 @@ impl<D: Dir> LocalCell<D> {
             // Written to a raw file of its own, which it is framed from, or in.
             (Data::Own, Some(Packing::Own(raw))) => {
                 let raw = raw.clone();
-                return self.seal_own(state, extent, raw, entry.len);
+                let (copied, item) = self.seal_own(extent, raw, entry.len)?;
+                staged.own.push(item);
+                return Ok(copied);
             }
             (Data::Pieces(pieces), _) if !large => {
                 let one_run = matches!(pieces[..], [piece] if state.segments.seals_in(piece.segment)
                     && piece.extent_offset == 0
                     && piece.len == entry.len);
                 if one_run {
-                    state.segments.place(extent, &entry.data);
+                    staged.to_place.push(extent);
                     return Ok(0);
                 }
             }
@@ -2915,25 +3485,33 @@ impl<D: Dir> LocalCell<D> {
         let mut data = Aligned::new(entry.len as usize);
         let parts = self.parts_locked(state, extent, &entry, 0, entry.len)?;
         self.read_parts(parts, data.as_mut_slice())?;
-        // Its old places go.
-        for piece in pieces {
-            state.segments.let_go(piece);
-        }
-        let data_now = if large {
+        if large {
             let data = data.as_slice();
-            self.write_own(state, extent, entry.len, |at, buf| {
+            let size = self.write_own_framed(extent, entry.len, |at, buf| {
                 buf.copy_from_slice(&data[at as usize..at as usize + buf.len()]);
                 Ok(())
             })?;
-            state.uncommitted.push(Change::MoveOwn { extent });
-            Data::Own
-        } else {
-            let pieces = vec![self.copy_to_segment(state, &data, written::Kind::Copied)?];
-            state.uncommitted.push(Change::Move { extent, pieces: pieces.clone() });
-            Data::Pieces(pieces)
-        };
-        state.segments.place(extent, &data_now);
-        state.extents.place(&extent, data_now);
+            staged.own.push(StagedOwn::FromPieces {
+                extent,
+                size,
+                old_pieces: pieces.clone(),
+                path: extent_path(extent),
+            });
+            return Ok(entry.len);
+        }
+        let new_pieces = vec![self.copy_to_segment(state, &data, written::Kind::Copied)?];
+        state.uncommitted.push(Change::Move { extent, pieces: new_pieces.clone() });
+        // Its old places go only once the new copy succeeded, so a transient write/create error
+        // leaves the extent readable and retryable (board 15015). Reset `open.overwritten` as the
+        // pieces consolidate into one run so wasted-space accounting stays exact (review 250 #1341).
+        let mut old_bytes = 0u64;
+        for piece in pieces {
+            state.segments.let_go(piece);
+            old_bytes += piece.len;
+        }
+        state.uncommitted.consolidated(extent, old_bytes);
+        state.extents.place(&extent, Data::Pieces(new_pieces));
+        staged.to_place.push(extent);
         Ok(entry.len)
     }
 
@@ -2952,39 +3530,47 @@ impl<D: Dir> LocalCell<D> {
         }
         let open = state.segments.open_segment();
         let (file, at) = state.segments.append(len)?;
-        file.write_at(data.as_slice(), at)?;
+        let piece = Piece { segment: open, offset: at, extent_offset: 0, len };
+        if let Err(err) = file.write_at(data.as_slice(), at) {
+            state.segments.let_go(&piece);
+            state.uncommitted.let_go(len);
+            return Err(err.into());
+        }
         written::wrote(kind, data.as_slice().len());
         state.segments.appended(open, at, len);
         self.see_ahead(state);
-        Ok(Piece { segment: open, offset: at, extent_offset: 0, len })
+        Ok(piece)
     }
 
     /// cladefs: seals `extent`, open in `raw`, a raw file of its own, of its `len` bytes, in its
     /// own file, framed: in place, if none of its parts compresses, as an object of such parts
-    /// holds them as they are, where they are (`extent_frame::Packer::in_place`), its raw file that
-    /// file then, its tail appended, renamed; or else in a file of its own, as
-    /// [`LocalCell::write_own`] frames one, the parts before the first that compresses copied
-    /// there. A large extent's data was written twice, in its raw file, which the host's disk wrote
-    /// back as its guest wrote it, and in the framed file: as much again as its guest wrote, its
-    /// framings and the disk's other writers waiting behind it (TASK-310). In place, its bytes
-    /// don't change, which a read of the raw file in progress reads. Returns the bytes it copied:
-    /// none in place. cladefs: an encrypted cell's in place too, its raw file's XTS sectors the
-    /// object's parts, each tagged as it is read, stored, then decrypted to be packed
-    /// (TASK-411.23); its parts before the first that compresses are not its copy's, encrypted with
-    /// AES-GCM: framed anew, whole, in a copy then.
+    /// holds them as they are, where they are (`extent_frame::Packer::in_place`), its tail write
+    /// and hard-link deferred until phase 2 of `seal_open` so an aborted batch never leaves a
+    /// framing tail inside a writable extent (review 250 #1337/#1338); or else in a file of its
+    /// own, as [`LocalCell::write_own_framed`] frames one, the parts before the first that
+    /// compresses copied there. A large extent's data was written twice, in its raw file, which
+    /// the host's disk wrote back as its guest wrote it, and in the framed file: as much again as
+    /// its guest wrote, its framings and the disk's other writers waiting behind it (TASK-310). In
+    /// place, its bytes don't change, which a read of the raw file in progress reads. Returns the
+    /// bytes it copied (none in place) and the staged seal. cladefs: an encrypted cell's in place
+    /// too, its raw file's XTS sectors the object's parts, each tagged as it is read, stored, then
+    /// decrypted to be packed (TASK-411.23); its parts before the first that compresses are not
+    /// its copy's, encrypted with AES-GCM: framed anew, whole, in a copy then.
     fn seal_own(
         &self,
-        state: &mut State<D::File>,
         extent: ExtentId,
         raw: Arc<RawFile<D::File>>,
         len: u64,
-    ) -> Result<u64, Error> {
+    ) -> Result<(u64, StagedOwn<D::File>), Error> {
         let (raw_path, path) = (open_extent_path(extent), extent_path(extent));
         let (dek, key) = self.keys.try_encrypting()?;
         let mut packer = extent_frame::Packer::new((&dek, key));
         let sectors = raw.sectors();
         // cladefs: in place, whole sectors of its raw file, under the raw file's key (TASK-411.23).
-        let in_place = len.is_multiple_of(SECTOR);
+        // Require the raw file to have no bytes past `len` (e.g. from an aborted in-place seal
+        // trailer or a dropped extending write); otherwise seal by copy so the framed trailer sits
+        // at exact EOF (review 255 #1385).
+        let in_place = len.is_multiple_of(SECTOR) && raw.file().size()? <= len;
         let mut raw_parts = Vec::new();
         let mut data = Aligned::new(len.min(OWN_CHUNK) as usize);
         // The framed file, once a part compresses.
@@ -3015,84 +3601,116 @@ impl<D: Dir> LocalCell<D> {
                 // Its raw parts before are no parts of a cell at a version's, encrypted with
                 // AES-GCM: framed anew, whole.
                 None if end > 0 => {
-                    self.write_own(state, extent, len, |at, buf| raw.read_at(buf, at))?;
-                    state.unreferenced.doomed.push(raw_path);
-                    return Ok(len);
+                    let size =
+                        self.write_own_framed(extent, len, |at, buf| raw.read_at(buf, at))?;
+                    return Ok((len, StagedOwn::CopyFromRaw { extent, size, raw_path, path }));
                 }
                 None => {
                     let file =
-                        self.dir.create(&path, true).with_context(|| format!("creating {path}"))?;
+                        self.create_fresh_own(&path).with_context(|| format!("creating {path}"))?;
                     framed.insert(file)
                 }
             };
-            file.write_at(&packed, end)?;
+            if let Err(err) = file.write_at(&packed, end) {
+                // Best-effort cleanup of partial file; `create_fresh_own` handles leftovers.
+                let _ = self.dir.remove(&path);
+                return Err(err.into());
+            }
             written::wrote(written::Kind::Own, packed.len());
         }
-        let (file, copied, (tail, parts)) = match framed {
+        match framed {
             Some(file) => {
                 let end = packer.end();
-                let finished = packer.finish_parts(&own_footer(extent, self.dir.host()));
-                file.write_at(&finished.0, end)?;
-                state.unreferenced.doomed.push(raw_path);
-                (Arc::new(file), len, finished)
+                let (tail, _parts) = packer.finish_parts(&own_footer(extent, self.dir.host()));
+                let size = end + tail.len() as u64;
+                if let Err(err) = file.write_at(&tail, end).and_then(|()| file.write_back(0, size))
+                {
+                    // Best-effort cleanup of partial file; `create_fresh_own` handles leftovers.
+                    let _ = self.dir.remove(&path);
+                    return Err(err.into());
+                }
+                written::wrote(written::Kind::Own, tail.len());
+                Ok((len, StagedOwn::CopyFromRaw { extent, size, raw_path, path }))
             }
             None => {
                 let mut in_place = extent_frame::Packer::in_place(raw.sectors().clone());
                 in_place.push_raw_parts(raw_parts);
                 let end = in_place.end();
-                let finished = in_place.finish_parts(&own_footer(extent, self.dir.host()));
-                let file = raw.file().clone();
-                file.write_at(&finished.0, end)?;
-                self.dir
-                    .rename(&raw_path, &path)
-                    .with_context(|| format!("renaming {raw_path}"))?;
-                (file, 0, finished)
+                let (tail, parts) = in_place.finish_parts(&own_footer(extent, self.dir.host()));
+                Ok((0, StagedOwn::InPlaceFromRaw { extent, raw, parts, tail, end, raw_path, path }))
             }
-        };
-        written::wrote(written::Kind::Own, tail.len());
-        state.own_files.sealed(
-            extent,
-            Arc::new(Framed::new(file, parts, crate::framed::unpacked_for(self.dir.host()))),
-        );
-        Ok(copied)
+        }
+    }
+
+    /// Creates an own-extent framed file at `path`, removing any partial leftover from an earlier
+    /// transient failure so retries never fail with `EEXIST` (board 15015).
+    fn create_fresh_own(&self, path: &str) -> io::Result<D::File> {
+        match self.dir.create(path, true) {
+            Ok(file) => Ok(file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                self.dir.remove(path)?;
+                self.dir.create(path, true)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Hard-links `raw_path` to own-extent framed `path`, removing any stale leftover at `path`
+    /// on `AlreadyExists` (board 15015, review 245).
+    fn link_fresh_own(&self, raw_path: &str, path: &str) -> io::Result<()> {
+        match self.dir.link(raw_path, path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                self.dir.remove(path)?;
+                self.dir.link(raw_path, path)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Writes `extent`'s own file, framed, of its `len` bytes, which `read` reads, by ranges, into
-    /// buffers: so many parts at a time.
-    fn write_own(
+    /// buffers: so many parts at a time. Fallibly writes back all dirty pages and closes the file
+    /// before returning its byte size so staged sealing holds at most one extra FD at a time and
+    /// `OwnFiles` LRU eviction can never lose dirty data (review 256 #1395/#1396).
+    fn write_own_framed(
         &self,
-        state: &mut State<D::File>,
         extent: ExtentId,
         len: u64,
         mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let path = extent_path(extent);
-        let file = self.dir.create(&path, true).with_context(|| format!("creating {path}"))?;
-        let (dek, key) = self.keys.try_encrypting()?;
-        let mut packer = extent_frame::Packer::new((&dek, key));
-        let mut data = Aligned::new(len.min(OWN_CHUNK) as usize);
-        for at in (0..len).step_by(OWN_CHUNK as usize) {
-            let buf = &mut data.as_mut_slice()[..(len - at).min(OWN_CHUNK) as usize];
-            read(at, buf)?;
+        let file = self.create_fresh_own(&path).with_context(|| format!("creating {path}"))?;
+        let written = (|| -> Result<u64, Error> {
+            let (dek, key) = self.keys.try_encrypting()?;
+            let mut packer = extent_frame::Packer::new((&dek, key));
+            let mut data = Aligned::new(len.min(OWN_CHUNK) as usize);
+            for at in (0..len).step_by(OWN_CHUNK as usize) {
+                let buf = &mut data.as_mut_slice()[..(len - at).min(OWN_CHUNK) as usize];
+                read(at, buf)?;
+                let end = packer.end();
+                let concurrent = self.dir.concurrent();
+                let packed = packer.push_with(buf, |first, parts, key| {
+                    crate::framing::pack_parts(first, parts, key, concurrent)
+                });
+                file.write_at(&packed, end)?;
+                written::wrote(written::Kind::Own, packed.len());
+            }
             let end = packer.end();
-            let concurrent = self.dir.concurrent();
-            let packed = packer.push_with(buf, |first, parts, key| {
-                crate::framing::pack_parts(first, parts, key, concurrent)
-            });
-            file.write_at(&packed, end)?;
-            written::wrote(written::Kind::Own, packed.len());
+            let (tail, _parts) = packer.finish_parts(&own_footer(extent, self.dir.host()));
+            let size = end + tail.len() as u64;
+            file.write_at(&tail, end)?;
+            written::wrote(written::Kind::Own, tail.len());
+            file.write_back(0, size)?;
+            Ok(size)
+        })();
+        match written {
+            Ok(size) => Ok(size),
+            Err(err) => {
+                // Remove partial own-extent file so retry starts cleanly (board 15015).
+                let _ = self.dir.remove(&path);
+                Err(err)
+            }
         }
-        let end = packer.end();
-        let (tail, parts) = packer.finish_parts(&own_footer(extent, self.dir.host()));
-        file.write_at(&tail, end)?;
-        written::wrote(written::Kind::Own, tail.len());
-        let framed = Arc::new(Framed::new(
-            Arc::new(file),
-            parts,
-            crate::framed::unpacked_for(self.dir.host()),
-        ));
-        state.own_files.sealed(extent, framed);
-        Ok(())
     }
 
     /// Closes the open segment, after commit `epoch`: its footer, of what the commits since it
@@ -3162,13 +3780,41 @@ impl<D: Dir> LocalCell<D> {
         Ok(true)
     }
 
+    /// Starts closing the open segment between commits for the uploader without waiting for
+    /// background framing to finish, so the uploader can keep polling in-flight uploads and
+    /// acknowledgements while framing retries transient disk errors (review 250 #1343).
+    pub(crate) async fn start_close_for_upload(&self, unless_filling: bool) -> Result<bool, Error> {
+        Ok(self.close_between_commits(unless_filling).await?.is_some())
+    }
+
     /// cladefs: [`LocalCell::close_now`], unless `filling` and the guest is filling the segment.
     async fn close_now_unless(&self, filling: bool) -> Result<bool, Error> {
         let Some(number) = self.close_between_commits(filling).await? else { return Ok(false) };
-        let state = self.lock_when(|state| !(state.segments.is_framing(number))).await;
-        match state.segments.framing_failure(number) {
-            Some(error) => bail!("closing the open segment: framing it: {error}"),
-            None => Ok(true),
+        loop {
+            enum Step<W> {
+                Done(Option<String>),
+                Err(Error),
+                Wait(W),
+            }
+            let step = crate::upload::blocking(|| {
+                let mut state = self.lock();
+                let deferred_err = self.kick_framing(&mut state);
+                if !state.segments.is_framing(number) {
+                    return Step::Done(state.segments.framing_failure(number).map(str::to_owned));
+                }
+                if !state.framing.running && !state.framing.syncing {
+                    let err = deferred_err
+                        .unwrap_or_else(|| anyhow!("deferred framing for segment {number:?}"));
+                    return Step::Err(err);
+                }
+                Step::Wait(self.idle.listen())
+            });
+            match step {
+                Step::Done(Some(error)) => bail!("closing the open segment: framing it: {error}"),
+                Step::Done(None) => return Ok(true),
+                Step::Err(err) => return Err(err.context("closing the open segment: framing it")),
+                Step::Wait(ready) => ready.await,
+            }
         }
     }
 
@@ -3188,8 +3834,9 @@ impl<D: Dir> LocalCell<D> {
         // (`LocalCell::commit_locked`), then let go of before any await.
         let waiting = {
             let state = self.state()?;
-            // Closed, it changes nothing: its last segment closes when it is next opened.
-            if state.standing.is_closed() || !state.segments.has_commits(state.epoch) {
+            // Closing/closed, it changes nothing: its last segment closes when it is next opened
+            // (review 255 #1384).
+            if state.standing.is_closing() || !state.segments.has_commits(state.epoch) {
                 return Ok(None);
             }
             if unless_filling && state.segments.filling() {
@@ -3206,20 +3853,29 @@ impl<D: Dir> LocalCell<D> {
         locked.gate.release();
         self.idle.notify(usize::MAX);
         let mut state = Readable::rechecked(locked, self.cell)?;
-        // cladefs: and closed while it waited, as before (TASK-83).
-        if state.standing.is_closed() {
+        // cladefs: and closed while it waited, as before (TASK-83, review 255 #1384).
+        if state.standing.is_closing() {
             return Ok(None);
         }
         let epoch = state.epoch;
         let unframed = crate::upload::blocking(|| {
-            state.failing(|state| match state.segments.has_full() {
+            let state: &mut State<D::File> = &mut state;
+            let closed = match state.segments.has_full() {
                 true => {
                     let unframed = state.segments.close_first_full(epoch, state.next_sequence);
                     self.enqueue(state, &unframed);
                     Ok(unframed)
                 }
                 false => self.close_open_segment(state, epoch),
-            })
+            };
+            // `Segments::close` changes nothing on failure; transient OS errors stay retryable
+            // without poisoning the cell (board 15015).
+            if let Err(error) = &closed
+                && !is_transient_io(error)
+            {
+                state.fail(error);
+            }
+            closed
         });
         let unframed = unframed.context("closing the open segment")?;
         let number = unframed.number();
@@ -3254,7 +3910,9 @@ impl<D: Dir> LocalCell<D> {
             state.segments.framing_begun(unframed.number());
             state.framing.queue.push_back(Job::Frame(unframed));
         }
-        self.run_framer(state);
+        // Deferred caller-thread framing errors remain queued and are retried by `flush` /
+        // `wait_for_writings` / `close`.
+        let _ = self.kick_framing(state);
     }
 
     /// cladefs: has the framer look ahead at the parts of segments written whole since it last did,
@@ -3270,22 +3928,47 @@ impl<D: Dir> LocalCell<D> {
         }
         let jobs = seeing.into_iter().map(|(number, part)| Job::See(number, part));
         state.framing.queue.extend(jobs);
-        self.run_framer(state);
+        // Deferred caller-thread framing errors remain queued for the next kick.
+        let _ = self.run_framer(state);
     }
 
     /// cladefs: runs the framer, if none runs and it has work queued ([`LocalCell::frame_behind`]).
-    fn run_framer(&self, state: &mut State<D::File>) {
+    fn run_framer(&self, state: &mut State<D::File>) -> Option<Error> {
         if state.framing.queue.is_empty() || std::mem::replace(&mut state.framing.running, true) {
-            return;
+            return None;
         }
         let framer = self.framer();
         if self.dir.concurrent() {
             let thread = framer.clone();
             if spawn_or_return((), move |()| thread.frame_queued()).is_none() {
-                return;
+                return None;
             }
         }
-        framer.frame_here(state);
+        framer.frame_here(state)
+    }
+
+    /// Kicks any queued framing or deferred durable-sync work (for example after a transient
+    /// caller-thread framing failure), returning a transient error if the caller-thread path still
+    /// deferred work (board 15015, review 245).
+    fn kick_framing(&self, state: &mut State<D::File>) -> Option<Error> {
+        let mut deferred = self.run_framer(state);
+        if !state.framing.written.is_empty() && !std::mem::replace(&mut state.framing.syncing, true)
+        {
+            let framer = self.framer();
+            if self.dir.concurrent() {
+                let thread = framer.clone();
+                if spawn_or_return((), move |()| thread.make_written_durable()).is_none() {
+                    return deferred;
+                }
+            }
+            let sync_err = framer.make_written_durable_here(state);
+            state.framing.syncing = false;
+            self.idle.notify(usize::MAX);
+            if deferred.is_none() {
+                deferred = sync_err;
+            }
+        }
+        deferred
     }
 
     /// cladefs: removes the files at `paths`, as nothing refers to them: logging what it can't,
@@ -3320,17 +4003,50 @@ impl<D: Dir> LocalCell<D> {
         self.durability.with(Mutex::lock).local()
     }
 
+    /// Kicks any deferred caller-thread framing or durable-sync work on a blocking thread,
+    /// returning the transient error if the caller-thread path still deferred work (review 250).
+    fn kick_deferred_framing(&self) -> Option<Error> {
+        crate::upload::blocking(|| {
+            let mut state = self.lock();
+            self.kick_framing(&mut state)
+        })
+    }
+
     /// cladefs: waits, holding no lock, for the framings of segment `number` and those before it to
     /// end, their framed files durable, which the uploader waits for no more before it uploads
     /// them (TASK-384): fails if one failed.
     async fn wait_framed_through(&self, number: u64) -> Result<(), Error> {
         let framing =
             |segment: &SegmentId| segment.cell == self.cell.id && segment.number <= number;
-        let state = self.lock_when(|state| !(state.segments.framings().iter().any(framing))).await;
-        let segment = SegmentId { cell: self.cell.id, number };
-        match state.segments.framing_failure(segment) {
-            Some(error) => bail!("framing segment {}: {error}", Short(number)),
-            None => Ok(()),
+        loop {
+            enum Step<W> {
+                Done(Option<String>),
+                Err(Error),
+                Wait(W),
+            }
+            let step = crate::upload::blocking(|| {
+                let mut state = self.lock();
+                let deferred_err = self.kick_framing(&mut state);
+                if !state.segments.framings().iter().any(framing) {
+                    let segment = SegmentId { cell: self.cell.id, number };
+                    return Step::Done(state.segments.framing_failure(segment).map(str::to_owned));
+                }
+                if !state.framing.running && !state.framing.syncing {
+                    let err = deferred_err.unwrap_or_else(|| {
+                        anyhow!("deferred framing for segment {}", Short(number))
+                    });
+                    return Step::Err(err);
+                }
+                Step::Wait(self.idle.listen())
+            });
+            match step {
+                Step::Done(Some(error)) => bail!("framing segment {}: {error}", Short(number)),
+                Step::Done(None) => return Ok(()),
+                Step::Err(err) => {
+                    return Err(err.context(format!("framing segment {}", Short(number))));
+                }
+                Step::Wait(ready) => ready.await,
+            }
         }
     }
 
@@ -3340,17 +4056,60 @@ impl<D: Dir> LocalCell<D> {
     /// flush, if their commits are durable. The uploader waits for no more than their framed files
     /// written (`LocalCell::closed`, TASK-384).
     pub async fn wait_framed(&self) -> Result<(), Error> {
-        let framing = self.state()?.segments.framings().clone();
-        // And the thread making them durable done with them.
-        let state = self
-            .lock_when(|state| {
-                !(framing.iter().any(|&number| state.segments.is_framing(number))
-                    || state.framing.syncing)
-            })
-            .await;
-        match framing.iter().find_map(|&number| state.segments.framing_failure(number)) {
-            Some(error) => bail!("framing a segment: {error}"),
-            None => Ok(()),
+        // Snapshot target segments BEFORE kicking under the same state lock so a permanent
+        // caller-thread framing failure during the kick is still observed in `framing_failure`
+        // and `standing.whole()` (review 255 #1390, review 256 #1402).
+        let framing = {
+            let mut state = self.state()?;
+            let framing = state.segments.framings().clone();
+            let deferred_err = crate::upload::blocking(|| self.kick_framing(&mut state));
+            if let Some(error) =
+                framing.iter().find_map(|&number| state.segments.framing_failure(number))
+            {
+                bail!("framing a segment: {error}");
+            }
+            state.standing.whole()?;
+            let still_framing = framing.iter().any(|&number| state.segments.is_framing(number));
+            if still_framing && !state.framing.running && !state.framing.syncing {
+                let err = deferred_err.unwrap_or_else(|| anyhow!("deferred framing"));
+                return Err(err.context("framing a segment"));
+            }
+            framing
+        };
+        // Wait for all snapshotted segments and the syncer thread to finish, kicking under the
+        // same lock on each iteration so a deferred caller-thread job never stalls forever.
+        loop {
+            enum Step<W> {
+                Done(Result<(), Error>),
+                Err(Error),
+                Wait(W),
+            }
+            let step = crate::upload::blocking(|| {
+                let mut state = self.lock();
+                let deferred_err = self.kick_framing(&mut state);
+                let still_framing = framing.iter().any(|&number| state.segments.is_framing(number));
+                if !still_framing && !state.framing.syncing {
+                    let failed = framing
+                        .iter()
+                        .find_map(|&number| state.segments.framing_failure(number))
+                        .map(|error| anyhow!("framing a segment: {error}"));
+                    let res = match failed {
+                        Some(err) => Err(err),
+                        None => state.standing.whole(),
+                    };
+                    return Step::Done(res);
+                }
+                if !state.framing.running && !state.framing.syncing {
+                    let err = deferred_err.unwrap_or_else(|| anyhow!("deferred framing"));
+                    return Step::Err(err);
+                }
+                Step::Wait(self.idle.listen())
+            });
+            match step {
+                Step::Done(res) => return res,
+                Step::Err(err) => return Err(err.context("framing a segment")),
+                Step::Wait(ready) => ready.await,
+            }
         }
     }
 
@@ -3361,7 +4120,28 @@ impl<D: Dir> LocalCell<D> {
     /// but by writes (TASK-423). Packing a part looked at ahead, on the threads packing ahead,
     /// reads no file, and may run on.
     pub async fn wait_looked_ahead(&self) {
-        drop(self.lock_when(|state| !(state.framing.looks_ahead())).await);
+        loop {
+            let wait = crate::upload::blocking(|| {
+                let mut state = self.lock();
+                // Any deferred framing error remains queued for the next commit/flush; look-ahead
+                // cleanup below handles `Job::See` entries behind a deferred frame.
+                let _ = self.kick_framing(&mut state);
+                if !state.framing.looks_ahead() {
+                    return None;
+                }
+                if !state.framing.running && !state.framing.looking {
+                    // Drop any speculative look-ahead jobs stuck behind a deferred frame
+                    // (review 255 #1390).
+                    state.framing.queue.retain(|job| matches!(job, Job::Frame(_)));
+                    return None;
+                }
+                Some(self.idle.listen())
+            });
+            match wait {
+                None => return,
+                Some(ready) => ready.await,
+            }
+        }
     }
 
     /// cladefs: waits, holding no lock, until the cell does nothing to its directory off its
@@ -3377,8 +4157,30 @@ impl<D: Dir> LocalCell<D> {
                 && !state.framing.syncing
                 && !state.framing.looks_ahead()
         };
-        drop(self.lock_when(idle).await);
-        self.state().map(drop)
+        loop {
+            enum Step<W> {
+                Done(Result<(), Error>),
+                Err(Error),
+                Wait(W),
+            }
+            let step = crate::upload::blocking(|| {
+                let mut state = self.lock();
+                let deferred_err = self.kick_framing(&mut state);
+                if idle(&state) {
+                    return Step::Done(state.standing.whole());
+                }
+                if !state.framing.running && !state.framing.syncing && !state.framing.looking {
+                    let err = deferred_err.unwrap_or_else(|| anyhow!("deferred framing"));
+                    return Step::Err(err);
+                }
+                Step::Wait(self.idle.listen())
+            });
+            match step {
+                Step::Done(res) => return res,
+                Step::Err(err) => return Err(err.context("waiting for cell idle")),
+                Step::Wait(ready) => ready.await,
+            }
+        }
     }
 
     /// cladefs: the segments of the write-ahead log not yet taken, oldest first, `limit` of them at
@@ -3414,11 +4216,135 @@ impl<D: Dir> LocalCell<D> {
         self.take_closed(limit)
     }
 
-    /// Takes up to `limit` untaken durable segments whose framed files are already written without
-    /// waiting on later segments still queued in the framer, so streaming uploads overlap with
-    /// framing instead of stalling behind queued framings.
-    pub(crate) async fn closed_ready(&self, limit: usize) -> Result<Vec<Closed<D::File>>, Error> {
-        self.take_closed(limit)
+    /// Atomically takes up to `limit` ready durable WAL segments and reports whether an untaken
+    /// durable segment is still being framed in the background or deferred on the caller-thread
+    /// path (review 250 #1343, review 255 #1389).
+    ///
+    /// Checking `pending_writing` under the same `state` lock as `wal.take` eliminates any wakeup
+    /// race with `Framer::wrote` notifying `segment_written`: if `waiting_for_background_framer`
+    /// is `true`, a background framer thread is running and will notify `segment_written` when it
+    /// finishes (or fails). If caller-thread framing deferred an error, `deferred_retry` is set so
+    /// the uploader schedules a retry timer independently of admitting any ready prefix.
+    pub(crate) async fn take_closed_or_pending(
+        &self,
+        limit: usize,
+    ) -> Result<ClosedForUpload<D::File>, Error> {
+        crate::upload::blocking(|| {
+            let mut state = self.state()?;
+            let state = &mut *state;
+            let deferred_err = self.kick_framing(state);
+            let durable = self.uploadable();
+            let segments = &state.segments;
+            let writing = |number| segments.is_writing(SegmentId { cell: self.cell.id, number });
+            let taken: Vec<(u64, Footer, bool, u64)> = (state.wal.take(durable, writing, limit))
+                .into_iter()
+                .map(|queued| {
+                    (queued.number, queued.footer.clone(), queued.restamped, queued.data_len())
+                })
+                .collect();
+            let taken_numbers: Vec<u64> = taken.iter().map(|(number, ..)| *number).collect();
+            let mut closed = Vec::with_capacity(taken.len());
+            let mut open_deferred = false;
+            for (i, (number, footer, restamped, data_len)) in taken.into_iter().enumerate() {
+                let opened_one = (|| -> Result<Closed<D::File>, Error> {
+                    let segment = SegmentId { cell: self.cell.id, number };
+                    let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
+                    let mut own = Vec::with_capacity(footer.contents.own.len());
+                    for (extent, location) in footer.own() {
+                        let path = extent_path(extent);
+                        let size = match state.own_files.size(extent) {
+                            Some(size) => size,
+                            None => state.own_files.file(&*self.dir, extent)?.size(),
+                        };
+                        let dir = self.dir.clone();
+                        own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
+                            let file = dir.open(&path, true)?;
+                            crate::framed::read_object(&file)
+                        }));
+                    }
+                    let keys = self.keys.clone();
+                    let bucket_format = bucket_layout_format(self.dir.host());
+                    Ok(Closed {
+                        number,
+                        footer,
+                        file,
+                        own,
+                        restamped,
+                        keys,
+                        data_len,
+                        bucket_format,
+                    })
+                })();
+                match opened_one {
+                    Ok(item) => closed.push(item),
+                    Err(err) if !closed.is_empty() && is_transient_io(&err) => {
+                        // Keep the already-opened prefix and untake only the unopened suffix so
+                        // descriptor exhaustion on a later segment cannot prevent uploading and
+                        // releasing earlier segments (review 257 #1406).
+                        log::warn!(
+                            "extent store: opening WAL segment {} failed transiently ({err:#}); \
+                             uploading {} already-opened segment(s) first",
+                            Short(number),
+                            closed.len()
+                        );
+                        state.wal.untake(&taken_numbers[i..]);
+                        open_deferred = true;
+                        break;
+                    }
+                    Err(err) => {
+                        state.wal.untake(&taken_numbers);
+                        return Err(err);
+                    }
+                }
+            }
+            if open_deferred {
+                return Ok(ClosedForUpload {
+                    closed,
+                    waiting_for_background_framer: false,
+                    deferred_retry: true,
+                });
+            }
+            let remaining = limit.saturating_sub(closed.len());
+            let has_pending_writing = if remaining > 0 {
+                let segments = &state.segments;
+                let deferred = &state.deferred;
+                !state
+                    .wal
+                    .pending_writing(durable, remaining, |number| {
+                        let segment = SegmentId { cell: self.cell.id, number };
+                        segments.is_writing(segment)
+                            && !deferred.iter().any(|u| u.number() == segment)
+                    })
+                    .is_empty()
+            } else {
+                false
+            };
+            if !has_pending_writing {
+                return Ok(ClosedForUpload {
+                    closed,
+                    waiting_for_background_framer: false,
+                    deferred_retry: false,
+                });
+            }
+            if state.framing.running {
+                return Ok(ClosedForUpload {
+                    closed,
+                    waiting_for_background_framer: true,
+                    deferred_retry: false,
+                });
+            }
+            // No background framer is running: caller-thread framing deferred a transient error.
+            if closed.is_empty()
+                && let Some(err) = deferred_err
+            {
+                return Err(err);
+            }
+            Ok(ClosedForUpload {
+                closed,
+                waiting_for_background_framer: false,
+                deferred_retry: true,
+            })
+        })
     }
 
     fn take_closed(&self, limit: usize) -> Result<Vec<Closed<D::File>>, Error> {
@@ -3435,38 +4361,55 @@ impl<D: Dir> LocalCell<D> {
                         (queued.number, queued.footer.clone(), queued.restamped, queued.data_len())
                     })
                     .collect();
-            let mut closed = Vec::with_capacity(taken.len());
-            for (number, footer, restamped, data_len) in taken {
-                let segment = SegmentId { cell: self.cell.id, number };
-                let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
-                let mut own = Vec::with_capacity(footer.contents.own.len());
-                for (extent, location) in footer.own() {
-                    let path = extent_path(extent);
-                    let size = match state.own_files.size(extent) {
-                        Some(size) => size,
-                        None => state.own_files.file(&*self.dir, extent)?.size(),
-                    };
-                    let dir = self.dir.clone();
-                    own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
-                        let file = dir.open(&path, true)?;
-                        crate::framed::read_object(&file)
-                    }));
+            let taken_numbers: Vec<u64> = taken.iter().map(|(number, ..)| *number).collect();
+            let opened = (|| -> Result<Vec<Closed<D::File>>, Error> {
+                let mut closed = Vec::with_capacity(taken.len());
+                for (number, footer, restamped, data_len) in taken {
+                    let segment = SegmentId { cell: self.cell.id, number };
+                    let file = state.segments.framed_file(&*self.dir, segment)?.file.clone();
+                    let mut own = Vec::with_capacity(footer.contents.own.len());
+                    for (extent, location) in footer.own() {
+                        let path = extent_path(extent);
+                        let size = match state.own_files.size(extent) {
+                            Some(size) => size,
+                            None => state.own_files.file(&*self.dir, extent)?.size(),
+                        };
+                        let dir = self.dir.clone();
+                        own.push(crate::uploads::ClosedOwn::new(location.key, size, move || {
+                            let file = dir.open(&path, true)?;
+                            crate::framed::read_object(&file)
+                        }));
+                    }
+                    let keys = self.keys.clone();
+                    let bucket_format = bucket_layout_format(self.dir.host());
+                    closed.push(Closed {
+                        number,
+                        footer,
+                        file,
+                        own,
+                        restamped,
+                        keys,
+                        data_len,
+                        bucket_format,
+                    });
                 }
-                let keys = self.keys.clone();
-                let bucket_format = bucket_layout_format(self.dir.host());
-                closed.push(Closed {
-                    number,
-                    footer,
-                    file,
-                    own,
-                    restamped,
-                    keys,
-                    data_len,
-                    bucket_format,
-                });
+                Ok(closed)
+            })();
+            if opened.is_err() {
+                // Restore `taken` flags if opening any framed or own-extent file failed
+                // transiently so the next gather does not skip these WAL segments (review 245).
+                state.wal.untake(&taken_numbers);
             }
-            Ok(closed)
+            opened
         })
+    }
+
+    /// Restores WAL segments in `numbers` to untaken when `upload::Shared::gather` fails before
+    /// handing them to the bucket writer (board 15015, review 245).
+    pub(crate) fn untake_closed(&self, numbers: &[u64]) {
+        if !numbers.is_empty() {
+            self.lock().wal.untake(numbers);
+        }
     }
 
     /// cladefs: segment `number`, which [`LocalCell::closed`] gave, the first of the write-ahead
@@ -3493,6 +4436,69 @@ impl<D: Dir> LocalCell<D> {
             return Ok(());
         };
         self.wait_framed_through(last).await?;
+        self.finish_acknowledged_batch(numbers).await
+    }
+
+    /// Non-blocking variant of [`LocalCell::acknowledged_batch`] for the uploader: locally
+    /// acknowledges the longest contiguous prefix of `numbers` whose segments are already locally
+    /// durable and end at a complete commit boundary, returning `(acknowledged_count,
+    /// background_worker_running)`. When `acknowledged_count < numbers.len()`, the boolean
+    /// distinguishes a running background framer/syncer (which will notify `segment_written`)
+    /// from caller-thread deferral with no worker (which requires a timer retry)
+    /// (review 255 #1391, review 256 #1403, review 257 #1408).
+    pub(crate) async fn try_acknowledged_batch(
+        &self,
+        numbers: &[u64],
+    ) -> Result<(usize, bool), Error> {
+        if numbers.is_empty() {
+            return Ok((0, false));
+        }
+        let (ready_prefix, worker_running) =
+            crate::upload::blocking(|| -> Result<(usize, bool), Error> {
+                let mut state = self.lock();
+                let deferred_err = self.kick_framing(&mut state);
+                for &number in numbers {
+                    let segment = SegmentId { cell: self.cell.id, number };
+                    if let Some(error) = state.segments.framing_failure(segment) {
+                        bail!("framing segment {}: {error}", Short(number));
+                    }
+                }
+                let mut ready_len = 0usize;
+                for (i, &number) in numbers.iter().enumerate() {
+                    if state
+                        .segments
+                        .framings()
+                        .iter()
+                        .any(|s| s.cell == self.cell.id && s.number <= number)
+                    {
+                        break;
+                    }
+                    ready_len = i + 1;
+                }
+                let prefix = if ready_len == numbers.len() {
+                    ready_len
+                } else {
+                    state.wal.complete_prefix(ready_len)
+                };
+                let worker_running = state.framing.running || state.framing.syncing;
+                if prefix == 0 && !worker_running {
+                    let last = *numbers.last().expect("non-empty");
+                    let err = deferred_err
+                        .unwrap_or_else(|| anyhow!("deferred framing for segment {}", Short(last)));
+                    return Err(err.context(format!("framing segment {}", Short(last))));
+                }
+                Ok((prefix, worker_running))
+            })?;
+        if ready_prefix == 0 {
+            return Ok((0, worker_running));
+        }
+        self.finish_acknowledged_batch(&numbers[..ready_prefix]).await?;
+        Ok((ready_prefix, worker_running))
+    }
+
+    /// Writes and syncs the WAL start file for `numbers` (whose framings are already durable) and
+    /// releases their raw files, logs, and acknowledged segments into the cache.
+    async fn finish_acknowledged_batch(&self, numbers: &[u64]) -> Result<(), Error> {
         // cladefs: writes and syncs the WAL start once for the batch, removes raw files and logs,
         // and moves acknowledged segments to the part cache off the bucket runtime's workers
         // (board 10824).
@@ -3604,8 +4610,16 @@ impl<D: Dir> LocalCell<D> {
     /// [`LocalCell::flush`], holding `flushing`, and so `logs`, those of the open segment and of
     /// the segments closed since that the last flush left; timing it in `timed`.
     fn flush_locked(&self, logs: &mut Logs<D::File>, timed: &mut Flush) -> Result<(), Error> {
-        // A cell that failed makes nothing more durable.
-        drop(self.state()?);
+        // A cell that failed or closed makes nothing more durable: once closed, its directory
+        // claim has been released and another opening may own the directory (review 245).
+        {
+            let mut state = self.state()?;
+            if state.standing.is_closed() {
+                return Ok(());
+            }
+            // Retry any framing or durable-sync work deferred on the caller-thread path.
+            let _ = self.kick_framing(&mut state);
+        }
         // cladefs: fast WAL cells treat local disk as cache-only (doc-29): skip all local disk
         // fsyncs/barriers and stage commits straight to the fast WAL sink in commit order.
         if let Some(sink) = self.fast_wal() {
@@ -3613,13 +4627,18 @@ impl<D: Dir> LocalCell<D> {
             let durable = match batch {
                 None => self.durability.with(Mutex::lock).local(),
                 Some(Due { last, commits }) => {
-                    let _flushing = Flushing::of(self.dir.footprint(), &commits);
+                    let flushing = Flushing::of(self.dir.footprint(), &commits);
                     timed.commits = commits.len();
                     let staged = match self.stage_fast_wal(&commits) {
                         Ok(staged) => staged,
                         Err(error) => {
                             let error = error.context("staging commits for fast WAL");
-                            self.lock().fail(&error);
+                            if is_transient_io(&error) {
+                                flushing.keep();
+                                self.durability.with(Mutex::lock).put_back(commits);
+                            } else {
+                                self.lock().fail(&error);
+                            }
                             return Err(error);
                         }
                     };
@@ -3627,6 +4646,7 @@ impl<D: Dir> LocalCell<D> {
                     self.durability
                         .with(Mutex::lock)
                         .finish(last, self.dir.host().map(Arc::as_ref));
+                    drop(flushing);
                     let entries =
                         commits.iter().flat_map(|pending| &pending.entries).copied().collect();
                     self.lock().segments.entries_synced(&entries);
@@ -3645,27 +4665,44 @@ impl<D: Dir> LocalCell<D> {
             return Ok(());
         }
         // cladefs: its durability deferred, all of it made durable first, before anything of the
-        // flush: no commit is durable before its cell is (board 7420). Failing, the cell fails, as
-        // any flush's failure fails it.
+        // flush: no commit is durable before its cell is (board 7420). Transient OS errors stay
+        // retryable without poisoning the cell (board 15015) and mark `durability` requeued so
+        // callers flush before ordering more epochs (review 250 #1344); other failures fail the
+        // cell.
         if let Err(err) = self.dir.settle() {
+            let transient = is_transient_os_error(&err);
             let error = Error::new(err).context("making the cell durable, its durability deferred");
-            self.lock().fail(&error);
+            if transient {
+                self.durability.with(Mutex::lock).mark_requeued();
+            } else {
+                self.lock().fail(&error);
+            }
             return Err(error);
         }
         let batch = self.durability.with(Mutex::lock).take();
         let durable = match batch {
-            None => self.durability.with(Mutex::lock).local(),
+            None => {
+                let mut durability = self.durability.with(Mutex::lock);
+                durability.clear_requeued();
+                durability.local()
+            }
             Some(Due { last, mut commits }) => {
-                let _flushing = Flushing::of(self.dir.footprint(), &commits);
+                let flushing = Flushing::of(self.dir.footprint(), &commits);
                 let records = match self.make_durable(logs, &mut commits, timed) {
                     Ok(records) => records,
                     Err(error) => {
                         let error = error.context("committing the extent store");
-                        self.lock().fail(&error);
+                        if is_transient_io(&error) {
+                            flushing.keep();
+                            self.durability.with(Mutex::lock).put_back(commits);
+                        } else {
+                            self.lock().fail(&error);
+                        }
                         return Err(error);
                     }
                 };
                 self.durability.with(Mutex::lock).finish(last, self.dir.host().map(Arc::as_ref));
+                drop(flushing);
                 drop(records);
                 // cladefs: the entries of the segments opened its syncs made durable: no making of
                 // them durable syncs them again (TASK-369).
@@ -3723,17 +4760,28 @@ impl<D: Dir> LocalCell<D> {
                 Ok(buf)
             }
             Source::Framed(framed) => {
-                let bytes = framed.parts.read(offset..offset + len, |range| {
-                    crate::framed::read_aligned(
-                        &*framed.file,
-                        range.start,
-                        (range.end - range.start) as usize,
-                    )
-                    .map(|aligned| aligned.as_slice().to_vec())
-                    .map_err(|err| {
-                        extent_frame::Error::Corrupt(extent_frame::Corrupt(err.to_string()))
+                let mut io_err: Option<io::Error> = None;
+                let bytes = framed
+                    .parts
+                    .read(offset..offset + len, |range| {
+                        crate::framed::read_aligned(
+                            &*framed.file,
+                            range.start,
+                            (range.end - range.start) as usize,
+                        )
+                        .map(|aligned| aligned.as_slice().to_vec())
+                        .map_err(|err| {
+                            let msg = err.to_string();
+                            io_err = Some(err);
+                            extent_frame::Error::Corrupt(extent_frame::Corrupt(msg))
+                        })
                     })
-                })?;
+                    .map_err(|err| match io_err {
+                        // Preserve the underlying io::Error errno so transient-fault classifiers
+                        // in fast WAL staging do not misclassify it as corruption (review 245).
+                        Some(io_err) => Error::new(io_err),
+                        None => Error::new(err),
+                    })?;
                 Ok(bytes)
             }
         }
@@ -3854,8 +4902,7 @@ impl<D: Dir> LocalCell<D> {
         logs: &mut Logs<D::File>,
         commits: &[Pending<D::File>],
         syncs: &mut Syncs<D::File>,
-    ) -> Result<Vec<SegmentId>, Error> {
-        let mut created = Vec::new();
+    ) -> Result<(), Error> {
         for &(segment, _, _) in commits.iter().flat_map(|pending| &pending.records) {
             if logs.by_segment.contains_key(&segment) {
                 continue;
@@ -3875,7 +4922,7 @@ impl<D: Dir> LocalCell<D> {
                         segments::create_log_file(&*self.dir, segment, salt, &encryption, spare)?;
                     self.lock().segments.install_log(segment, Arc::clone(&file));
                     logs.by_segment.insert(segment, SegmentLog::new(file, salt, encryption));
-                    created.push(segment);
+                    logs.unsynced_log_entries.push(segment);
                 }
                 LogInit::Missing => {
                     let log = self.lock().segments.log_file(&*self.dir, segment)?;
@@ -3884,10 +4931,10 @@ impl<D: Dir> LocalCell<D> {
                 }
             }
         }
-        if !created.is_empty() {
+        if !logs.unsynced_log_entries.is_empty() {
             syncs.dir(cell_dir(LOGS, self.cell.id));
         }
-        Ok(created)
+        Ok(())
     }
 
     /// Makes `commits`, a flush's, durable, in order: their data, and their records in the logs of
@@ -3913,57 +4960,84 @@ impl<D: Dir> LocalCell<D> {
         for pending in commits.iter_mut() {
             syncs.extend(std::mem::take(&mut pending.syncs));
         }
-        let created_logs =
-            self.ensure_logs(logs, commits, &mut syncs).context("appending commits' records")?;
+        if let Err(err) =
+            self.ensure_logs(logs, commits, &mut syncs).context("appending commits' records")
+        {
+            commits[0].syncs.extend(syncs);
+            return Err(err);
+        }
+        let saved_ends: Vec<(SegmentId, u64)> =
+            logs.by_segment.iter().map(|(&segment, log)| (segment, log.end())).collect();
         let sealed: u64 = commits
             .iter()
             .flat_map(|pending| &pending.records)
             .map(|(_, _, contents)| LogRecord::run_bytes(contents))
             .sum();
-        let records = if syncs.holds_own() || sealed > CHECKED_MOST.max(self.options.held_most) {
-            syncs.extend(std::mem::take(&mut logs.unsynced));
-            timed.synced = syncs.sync_files(&*self.dir)?;
-            let synced = timed.phases.took(flush::DATA, started);
-            syncs.sync_dirs(&*self.dir)?;
-            let synced = timed.phases.took(flush::DIRS, synced);
-            let records = self.records(commits, Runs::Synced)?;
-            self.append_records(logs, &records)?;
-            self.dir.barrier()?;
-            timed.phases.took(flush::LOGS, synced);
-            records
-        } else {
-            let hold = sealed <= self.options.held_most;
-            // The raw files it leaves unsynced, the next flush syncing data syncs.
-            match hold {
-                true => logs.unsynced.carry(syncs.take_cached()),
-                false => syncs.extend(std::mem::take(&mut logs.unsynced)),
-            }
-            let runs =
-                if hold { Runs::Held(Default::default()) } else { Runs::Checked(Vec::new()) };
-            let records =
-                self.records(commits, runs).context("reading back the runs commits sealed")?;
-            let recorded = timed.phases.took(flush::DATA, started);
-            // What is synced beside the records: the directories alone, if they hold the runs.
-            let sync_data = || -> Result<FileSyncs, Error> {
-                let synced =
-                    if hold { FileSyncs::default() } else { syncs.sync_files(&*self.dir)? };
+        let result = (|| -> Result<Vec<(SegmentId, LogRecord)>, Error> {
+            let records = if syncs.holds_own() || sealed > CHECKED_MOST.max(self.options.held_most)
+            {
+                syncs.extend(std::mem::take(&mut logs.unsynced));
+                timed.synced = syncs.sync_files(&*self.dir)?;
+                let synced = timed.phases.took(flush::DATA, started);
                 syncs.sync_dirs(&*self.dir)?;
-                Ok(synced)
+                let synced = timed.phases.took(flush::DIRS, synced);
+                let records = self.records(commits, Runs::Synced)?;
+                self.append_records(logs, &records)?;
+                self.dir.barrier()?;
+                timed.phases.took(flush::LOGS, synced);
+                records
+            } else {
+                let hold = sealed <= self.options.held_most;
+                // The raw files it leaves unsynced, the next flush syncing data syncs.
+                match hold {
+                    true => logs.unsynced.carry(syncs.take_cached()),
+                    false => syncs.extend(std::mem::take(&mut logs.unsynced)),
+                }
+                let runs =
+                    if hold { Runs::Held(Default::default()) } else { Runs::Checked(Vec::new()) };
+                let records =
+                    self.records(commits, runs).context("reading back the runs commits sealed")?;
+                let recorded = timed.phases.took(flush::DATA, started);
+                // What is synced beside the records: the directories alone, if they hold the runs.
+                let sync_data = || -> Result<FileSyncs, Error> {
+                    let synced =
+                        if hold { FileSyncs::default() } else { syncs.sync_files(&*self.dir)? };
+                    syncs.sync_dirs(&*self.dir)?;
+                    Ok(synced)
+                };
+                // Nothing beside the records, as a commit's when the segment holds the runs: no
+                // thread.
+                timed.synced = match syncs.holds_any(!hold) {
+                    true => self.at_once(|| self.append_records(logs, &records), sync_data)?,
+                    false => self.append_records(logs, &records).map(|()| FileSyncs::default())?,
+                };
+                self.dir.barrier()?;
+                timed.phases.took(flush::LOGS, recorded);
+                records
             };
-            // Nothing beside the records, as a commit's when the segment holds the runs: no thread.
-            timed.synced = match syncs.holds_any(!hold) {
-                true => self.at_once(|| self.append_records(logs, &records), sync_data)?,
-                false => self.append_records(logs, &records).map(|()| FileSyncs::default())?,
-            };
-            self.dir.barrier()?;
-            timed.phases.took(flush::LOGS, recorded);
-            records
+            Ok(records)
+        })();
+        let records = match result {
+            Ok(records) => records,
+            Err(err) => {
+                // Restore all pending syncs and segment log offsets so a retry on a transient
+                // failure syncs everything and rewrites records from the exact pre-batch offsets
+                // (board 15015).
+                commits[0].syncs.extend(syncs);
+                for (segment, end) in saved_ends {
+                    if let Some(log) = logs.by_segment.get_mut(&segment) {
+                        log.rewind(end);
+                    }
+                }
+                return Err(err);
+            }
         };
         // cladefs: the logs of segments whose logs went: no commit made in them is still to come.
         // Those of segments closed since stay, with where their records end, which their files'
         // sizes don't say of spares (TASK-301): a flush may yet append commits made in them before
         // they closed, as one taking those ordered as the uploader closed the segment does.
         let mut state = self.lock();
+        let created_logs = std::mem::take(&mut logs.unsynced_log_entries);
         if !created_logs.is_empty() {
             state.segments.log_entries_synced(&created_logs);
         }
@@ -4057,6 +5131,18 @@ impl<D: Dir> LocalCell<D> {
         segments: impl IntoIterator<Item = SegmentId>,
     ) -> Result<(), Error> {
         let segments: Vec<SegmentId> = segments.into_iter().collect();
+        // Kick any caller-thread framing work deferred by a prior transient failure; if it still
+        // fails transiently with no background thread running, surface that error to the caller so
+        // it can back off and retry instead of hanging on `idle` (board 15015, review 245).
+        let deferred_err = crate::upload::blocking(|| {
+            let mut state = self.lock();
+            self.kick_framing(&mut state)
+        });
+        if let Some(err) = deferred_err
+            && segments.iter().any(|&number| self.lock().segments.is_writing(number))
+        {
+            return Err(err);
+        }
         let state = self
             .lock_when(|state| !(segments.iter().any(|&number| state.segments.is_writing(number))))
             .await;
@@ -4141,7 +5227,7 @@ impl<D: Dir> LocalCell<D> {
     /// before its write lands is read without the write's bytes (board 14725); otherwise it takes
     /// what writes are in progress as they are, closing none they write to.
     pub async fn set_capacity(&self, capacity: u64) -> Result<(), Error> {
-        let committing = self.committing.lock().await;
+        let committing = self.acquire_committing().await?;
         {
             let full_written_to = |state: &State<D::File>| state.segments.full_written_to();
             let mut state = self.between_writes_if(&committing, full_written_to).await?;
@@ -4162,7 +5248,7 @@ impl<D: Dir> LocalCell<D> {
                         &state.extents,
                         next_sequence,
                     )?;
-                    self.committed(state, epoch, records)
+                    self.committed(state, epoch, records, None)
                 })
             });
             committed.context("committing the capacity")?;
@@ -4556,5 +5642,411 @@ mod tests {
             paint(&pieces, 1, 7),
             vec![(1, 3, at(1, 101)), (3, 5, at(2, 200)), (5, 7, at(1, 105))]
         );
+    }
+
+    /// Minimal `Dir` wrapper for injecting transient OS errors on specific operations in unit
+    /// tests (board 15015, review 245).
+    #[cfg(not(feature = "shuttle"))]
+    #[derive(Clone)]
+    struct TransientDir {
+        inner: crate::MemDir,
+        fail_create: Arc<std::sync::Mutex<Option<(String, i32)>>>,
+        fail_link: Arc<std::sync::Mutex<Option<(String, i32)>>>,
+        fail_sync_dir: Arc<std::sync::atomic::AtomicI32>,
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    impl TransientDir {
+        fn new(inner: crate::MemDir) -> Self {
+            Self {
+                inner,
+                fail_create: Arc::new(std::sync::Mutex::new(None)),
+                fail_link: Arc::new(std::sync::Mutex::new(None)),
+                fail_sync_dir: Arc::new(std::sync::atomic::AtomicI32::new(0)),
+            }
+        }
+    }
+
+    #[cfg(not(feature = "shuttle"))]
+    impl Dir for TransientDir {
+        type File = crate::MemFile;
+
+        fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            if let Some((needle, code)) = self.fail_create.lock().unwrap().as_ref()
+                && path.contains(needle.as_str())
+            {
+                return Err(io::Error::from_raw_os_error(*code));
+            }
+            self.inner.create(path, data)
+        }
+
+        fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+            self.inner.open(path, data)
+        }
+
+        fn remove(&self, path: &str) -> io::Result<()> {
+            self.inner.remove(path)
+        }
+
+        fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+            if let Some((needle, code)) = self.fail_create.lock().unwrap().as_ref()
+                && to.contains(needle.as_str())
+            {
+                return Err(io::Error::from_raw_os_error(*code));
+            }
+            self.inner.rename(from, to)
+        }
+
+        fn link(&self, from: &str, to: &str) -> io::Result<()> {
+            if let Some((needle, code)) = self.fail_link.lock().unwrap().as_ref()
+                && to.contains(needle.as_str())
+            {
+                return Err(io::Error::from_raw_os_error(*code));
+            }
+            self.inner.link(from, to)
+        }
+
+        fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+            self.inner.replace(path, bytes)
+        }
+
+        fn create_dir(&self, path: &str) -> io::Result<()> {
+            self.inner.create_dir(path)
+        }
+
+        fn list(&self, path: &str) -> io::Result<Vec<String>> {
+            self.inner.list(path)
+        }
+
+        fn sync_dir(&self, path: &str) -> io::Result<()> {
+            let code = self.fail_sync_dir.load(std::sync::atomic::Ordering::Acquire);
+            if code != 0 {
+                return Err(io::Error::from_raw_os_error(code));
+            }
+            self.inner.sync_dir(path)
+        }
+
+        fn barrier(&self) -> io::Result<()> {
+            self.inner.barrier()
+        }
+    }
+
+    /// Review 245 (finding 1302): failing `seal_open` on a second large extent after sealing the
+    /// first leaves the first cleanly re-framable when overwritten before the retry commits.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_seal_reframes_overwritten_large_extent() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 16 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let options = Options { large_extent: 8192, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let ext_a = ExtentId::new(1, 1);
+        let ext_b = ExtentId::new(1, 2);
+
+        // Pseudo-random incompressible bytes so `seal_own` exercises the in-place path.
+        let random_bytes = |mut state: u64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for byte in &mut out {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            out
+        };
+        let data_a = random_bytes(0x1234_5678_9abc_def0, 8192);
+        let data_b = random_bytes(0xfedc_ba98_7654_3211, 8192);
+        cell.write(ext_a, 0, &data_a).await.unwrap();
+        cell.write(ext_b, 0, &data_b).await.unwrap();
+
+        // Fail sealing extent B via transient ENOSPC on link (in-place) and create (copy).
+        *dir.fail_link.lock().unwrap() = Some((extent_path(ext_b), libc::ENOSPC));
+        *dir.fail_create.lock().unwrap() = Some((extent_path(ext_b), libc::ENOSPC));
+        assert!(cell.commit(None).await.is_err());
+
+        // Overwrite extent A with new incompressible bytes before retrying.
+        let data_a2 = random_bytes(0xdead_beef_cafe_babe, 8192);
+        cell.write(ext_a, 0, &data_a2).await.unwrap();
+
+        // Clear fault, retry commit, close and reopen: reopened cell must validate and return A2.
+        *dir.fail_link.lock().unwrap() = None;
+        *dir.fail_create.lock().unwrap() = None;
+        cell.commit(None).await.unwrap();
+        cell.close().await.unwrap();
+
+        let reopened = LocalCell::open(dir.inner, options).unwrap();
+        let mut got_a = vec![0u8; 8192];
+        let mut got_b = vec![0u8; 8192];
+        reopened.read(ext_a, 0, &mut got_a).unwrap();
+        reopened.read(ext_b, 0, &mut got_b).unwrap();
+        assert_eq!(got_a, data_a2);
+        assert_eq!(got_b, data_b);
+    }
+
+    /// Review 245 (finding 1303): a closed cell whose final flush failed transiently must not
+    /// replay the stale batch when dropped after the directory is reopened.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_close_does_not_replay_flush_on_drop_after_reopen() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 4 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+        cell.write(ExtentId::new(1, 1), 0, &[1; 4096]).await.unwrap();
+        // Close segment 0 with commit 1 so commit 2 goes into segment 1 (whose log is uncreated).
+        cell.close_segment().unwrap();
+        cell.commit(Some(b"committed-1")).await.unwrap();
+
+        // Order a second commit on segment 1, then fail creating its log on close transiently.
+        cell.write(ExtentId::new(1, 2), 0, &[2; 4096]).await.unwrap();
+        cell.commit_ordered(Some(b"lost-on-close")).await.unwrap();
+        let next_log = log_path(SegmentId { cell: 1, number: 1 });
+        *dir.fail_create.lock().unwrap() = Some((next_log, libc::ENOSPC));
+        assert!(cell.close().await.is_err());
+
+        // Clear fault, reopen the directory, write a fresh commit, then drop the old closed cell.
+        *dir.fail_create.lock().unwrap() = None;
+        let reopened = LocalCell::open(dir.clone(), Options::default()).unwrap();
+        assert_eq!(reopened.root().unwrap(), b"committed-1");
+        reopened.write(ExtentId::new(1, 3), 0, &[3; 4096]).await.unwrap();
+        reopened.commit(Some(b"reopened-2")).await.unwrap();
+        drop(cell);
+        reopened.close().await.unwrap();
+
+        // Reopen again and confirm the old cell's Drop did not clobber the reopened cell's WAL.
+        let verified = LocalCell::open(dir.inner, Options::default()).unwrap();
+        assert_eq!(verified.root().unwrap(), b"reopened-2");
+        let mut buf = [0u8; 4096];
+        verified.read(ExtentId::new(1, 3), 0, &mut buf).unwrap();
+        assert_eq!(buf, [3; 4096]);
+    }
+
+    /// Review 245 (finding 1316): prolonged flush errors bound `durability`'s backlog instead of
+    /// ordering unbounded epochs on repeated commits.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn commit_bounds_flush_backlog_during_prolonged_enospc() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 4 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+        dir.fail_sync_dir.store(libc::ENOSPC, std::sync::atomic::Ordering::Release);
+
+        cell.write(ExtentId::new(1, 1), 0, &[7; 4096]).await.unwrap();
+        assert!(cell.commit(Some(b"first")).await.is_err());
+        let first_epoch = cell.last_commit().unwrap();
+        for _ in 0..5 {
+            assert!(cell.commit(Some(b"later")).await.is_err());
+        }
+        // No additional epochs were ordered while the failed batch awaited retry.
+        assert_eq!(cell.last_commit().unwrap(), first_epoch);
+
+        dir.fail_sync_dir.store(0, std::sync::atomic::Ordering::Release);
+        cell.commit(Some(b"recovered")).await.unwrap();
+        assert_eq!(cell.root().unwrap(), b"recovered");
+        cell.close().await.unwrap();
+    }
+
+    /// Review 245 (finding 1310): a transient rotation error creating the next raw segment during
+    /// `commit_version` leaves the cell untouched and healthy.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn version_cut_recovers_from_transient_rotation_error() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 4 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+        cell.write(ExtentId::new(1, 1), 0, &[9; 4096]).await.unwrap();
+        cell.commit(Some(b"v1")).await.unwrap();
+
+        let next_open = open_segment_path(SegmentId { cell: 1, number: 1 });
+        *dir.fail_create.lock().unwrap() = Some((next_open, libc::EMFILE));
+        assert!(cell.commit_version(NewVersion { id: 1, keep_last: None }, true).await.is_err());
+
+        // Clear fault: both ordinary commits and the version cut succeed on the same cell.
+        *dir.fail_create.lock().unwrap() = None;
+        cell.commit_version(NewVersion { id: 1, keep_last: None }, true).await.unwrap();
+        cell.write(ExtentId::new(1, 2), 0, &[4; 4096]).await.unwrap();
+        cell.commit(Some(b"v2")).await.unwrap();
+        cell.close().await.unwrap();
+    }
+
+    /// Review 250 (finding 1336): after a failed close discards an undurable batch, a later
+    /// `flush()` must return `Err` rather than false `Ok(())`.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn flush_after_failed_close_returns_error() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 4 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+        cell.write(ExtentId::new(1, 1), 0, &[1; 4096]).await.unwrap();
+        cell.close_segment().unwrap();
+        cell.commit(Some(b"c1")).await.unwrap();
+
+        cell.write(ExtentId::new(1, 2), 0, &[2; 4096]).await.unwrap();
+        cell.commit_ordered(Some(b"c2-lost")).await.unwrap();
+        let next_log = log_path(SegmentId { cell: 1, number: 1 });
+        *dir.fail_create.lock().unwrap() = Some((next_log, libc::ENOSPC));
+        assert!(cell.close().await.is_err());
+
+        *dir.fail_create.lock().unwrap() = None;
+        assert!(cell.flush().await.is_err());
+    }
+
+    /// Review 250 (finding 1337): an aborted in-place seal followed by a sparse extension of the
+    /// first extent must not expose framing tail bytes in the sparse gap.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_seal_sparse_extension_does_not_expose_framing_tail() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 16 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let options = Options { large_extent: 8192, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let ext_a = ExtentId::new(1, 1);
+        let ext_b = ExtentId::new(1, 2);
+
+        let random_bytes = |mut state: u64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for byte in &mut out {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            out
+        };
+        let data_a = random_bytes(0x1111_2222_3333_4444, 8192);
+        let data_b = random_bytes(0x5555_6666_7777_8888, 8192);
+        cell.write(ext_a, 0, &data_a).await.unwrap();
+        cell.write(ext_b, 0, &data_b).await.unwrap();
+
+        // Fail sealing extent B in phase 2 (after extent A's tail was written and linked).
+        *dir.fail_link.lock().unwrap() = Some((extent_path(ext_b), libc::ENOSPC));
+        assert!(cell.commit(None).await.is_err());
+
+        // Clear fault and sparsely extend extent A starting one block past its former end (8192).
+        *dir.fail_link.lock().unwrap() = None;
+        let tail_block = random_bytes(0x9999_aaaa_bbbb_cccc, 4096);
+        cell.write(ext_a, 12288, &tail_block).await.unwrap();
+        cell.commit(None).await.unwrap();
+        cell.close().await.unwrap();
+
+        let reopened = LocalCell::open(dir.inner, options).unwrap();
+        let mut gap = vec![0xffu8; 4096];
+        reopened.read(ext_a, 8192, &mut gap).unwrap();
+        assert_eq!(gap, vec![0u8; 4096], "sparse gap must contain zeros, not old framing tail");
+        let mut got_tail = vec![0u8; 4096];
+        reopened.read(ext_a, 12288, &mut got_tail).unwrap();
+        assert_eq!(got_tail, tail_block);
+    }
+
+    /// Review 250 (finding 1341): consolidating a small extent with overwritten blocks before a
+    /// later extent fails sealing preserves `Uncommitted` overwrite accounting and `State::audit`.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn partial_seal_piece_consolidation_keeps_overwrite_audit_valid() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 16 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let options = Options { large_extent: 8192, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let small = ExtentId::new(1, 1);
+        let large = ExtentId::new(1, 2);
+
+        // Two writes to the same block of `small` create `open.overwritten == 4096`.
+        cell.write(small, 0, &[1u8; 4096]).await.unwrap();
+        cell.write(small, 0, &[2u8; 4096]).await.unwrap();
+        cell.write(large, 0, &[3u8; 8192]).await.unwrap();
+
+        *dir.fail_create.lock().unwrap() = Some((extent_path(large), libc::ENOSPC));
+        *dir.fail_link.lock().unwrap() = Some((extent_path(large), libc::ENOSPC));
+        // Must not panic in `State::audit` when `seal_open` fails after consolidating `small`.
+        assert!(cell.commit(None).await.is_err());
+
+        *dir.fail_create.lock().unwrap() = None;
+        *dir.fail_link.lock().unwrap() = None;
+        cell.commit(None).await.unwrap();
+        let mut buf = [0u8; 4096];
+        cell.read(small, 0, &mut buf).unwrap();
+        assert_eq!(buf, [2u8; 4096]);
+        cell.close().await.unwrap();
+    }
+
+    /// Review 255 (finding 1385): after an aborted phase-2 in-place seal, starting an extending
+    /// write (which writes encrypted zeros over the dirty tail) and dropping it leaves the raw
+    /// inode longer than `entry.len`; retrying the commit at the original length must seal by copy
+    /// so the framing trailer sits at exact EOF and passes `read_object` / reopen validation.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn aborted_in_place_seal_followed_by_dropped_extension_seals_cleanly() {
+        let dir = TransientDir::new(crate::MemDir::new());
+        let description = Description {
+            block_size: 4096,
+            capacity: 16 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let options = Options { large_extent: 8192, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let ext_a = ExtentId::new(1, 1);
+        let ext_b = ExtentId::new(1, 2);
+
+        let random_bytes = |mut state: u64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for byte in &mut out {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            out
+        };
+        let data_a = random_bytes(0xaaaa_bbbb_cccc_dddd, 8192);
+        let data_b = random_bytes(0x1234_5678_9abc_def0, 8192);
+        cell.write(ext_a, 0, &data_a).await.unwrap();
+        cell.write(ext_b, 0, &data_b).await.unwrap();
+
+        *dir.fail_link.lock().unwrap() = Some((extent_path(ext_b), libc::ENOSPC));
+        assert!(cell.commit(None).await.is_err());
+        *dir.fail_link.lock().unwrap() = None;
+
+        // Begin an extending write (which zeroes the dirty tail past 8192) and drop it without
+        // finishing, leaving `ext_a` at length 8192 but its raw inode at 12288.
+        let dropped = cell.begin_write(ext_a, 12288, 4096).await.unwrap();
+        drop(dropped);
+
+        // Retry commit at original length 8192: must produce a valid framed file with exact EOF.
+        cell.commit(None).await.unwrap();
+        let file = dir.inner.open(&extent_path(ext_a), true).unwrap();
+        crate::framed::read_object(&file).expect("framed file must pass trailer/CRC validation");
+        cell.close().await.unwrap();
+
+        let reopened = LocalCell::open(dir.inner, options).unwrap();
+        let mut got = vec![0u8; 8192];
+        reopened.read(ext_a, 0, &mut got).unwrap();
+        assert_eq!(got, data_a);
     }
 }

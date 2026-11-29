@@ -832,7 +832,7 @@ async fn gathers_take_what_may_upload_at_once() {
                 uploaded.unwrap();
             }
             let through = writer.acknowledge().await.unwrap();
-            shared.acknowledged(through, &mut in_flight).await.unwrap();
+            shared.acknowledged(through, &mut in_flight, false).await.unwrap();
         })
         .await;
     }
@@ -1849,4 +1849,59 @@ async fn adv_clean_close_skips_checkpoint_for_uncheckpointed_named_version_after
         ver.at,
         head.checkpoint
     );
+}
+
+/// Review 255 (finding 1388): with `upload_closed: false` on a concurrent directory (`HostDir`),
+/// an urgent upload or graceful close that rotates a segment while background framing runs must
+/// still receive `SegmentReady` and complete without hanging.
+#[tokio::test(flavor = "multi_thread")]
+async fn uploader_with_upload_closed_false_wakes_when_background_framing_completes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_host = crate::Host::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let dir = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///upload-closed-false"), None).unwrap();
+        dir
+    });
+
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let memory = object_store::memory::InMemory::new();
+    let bucket = Arc::new(ObjectBucket::new(Arc::new(memory), "").unrouted());
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
+    let options = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        upload_closed: false,
+        ack_coalesce: Duration::ZERO,
+        relocate: false,
+        ..Options::default()
+    };
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
+            .await
+            .unwrap();
+    blocking(|| cell.made().unwrap());
+
+    // Multiple rounds of commit + urgent upload on a concurrent `HostDir` where background
+    // framing races with `gather` -> `take_closed_or_pending`.
+    for i in 1u64..=8 {
+        let data = vec![i as u8; 64 * 1024];
+        cell.write(Doc27::extent(i), 0, &data).await.unwrap();
+        cell.commit(None).await.unwrap();
+        let epoch = cell.last_commit().unwrap();
+        tokio::time::timeout(Duration::from_secs(10), uploader.uploaded(epoch))
+            .await
+            .expect("uploader with upload_closed=false must wake on SegmentReady")
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(10), uploader.close())
+        .await
+        .expect("uploader close must not hang with upload_closed=false");
+    cell.close().await.unwrap();
 }

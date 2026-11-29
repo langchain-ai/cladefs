@@ -67,6 +67,15 @@ impl Unsectored {
 /// demand). Counted in `cladefsd::CELL_OPEN_FILES_BESIDE` (board 12887).
 const FULL_OPEN_LIMIT: usize = 2;
 
+/// A successor open segment prepared on disk by [`Segments::prepare_next`] before committing state
+/// mutations (board 15015, review 245).
+pub(crate) struct PreparedOpen<F> {
+    next: SegmentId,
+    salt: u64,
+    phase: Phase<F>,
+    encryption: Arc<RawEncryption>,
+}
+
 /// Where a segment the cell tracks is in its life.
 enum Phase<F> {
     /// Taking writes, in its raw file; cladefs: its commits recorded in its log, created lazily on
@@ -992,23 +1001,31 @@ impl<F: File> Segments<F> {
         open.writers == 0 && (open.len >= options.segment_size || old || self.close_wanted || early)
     }
 
-    /// Closes the open segment, after commit `epoch`, the cell's next sequence number
-    /// `next_sequence`: its footer, of what the commits since it opened changed, stamped by the
-    /// chain, after its data, to be framed in a file of its own, as object storage keeps segments;
-    /// and opens the next, in `dir`. Nothing changes if it fails.
-    pub fn close<D: Dir<File = F>>(
-        &mut self,
-        dir: &D,
-        epoch: u64,
-        next_sequence: u64,
-    ) -> Result<Unframed<F>, Error> {
+    /// Prepares the next open segment's raw file and encryption without mutating `self`, so a
+    /// caller that must close atomically (such as a version cut) can reserve it before recording
+    /// commits (board 15015, review 245).
+    pub fn prepare_next<D: Dir<File = F>>(&self, dir: &D) -> Result<PreparedOpen<F>, Error> {
         let number = self.open;
         debug_assert!(self.full.is_empty(), "{number:?} closes before those filled before it");
         let next = SegmentId { number: number.number + 1, ..number };
         let salt = new_salt(self.lifetime, next);
         let (dek, key) = self.keys.try_encrypting()?;
         let (phase, encryption) = create_open(dir, next, (&dek, key))?;
-        // Nothing fails from here on.
+        Ok(PreparedOpen { next, salt, phase, encryption })
+    }
+
+    /// Infallibly closes the open segment using a successor already prepared by
+    /// [`Segments::prepare_next`].
+    pub fn close_with_prepared(
+        &mut self,
+        prepared: PreparedOpen<F>,
+        epoch: u64,
+        next_sequence: u64,
+    ) -> Unframed<F> {
+        let number = self.open;
+        debug_assert!(self.full.is_empty(), "{number:?} closes before those filled before it");
+        let PreparedOpen { next, salt, phase, encryption } = prepared;
+        debug_assert_eq!(next, SegmentId { number: number.number + 1, ..number });
         let window = std::mem::replace(&mut self.window, Window::starting(number.cell, epoch + 1));
         // What was written to it since the last commit, the next flush syncs, before it appends
         // the records of the commits in it to its log (TASK-165.9): little, written back as it
@@ -1025,7 +1042,21 @@ impl<F: File> Segments<F> {
         self.opened = Instant::now();
         self.last_written = None;
         self.close_wanted = false;
-        Ok(unframed)
+        unframed
+    }
+
+    /// Closes the open segment, after commit `epoch`, the cell's next sequence number
+    /// `next_sequence`: its footer, of what the commits since it opened changed, stamped by the
+    /// chain, after its data, to be framed in a file of its own, as object storage keeps segments;
+    /// and opens the next, in `dir`. Nothing changes if it fails.
+    pub fn close<D: Dir<File = F>>(
+        &mut self,
+        dir: &D,
+        epoch: u64,
+        next_sequence: u64,
+    ) -> Result<Unframed<F>, Error> {
+        let prepared = self.prepare_next(dir)?;
+        Ok(self.close_with_prepared(prepared, epoch, next_sequence))
     }
 
     /// cladefs: closes the first segment filled since the last commit, holding commits, after
@@ -1562,7 +1593,7 @@ impl<F: File> Unframed<F> {
     /// took, by part, as it filled ([`Segments::take_seen`], TASK-400).
     #[cfg(test)]
     pub fn frame<D: Dir<File = F>>(
-        self,
+        &self,
         dir: &D,
         ahead: Vec<Option<Looked>>,
     ) -> Result<Arc<Framed<F>>, Error> {
@@ -1570,7 +1601,7 @@ impl<F: File> Unframed<F> {
     }
 
     pub fn frame_as<D: Dir<File = F>>(
-        self,
+        &self,
         dir: &D,
         ahead: Vec<Option<Looked>>,
         bucket_format: u32,
@@ -1589,18 +1620,25 @@ impl<F: File> Unframed<F> {
         timing.took(framing_phase::OWN);
         let footer = bucket_cell::layout::encode_segment_footer_as(&self.footer, bucket_format);
         let (path, raw_path) = (framing_path(self.number), open_segment_path(self.number));
-        let raw_file = match self.raw {
-            Some(raw) => raw,
+        let raw_file = match &self.raw {
+            Some(raw) => raw.clone(),
             None => Arc::new(RawFile::new(
                 dir.open(&raw_path, true).with_context(|| format!("opening {raw_path}"))?,
-                self.encryption,
+                self.encryption.clone(),
             )),
         };
         let raw = (raw_path.as_str(), &raw_file);
         let data = (self.len, self.quiet, self.ephemeral, ahead);
         let (dek, key) = self.keys.try_encrypting()?;
         let (framed, how) =
-            frame_segment(dir, &path, raw, data, (&footer, (&dek, key)), &mut timing)?;
+            match frame_segment(dir, &path, raw, data, (&footer, (&dek, key)), &mut timing) {
+                Ok(done) => done,
+                Err(err) => {
+                    // Remove any partial framing file so a retry never hits EEXIST (board 15015).
+                    let _ = dir.remove(&path);
+                    return Err(err);
+                }
+            };
         timings::framed(self.number, how, timing.end());
         Ok(framed)
     }
@@ -1640,7 +1678,7 @@ pub(crate) fn make_durable<D: Dir>(
         // and background acknowledgement never stall on local disk sync.
         for &(number, _) in framed {
             let (from, to) = (framing_path(number), segment_path(number));
-            dir.rename(&from, &to).with_context(|| format!("renaming {from} {to}"))?;
+            rename_framed(dir, &from, &to)?;
         }
         timings::made_durable(cell, framed.len(), timing.end());
         return Ok(());
@@ -1665,10 +1703,26 @@ pub(crate) fn make_durable<D: Dir>(
     }
     syncs.dir(cell_dir(SEGMENTS, cell));
     syncs.sync_files(dir)?;
+    // Verify each framed inode's physical size matches its logical framed length before renaming
+    // it durable so a retried sync after an unaligned direct-write `set_len` failure can never
+    // publish a padded/malformed frame (review 257 #1404).
+    for (number, framed) in framed {
+        let actual = framed.file.size()?;
+        let expected = framed.size();
+        if actual != expected {
+            return Err(Error::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "framed segment {number:?} size mismatch before publish: \
+                     actual {actual} != expected {expected}"
+                ),
+            )));
+        }
+    }
     timing.took(durable::FILES);
     for (i, &(number, _)) in framed.iter().enumerate() {
         let (from, to) = (framing_path(number), segment_path(number));
-        dir.rename(&from, &to).with_context(|| format!("renaming {from} {to}"))?;
+        rename_framed(dir, &from, &to)?;
         // cladefs: wal::recover detects a missing earlier framed segment via `raw && own` (a
         // durable log file). When either adjacent segment in a multi-segment batch has no durable
         // log yet (lazy log creation, board 11709), flush `SEGMENTS` between renames so the later
@@ -1683,6 +1737,23 @@ pub(crate) fn make_durable<D: Dir>(
     timing.took(durable::DIRS);
     timings::made_durable(cell, framed.len(), timing.end());
     Ok(())
+}
+
+/// Renames a framed segment `from` -> `to`, tolerating `ENOENT` when `to` is already in place
+/// from an earlier `make_durable` attempt whose `sync_dirs` / `barrier` failed transiently
+/// (board 15015, review 245).
+fn rename_framed<D: Dir>(dir: &D, from: &str, to: &str) -> Result<(), Error> {
+    match dir.rename(from, to) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => match dir.open(to, true) {
+            Ok(_) => Ok(()),
+            Err(open_err) if open_err.kind() == io::ErrorKind::NotFound => {
+                Err(Error::new(err).context(format!("renaming {from} {to}")))
+            }
+            Err(open_err) => Err(Error::new(open_err).context(format!("checking renamed {to}"))),
+        },
+        Err(err) => Err(Error::new(err).context(format!("renaming {from} {to}"))),
+    }
 }
 
 /// cladefs: writes `file`, a framed file, back to the host's disk a piece of [`WRITTEN_BACK`] bytes
@@ -1855,7 +1926,7 @@ fn frame_segment<D: Dir>(
                 ));
             }
             // Directory does not support hard-linking: copy exact sector data to a fresh file.
-            let file = dir.create(path, true)?;
+            let file = create_fresh_framing(dir, path)?;
             fail::fail_point!("segments::framing");
             let mut at = 0u64;
             while at < len {
@@ -1878,7 +1949,7 @@ fn frame_segment<D: Dir>(
                 How { in_place: false, len, read, held: 0 },
             ));
         }
-        let file = dir.create(path, true)?;
+        let file = create_fresh_framing(dir, path)?;
         fail::fail_point!("segments::framing");
         let mut packer = extent_frame::Packer::in_place(sectors.clone());
         let mut at = 0u64;
@@ -1962,7 +2033,7 @@ fn frame_segment<D: Dir>(
     let framed = match framed {
         Some(file) => Framed::new(file, parts, unpacked),
         None => {
-            let file = dir.create(path, true)?;
+            let file = create_fresh_framing(dir, path)?;
             // Where the framed file is in its directory, not yet written: whole only once its
             // framing ends, which its cell says ([`LocalCell::framing`](crate::LocalCell::framing),
             // TASK-189).
@@ -2016,6 +2087,32 @@ fn write_framed<F: File>(file: &F, bytes: &[u8], offset: u64) -> io::Result<()> 
 /// commits its footer names are durable, as a raw file does ([`Segments::raw`]): an opening finding
 /// the framed file torn closes the segment again from its raw file and log, as one framed in a
 /// copy. None if `dir` links no files.
+/// Creates a framing file at `path`, removing any partial leftover from an earlier transient
+/// failure whose cleanup unlink failed so retries never hit `EEXIST` (board 15015, review 245).
+fn create_fresh_framing<D: Dir>(dir: &D, path: &str) -> io::Result<D::File> {
+    match dir.create(path, true) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            dir.remove(path)?;
+            dir.create(path, true)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Hard-links `raw_path` at framing path `path`, removing any partial leftover on `AlreadyExists`
+/// (board 15015, review 245).
+fn link_fresh_framing<D: Dir>(dir: &D, raw_path: &str, path: &str) -> io::Result<()> {
+    match dir.link(raw_path, path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            dir.remove(path)?;
+            dir.link(raw_path, path)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn frame_in_place<D: Dir>(
     dir: &D,
     (raw_path, raw): (&str, &Arc<D::File>),
@@ -2024,7 +2121,7 @@ fn frame_in_place<D: Dir>(
     tail: &[u8],
 ) -> Result<Option<Arc<D::File>>, Error> {
     write_framed(&**raw, tail, end)?;
-    match dir.link(raw_path, path) {
+    match link_fresh_framing(dir, raw_path, path) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::Unsupported => return Ok(None),
         Err(err) => return Err(Error::new(err).context(format!("linking {raw_path} at {path}"))),
@@ -2236,6 +2333,22 @@ pub(crate) fn create_log_file<D: Dir>(
         write_header(&log, salt, segment, encryption)?;
         Ok(log)
     };
+    let create_fresh = || -> io::Result<D::File> {
+        let log = match dir.create(&path, false) {
+            Ok(log) => log,
+            // An earlier attempt created the file before `write_header` failed transiently
+            // (board 15015): open and overwrite its header rather than failing with EEXIST.
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => dir.open(&path, false)?,
+            Err(err) => return Err(err),
+        };
+        if let Err(err) = write_header(&log, salt, segment, encryption) {
+            // Remove the unheaded file so a retry starts cleanly; ignore remove failure since the
+            // AlreadyExists arm above handles a leftover file.
+            let _ = dir.remove(&path);
+            return Err(err);
+        }
+        Ok(log)
+    };
     let reused = spare.map(|spare| {
         let spare = spare_path(spare);
         let log = headed(dir.open(&spare, false)?)?;
@@ -2246,9 +2359,9 @@ pub(crate) fn create_log_file<D: Dir>(
         Some(Ok(log)) => log,
         Some(Err(error)) => {
             log::warn!("extent store: reusing a spare log for {segment:?}: {error}");
-            headed(dir.create(&path, false)?)?
+            create_fresh()?
         }
-        None => headed(dir.create(&path, false)?)?,
+        None => create_fresh()?,
     };
     Ok(Arc::new(log))
 }
@@ -2264,8 +2377,18 @@ fn create_open<D: Dir>(
 ) -> Result<(Phase<D::File>, Arc<RawEncryption>), Error> {
     // cladefs: encrypted, as every cell is, under its cell's newest DEK (TASK-411.5).
     let encryption = new_encryption(encrypting);
-    let raw =
-        Arc::new(RawFile::new(dir.create(&open_segment_path(segment), true)?, encryption.clone()));
+    let path = open_segment_path(segment);
+    let file = match dir.create(&path, true) {
+        Ok(file) => file,
+        // An earlier rotation attempt created the inode before metadata/cache initialization
+        // failed transiently (board 15015, review 245): remove the empty leftover and recreate.
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            dir.remove(&path)?;
+            dir.create(&path, true)?
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let raw = Arc::new(RawFile::new(file, encryption.clone()));
     Ok((Phase::Open { raw }, encryption))
 }
 

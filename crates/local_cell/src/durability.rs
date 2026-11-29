@@ -28,6 +28,9 @@ pub(crate) struct Durability<T> {
     /// cladefs: when each commit not yet durable was ordered, oldest first: how long each waits to
     /// be made durable, [`Lags`], is measured from then.
     ordered_at: VecDeque<std::time::Instant>,
+    /// Whether commits were put back after a transient flush failure and still await a retry
+    /// (board 15015, review 245): callers flush that backlog before admitting new epochs.
+    requeued: bool,
 }
 
 /// cladefs: how long commits waited, from being ordered, which a daemon answers a guest's `COMMIT`
@@ -109,7 +112,13 @@ pub(crate) struct Due<T> {
 impl<T> Durability<T> {
     /// A cell's, whose commits up to `epoch` are durable: as opened.
     pub fn new(epoch: u64) -> Self {
-        Self { ordered: epoch, durable: epoch, queue: VecDeque::new(), ordered_at: VecDeque::new() }
+        Self {
+            ordered: epoch,
+            durable: epoch,
+            queue: VecDeque::new(),
+            ordered_at: VecDeque::new(),
+            requeued: false,
+        }
     }
 
     /// Orders `commit`, of `epoch`, the next.
@@ -128,6 +137,42 @@ impl<T> Durability<T> {
         Some(Due { last: self.ordered, commits: self.queue.drain(..).collect() })
     }
 
+    /// Puts `commits`, taken by a flush that failed transiently, back at the front of the queue
+    /// in their original order so the next flush retries them without losing commit order
+    /// (board 15015).
+    pub fn put_back(&mut self, commits: Vec<T>) {
+        if commits.is_empty() {
+            return;
+        }
+        self.requeued = true;
+        if self.queue.is_empty() {
+            self.queue = commits.into();
+        } else {
+            for commit in commits.into_iter().rev() {
+                self.queue.push_front(commit);
+            }
+        }
+    }
+
+    /// Whether a previous flush failed transiently and put commits back for retry (board 15015,
+    /// review 245).
+    pub fn requeued(&self) -> bool {
+        self.requeued
+    }
+
+    /// Marks that a flush failed transiently before taking from `queue` (for example settling a
+    /// deferred directory), so subsequent commits retry flushing before ordering more epochs
+    /// (board 15015, review 250).
+    pub fn mark_requeued(&mut self) {
+        self.requeued = true;
+    }
+
+    /// Clears `requeued` once a flush completes with no pending commits left (for example after a
+    /// deferred directory settles with an empty queue).
+    pub fn clear_requeued(&mut self) {
+        self.requeued = false;
+    }
+
     /// The commits up to `last`, a flush's, are durable.
     pub fn finish(&mut self, last: u64, host: Option<&crate::Host>) {
         debug_assert!(last > self.durable && last <= self.ordered, "flushes finish in order");
@@ -140,6 +185,7 @@ impl<T> Durability<T> {
             }
         }
         self.durable = last;
+        self.requeued = false;
     }
 
     /// Whether commits wait for a flush to take them.

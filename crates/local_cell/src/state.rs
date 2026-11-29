@@ -125,8 +125,16 @@ pub(crate) struct Framing<F> {
     /// (`Framer::see`, TASK-423).
     pub looking: bool,
     pub written: Vec<(SegmentId, Arc<Framed<F>>)>,
+    /// Number of framed segments currently owned by `make_durable` outside `written` so backpressure
+    /// and framing limits count both queued and in-flight batches (review 256 #1397).
+    pub in_flight_sync: usize,
     pub since: Option<Instant>,
     pub syncing: bool,
+    /// Last transient OS error that requeued a frame job (`frame_as`) for retry (review 256 #1399).
+    pub frame_requeued: Option<(Option<i32>, std::io::ErrorKind, String)>,
+    /// Last transient OS error that requeued `written` for retry; used to bound pending durable
+    /// segments and apply commit backpressure preserving the OS errno (review 255 #1392).
+    pub sync_requeued: Option<(Option<i32>, std::io::ErrorKind, String)>,
 }
 
 /// cladefs: what a cell's framer does ([`Framing`]), in order: a look ahead at a part of a segment,
@@ -140,8 +148,33 @@ impl<F> Default for Framing<F> {
     fn default() -> Self {
         let queue = std::collections::VecDeque::new();
         let written = Vec::new();
-        Self { queue, running: false, looking: false, written, since: None, syncing: false }
+        Self {
+            queue,
+            running: false,
+            looking: false,
+            written,
+            in_flight_sync: 0,
+            since: None,
+            syncing: false,
+            frame_requeued: None,
+            sync_requeued: None,
+        }
     }
+}
+
+fn capture_io_error(error: &Error) -> (Option<i32>, std::io::ErrorKind, String) {
+    let io = error.chain().find_map(|cause| cause.downcast_ref::<std::io::Error>());
+    let raw = io.and_then(std::io::Error::raw_os_error);
+    let kind = io.map_or(std::io::ErrorKind::Other, std::io::Error::kind);
+    (raw, kind, format!("{error:#}"))
+}
+
+fn rebuild_io_error((raw, kind, msg): &(Option<i32>, std::io::ErrorKind, String)) -> Error {
+    let io = match raw {
+        Some(code) => std::io::Error::from_raw_os_error(*code),
+        None => std::io::Error::new(*kind, msg.clone()),
+    };
+    Error::new(io).context(msg.clone())
 }
 
 impl<F> Framing<F> {
@@ -156,11 +189,66 @@ impl<F> Framing<F> {
         self.since.get_or_insert_with(Instant::now);
     }
 
+    /// Total framed segments waiting for durable sync (both queued in `written` and currently in
+    /// flight inside `make_durable`; review 256 #1397).
+    pub fn pending_sync_len(&self) -> usize {
+        self.written.len() + self.in_flight_sync
+    }
+
     /// cladefs: the segments framed, written, to be made durable together, and since when the first
     /// of them waits: none left.
     pub fn take_written(&mut self) -> (Vec<(SegmentId, Arc<Framed<F>>)>, Instant) {
         let since = self.since.take().unwrap_or_else(Instant::now);
-        (std::mem::take(&mut self.written), since)
+        let taken = std::mem::take(&mut self.written);
+        self.in_flight_sync += taken.len();
+        (taken, since)
+    }
+
+    /// Records a transient OS error that requeued a `frame_as` job (review 256 #1399).
+    pub fn mark_frame_requeued(&mut self, error: &Error) {
+        self.frame_requeued = Some(capture_io_error(error));
+    }
+
+    /// Clears `frame_requeued` once framing progresses or fails permanently.
+    pub fn clear_frame_requeued(&mut self) {
+        self.frame_requeued = None;
+    }
+
+    /// cladefs: puts `written`, whose durable sync failed transiently, back ahead of any framed
+    /// since so the syncer retries them in order (board 15015, review 255 #1392, review 256 #1397).
+    pub fn put_back_written(
+        &mut self,
+        mut written: Vec<(SegmentId, Arc<Framed<F>>)>,
+        since: Instant,
+        error: &Error,
+    ) {
+        self.in_flight_sync = self.in_flight_sync.saturating_sub(written.len());
+        written.append(&mut self.written);
+        self.written = written;
+        self.since = Some(since);
+        self.sync_requeued = Some(capture_io_error(error));
+    }
+
+    /// Records that `count` in-flight sync segments finished (`Ok` or permanent `Err`).
+    pub fn finish_sync(&mut self, count: usize) {
+        self.in_flight_sync = self.in_flight_sync.saturating_sub(count);
+        self.sync_requeued = None;
+    }
+
+    /// Whether either framing or durable syncing has requeued work on a transient OS error.
+    pub fn has_retry_backlog(&self) -> bool {
+        self.sync_requeued.is_some() || self.frame_requeued.is_some()
+    }
+
+    /// Reconstructs the transient OS error that backed up durable segment syncing.
+    pub fn sync_error(&self) -> Option<Error> {
+        self.sync_requeued.as_ref().map(rebuild_io_error)
+    }
+
+    /// Reconstructs the transient OS error that backed up framing or durable syncing, preserving
+    /// its raw errno / `ErrorKind` for callers (review 255 #1392, review 256 #1399).
+    pub fn retry_error(&self) -> Option<Error> {
+        self.sync_requeued.as_ref().or(self.frame_requeued.as_ref()).map(rebuild_io_error)
     }
 }
 
@@ -390,6 +478,9 @@ impl<F: File> State<F> {
 pub(crate) enum Standing {
     #[default]
     Open,
+    /// `LocalCell::close` has fenced new mutations and rotations while draining pending flushes
+    /// and framings before transitioning to `Closed` (review 255 #1384).
+    Closing,
     Closed,
     Failed {
         cause: String,
@@ -406,10 +497,18 @@ impl Standing {
         }
     }
 
+    /// Marks the cell as closing so no new commits, writes, or segment rotations can be admitted
+    /// while `close()` flushes and drains pending work (review 255 #1384).
+    pub fn begin_closing(&mut self) {
+        if matches!(self, Standing::Open) {
+            *self = Standing::Closing;
+        }
+    }
+
     /// Closes it: returns whether it was not closed before, failed or not.
     pub fn close(&mut self) -> bool {
         match self {
-            Standing::Open => *self = Standing::Closed,
+            Standing::Open | Standing::Closing => *self = Standing::Closed,
             Standing::Failed { closed, .. } if !*closed => *closed = true,
             Standing::Closed | Standing::Failed { .. } => return false,
         }
@@ -418,6 +517,10 @@ impl Standing {
 
     pub fn failed(&self) -> bool {
         matches!(self, Standing::Failed { .. })
+    }
+
+    pub fn is_closing(&self) -> bool {
+        matches!(self, Standing::Closing | Standing::Closed | Standing::Failed { closed: true, .. })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -430,7 +533,7 @@ impl Standing {
             Standing::Failed { cause, .. } => {
                 Err(anyhow::anyhow!("the extent store failed: {cause}"))
             }
-            Standing::Open | Standing::Closed => Ok(()),
+            Standing::Open | Standing::Closing | Standing::Closed => Ok(()),
         }
     }
 }
@@ -451,14 +554,14 @@ impl Holds for Whole {
     }
 }
 
-/// cladefs: a cell not failed, nor closed, its cell no version: what changing it takes
+/// cladefs: a cell not failed, nor closing/closed, its cell no version: what changing it takes
 /// ([`Writable`]).
 pub(crate) struct Changeable;
 
 impl Holds for Changeable {
     fn check<F: File>(state: &State<F>, cell: CellId) -> Result<(), Error> {
         state.standing.whole()?;
-        anyhow::ensure!(!state.standing.is_closed(), "cell {cell} is closed");
+        anyhow::ensure!(!state.standing.is_closing(), "cell {cell} is closed");
         anyhow::ensure!(!state.version, "cell {cell} is a version, which nothing writes");
         Ok(())
     }
@@ -924,6 +1027,10 @@ struct Open<F> {
     packing: Packing<F>,
     opening: u64,
     overwritten: u64,
+    /// Byte range `(offset, len)` in a `Packing::Own` raw file where an aborted in-place seal
+    /// attempted to write a framing tail past the extent's end, to be zeroed before any sparse
+    /// extension reads through it (board 15015, review 250).
+    dirty_tail: Option<(u64, u64)>,
 }
 
 impl<F> Default for Uncommitted<F> {
@@ -1005,9 +1112,48 @@ impl<F> Uncommitted<F> {
         self.openings += 1;
         let opening = self.openings;
         self.own += usize::from(matches!(packing, Packing::Own(_)));
-        let replaced = self.open.insert(extent, Open { packing, opening, overwritten: 0 });
+        let replaced =
+            self.open.insert(extent, Open { packing, opening, overwritten: 0, dirty_tail: None });
         debug_assert!(replaced.is_none(), "{extent:?} opened while open");
         opening
+    }
+
+    /// Records that an aborted in-place seal may have written framing tail bytes at `offset..offset+len`
+    /// in `extent`'s raw file (board 15015, review 250).
+    pub fn mark_tail_dirty(&mut self, extent: ExtentId, offset: u64, len: u64) {
+        if let Some(open) = self.open.get_mut(&extent) {
+            open.dirty_tail = Some(match open.dirty_tail {
+                Some((start, prev_len)) => {
+                    let new_start = start.min(offset);
+                    let new_end = (start + prev_len).max(offset + len);
+                    (new_start, new_end - new_start)
+                }
+                None => (offset, len),
+            });
+        }
+    }
+
+    /// Returns any dirty tail range `(offset, len)` recorded on `extent`'s open raw file.
+    pub fn dirty_tail(&self, extent: ExtentId) -> Option<(u64, u64)> {
+        self.open.get(&extent).and_then(|open| open.dirty_tail)
+    }
+
+    /// Clears `extent`'s dirty tail marker once zeroed.
+    pub fn clear_dirty_tail(&mut self, extent: ExtentId) {
+        if let Some(open) = self.open.get_mut(&extent) {
+            open.dirty_tail = None;
+        }
+    }
+
+    /// Moves `extent`'s overwritten bytes into `let_go` when its pieces of `old_bytes` total
+    /// length are consolidated into a single contiguous run during sealing (board 15015,
+    /// review 250).
+    pub fn consolidated(&mut self, extent: ExtentId, old_bytes: u64) {
+        if let Some(open) = self.open.get_mut(&extent) {
+            self.overwritten -= open.overwritten;
+            open.overwritten = 0;
+        }
+        self.let_go += old_bytes;
     }
 
     /// cladefs: a write to `extent`, open, wrote over `bytes` of what it held, in segments
@@ -1227,6 +1373,15 @@ impl<F: File> OwnFiles<F> {
         self.sizes.insert(extent, framed.size());
         self.unsynced.insert(extent, Arc::downgrade(&framed.file));
         self.open.insert(extent, framed);
+        self.written = true;
+    }
+
+    /// Records `extent`'s sealed own-extent file of `size` bytes whose handle was already closed
+    /// during staged sealing to stay within `Options::open_files`; flush syncs it by path and
+    /// reads reopen it on demand (board 15015, review 250).
+    pub fn sealed_evicted(&mut self, extent: ExtentId, size: u64) {
+        self.sizes.insert(extent, size);
+        self.unsynced.insert(extent, std::sync::Weak::new());
         self.written = true;
     }
 

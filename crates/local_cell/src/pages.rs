@@ -1354,7 +1354,7 @@ impl<F: File> Shared<F> {
             self.note_failing(&mut pages, wrote.as_ref().err());
             self.cache.drained();
             if let Err(err) = wrote {
-                let kept = io::Error::new(err.kind(), err.to_string());
+                let kept = copied(&err);
                 pages.failed.get_or_insert(kept);
                 return Err(err);
             }
@@ -1366,9 +1366,14 @@ impl<F: File> Shared<F> {
     }
 }
 
-/// `err`, again: an `io::Error` is no `Clone`.
+/// `err`, again: an `io::Error` is no `Clone`. Preserves `raw_os_error()` when present so callers
+/// classifying OS errors (`EIO`, `ENOSPC`, `EMFILE`, etc.) still see the underlying errno
+/// (review 257 #1409).
 fn copied(err: &io::Error) -> io::Error {
-    io::Error::new(err.kind(), err.to_string())
+    match err.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(err.kind(), err.to_string()),
+    }
 }
 
 /// A write-back in flight, of a run of a file's pages, by their indexes with the numbers of their

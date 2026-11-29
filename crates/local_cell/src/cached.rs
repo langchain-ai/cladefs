@@ -102,7 +102,15 @@ impl<D: Dir> Dir for CachedDir<D> {
             let gone = files.remove(path);
             Self::forget(&files, gone);
         }
-        self.file(path, file, data)
+        match self.file(path, file, data) {
+            Ok(cached) => Ok(cached),
+            Err(err) => {
+                // Remove the newly created inode if reading its initial size failed so a retry
+                // does not hit EEXIST (board 15015, review 245).
+                let _ = self.shared.dir.remove(path);
+                Err(err)
+            }
+        }
     }
 
     fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {

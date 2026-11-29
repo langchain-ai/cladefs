@@ -371,20 +371,16 @@ fn descriptors_run_out_and_free_again(paths: Paths) {
     );
 }
 
-/// Board 15000: descriptors run out for a while, and free: a VM process opens a cell again, and a
-/// cell open throughout commits again, at once. Its guest's streams are
-/// [`every_path_works_again_once_descriptors_free`]'s, which board 14983 fails.
+/// Board 15000, board 15015: descriptors run out for a while, and free: a VM process opens a cell
+/// again, and a cell open throughout commits again, at once.
 #[test]
-#[ignore = "board 15015: a transient error in a cell's commit fails the open cell for good"]
 fn cells_work_again_once_descriptors_free() {
     descriptors_run_out_and_free_again(Paths { streams: false });
 }
 
-/// Board 15000: descriptors run out for a while, and free: every path works again at once, its
-/// guest's streams connecting again among them.
+/// Board 15000, boards 14983, 15015: descriptors run out for a while, and free: every path works
+/// again at once, its guest's streams connecting again among them.
 #[test]
-#[ignore = "boards 14983, 15015: an accept4 EMFILE shuts a VM's stream listener down for good, \
-            and an EMFILE in a commit fails its cell for good"]
 fn every_path_works_again_once_descriptors_free() {
     descriptors_run_out_and_free_again(Paths { streams: true });
 }
@@ -446,19 +442,16 @@ fn disk_fails_for_a_while(failing: Rule, errors: &[Errno]) {
     );
 }
 
-/// Board 15000, board 14868: a disk full for a while fails what it fails with `ENOSPC`, never
-/// `EIO`, and every path works again once it has room.
+/// Board 15000, board 14868, boards 15015, 15016: a disk full for a while fails what it fails
+/// with `ENOSPC`, never `EIO`, and every path works again once it has room.
 #[test]
-#[ignore = "boards 15015, 15016: an ENOSPC in a commit fails its cell for good, and a host's \
-            ENOSPC reaches VM processes as EIO"]
 fn a_disk_full_for_a_while_fails_enospc_and_works_again() {
     disk_fails_for_a_while(Rule::no_space(), &[Errno::ENOSPC]);
 }
 
-/// Board 15000: a disk failing for a while (`EIO`) fails what it fails with `EIO`, and every path
-/// works again once it answers.
+/// Board 15000, board 15015 (hotbed question 666): a disk failing for a while (`EIO`) fails what
+/// it fails with `EIO`, and every path works again once it answers.
 #[test]
-#[ignore = "board 15015: an EIO in a commit fails its cell for good"]
 fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
     disk_fails_for_a_while(Rule::failing_disk(), &[Errno::EIO]);
 }
@@ -466,7 +459,6 @@ fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
 /// Board 15000, board 15015: a cell's disk full for a moment, as its commit appends its records:
 /// the commit fails `ENOSPC`, and once the disk has room, the cell commits again.
 #[test]
-#[ignore = "board 15015: an ENOSPC in a commit fails its cell for good"]
 fn a_cell_commits_again_once_its_disk_has_room() {
     let rule = Rule::no_space().threads(the_daemons());
     let mut rig = Rig::new(&[&rule], fault_injection::seed());
@@ -481,7 +473,6 @@ fn a_cell_commits_again_once_its_disk_has_room() {
 /// logs' opening and syncing failing `EMFILE`, `ENFILE`, `ENOMEM`): once it has them again, the cell
 /// commits again.
 #[test]
-#[ignore = "board 15015: an EMFILE in a commit fails its cell for good"]
 fn a_cell_commits_again_once_descriptors_free() {
     let rule = Rule::descriptors().threads(the_daemons());
     let mut rig = Rig::new(&[&rule], fault_injection::seed());
@@ -496,7 +487,6 @@ fn a_cell_commits_again_once_descriptors_free() {
 /// Board 15000, board 15016: a VM process opening a cell while the host's disk is full is told
 /// so, `ENOSPC`, not `EIO`; and opens one once it has room.
 #[test]
-#[ignore = "board 15016: a host's ENOSPC reaches VM processes as EIO"]
 fn vm_processes_are_told_enospc_while_the_disk_is_full() {
     let rule = Rule::no_space().threads(the_daemons());
     let mut rig = Rig::new(&[&rule], fault_injection::seed());
@@ -504,6 +494,35 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
     assert_eq!(rig.open(), Err(Failure::Errno(Errno::ENOSPC)));
     let failed = window.end();
     assert_eq!(rig.open(), Ok(()), "once the disk has room again; it failed {failed:?}");
+}
+
+/// Board 14983: a VM's guest stream listener backs off and retries when `accept4` fails with
+/// `EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, counts the retries in `cladefsd_stream_accept_retries_total`,
+/// serves the guest once the fault window ends, and still stops cleanly when the connection ends.
+#[test]
+fn streams_are_accepted_again_once_accept4_succeeds() {
+    let accepts = Rule::descriptors()
+        .threads(Threads::Named(vec!["cladefsd stream".into()]))
+        .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
+    let mut rig = Rig::new(&[&accepts], fault_injection::seed());
+    let before =
+        crate::Daemon::process().stream_accept_retries.load(std::sync::atomic::Ordering::Relaxed);
+    let window = rig.injector.fault(accepts);
+    let port = rig.port.clone();
+    let injector = rig.injector.clone();
+    let connecting = std::thread::spawn(move || {
+        injector.exempt();
+        guest_at(&port)
+    });
+    until("three stream accepts failed", &window, &rig.injector, || window.failed().total() >= 3);
+    assert!(!connecting.is_finished(), "a guest stream served while accept4 failed");
+    let failed = window.end();
+    let served = super::within(HEALED_WITHIN, move || connecting.join().unwrap());
+    assert!(matches!(served, Ok(Ok(_))), "{served:?}, the fault window failing {failed:?}");
+    let after =
+        crate::Daemon::process().stream_accept_retries.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(after >= before + 3, "expected stream_accept_retries >= {}, got {after}", before + 3);
+    rig.healed(Paths { streams: true }, &failed);
 }
 
 /// Board 15000: the daemon's accepts of VM processes failing for a while as descriptors run out
@@ -750,14 +769,10 @@ fn a_bucket_at_an_address_is_reached_while_the_daemons_blocking_threads_are_held
     bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host);
 }
 
-/// Board 15000, board 14869: the daemon's bucket by name, as a cloud's is, which its client
-/// resolves as it connects, is reached while its blocking threads are all held. Not, as the client
-/// resolves it on those threads (`tokio::net::lookup_host`, reqwest's resolver: `spawn_blocking`
-/// on the runtime the request runs on, the daemon's), its lookup waiting behind the work holding
-/// them: each connect times out, the network whole, as ubu1's did for 50 min.
+/// Board 15000, board 14869, board 15030: the daemon's bucket by name, as a cloud's is, which its
+/// client resolves on dedicated DNS worker threads (`bucket_cell::client::Resolver`), is reached
+/// even while all 32 of the daemon runtime's blocking threads are held by stalled cell work.
 #[test]
-#[ignore = "board 15030: the daemon's bucket client resolves its endpoint on the blocking threads \
-            its control calls' cell work holds"]
 fn a_bucket_by_name_is_reached_while_the_daemons_blocking_threads_are_held() {
     bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host_by_name);
 }

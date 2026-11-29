@@ -570,24 +570,37 @@ impl<F: File> SegmentLog<F> {
         Self { file, end: LOG_RECORDS, salt, encryption }
     }
 
+    /// The current byte offset where the next record will be appended.
+    pub fn end(&self) -> u64 {
+        self.end
+    }
+
+    /// Restores the append offset after a failed flush so the next retry overwrites from `end`
+    /// (board 15015).
+    pub fn rewind(&mut self, end: u64) {
+        self.end = end;
+    }
+
     /// Appends `records` after those before, encoded, salted ([`crate::layout::encode_salted`]),
     /// and syncs them. cladefs: keeping the log's pages in the host's page cache, as the open
     /// segment's raw file keeps its (TASK-301): a log is appended to and synced again and again,
     /// and its next record's append would read its last page back from the disk first. cladefs:
-    /// each followed by its MAC ([`LOG_MAGIC`]).
+    /// each followed by its MAC ([`LOG_MAGIC`]). Leaves `self.end` unchanged if writing or
+    /// syncing fails so a retry rewrites from the same offset (board 15015).
     pub fn append<'a>(
         &mut self,
         records: impl IntoIterator<Item = &'a LogRecord>,
     ) -> Result<(), Error> {
-        let start = self.end;
+        let mut at = self.end;
         for record in records {
-            let record = &framed(record, self.end, self.salt, &self.encryption);
-            self.file.write_at(record, self.end)?;
+            let record = &framed(record, at, self.salt, &self.encryption);
+            self.file.write_at(record, at)?;
             crate::written::wrote(crate::written::Kind::Log, record.len());
-            self.end += record.len() as u64;
+            at += record.len() as u64;
         }
-        if self.end > start {
+        if at > self.end {
             self.file.sync()?;
+            self.end = at;
         }
         Ok(())
     }
@@ -1292,6 +1305,16 @@ impl Queue {
         taken
     }
 
+    /// Marks segments in `numbers` untaken again when taking or gathering them fails transiently
+    /// before they are handed to the bucket writer (board 15015, review 245).
+    pub fn untake(&mut self, numbers: &[u64]) {
+        for queued in &mut self.segments {
+            if numbers.contains(&queued.number) {
+                queued.taken = false;
+            }
+        }
+    }
+
     /// Numbers of untaken durable segments (up to `limit`) whose framed files are still being
     /// written (`writing`), in order.
     pub fn pending_writing(
@@ -1328,6 +1351,17 @@ impl Queue {
             after = queued.footer.contents.commits.last().copied().or(after);
         }
         Some(after)
+    }
+
+    /// Longest prefix of `self.segments` up to `max_len` that ends at a complete commit boundary
+    /// (not mid-continuation), so durable bucket-acknowledged segments can be locally released
+    /// even while a later segment is still syncing (review 256 #1403).
+    pub fn complete_prefix(&self, max_len: usize) -> usize {
+        let mut len = max_len.min(self.segments.len());
+        while len > 0 && self.segments[len - 1].footer.contents.continued.is_some() {
+            len -= 1;
+        }
+        len
     }
 
     /// cladefs: the segments, from the first, whose commits are `durable` or before, ending where
