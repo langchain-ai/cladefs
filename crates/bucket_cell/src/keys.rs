@@ -2983,7 +2983,7 @@ mod tests {
         let kms = testing::host_kms();
         let head = block_on(head::get(&*bucket, TEST_CELL)).unwrap().unwrap();
         let keys = CellKeys::of(TEST_CELL, &head, kms.clone());
-        let source = block_on(ring(&*bucket, &keys, TEST_CELL, &head, false)).unwrap();
+        let source = block_on(ring(&*bucket, &keys, TEST_CELL, &head, true)).unwrap();
         let child = CellId { tenant: TEST_CELL.tenant, id: 90 };
         let mut inheriting =
             block_on(inheriting(&kms, &source, crate::layout::Child { cell: child, owner: 0 }))
@@ -3006,6 +3006,48 @@ mod tests {
                 .or(panic.downcast_ref::<&str>().map(|s| s.to_string()))
         });
         assert!(matches!(forked, Ok(Err(Error::Kms(_)))), "{forked:?}");
+    }
+
+    /// A fork resumed after its host stopped before `Inheriting::made` (the same child, an
+    /// `Inheriting` made anew, its KEK another from the pool) finds the child's head its first
+    /// attempt wrote and stops (`fork_version_keyed`'s `Step::Stop`), and `made` is called anyway:
+    /// the host's KMS keeps the second KEK as the child's first taking's, which the head never took.
+    /// The child, opened here first, must unwrap its DEKs under the KEK its head holds.
+    #[test]
+    #[ignore = "board 14773: a resumed fork caches a KEK its child's head never took"]
+    fn resumed_forks_keep_the_kek_their_childs_head_took() {
+        let bucket = Arc::new(Direct(SimBucket::new()));
+        let extent = storage_device::ExtentId::new(TEST_CELL.id, 1);
+        let (_writer, origin) =
+            block_on(crate::testing::versioned(&bucket, TEST_CELL, vec![(extent, vec![7; 4096])]));
+        let kms = testing::host_kms();
+        let head = block_on(head::get(&*bucket, TEST_CELL)).unwrap().unwrap();
+        let keys = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let source = block_on(ring(&*bucket, &keys, TEST_CELL, &head, true)).unwrap();
+        let child = CellId { tenant: TEST_CELL.tenant, id: 91 };
+        let fork = |inheriting: &mut Inheriting| {
+            block_on(lifecycle::fork_version_keyed(
+                &*bucket,
+                child,
+                crate::testing::VERSION,
+                origin,
+                (0, Some(inheriting)),
+                Parents::Held(&source),
+            ))
+        };
+        let of = crate::layout::Child { cell: child, owner: 0 };
+        // The first attempt makes the child's head; its host stops before `made`.
+        let mut first = block_on(inheriting(&kms, &source, of)).unwrap();
+        fork(&mut first).unwrap();
+        drop(first);
+        // Resumed.
+        let mut second = block_on(inheriting(&kms, &source, of)).unwrap();
+        fork(&mut second).unwrap();
+        second.made();
+
+        let (held, keys) = taken(&*bucket, &kms, child, 5, None);
+        let opened = block_on(ring(&*bucket, &keys, child, &held.head, true)).map(drop);
+        assert_eq!(opened, Ok(()), "the child's first open here");
     }
 
     /// A host's KMS over `counted`, unwrapping anew.
