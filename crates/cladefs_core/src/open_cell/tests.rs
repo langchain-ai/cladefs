@@ -2287,3 +2287,62 @@ async fn halted_and_shredded_open_cell_refuses_root_info_grant_and_extent_for_li
         list_ext.as_ref().map(|(_, n)| *n)
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15177: ExtentCache::forget leaves promoted source extent plaintext resident in tenant arena"]
+async fn forget_revokes_promoted_source_extent_still_in_tenant_arena() {
+    use crate::slabs;
+    struct ResetCap;
+    impl Drop for ResetCap {
+        fn drop(&mut self) {
+            slabs::set_arena_cap(ArenaId::DEFAULT, None);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let len = 2 * extent_frame::PART as usize;
+    let data = pattern(42, len);
+    let path = dir.path().join("publisher");
+    let publisher = made(&path, 1 << 24).await;
+    let extent = id(&publisher, 1);
+    let cell_id = publisher.cell();
+    write(&publisher, extent, 0, &data).await.unwrap();
+    publisher.commit(None).await.unwrap();
+    publisher.close().await;
+
+    let tenant = Arena::new().unwrap();
+    let tenant_id = tenant.id();
+    let publisher = Opening::here().unwrap().arena(Some(tenant.clone())).open(&path).await.unwrap();
+    assert_eq!(read(&publisher, extent, 0, len).await, Ok(data));
+    assert_eq!(slabs::arena_bytes_in_use(tenant_id), 2 * slabs::SLAB);
+
+    // Cap the default arena to 0 so promoting the extent cannot migrate its parts into the default
+    // arena, leaving them resident in `Promoted.from` (the tenant arena's `CachedExtent`).
+    let _reset = ResetCap;
+    slabs::set_arena_cap(ArenaId::DEFAULT, Some(0));
+    let promoted = cache::cached(
+        &publisher.local,
+        CachedIn::Public(PublicReach(extent)),
+        None,
+        extent,
+        len as u64,
+    )
+    .await
+    .unwrap();
+    assert!(
+        slabs::arena_bytes_in_use(tenant_id) > 0,
+        "precondition: unmigrated part of promoted extent remains in tenant arena"
+    );
+
+    // Shred the cell while `promoted` is still held (e.g. by an open DAX window).
+    let (_evicted, forgotten) = crate::Host::process().cache().forget(|c| c == cell_id);
+    assert_eq!(forgotten, 1);
+    assert!(promoted.is_revoked());
+    assert_eq!(
+        slabs::arena_bytes_in_use(tenant_id),
+        0,
+        "shredding cell left promoted source extent plaintext resident in tenant arena"
+    );
+    drop(promoted);
+    publisher.close().await;
+}

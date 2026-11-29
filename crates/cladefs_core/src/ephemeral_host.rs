@@ -871,4 +871,63 @@ mod tests {
         }
         assert_eq!(host.entries().unwrap().len(), 8 * 20);
     }
+
+    #[test]
+    #[ignore = "board 15178: Host::refuse_decommissioned deduplicates only by u16 bucket number without bucket URL"]
+    fn refuse_decommissioned_checks_each_bucket_url_with_same_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = open(dir.path()).unwrap();
+        let bucket_a = dir.path().join("bucket-a");
+        let bucket_b = dir.path().join("bucket-b");
+        host_fs::create_dir_all(&bucket_a).unwrap();
+        host_fs::create_dir_all(&bucket_b).unwrap();
+        let url_a = format!("file://{}", bucket_a.display());
+        let url_b = format!("file://{}", bucket_b.display());
+
+        // Two ephemeral entries referencing distinct named buckets (both `ephemeral_bucket == 0`).
+        let mut entry_a = entry(dir.path(), CellId { tenant: 0, id: 1 });
+        entry_a.origin.parent = CellId { tenant: 0, id: 100 };
+        entry_a.bucket = url_a;
+        let mut entry_b = entry(dir.path(), CellId { tenant: 0, id: 2 });
+        entry_b.origin.parent = CellId { tenant: 0, id: 200 };
+        entry_b.bucket = url_b;
+        host.note(&entry_a).unwrap();
+        host.note(&entry_b).unwrap();
+
+        // Decommission this incarnation in whichever bucket `host.entries()` visits SECOND, so the
+        // first bucket (not decommissioned) inserts bucket number `0` into `asked`.
+        let entries = host.entries().unwrap();
+        assert_eq!(entries.len(), 2);
+        let second_bucket_url = entries[1].bucket.clone();
+        let second_parent = entries[1].origin.parent;
+        assert_eq!(
+            bucket_cell::layout::ephemeral_bucket(entries[0].origin.parent),
+            bucket_cell::layout::ephemeral_bucket(second_parent),
+        );
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let bucket = crate::host_cell::bucket_in(&host.host_cells, &second_bucket_url).unwrap();
+            let tombstone = bucket_cell::layout::decommissioned(
+                bucket_cell::layout::ephemeral_bucket(second_parent),
+                host.incarnation(),
+            );
+            bucket_cell::Bucket::put(
+                &*bucket,
+                &tombstone,
+                Default::default(),
+                bucket_cell::bucket::PutMode::Create,
+            )
+            .await
+            .unwrap();
+
+            let err = host.retire_stale().await.expect_err(
+                "retire_stale must refuse when a second bucket decommissioned this incarnation",
+            );
+            assert!(
+                format!("{err:#}").contains("decommissioned"),
+                "expected decommissioned error, got: {err:#}"
+            );
+        });
+    }
 }

@@ -5814,4 +5814,131 @@ mod tests {
         // SAFETY: Unmaps the memory, which nothing uses any more.
         assert_eq!(unsafe { libc::munmap(memory as *mut libc::c_void, size as usize) }, 0);
     }
+
+    #[test]
+    #[ignore = "board 15175: UffdSecondStage::map strips UFFDIO_WRITEPROTECT on wp_partial page alongside installed page"]
+    fn sub_host_page_map_preserves_wp_partial_alongside_installed_page() {
+        let ps = page_size() as usize;
+        let unit = ps / 4;
+        let size = (2 * ps) as u64;
+        let memory = window_memory(2);
+        // SAFETY: Only the test uses `memory`, which outlives the stage and window.
+        let stage =
+            unsafe { UffdSecondStage::in_process_with_unit(memory, size, unit, None) }.unwrap();
+        stage.writes_are_guests();
+        let (mut dax, window) =
+            Dax::in_host_memory_copying_with_unit(stage.clone(), unit as u64, Some(2)).unwrap();
+        let src_a = TestSource::filled(2, 0x11).source();
+        dax.map(0, &src_a, 0, size);
+
+        let read_at = |offset: usize| {
+            // SAFETY: `memory` is the window's live mapping, served by `dax`'s fault thread.
+            unsafe { ((memory + offset) as *const u8).read_volatile() }
+        };
+        let write_at = |offset: usize, val: u8| {
+            // SAFETY: `memory` is the window's live mapping, served by `dax`'s fault thread.
+            unsafe { ((memory + offset) as *mut u8).write_volatile(val) };
+        };
+
+        // Install page 0 (non-private, `installed == 1`).
+        assert_eq!(read_at(0), 0x11);
+        assert!(
+            stage.pages.lock().unwrap().pages[0].mapped.is_some_and(|m| m.installed()),
+            "page 0 should be installed"
+        );
+
+        // Make page 1 fully private, then reclaim slot 1 so page 1 becomes `wp_partial == true`.
+        write_at(ps, 0xdd);
+        dax.map((ps + unit) as u64, &src_a, (ps + unit) as u64, unit as u64);
+        assert_eq!([read_at(ps), read_at(ps + unit)], [0xdd, 0x11]);
+        assert!(
+            stage.pages.lock().unwrap().pages[1].wp_partial,
+            "page 1 should be wp_partial before multi-page map"
+        );
+
+        // Allocate a contiguous 2-page slab filled with 0x22 and call `SecondStage::map` across
+        // installed page 0 and `wp_partial` page 1.
+        let slab_b =
+            crate::slabs::alloc(crate::pages::ArenaId::DEFAULT, 2, crate::slabs::Wait::No).unwrap();
+        slab_b.write(0, &vec![0x22; size as usize]).unwrap();
+        let phys_b = slab_b.location();
+        stage.map(0, phys_b, size);
+
+        // Page 1 slot 0 keeps its private byte 0xdd; non-private slot 1 refreshed to 0x22.
+        assert_eq!([read_at(ps), read_at(ps + unit)], [0xdd, 0x22]);
+
+        // Write 0x55 into page 1 slot 1: this MUST trigger a UFFD WP fault and mark slot 1 private.
+        write_at(ps + unit, 0x55);
+        assert_eq!(read_at(ps + unit), 0x55);
+
+        // Refreshing page 1 from `phys_b` must preserve the guest's newly written 0x55 in slot 1.
+        let phys_b1 = crate::pages::PhysLocation { offset: phys_b.offset + ps as u64, ..phys_b };
+        stage.map(ps as u64, phys_b1, ps as u64);
+        assert_eq!(
+            read_at(ps + unit),
+            0x55,
+            "guest write to slot 1 was silently clobbered because multi-page map() stripped WP"
+        );
+
+        drop((dax, window, stage));
+        // SAFETY: Unmaps the memory, which nothing uses any more.
+        assert_eq!(unsafe { libc::munmap(memory as *mut libc::c_void, size as usize) }, 0);
+    }
+
+    #[test]
+    #[ignore = "board 15176: UffdSecondStage::remap skips take_away_bytes on kept sub-host-page mapping"]
+    fn sub_host_page_remap_kept_page_clears_unmapped_slots() {
+        let ps = page_size() as usize;
+        let unit = ps / 4;
+        let memory = window_memory(1);
+        // SAFETY: Only the test uses `memory`, which outlives the stage and window.
+        let stage = unsafe { UffdSecondStage::in_process_with_unit(memory, ps as u64, unit, None) }
+            .unwrap();
+        stage.copy_on_write(1).unwrap();
+        let (mut dax, window) = Dax::with_stage_and_unit_on(
+            crate::Host::process(),
+            crate::pages::ArenaId::DEFAULT,
+            ps as u64,
+            unit as u64,
+            Some(stage.clone()),
+            true,
+        )
+        .unwrap();
+
+        // Map full host page 0..ps to zeros (`DirectZeros`) and install it (`installed == 1`).
+        dax.map_zeros(0, ps as u64);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(stage.resolve(&*dax.window, memory, 0, 0));
+        let phys = {
+            let pages = stage.pages.lock().unwrap();
+            let mapped = pages.pages[0].mapped.expect("page 0 mapped");
+            assert!(mapped.installed(), "page 0 should be installed");
+            assert_eq!(pages.pages[0].mapped_mask, 0b1111);
+            mapped.phys
+        };
+
+        // Remap 0..ps with Private::End so only slot 0 (0..unit) remains mapped (`DirectZeros`
+        // still backs the host page with the same `phys`).
+        stage.remap(
+            0,
+            ps as u64,
+            Private::End,
+            &[
+                Anew::Mapped { offset: 0, len: unit as u64 },
+                Anew::Map { offset: 0, phys, len: ps as u64 },
+            ],
+        );
+
+        // Slot 1 (unit..2*unit) is now UNMAPPED: `make_private` must reject it with EINVAL.
+        assert_eq!(
+            futures::executor::block_on(stage.make_private(&*dax.window, unit as u64, unit as u64)),
+            Err(Errno::EINVAL),
+            "make_private succeeded on unmapped sub-page after kept remap"
+        );
+        assert_eq!(stage.private_pages(), 0);
+
+        drop((dax, window, stage));
+        // SAFETY: Unmaps the memory, which nothing uses any more.
+        assert_eq!(unsafe { libc::munmap(memory as *mut libc::c_void, ps) }, 0);
+    }
 }
