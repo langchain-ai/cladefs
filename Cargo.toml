@@ -131,6 +131,7 @@ bucket_cell = { path = "crates/bucket_cell" }
 base32_id = { path = "crates/base32_id" }
 formats = { path = "crates/formats" }
 node_local = { path = "crates/node_local" }
+fault_injection = { path = "crates/fault_injection" }
 host_fs = { path = "crates/host_fs" }
 fxfs = { path = "crates/fxfs" }
 fxfs_macros = { path = "crates/fxfs_macros" }

@@ -174,6 +174,11 @@ impl S3Server {
         self.clock.dated.store(dated, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Its address: what a proxy in front of it passes requests on to (board 15000).
+    pub fn address(&self) -> SocketAddr {
+        self.address
+    }
+
     /// How many connections it accepted so far: each a TCP handshake, and on a real bucket a TLS
     /// one too, before its first request (TASK-449).
     pub fn connections(&self) -> u64 {

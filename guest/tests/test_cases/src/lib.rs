@@ -1068,9 +1068,6 @@ mod common;
 pub mod cgroups;
 
 #[cfg(feature = "host")]
-mod faulty_s3;
-
-#[cfg(feature = "host")]
 pub mod rootfs;
 
 mod checkout_vms;

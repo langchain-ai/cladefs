@@ -4729,6 +4729,83 @@ pub(crate) mod tests {
         });
     }
 
+    /// Board 15000: a bucket of the S3 server in memory, under `prefix`, through `client`, its
+    /// requests through `proxy`.
+    fn s3_through(
+        server: &S3Server,
+        proxy: &crate::fault_proxy::FaultProxy,
+        prefix: &str,
+        client: &Client,
+    ) -> Arc<ObjectBucket> {
+        let url = format!("s3://{}/{prefix}", crate::s3_server::BUCKET);
+        let mut options = server.options();
+        for (key, value) in &mut options {
+            if key == "aws_endpoint" {
+                *value = proxy.endpoint();
+            }
+        }
+        Arc::new(ObjectBucket::reached(reach(&url, options, client).unwrap()))
+    }
+
+    /// Board 15000, board 14869: a bucket's link failing for a while, each way a link or a server
+    /// fails (connects black-holed and connections carrying nothing, connections reset, requests
+    /// answered 503, 500 or 429, or read and never answered), past the client's connect and stall
+    /// timeouts: once it serves again, a request made then answers within the connect timeout and
+    /// a request's backoff, and one made while it failed, retrying as the bucket's helpers retry
+    /// ([`crate::bucket::get`]), answers too, within `object_store`'s longest backoff of its
+    /// retries (15 s) and the bucket's (5 s). Neither hangs, nor fails: the client gets over the
+    /// link's failing with no restart, its pool's connections, made before, dead or alive.
+    #[test]
+    fn requests_answer_again_once_the_link_mends() {
+        use crate::fault_proxy::{FaultProxy, Mode};
+        use std::time::Duration;
+        let client = Client { connect: Duration::from_secs(1), stall: Duration::from_secs(2) };
+        let mut modes = vec![
+            Mode::Reset,
+            Mode::Stall,
+            Mode::Failing(crate::faults::Failing::Unavailable),
+            Mode::SLOW_DOWN,
+            Mode::INTERNAL,
+            Mode::TOO_MANY,
+        ];
+        // Its SYNs dropped as a full queue drops them: Linux's.
+        if cfg!(target_os = "linux") {
+            modes.insert(0, Mode::BlackHole);
+        }
+        runtime().block_on(async {
+            let server = S3Server::start(None);
+            let proxy = FaultProxy::start(server.address()).unwrap();
+            let bucket = s3_through(&server, &proxy, "mends", &client);
+            bucket.put("object", vec![1].into(), PutMode::Create).await.unwrap();
+            for mode in modes {
+                proxy.set_mode(mode);
+                let asked = bucket.clone();
+                let meanwhile =
+                    tokio::spawn(async move { crate::bucket::get(&*asked, "object").await });
+                // Past the client's connect and stall timeouts, each.
+                tokio::time::sleep(2 * client.stall).await;
+                let failing = proxy.counts();
+                proxy.set_mode(Mode::Serve);
+                let now = tokio::time::timeout(
+                    client.connect + backoff(1) + client.stall,
+                    bucket.get("object"),
+                );
+                let now =
+                    now.await.unwrap_or_else(|_| panic!("a request once {mode:?} mended hung"));
+                assert_eq!(now.map(|object| object.bytes), Ok(vec![1]), "once {mode:?} mended");
+                let meanwhile = tokio::time::timeout(Duration::from_secs(30), meanwhile).await;
+                let meanwhile =
+                    meanwhile.unwrap_or_else(|_| panic!("a request made while {mode:?} hung"));
+                let meanwhile = meanwhile.unwrap().map(|object| object.map(|object| object.bytes));
+                assert_eq!(
+                    meanwhile,
+                    Ok(Some(vec![1])),
+                    "a request made while {mode:?}: {failing:?}"
+                );
+            }
+        });
+    }
+
     /// TASK-205: an upload to a server that reads nothing of it fails, once it moved no bytes for
     /// the stall time, rather than wait for ever.
     #[test]

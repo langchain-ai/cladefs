@@ -75,6 +75,8 @@ tonic-health = "0.14.6"
 cladefsd = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+# The seccomp listener a confined thread's supervisor answers (board 15000).
+fault_injection.workspace = true
 seccompiler = { path = "../../vendor/firecracker/src/seccompiler" }
 
 [lints]

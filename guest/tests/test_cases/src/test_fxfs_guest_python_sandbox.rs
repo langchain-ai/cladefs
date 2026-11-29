@@ -16,7 +16,7 @@
 //! Three hosts, each an extent daemon of its own with a part cache, each the others' peer, asking
 //! them for the parts they own before the bucket (TASK-406.2); one bucket, an S3 server's
 //! (RustFS, as scripts/test-e2e-rustfs.sh starts it), through a proxy that delays each request
-//! [`LATENCY_MS`] (faulty_s3), as object storage is a region's distance away. No other bucket, no
+//! [`LATENCY_MS`] (`bucket_cell::fault_proxy`), as object storage is a region's distance away. No other bucket, no
 //! other region.
 //!
 //! The first host imports the image as a base, makes a version of it and syncs it to the bucket.
@@ -120,11 +120,11 @@ mod host {
     use cladefs::testing::control_path;
 
     use crate::common::{Measured, cladefs_guest_should_run, control, setup_rootfs};
-    use crate::faulty_s3::FaultyS3;
     use crate::rootfs::{ContextFile, Download, Image};
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
+    use bucket_cell::fault_proxy::FaultProxy;
     use bucket_cell::faults::Fault;
     use cladefs::import::testing::oci_layout;
     use std::collections::BTreeMap;
@@ -763,7 +763,7 @@ RUN find / -xdev -name '*.pyc' -delete
             );
             let server =
                 std::env::var("AWS_ENDPOINT").context("AWS_ENDPOINT names no S3 server")?;
-            let bucket = FaultyS3::start(&server)?;
+            let bucket = FaultProxy::in_front_of(&server)?;
             let latency = Fault::parse(&format!("latency-ms={LATENCY_MS}"));
             bucket.set(latency.map_err(anyhow::Error::msg)?);
 

@@ -116,4 +116,5 @@ testing = [
     "dep:hyper-util",
     "hyper/server",
     "hyper/http1",
+    "hyper/client",
 ]

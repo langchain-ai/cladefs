@@ -4,7 +4,7 @@
 
 //! cladefs: guests writing all the while against a degraded bucket (TASK-330.3): the case's daemon,
 //! its own, keeps its cells' cells in an S3 server's bucket (RustFS, scripts/test-e2e-rustfs.sh
-//! starts it), through a proxy that degrades it as the case says ([`crate::faulty_s3`]): answering,
+//! starts it), through a proxy that degrades it as the case says (`bucket_cell::fault_proxy`): answering,
 //! then slow (300 ms a request), then full (its writes failing, 507), then out of service (every
 //! request failing, 503), then answering again, 300 ms a request, each a fraction of
 //! CLADEFS_BUCKET_SOAK_SECS (1,800, the qualification's; 1,200 at least, so that the bucket is out
@@ -53,10 +53,10 @@ mod host {
     use cladefs::cladefsd::control::proto::SyncCellRequest;
 
     use crate::common::{Measured, ProcessCosts, cladefs_guest_should_run, setup_rootfs};
-    use crate::faulty_s3::FaultyS3;
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::{Context, ensure};
+    use bucket_cell::fault_proxy::FaultProxy;
     use bucket_cell::faults::Fault;
     use std::ffi::CString;
     use std::path::Path;
@@ -175,7 +175,7 @@ mod host {
             );
             let server =
                 std::env::var("AWS_ENDPOINT").context("AWS_ENDPOINT names no S3 server")?;
-            let bucket = FaultyS3::start(&server)?;
+            let bucket = FaultProxy::in_front_of(&server)?;
             let run = Duration::from_secs(secs);
             let root = setup_rootfs(test_setup)?;
             let dir = &test_setup.tmp_dir;

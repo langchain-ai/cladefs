@@ -34,6 +34,7 @@ not (
     | (package(bucket_cell) & (
         test(=fetch::tests::reads_of_many_objects_find_their_tails_kept)
         | test(=object_bucket::tests::mirrors_dying_at_each_step_leave_nothing_needed_gone)
+        | test(=object_bucket::tests::requests_answer_again_once_the_link_mends)
         | test(=object_bucket::tests::uploads_land_over_a_slow_link)))
     | (package(cladefs_core) & (
         test(=bucket::tests::cells_make_so_many_versions_at_most)
@@ -53,7 +54,8 @@ not (
     | (binary_id(cladefs::cells) & test(=forks_and_takes_cells))
     | (binary_id(cladefs::cladefsctl) & test(=cells_open_elsewhere_are_left_alone_through_the_daemon))
     | (package(cladefsd) & (
-        test(=tests::whatever_a_vm_process_says_harms_no_other)
+        test(/^tests::transient::/)
+        | test(=tests::whatever_a_vm_process_says_harms_no_other)
         | test(=tests::serves_hundreds_of_forks_of_a_base)
         | test(=tests::hostile::page_ins_in_flight_are_bounded)
         | test(=tests::vm_processes_within_the_bounds_are_served_on)

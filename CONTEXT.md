@@ -543,6 +543,13 @@ What a daemon's design bounds a cost to (memory, disk written, CPU per MiB), whi
 **Soak**:
 A long case under faults, such as the bucket soak's slow, full and failing bucket.
 
+**Fault window**:
+A bounded stretch in which a test fails a host's system calls (descriptors out, a disk full,
+failing or stalled) or its bucket's link (black-holed, reset, answering 5xx or 429, stalled), then
+lets them answer, and checks that every path works again with no restart (`fault_injection`,
+`bucket_cell::fault_proxy`, board 15000).
+_Avoid_: window alone, which is a **DAX window**
+
 **Nightly**:
 The test host's nightly A/B of main's head against the night before.
 _Avoid_: nightly for GitHub's nightly suite (say **nightly suite**), or Rust's toolchain

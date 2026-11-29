@@ -76,6 +76,9 @@ pub mod collector;
 pub mod direct;
 pub mod events;
 pub mod evidence;
+#[cfg(all(feature = "full", any(test, feature = "testing")))]
+#[cfg(not(madsim))]
+pub mod fault_proxy;
 #[cfg(feature = "full")]
 pub mod faults;
 #[cfg(feature = "full")]

@@ -5,16 +5,12 @@ edition = "2024"
 [features]
 host = [
     "base32_id",
-    "bytes",
     "cladefs",
     "extent_frame",
     "extent_keys",
     "bucket_cell",
     "local_cell",
     "futures",
-    "http-body-util",
-    "hyper",
-    "hyper-util",
     "serde",
     "serde_json",
     "tokio",
@@ -42,11 +38,7 @@ base32_id = { path = "../../../crates/base32_id", optional = true }
 extent_frame = { path = "../../../crates/extent_frame", optional = true }
 # cladefs's KMS, the local one a run's cells are encrypted under (TASK-411.15).
 extent_keys = { path = "../../../crates/extent_keys", optional = true }
-# cladefs's buckets, which fxfs-guest-soak measures (TASK-67), and the runtime it lists them on.
-bucket_cell = { path = "../../../crates/bucket_cell", optional = true }
+# cladefs's buckets, which fxfs-guest-soak measures (TASK-67), and the runtime it lists them on;
+# and the proxy a soak degrades its bucket through, in front of RustFS (TASK-330.4, board 15000).
+bucket_cell = { path = "../../../crates/bucket_cell", optional = true, features = ["testing"] }
 tokio = { version = "1", optional = true, features = ["rt", "time", "net", "sync", "macros"] }
-# The S3 proxy a soak degrades its bucket through, in front of RustFS (TASK-330.4).
-hyper = { version = "1.12.0", features = ["server", "client", "http1"], optional = true }
-http-body-util = { version = "0.1.5", optional = true }
-bytes = { version = "1.12.1", optional = true }
-hyper-util = { version = "0.1.21", features = ["tokio"], optional = true }

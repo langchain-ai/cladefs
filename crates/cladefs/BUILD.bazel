@@ -311,6 +311,7 @@ cladefs_rust_test(
     proc_macro_deps = _INTEGRATION_TEST_PROC_MACRO_DEPS,
     target_compatible_with = ["@platforms//os:linux"],
     deps = _INTEGRATION_TEST_DEPS + [
+        "//crates/fault_injection",
         "//vendor:seccompiler",
     ],
 )

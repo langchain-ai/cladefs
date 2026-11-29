@@ -134,5 +134,5 @@ cladefs_rust_test(
     shard_count = 4,
     target_compatible_with = _COMPAT,
     timeout = "long",
-    deps = all_crate_deps(normal_dev = True),
+    deps = all_crate_deps(normal_dev = True) + ["//crates/fault_injection"],
 )

@@ -1563,60 +1563,8 @@ impl Drop for Reaped {
     }
 }
 
-/// Has this process's threads, those it makes and the processes it starts find the system call
-/// `call` failing with `errno` where its arguments are as `args` say, each the index of one and
-/// the low word it is: as a kernel without what the call asks for, or a daemon without the right
-/// to it, answers, for tests of the daemon on such hosts. For as long as the process lives, which
-/// nextest gives each test of its own.
 #[cfg(target_os = "linux")]
-fn refuse_system_call(call: libc::c_long, args: &[(usize, u32)], errno: u16) {
-    use libc::{BPF_ABS, BPF_JEQ, BPF_JMP, BPF_K, BPF_LD, BPF_RET, BPF_W, sock_filter};
-    #[cfg(target_arch = "x86_64")]
-    const ARCH: u32 = 0xc000_003e;
-    #[cfg(target_arch = "aarch64")]
-    const ARCH: u32 = 0xc000_00b7;
-    let load = |offset: usize| sock_filter {
-        code: (BPF_LD | BPF_W | BPF_ABS) as u16,
-        jt: 0,
-        jf: 0,
-        k: offset as u32,
-    };
-    // Each test, unless it holds, jumps to the last instruction, which allows the call.
-    let tests = 2 + args.len();
-    let mut program = Vec::new();
-    let test = |program: &mut Vec<sock_filter>, offset: usize, value: u32| {
-        program.push(load(offset));
-        let left = 2 * tests - program.len();
-        let skip = u8::try_from(left).expect("a short filter");
-        program.push(sock_filter {
-            code: (BPF_JMP | BPF_JEQ | BPF_K) as u16,
-            jt: 0,
-            jf: skip,
-            k: value,
-        });
-    };
-    test(&mut program, std::mem::offset_of!(libc::seccomp_data, arch), ARCH);
-    test(&mut program, std::mem::offset_of!(libc::seccomp_data, nr), call as u32);
-    for (arg, value) in args {
-        // The argument's low word, which comes first, little-endian.
-        test(&mut program, std::mem::offset_of!(libc::seccomp_data, args) + 8 * arg, *value);
-    }
-    let ret = |k: u32| sock_filter { code: (BPF_RET | BPF_K) as u16, jt: 0, jf: 0, k };
-    program.push(ret(libc::SECCOMP_RET_ERRNO | u32::from(errno)));
-    program.push(ret(libc::SECCOMP_RET_ALLOW));
-    let filter = libc::sock_fprog { len: program.len() as u16, filter: program.as_mut_ptr() };
-    // SAFETY: Plain system calls: the filter, which they copy, outlives them.
-    unsafe {
-        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-        let set = libc::syscall(
-            libc::SYS_seccomp,
-            libc::SECCOMP_SET_MODE_FILTER,
-            libc::SECCOMP_FILTER_FLAG_TSYNC,
-            &filter,
-        );
-        assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
-    }
-}
+use fault_injection::seccomp::refuse_system_call;
 
 /// Stops `child` as SIGSTOP does, and waits until it has: the signal is sent before its threads
 /// stop, and one still running answers what its caller takes to go unanswered (TASK-134).
@@ -7856,6 +7804,11 @@ mod stream;
 
 /// TASK-330.3: the daemon against a degraded bucket, for a long while.
 mod soak;
+
+/// Board 15000: the daemon through a host's trouble for a while, and after it: its descriptors run
+/// out, its disk full or failing, its bucket out of reach.
+#[cfg(all(target_os = "linux", not(madsim)))]
+mod transient;
 
 /// TASK-260: the daemon's log records about a VM process's call for a guest request name the
 /// request, by the guest's number of it, and the cell the call is of: refused at once, as a

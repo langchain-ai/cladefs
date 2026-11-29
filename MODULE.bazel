@@ -132,6 +132,7 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs-examples:Cargo.toml",
     "//crates/extent_frame:Cargo.toml",
     "//crates/extent_keys:Cargo.toml",
+    "//crates/fault_injection:Cargo.toml",
     "//crates/formats:Cargo.toml",
     "//crates/fprint:Cargo.toml",
     "//crates/fprint-macros:Cargo.toml",

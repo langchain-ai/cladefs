@@ -1,0 +1,763 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Board 15000: the daemon through a moment of a host's trouble, and after it. A host's descriptors
+//! run out for a while, its disk fills and is freed, its bucket's link drops for a minute: the
+//! daemon's system calls fail as such a host's do while a fault window lasts
+//! (`fault_injection::syscalls`), and its bucket's requests go through a proxy that fails them
+//! (`bucket_cell::fault_proxy`), the daemon serving VM processes and their guests meanwhile, as
+//! the test plays them. Once a fault window ends, every path, a VM process connecting and opening a cell,
+//! a cell open throughout writing and committing, its guest's stream connecting again, works again
+//! within [`HEALED_WITHIN`], with no restart, and every commit the daemon acknowledged reads back.
+//! What failed meanwhile failed as the trouble says: a disk full's `ENOSPC`, never `EIO`.
+//!
+//! The test's own threads, which play the VM processes and their guests, are exempt: the fault windows
+//! fail the daemon's calls alone.
+
+use super::stream::{RESPONSE, TOKEN, bytes, io};
+use super::{BLOCK, host, pattern, read, write};
+use crate::client::CellClient;
+use bucket_cell::fault_proxy::{FaultProxy, Mode};
+use cladefs_core::extent_requests::protocol as doc4;
+use cladefs_core::{Errno, ExtentId};
+use fault_injection::syscalls::{Failed, Injector, Rule, Threads};
+use std::collections::BTreeMap;
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsFd as _;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use zerocopy::{FromBytes as _, IntoBytes as _};
+
+/// How long a path may take to work again once a fault window ends: the daemon tries a failed accept
+/// again after 50 ms (`server::ACCEPT_AGAIN`), with room for a loaded host.
+const HEALED_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a call of the test's waits for the daemon before it is taken for hung.
+const ANSWERED_WITHIN: Duration = Duration::from_secs(20);
+
+/// The threads a fault window fails the calls of: the daemon's, not the client threads of the VM
+/// processes the test plays (`cladefs_wire::client`'s), nor the test's own, exempt.
+fn the_daemons() -> Threads {
+    Threads::Except(vec!["cladefsd client".into()])
+}
+
+/// How a path failed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Failure {
+    /// With this errno, as a VM process or its guest is told.
+    Errno(Errno),
+    /// Otherwise: its connection lost, refused, or no answer.
+    Other(String),
+}
+
+impl From<Errno> for Failure {
+    fn from(errno: Errno) -> Self {
+        Self::Errno(errno)
+    }
+}
+
+impl From<cladefs_core::Error> for Failure {
+    fn from(err: cladefs_core::Error) -> Self {
+        match err.errno() {
+            Some(errno) => Self::Errno(errno),
+            None => Self::Other(format!("{err:#}")),
+        }
+    }
+}
+
+/// The paths of the daemon's a run exercises, beside a VM process opening a cell and a cell open
+/// throughout committing.
+#[derive(Clone, Copy, Debug)]
+struct Paths {
+    /// A guest's streams, connecting again once lost as its driver does.
+    streams: bool,
+}
+
+/// A daemon serving VM processes on its socket, one of them with a cell open throughout, whose
+/// guest's streams come to the listener it handed the daemon, and another whose guest only
+/// connects, its cell committing nothing: as the test plays them.
+struct Rig {
+    injector: Arc<Injector>,
+    dir: tempfile::TempDir,
+    /// The daemon's VM socket.
+    socket: PathBuf,
+    /// The cell open throughout.
+    cell: Arc<CellClient>,
+    /// Where its guest's streams connect.
+    port: PathBuf,
+    /// The other VM process's cell, which commits nothing, and where its guest's streams connect:
+    /// what a guest connecting meets of the daemon's streams, whatever the cells' commits meet.
+    idle: (Arc<CellClient>, PathBuf),
+    /// The next sequence the cell's writes, its VM process's or its guest's, take.
+    next: u64,
+    /// Each extent its VM process and its guest were told committed, and its bytes.
+    told: BTreeMap<ExtentId, Vec<u8>>,
+    /// How many cells VM processes opened, each in a directory of its own.
+    opened: u64,
+}
+
+impl Rig {
+    /// Filters this test's calls with `rules`' (its injector), before the daemon starts any thread
+    /// of its own, then starts it.
+    fn new(rules: &[&Rule], seed: u64) -> Self {
+        let injector = Injector::install(rules.iter().copied(), seed);
+        injector.exempt();
+        host();
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("cladefsd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || crate::server::serve(listener));
+        let (cell, port) = vm(&socket, dir.path(), "cell");
+        let idle = vm(&socket, dir.path(), "idle");
+        let told = BTreeMap::new();
+        let rig = Self { injector, dir, socket, cell, port, idle, next: 1, told, opened: 0 };
+        rig.all_filtered();
+        rig
+    }
+
+    /// Checks that no thread of the daemon's escaped the filter, whose calls no fault window would fail.
+    fn all_filtered(&self) {
+        let daemons = |name: &String| name.starts_with("cladefs");
+        let unfiltered: Vec<String> = Injector::unfiltered().into_iter().filter(daemons).collect();
+        assert_eq!(
+            unfiltered,
+            Vec::<String>::new(),
+            "threads of the daemon's no fault window fails"
+        );
+    }
+
+    /// The next extent of the cell open throughout.
+    fn extent(&mut self) -> ExtentId {
+        let extent = ExtentId { cell: self.cell.cell(), sequence: self.next };
+        self.next += 1;
+        extent
+    }
+
+    /// The cell open throughout writes an extent of its own and commits it, as its VM process
+    /// does: told, if acknowledged.
+    fn commit(&mut self) -> Result<(), Failure> {
+        let extent = self.extent();
+        let data = pattern(extent.sequence as u8, 2 * BLOCK);
+        write(&self.cell, extent, 0, &data)?;
+        self.cell.commit(None)?;
+        self.told.insert(extent, data);
+        Ok(())
+    }
+
+    /// Its guest writes an extent of its own on a stream connected anew and commits it in one
+    /// request, as its driver does: told, if acknowledged.
+    fn guest_commit(&mut self) -> Result<(), Failure> {
+        let extent = self.extent();
+        let data = pattern(0x80 | extent.sequence as u8, BLOCK);
+        let mut stream = self.guest()?;
+        let args = io(extent.cell, extent.sequence, 0, data.len());
+        let flags = doc4::VIRTIO_EXTENT_WRITE_COMMIT | doc4::VIRTIO_EXTENT_WRITE_UPLOADED;
+        let committed = bytes(doc4::VIRTIO_EXTENT_T_WRITE, flags, Some(args), &data);
+        ask(&mut stream, &committed, RESPONSE)?;
+        self.told.insert(extent, data);
+        Ok(())
+    }
+
+    /// A stream of its guest's, connected anew as its driver connects once its stream is lost,
+    /// its token sent, and served: its `INFO` answered.
+    fn guest(&self) -> Result<UnixStream, Failure> {
+        guest_at(&self.port)
+    }
+
+    /// A stream of the other VM process's guest, connected anew and served.
+    fn idle_guest(&mut self) -> Result<(), Failure> {
+        guest_at(&self.idle.1).map(drop)
+    }
+
+    /// A VM process connects to the daemon, opens a cell of its own anew, writes an extent of it
+    /// and commits it, and reads it back as written.
+    fn open(&mut self) -> Result<(), Failure> {
+        self.opened += 1;
+        let dir = self.dir.path().join(format!("opened-{}", self.opened));
+        let cell = CellClient::connect(&self.socket, &dir, 16 << 20)?;
+        let extent = ExtentId { cell: cell.cell(), sequence: 1 };
+        let data = pattern(0x40, BLOCK);
+        write(&cell, extent, 0, &data)?;
+        cell.commit(None)?;
+        let back = read(&cell, extent, 0, data.len())?;
+        assert!(back == data, "a VM process's own cell read back otherwise");
+        Ok(())
+    }
+
+    /// Every extent the cell's VM process and its guest were told committed reads back as written.
+    fn told_reads_back(&self) {
+        for (extent, data) in &self.told {
+            let back = read(&self.cell, *extent, 0, data.len());
+            let len = back.as_ref().map(Vec::len);
+            assert!(back.as_ref() == Ok(data), "{extent:?}, told committed, read back {len:?}");
+        }
+    }
+
+    /// Each path works again within [`HEALED_WITHIN`] of its first try after the fault window's end,
+    /// which failed `failed`: panics naming every path that doesn't, and how it failed.
+    fn healed(&mut self, paths: Paths, failed: &Failed) {
+        type Tried<'a> = (&'a str, fn(&mut Rig) -> Result<(), Failure>);
+        let mut tried: Vec<Tried> = vec![
+            ("a VM process opening a cell", Rig::open),
+            ("the cell open throughout committing", Rig::commit),
+        ];
+        if paths.streams {
+            tried.push(("a guest's stream connecting again", Rig::idle_guest));
+            tried.push(("its guest committing on its stream", Rig::guest_commit));
+        }
+        let mut broken = Vec::new();
+        for (what, path) in tried {
+            let deadline = Instant::now() + HEALED_WITHIN;
+            let mut last = path(self);
+            while last.is_err() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+                last = path(self);
+            }
+            if let Err(failure) = last {
+                broken.push(format!("{what}: {failure:?}"));
+            }
+        }
+        assert!(
+            broken.is_empty(),
+            "works not again within {HEALED_WITHIN:?} once the window, which failed {failed:?}, \
+             ended:\n{}",
+            broken.join("\n")
+        );
+        self.told_reads_back();
+    }
+}
+
+/// A VM process connected to the daemon at `socket`, its cell `name` made below `dir`, and where
+/// its guest's streams connect, the listener it handed the daemon.
+fn vm(socket: &std::path::Path, dir: &std::path::Path, name: &str) -> (Arc<CellClient>, PathBuf) {
+    let cell = Arc::new(CellClient::connect(socket, dir.join(name), 64 << 20).unwrap());
+    let port = dir.join(format!("{name}.vsock_5000"));
+    let bound = UnixListener::bind(&port).unwrap();
+    cell.guest_stream(false, TOKEN, None, bound.as_fd()).unwrap();
+    // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
+    drop(bound);
+    (cell, port)
+}
+
+/// A guest's stream, connected to `port` anew as its driver connects once its stream is lost,
+/// its token sent, and served: its `INFO` answered.
+fn guest_at(port: &std::path::Path) -> Result<UnixStream, Failure> {
+    let lost = |what: &str, err: std::io::Error| Failure::Other(format!("{what}: {err}"));
+    let mut stream = UnixStream::connect(port).map_err(|err| lost("connecting", err))?;
+    stream.set_read_timeout(Some(ANSWERED_WITHIN)).unwrap();
+    stream.write_all(&TOKEN).map_err(|err| lost("its token", err))?;
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    ask(&mut stream, &info, size_of::<doc4::Info>() + RESPONSE)?;
+    Ok(stream)
+}
+
+/// The reply to the request `readable` sent on `stream`, `writable` bytes for the device: what
+/// the device wrote, the response apart, if its status says it succeeded.
+fn ask(stream: &mut UnixStream, readable: &[u8], writable: usize) -> Result<Vec<u8>, Failure> {
+    let lost = |err: std::io::Error| Failure::Other(format!("the stream lost: {err}"));
+    let head = doc4::StreamRequest {
+        tag: 1u64.to_le(),
+        readable: (readable.len() as u32).to_le(),
+        writable: (writable as u32).to_le(),
+    };
+    stream.write_all(head.as_bytes()).map_err(lost)?;
+    stream.write_all(readable).map_err(lost)?;
+    let mut reply = doc4::StreamReply::default();
+    stream.read_exact(reply.as_mut_bytes()).map_err(lost)?;
+    let mut written = vec![0u8; u32::from_le(reply.written) as usize];
+    stream.read_exact(&mut written).map_err(lost)?;
+    // Nothing written, as the driver takes a chain returned so: `EIO`.
+    let Some(at) = written.len().checked_sub(RESPONSE) else {
+        return Err(Failure::Errno(Errno::EIO));
+    };
+    let response = doc4::Response::read_from_bytes(&written[at..]).unwrap();
+    written.truncate(at);
+    match u32::from_le(response.status) {
+        0 => Ok(written),
+        status => Err(Failure::Errno(Errno::from_raw(status.cast_signed()))),
+    }
+}
+
+/// Waits for `done`, failing after [`HEALED_WITHIN`] with what `window` failed and what
+/// `injector` was asked about.
+fn until(
+    what: &str,
+    window: &fault_injection::syscalls::FaultWindow,
+    injector: &Injector,
+    done: impl Fn() -> bool,
+) {
+    let deadline = Instant::now() + HEALED_WITHIN;
+    while !done() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: not within {HEALED_WITHIN:?} (failed {:?}, asked {:?})",
+            window.failed(),
+            injector.asked()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Runs `work` on a thread of the test's, exempt, as a VM process's or a guest's: what it
+/// returned, or, if it took longer than [`ANSWERED_WITHIN`], that it hung.
+fn exempt<T: Send + 'static>(
+    injector: &Arc<Injector>,
+    work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
+) -> Result<T, Failure> {
+    let injector = injector.clone();
+    let worked = super::within(ANSWERED_WITHIN, move || {
+        injector.exempt();
+        work()
+    });
+    worked.unwrap_or_else(|_| Err(Failure::Other(format!("no answer within {ANSWERED_WITHIN:?}"))))
+}
+
+/// Board 15000, board 14983: fault windows of descriptors run out, `EMFILE`, `ENFILE`, `ENOBUFS` and
+/// `ENOMEM` on every call that makes one, each fault window a random part of those calls, failing each
+/// as often as the seed says, while the daemon's VM processes open cells, a cell open throughout
+/// writes and commits, and, as `paths` says, its guest's streams connect again: after each, every
+/// path works again.
+fn descriptors_run_out_and_free_again(paths: Paths) {
+    let seed = fault_injection::seed();
+    let mut rng = fault_injection::Rng::new(seed);
+    let all = Rule::descriptors().threads(the_daemons());
+    let mut rig = Rig::new(&[&all], seed);
+    rig.commit().unwrap();
+    rig.open().unwrap();
+    if paths.streams {
+        rig.guest_commit().unwrap();
+    }
+    let mut fired = 0;
+    for round in 0..8 {
+        let odds = *rng.pick(&[0.3, 0.7, 1.0]);
+        let mut keep = fault_injection::Rng::new(rng.next());
+        let rule = all.clone().odds(odds).only(|_| keep.chance(0.75));
+        let lasts = Duration::from_millis(rng.below(50..400));
+        let calls: Vec<libc::c_long> = rule.calls.iter().map(|(call, _)| call.nr).collect();
+        eprintln!("round {round}: calls {calls:?} failing at odds {odds} for {lasts:?}");
+        let window = rig.injector.fault(rule);
+        let began = Instant::now();
+        // Meanwhile, each path tried, as a host's VM processes and guests go on.
+        let mut meanwhile = Vec::new();
+        while began.elapsed() < lasts {
+            rig.opened += 1;
+            let (socket, dir) =
+                (rig.socket.clone(), rig.dir.path().join(format!("m-{}", rig.opened)));
+            let opening = exempt(&rig.injector, move || {
+                Ok(CellClient::connect(&socket, &dir, 16 << 20).map(drop)?)
+            });
+            meanwhile.push(("opening", opening));
+            meanwhile.push(("committing", rig.commit()));
+            if paths.streams {
+                meanwhile.push(("a guest connecting", rig.idle_guest()));
+                meanwhile.push(("its guest", rig.guest_commit()));
+            }
+        }
+        let failed = window.end();
+        let failures: Vec<_> = meanwhile.iter().filter(|(_, result)| result.is_err()).collect();
+        eprintln!(
+            "round {round}: the fault window failed {failed:?}; meanwhile, failing: {failures:?}"
+        );
+        fired += failed.total();
+        rig.healed(paths, &failed);
+    }
+    assert!(
+        fired > 0,
+        "no fault window failed a call of the daemon's; asked {:?}",
+        rig.injector.asked()
+    );
+}
+
+/// Board 15000: descriptors run out for a while, and free: a VM process opens a cell again, and a
+/// cell open throughout commits again, at once. Its guest's streams are
+/// [`every_path_works_again_once_descriptors_free`]'s, which board 14983 fails.
+#[test]
+#[ignore = "board 15015: a transient error in a cell's commit fails the open cell for good"]
+fn cells_work_again_once_descriptors_free() {
+    descriptors_run_out_and_free_again(Paths { streams: false });
+}
+
+/// Board 15000: descriptors run out for a while, and free: every path works again at once, its
+/// guest's streams connecting again among them.
+#[test]
+#[ignore = "boards 14983, 15015: an accept4 EMFILE shuts a VM's stream listener down for good, \
+            and an EMFILE in a commit fails its cell for good"]
+fn every_path_works_again_once_descriptors_free() {
+    descriptors_run_out_and_free_again(Paths { streams: true });
+}
+
+/// Board 15000, board 14868: a disk failing for a while as `failing` says, its writes under the
+/// daemon's directories failing as often as the seed says, while the cell open throughout writes
+/// and commits, its guest commits on its stream, and VM processes open cells: what fails, fails
+/// with one of `errors` alone. Then every path works again.
+fn disk_fails_for_a_while(failing: Rule, errors: &[Errno]) {
+    let seed = fault_injection::seed();
+    let mut rng = fault_injection::Rng::new(seed);
+    let rule = failing.threads(the_daemons());
+    let mut rig = Rig::new(&[&rule], seed);
+    // The daemon's directories, its cells' and its caches', are all below the test's.
+    let under = rig.dir.path().to_owned();
+    rig.commit().unwrap();
+    rig.guest_commit().unwrap();
+    let writes: Vec<libc::c_long> =
+        fault_injection::syscalls::write_calls().into_iter().map(|call| call.nr).collect();
+    let mut fired = 0;
+    let mut write_fired = 0;
+    for round in 0..6 {
+        let odds = *rng.pick(&[0.3, 1.0]);
+        let lasts = Duration::from_millis(rng.below(100..600));
+        eprintln!("round {round}: {errors:?} at odds {odds} for {lasts:?}");
+        let window = rig.injector.fault(rule.clone().odds(odds).under(&under));
+        let began = Instant::now();
+        let mut meanwhile: Vec<(&str, Result<(), Failure>)> = Vec::new();
+        while began.elapsed() < lasts {
+            meanwhile.push(("committing", rig.commit()));
+            meanwhile.push(("its guest", rig.guest_commit()));
+            meanwhile.push(("opening", rig.open()));
+        }
+        let failed = window.end();
+        let failures: Vec<_> = meanwhile.iter().filter(|(_, result)| result.is_err()).collect();
+        eprintln!(
+            "round {round}: the fault window failed {failed:?}; meanwhile, failing: {failures:?}"
+        );
+        for (what, result) in &meanwhile {
+            if let Err(failure) = result {
+                let as_the_disk =
+                    matches!(failure, Failure::Errno(errno) if errors.contains(errno));
+                assert!(
+                    as_the_disk,
+                    "{what} failed otherwise than the disk did, {errors:?}: {failure:?}"
+                );
+            }
+        }
+        fired += failed.total();
+        write_fired += writes.iter().map(|&nr| failed.of(nr)).sum::<u64>();
+        rig.healed(Paths { streams: true }, &failed);
+    }
+    assert!(
+        fired > 0 && write_fired > 0,
+        "no fault window failed a write of the daemon's under {} (fired {fired}, writes \
+         {write_fired}); asked {:?}",
+        under.display(),
+        rig.injector.asked()
+    );
+}
+
+/// Board 15000, board 14868: a disk full for a while fails what it fails with `ENOSPC`, never
+/// `EIO`, and every path works again once it has room.
+#[test]
+#[ignore = "boards 15015, 15016: an ENOSPC in a commit fails its cell for good, and a host's \
+            ENOSPC reaches VM processes as EIO"]
+fn a_disk_full_for_a_while_fails_enospc_and_works_again() {
+    disk_fails_for_a_while(Rule::no_space(), &[Errno::ENOSPC]);
+}
+
+/// Board 15000: a disk failing for a while (`EIO`) fails what it fails with `EIO`, and every path
+/// works again once it answers.
+#[test]
+#[ignore = "board 15015: an EIO in a commit fails its cell for good"]
+fn a_disk_failing_for_a_while_fails_eio_and_works_again() {
+    disk_fails_for_a_while(Rule::failing_disk(), &[Errno::EIO]);
+}
+
+/// Board 15000, board 15015: a cell's disk full for a moment, as its commit appends its records:
+/// the commit fails `ENOSPC`, and once the disk has room, the cell commits again.
+#[test]
+#[ignore = "board 15015: an ENOSPC in a commit fails its cell for good"]
+fn a_cell_commits_again_once_its_disk_has_room() {
+    let rule = Rule::no_space().threads(the_daemons());
+    let mut rig = Rig::new(&[&rule], fault_injection::seed());
+    let window = rig.injector.fault(rule.under(rig.dir.path()));
+    assert_eq!(rig.commit(), Err(Failure::Errno(Errno::ENOSPC)));
+    let failed = window.end();
+    assert_eq!(rig.commit(), Ok(()), "once the disk has room again; it failed {failed:?}");
+    rig.told_reads_back();
+}
+
+/// Board 15000, board 15015: the daemon out of descriptors for a moment, as a cell commits (its
+/// logs' opening and syncing failing `EMFILE`, `ENFILE`, `ENOMEM`): once it has them again, the cell
+/// commits again.
+#[test]
+#[ignore = "board 15015: an EMFILE in a commit fails its cell for good"]
+fn a_cell_commits_again_once_descriptors_free() {
+    let rule = Rule::descriptors().threads(the_daemons());
+    let mut rig = Rig::new(&[&rule], fault_injection::seed());
+    let window = rig.injector.fault(rule);
+    let meanwhile = rig.commit();
+    let failed = window.end();
+    eprintln!("the commit made meanwhile: {meanwhile:?}, the fault window failing {failed:?}");
+    assert_eq!(rig.commit(), Ok(()), "once descriptors free; the fault window failed {failed:?}");
+    rig.told_reads_back();
+}
+
+/// Board 15000, board 15016: a VM process opening a cell while the host's disk is full is told
+/// so, `ENOSPC`, not `EIO`; and opens one once it has room.
+#[test]
+#[ignore = "board 15016: a host's ENOSPC reaches VM processes as EIO"]
+fn vm_processes_are_told_enospc_while_the_disk_is_full() {
+    let rule = Rule::no_space().threads(the_daemons());
+    let mut rig = Rig::new(&[&rule], fault_injection::seed());
+    let window = rig.injector.fault(rule.under(rig.dir.path()));
+    assert_eq!(rig.open(), Err(Failure::Errno(Errno::ENOSPC)));
+    let failed = window.end();
+    assert_eq!(rig.open(), Ok(()), "once the disk has room again; it failed {failed:?}");
+}
+
+/// Board 15000: the daemon's accepts of VM processes failing for a while as descriptors run out
+/// (`accept4`, `EMFILE`...): a VM process connecting meanwhile waits, and is served once they free,
+/// as the daemon tries an accept again (TASK-79.35).
+#[test]
+fn vm_processes_are_served_once_descriptors_free() {
+    let accepts = Rule::descriptors()
+        .threads(the_daemons())
+        .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
+    let mut rig = Rig::new(&[&accepts], fault_injection::seed());
+    let window = rig.injector.fault(accepts);
+    let (socket, dir) = (rig.socket.clone(), rig.dir.path().join("connecting"));
+    let injector = rig.injector.clone();
+    let connecting = std::thread::spawn(move || {
+        injector.exempt();
+        CellClient::connect(&socket, &dir, 16 << 20).map(|cell| cell.cell()).map_err(Failure::from)
+    });
+    // Its connection waits in the listener's queue, its accepts failing, until the fault window ends.
+    until("three accepts failed", &window, &rig.injector, || window.failed().total() >= 3);
+    assert!(!connecting.is_finished(), "a VM process served while its accepts failed");
+    let failed = window.end();
+    let served = super::within(HEALED_WITHIN, move || connecting.join().unwrap());
+    assert!(matches!(served, Ok(Ok(_))), "{served:?}, the fault window failing {failed:?}");
+    rig.healed(Paths { streams: true }, &failed);
+}
+
+/// Board 15000: a disk that stops answering for a while, its writes and syncs under the daemon's
+/// directories held unanswered: a commit made meanwhile waits, and is acknowledged once the disk
+/// answers again; every path works again, and every commit acknowledged reads back.
+#[test]
+fn commits_wait_for_a_stalled_disk_and_are_acknowledged_once_it_answers() {
+    let rule = Rule::stalled_disk().threads(the_daemons());
+    let mut rig = Rig::new(&[&rule], fault_injection::seed());
+    rig.commit().unwrap();
+    let window = rig.injector.fault(rule.under(rig.dir.path()));
+    let extent = rig.extent();
+    let data = pattern(extent.sequence as u8, 2 * BLOCK);
+    write(&rig.cell, extent, 0, &data).unwrap();
+    let (committing, injector) = (rig.cell.clone(), rig.injector.clone());
+    let meanwhile = std::thread::spawn(move || {
+        injector.exempt();
+        committing.commit(None)
+    });
+    until("a write or sync held", &window, &rig.injector, || window.failed().total() > 0);
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!meanwhile.is_finished(), "a commit acknowledged while its disk held its writes");
+    let failed = window.end();
+    let acknowledged = super::within(HEALED_WITHIN, move || meanwhile.join().unwrap());
+    assert_eq!(acknowledged, Ok(Ok(())), "the commit made while the disk stalled {failed:?}");
+    rig.told.insert(extent, data);
+    rig.healed(Paths { streams: true }, &failed);
+}
+
+/// The test's S3 server and the proxy its daemon reaches it through, served by a runtime of their
+/// own, as long as they live.
+struct Bucket {
+    proxy: FaultProxy,
+    _server: bucket_cell::s3_server::S3Server,
+    _runtime: tokio::runtime::Runtime,
+}
+
+impl Bucket {
+    /// Makes this process a host whose daemon keeps its cells in an S3 server's bucket, through
+    /// a proxy at its address: as [`host`], but for its bucket.
+    fn host() -> Self {
+        Self::host_at(FaultProxy::endpoint)
+    }
+
+    /// As [`Bucket::host`], the proxy named `localhost`, which the daemon's client resolves as it
+    /// connects, as it resolves a cloud's name.
+    fn host_by_name() -> Self {
+        Self::host_at(|proxy| format!("http://localhost:{}", proxy.address().port()))
+    }
+
+    /// As [`Bucket::host`], the proxy at the endpoint `endpoint` makes of it.
+    fn host_at(endpoint: impl FnOnce(&FaultProxy) -> String) -> Self {
+        use bucket_cell::s3_server::{BUCKET, S3Server};
+        // Its log on standard error, as `host`'s, set once.
+        let _ = crate::logging::to_stderr();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let server = runtime.block_on(async { S3Server::start(None) });
+        let proxy = FaultProxy::start(server.address()).unwrap();
+        // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+        // the environment yet.
+        unsafe {
+            std::env::set_var("CLADEFSD_BUCKET", format!("s3://{BUCKET}/cells"));
+            std::env::set_var("CLADEFSD_TOKEN", "1");
+            for (name, value) in server.options() {
+                std::env::set_var(name.to_ascii_uppercase(), value);
+            }
+            std::env::set_var("AWS_ENDPOINT", endpoint(&proxy));
+        }
+        Self { proxy, _server: server, _runtime: runtime }
+    }
+}
+
+/// How long a commit waits for its upload once the bucket is reached again: a connect's timeout
+/// (`bucket_cell::client::Client::DEFAULT`, 5 s), the bucket's longest backoff (5 s) and
+/// `object_store`'s (15 s), with room.
+const UPLOADED_WITHIN: Duration = Duration::from_secs(60);
+
+/// `extent`'s bytes, as a test writes them.
+fn written(extent: ExtentId) -> Vec<u8> {
+    pattern(extent.sequence as u8, 2 * BLOCK)
+}
+
+/// Board 15000, board 14869: a cell's bucket out of reach for a while, each way a link or a server
+/// fails it (connects black-holed and connections carrying nothing past the client's connect
+/// timeout, connections reset, requests answered 503, 500 or 429, or read and never answered past
+/// the client's stall timeout), a commit made meanwhile: once the bucket is reached again, the
+/// commit made meanwhile is answered within [`UPLOADED_WITHIN`], a commit made then is
+/// acknowledged within it too, and a VM process opens a cell anew; every commit acknowledged reads
+/// back.
+#[test]
+fn cells_upload_again_once_their_bucket_is_reached_again() {
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || crate::server::serve(listener));
+    let cell = Arc::new(CellClient::connect(&socket, dir.path().join("cell"), 64 << 20).unwrap());
+    let mut told = BTreeMap::new();
+    let mut sequences = 1..;
+    let mut next = || ExtentId { cell: cell.cell(), sequence: sequences.next().unwrap() };
+    let extent = next();
+    write(&cell, extent, 0, &written(extent)).unwrap();
+    cell.commit(None).unwrap();
+    told.insert(extent, written(extent));
+    let windows = [
+        (Mode::BlackHole, Duration::from_secs(20)),
+        (Mode::Reset, Duration::from_secs(3)),
+        (Mode::Failing(bucket_cell::faults::Failing::Unavailable), Duration::from_secs(5)),
+        (Mode::INTERNAL, Duration::from_secs(5)),
+        (Mode::TOO_MANY, Duration::from_secs(5)),
+        (Mode::Stall, Duration::from_secs(35)),
+    ];
+    for (round, (mode, lasts)) in windows.into_iter().enumerate() {
+        eprintln!("round {round}: the bucket {mode:?} for {lasts:?}");
+        let extent = next();
+        write(&cell, extent, 0, &written(extent)).unwrap();
+        bucket.proxy.set_mode(mode);
+        let committing = cell.clone();
+        let meanwhile = std::thread::spawn(move || committing.commit(None));
+        std::thread::sleep(lasts);
+        bucket.proxy.set_mode(Mode::Serve);
+        let mended = Instant::now();
+        while !meanwhile.is_finished() {
+            assert!(
+                mended.elapsed() < UPLOADED_WITHIN,
+                "the commit made while the bucket was {mode:?} unanswered {UPLOADED_WITHIN:?} \
+                 after it mended: {:?}",
+                bucket.proxy.counts()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let answered = mended.elapsed();
+        match meanwhile.join().unwrap() {
+            Ok(()) => drop(told.insert(extent, written(extent))),
+            // Failed, it said so: the next commit makes its write durable.
+            Err(errno) => eprintln!("round {round}: the commit made meanwhile failed {errno:?}"),
+        }
+        let extent = next();
+        write(&cell, extent, 0, &written(extent)).unwrap();
+        let committing = cell.clone();
+        let then = super::within(UPLOADED_WITHIN, move || committing.commit(None));
+        assert_eq!(then, Ok(Ok(())), "a commit once the bucket mended, after it was {mode:?}");
+        told.insert(extent, written(extent));
+        eprintln!(
+            "round {round}: the commit made meanwhile answered {answered:?} after the bucket \
+             mended, the next acknowledged {:?} after; the proxy counted {:?}",
+            mended.elapsed(),
+            bucket.proxy.counts()
+        );
+        let (socket, opened) = (socket.clone(), dir.path().join(format!("opened-{round}")));
+        let opening = super::within(UPLOADED_WITHIN, move || {
+            CellClient::connect(&socket, &opened, 16 << 20).map(drop).map_err(Failure::from)
+        });
+        assert_eq!(opening, Ok(Ok(())), "a cell opened once the bucket mended, after {mode:?}");
+    }
+    for (extent, data) in &told {
+        assert_eq!(read(&cell, *extent, 0, data.len()).as_ref(), Ok(data), "{extent:?}, told");
+    }
+}
+
+/// Board 15000, board 14869: the daemon's bucket, at the endpoint `bucket` makes, reached while
+/// its blocking threads are all held. A disk that stops answering holds the cells' I/O of 40 calls in
+/// `cells::blocking`, which every control call's cell work runs in, `control::BLOCKING_THREADS` at
+/// once at most: as calls that hang hold them (board 14867). The network is whole, and the bucket
+/// answers: a request of the daemon's to its bucket on its runtime, on a connection of its own (its
+/// pool's reset), answers within two connects' timeouts.
+fn bucket_reached_while_the_daemons_blocking_threads_are_held(bucket: fn() -> Bucket) {
+    use bucket_cell::Bucket as _;
+    let rule = Rule::stall(fault_injection::syscalls::sync_calls())
+        .threads(Threads::Named(vec!["cladefsd".into()]));
+    let injector = Injector::install([&rule], fault_injection::seed());
+    injector.exempt();
+    let bucket = bucket();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let objects = crate::cells::daemon_bucket().unwrap();
+    let get = |objects: &Arc<bucket_cell::object_bucket::RoutedBucket>| {
+        let objects = objects.clone();
+        daemon.spawn(async move { objects.get("nothing-there").await.map(|object| object.bytes) })
+    };
+    let missing = Err(bucket_cell::bucket::Error::NotFound);
+    assert_eq!(daemon.block_on(get(&objects)).unwrap(), missing, "the bucket reached at first");
+    let window = injector.fault(rule.under(dir.path()));
+    let holding: Vec<_> = (0..40)
+        .map(|n| {
+            let path = dir.path().join(n.to_string());
+            daemon.spawn(crate::cells::blocking(move || {
+                let file = std::fs::File::create(&path).map_err(|_| Errno::EIO)?;
+                file.sync_all().map_err(|_| Errno::EIO)
+            }))
+        })
+        .collect();
+    let every = crate::control::BLOCKING_THREADS as u64;
+    until("every blocking thread held", &window, &injector, || window.failed().total() >= every);
+    // A request now connects anew: its pool's connections reset.
+    bucket.proxy.set_mode(Mode::Reset);
+    std::thread::sleep(Duration::from_millis(200));
+    bucket.proxy.set_mode(Mode::Serve);
+    let asked = get(&objects);
+    let within = bucket_cell::client::Client::DEFAULT.connect * 2;
+    let answered = daemon.block_on(async { tokio::time::timeout(within, asked).await });
+    let failed = window.end();
+    for held in holding {
+        assert_eq!(daemon.block_on(held).unwrap(), Ok(()), "a held call, once the disk answered");
+    }
+    let answered = answered.map(|joined| joined.unwrap());
+    assert_eq!(
+        answered,
+        Ok(missing),
+        "the bucket asked while the disk held {failed:?}, the proxy counting {:?}",
+        bucket.proxy.counts()
+    );
+}
+
+/// Board 15000: the daemon's bucket at an address, which its client connects to resolving nothing,
+/// is reached while its blocking threads are all held.
+#[test]
+fn a_bucket_at_an_address_is_reached_while_the_daemons_blocking_threads_are_held() {
+    bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host);
+}
+
+/// Board 15000, board 14869: the daemon's bucket by name, as a cloud's is, which its client
+/// resolves as it connects, is reached while its blocking threads are all held. Not, as the client
+/// resolves it on those threads (`tokio::net::lookup_host`, reqwest's resolver: `spawn_blocking`
+/// on the runtime the request runs on, the daemon's), its lookup waiting behind the work holding
+/// them: each connect times out, the network whole, as ubu1's did for 50 min.
+#[test]
+#[ignore = "board 15030: the daemon's bucket client resolves its endpoint on the blocking threads \
+            its control calls' cell work holds"]
+fn a_bucket_by_name_is_reached_while_the_daemons_blocking_threads_are_held() {
+    bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host_by_name);
+}

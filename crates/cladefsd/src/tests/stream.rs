@@ -25,9 +25,9 @@ use std::path::PathBuf;
 use std::thread::JoinHandle;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
-const RESPONSE: usize = size_of::<Response>();
+pub(super) const RESPONSE: usize = size_of::<Response>();
 /// The token the rig's streams begin with, as a device's configuration has it.
-const TOKEN: [u8; doc4::STREAM_TOKEN_LEN] = *b"sixteen byte key";
+pub(super) const TOKEN: [u8; doc4::STREAM_TOKEN_LEN] = *b"sixteen byte key";
 
 /// A daemon's connection to a cell, and the listener its guest's streams come to.
 struct Rig {
@@ -71,7 +71,7 @@ impl Rig {
 }
 
 /// A doc-4 request's bytes: header, arguments, data.
-fn bytes<T: IntoBytes + Immutable>(
+pub(super) fn bytes<T: IntoBytes + Immutable>(
     type_: u32,
     flags: u32,
     args: Option<T>,
@@ -86,7 +86,7 @@ fn bytes<T: IntoBytes + Immutable>(
     bytes
 }
 
-fn io(cell: u64, sequence: u64, offset: u64, len: usize) -> IoArgs {
+pub(super) fn io(cell: u64, sequence: u64, offset: u64, len: usize) -> IoArgs {
     IoArgs {
         id: ExtentIdLe { cell: cell.to_le(), sequence: sequence.to_le() },
         offset: offset.to_le(),

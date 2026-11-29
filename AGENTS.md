@@ -329,6 +329,16 @@ a harness faking it; seeds cost compute, run in parallel on hotbed, not a cheape
 
 madsim runs every simulated host in one process, on one thread (doc-24): a mutable `static`, a `thread_local!`'s among them, is shared by all of them, and a host's state kept in one leaks to the others and outlives the host's kill (board 5450's part cache; board 7451's replicator, whose tasks ran on the process's bucket runtime after their host was lost). `scripts/rust-rules.py`'s `process-wide-static` rule finds each static in the crates the simulation runs: keep per-host state on an explicit `Host`/`Daemon` context instead (`bucket_cell::Host`, `local_cell::Host`, `cladefs::Host`, `cladefsd::Daemon`; board 10774, board 10962), or say over it why it is the process's (a count of the whole process's, a fact of the hardware, a pool of spare buffers, outside the simulation).
 
+## Transient faults: a moment of trouble must not break anything for good
+
+A host's trouble passes: its descriptors run out, its disk fills or stalls, its bucket's link
+drops, then they come back. cladefs must work again then, with no restart, and say the right error
+meanwhile (`ENOSPC` stays `ENOSPC`). Test that with fault windows (board 15000): `fault_injection`
+fails or stalls a test's system calls through seccomp (`syscalls::Injector`, the daemon's threads
+alone, the test's exempt), and `bucket_cell::fault_proxy` stands between a daemon and its S3 server
+(black-holed, reset, 5xx/429, stalled). cladefsd's `tests::transient` is the oracle; a new path of
+the daemon's (a listener, a cell's I/O, a client of a service) gets a path in its `Rig`.
+
 ## Never write a test around a bug
 
 The user's rule (2026-11-12): when a test only passes by steering clear of what the code under test

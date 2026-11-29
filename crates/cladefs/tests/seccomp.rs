@@ -29,7 +29,7 @@ mod common;
 
 use cladefs::pages::page_size;
 use cladefs::{CellClient, ExtentId, VolatileSlice};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use fault_injection::seccomp::{Answer, Listener, filter_thread_notifying};
 use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -114,7 +114,7 @@ static SUPERVISORS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 /// Confines this thread, `name`, with `program`: what it refuses, a supervisor of the thread's
 /// records, letting the call go on.
 fn confine(name: &str, program: &[libc::sock_filter]) {
-    let (give, listener) = std::sync::mpsc::sync_channel::<OwnedFd>(1);
+    let (give, listener) = std::sync::mpsc::sync_channel::<Listener>(1);
     let thread: Arc<str> = name.into();
     // Started first: confined, this thread's start of one would be refused, waiting for it.
     let supervisor = std::thread::Builder::new()
@@ -122,57 +122,22 @@ fn confine(name: &str, program: &[libc::sock_filter]) {
         .spawn(move || supervise(thread, listener.recv().unwrap()))
         .unwrap();
     SUPERVISORS.lock().unwrap().push(supervisor);
-    let len = u16::try_from(program.len()).expect("a seccomp program of 64 Ki instructions");
-    let program = libc::sock_fprog { len, filter: program.as_ptr().cast_mut() };
-    // SAFETY: Plain system calls: this thread can gain no privileges from now on, as a filter of
-    // an unprivileged thread must, and is filtered by `program`, which the kernel copies.
-    let listener = unsafe {
-        assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
-        let flags = libc::SECCOMP_FILTER_FLAG_NEW_LISTENER;
-        let mode = libc::SECCOMP_SET_MODE_FILTER;
-        let listener = libc::syscall(libc::SYS_seccomp, mode, flags, &program);
-        let error = std::io::Error::last_os_error();
-        assert!(listener >= 0, "confining {name}: {error}");
-        OwnedFd::from_raw_fd(listener as libc::c_int)
-    };
+    let listener = filter_thread_notifying(program)
+        .unwrap_or_else(|error| panic!("confining {name}: {error}"));
     give.send(listener).unwrap();
 }
 
 /// Records each call `listener`'s filter refuses `thread`, and lets it go on, until the thread is
 /// gone. It allocates nothing as it does: a thread refused a call in an allocation, holding its
 /// allocator's lock, would wait for the supervisor, the supervisor for the lock.
-fn supervise(thread: Arc<str>, listener: OwnedFd) {
-    let fd = listener.as_raw_fd();
+fn supervise(thread: Arc<str>, listener: Listener) {
     loop {
-        let mut poll = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        // SAFETY: Plain system call on one `pollfd`.
-        if unsafe { libc::poll(&mut poll, 1, -1) } < 0 {
-            let error = std::io::Error::last_os_error();
-            assert_eq!(
-                error.kind(),
-                std::io::ErrorKind::Interrupted,
-                "polling {thread}'s: {error}"
-            );
-            continue;
-        }
-        // Hung up alone: the thread is gone.
-        if poll.revents & libc::POLLIN == 0 {
-            return;
-        }
-        // SAFETY: Zeros are a notification, which the kernel overwrites.
-        let mut notification: libc::seccomp_notif = unsafe { std::mem::zeroed() };
-        // SAFETY: Receives a notification into `notification`, its size.
-        if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut notification) } < 0 {
-            // The call interrupted before it was received: signalled, it goes on without it.
-            let error = std::io::Error::last_os_error();
-            assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "receiving {thread}'s: {error}");
-            continue;
-        }
-        let refused = Refused {
-            thread: thread.clone(),
-            nr: notification.data.nr,
-            args: notification.data.args,
-        };
+        let received = listener.receive();
+        let received = received.unwrap_or_else(|error| panic!("receiving {thread}'s: {error}"));
+        // None once the thread is gone.
+        let Some(notification) = received else { return };
+        let refused =
+            Refused { thread: thread.clone(), nr: notification.nr as i32, args: notification.args };
         let mut recorded = REFUSED.lock().unwrap();
         if recorded.len() < recorded.capacity() {
             recorded.push(refused);
@@ -180,14 +145,8 @@ fn supervise(thread: Arc<str>, listener: OwnedFd) {
             UNRECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         drop(recorded);
-        let flags = libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32;
-        let mut go_on = libc::seccomp_notif_resp { id: notification.id, val: 0, error: 0, flags };
-        // SAFETY: Sends the response, its size.
-        if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &mut go_on) } < 0 {
-            // Interrupted since: as above.
-            let error = std::io::Error::last_os_error();
-            assert_eq!(error.raw_os_error(), Some(libc::ENOENT), "answering {thread}'s: {error}");
-        }
+        let answered = listener.answer(notification.id, Answer::Continue);
+        answered.unwrap_or_else(|error| panic!("answering {thread}'s: {error}"));
     }
 }
 
