@@ -2470,4 +2470,272 @@ mod tests {
         assert_eq!(decoded.kept_bytes(), 0);
         assert!(decoded.get("cp/warm").is_none());
     }
+
+    /// Reproducer: `Writer::acknowledge_with_checkpoint` writes `checkpoints/<through>.<epoch>`
+    /// before `head::swap`. If promotion attempt 1 (epoch 1, e.g. multi-segment pre-copy) writes
+    /// `checkpoints/1.1` and is fenced before `head::swap`, and promotion attempt 2 (epoch 2,
+    /// quiesced retry) completes in fewer segments (`checkpoints/0.2`), then after the promoted
+    /// cell writes live segment 1 (epoch 2) and cuts a version at segment 1, `newest_to` picks
+    /// aborted `checkpoints/1.1` over live `checkpoints/0.2` because `(1, 1) > (0, 2)`, silently
+    /// returning aborted epoch 1's state instead of live epoch 2's state.
+    #[test]
+    #[ignore = "board 15052: newest_to trusts unacknowledged earlier-epoch checkpoints, corrupting version recovery"]
+    fn unacknowledged_earlier_epoch_checkpoint_does_not_corrupt_version_recovery() {
+        use crate::cell::Kind;
+        use crate::keys::testing as test_keys;
+        use crate::layout::NewVersion;
+        use crate::lifecycle::PromoteKeys;
+        use extent_frame::spent::Spent;
+
+        futures::executor::block_on(async {
+            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let cell = test_cell(7);
+            let kms = test_keys::host_kms();
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, cell).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                cell,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let pkeys =
+                PromoteKeys { owner: 0xbeef, kek: Some(kek), deks: vec![dek], inherited: vec![] };
+            lifecycle::promote_ephemeral(&*bucket, cell, Kind::Fxfs, None, 1, &pkeys)
+                .await
+                .unwrap();
+
+            // Attempt 1 (epoch 1): pre-copy stages segment 0 (continued) + cutover segment 1.
+            let w1 = Writer::open_for_promotion(bucket.clone(), cell, 10).await.unwrap();
+            assert_eq!(w1.epoch(), 1);
+            let mut chain1 = w1.chain();
+            let tag1 = chain1.tag(1);
+            let ext_aborted = ExtentId::new(cell.id, 1 << crate::EPOCH_SHIFT);
+            let seg0_ep1 = SegmentBuilder::continued(
+                tag1,
+                vec![(ext_aborted, b"aborted-ep1".to_vec())],
+                &mut chain1,
+            )
+            .frame(w1.keys().encrypting());
+            let s0 = w1.add_segment(seg0_ep1).unwrap();
+            let seg1_ep1 = SegmentBuilder::from(Commit {
+                tag: tag1,
+                root: Some(b"aborted-root-ep1".to_vec()),
+                capacity: Some(1 << 20),
+                next_sequence: (1 << crate::EPOCH_SHIFT) + 1,
+                ..Commit::default()
+            })
+            .close(&mut chain1)
+            .frame(w1.keys().encrypting());
+            let s1 = w1.add_segment(seg1_ep1).unwrap();
+            assert_eq!((s0, s1), (0, 1));
+            w1.upload(s0).await.unwrap();
+            w1.upload(s1).await.unwrap();
+
+            // Attempt 2 (epoch 2) takes the head before w1 swaps: w1 writes `checkpoints/1.1`
+            // and is then fenced on `head::swap`.
+            let w2 = Writer::open_for_promotion(bucket.clone(), cell, 20).await.unwrap();
+            assert_eq!(w2.epoch(), 2);
+            assert_eq!(
+                w1.acknowledge_with_checkpoint(&Spent::default(), 100).await,
+                Err(Error::Fenced)
+            );
+            assert!(
+                bucket::head(&*bucket, &layout::checkpoint(cell, 1, 1)).await.unwrap().is_some(),
+                "fenced attempt 1 left unacknowledged checkpoints/1.1 in the bucket"
+            );
+
+            // Attempt 2 (epoch 2) packs the cell into a single segment 0 and completes cutover.
+            let mut chain2 = w2.chain();
+            let ext_base = ExtentId::new(cell.id, 2 << crate::EPOCH_SHIFT);
+            let seg0_ep2 = SegmentBuilder::from(Commit {
+                tag: chain2.tag(1),
+                extents: vec![(ext_base, b"live-base-ep2".to_vec())],
+                root: Some(b"live-root-seg0-ep2".to_vec()),
+                capacity: Some(1 << 20),
+                next_sequence: (2 << crate::EPOCH_SHIFT) + 1,
+                ..Commit::default()
+            })
+            .close(&mut chain2)
+            .frame(w2.keys().encrypting());
+            let s0_ep2 = w2.add_segment(seg0_ep2).unwrap();
+            assert_eq!(s0_ep2, 0);
+            w2.upload(s0_ep2).await.unwrap();
+            assert_eq!(
+                w2.acknowledge_with_checkpoint(&Spent::default(), 100).await.unwrap(),
+                Some(0)
+            );
+
+            // Promoted cell writes live segment 1 (epoch 2) and cuts version 1 at segment 1.
+            let ext_live = ExtentId::new(cell.id, (2 << crate::EPOCH_SHIFT) + 1);
+            let mut batch = SegmentBuilder::default();
+            batch.commit(Commit {
+                tag: chain2.tag(2),
+                extents: vec![(ext_live, b"live-seg1-ep2".to_vec())],
+                root: Some(b"live-root-seg1-ep2".to_vec()),
+                next_sequence: (2 << crate::EPOCH_SHIFT) + 2,
+                ..Commit::default()
+            });
+            let seg1_ep2 = batch
+                .cut(NewVersion { id: 1, keep_last: None }, &mut chain2)
+                .frame(w2.keys().encrypting());
+            let s1_ep2 = w2.add_segment(seg1_ep2).unwrap();
+            assert_eq!(s1_ep2, 1);
+            w2.upload(s1_ep2).await.unwrap();
+            w2.acknowledge().await.unwrap();
+
+            // Recovering version 1 at segment 1 MUST return live epoch 2's root and extents,
+            // never aborted epoch 1's unacknowledged checkpoint at (segment=1, epoch=1).
+            let recovered = recover_version(&*bucket, cell, 1, w2.keys()).await.unwrap();
+            assert_eq!(
+                recovered.state.root.as_deref(),
+                Some(b"live-root-seg1-ep2".as_slice()),
+                "recover_version must ignore unacknowledged checkpoints/1.1 from aborted epoch 1"
+            );
+            assert!(
+                recovered.state.extents.contains_key(&ext_live),
+                "recover_version must include live extent from segment 1 of epoch 2"
+            );
+            assert!(
+                !recovered.state.extents.contains_key(&ext_aborted),
+                "recover_version must not return extents from aborted epoch 1"
+            );
+        });
+    }
+
+    /// Reproducer: `recovery::checkpoint_at` obtains `keys = keys.ring(bucket, cell).await?` but
+    /// builds `Checkpoints::new(bucket, 0)` without `.holding(&keys)`. `state_at` therefore reads
+    /// segment footers and base checkpoints keyless (checking only unkeyed CRC32C, never MACs) and
+    /// then `checkpoint_at` re-signs the unauthenticated state under the cell's real DEK —
+    /// laundering tampered bucket metadata into a validly authenticated checkpoint.
+    #[test]
+    #[ignore = "board 15053: checkpoint_at skips MAC verification and re-signs tampered state under real DEK"]
+    fn checkpoint_at_verifies_macs_before_resigning_checkpoint() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(memory.clone(), ""));
+            let cell = test_cell(9);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), cell, 10, 0).await.unwrap();
+            let mut chain = writer.chain();
+            let seg0 = SegmentBuilder::from(Commit {
+                tag: chain.tag(1),
+                root: Some(b"legit-root".to_vec()),
+                ..Commit::default()
+            })
+            .close(&mut chain)
+            .frame(writer.keys().encrypting());
+            let at = writer.add_segment(seg0).unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+
+            // Tamper segment 0 in the bucket: valid CRC32C, but authenticated under a forged DEK.
+            let fake_dek = extent_frame::Secret::random();
+            let fake_key = extent_frame::KeyId { cell: cell.id, generation: 1 };
+            let mut forged_chain =
+                crate::layout::Chain::new(cell, writer.epoch(), 0, writer.chain().next_sequence());
+            let forged_seg0 = SegmentBuilder::from(Commit {
+                tag: forged_chain.tag(1),
+                root: Some(b"forged-root".to_vec()),
+                ..Commit::default()
+            })
+            .close(&mut forged_chain)
+            .frame((&fake_dek, fake_key));
+            let seg_key = layout::segment(cell, at, writer.epoch());
+            crate::bucket::Bucket::put(
+                &*bucket,
+                &seg_key,
+                forged_seg0.segment.read().unwrap().into(),
+                crate::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+            // Sanity check: authenticated recovery on a fresh bucket rejects the tampered segment.
+            let verifier = ObjectBucket::new(memory.clone(), "");
+            assert!(
+                recover_version(&verifier, cell, at, writer.keys()).await.is_err(),
+                "authenticated recover_version must reject tampered segment MAC"
+            );
+
+            // `checkpoint_at` MUST reject the tampered segment rather than laundering it into a
+            // newly signed checkpoint under the cell's real DEK.
+            let res =
+                checkpoint_at(&*bucket, cell, at, crate::keys::Parents::Held(writer.keys())).await;
+            assert!(
+                res.is_err(),
+                "checkpoint_at must verify segment MACs before signing a checkpoint; \
+                 instead it succeeded and laundered forged state into {}",
+                layout::checkpoint(cell, at, writer.epoch())
+            );
+        });
+    }
+
+    /// Reproducer: `Checkpoints::read_key` inserts checkpoints decoded keyless (e.g. by
+    /// `mirror::copy` via `Checkpoints::new(bucket, 1)` -> `recover_at`) into the host-shared
+    /// `ObjectBucket::decoded()` cache. Subsequent authenticated recoveries (`recover_from` /
+    /// `recover_version` with `.holding(&ring)`) hit that cache entry and silently accept the
+    /// tampered checkpoint without ever verifying its MAC.
+    #[test]
+    #[ignore = "board 15054: keyless Checkpoints::read_key poisons ObjectBucket::decoded cache for authenticated recovery"]
+    fn keyless_checkpoint_read_does_not_poison_decoded_cache_for_authenticated_recovery() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(InMemory::new());
+            let setup = Arc::new(ObjectBucket::new(memory.clone(), ""));
+            let cell = test_cell(10);
+            lifecycle::create(&*setup, cell, 0).await.unwrap();
+            let writer = Writer::open(setup.clone(), cell, 10, 0).await.unwrap();
+            let mut chain = writer.chain();
+            let seg0 = SegmentBuilder::from(Commit {
+                tag: chain.tag(1),
+                root: Some(b"legit-root".to_vec()),
+                ..Commit::default()
+            })
+            .close(&mut chain)
+            .frame(writer.keys().encrypting());
+            let at = writer.add_segment(seg0).unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            assert_eq!(writer.checkpoint().await.unwrap(), Some(at));
+            let head = crate::head::get(&*setup, cell).await.unwrap().unwrap();
+            let cp_key = layout::checkpoint(cell, at, writer.epoch());
+
+            // Tamper the checkpoint in the bucket: valid CRC32C, wrong DEK (invalid MAC).
+            let mut forged = State::new(cell);
+            forged.through = Some(at);
+            forged.root = Some(b"forged-checkpoint-root".to_vec());
+            let fake_dek = extent_frame::Secret::random();
+            let fake_key = extent_frame::KeyId { cell: cell.id, generation: 1 };
+            let forged_bytes = crate::checkpoint::encode(&forged, (&fake_dek, fake_key));
+            crate::bucket::Bucket::put(
+                &*setup,
+                &cp_key,
+                forged_bytes.into(),
+                crate::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+            // Sanity check: on a clean host bucket, authenticated recovery rejects the tampered CP.
+            let clean = ObjectBucket::new(memory.clone(), "");
+            assert!(
+                recover_from(&clean, cell, None, Some(head.clone()), writer.keys()).await.is_err(),
+                "authenticated recover_from must reject tampered checkpoint MAC"
+            );
+
+            // On a host bucket where a keyless caller (like `mirror::copy` calling
+            // `Checkpoints::new(bucket, 1)` -> `recover_at`) reads the tampered checkpoint first,
+            // a subsequent authenticated `recover_from` MUST STILL reject the invalid MAC.
+            let host = ObjectBucket::new(memory, "");
+            let keyless = Checkpoints::new(&host, 1);
+            let _ = recover_at(&keyless, cell, at).await.unwrap();
+
+            let auth = recover_from(&host, cell, None, Some(head), writer.keys()).await;
+            assert!(
+                auth.is_err(),
+                "authenticated recover_from must not accept an unauthenticated checkpoint cached \
+                 by a keyless read (got root {:?})",
+                auth.ok().and_then(|r| r.state.root)
+            );
+        });
+    }
 }

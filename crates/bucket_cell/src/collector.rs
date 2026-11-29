@@ -4935,4 +4935,144 @@ mod tests {
             &rounds[..3]
         );
     }
+
+    /// Reproducer: when an aborted promotion attempt (epoch 1) leaves an unacknowledged checkpoint
+    /// `checkpoints/1.1` before being fenced on `head::swap`, and attempt 2 (epoch 2) completes in
+    /// segment 0 (`checkpoints/0.2`), writes live segment 1 with version 1, then advances to
+    /// segment 2 freeing segment 1's extent and checkpointing at segment 2, `Collector::collect_cell`
+    /// (`keys_at` -> `newest_to`) selects aborted `checkpoints/1.1` instead of replaying live
+    /// segment `1.2`, permanently deleting live version 1's segment `1.2`!
+    #[test]
+    #[ignore = "board 15052: GC deletes live version segment when unacknowledged earlier-epoch checkpoint exists"]
+    fn unacknowledged_earlier_epoch_checkpoint_does_not_cause_gc_to_delete_live_version_segment() {
+        use crate::cell::Kind as CellKind;
+        use crate::keys::testing as test_keys;
+        use crate::layout::NewVersion;
+        use crate::lifecycle::PromoteKeys;
+        use extent_frame::spent::Spent;
+
+        block_on(async {
+            let bucket = memory_bucket();
+            let cell = test_cell(8);
+            let kms = test_keys::host_kms();
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, cell).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                cell,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let pkeys =
+                PromoteKeys { owner: 0xcafe, kek: Some(kek), deks: vec![dek], inherited: vec![] };
+            lifecycle::promote_ephemeral(&*bucket, cell, CellKind::Fxfs, None, 1, &pkeys)
+                .await
+                .unwrap();
+
+            // Attempt 1 (epoch 1): 2 segments -> writes unacknowledged `checkpoints/1.1`, fenced.
+            let w1 = Writer::open_for_promotion(bucket.clone(), cell, 10).await.unwrap();
+            let mut chain1 = w1.chain();
+            let tag1 = chain1.tag(1);
+            let ext_aborted = ExtentId::new(cell.id, 1 << crate::EPOCH_SHIFT);
+            let s0 = w1
+                .add_segment(
+                    SegmentBuilder::continued(
+                        tag1,
+                        vec![(ext_aborted, b"aborted-ep1".to_vec())],
+                        &mut chain1,
+                    )
+                    .frame(w1.keys().encrypting()),
+                )
+                .unwrap();
+            let s1 = w1
+                .add_segment(
+                    SegmentBuilder::from(Commit {
+                        tag: tag1,
+                        root: Some(b"aborted-root".to_vec()),
+                        capacity: Some(1 << 20),
+                        next_sequence: (1 << crate::EPOCH_SHIFT) + 1,
+                        ..Commit::default()
+                    })
+                    .close(&mut chain1)
+                    .frame(w1.keys().encrypting()),
+                )
+                .unwrap();
+            w1.upload(s0).await.unwrap();
+            w1.upload(s1).await.unwrap();
+
+            let w2 = Writer::open_for_promotion(bucket.clone(), cell, 20).await.unwrap();
+            assert_eq!(
+                w1.acknowledge_with_checkpoint(&Spent::default(), 100).await,
+                Err(Error::Fenced)
+            );
+
+            // Attempt 2 (epoch 2): packs into segment 0 and completes cutover.
+            let mut chain2 = w2.chain();
+            let ext_base = ExtentId::new(cell.id, 2 << crate::EPOCH_SHIFT);
+            let s0_ep2 = w2
+                .add_segment(
+                    SegmentBuilder::from(Commit {
+                        tag: chain2.tag(1),
+                        extents: vec![(ext_base, b"base-ep2".to_vec())],
+                        root: Some(b"root-0".to_vec()),
+                        capacity: Some(1 << 20),
+                        next_sequence: (2 << crate::EPOCH_SHIFT) + 1,
+                        ..Commit::default()
+                    })
+                    .close(&mut chain2)
+                    .frame(w2.keys().encrypting()),
+                )
+                .unwrap();
+            w2.upload(s0_ep2).await.unwrap();
+            w2.acknowledge_with_checkpoint(&Spent::default(), 100).await.unwrap();
+
+            // Live segment 1 (epoch 2) seals `ext_live` and cuts version 1.
+            let ext_live = ExtentId::new(cell.id, (2 << crate::EPOCH_SHIFT) + 1);
+            let mut batch1 = SegmentBuilder::default();
+            batch1.commit(Commit {
+                tag: chain2.tag(2),
+                extents: vec![(ext_live, b"live-version-1-data".to_vec())],
+                root: Some(b"root-1".to_vec()),
+                next_sequence: (2 << crate::EPOCH_SHIFT) + 2,
+                ..Commit::default()
+            });
+            let s1_ep2 = w2
+                .add_segment(
+                    batch1
+                        .cut(NewVersion { id: 1, keep_last: None }, &mut chain2)
+                        .frame(w2.keys().encrypting()),
+                )
+                .unwrap();
+            assert_eq!(s1_ep2, 1);
+            w2.upload(s1_ep2).await.unwrap();
+            w2.acknowledge().await.unwrap();
+            let live_seg1_key = layout::segment(cell, 1, w2.epoch());
+
+            // Live segment 2 (epoch 2) frees `ext_live` and checkpoints at segment 2, so segment
+            // 1.2 is now kept alive ONLY by live version 1.
+            let s2_ep2 = w2
+                .add_segment(
+                    SegmentBuilder::from(Commit {
+                        tag: chain2.tag(3),
+                        frees: vec![ext_live],
+                        root: Some(b"root-2".to_vec()),
+                        next_sequence: (2 << crate::EPOCH_SHIFT) + 2,
+                        ..Commit::default()
+                    })
+                    .close(&mut chain2)
+                    .frame(w2.keys().encrypting()),
+                )
+                .unwrap();
+            w2.upload(s2_ep2).await.unwrap();
+            w2.acknowledge().await.unwrap();
+            assert_eq!(w2.checkpoint().await.unwrap(), Some(2));
+
+            // Run GC: live version 1 STILL needs `live_seg1_key` (segments/1.2).
+            Collector::new().collect_cell(&*bucket, cell, 99).await.unwrap();
+
+            assert!(
+                bucket::head(&*bucket, &live_seg1_key).await.unwrap().is_some(),
+                "GC must not delete live version 1's segment {live_seg1_key}"
+            );
+        });
+    }
 }
