@@ -1604,3 +1604,205 @@ fn eager_vm_slabs_must_be_punched_when_freed_so_reuse_cannot_leak_into_stale_map
          slab was reused from unpunched spares"
     );
 }
+
+#[test]
+#[ignore = "board 15131: memory_backend::Vm::restore_window exceeds ToVmm::MAX (64 MiB) when restoring multi-part extents"]
+fn restore_window_with_multipart_extents_must_not_exceed_to_vmm_max() {
+    use cladefs_core::VolatileSlice;
+    use cladefs_core::open_cell::OpenCell;
+    use std::collections::BTreeMap;
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let ram_size = 16 * ps;
+    let versions = Versions::of(&pattern(1, ram_size as usize), 0..0);
+
+    // Create a single 64 MiB extent (64 x 1 MiB parts) in a device cell.
+    let dev_path = versions.dir.path().join("multipart-device");
+    MemoryCell::open(&versions.socket, &dev_path, OpenCell::MAX_EXTENT).unwrap().close().unwrap();
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let dev_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &dev_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let dev_cell = dev_embedded.open_cell().clone();
+    let ext_id =
+        ExtentId { cell: dev_cell.cell().id, sequence: dev_cell.info().unwrap().next_sequence };
+    let big = vec![0x5Au8; OpenCell::MAX_EXTENT as usize];
+    let slice = [VolatileSlice::from(&big[..])];
+    runtime.block_on(dev_cell.write(ext_id, 0, &slice)).unwrap();
+    runtime.block_on(dev_cell.commit_local(None)).unwrap();
+
+    // Build a persisted window record with 16,384 non-overlapping mappings of that 64 MiB extent.
+    // `restore_window` chunks by `MAP_RANGES = 16384` `WindowEntry`s, so all 16,384 entries land
+    // in a single `ToVmm::Map` frame of 16,384 * 64 = 1,048,576 `Entry::File` items (~90+ MiB JSON
+    // > `ToVmm::MAX = 64 MiB`).
+    const RANGES: u64 = 16_384;
+    let ext_len = OpenCell::MAX_EXTENT;
+    let window_size = RANGES * ext_len;
+    let mut ranges = super::record::Ranges::new();
+    for i in 0..RANGES {
+        ranges.insert(
+            i * ext_len,
+            (ext_len, super::record::Mapped::Extent { extent: ext_id, offset: 0 }),
+        );
+    }
+    let rec = super::record::Record { windows: BTreeMap::from([("extents".to_owned(), ranges)]) };
+    let encoded = rec.encode(ps as usize).unwrap();
+
+    // Fork a memory cell and write the window record at `record::at(ram_size + window_size, ps)`.
+    let mem_path = versions.dir.path().join("multipart-vm");
+    MemoryCell::open_forked(&versions.socket, &mem_path, versions.version, versions.size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let mem_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &mem_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    {
+        let device = storage_device::DeviceHolder::new(mem_embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(device, Default::default()).unwrap();
+        let rec_at = super::record::at(ram_size + window_size, ps);
+        blocks.resize(rec_at + encoded.len() as u64).unwrap();
+        blocks.write(rec_at, &encoded).unwrap();
+        blocks.flush().unwrap();
+    }
+
+    let backend_sock = versions.dir.path().join("multipart.sock");
+    let listening = super::Listening {
+        listener: UnixListener::bind(&backend_sock).unwrap(),
+        socket: backend_sock.clone(),
+    };
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        mappings: super::Budget { memory: 1024, windows: 2_000_000 },
+        ..super::Limits::default()
+    };
+    let serving = super::serve(listening, tenant.clone(), mem_embedded, limits);
+
+    // Lightweight VMM handshake responder (answers `ToVmm::Map` without mmap'ing 1 TiB).
+    let stream = UnixStream::connect(&backend_sock).unwrap();
+    let uffd = userfaultfd();
+    let regions = vec![
+        GuestRegion {
+            base_host_virt_addr: ps,
+            size: ram_size as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        },
+        GuestRegion {
+            base_host_virt_addr: ram_size + ps,
+            size: window_size as usize,
+            offset: ram_size,
+            page_size: ps as usize,
+            pmem_id: Some("extents".into()),
+        },
+    ];
+    protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
+    // Answer initial Lazy + None region maps.
+    for _ in 0..2 {
+        let (msg, _) = protocol::recv::<ToVmm>(&stream).unwrap();
+        let ToVmm::Map { id, .. } = msg else { panic!("expected Map, got {msg:?}") };
+        protocol::send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
+    }
+    let responder_stream = stream.try_clone().unwrap();
+    let responder = std::thread::spawn(move || {
+        while let Ok((msg, _)) = protocol::recv::<ToVmm>(&responder_stream) {
+            if let ToVmm::Map { id, .. } = msg {
+                if protocol::send(&responder_stream, &FromVmm::Mapped { id }, &[]).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // Wait briefly for windows to register, then invoke `window.restore`.
+    let window = loop {
+        if let Some(w) = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap() {
+            break w;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let restored = runtime.block_on(window.restore("extents", dev_cell));
+
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+    let _ = responder.join();
+    let ended = joined_within(serving, std::time::Duration::from_secs(30));
+
+    assert_eq!(
+        restored,
+        Ok(()),
+        "restore_window failed for 16,384 multi-part extents because chunking by MAP_RANGES \
+         exceeded ToVmm::MAX (64 MiB); backend ended with {ended:?}"
+    );
+}
+
+#[test]
+#[ignore = "board 15132: Window::prefault unbounded channel starves Persist in Vm::run()"]
+fn window_prefault_flood_must_not_starve_persist() {
+    use std::os::fd::AsFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ps = page_size();
+    const PAGES: u64 = 16;
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let image = pattern(0x42, (PAGES * ps) as usize);
+    let (device, extents) = versions.device("prefault-dev", &image);
+    let windows = [("extents", PAGES * ps)];
+    let (vmm, serving) = versions.restore_with(versions.version, "prefault-vm", &windows);
+    let persisted = vmm.serve_maps();
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let cell = device.open_cell().clone();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+
+    let entries: Vec<WindowEntry> = extents
+        .iter()
+        .map(|(range, extent, offset)| WindowEntry::Extent {
+            at: range.start,
+            len: range.end - range.start,
+            extent: *extent,
+            offset: *offset,
+        })
+        .collect();
+    assert_eq!(runtime.block_on(window.map("extents", cell.clone(), entries)), Ok(()));
+
+    // Continuously enqueue fire-and-forget `Window::prefault` hints (modeling a guest sending
+    // `PREFAULT` messages over its extent stream). Because `Window.requests` is unbounded and
+    // `Vm::run()` drains `while let Ok(req) = self.windows.try_recv()` without checking
+    // `self.events`, `Event::Persist` is starved indefinitely.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flood = stop.clone();
+    let flood_window = window.clone();
+    let flood_cell = cell.clone();
+    let flooder = std::thread::spawn(move || {
+        while !stop_flood.load(Ordering::Relaxed) {
+            flood_window.prefault("extents", flood_cell.clone(), 0, PAGES * ps);
+        }
+    });
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    let got = persisted.recv_timeout(std::time::Duration::from_millis(500));
+
+    stop.store(true, Ordering::Relaxed);
+    flooder.join().unwrap();
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    assert!(
+        got.is_ok(),
+        "Persist was starved past 500ms while Window::prefault flooded the unbounded \
+         self.windows channel (Vm::run drains try_recv() without checking self.events)"
+    );
+}

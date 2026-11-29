@@ -1072,3 +1072,157 @@ async fn shrinker_purges_persistent_store_and_allocator_layer_chunks() {
     drop((posix, dir, over, child_root));
     child_fs.close().await.unwrap();
 }
+
+#[fuchsia_async::run_singlethreaded(test)]
+#[ignore = "board 15129: fxfs-posix::link(..., unnamed = true) removes graveyard entry after incomplete multi-txn truncate, orphaning extents past EOF"]
+async fn link_unnamed_after_incomplete_multi_txn_truncate_must_not_orphan_extents() {
+    let device = DeviceHolder::new(FakeDevice::new(65536, 4096));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    let dir = volume.root_directory_object_id();
+    let fs = Fxfs::new((*filesystem).clone(), volume.clone(), false, Tested);
+
+    // Create an O_TMPFILE (inserted into graveyard as ObjectValue::Some) with enough disjoint
+    // 4 KiB extents that truncating to 0 spans multiple transactions (`NeedsTrim(true)`).
+    let tmp = fs.tmpfile(dir, FILE, 0, 0).await.unwrap();
+    let ino = tmp.ino;
+    let payload = [0xAAu8; 4096];
+    let extent_count = 1500u64;
+    for batch_start in (0..extent_count).step_by(64) {
+        let batch_end = (batch_start + 64).min(extent_count);
+        let mut writes: Vec<(u64, &[u8])> =
+            (batch_start..batch_end).map(|i| (i * 8192, &payload[..])).collect();
+        fs.write_many(ino, &mut writes).await.unwrap();
+    }
+    let last_offset = (extent_count - 1) * 8192;
+
+    // Commit only the first transaction of `DataObjectHandle::truncate_with_options` (`shrink`
+    // returning `NeedsTrim(true)`): leaves size = 0 with untrimmed extents past EOF and leaves the
+    // O_TMPFILE's `ObjectValue::Some` entry in the graveyard (identical to a trim commit failure,
+    // which `truncate_with_options` swallows and returns `Ok(())`, or a crash/concurrent link).
+    {
+        let handle = fs.file(ino).await.unwrap();
+        let mut txn = handle.new_transaction().await.unwrap();
+        let needs_trim = handle.shrink(&mut txn, 0).await.unwrap().0;
+        assert!(needs_trim, "expected multi-txn shrink (NeedsTrim(true))");
+        txn.commit().await.unwrap();
+    }
+
+    // Confirm untrimmed extents still exist past EOF before linking.
+    let before_link = fs.attr(ino).await.unwrap();
+    assert_eq!(before_link.size, 0);
+    assert!(
+        before_link.blocks > 0,
+        "expected untrimmed extents past EOF after txn 1 of multi-txn truncate"
+    );
+
+    // Link the O_TMPFILE into the directory (`unnamed = true`). Bug: unconditionally removes `ino`
+    // from graveyard without checking/preserving `ObjectValue::Trim` for untrimmed extents.
+    fs.link(ino, dir, b"linked", true).await.unwrap();
+
+    // Unmount, remount, and flush graveyard.
+    fs.stop_delayed().await.unwrap();
+    drop((fs, volume, root));
+    filesystem.close().await.expect("closing");
+    let device = filesystem.take_device().await;
+    device.reopen(false);
+
+    let filesystem = FxFilesystem::open(device).await.expect("reopening");
+    let root = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root.volume("test").await.unwrap();
+    let fs = Fxfs::new((*filesystem).clone(), volume, false, Tested);
+    fs.filesystem.graveyard().flush().await;
+
+    let after = fs.attr(ino).await.unwrap();
+    // Extending the file past the last orphaned extent must read zeros, never truncated 0xAA bytes.
+    fs.write(ino, last_offset + 4096, b"x").await.unwrap();
+    let mut read_back = vec![0u8; 4096];
+    fs.read(ino, last_offset, &mut read_back).await.unwrap();
+
+    fs.stop_delayed().await.unwrap();
+    drop((fs, root));
+    filesystem.close().await.expect("closing after check");
+
+    assert_eq!(
+        after.blocks, 0,
+        "linked O_TMPFILE kept {} orphaned blocks past EOF after remount + graveyard flush",
+        after.blocks
+    );
+    assert_eq!(
+        read_back,
+        vec![0u8; 4096],
+        "extending linked O_TMPFILE past EOF resurrected truncated 0xAA bytes from orphaned extent"
+    );
+}
+
+#[fuchsia_async::run_singlethreaded(test)]
+#[ignore = "board 15130: Fxfs::close(self) drops Fxfs without stopping delayed-unlink workers holding raw *const Self"]
+async fn close_must_stop_delayed_unlink_workers_before_dropping_fxfs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    struct TrackingPlatform {
+        live: Arc<AtomicUsize>,
+        tasks: Arc<Mutex<Vec<fasync::Task<()>>>>,
+    }
+
+    impl Platform for TrackingPlatform {
+        const KEEPS_DIRECTORY_TIMES: bool = false;
+        type Durable = ();
+        fn durable(&self) {}
+
+        fn spawn_urgent(&self, future: impl Future<Output = ()> + Send + 'static) {
+            let live = self.live.clone();
+            live.fetch_add(1, Ordering::SeqCst);
+            let task = fasync::Task::spawn(async move {
+                struct Guard(Arc<AtomicUsize>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                let _guard = Guard(live);
+                future.await;
+            });
+            self.tasks.lock().unwrap().push(task);
+        }
+    }
+
+    let device = DeviceHolder::new(FakeDevice::new(16384, 4096));
+    let filesystem = FxFilesystem::new_empty(device).await.expect("formatting");
+    let root_vol = root_volume((*filesystem).clone()).await.expect("the root volume");
+    let volume = root_vol.new_volume("test", NewChildStoreOptions::default()).await.unwrap();
+    let root = volume.root_directory_object_id();
+
+    let live = Arc::new(AtomicUsize::new(0));
+    let tasks = Arc::new(Mutex::new(Vec::new()));
+    let platform = TrackingPlatform { live: live.clone(), tasks: tasks.clone() };
+    let fs = Box::new(Fxfs::new((*filesystem).clone(), volume, false, platform));
+
+    // Trigger delayed-unlink worker spawning via the safe public API.
+    let file = fs.create(root, b"victim", FILE, 0, 0, 0, &[]).await.unwrap()[0].ino;
+    fs.unlink_later(root, b"victim", file).await.unwrap();
+    let start = Instant::now();
+    while fs.delayed.queue.lock().unwrap().ops.len() != 0 {
+        assert!(start.elapsed() < GOES_WITHIN, "delayed unlink did not drain");
+        fasync::Timer::new(Instant::now() + Duration::from_millis(1)).await;
+    }
+    assert!(live.load(Ordering::SeqCst) > 0, "expected delayed-unlink workers to be spawned");
+
+    // Safe public API: close(self) moves and drops Fxfs. Because the queue is empty, drain_all()
+    // returns without waking the parked workers, so we can immediately cancel their Task handles
+    // before any poll touches the dangling *const Fxfs pointer.
+    let returned = (*fs).close().await;
+    let still_live = returned.live.load(Ordering::SeqCst);
+    // Cancel tasks immediately before yielding so the test fails cleanly without UB/SIGSEGV.
+    returned.tasks.lock().unwrap().clear();
+    drop((returned, root_vol));
+    filesystem.close().await.expect("closing");
+
+    assert_eq!(
+        still_live, 0,
+        "Fxfs::close(self) dropped Fxfs while {still_live} delayed-unlink worker tasks were \
+         still alive holding dangling *const Fxfs pointers (missing stop_delayed())"
+    );
+}

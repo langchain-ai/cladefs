@@ -2621,6 +2621,48 @@ mod placement {
         });
     }
 
+    #[test]
+    #[ignore = "board 15135: CachedExtent::place cancellation leaks placements[part] and permanently pins slab homes"]
+    fn cancelled_place_future_must_not_leak_placements_or_pin_homes() {
+        use std::task::{Context, Poll};
+
+        let (_, cached) = two_parts();
+        let pages = cached.pages();
+        // Hold part 1 in `Filling` so `place(0..pages)` allocates `homes[0]` and then suspends
+        // awaiting `home_of(1)`.
+        {
+            let mut table = cached.parts.with(Mutex::lock);
+            table.slots[1] = PartSlot::Filling;
+        }
+
+        let mut fut = Box::pin(cached.place(0..pages));
+        let waker = futures::task::noop_waker_ref();
+        let mut cx = Context::from_waker(waker);
+        assert!(
+            matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+            "expected place() to suspend while part 1 is Filling"
+        );
+        // Cancel the future while suspended.
+        drop(fut);
+
+        let (placements, home0) = {
+            let mut table = cached.parts.with(Mutex::lock);
+            table.slots[1] = PartSlot::Absent;
+            (table.placements.clone(), table.homes[0].as_ref().map(PartSlab::location))
+        };
+        cached.changed.notify(usize::MAX);
+
+        assert_eq!(
+            placements,
+            vec![0, 0],
+            "cancelling CachedExtent::place leaked placements refcounts: {placements:?}"
+        );
+        assert!(
+            home0.is_none(),
+            "cancelling CachedExtent::place permanently pinned part 0's slab home: {home0:?}"
+        );
+    }
+
     /// A part placed while present is placed where it is; a revoked extent places nothing, and
     /// gives up the homes it had.
     #[test]

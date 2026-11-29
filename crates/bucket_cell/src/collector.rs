@@ -5093,4 +5093,117 @@ mod tests {
             );
         });
     }
+
+    #[cfg(feature = "full")]
+    #[test]
+    #[ignore = "board 15134: Collector::collect_cell (and gc_wasm::collect_cell) deletes live foreign-bucket mirrored copy while leaving Kind::Mirror marker behind"]
+    fn collect_cell_must_not_delete_live_foreign_bucket_mirrored_copy() {
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::object_bucket::ObjectBucket;
+        use crate::routed::{Resolve, RoutedBucket};
+        use object_store::memory::InMemory;
+        use storage_device::ExtentId;
+
+        struct MapResolver(BTreeMap<u16, Arc<ObjectBucket>>);
+        impl Resolve<ObjectBucket> for MapResolver {
+            fn open<'a>(
+                &'a self,
+                _: &'a ObjectBucket,
+                number: u16,
+            ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
+                let found = self.0.get(&number).cloned().ok_or(Error::NoBucket(number));
+                Box::pin(std::future::ready(found))
+            }
+        }
+
+        block_on(async {
+            let bucket_a = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let bucket_b = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let details_a = crate::identity::Details {
+                url: Some("memory:///bucket-a".into()),
+                ..Default::default()
+            };
+            let details_b = crate::identity::Details {
+                url: Some("memory:///bucket-b".into()),
+                ..Default::default()
+            };
+            let id_a = crate::identity::format(&*bucket_a, &details_a).await.unwrap();
+            let (id_b, registry) =
+                crate::identity::add(&*bucket_a, &details_a, &*bucket_b, details_b).await.unwrap();
+            crate::identity::spread(&registry, &*bucket_b).await.unwrap();
+
+            let members =
+                BTreeMap::from([(id_a.number, bucket_a.clone()), (id_b.number, bucket_b.clone())]);
+            let resolver = Arc::new(MapResolver(members));
+            let routed_a = Arc::new(RoutedBucket::new(bucket_a.clone(), resolver.clone()));
+            let routed_b = Arc::new(RoutedBucket::new(bucket_b.clone(), resolver));
+
+            // Create live parent cell in bucket A and cut version 1.
+            let parent = CellId { tenant: 0, id: (u64::from(id_a.number) << 48) | 1 };
+            lifecycle::create(&*routed_a, parent, 1).await.unwrap();
+            let writer = Writer::open(routed_a.clone(), parent, 1, 0).await.unwrap();
+            let mut chain = writer.chain();
+            let ext = ExtentId::new(parent.id, 1);
+            let seg = SegmentBuilder::from(Commit {
+                tag: chain.tag(1),
+                extents: vec![(ext, b"mirrored-version-data".to_vec())],
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: 1, keep_last: None }, &mut chain)
+            .frame(writer.keys().encrypting());
+            let at = writer.add_segment(seg).unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            writer.checkpoint().await.unwrap();
+
+            // Mirror (parent, at) into bucket B.
+            let mirrored = crate::mirror::mirror(&*routed_b, &*bucket_b, id_b.number, parent, at)
+                .await
+                .unwrap();
+            assert!(matches!(mirrored, crate::mirror::Mirrored::Done { .. }));
+
+            let before = bucket::list(&*bucket_b, &parent.prefix()).await.unwrap();
+            let data_before: Vec<String> = before
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        layout::kind(&m.key),
+                        Kind::Segment { .. } | Kind::Checkpoint { .. } | Kind::Extent { .. }
+                    )
+                })
+                .map(|m| m.key.clone())
+                .collect();
+            assert!(
+                !data_before.is_empty(),
+                "expected mirrored segments/checkpoints under parent prefix in bucket B"
+            );
+
+            // Call Collector::collect_cell directly on bucket B (exactly as gc_wasm::collect_cell
+            // and workers/cladefs-gc POST /cell/:tenant/:cell do, without foreign-bucket guard).
+            let report = Collector::new().collect_cell(&*bucket_b, parent, 99).await;
+
+            let after = bucket::list(&*bucket_b, &parent.prefix()).await.unwrap();
+            let mirror_still_present =
+                after.iter().any(|m| matches!(layout::kind(&m.key), Kind::Mirror { .. }));
+            let data_after: Vec<String> = after
+                .iter()
+                .filter(|m| {
+                    matches!(
+                        layout::kind(&m.key),
+                        Kind::Segment { .. } | Kind::Checkpoint { .. } | Kind::Extent { .. }
+                    )
+                })
+                .map(|m| m.key.clone())
+                .collect();
+
+            assert!(
+                data_after == data_before,
+                "collect_cell deleted live mirrored data objects in bucket B \
+                 (report={report:?}, mirror_marker_left_behind={mirror_still_present}, \
+                  before={data_before:?}, after={data_after:?})"
+            );
+        });
+    }
 }

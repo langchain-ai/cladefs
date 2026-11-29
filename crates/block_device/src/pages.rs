@@ -1694,4 +1694,43 @@ mod tests {
         assert!(model.pages.nodes_held() <= cap);
         model.check();
     }
+
+    #[test]
+    #[ignore = "board 15128: Pages::discard clears self.dirty before fallible tree.visit, resurrecting overwritten committed data"]
+    fn discard_failure_must_not_resurrect_overwritten_committed_data() {
+        use std::sync::atomic::AtomicBool;
+
+        let mut model = Model::new(4);
+        let old = vec![0xAAu8; BLOCK];
+        let new = vec![0xBBu8; BLOCK];
+        model.write(0, &old);
+        model.commit();
+
+        // Reopen with an empty tree-node cache so `tree.visit` must read from `device`.
+        let mut pages = Pages::open(BLOCK, &model.pages.root()).unwrap();
+        // Full-chunk overwrite sets `self.dirty[0] = new` without loading any tree node.
+        block_on(pages.write(&model.device, 0, &new)).unwrap();
+
+        let fail_reads = Arc::new(AtomicBool::new(true));
+        let failing = fail_reads.clone();
+        model.device.set_op_callback(move |op| {
+            if matches!(op, Op::Read) && failing.load(Ordering::Relaxed) {
+                return Err(anyhow::anyhow!("injected transient read failure"));
+            }
+            Ok(())
+        });
+
+        let err = block_on(pages.discard(&model.device, 0..1));
+        assert!(err.is_err(), "expected discard to fail on injected read error");
+        fail_reads.store(false, Ordering::Relaxed);
+
+        let mut got = vec![0u8; BLOCK];
+        block_on(pages.read(&model.device, 0, &mut got)).unwrap();
+        assert_ne!(
+            got, old,
+            "failed Pages::discard silently resurrected overwritten committed data (0xAA) \
+             because self.dirty was cleared before fallible tree.visit"
+        );
+        assert_eq!(got, new, "failed Pages::discard must leave uncommitted write (0xBB) intact");
+    }
 }

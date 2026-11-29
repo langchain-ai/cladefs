@@ -1970,4 +1970,58 @@ mod tests {
         let expected: Vec<u64> = (0..(threads * batches * 3) as u64).collect();
         assert!(received == expected, "IDs out of order: {received:?}");
     }
+
+    #[test]
+    #[ignore = "board 15133: AsyncReceiver::receive rejects valid max-payload inline WRITE + WRITE_ROOT (> MAX_PAYLOAD + 72)"]
+    fn async_receiver_accepts_max_payload_inline_write_with_root() {
+        use std::io::Write as _;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (mut client, server) = UnixStream::pair().unwrap();
+
+        let root = vec![0x5Au8; 256];
+        let (mut header, root_bytes) = crate::codec::Request::write_inline_header(
+            cladefs_core::ExtentId { cell: 1, sequence: 1 },
+            0,
+            MAX_PAYLOAD,
+            cladefs_core::WriteBarriers {
+                before: false,
+                after: Some(cladefs_core::Commit::Local),
+                root: Some(&root),
+            },
+        );
+        header.id = 42;
+        header.len = MAX_PAYLOAD + root_bytes.len() as u64;
+        assert!(
+            header.len <= crate::codec::most_payload(&header),
+            "header.len ({}) must be within codec::most_payload ({})",
+            header.len,
+            crate::codec::most_payload(&header)
+        );
+
+        let sender = std::thread::spawn(move || {
+            let _ = client.write_all(header.as_bytes());
+            let chunk = vec![0xABu8; 1 << 20];
+            for _ in 0..(MAX_PAYLOAD / (1 << 20)) {
+                if client.write_all(&chunk).is_err() {
+                    return;
+                }
+            }
+            let _ = client.write_all(&root);
+        });
+
+        let received = runtime.block_on(async {
+            let mut receiver = AsyncReceiver::new(server).unwrap();
+            receiver.receive(|_| async { Ok(()) }).await
+        });
+        let _ = sender.join();
+
+        let err = received.err();
+        assert!(
+            err.is_none(),
+            "AsyncReceiver::receive rejected a valid max-payload inline WRITE + WRITE_ROOT \
+             ({} bytes <= codec::most_payload): {err:?}",
+            header.len
+        );
+    }
 }
