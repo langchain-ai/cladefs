@@ -51,6 +51,10 @@ mod test_fxfs_guest_memory_backend;
 use test_fxfs_guest_memory_backend::TestFxfsGuestMemoryBackend;
 mod test_fxfs_guest_memory_cell;
 use test_fxfs_guest_memory_cell::TestFxfsGuestMemoryCell;
+mod test_fxfs_guest_pmem_window;
+use test_fxfs_guest_pmem_window::TestFxfsGuestPmemWindow;
+mod test_fxfs_guest_pmem_window_snapshot;
+use test_fxfs_guest_pmem_window_snapshot::TestFxfsGuestPmemWindowSnapshot;
 mod test_fxfs_guest_park_resume;
 use test_fxfs_guest_park_resume::TestFxfsGuestParkResume;
 mod test_fxfs_guest_live_migration;
@@ -596,6 +600,16 @@ pub fn test_cases() -> Vec<TestCase> {
             "fxfs-guest-memory-backend",
             &[Tag::Kernel, Tag::Nightly],
             Box::new(TestFxfsGuestMemoryBackend),
+        ),
+        TestCase::new(
+            "fxfs-guest-pmem-window",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestFxfsGuestPmemWindow),
+        ),
+        TestCase::new(
+            "fxfs-guest-pmem-window-snapshot",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestFxfsGuestPmemWindowSnapshot),
         ),
         TestCase::new(
             "fxfs-guest-memory-cell-snapshot-and-dirty",

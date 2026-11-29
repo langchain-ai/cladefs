@@ -651,6 +651,7 @@ async fn serve_memory(
     let limits = crate::memory_backend::Limits {
         connect: connect_deadline.unwrap_or(defaults.connect),
         persist: persist_deadline.unwrap_or(defaults.persist),
+        ..defaults
     };
     // It serves until the VM process goes, and says how that went.
     let listening = crate::memory_backend::Listening { listener, socket };

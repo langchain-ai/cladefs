@@ -22,8 +22,10 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// cladefs: version 2 dropped the followers' `F_READ_ONLY`, `ADVANCE`, `LET_GO`, `PIN`, `UNPIN`
 /// and the configuration's `committed` (board 8237). Version 3 added [`VIRTIO_EXTENT_F_STREAM`]
 /// and the configuration's `stream_port` (board 14663); version 4 its `stream_token`, which a
-/// stream's first bytes are (hotbed review 210).
-pub const VIRTIO_EXTENT_VERSION: u32 = 4;
+/// stream's first bytes are (hotbed review 210); version 5 [`VIRTIO_EXTENT_F_PMEM_WINDOW`] and the
+/// configuration's `window_start` and `window_len` (boards 14666, 14804), and
+/// [`VIRTIO_EXTENT_F_STREAM_WINDOW`].
+pub const VIRTIO_EXTENT_VERSION: u32 = 5;
 
 /// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
 pub const STREAM_TOKEN_LEN: usize = 16;
@@ -72,6 +74,23 @@ pub const VIRTIO_EXTENT_F_STATS: u32 = 11;
 /// stream transport ([`StreamRequest`], [`StreamReply`]), which the extent daemon serves itself,
 /// rather than on the device's queues, which its VMM serves (board 14663).
 pub const VIRTIO_EXTENT_F_STREAM: u32 = 12;
+/// cladefs: the device's DAX window is a virtio-pmem device's memory, not its shared memory region
+/// 0: the `window_len` bytes of guest physical memory at `window_start` (the configuration's),
+/// whose memory the extent daemon serves through its VMM's memory backend, and the guest's `MAP`,
+/// `UNMAP` and `PRIVATE` go over the stream with its data requests (boards 14666, 14804). Offered
+/// with [`VIRTIO_EXTENT_F_STREAM`], and never with [`VIRTIO_EXTENT_F_DAX`], whose window it is
+/// otherwise as.
+pub const VIRTIO_EXTENT_F_PMEM_WINDOW: u32 = 13;
+/// cladefs: with [`VIRTIO_EXTENT_F_DAX`] and [`VIRTIO_EXTENT_F_STREAM`], the guest's `MAP`, `UNMAP`
+/// and `PRIVATE` go over the stream with its data requests, as a pmem window's do: the extent
+/// daemon, whose window the device's is, changes it itself, and the VMM's second stage follows,
+/// as it follows a change its queues asked. `PRIVATE` is a hint there: a page is made private as
+/// the guest first writes it; `MAP_PREFAULT`'s pages the daemon faults in ahead, into the VMM's
+/// stage, which maps them for the guest. Offered by a device with a window of its own and a
+/// stream whose VMM's stage maps the pages the daemon's faults do: libmachine's (Hypervisor.
+/// framework's, the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would
+/// go round (hotbed review 225).
+pub const VIRTIO_EXTENT_F_STREAM_WINDOW: u32 = 14;
 
 pub const VIRTIO_EXTENT_T_READ: u32 = 1;
 pub const VIRTIO_EXTENT_T_WRITE: u32 = 2;
@@ -514,6 +533,11 @@ pub struct ConfigSpace {
     /// configuration space, so that no process of the guest's, connecting to `stream_port`, is
     /// served (hotbed review 210). Each device made, booted or restored, has one of its own.
     pub stream_token: [u8; STREAM_TOKEN_LEN],
+    /// cladefs: where the DAX window is in guest physical memory, and its bytes, a virtio-pmem
+    /// device's, whose configuration's `start` is `window_start` (`VIRTIO_EXTENT_F_PMEM_WINDOW`,
+    /// board 14666), or 0.
+    pub window_start: u64,
+    pub window_len: u64,
 }
 
 impl ConfigSpace {
@@ -588,7 +612,7 @@ mod tests {
     fn the_configuration_says_its_version_first() {
         assert_eq!(std::mem::offset_of!(ConfigSpace, version), 0);
         assert_eq!(std::mem::offset_of!(ConfigSpace, tag), 4);
-        assert_eq!(std::mem::size_of::<ConfigSpace>(), 136);
+        assert_eq!(std::mem::size_of::<ConfigSpace>(), 152);
     }
 
     /// The wire structures' sizes, as the driver's header has them.

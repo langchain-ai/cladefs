@@ -240,6 +240,11 @@ struct cladefs_dax {
 	 * how many chunks' ranges took room off a chunk's alignment, which no PMD maps (TASK-149.33).
 	 */
 	atomic_long_t window_full, regions_full, reclaims, region_count, unaligned;
+	/*
+	 * cladefs: how often a MAP found the host's mappings of a pmem window spent (-ENOMEM), each
+	 * then reclaiming for room (boards 14703, 14853).
+	 */
+	atomic_long_t maps_spent;
 	/* cladefs: the window's MAPs, and the bytes they mapped, by why (`enum cladefs_dax_why`). */
 	atomic64_t maps[CLADEFS_DAX_WHYS], map_bytes[CLADEFS_DAX_WHYS];
 	/* cladefs: the window's bytes kept from use as their UNMAP failed (TASK-44.22). */

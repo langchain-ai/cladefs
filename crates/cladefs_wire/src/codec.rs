@@ -85,8 +85,14 @@ pub enum Request<'a> {
     Stats { ask: u64, guest: Option<&'a str> },
     /// cladefs: [`GUEST_STREAM`]: the guest's doc-4 requests come to `listener`, each stream
     /// beginning with `token`, its uploaded commits answered once ordered if `ordered_only`
-    /// ([`GUEST_STREAM_UNSAFE`], board 14663).
-    GuestStream { ordered_only: bool, token: [u8; STREAM_TOKEN_LEN], listener: Area<'a> },
+    /// ([`GUEST_STREAM_UNSAFE`], board 14663); cladefs: its window the VM's pmem device `window`,
+    /// if it has one so, of [`GUEST_STREAM_WINDOW_MAX`] bytes at most (board 14804).
+    GuestStream {
+        ordered_only: bool,
+        token: [u8; STREAM_TOKEN_LEN],
+        window: Option<&'a str>,
+        listener: Area<'a>,
+    },
 }
 
 /// How an [`OPEN`] opens its cell.
@@ -439,11 +445,12 @@ impl<'a> Request<'a> {
                 &StatsBody { ask: *ask },
             )
             .carrying(guest.unwrap_or_default().as_bytes()),
-            Request::GuestStream { ordered_only, token, listener } => Encoded {
+            Request::GuestStream { ordered_only, token, window, listener } => Encoded {
                 fd: Some(listener.0),
                 ..Encoded::empty(GUEST_STREAM, flag(*ordered_only, GUEST_STREAM_UNSAFE))
             }
-            .carrying(&token[..]),
+            .carrying(&token[..])
+            .followed_by(window.unwrap_or_default().as_bytes()),
         }
     }
 
@@ -680,10 +687,16 @@ impl<'a> Request<'a> {
             }
             GUEST_STREAM => {
                 header.decode_empty()?;
-                let token =
-                    <[u8; STREAM_TOKEN_LEN]>::try_from(payload).map_err(|_| Errno::EINVAL)?;
+                let (token, window) =
+                    payload.split_first_chunk::<STREAM_TOKEN_LEN>().ok_or(Errno::EINVAL)?;
+                if window.len() > GUEST_STREAM_WINDOW_MAX {
+                    return Err(Errno::EINVAL);
+                }
+                let window = std::str::from_utf8(window).map_err(|_| Errno::EINVAL)?;
+                let window = Some(window).filter(|window| !window.is_empty());
                 let listener = Area(fd.ok_or(Errno::EINVAL)?);
-                Request::GuestStream { ordered_only: has(GUEST_STREAM_UNSAFE), token, listener }
+                let ordered_only = has(GUEST_STREAM_UNSAFE);
+                Request::GuestStream { ordered_only, token: *token, window, listener }
             }
             _ => return Err(Errno::EINVAL),
         })
@@ -740,8 +753,9 @@ pub fn most_payload(header: &Header) -> u64 {
         FREE | MAP => MAX_PAYLOAD,
         STAGE_COUNTS => size_of::<PrivateCountsBody>() as u64,
         STATS if has(STATS_GUEST) => cladefs_core::protocol::MAX_STATS as u64,
-        // cladefs: its streams' token (hotbed review 210).
-        GUEST_STREAM => STREAM_TOKEN_LEN as u64,
+        // cladefs: its streams' token (hotbed review 210), and its window's pmem device's ID
+        // (board 14804).
+        GUEST_STREAM => (STREAM_TOKEN_LEN + GUEST_STREAM_WINDOW_MAX) as u64,
         _ => 0,
     };
     match has(REQUEST) && known_flags(header.kind).is_ok() {
@@ -1624,6 +1638,13 @@ mod tests {
             Request::GuestStream {
                 ordered_only: one,
                 token: [a as u8; STREAM_TOKEN_LEN],
+                window: None,
+                listener: Area(area),
+            },
+            Request::GuestStream {
+                ordered_only: one,
+                token: [b as u8; STREAM_TOKEN_LEN],
+                window: Some("extents"),
                 listener: Area(area),
             },
         ]
@@ -1780,6 +1801,33 @@ mod tests {
         header.fds = u32::from(fd.is_some());
         let fds = fd.map(|fd| fd.try_clone_to_owned().unwrap()).into_iter().collect();
         Message { header, payload, fds }
+    }
+
+    /// cladefs board 14804: a `GUEST_STREAM` names its window's pmem device in UTF-8, of
+    /// [`GUEST_STREAM_WINDOW_MAX`] bytes at most, or none, its payload its token alone; nothing
+    /// shorter than a token is one.
+    #[test]
+    fn guest_streams_name_their_windows() {
+        let area = area();
+        let longest = "w".repeat(GUEST_STREAM_WINDOW_MAX);
+        let stream = |window| Request::GuestStream {
+            ordered_only: false,
+            token: [3; STREAM_TOKEN_LEN],
+            window,
+            listener: Area(area.as_fd()),
+        };
+        let message = sent(&stream(Some(&longest)), 1);
+        assert!(message.header.len <= most_payload(&message.header));
+        assert_eq!(Request::decode(&message), Ok(stream(Some(&longest))));
+        let too_long = "w".repeat(GUEST_STREAM_WINDOW_MAX + 1);
+        assert_eq!(Request::decode(&sent(&stream(Some(&too_long)), 1)).err(), Some(Errno::EINVAL));
+        let mut not_utf8 = sent(&stream(Some("extents")), 1);
+        *not_utf8.payload.last_mut().unwrap() = 0xff;
+        assert_eq!(Request::decode(&not_utf8).err(), Some(Errno::EINVAL));
+        let mut short = sent(&stream(None), 1);
+        short.payload.pop();
+        short.header.len -= 1;
+        assert_eq!(Request::decode(&short).err(), Some(Errno::EINVAL));
     }
 
     /// cladefs TASK-260: every request decodes as it is whether or not it says its guest request,
@@ -2329,10 +2377,22 @@ mod tests {
                 Request::GuestStream {
                     ordered_only: true,
                     token: [7; STREAM_TOKEN_LEN],
+                    window: None,
                     listener: Area(area.as_fd()),
                 },
                 Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_UNSAFE),
                 vec![7; STREAM_TOKEN_LEN],
+            ),
+            // cladefs board 14804: its window's pmem device's ID after the token.
+            (
+                Request::GuestStream {
+                    ordered_only: false,
+                    token: [7; STREAM_TOKEN_LEN],
+                    window: Some("extents"),
+                    listener: Area(area.as_fd()),
+                },
+                Header::new(GUEST_STREAM, 0),
+                [&[7; STREAM_TOKEN_LEN][..], b"extents"].concat(),
             ),
         ];
         for (request, header, payload) in cases {
@@ -2653,7 +2713,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (27, 0x0e553ca7d7c15a8c);
+        const WIRE: (u64, u64) = (28, 0xe02e5e68602fe3aa);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

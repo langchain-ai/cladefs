@@ -3,7 +3,7 @@ id: doc-4
 title: Virtio extent-store device specification
 type: specification
 created_date: '2026-10-13 22:18'
-updated_date: '2026-11-28 18:00'
+updated_date: '2026-11-29 12:00'
 ---
 # The virtio extent-store device
 
@@ -18,6 +18,12 @@ read-only, and copies on write: a page the guest writes is the VM's own, a priva
 address. Writable mappings of open extents (`DAX_WRITE`, `MAP_WRITE`), the host's bound on their
 memory (`ENOMEM`) and its asks that guests seal (`SEAL`, `seal_asked`, `SEALED`) went with them
 (dead-ends/writable-dax.md).
+
+*Revised 2026-11-29 (boards 14666, 14804):* the window may be a stock virtio-pmem device's memory,
+which the extent daemon serves through its VMM's memory backend (`F_PMEM_WINDOW`), its `MAP`,
+`UNMAP` and `PRIVATE` going over the stream with the data requests, so that the window needs nothing
+of the VMM's own. Such a `MAP` may fail with `ENOMEM`, as the host's mappings are bounded; and
+`PRIVATE` and `MAP_PREFAULT` are hints its host may ignore.
 
 ## Purpose
 
@@ -86,8 +92,8 @@ Settled in a design review on 2026-10-13:
 ### Version
 
 The configuration's first field, `version`, is the device's protocol version, `VIRTIO_EXTENT_VERSION`,
-4 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
-4 since its `stream_token`, hotbed review 210). A change to any request, flag, feature,
+5 (TASK-141.3; 2 since live followers went, board 8237; 3 since the stream transport, board 14663;
+4 since its `stream_token`, hotbed review 210; 5 since pmem windows, boards 14666 and 14804). A change to any request, flag, feature,
 configuration field or what it means makes a new one: cladefs migrates nothing (AGENTS.md), so a
 driver and a device of different versions refuse each other rather than serve with what both happen
 to know. The driver reads `version` first, as it
@@ -104,15 +110,17 @@ its probe on seeing so after `DRIVER_OK`.
 
 | Bit | Name | Meaning |
 |---:|---|---|
-| 0 | `VIRTIO_EXTENT_F_DAX` | Shared memory region 0 is a DAX window, which maps sealed extents and zeros, read-only, and copies on write (Shared memory): `MAP`, `UNMAP` and `PRIVATE` work, `MAP` takes `MAP_ZEROS`, and the configuration holds `private_max`. |
+| 0 | `VIRTIO_EXTENT_F_DAX` | Shared memory region 0 is a DAX window, which maps sealed extents and zeros, read-only, and copies on write (The window): `MAP`, `UNMAP` and `PRIVATE` work, `MAP` takes `MAP_ZEROS`, and the configuration holds `private_max`. |
 | 2 | `VIRTIO_EXTENT_F_WRITE_COMMIT` | `WRITE` takes `WRITE_COMMIT`: a commit follows the write. |
 | 3 | `VIRTIO_EXTENT_F_RESIZE` | The configuration holds `capacity` and `asked`, which change while the device runs (Resizing); the guest answers a shrink with `RESIZED`. |
 | 4 | `VIRTIO_EXTENT_F_FREEZE` | `FREEZE` works (Snapshots). |
 | 6 | `VIRTIO_EXTENT_F_FREE_MANY` | `FREE` takes `FREE_MANY`: its data names more extents to free (TASK-41). |
-| 7 | `VIRTIO_EXTENT_F_MAP_MANY` | `MAP` takes `MAP_MANY`: its data holds more maps (TASK-91.4). Needs `DAX`. |
-| 8 | `VIRTIO_EXTENT_F_MAP_PREFAULT` | `MAP`, and each of its further maps, takes `MAP_PREFAULT`: the guest accesses the pages next (TASK-112.1). Needs `DAX`. |
+| 7 | `VIRTIO_EXTENT_F_MAP_MANY` | `MAP` takes `MAP_MANY`: its data holds more maps (TASK-91.4). Needs `DAX` or `PMEM_WINDOW`. |
+| 8 | `VIRTIO_EXTENT_F_MAP_PREFAULT` | `MAP`, and each of its further maps, takes `MAP_PREFAULT`: the guest accesses the pages next (TASK-112.1). Needs `DAX` or `PMEM_WINDOW`. |
 | 11 | `VIRTIO_EXTENT_F_STATS` | The configuration holds `stats_asked`, which changes while the device runs: the host asks for the guest's stats, which it answers with `STATS` (Stats, TASK-111.4). |
 | 12 | `VIRTIO_EXTENT_F_STREAM` | The guest sends its data requests, `READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT` and `INFO`, over a vsock stream to the host's port `stream_port`, not on the queues (Stream transport, board 14663). |
+| 13 | `VIRTIO_EXTENT_F_PMEM_WINDOW` | The DAX window is a virtio-pmem device's memory, the `window_len` bytes at `window_start`, not shared memory region 0, and is otherwise as `DAX`'s; its `MAP`, `UNMAP` and `PRIVATE` go over the stream (The window, boards 14666 and 14804). Offered with `STREAM`, never with `DAX`. |
+| 14 | `VIRTIO_EXTENT_F_STREAM_WINDOW` | With `DAX` and `STREAM`: the shared memory window's `MAP`, `UNMAP` and `PRIVATE` go over the stream too; the daemon changes the window itself and the VMM's second stage follows, as for a change the queues asked. `PRIVATE` is a hint there: a page becomes private as the guest first writes it; `MAP_PREFAULT`'s pages the daemon faults in ahead, into the VMM's stage, and a `MAP` or `UNMAP` is answered once the VMM has made what took access away. Offered where the VMM's stage maps what the daemon's faults do: libmachine's (the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would go round (hotbed review 225). |
 | 29 | `VIRTIO_RING_F_EVENT_IDX` | The ring's notification suppression: the device offers it, so that a guest's requests queued while it takes them, and its completions while the driver takes them, cost no exit each. |
 | 32 | `VIRTIO_F_VERSION_1` | Required. |
 
@@ -136,18 +144,23 @@ struct virtio_extent_config {
 	le64 max_extent;          /* the most bytes one extent holds: at least 64 MiB */
 	le64 capacity;            /* F_RESIZE: the cell's capacity, as INFO's */
 	le64 asked;               /* F_RESIZE: the shrink the guest is asked to take, or 0 */
-	le64 private_max;         /* F_DAX: the most private pages the window holds at once, in
-	                             pages of map_alignment */
+	le64 private_max;         /* F_DAX or F_PMEM_WINDOW: the most private pages the window
+	                             holds at once, in pages of map_alignment */
 	le64 stats_asked;         /* F_STATS: the host's latest ask for the guest's stats, or 0 */
 	le32 stream_port;         /* F_STREAM: the host's vsock port the data requests go to */
 	le32 reserved;
 	u8 stream_token[16];      /* F_STREAM: what each of the stream's connections begins with */
+	le64 window_start;        /* F_PMEM_WINDOW: where the window is in guest physical memory */
+	le64 window_len;          /* F_PMEM_WINDOW: its bytes */
 };
 ```
 
 The configuration never changes while the device runs, but for `capacity` and `asked`, with
 `F_RESIZE`, and `stats_asked`, with `F_STATS`. The host sets
-`private_max` as it opens the device, and reserves that much memory for the VM then, so that a write never waits for memory.
+`private_max` as it opens the device, and, with `F_DAX`, reserves that much memory for the VM then,
+so that a write never waits for memory. A pmem window's private pages are the VM process's memory,
+which the host reserves nothing for: the guest keeps under `private_max`, and the VM's own limits
+bound it.
 
 ### Resizing
 
@@ -192,8 +205,10 @@ The driver may have as many requests in flight as the queues hold.
 
 *Added 2026-11-28 (board 14663).* With `VIRTIO_EXTENT_F_STREAM`, the guest sends its data requests,
 `READ`, `WRITE`, `FREE`, `COMMIT`, `ROOT` and `INFO`, over a vsock stream it connects to the host
-(CID 2) at `stream_port`, and nothing else on it: the window's requests and those of the device's
-state (`MAP`, `UNMAP`, `PRIVATE`, `RESIZED`, `FREEZE`, `STATS`) stay on the queues. cladefs's extent
+(CID 2) at `stream_port`; with `F_PMEM_WINDOW`, its window's, `MAP`, `UNMAP` and `PRIVATE`, too
+(board 14804), and with `F_STREAM_WINDOW` a shared memory window's. Those of the device's state
+(`RESIZED`, `FREEZE`, `STATS`), and a shared memory window's without `F_STREAM_WINDOW`, stay on
+the queues. cladefs's extent
 daemon serves the stream itself, the VMM's stock vsock device copying it between guest memory and
 the daemon, so the data requests need nothing of the VMM's own. A request is a chain's bytes in
 order, framed, after the connection's first 16 bytes, the configuration's `stream_token`:
@@ -231,8 +246,9 @@ again each time it connects.
 A stream whose connection is lost, as a vsock device resets every connection when its VM is
 restored from a snapshot, connects again (tried for a second, as a vsock device that reset refuses
 connections until its guest heard of the reset), and the driver sends every request in flight
-again, each whole. Every data request may be sent twice: a `COMMIT`, `FREE`, `READ`, `ROOT` or
-`INFO` again changes nothing more; a `WRITE` again writes the same bytes to an extent still open, as
+again, each whole. Every request on the stream may be sent twice: a `COMMIT`, `FREE`, `READ`,
+`ROOT`, `INFO`, `MAP`, `UNMAP` or `PRIVATE` again changes nothing more, as the guest never has two
+window requests over the same pages in flight; a `WRITE` again writes the same bytes to an extent still open, as
 the guest sends a barrier only once the writes it orders completed. A `WRITE` whose first send
 sealed its extent (`WRITE_COMMIT`), or that another's `WRITE_BARRIER` sent again sealed, would fail
 `EPERM` sent again: on a stream, a `WRITE` of the bytes a sealed extent of the guest's own branch
@@ -245,10 +261,23 @@ listener's path is each VM's own: its restore gives it (cladefs's Firecracker: t
 `cladefs_overrides`, `stream`), and a guest that sent its requests so, restored without one,
 refuses its device, whose features lack `F_STREAM`.
 
-### Shared memory
+### The window
 
 With `VIRTIO_EXTENT_F_DAX`, shared memory region 0 is the DAX window: guest-physical memory whose
 contents `MAP` sets. The transport gives its size, as virtio-fs's does.
+
+*Added 2026-11-29 (boards 14666, 14804).* With `VIRTIO_EXTENT_F_PMEM_WINDOW`, the window is a stock
+virtio-pmem device's memory (device ID 27): the `window_len` bytes of guest physical memory at
+`window_start`, where the pmem device's configuration's `start` says its memory is. The guest can't
+tell the device from any other pmem device by itself, so the VMM lists each window's start on the
+kernel's command line, `virtio_extent.windows=START,...`, and cladefs's driver claims the pmem
+devices it names, before `virtio_pmem` would, which then binds the rest. The driver sends the pmem
+device no flushes. cladefs's Firecracker pairs them by ID: an extent device whose VM has a pmem
+device of its ID that its memory backend serves (`size_mib`, no `path_on_host`) has that device's
+memory as its window, and needs a stream. The extent daemon maps the window, as the guest's `MAP`
+and `UNMAP` over the stream ask, through the VM's memory backend: each extent's pages a file's,
+mapped private, which a write copies in the host's fault, with no exit to the VMM. Its maps are of
+whole host pages: `map_alignment` is the host's page size.
 
 Every window page is one of three: a sealed extent's page, which every window that maps it shares;
 zeros; or a **private page**, the VM's own, which no extent names. A write to either of the first
@@ -260,7 +289,7 @@ under the bound, and writes back what it stored: its dirty pages' bytes, read fr
 `WRITE`s to new extents, then a commit; once a commit seals those, it rebinds the pages to them,
 which frees the private pages. A commit changes nothing in any window.
 
-The host's VMM takes KVM's faults on the window through userfaultfd, so the host's kernel must be
+With `F_DAX`, the host's VMM takes KVM's faults on the window through userfaultfd, so the host's kernel must be
 Linux 6.1 or later (TASK-50.4): `/dev/userfaultfd` (6.1), which a jailed VMM opens in its jail
 rather than the host enabling `vm.unprivileged_userfaultfd`; write protection of shared memory
 (`UFFD_FEATURE_WP_HUGETLBFS_SHMEM`, 5.19); and `MADV_POPULATE_WRITE` (5.14).
@@ -369,10 +398,12 @@ multiples of `map_alignment`, and the range lies within the window.
 - Loads see the extent's contents. What of the mapping lies past the extent reads as zeros, as
   blocks within it never written do.
 - The mapping is read-only to the extent: a write to one of its pages makes the page private
-  (Shared memory), and the extent never changes.
+  (The window), and the extent never changes.
 - With `MAP_ZEROS` (bit 3), the range maps zeros, `id` and `offset` ignored: holes, and pages past
   a file's end, which a write then makes private pages of zeros, with nothing to copy.
 - A `MAP` replaces whatever the window held there, freeing its private pages.
+- A pmem window's `MAP` fails with `ENOMEM` when the host's mappings for the VM are spent: the
+  guest reclaims window ranges, as for a full window, and maps again.
 
 With `MAP_MANY` (bit 1, `F_MAP_MANY`), the data holds more maps, each a
 `struct virtio_extent_map_entry { struct virtio_extent_map map; le32 flags; le32 reserved; }`: the
@@ -385,7 +416,8 @@ each request a round trip, which nested virtualization makes dear.
 With `MAP_PREFAULT` (bit 2, `F_MAP_PREFAULT`), the guest accesses the pages it maps next, as a read
 does: the device prefaults them, mapping them for the guest ahead of its accesses, those its host holds in memory, rather
 than the hypervisor one first access at a time, which nested virtualization makes dear
-(TASK-112.1). The flag changes nothing the guest sees but the time its first accesses take.
+(TASK-112.1). The flag changes nothing the guest sees but the time its first accesses take. A pmem
+window's host may ignore it.
 
 `UNMAP` makes `len` bytes of the window at `window_offset` inaccessible, freeing its private
 pages.
@@ -394,7 +426,9 @@ pages.
 none, and prefaults them, as `MAP_PREFAULT` does: a guest about to
 write many pages that aren't private yet, as a `write(2)` of them, makes them so in one round trip,
 rather than a fault of the host's each. Pages already private stay as they are. It fails with
-`ENOMEM` past `private_max`, and with `EINVAL` where nothing is mapped.
+`ENOMEM` past `private_max`, and with `EINVAL` where nothing is mapped. A pmem window's is a hint,
+which its host may ignore, succeeding: a write there copies a page in the host's own fault, with no
+exit to the VMM.
 
 Every VM on a host that maps the same extent maps the same host pages, which is safe because
 extents never change once sealed.
@@ -473,7 +507,8 @@ its own count and the floor there may be 2^40 numbers.
 | `ENOENT` (2) | A `READ` or `MAP` of an extent that does not exist, or was freed. |
 | `EIO` (5) | The cell failed to read or write. |
 | `EINVAL` (22) | An unknown type or flag, a misaligned or out-of-range offset, length or window offset, or a feature's flag the device does not offer. |
-| `ENOMEM` (12) | A `PRIVATE` past `private_max`. |
+| `ENOMEM` (12) | A `PRIVATE` past `private_max`; a pmem window's `MAP` past the host's mappings for the VM. |
+| `ENOSYS` (38) | A pmem window's `MAP`, `UNMAP` or `PRIVATE` where the VM's memory backend serves no window of the device's. |
 | `ENOSPC` (28) | The cell cannot hold more for this branch. |
 | `EROFS` (30) | The store stopped taking writes for this branch: another host took its head (milestone 4), or the host is shutting it down. Reads still work. |
 
@@ -564,6 +599,16 @@ had in its memory, so the snapshot is taken when nothing is open:
 - **Thawing,** the guest sends `FREEZE` without the flag, and takes its `branch` from `INFO`, which
   it mints extents of from then on: its journal continues in new extents of it before anything
   else commits.
+
+A device whose window is a pmem device's memory (`VIRTIO_EXTENT_F_PMEM_WINDOW`) is snapshotted as
+any is, its guest frozen, but its window's mappings and private pages are the VMM's memory
+backend's, not the device's (cladefs board 14696). The backend's persist writes the window's
+private pages into the VM's memory cell, and records what each range of the window maps (an
+extent of the device's cell, zeros, or those pages) there too. A restore maps the window from that
+record: zeros and its pages as the VM's memory is listed, its extents, of the restored device's
+cell, a fork of the snapshot's, as the device's stream starts, before the guest runs. Such a device
+hands no cell over (a migration snapshot, a release): the backend holds its extents' parts placed
+in the window (hotbed review 219).
 
 A guest that never freezes never sees a snapshot taken.
 

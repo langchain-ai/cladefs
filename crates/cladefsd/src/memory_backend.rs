@@ -34,10 +34,11 @@ mod handler;
 mod pagemap;
 mod peer;
 mod protocol;
+mod record;
 mod uffd;
 mod window;
 
-pub use handler::{Limits, Listening, serve};
+pub use handler::{Budget, Limits, Listening, serve};
 pub use window::{Window, WindowEntry, Windows};
 
 #[cfg(test)]

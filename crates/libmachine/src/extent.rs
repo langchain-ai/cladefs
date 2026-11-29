@@ -209,6 +209,11 @@ pub struct ExtentStore {
     pub dax_private_max_bytes: Option<u64>,
     /// What the device does with the guest's syncs.
     pub cache: ExtentCache,
+    /// The vsock port (of the host, CID 2) over which the guest's driver sends its requests of the
+    /// cell, and its DAX window's, to the extent daemon, which serves them itself (doc-4's stream,
+    /// `F_STREAM` and `F_STREAM_WINDOW`): unique in its machine. None: they go on the device's
+    /// queues, which this process serves.
+    pub stream_port: Option<u32>,
 }
 
 impl ExtentStore {
@@ -224,6 +229,7 @@ impl ExtentStore {
             dax_window_size: None,
             dax_private_max_bytes: None,
             cache: ExtentCache::Writeback,
+            stream_port: None,
         }
     }
 }

@@ -194,6 +194,8 @@ pub struct Machine {
     disks: Vec<crate::Disk>,
     /// How many extent store devices it has.
     extent_stores: usize,
+    /// Its extent store devices' streams, passed their guest's connections while it lives.
+    extent_streams: Option<ExtentStreams>,
     /// Whether its vCPUs have EL2 (nested virtualization), which no snapshot holds yet.
     nested: bool,
 }
@@ -435,16 +437,91 @@ fn snapshot_mode(options: &SnapshotOptions<'_>) -> virtio_extent::SnapshotMode {
     }
 }
 
+/// The streams of a machine's extent store devices (doc-4's stream transport,
+/// [`ExtentStore::stream_port`](crate::ExtentStore::stream_port)): each a Unix socket in a
+/// directory of the machine's own, `<dir>/extent_<port>`, at which the device's extent daemon
+/// listens, and to which the guest's vsock connections to that port are passed, as Firecracker
+/// passes them to `<uds_path>_<port>` (`vsock_unix`). Gone with the machine: its sockets removed,
+/// its passing threads stopped.
+struct ExtentStreams {
+    dir: tempfile::TempDir,
+    ports: Vec<u32>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ExtentStreams {
+    /// The streams of `config`'s extent store devices that name a port: none if none does;
+    /// refused if two name one port.
+    fn of(config: &MachineConfig) -> Result<Option<Self>> {
+        let ports: Vec<u32> = config.extent_stores.iter().filter_map(|s| s.stream_port).collect();
+        if ports.is_empty() {
+            return Ok(None);
+        }
+        if let Some(port) =
+            (1..ports.len()).find_map(|i| ports[..i].contains(&ports[i]).then_some(ports[i]))
+        {
+            return Err(Error::InvalidConfig(format!(
+                "two extent store devices' streams are on vsock port {port}"
+            )));
+        }
+        let dir =
+            tempfile::Builder::new().prefix("libmachine-extent-").tempdir().map_err(|err| {
+                Error::InvalidConfig(format!("a directory for extent streams: {err}"))
+            })?;
+        let stopped = Arc::default();
+        Ok(Some(Self { dir, ports, stopped }))
+    }
+
+    /// Where the guest's connections to `port` are passed: `<base>_<port>`.
+    fn base(&self) -> std::path::PathBuf {
+        self.dir.path().join("extent")
+    }
+
+    /// The stream of the device on `port`, its daemon listening at `<base>_<port>`.
+    fn config(&self, port: u32) -> virtio_extent::StreamConfig {
+        let listener = format!("{}_{port}", self.base().display());
+        virtio_extent::StreamConfig { port, listener }
+    }
+
+    /// Passes the guest's connections to each stream's port, through `vsock`, the machine's, to
+    /// its daemon's socket, on a thread a port, until the streams go, or the machine stops.
+    fn start(&self, vsock: &crate::Vsock) -> Result<()> {
+        for &port in &self.ports {
+            let listener = vsock
+                .listen(port)
+                .map_err(|err| Error::InvalidConfig(format!("vsock port {port}: {err}")))?;
+            let (base, stopped) = (self.base(), self.stopped.clone());
+            std::thread::Builder::new()
+                .name(format!("extent-stream-{port}"))
+                .spawn(move || {
+                    crate::vsock_unix::pass_guest_connections(&listener, &base, &stopped)
+                })
+                .map_err(|err| {
+                    Error::InvalidConfig(format!("a thread for vsock port {port}: {err}"))
+                })?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ExtentStreams {
+    fn drop(&mut self) {
+        self.stopped.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The extent store devices of `config`'s ([`MachineConfig::extent_stores`]), with a request
 /// queue per vCPU, their DAX windows' BARs from `bars`, stopping the machine through `stop` as one
 /// can't go on: the windows' pages are mapped by libmachine (board 13069). Restored from a
-/// snapshot, each made from what it `saved` of itself, in order.
+/// snapshot, each made from what it `saved` of itself, in order. Each naming a port has its stream
+/// in `streams`.
 fn extent_devices(
     config: &MachineConfig,
     vm: &backend::Vm,
     bars: &mut crate::devices::pci::BarAllocator,
     stop: &Arc<StopShared>,
     saved: &[virtio_extent::persist::State],
+    streams: Option<&ExtentStreams>,
 ) -> Result<Vec<Box<dyn crate::devices::virtio::VirtioDevice>>> {
     use crate::devices::virtio::extent::{ExtentDevice, ExtentVm, Failing};
 
@@ -466,6 +543,7 @@ fn extent_devices(
                 None,
                 Failing::new(stop),
                 saved.get(i),
+                store.stream_port.zip(streams).map(|(port, streams)| streams.config(port)),
             )?;
             Ok(Box::new(device) as Box<dyn crate::devices::virtio::VirtioDevice>)
         })
@@ -549,6 +627,7 @@ impl Machine {
             network: None,
             disks: Vec::new(),
             extent_stores: 0,
+            extent_streams: None,
             nested: false,
         }
     }
@@ -624,7 +703,9 @@ impl Machine {
         // The extent store devices first, so that their DAX windows' BARs come before any
         // transport's.
         let mut bars = crate::devices::pci::BarAllocator::new();
-        let mut devices = extent_devices(&config, &vm, &mut bars, &stop, &[])?;
+        let extent_streams = ExtentStreams::of(&config)?;
+        let mut devices =
+            extent_devices(&config, &vm, &mut bars, &stop, &[], extent_streams.as_ref())?;
         devices.extend(disk_devices(&config)?);
         devices.extend(pmem_devices(&config, &vm)?);
         let balloon = balloon_device(&config, &vm, &mut devices)?;
@@ -643,9 +724,13 @@ impl Machine {
         machine.live.pci = Some(pci);
         machine.balloon = balloon;
         machine.network = network;
+        if let Some(streams) = &extent_streams {
+            streams.start(&vsock)?;
+        }
         machine.vsock = Some(vsock);
         machine.disks = config.disks;
         machine.extent_stores = config.extent_stores.len();
+        machine.extent_streams = extent_streams;
         machine.nested = config.nested_virtualization;
         Ok(machine)
     }
@@ -857,7 +942,15 @@ impl Machine {
         if !config.pmems.is_empty() {
             return Err(Error::Snapshot("a machine with pmem devices is never snapshotted".into()));
         }
-        let mut devices = extent_devices(&config, &vm, &mut bars, &stop, snapshot.extent_states())?;
+        let extent_streams = ExtentStreams::of(&config)?;
+        let mut devices = extent_devices(
+            &config,
+            &vm,
+            &mut bars,
+            &stop,
+            snapshot.extent_states(),
+            extent_streams.as_ref(),
+        )?;
         devices.extend(disk_devices(&config)?);
         let balloon = balloon_device(&config, &vm, &mut devices)?;
         let (vsock_device, vsock) = VsockDevice::new(GUEST_CID)?;
@@ -899,10 +992,14 @@ impl Machine {
 
         let mut machine =
             Self::from_live(live, Platform::Board, config.mem_size, stop, exits, output);
+        if let Some(streams) = &extent_streams {
+            streams.start(&vsock)?;
+        }
         machine.vsock = Some(vsock);
         machine.balloon = balloon;
         machine.disks = config.disks;
         machine.extent_stores = config.extent_stores.len();
+        machine.extent_streams = extent_streams;
         Ok(machine)
     }
 

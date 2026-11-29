@@ -18,15 +18,35 @@ use crate::notices::{ConfigInterrupt, Notices};
 use crate::persist::{ConfigState, MappingState, Snapshot, SnapshotError, SnapshotMode, State};
 use crate::protocol::{
     Bounds, ConfigSpace, DAX_WINDOW_SHM_ID, MAX_EXTENT, MAX_ROOT, MAX_TAG_LEN, MAX_TRANSFER,
-    QUEUE_SIZE, STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_VERSION,
+    QUEUE_SIZE, STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
+    VIRTIO_EXTENT_F_PMEM_WINDOW, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_F_STREAM_WINDOW,
+    VIRTIO_EXTENT_VERSION,
 };
 use crate::requests::Requests;
-use crate::window::{DaxWindowError, PrefaultGuestMemory, WindowMemory, WindowVm};
+use crate::window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowMemory, WindowVm};
 use crate::workers::{RequestQueue, WorkerQueue, Workers};
 
 /// What the VMM does as a device's extent daemon goes: stops the VM, the guest's disk gone,
 /// rather than going on with every request failing (TASK-50.2). Firecracker exits, saying why.
 pub type OnLost = Arc<dyn Fn() + Send + Sync>;
+
+/// `Ok` if a device `config` describes may have `window`, a pmem device's its VMM placed (board
+/// 14666): its guest's window requests go over its stream, so it has one; it has no window of its
+/// own; and its private pages are the window's at most.
+fn check_pmem_window(config: &Config, window: PmemWindow) -> Result<(), Error> {
+    if config.stream.is_none() {
+        return Err(Error::PmemWindowWithoutStream(config.id.clone()));
+    }
+    if config.dax_window_size.is_some() {
+        return Err(Error::TwoWindows(config.id.clone()));
+    }
+    match config.dax_private_max_bytes {
+        Some(most) if most > window.len => {
+            Err(Error::PmemWindowPrivateMax(config.id.clone(), most, window.len))
+        }
+        _ => Ok(()),
+    }
+}
 
 /// Errors making or reopening a device.
 #[derive(Debug, thiserror::Error)]
@@ -56,6 +76,21 @@ pub enum Error {
     StreamListener(String, String, std::io::Error),
     #[error("Extent device {0}: the extent daemon serving its guest's stream: {1}")]
     Stream(String, cladefs::Errno),
+    #[error(
+        "Extent device {0}: its DAX window is its VM's pmem device {0}, whose requests go over a \
+         stream, which it has none of"
+    )]
+    PmemWindowWithoutStream(String),
+    #[error(
+        "Extent device {0}: its DAX window is its VM's pmem device {0}, and it has a window of its \
+         own configured too (dax_window_size)"
+    )]
+    TwoWindows(String),
+    #[error(
+        "Extent device {0}: its private pages' bytes, {1:#x}, are more than its DAX window's, \
+         the VM's pmem device {0}'s {2:#x}"
+    )]
+    PmemWindowPrivateMax(String, u64, u64),
 }
 
 /// cladefs: has the extent daemon serve the guest's data requests over vsock, if `config` sends
@@ -63,10 +98,12 @@ pub enum Error {
 /// device connects them, a restored or reopened device's bound again, its guest connecting again.
 /// Its streams begin with the token returned, a new one each time, which only the guest's kernel
 /// reads, the configuration's (`stream_token`, hotbed review 210): so that no process of the
-/// guest's, connecting to the port, is served.
+/// guest's, connecting to the port, is served. cladefs board 14804: with `pmem_window`, its
+/// window's requests come on the stream too, the daemon mapping its VM's pmem device of its ID.
 fn start_stream(
     config: &Config,
     cell: &CellClient,
+    pmem_window: Option<PmemWindow>,
 ) -> Result<Option<[u8; STREAM_TOKEN_LEN]>, Error> {
     let Some(stream) = &config.stream else { return Ok(None) };
     let listener = bind_listener(&stream.listener)
@@ -74,12 +111,14 @@ fn start_stream(
     let token = random_token()
         .map_err(|err| Error::StreamListener(config.id.clone(), stream.listener.clone(), err))?;
     let ordered_only = config.cache_type.ordered_only();
-    cell.guest_stream(ordered_only, token, std::os::fd::AsFd::as_fd(&listener))
+    let window = pmem_window.map(|_| config.id.as_str());
+    cell.guest_stream(ordered_only, token, window, std::os::fd::AsFd::as_fd(&listener))
         .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
     Ok(Some(token))
 }
 
-/// A token of the kernel's randomness.
+/// A token of the kernel's randomness (`getrandom`).
+#[cfg(target_os = "linux")]
 fn random_token() -> std::io::Result<[u8; STREAM_TOKEN_LEN]> {
     let mut token = [0u8; STREAM_TOKEN_LEN];
     let mut got = 0;
@@ -95,6 +134,18 @@ fn random_token() -> std::io::Result<[u8; STREAM_TOKEN_LEN]> {
             return Err(err);
         }
         got += filled as usize;
+    }
+    Ok(token)
+}
+
+/// A token of the kernel's randomness (`getentropy`): macOS has no `getrandom`, libmachine's
+/// devices' (board 14951).
+#[cfg(not(target_os = "linux"))]
+fn random_token() -> std::io::Result<[u8; STREAM_TOKEN_LEN]> {
+    let mut token = [0u8; STREAM_TOKEN_LEN];
+    // SAFETY: Fills `token`'s bytes, fewer than getentropy's most (256).
+    if unsafe { libc::getentropy(token.as_mut_ptr().cast(), token.len()) } != 0 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(token)
 }
@@ -142,6 +193,11 @@ pub enum ReleaseError {
     NotQuiescent(String),
     #[error("Extent device {0}: cannot list its DAX window's mappings before release: {1}")]
     Mappings(String, cladefs::Errno),
+    #[error(
+        "Extent device {0}: its DAX window is a pmem device's memory, of a memory backend's VM, \
+         whose cells aren't handed over"
+    )]
+    PmemWindow(String),
 }
 
 /// Errors activating a device.
@@ -183,6 +239,12 @@ pub struct Device {
     /// Callback to stop the VM if the extent daemon goes; kept for `reopen_cell`.
     on_lost: OnLost,
     window: Option<WindowMemory>,
+    /// cladefs: its window, if the VMM placed it as a pmem device's, which the daemon serves
+    /// (board 14666): it has no `window` of its own then.
+    pmem_window: Option<PmemWindow>,
+    /// Whether its window's requests go over its stream, as its VMM has them
+    /// ([`WindowVm::window_requests_on_stream`]).
+    window_on_stream: bool,
     /// Whether the cell's window is created, which it is on the first activation.
     window_created: bool,
     /// Maps the window's pages for the guest as the cell maps them.
@@ -293,6 +355,11 @@ impl Device {
         vm: Arc<dyn WindowVm>,
         on_lost: OnLost,
     ) -> Result<Self, Error> {
+        let pmem_window = vm.pmem_window();
+        let window_on_stream = vm.window_requests_on_stream();
+        if let Some(window) = pmem_window {
+            check_pmem_window(&config, window)?;
+        }
         let mut config_space = ConfigSpace::new_zeroed();
         config_space.version = VIRTIO_EXTENT_VERSION.to_le();
         config_space.num_request_queues = u32::from(queues).to_le();
@@ -301,6 +368,15 @@ impl Device {
         // with larger pages (such as 16 KiB arm64), where the daemon composes unaligned host pages
         // and the second stage tracks sub-page private state, so 4 KiB guests enable DAX cleanly.
         config_space.map_alignment = cladefs::OpenCell::BLOCK_SIZE.to_le();
+        // cladefs board 14666: a pmem window's maps are the memory backend's, of whole host pages.
+        if let Some(window) = pmem_window {
+            let page = u32::try_from(cladefs::pages::page_size()).expect("pages are small");
+            config_space.map_alignment = page.to_le();
+            config_space.window_start = window.start.to_le();
+            config_space.window_len = window.len.to_le();
+            config_space.private_max =
+                private_max(window.len, config.dax_private_max_bytes).to_le();
+        }
         config_space.max_transfer = MAX_TRANSFER.to_le();
         config_space.max_segments = (u32::from(QUEUE_SIZE) - 2).to_le();
         config_space.max_root = MAX_ROOT.to_le();
@@ -368,7 +444,7 @@ impl Device {
         }
         config_space.cell = cell.cell().to_le();
         // cladefs board 14663: the guest's data requests go over vsock to the daemon.
-        if let Some(token) = start_stream(&config, &cell)? {
+        if let Some(token) = start_stream(&config, &cell, pmem_window)? {
             config_space.stream_token = token;
         }
         if let Some(stream) = &config.stream {
@@ -405,6 +481,8 @@ impl Device {
             cell_id,
             on_lost,
             window,
+            pmem_window,
+            window_on_stream,
             window_created: false,
             prefault: None,
             config_space,
@@ -429,8 +507,24 @@ impl Device {
     /// The device's own features ([`Config::features`]): the VMM offers its transport's beside
     /// them, and refuses a driver that takes fewer than every one
     /// ([`check_acked`](crate::protocol::check_acked)).
+    ///
+    /// A device with a window of its own and a stream offers its window's requests on the stream
+    /// (`F_STREAM_WINDOW`) if its VMM takes them so ([`WindowVm::window_requests_on_stream`]),
+    /// which the extent daemon serves on the window it keeps, the VMM's second stage following.
     pub fn features(&self) -> u64 {
-        self.config.features()
+        let pmem_window = match self.pmem_window {
+            None => 0,
+            Some(_) => {
+                (1 << VIRTIO_EXTENT_F_PMEM_WINDOW)
+                    | (1 << VIRTIO_EXTENT_F_MAP_MANY)
+                    | (1 << VIRTIO_EXTENT_F_MAP_PREFAULT)
+            }
+        };
+        let stream_window = match (&self.config.stream, self.config.dax_window_size) {
+            (Some(_), Some(_)) if self.window_on_stream => 1 << VIRTIO_EXTENT_F_STREAM_WINDOW,
+            _ => 0,
+        };
+        self.config.features() | pmem_window | stream_window
     }
 
     /// The DAX window, as the transport describes it to the driver, if the device has one.
@@ -579,10 +673,23 @@ impl Device {
         if self.cell.is_none() {
             return Err(SnapshotError::Released(id));
         }
+        // A pmem window's mappings and private pages are the memory backend's, not the cell's:
+        // its persist keeps them, and its restore maps them again (board 14696), as the
+        // checks below can't see them. A migration hands the cell over, whose extents' parts the
+        // backend holds placed in the window (`release_cell`).
+        if self.pmem_window.is_some() && mode == SnapshotMode::Migration {
+            return Err(SnapshotError::PmemWindow(id));
+        }
         if mode == SnapshotMode::Versioned && !self.notices.frozen() {
             return Err(SnapshotError::NotFrozen(id));
         }
         quiesce();
+        if self.pmem_window.is_some() {
+            let target = (self.cell().snapshot_cell())
+                .map_err(|errno| SnapshotError::Version(id.clone(), errno))?;
+            self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
+            return Ok(());
+        }
         let private = self.cell().private_pages();
         if private > 0 {
             return Err(SnapshotError::Private(id, private));
@@ -626,10 +733,17 @@ impl Device {
     /// cladefs: closes the device's cell connection on a paused VM so `HandOverCell` can acquire
     /// the cell alone, keeping the VM process and its DAX window memory reservation intact so
     /// [`Device::reopen_cell`] can take the cell back if migration aborts. Idempotent if already
-    /// released. Refuses if private DAX pages or uncommitted open extents exist.
+    /// released. Refuses if private DAX pages or uncommitted open extents exist, or if its window is
+    /// a pmem device's memory.
     pub fn release_cell(&mut self, quiesce: impl FnOnce()) -> Result<(), ReleaseError> {
         if self.cell.is_none() {
             return Ok(());
+        }
+        // cladefs hotbed review 219: the memory backend holds the cell's extents' parts placed in
+        // a pmem window, which a cell handed over would leave held; no VM of a memory backend's
+        // hands its cells over.
+        if self.pmem_window.is_some() {
+            return Err(ReleaseError::PmemWindow(self.config.id.clone()));
         }
         quiesce();
         let id = self.config.id.clone();
@@ -690,7 +804,7 @@ impl Device {
         // cladefs board 14663: its guest's stream ended with the released cell's connection; its
         // guest connects again, to a listener bound again, with the new token, which its driver
         // reads as it connects.
-        if let Some(token) = start_stream(&self.config, &cell)? {
+        if let Some(token) = start_stream(&self.config, &cell, self.pmem_window)? {
             self.config_space.stream_token = token;
         }
         self.cell = Some(Arc::new(cell));

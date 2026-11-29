@@ -676,6 +676,7 @@ fn extent_store(state: &virtio_extent::persist::State) -> ExtentStore {
             virtio_extent::CacheType::Writeback => ExtentCache::Writeback,
             virtio_extent::CacheType::Unsafe => ExtentCache::Unsafe,
         },
+        stream_port: config.stream.as_ref().map(|stream| stream.port),
     }
 }
 

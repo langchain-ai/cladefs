@@ -218,6 +218,7 @@ _ONE_RUN_TESTS = [
     "smoke",
     "base_extents_sliced",
     "hole_mapped_then_written",
+    "map_spent_reclaims",
     "pmd_over_stale_index",
     "range_map_failed_part_way",
     "read_mappings_stay",

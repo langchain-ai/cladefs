@@ -48,10 +48,21 @@ impl WindowEntry {
 pub(super) struct Request {
     /// The extent device's ID, which its window's pmem device has too.
     pub device: String,
-    /// The cell the device serves, whose extents the entries name.
+    /// The cell the device serves, whose extents the change names.
     pub cell: Arc<OpenCell>,
-    pub entries: Vec<WindowEntry>,
+    pub change: Change,
     pub answer: tokio::sync::oneshot::Sender<Result<(), Errno>>,
+}
+
+/// What a request changes.
+pub(super) enum Change {
+    /// Maps its entries, in order ([`Window::map`]).
+    Map(Vec<WindowEntry>),
+    /// Maps the extents a restored window's record names ([`Window::restore`]).
+    Restore,
+    /// Installs the pages its window maps at `at`, `len` bytes, ahead of the guest's touches
+    /// ([`Window::prefault`]).
+    Prefault { at: u64, len: u64 },
 }
 
 /// A VM's windows, as its extent devices' streams change them: its memory backend, reached.
@@ -84,14 +95,42 @@ impl Window {
     /// time, in the order they are asked, so that a guest's overlapping requests land in its own
     /// order. `ENOENT` if the VM has no window of `device`'s, `EINVAL` for an entry of no whole
     /// pages or past it, `EIO` if its memory backend is gone or fails it.
+    /// `ENOMEM` if the VM's windows would map more than their budget (board 14703).
     pub async fn map(
         &self,
         device: &str,
         cell: Arc<OpenCell>,
         entries: Vec<WindowEntry>,
     ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Map(entries)).await
+    }
+
+    /// Maps what the window of extent device `device`, restored, maps of the extents of `cell`,
+    /// the cell the device serves, the restored VM's (a fork of the one its record's extents are
+    /// of): what the persist it was restored from recorded (board 14696). What its stream asks as
+    /// it starts, before the guest runs. Nothing if the window maps none, or wasn't restored.
+    pub async fn restore(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Restore).await
+    }
+
+    /// Has the pages extent device `device`'s window maps from `at`, `len` bytes, installed ahead
+    /// of the guest's touches, which then fault on nothing: its `MAP_PREFAULT`. Asked, not waited
+    /// for, as a hint is.
+    pub fn prefault(&self, device: &str, cell: Arc<OpenCell>, at: u64, len: u64) {
+        let (answer, _) = tokio::sync::oneshot::channel();
+        let change = Change::Prefault { at, len };
+        let request = Request { device: device.to_owned(), cell, change, answer };
+        // Its memory backend gone, none is installed, as none is needed.
+        if self.requests.send(request).is_ok() {
+            self.bell.ring();
+        }
+    }
+
+    /// Asks its memory backend for `change` of extent device `device`'s window, and waits for its
+    /// answer.
+    async fn ask(&self, device: &str, cell: Arc<OpenCell>, change: Change) -> Result<(), Errno> {
         let (answer, answered) = tokio::sync::oneshot::channel();
-        let request = Request { device: device.to_owned(), cell, entries, answer };
+        let request = Request { device: device.to_owned(), cell, change, answer };
         self.requests.send(request).map_err(|_| Errno::EIO)?;
         self.bell.ring();
         answered.await.unwrap_or(Err(Errno::EIO))

@@ -17,7 +17,8 @@ use std::time::Instant;
 use cladefs::{CellClient, Errno, OpenCell};
 use virtio_extent::protocol::*;
 use virtio_extent::{
-    BoxError, Buffers, CacheType, Config, ConfigInterrupt, Device, Guest, Notices, WindowVm, handle,
+    BoxError, Buffers, CacheType, Config, ConfigInterrupt, Device, Error, Guest, Notices,
+    PmemWindow, StreamConfig, WindowVm, handle,
 };
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
@@ -526,9 +527,15 @@ impl ConfigInterrupt for Counted {
 struct FakeVm {
     calls: Mutex<Vec<String>>,
     host: AtomicUsize,
+    /// The window its pmem device of the device's ID is, if any (board 14666).
+    pmem_window: Option<PmemWindow>,
 }
 
 impl WindowVm for FakeVm {
+    fn pmem_window(&self) -> Option<PmemWindow> {
+        self.pmem_window
+    }
+
     fn reserve(&self, len: u64, at: Option<u64>) -> Result<u64, BoxError> {
         let start = at.unwrap_or(1 << 40);
         self.calls.lock().unwrap().push(format!("reserve {start:#x} {len:#x}"));
@@ -562,6 +569,54 @@ fn config(dir: &TestDir, path: &str) -> Config {
         cache_type: CacheType::Writeback,
         stream: None,
     }
+}
+
+/// cladefs board 14666: a device whose window is its VM's pmem device's sends that window's requests
+/// over its stream, so it has one, and has no window of its own; its private pages are the
+/// window's at most. Each refused before its cell is opened.
+#[test]
+fn pmem_windows_need_a_stream_and_are_not_migrated() {
+    let dir = daemon();
+    let lost: virtio_extent::OnLost = Arc::new(|| panic!("the daemon went"));
+    let window = PmemWindow { start: 1 << 40, len: 64 << 20 };
+    let vm: Arc<dyn WindowVm> = Arc::new(FakeVm { pmem_window: Some(window), ..FakeVm::default() });
+    let refused = |config| Device::new(config, 1, vm.clone(), lost.clone()).unwrap_err();
+    assert!(matches!(
+        refused(config(&dir, "no-stream")),
+        Error::PmemWindowWithoutStream(id) if id == "extents"
+    ));
+    let stream =
+        StreamConfig { port: 5000, listener: dir.0.join("vsock_5000").display().to_string() };
+    let streamed = |path| Config { stream: Some(stream.clone()), ..config(&dir, path) };
+    let two = Config { dax_window_size: Some(64 << 20), ..streamed("two") };
+    assert!(matches!(refused(two), Error::TwoWindows(id) if id == "extents"));
+    let most = window.len + cladefs::pages::page_size();
+    let private = Config { dax_private_max_bytes: Some(most), ..streamed("private") };
+    assert!(matches!(
+        refused(private),
+        Error::PmemWindowPrivateMax(id, bytes, len) if id == "extents" && bytes == most && len == window.len
+    ));
+    // None of them opened its cell, nor bound its stream's listener.
+    for path in ["no-stream", "two", "private", "vsock_5000"] {
+        assert!(!dir.0.join(path).exists(), "{path}");
+    }
+    // One made takes no migration snapshot, nor releases its cell: the memory backend holds its
+    // cell's extents placed in its window (hotbed review 219). A versioned snapshot is taken as
+    // any is, its guest frozen, the backend keeping its window (board 14696).
+    let mut device = Device::new(streamed("windowed"), 1, vm.clone(), lost.clone()).unwrap();
+    assert!(matches!(
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration, || panic!("quiesced")),
+        Err(virtio_extent::persist::SnapshotError::PmemWindow(id)) if id == "extents"
+    ));
+    assert!(matches!(
+        device.take_snapshot_with(virtio_extent::SnapshotMode::Versioned, || panic!("quiesced")),
+        Err(virtio_extent::persist::SnapshotError::NotFrozen(id)) if id == "extents"
+    ));
+    assert!(matches!(
+        device.release_cell(|| panic!("quiesced")),
+        Err(virtio_extent::ReleaseError::PmemWindow(id)) if id == "extents"
+    ));
+    assert!(!device.is_cell_released());
 }
 
 /// Serves a request with `device`'s requests, as a VMM's worker does, on the threads receiving the

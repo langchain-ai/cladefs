@@ -534,6 +534,11 @@ pub enum SnapshotError {
          (freeze the guest's filesystem, which rebinds them)"
     )]
     Private(String, u64),
+    #[error(
+        "Extent device {0}: its DAX window is a pmem device's memory, of a memory backend's VM, \
+         whose cells aren't migrated"
+    )]
+    PmemWindow(String),
 }
 
 #[cfg(test)]

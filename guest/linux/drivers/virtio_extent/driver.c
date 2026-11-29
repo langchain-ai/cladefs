@@ -10,7 +10,9 @@
  * the queue is full. The DAX window, if the device has one, is memremapped, so that the guest's
  * Fxfs reads extents mapped into it in place: as pages of a dax_device, with FS_DAX, as
  * virtio_fs_setup_dax makes its cache window, which files map (fs/cladefs/dax.c). cladefs: without
- * FS_DAX, the driver takes no window: nothing would map it.
+ * FS_DAX, the driver takes no window: nothing would map it. cladefs: a window is the device's shared
+ * memory region (F_DAX), or a virtio-pmem device's memory (F_PMEM_WINDOW, board 14666), which
+ * pmem.c claims, and whose MAP, UNMAP and PRIVATE go on the stream.
  */
 
 #include <linux/completion.h>
@@ -40,6 +42,7 @@
 #include <linux/xarray.h>
 #include <net/sock.h>
 
+#include "pmem.h"
 #include "selftest.h"
 
 /* A request queue (cladefs TASK-26.18.5). */
@@ -542,7 +545,11 @@ static bool vext_has(const struct vext_request *req, u32 flag)
 #define VEXT_STREAM_CONNECT_TRIES 50
 #define VEXT_STREAM_CONNECT_WAIT_MS 20
 
-/* cladefs: whether `req` goes on the stream (F_STREAM): a data request, of a device with one. */
+/*
+ * cladefs: whether `req` goes on the stream (F_STREAM): a data request, of a device with one; and a
+ * window's, of a pmem window's (F_PMEM_WINDOW, board 14804), which the daemon maps itself, or of a
+ * window of the device's own whose requests the stream takes (F_STREAM_WINDOW).
+ */
 static bool vext_on_stream(struct virtio_extent *vext, const struct vext_request *req)
 {
 	if (!virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STREAM))
@@ -555,6 +562,11 @@ static bool vext_on_stream(struct virtio_extent *vext, const struct vext_request
 	case VIRTIO_EXTENT_T_ROOT:
 	case VIRTIO_EXTENT_T_INFO:
 		return true;
+	case VIRTIO_EXTENT_T_MAP:
+	case VIRTIO_EXTENT_T_UNMAP:
+	case VIRTIO_EXTENT_T_PRIVATE:
+		return virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_PMEM_WINDOW) ||
+		       virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_STREAM_WINDOW);
 	default:
 		return false;
 	}
@@ -1954,7 +1966,8 @@ static int vext_read_config(struct virtio_extent *vext)
 	virtio_cread_le(vdev, struct virtio_extent_config, max_extent, &config->max_extent);
 	/* cladefs: set as the device opens, and never changed (doc-13). */
 	config->private_max = 0;
-	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX))
+	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX) ||
+	    virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW))
 		virtio_cread_le(vdev, struct virtio_extent_config, private_max, &config->private_max);
 	/* cladefs: board 14663. */
 	config->stream_port = 0;
@@ -2139,21 +2152,45 @@ static int vext_map_window_dax(struct device *dev, struct vext_window *window,
 	return devm_add_action_or_reset(dev, vext_put_dax, dax);
 }
 
-/* Maps the DAX window, if the device has one. */
+/*
+ * cladefs: where the window is, a pmem device's (F_PMEM_WINDOW, board 14666): the configuration's
+ * window_start and window_len, the pmem device's memory, which pmem.c claimed, its place on the
+ * kernel's command line, so that no nvdimm region holds it.
+ */
+static int vext_pmem_window(struct virtio_device *vdev, struct virtio_shm_region *region)
+{
+	virtio_cread_le(vdev, struct virtio_extent_config, window_start, &region->addr);
+	virtio_cread_le(vdev, struct virtio_extent_config, window_len, &region->len);
+	if (!region->len || !IS_ALIGNED(region->addr | region->len, PAGE_SIZE)) {
+		dev_err(&vdev->dev, "the pmem window at %#llx, of %#llx bytes, is not of whole pages\n",
+			region->addr, region->len);
+		return -ENODEV;
+	}
+	return 0;
+}
+
+/* Maps the DAX window, if the device has one: its shared memory region, or a pmem device's. */
 static int vext_map_window(struct virtio_extent *vext)
 {
 	struct virtio_device *vdev = vext->vdev;
 	struct virtio_shm_region region;
+	int err;
 
-	if (!virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX))
+	if (virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW)) {
+		err = vext_pmem_window(vdev, &region);
+		if (err)
+			return err;
+	} else if (!virtio_has_feature(vdev, VIRTIO_EXTENT_F_DAX)) {
 		return 0;
-	if (!virtio_get_shm_region(vdev, &region, 0)) {
+	} else if (!virtio_get_shm_region(vdev, &region, 0)) {
 		dev_err(&vdev->dev, "the device offers DAX but has no shared memory region\n");
 		return -ENODEV;
 	}
 	if (!devm_request_mem_region(&vdev->dev, region.addr, region.len,
 				     dev_name(&vdev->dev))) {
-		dev_err(&vdev->dev, "the DAX window's memory is in use\n");
+		dev_err(&vdev->dev, "the DAX window's memory is in use%s\n",
+			virtio_has_feature(vdev, VIRTIO_EXTENT_F_PMEM_WINDOW) ?
+			", as virtio_pmem's: is it on the command line (virtio_extent.windows)?" : "");
 		return -EBUSY;
 	}
 	return vext_map_window_dax(&vdev->dev, &vext->window, &region);
@@ -2420,6 +2457,8 @@ static const struct virtio_device_id vext_ids[] = {
 static const unsigned int vext_features[] = {
 #if IS_ENABLED(CONFIG_FS_DAX)
 	VIRTIO_EXTENT_F_DAX,
+	VIRTIO_EXTENT_F_PMEM_WINDOW,
+	VIRTIO_EXTENT_F_STREAM_WINDOW,
 #endif
 	VIRTIO_EXTENT_F_WRITE_COMMIT,
 	VIRTIO_EXTENT_F_RESIZE,
@@ -2443,7 +2482,28 @@ static struct virtio_driver vext_driver = {
 	.config_changed = vext_config_changed,
 };
 
-module_virtio_driver(vext_driver);
+/* cladefs: the windows' pmem devices claimed first, before the extent devices that map them. */
+static int __init vext_init(void)
+{
+	int err;
+
+	err = vext_pmem_register();
+	if (err)
+		return err;
+	err = register_virtio_driver(&vext_driver);
+	if (err)
+		vext_pmem_unregister();
+	return err;
+}
+module_init(vext_init);
+
+static void __exit vext_exit(void)
+{
+	unregister_virtio_driver(&vext_driver);
+	vext_pmem_unregister();
+}
+module_exit(vext_exit);
+
 MODULE_DEVICE_TABLE(virtio, vext_ids);
 MODULE_DESCRIPTION("The virtio extent-store device's driver");
 MODULE_LICENSE("Dual BSD/GPL");

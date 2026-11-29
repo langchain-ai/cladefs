@@ -20,6 +20,7 @@ sha2.workspace = true
 # The network's userspace stack and its host sockets (board 14131).
 smoltcp.workspace = true
 socket2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 virtio-queue.workspace = true
 virtio_extent = { path = "../virtio_extent" }

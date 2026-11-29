@@ -20,7 +20,9 @@ use libmachine::{
     ExitReason, ExtentCell, ExtentDaemon, ExtentDaemonConfig, ExtentStore, LinuxBoot, Machine,
     MachineConfig,
 };
-use virtio_extent::protocol::VIRTIO_EXTENT_F_DAX;
+use virtio_extent::protocol::{
+    VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_STREAM, VIRTIO_EXTENT_F_STREAM_WINDOW,
+};
 
 fn guest_dir() -> PathBuf {
     std::env::var_os("LIBMACHINE_GUEST_DIR").map_or_else(
@@ -53,20 +55,22 @@ fn guest() -> Option<(PathBuf, PathBuf)> {
 }
 
 /// What [`mount_and_check`] saw: the smoke script's output, the extent driver's features as
-/// sysfs prints them, the run's exit, its exit counts and the console.
+/// sysfs prints them, what its stream says it sent (its `stream` attribute's first count, empty
+/// without one), the run's exit, its exit counts and the console.
 struct Seen {
     smoke: libmachine::agent::Output,
     features: String,
+    stream_sent: String,
     exit: libmachine::Result<ExitReason>,
     counts: libmachine::ExitCounts,
     console: String,
 }
 
 /// Boots a guest on 2 vCPUs with an extent store device on a new cell of the embedded daemon's, a
-/// DAX window of `dax_window_size` bytes if given, which mounts Fxfs from it, writes and fsyncs a
-/// file, and reads it back after a remount, from the cell the daemon committed, and after its
-/// pages are dropped.
-fn mount_and_check(dax_window_size: Option<u64>) -> Option<Seen> {
+/// DAX window of `dax_window_size` bytes if given, its requests over a stream on vsock port
+/// `stream_port` if given, which mounts Fxfs from it, writes and fsyncs a file, and reads it back
+/// after a remount, from the cell the daemon committed, and after its pages are dropped.
+fn mount_and_check(dax_window_size: Option<u64>, stream_port: Option<u32>) -> Option<Seen> {
     let (kernel, initrd) = guest()?;
     // Its log on standard error, which a failed test shows.
     let _ = cladefs::cladefsd::logging::to_stderr();
@@ -74,6 +78,7 @@ fn mount_and_check(dax_window_size: Option<u64>) -> Option<Seen> {
     let daemon = ExtentDaemon::start(daemon_config(dir.path())).expect("the embedded daemon");
     let store = ExtentStore {
         dax_window_size,
+        stream_port,
         ..ExtentStore::new("extents", ExtentCell::New { tenant: 1 }, 256 << 20)
     };
     let config = MachineConfig {
@@ -110,14 +115,19 @@ fn mount_and_check(dax_window_size: Option<u64>) -> Option<Seen> {
              echo 3 > /proc/sys/vm/drop_caches
              sha256sum -c /tmp/smoke.sum
              umount /mnt")?;
-        Ok((features, smoke))
+        let stream =
+            sh("cat /sys/bus/virtio/drivers/virtio_extent/virtio*/stream 2>/dev/null || true")?;
+        Ok((features, smoke, stream))
     });
     stop.stop();
     let (exit, m) = runner.join().expect("the run thread");
     let console = String::from_utf8_lossy(&m.serial_output()).into_owned();
-    let (features, smoke) = ran.unwrap_or_else(|e| panic!("exec: {e}; console:\n{console}"));
+    let (features, smoke, stream) =
+        ran.unwrap_or_else(|e| panic!("exec: {e}; console:\n{console}"));
     let features = String::from_utf8_lossy(&features.stdout).trim_end().to_owned();
-    Some(Seen { smoke, features, exit, counts: m.exit_counts(), console })
+    let stream = String::from_utf8_lossy(&stream.stdout).into_owned();
+    let stream_sent = stream.split_whitespace().next().unwrap_or_default().to_owned();
+    Some(Seen { smoke, features, stream_sent, exit, counts: m.exit_counts(), console })
 }
 
 /// Checks the smoke script read its file back, twice, and the run ended as stopped.
@@ -135,7 +145,7 @@ fn check_smoke(seen: &Seen) {
 /// Without a DAX window, every read and write a request.
 #[test]
 fn a_guest_mounts_fxfs_from_the_embedded_daemon() {
-    let Some(seen) = mount_and_check(None) else {
+    let Some(seen) = mount_and_check(None, None) else {
         return;
     };
     check_smoke(&seen);
@@ -148,13 +158,35 @@ fn a_guest_mounts_fxfs_from_the_embedded_daemon() {
 /// them private.
 #[test]
 fn a_guest_reads_and_writes_through_a_dax_window() {
-    let Some(seen) = mount_and_check(Some(64 << 20)) else {
+    let Some(seen) = mount_and_check(Some(64 << 20), None) else {
         return;
     };
     check_smoke(&seen);
     assert_eq!(&seen.features[VIRTIO_EXTENT_F_DAX as usize..][..1], "1", "{}", seen.features);
     assert!(seen.counts.access_retried > 0, "no window fault: {:?}", seen.counts);
     eprintln!("{:?}", seen.counts);
+}
+
+/// With a DAX window and a stream (doc-4's `F_STREAM` and `F_STREAM_WINDOW`, the Mac port): the
+/// driver takes both, and sends its data requests and its window's over the stream, which the
+/// embedded daemon serves itself, its changes to the window followed by libmachine's stage. The
+/// pages its reads' `MAP_PREFAULT`s name the daemon maps into that stage ahead of them, so that the
+/// guest's reads fault on none.
+#[test]
+fn a_guest_reads_and_writes_through_a_dax_window_over_its_stream() {
+    let Some(seen) = mount_and_check(Some(64 << 20), Some(5100)) else {
+        return;
+    };
+    check_smoke(&seen);
+    let feature = |bit: u32| &seen.features[bit as usize..][..1];
+    for bit in [VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_STREAM, VIRTIO_EXTENT_F_STREAM_WINDOW] {
+        assert_eq!(feature(bit), "1", "feature {bit}: {}", seen.features);
+    }
+    let sent: u64 = seen.stream_sent.parse().unwrap_or_else(|_| panic!("{:?}", seen.stream_sent));
+    assert!(sent > 0, "no request went over the stream");
+    let stage_maps = cladefs_core::stats::stats().stage_maps;
+    assert!(stage_maps > 0, "the daemon mapped nothing into the window's stage");
+    assert_eq!(seen.counts.access_retried, 0, "window faults, prefaulted: {:?}", seen.counts);
 }
 
 /// A machine running on a thread of its own, its agent at hand, for the snapshot test.

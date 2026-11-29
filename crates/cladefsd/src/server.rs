@@ -35,7 +35,7 @@ const WORKERS: usize = 8;
 /// host a stream's threads of their own, blocking on its socket, nor has the simulation Unix
 /// sockets: there a `GUEST_STREAM` is refused `ENOTSUP`, the interpreter and the cell it serves
 /// with run by the simulation's other paths.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
 mod stream;
 
 /// cladefs: how many of a connection's faults and `PRIVATE`s the daemon resolves at once
@@ -902,14 +902,20 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         behind: SharedLock::new("connection behind", Mutex::new(None)),
         shrinking: Shrinking::new(),
         transfer: OnceLock::new(),
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         guest_stream: Mutex::default(),
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         streaming: Arc::default(),
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         stream_admitted: Arc::default(),
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         streams_pending: Arc::default(),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        prefaulting: Arc::default(),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        stream_window: OnceLock::new(),
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        stream_windows: OnceLock::new(),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -918,7 +924,7 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         requests: SharedLock::new("connection requests", Mutex::new(Requests::default())),
         drained: Arc::new(event_listener::Event::new()),
         report: stats::Report::new(&daemon, &peer.sender),
-        page_ins: tokio::sync::Semaphore::new(PAGE_INS),
+        page_ins: Arc::new(tokio::sync::Semaphore::new(PAGE_INS)),
         named: OnceLock::new(),
         alive: Some(alive),
     });
@@ -937,14 +943,14 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
                         Ok(()) => peer.sender.shutdown(),
                         Err(err) => log::error!("cladefsd: waiting for a VM process to exit: {err}"),
                     }
-                    #[cfg(all(target_os = "linux", not(madsim)))]
+                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                     connection.stop_guest_stream();
                     connection.end_receiving();
                     went.await
                 }
                 () = crate::drain::started(&daemon) => {
                     peer.sender.shutdown();
-                    #[cfg(all(target_os = "linux", not(madsim)))]
+                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                     connection.stop_guest_stream();
                     connection.end_receiving();
                     went.await
@@ -954,7 +960,7 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
             // as the connection ends is answered, its guest sending it again once it connects
             // again (board 14663); then its receiving over however it ended, which what waits for
             // room for a request hears.
-            #[cfg(all(target_os = "linux", not(madsim)))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             connection.stop_guest_stream();
             connection.end_receiving();
             // Dropped unsent if receiving failed. cladefs: a VM process past the protocol's
@@ -967,7 +973,7 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
     }
     // cladefs: its guest's stream no longer accepted, nor read: the requests it took are served
     // still, and counted in its requests below (board 14663).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     connection.stop_guest_stream();
     // The VM process is gone, and its mappings of the window with it: nothing waits for it.
     // cladefs: one the daemon let go, or that still reaches pages, once it has exited (TASK-79.9,
@@ -1171,7 +1177,7 @@ impl Requests {
 /// holds for it; or, cladefs, a guest's request its stream received (board 14663).
 enum Work {
     Message(Message, Charge),
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     Stream(stream::Received),
 }
 
@@ -1576,20 +1582,31 @@ pub(super) struct Connection {
     transfer: OnceLock<TransferArea>,
     /// cladefs: its guest's stream, once its VM process gives its listener ([`GUEST_STREAM`],
     /// board 14663), until stopped as the connection ends.
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     guest_stream: Mutex<stream::GuestStream>,
     /// cladefs: its guest's streams' requests in flight, from their reading to their replies'
     /// writing, which a stream superseding others waits on (board 14663).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     streaming: Arc<stream::Streaming>,
     /// cladefs: its guest's streams' requests among its requests, from their admitting to their
     /// serving's end, which its VM process's own bound, [`MAX_REQUESTS`], leaves out: each stream
     /// bounds its own (hotbed review 210).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     stream_admitted: Arc<std::sync::atomic::AtomicUsize>,
     /// cladefs: its guest's streams accepted and yet to send their token (board 14663).
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     streams_pending: Arc<std::sync::atomic::AtomicUsize>,
+    /// cladefs: whether a prefault of its cell's own window over its stream is under way, which
+    /// another waits for none of, dropped (`F_STREAM_WINDOW`, hotbed review 225).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    prefaulting: Arc<AtomicBool>,
+    /// cladefs: the pmem device its guest's window is, if its stream named one, whose `MAP`,
+    /// `UNMAP` and `PRIVATE` come on the stream then (board 14804); and that window, its VM's
+    /// memory backend's, once found.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    stream_window: OnceLock<Box<str>>,
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    stream_windows: OnceLock<crate::memory_backend::Window>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -1607,7 +1624,7 @@ pub(super) struct Connection {
     /// it says of its window's second stage, and its answers to asks for its stats.
     report: Arc<stats::Report>,
     /// cladefs: its faults, `PRIVATE`s and `READ`s resolving, [`PAGE_INS`] at most (TASK-149.34).
-    page_ins: tokio::sync::Semaphore,
+    page_ins: Arc<tokio::sync::Semaphore>,
     /// cladefs: its cell's path, once open, which names the guest requests it serves calls for
     /// (`crate::request::RequestId::store`, TASK-260).
     named: OnceLock<Arc<str>>,
@@ -1868,9 +1885,9 @@ impl Connection {
     /// cladefs: its guest's streams' requests in flight, which its VM process's own bound leaves
     /// out (board 14663): none where it has no streams.
     fn stream_requests(&self) -> usize {
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         return self.stream_admitted.load(Ordering::Relaxed);
-        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
         0
     }
 
@@ -1886,7 +1903,7 @@ impl Connection {
         let mut requests = self.requests.with(Mutex::lock);
         // cladefs: a stream's request read as its streams stopped, answered with nothing written
         // as it drops, outside the lock (board 14663).
-        #[cfg(all(target_os = "linux", not(madsim)))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         if requests.streams_stopped && matches!(work, Work::Stream(_)) {
             drop(requests);
             drop(work);
@@ -1906,7 +1923,7 @@ impl Connection {
     fn serve_in_turn(self: Arc<Self>, work: Work) {
         match work {
             Work::Message(message, charge) => self.serve_message_in_turn(message, charge),
-            #[cfg(all(target_os = "linux", not(madsim)))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
             Work::Stream(received) => self.serve_stream_in_turn(received),
         }
     }
@@ -1966,17 +1983,20 @@ impl Connection {
             Err(Errno::EPROTONOSUPPORT) => refuse_version(&message.header, answer),
             Err(errno) => refuse(answer, errno),
             Ok(Request::Fault(fault)) => self.clone().fault(fault, answer).await,
-            #[cfg(all(target_os = "linux", not(madsim)))]
-            Ok(Request::GuestStream { ordered_only, token, listener }) => {
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            Ok(Request::GuestStream { ordered_only, token, window, listener }) => {
                 match listener.0.try_clone_to_owned() {
-                    Ok(listener) => self.serve_guest_stream(ordered_only, token, listener, answer),
+                    Ok(listener) => {
+                        let stream = stream::Started { ordered_only, token, window };
+                        self.serve_guest_stream(stream, listener, answer).await
+                    }
                     Err(err) => {
                         log::warn!("cladefsd: keeping a guest stream's listener: {err}");
                         refuse(answer, Errno::EMFILE)
                     }
                 }
             }
-            #[cfg(not(all(target_os = "linux", not(madsim))))]
+            #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
             Ok(Request::GuestStream { .. }) => refuse(answer, Errno::ENOTSUP),
             // cladefs: boxed, as an opening's future holds all a cell's opening awaits, some 22 KB,
             // which every request's future, commits' and writes' too, would hold and be copied
@@ -2002,7 +2022,7 @@ impl Connection {
                 // it.
                 let refused = match &next {
                     Work::Message(message, _) => Some(message.header),
-                    #[cfg(all(target_os = "linux", not(madsim)))]
+                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                     Work::Stream(_) => None,
                 };
                 let connection = self.clone();
@@ -3024,6 +3044,8 @@ pub(super) const FLUSHES: usize = 32;
 #[derive(Default)]
 struct Acks {
     state: Mutex<AckState>,
+    /// cladefs: told as an acknowledgement comes, or the VM process goes ([`Acks::made_taking`]).
+    made: event_listener::Event,
 }
 
 #[derive(Default)]
@@ -3100,7 +3122,28 @@ impl Acks {
         };
         // What the VM process no longer reaches, dropped without holding the lock.
         drop(released);
+        self.made.notify(usize::MAX);
         Ok(())
+    }
+
+    /// cladefs: waits until the VM process has made the stage operations sent it so far that take
+    /// access to pages away, or is gone: what a guest's `MAP` or `UNMAP` over its stream waits for
+    /// before its answer (`F_STREAM_WINDOW`), which, on another socket than the VM process's, may
+    /// reach the guest before it made them, the guest then reading what was there before (cladefs
+    /// hotbed review 225). On its queues, its answer comes after them on the VM process's socket.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(super) async fn made_taking(&self) {
+        let target = self.state.lock().unwrap().last_taking;
+        loop {
+            let made = self.made.listen();
+            {
+                let state = self.state.lock().unwrap();
+                if state.acked >= target || state.closed {
+                    return;
+                }
+            }
+            made.await;
+        }
     }
 
     /// cladefs: keeps `pages`, freed, until the VM process has made the stage operations sent it so
@@ -3211,6 +3254,7 @@ impl Acks {
             std::mem::take(&mut state.kept)
         };
         drop(kept);
+        self.made.notify(usize::MAX);
     }
 }
 
@@ -3674,6 +3718,17 @@ impl VmProcess {
         // Malformed or negative Pid line (exited pidfd): treat as no live PID.
         let pid = pid_str.parse::<libc::pid_t>().ok()?;
         (pid > 0).then_some(pid)
+    }
+
+    /// cladefs: its pid, as it connected: a VM process an embedder started, its own child, whose
+    /// pid no other process takes while it isn't reaped (board 13460).
+    #[cfg(all(target_os = "macos", not(madsim)))]
+    fn pid(&self) -> Option<libc::pid_t> {
+        match self {
+            Self::Pid { pid, .. } => Some(*pid),
+            #[cfg(test)]
+            Self::Unkillable => None,
+        }
     }
 }
 

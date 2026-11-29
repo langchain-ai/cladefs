@@ -1,0 +1,25 @@
+Record {
+    windows: {
+        "extents": {
+            0: (
+                32768,
+                Extent {
+                    extent: ExtentId {
+                        cell: 47,
+                        sequence: 7,
+                    },
+                    offset: 12288,
+                },
+            ),
+            32768: (
+                4096,
+                Image,
+            ),
+            1048576: (
+                16384,
+                Zeros,
+            ),
+        },
+        "scratch": {},
+    },
+}

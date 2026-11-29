@@ -43,7 +43,7 @@ pub enum ConfigError {
     InvalidDaxWindowSize(u64),
     #[error(
         "The DAX window's private pages' bytes, {0:#x}, are none, not a multiple of the page size, \
-         or more than the window's, or it has no window"
+         or more than the window's"
     )]
     InvalidDaxPrivateMaxBytes(u64),
     #[error("The stream's port, {0}, is not a vsock port a guest connects to (1 to 0xfffffffe)")]
@@ -116,7 +116,7 @@ fn is_writeback(cache: &CacheType) -> bool {
 
 impl Config {
     /// `Ok` if the configuration describes a device: a tag of 1 to 36 bytes; a window, if any, a
-    /// nonzero multiple of 2 MiB; and some of its pages private at most, if said, of a window.
+    /// nonzero multiple of 2 MiB; and some of its pages private at most, if said.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.tag.is_empty() || self.tag.len() > MAX_TAG_LEN {
             return Err(ConfigError::InvalidTag(self.tag.clone()));
@@ -126,9 +126,10 @@ impl Config {
         {
             return Err(ConfigError::InvalidDaxWindowSize(size));
         }
-        // cladefs: some of the window's pages, whole, of a window (doc-13, TASK-502).
+        // cladefs: some of the window's pages, whole (doc-13, TASK-502): a window of its own's, or
+        // its VM's pmem device's, which the device checks as it is made (board 14666).
         if let Some(most) = self.dax_private_max_bytes {
-            let window = self.dax_window_size.unwrap_or(0);
+            let window = self.dax_window_size.unwrap_or(u64::MAX);
             if most == 0 || !most.is_multiple_of(cladefs::pages::page_size()) || most > window {
                 return Err(ConfigError::InvalidDaxPrivateMaxBytes(most));
             }
@@ -235,8 +236,7 @@ mod tests {
             Config { dax_window_size: Some(0), ..config("a") }.validate(),
             Err(ConfigError::InvalidDaxWindowSize(0))
         );
-        // cladefs TASK-502: some of the window's pages' bytes private at most, whole pages, of a
-        // window.
+        // cladefs TASK-502: some of the window's pages' bytes private at most, whole pages.
         let (page, window) = (cladefs::pages::page_size(), 64 << 20);
         for most in [0, page - 1, page + 1, window + page] {
             let private = Config { dax_private_max_bytes: Some(most), ..config("a") };
@@ -245,10 +245,13 @@ mod tests {
         for most in [page, window] {
             Config { dax_private_max_bytes: Some(most), ..config("a") }.validate().unwrap();
         }
+        // cladefs board 14666: with no window of its own, its VM's pmem device's may be its window,
+        // which the device checks them against as it is made.
         let none = Config { dax_window_size: None, ..config("a") };
         none.validate().unwrap();
-        let private = Config { dax_private_max_bytes: Some(page), ..none };
-        assert_eq!(private.validate(), Err(ConfigError::InvalidDaxPrivateMaxBytes(page)));
+        Config { dax_private_max_bytes: Some(page), ..none.clone() }.validate().unwrap();
+        let private = Config { dax_private_max_bytes: Some(page + 1), ..none };
+        assert_eq!(private.validate(), Err(ConfigError::InvalidDaxPrivateMaxBytes(page + 1)));
         // cladefs board 14663: a stream to a port a guest can connect to.
         let stream = |port| Config {
             stream: Some(StreamConfig { port, listener: "/vsock.sock_5000".into() }),

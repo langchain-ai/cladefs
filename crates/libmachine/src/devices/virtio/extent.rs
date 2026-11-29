@@ -19,6 +19,11 @@
 //!   libmachine maps the pages into the guest at the BAR itself (`hv_vm_map`) as cladefs's stage
 //!   says, and the vCPUs hand it the guest's aborts on the window
 //!   (`virtio_extent::window_fault`, board 13069). The BAR never moves (hotbed question 571).
+//! - **The stream** (doc-4's stream transport, `F_STREAM` and `F_STREAM_WINDOW`), given a port
+//!   (`ExtentStore::stream_port`): the guest sends its requests of the cell, and its window's, over
+//!   a vsock stream to that port, which the extent daemon serves itself, listening at a socket of
+//!   the machine's own, to which the machine passes the guest's connections (`ExtentStreams`). The
+//!   daemon changes the window itself, and the stage here follows, as for a change the queues ask.
 //! - **Stopping the machine:** as the extent daemon goes, the machine stops for good with
 //!   `Error::ExtentDaemonLost`, or, as the device can't be activated, `Error::ExtentStore`
 //!   (`StopShared::fail`); the vCPUs stop it with
@@ -99,7 +104,9 @@ impl ExtentDevice {
     /// given the window's BAR, prefaulted by `prefault` if given; `failing` stops the machine.
     /// Restored from a snapshot, the device is made from what it `saved` of itself, its cell then
     /// `store`'s (forked from the snapshot's version, or reopened), the rest of `store` as the
-    /// snapshot's (`Snapshot::check`), its window where its BAR was.
+    /// snapshot's (`Snapshot::check`), its window where its BAR was. Its guest's requests go over
+    /// `stream`, if given, the extent daemon listening where it says, to which its machine passes
+    /// the guest's connections to its port.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         store: &ExtentStore,
@@ -110,6 +117,7 @@ impl ExtentDevice {
         prefault: Option<Arc<dyn virtio_extent::PrefaultGuestMemory>>,
         failing: Failing,
         saved: Option<&virtio_extent::persist::State>,
+        stream: Option<virtio_extent::StreamConfig>,
     ) -> Result<Self> {
         let id = store.id.clone();
         let invalid =
@@ -131,7 +139,7 @@ impl ExtentDevice {
                 ExtentCache::Writeback => virtio_extent::CacheType::Writeback,
                 ExtentCache::Unsafe => virtio_extent::CacheType::Unsafe,
             },
-            stream: None,
+            stream,
         };
         config
             .validate()
@@ -452,6 +460,12 @@ pub(crate) struct ExtentVm {
 }
 
 impl virtio_extent::WindowVm for ExtentVm {
+    // The window's pages are mapped as the daemon's faults map them (`hv_vm_map`), wherever its
+    // changes come from.
+    fn window_requests_on_stream(&self) -> bool {
+        true
+    }
+
     fn reserve(&self, _len: u64, at: Option<u64>) -> std::result::Result<u64, BoxError> {
         match (at, self.at) {
             // A snapshot's window, where its BAR was, as it is again (`ExtentDevice::new`).

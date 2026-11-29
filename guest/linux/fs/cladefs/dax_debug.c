@@ -564,6 +564,7 @@ void cladefs_dax_show_stats(struct cladefs_dax *dax, struct seq_file *m)
 		   atomic_long_read(&dax->window_full), atomic_long_read(&dax->regions_full),
 		   atomic_long_read(&dax->reclaims));
 	seq_printf(m, "window_regions %ld\n", atomic_long_read(&dax->region_count));
+	seq_printf(m, "window_maps_spent %ld\n", atomic_long_read(&dax->maps_spent));
 	seq_printf(m, "window_unaligned %ld\n", atomic_long_read(&dax->unaligned));
 	cladefs_dax_show_regions(dax, m);
 	seq_printf(m, "window_lost_bytes %lld\n", atomic64_read(&dax->lost_bytes));

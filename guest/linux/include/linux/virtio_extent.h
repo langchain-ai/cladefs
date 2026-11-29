@@ -24,9 +24,10 @@
  */
 /*
  * cladefs: 3 added F_STREAM and the configuration's stream_port (board 14663); 4 its stream_token
- * (hotbed review 210).
+ * (hotbed review 210); 5 F_PMEM_WINDOW and the configuration's window_start and window_len (boards
+ * 14666, 14804), and F_STREAM_WINDOW.
  */
-#define VIRTIO_EXTENT_VERSION 4
+#define VIRTIO_EXTENT_VERSION 5
 
 /* cladefs: the bytes of the configuration's stream_token. */
 #define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
@@ -80,6 +81,20 @@
  * serves itself, rather than on the device's queues (struct virtio_extent_stream_req, board 14663).
  */
 #define VIRTIO_EXTENT_F_STREAM 12
+/*
+ * cladefs: the DAX window is a virtio-pmem device's memory, not the device's shared memory region:
+ * the configuration's window_len bytes of guest physical memory at window_start, the pmem device's
+ * configuration's start, which this driver claims rather than virtio_pmem (the kernel's command
+ * line lists it: virtio_extent.windows). Its MAP, UNMAP and PRIVATE go over the stream with the data
+ * requests. Offered with F_STREAM, never with F_DAX (boards 14666, 14804).
+ */
+#define VIRTIO_EXTENT_F_PMEM_WINDOW 13
+/*
+ * cladefs: with F_DAX and F_STREAM, the window's MAP, UNMAP and PRIVATE go over the stream with the
+ * data requests, as a pmem window's do: the extent daemon changes the window itself, the VMM's
+ * second stage following; PRIVATE is a hint there (libmachine's Mac port, 2026-11-29).
+ */
+#define VIRTIO_EXTENT_F_STREAM_WINDOW 14
 
 #define VIRTIO_EXTENT_T_READ 1
 #define VIRTIO_EXTENT_T_WRITE 2
@@ -153,7 +168,7 @@ struct virtio_extent_config {
 	/* F_RESIZE: the store's capacity, and the shrink the guest is asked to take, or 0. */
 	__le64 capacity;
 	__le64 asked;
-	/* F_DAX: the most private pages the device holds at once (pages of map_alignment). */
+	/* F_DAX or F_PMEM_WINDOW: the most private pages the window holds (pages of map_alignment). */
 	__le64 private_max;
 	/* F_STATS: the host's latest ask for the guest's stats, or 0 before the first. */
 	__le64 stats_asked;
@@ -166,6 +181,9 @@ struct virtio_extent_config {
 	 * change as the VM is restored: the driver reads them again as it connects.
 	 */
 	__u8 stream_token[VIRTIO_EXTENT_STREAM_TOKEN_LEN];
+	/* F_PMEM_WINDOW: where the DAX window is in guest physical memory, and its bytes, or 0. */
+	__le64 window_start;
+	__le64 window_len;
 } __packed;
 
 /*
@@ -295,7 +313,7 @@ struct vext_config {
 	u32 max_root;
 	u64 cell;
 	u64 max_extent;
-	/* F_DAX: the most private pages the device holds at once, or 0 without it. */
+	/* F_DAX or F_PMEM_WINDOW: the most private pages the window holds at once, or 0 without one. */
 	u64 private_max;
 	/* cladefs: F_STREAM: the host's vsock port the data requests go to, or 0 (board 14663). */
 	u32 stream_port;

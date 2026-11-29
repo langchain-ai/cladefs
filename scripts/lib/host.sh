@@ -149,12 +149,17 @@ print(data["id"])
 }
 
 # host_placement sets placement, the caller's, to the arguments of hotbed run that place a command
-# of the run: the architecture the driver needs (host_need_arch), if any. hotbed takes no node
-# (`--node` is gone, board 14457): the run's first command syncs this checkout, which places its
-# workspace; every later one syncs nothing and stays in that workspace.
+# of the run: the architecture the driver needs (host_need_arch), if any, for its first command,
+# which syncs this checkout and places its workspace; the node that put it there (host_node) for
+# every later one, which syncs nothing. hotbed places each command anew: a session with workspaces
+# on two nodes had a run's fetch sent to the other's, which had none of its results (board
+# 14995). A session has one workspace a node, so the node names the run's. (hotbed's `run -w WS`
+# names it once its release is out.)
 host_placement() {
     placement=()
-    if [[ $host_arch == x86_64 ]]; then
+    if [[ -n $host_node ]]; then
+        placement=(--node "$host_node")
+    elif [[ $host_arch == x86_64 ]]; then
         placement=(--arch amd64)
     elif [[ $host_arch == aarch64 ]]; then
         placement=(--arch arm64)
@@ -514,6 +519,10 @@ host_actions() {
             mkdir -p "$results"
             results=$(cd "$results" && pwd)
             echo "Results: $results" >&2
+            # The node its workspace is on, as its first command said (run.txt), if it said one.
+            if [[ -f $results/run.txt ]]; then
+                host_node=$(sed -n 's/^host //p' "$results/run.txt")
+            fi
             host_session_ensure || exit
             host_command_id=$(host_side job "$host_dir") || exit
             host_state=launched

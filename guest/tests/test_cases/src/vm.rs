@@ -308,6 +308,29 @@ impl Vm {
         push(&mut self.config["cladefs"], device);
     }
 
+    /// cladefs: makes the DAX window of the extent-store device added last, which has none of its
+    /// own, a pmem device of its ID, of `window` bytes, whose memory the VM's memory backend serves
+    /// (doc-4's `F_PMEM_WINDOW`, board 14666): the VM's memory is one ([`Vm::memory_backend`]),
+    /// and the device's guest sends its requests over its stream, which it is given as the VM
+    /// boots, whatever CLADEFS_EXTENT_STREAM says.
+    pub fn pmem_window(&mut self, window: u64) {
+        let devices = self.config["cladefs"].as_array_mut().expect("an array");
+        let device = devices.last_mut().expect("a device added");
+        assert!(device.get("dax_window_size").is_none(), "it has a window of its own");
+        let id = device["id"].clone();
+        push(&mut self.config["pmem"], serde_json::json!({ "id": id, "size_mib": window >> 20 }));
+    }
+
+    /// cladefs: whether an extent-store device's window is a pmem device's ([`Vm::pmem_window`]).
+    fn has_pmem_window(&self) -> bool {
+        let backed = (self.config["pmem"].as_array().into_iter().flatten())
+            .filter(|device| device.get("size_mib").is_some())
+            .map(|device| &device["id"])
+            .collect::<Vec<_>>();
+        (self.config["cladefs"].as_array().into_iter().flatten())
+            .any(|device| backed.contains(&&device["id"]))
+    }
+
     /// Adds a writable virtio-pmem device on `image`, and returns its device in the guest.
     pub fn pmem(&mut self, id: &str, image: &Path) -> anyhow::Result<String> {
         let device = format!("/dev/pmem{}", self.pmems);
@@ -554,7 +577,7 @@ impl Vm {
         boot_args.push_str(" -- ");
         boot_args.push_str(test_case);
         self.config["boot-source"]["boot_args"] = boot_args.into();
-        if extent_stream()? {
+        if extent_stream()? || self.has_pmem_window() {
             self.stream_extents();
         }
         Ok(self.config)
@@ -565,13 +588,24 @@ impl Vm {
     /// sends their data requests over vsock (board 14663): a snapshot holds none, the restored VM's
     /// vsock device, at `uds`, connecting them where its own path says.
     pub fn stream_overrides(
-        mut overrides: serde_json::Value,
+        overrides: serde_json::Value,
         ids: &[&str],
         uds: &Path,
     ) -> anyhow::Result<serde_json::Value> {
         if !extent_stream()? {
             return Ok(overrides);
         }
+        Self::streamed_overrides(overrides, ids, uds)
+    }
+
+    /// cladefs: `overrides`, as [`Vm::stream_overrides`] has them, each of `ids` given its stream
+    /// whatever CLADEFS_EXTENT_STREAM says: a pmem window's device, whose window's requests go on
+    /// none else ([`Vm::pmem_window`]).
+    pub fn streamed_overrides(
+        mut overrides: serde_json::Value,
+        ids: &[&str],
+        uds: &Path,
+    ) -> anyhow::Result<serde_json::Value> {
         let entries = overrides.as_array_mut().context("overrides are an array")?;
         for (port, id) in (STREAM_PORT..).zip(ids) {
             let at = match entries.iter().position(|entry| entry["id"] == *id) {

@@ -8,6 +8,7 @@
 use super::pagemap;
 use super::peer::Peer;
 use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
+use super::record::{self, Mapped, Ranges, Record};
 use super::uffd::{Fault, Next, Uffd};
 use super::window::{self, WindowEntry};
 use crate::embedded::EmbeddedCell;
@@ -33,19 +34,40 @@ use std::time::Duration;
 /// How long a map waits for Firecracker's answer before the VM is taken for gone.
 const ANSWER: Duration = Duration::from_secs(30);
 
-/// How long a VM's memory backend waits for its VM process, and how long a persist may take:
-/// past the first, the backend lets its memory cell go; past the second, the VM process is
-/// killed, its snapshot failing, rather than held paused for ever.
+/// How long a VM's memory backend waits for its VM process, how long a persist may take, and how
+/// many mappings it lists: past the first, the backend lets its memory cell go; past the second,
+/// the VM process is killed, its snapshot failing, rather than held paused for ever; the third,
+/// its [`Budget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub connect: Duration,
     pub persist: Duration,
+    pub mappings: Budget,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { connect: Duration::from_secs(60), persist: Duration::from_secs(120) }
+        Self {
+            connect: Duration::from_secs(60),
+            persist: Duration::from_secs(120),
+            mappings: Budget::host(),
+        }
     }
+}
+
+/// The most ranges of a window one map of a restore lists, each a few entries at most: well within
+/// a frame's most bytes ([`protocol::ToVmm`]), however fragmented a window its record is of
+/// (cladefs hotbed review 225).
+const MAP_RANGES: usize = 16384;
+
+/// Whose change of a window [`Vm::map_window`] makes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mapping {
+    /// The guest's, through its stream: within the windows' budget.
+    Guest,
+    /// A restore's, of what the VM persisted mapped: unbudgeted, as the VM had it all; an extent
+    /// freed since (`ENOENT`), whose range the guest reads no more, zeros (hotbed review 225).
+    Restore,
 }
 
 /// How much of a VM's private memory a persist reads at a time.
@@ -95,8 +117,18 @@ struct Piece {
     placed: Option<Arc<Placed>>,
 }
 
-impl Piece {
+/// What a region lays out by offset, a run of bytes each: cut where a change starts and ends.
+trait Span: Sized {
+    fn len(&self) -> u64;
     /// It cut `at` bytes in, whole pages: its head, and its tail.
+    fn split(self, at: u64) -> (Self, Self);
+}
+
+impl Span for Piece {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
     fn split(self, at: u64) -> (Self, Self) {
         let ps = page_size();
         debug_assert!(at.is_multiple_of(ps) && 0 < at && at < self.len);
@@ -111,22 +143,137 @@ impl Piece {
     }
 }
 
-/// Takes `at..end` out of a region's pieces: each piece within it gone; one reaching past an end
-/// cut there, what is outside kept as a piece of its own.
-fn cut(pieces: &mut BTreeMap<u64, Piece>, at: u64, end: u64) {
-    if let Some((&start, piece)) = pieces.range(..at).next_back()
-        && start + piece.len > at
-    {
-        let (head, rest) = pieces.remove(&start).expect("the piece found").split(at - start);
-        pieces.insert(start, head);
-        pieces.insert(at, rest);
+/// A window's range, as its record says what it maps ([`record::Ranges`]).
+impl Span for (u64, Mapped) {
+    fn len(&self) -> u64 {
+        self.0
     }
-    let within: Vec<u64> = pieces.range(at..end).map(|(start, _)| *start).collect();
+
+    fn split(self, at: u64) -> (Self, Self) {
+        ((at, self.1), (self.0 - at, self.1.advanced(at)))
+    }
+}
+
+/// Takes `at..end` out of `spans`: each within it gone; one reaching past an end cut there, what
+/// is outside kept as a span of its own.
+fn cut<S: Span>(spans: &mut BTreeMap<u64, S>, at: u64, end: u64) {
+    if let Some((&start, span)) = spans.range(..at).next_back()
+        && start + span.len() > at
+    {
+        let (head, rest) = spans.remove(&start).expect("the span found").split(at - start);
+        spans.insert(start, head);
+        spans.insert(at, rest);
+    }
+    let within: Vec<u64> = spans.range(at..end).map(|(start, _)| *start).collect();
     for start in within {
-        let piece = pieces.remove(&start).expect("the piece found");
-        if start + piece.len > end {
-            let (_, tail) = piece.split(end - start);
-            pieces.insert(end, tail);
+        let span = spans.remove(&start).expect("the span found");
+        if start + span.len() > end {
+            let (_, tail) = span.split(end - start);
+            spans.insert(end, tail);
+        }
+    }
+}
+
+/// How many mappings a VM process keeps for itself beside those its memory backend lists:
+/// Firecracker's, its libraries', its threads' stacks' (as `dax::uffd`'s windows reserve).
+const MAPPINGS_RESERVED: u64 = 4096;
+
+/// The mappings a VM's memory backend lists at most (board 14703), of a VM process the host lets
+/// make `max_map_count` (`vm.max_map_count`, if it limits them): all but [`MAPPINGS_RESERVED`],
+/// half its guest memory's, half its windows'. Neither takes the other's: a guest mapping many
+/// extents through its window leaves its memory's room, and a fragmented image its windows'.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Budget {
+    pub memory: usize,
+    pub windows: usize,
+}
+
+impl Budget {
+    /// The budget of a VM process the host lets make `max_map_count` mappings, if it limits them.
+    pub fn of(max_map_count: Option<u64>) -> Self {
+        let share = max_map_count.map_or(u64::MAX / 2, |max| max.saturating_sub(MAPPINGS_RESERVED));
+        let share = usize::try_from(share).unwrap_or(usize::MAX / 2).max(2);
+        Self { memory: share - share / 2, windows: share / 2 }
+    }
+
+    /// This host's.
+    pub fn host() -> Self {
+        Self::of(cladefs_core::pages::max_map_count().unwrap_or_else(|err| {
+            let default = cladefs_core::pages::DEFAULT_MAX_MAP_COUNT;
+            log::warn!("cladefsd: the host's vm.max_map_count: {err}: budgeting by {default}");
+            Some(default)
+        }))
+    }
+}
+
+/// The mappings a region's entries make in the VM process, as Firecracker maps each entry, by
+/// where each starts: its length, and whether it is of nothing (`Entry::None`). What the budget
+/// counts (board 14703): at most the VM process's mappings there, as its kernel merges more
+/// neighbours than these. Neighbours of nothing are one: inaccessible anonymous memory no page
+/// was ever faulted into, of the same flags, which the kernel merges.
+#[derive(Default)]
+struct Layout(BTreeMap<u64, (u64, bool)>);
+
+/// A change to a layout, to undo it.
+enum Step {
+    Removed(u64, (u64, bool)),
+    Inserted(u64),
+}
+
+impl Layout {
+    /// Lays out an entry of `len` bytes at `at`, of nothing if `none`, over what was there: what
+    /// it did, in `steps`.
+    fn put(&mut self, at: u64, len: u64, none: bool, steps: &mut Vec<Step>) {
+        let end = at + len;
+        self.split_at(at, steps);
+        self.split_at(end, steps);
+        let within: Vec<(u64, (u64, bool))> =
+            self.0.range(at..end).map(|(&at, &mapping)| (at, mapping)).collect();
+        for (start, mapping) in within {
+            self.remove(start, mapping, steps);
+        }
+        let (mut at, mut len) = (at, len);
+        if none {
+            if let Some((&before, &(before_len, true))) = self.0.range(..at).next_back()
+                && before + before_len == at
+            {
+                self.remove(before, (before_len, true), steps);
+                (at, len) = (before, before_len + len);
+            }
+            if let Some(&(after_len, true)) = self.0.get(&(at + len)) {
+                self.remove(at + len, (after_len, true), steps);
+                len += after_len;
+            }
+        }
+        self.0.insert(at, (len, none));
+        steps.push(Step::Inserted(at));
+    }
+
+    fn remove(&mut self, at: u64, mapping: (u64, bool), steps: &mut Vec<Step>) {
+        self.0.remove(&at);
+        steps.push(Step::Removed(at, mapping));
+    }
+
+    /// Cuts the mapping across `at` there, if one is.
+    fn split_at(&mut self, at: u64, steps: &mut Vec<Step>) {
+        if let Some((&start, &(len, none))) = self.0.range(..at).next_back()
+            && start + len > at
+        {
+            self.remove(start, (len, none), steps);
+            self.0.insert(start, (at - start, none));
+            steps.push(Step::Inserted(start));
+            self.0.insert(at, (start + len - at, none));
+            steps.push(Step::Inserted(at));
+        }
+    }
+
+    /// Undoes `steps`, the last made of it.
+    fn undo(&mut self, steps: Vec<Step>) {
+        for step in steps.into_iter().rev() {
+            match step {
+                Step::Inserted(at) => drop(self.0.remove(&at)),
+                Step::Removed(at, mapping) => drop(self.0.insert(at, mapping)),
+            }
         }
     }
 }
@@ -170,6 +317,67 @@ struct Region {
     nodes: HashMap<u64, Placed>,
     /// The pieces file entries map, by their offsets in the region.
     pieces: BTreeMap<u64, Piece>,
+    /// Of a window's, what each of its ranges maps: what a persist records ([`record`]).
+    mapped: Ranges,
+    /// Of a window restored, the ranges its record maps extents in, which wait for its stream's
+    /// cell to be mapped ([`Vm::restore_window`]): nothing until then.
+    pending: Ranges,
+    /// The mappings its entries make, which the budget counts.
+    layout: Layout,
+    /// Where its bytes are in the memory cell's image ([`image_layout`]).
+    image_at: u64,
+}
+
+impl Region {
+    fn new(described: GuestRegion, image_at: u64) -> Self {
+        Self {
+            described,
+            image_at,
+            nodes: HashMap::new(),
+            pieces: BTreeMap::new(),
+            mapped: Ranges::new(),
+            pending: Ranges::new(),
+            layout: Layout::default(),
+        }
+    }
+
+    fn is_window(&self) -> bool {
+        self.described.pmem_id.is_some()
+    }
+
+    /// Where it ends in the memory cell's image.
+    fn end(&self) -> u64 {
+        self.image_at + self.described.size as u64
+    }
+}
+
+/// Where each of `regions` is in the memory cell's image: guest memory's at its place in the
+/// backend's layout, as a memory file has it; each window's after guest memory's, in order of its
+/// extent device's ID (cladefs hotbed review 225), so that a VM whose VMM lists its pmem devices in
+/// another order on restore finds each window's kept pages where its persist wrote them. The
+/// windows' parts end where the backend's layout does, so that its record is found there either
+/// way.
+fn image_layout(regions: &[GuestRegion]) -> Vec<u64> {
+    let ram_end = (regions.iter())
+        .filter(|r| r.pmem_id.is_none())
+        .map(|r| r.offset + r.size as u64)
+        .max()
+        .unwrap_or(0);
+    let mut windows: Vec<(&str, usize)> =
+        regions.iter().filter_map(|r| Some((r.pmem_id.as_deref()?, r.size))).collect();
+    windows.sort_unstable();
+    let mut at = ram_end;
+    let mut windows_at = HashMap::new();
+    for (id, size) in windows {
+        windows_at.insert(id, at);
+        at += size as u64;
+    }
+    (regions.iter())
+        .map(|r| match &r.pmem_id {
+            None => r.offset,
+            Some(id) => windows_at[id.as_str()],
+        })
+        .collect()
 }
 
 /// A persist's deadline: the VM process killed if it is not dropped in time, which the VM
@@ -255,6 +463,10 @@ struct Vm {
     peer: Peer,
     /// How long a persist may take.
     persist_deadline: Duration,
+    /// The mappings it lists at most.
+    budget: Budget,
+    /// Whether it said its guest memory passed its budget: said once.
+    over_budget: bool,
     runtime: tokio::runtime::Handle,
 }
 
@@ -320,6 +532,11 @@ impl Vm {
         } else if let Some(past) = ram().find(|r| r.offset + r.size as u64 > image) {
             return Err(format!("{past:?} is past its image, of {image} bytes"));
         }
+        let record = match regions.iter().any(|r| r.pmem_id.is_some()) {
+            true => read_record(&blocks, &regions)?,
+            false => None,
+        };
+        let image_at = image_layout(&regions);
         let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
         let (requests, windows) = mpsc::channel();
         let mut vm = Self {
@@ -329,11 +546,8 @@ impl Vm {
             writer: writer.clone(),
             uffd,
             regions: (regions.into_iter())
-                .map(|described| Region {
-                    described,
-                    nodes: HashMap::new(),
-                    pieces: BTreeMap::new(),
-                })
+                .zip(image_at)
+                .map(|(region, image_at)| Region::new(region, image_at))
                 .collect(),
             events: mpsc::sync_channel(0).1,
             windows,
@@ -344,6 +558,8 @@ impl Vm {
             gone: Arc::default(),
             peer,
             persist_deadline: limits.persist,
+            budget: limits.mappings,
+            over_budget: false,
             runtime,
         };
         // Its regions listed before anything reads its socket but this thread: guest memory's
@@ -355,6 +571,7 @@ impl Vm {
                 None => Entry::Lazy { offset: 0, len },
                 Some(_) => Entry::None { offset: 0, len },
             };
+            vm.lay_out(index, std::slice::from_ref(&entry));
             let id = vm.next_id();
             protocol::send(&stream, &ToVmm::Map { id, region: index, entries: vec![entry] }, &[])
                 .map_err(|err| err.to_string())?;
@@ -374,9 +591,181 @@ impl Vm {
             let registered = vm.tenant.memory_windows().register(identity, window);
             vm.registered = Some(registered.ok_or("its VM process has another memory backend")?);
         }
-        protocol::send(&stream, &ToVmm::Ready, &[]).map_err(|err| err.to_string())?;
         vm.events = read_on(stream, vm.gone.clone(), vm.bell.clone());
+        // Its windows as its record says, before it is told it may start, so before its streams
+        // change them: what maps extents waits for each stream's cell (hotbed review 225).
+        if let Some(record) = record {
+            vm.restore_windows(record)?;
+        }
+        protocol::send(&vm.writer.lock().unwrap(), &ToVmm::Ready, &[])
+            .map_err(|err| err.to_string())?;
         Ok(vm)
+    }
+
+    /// Lays out `entries` over region `index`, as Firecracker will map them: what it did, to undo.
+    fn lay_out(&mut self, index: usize, entries: &[Entry]) -> Vec<Step> {
+        let layout = &mut self.regions[index].layout;
+        let mut steps = Vec::new();
+        for entry in entries {
+            let none = matches!(entry, Entry::None { .. });
+            let (Entry::File { offset, len, .. }
+            | Entry::Zeros { offset, len }
+            | Entry::None { offset, len }
+            | Entry::Lazy { offset, len }) = *entry;
+            layout.put(offset, len, none, &mut steps);
+        }
+        steps
+    }
+
+    /// The mappings its regions' entries make: its windows', or its guest memory's.
+    fn mappings(&self, windows: bool) -> usize {
+        (self.regions.iter())
+            .filter(|region| region.is_window() == windows)
+            .map(|region| region.layout.0.len())
+            .sum()
+    }
+
+    /// Lists region `index`'s `from..to` as the image holds it (a window's part of it, there): each
+    /// run of data its extent's part, placed, held by `placed` if given (a window's), else by the
+    /// listing; a hole, zeros.
+    fn list_image(
+        &self,
+        listing: &mut Listing,
+        index: usize,
+        range: Range<u64>,
+        placed: Option<&Arc<Placed>>,
+    ) -> Result<(), String> {
+        let image_at = self.regions[index].image_at;
+        let start = image_at + range.start;
+        let runs =
+            (self.blocks.runs(start, range.end - range.start)).map_err(|err| format!("{err:#}"))?;
+        for (run, contents) in runs {
+            let offset = run.start - image_at;
+            let len = run.end - run.start;
+            let (extent, at) = match contents {
+                None | Some(Contents::Zeros) => {
+                    listing.entries.push(Entry::Zeros { offset, len });
+                    continue;
+                }
+                Some(Contents::Extent { extent, offset: at }) => {
+                    (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
+                }
+            };
+            (self.list_extent(listing, &self.cell.clone(), extent, at, len, offset, placed))
+                .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// Maps its windows as `record`, kept by the persist it was restored from, says: zeros, and its
+    /// private pages, from the image, at once; its extents once each window's stream names its
+    /// cell ([`Vm::restore_window`]). Refused if it names a window the VM hasn't, or ranges not of
+    /// whole pages of it.
+    fn restore_windows(&mut self, record: Record) -> Result<(), String> {
+        let ps = page_size();
+        for (id, ranges) in record.windows {
+            let index = (self.regions.iter())
+                .position(|r| r.described.pmem_id.as_deref() == Some(&id))
+                .ok_or_else(|| format!("its windows' record names {id}, a window it hasn't"))?;
+            let size = self.regions[index].described.size as u64;
+            let whole = |(&at, &(len, mapped)): (&u64, &(u64, Mapped))| {
+                let offset = match mapped {
+                    Mapped::Extent { offset, .. } => offset,
+                    _ => 0,
+                };
+                [at, len, offset].iter().all(|n| n.is_multiple_of(ps)) && at + len <= size
+            };
+            if !ranges.iter().all(whole) {
+                return Err(format!("its windows' record maps {id} past it, or not whole pages"));
+            }
+            let mut pending = Ranges::new();
+            let listed: Vec<(u64, (u64, Mapped))> = (ranges.iter())
+                .filter(|(_, (_, mapped))| !matches!(mapped, Mapped::Extent { .. }))
+                .map(|(&at, &range)| (at, range))
+                .collect();
+            pending.extend(
+                (ranges.iter()).filter(|(_, (_, mapped))| matches!(mapped, Mapped::Extent { .. })),
+            );
+            // A map a chunk of ranges, within a frame's most (`ToVmm::MAX`), however fragmented
+            // the window (hotbed review 225).
+            for chunk in listed.chunks(MAP_RANGES) {
+                let mut listing = Listing::default();
+                for &(at, (len, mapped)) in chunk {
+                    match mapped {
+                        Mapped::Zeros => listing.entries.push(Entry::Zeros { offset: at, len }),
+                        Mapped::Image => {
+                            let placed = Arc::new(Placed::default());
+                            self.list_image(&mut listing, index, at..at + len, Some(&placed))?;
+                        }
+                        Mapped::Extent { .. } => unreachable!("filtered out"),
+                    }
+                }
+                let Listing { entries, fds, pieces, .. } = listing;
+                drop(self.lay_out(index, &entries));
+                self.send_map(index, entries, &fds)?;
+                self.regions[index].pieces.extend(pieces);
+            }
+            let region = &mut self.regions[index];
+            region.mapped = ranges;
+            region.pending = pending;
+        }
+        Ok(())
+    }
+
+    /// Maps what extent device `device`'s window, restored, maps of the extents of its cell
+    /// `cell`, the restored VM's stream's, which its record names ([`Vm::restore_windows`]), and
+    /// answers: refused as a change of it is ([`Vm::map_window`]), but for its budget, as the
+    /// VM persisted had them all; nothing if it has none waiting.
+    fn restore_window(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+    ) -> Result<Result<(), Errno>, String> {
+        let Some(index) = self.window_of(device) else {
+            return Ok(Err(Errno::ENOENT));
+        };
+        let pending = std::mem::take(&mut self.regions[index].pending);
+        let entries: Vec<WindowEntry> = (pending.iter())
+            .filter_map(|(&at, &(len, mapped))| match mapped {
+                Mapped::Extent { extent, offset } => {
+                    Some(WindowEntry::Extent { at, len, extent, offset })
+                }
+                _ => None,
+            })
+            .collect();
+        let mut pending = pending;
+        // A map a chunk of them, within a frame's most (`ToVmm::MAX`, hotbed review 225).
+        for chunk in entries.chunks(MAP_RANGES) {
+            let mapped = self.map_window(device, cell, chunk, Mapping::Restore)?;
+            if mapped.is_err() {
+                // Left waiting, those not mapped yet, for a stream that can map them.
+                let first = chunk.first().map_or(0, |entry| entry.range().0);
+                self.regions[index].pending = pending.split_off(&first);
+                return Ok(mapped);
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// Installs the pages extent device `device`'s window maps from `at`, `len` bytes, its
+    /// pieces', ahead of the guest's touches: a hint, which fails changing nothing (logged), and
+    /// ends nothing.
+    fn prefault(&self, device: &str, at: u64, len: u64) -> Result<(), Errno> {
+        let index = self.window_of(device).ok_or(Errno::ENOENT)?;
+        let (ps, size) = (page_size(), self.regions[index].described.size as u64);
+        let whole = at.is_multiple_of(ps) && len.is_multiple_of(ps);
+        if !whole || at.checked_add(len).is_none_or(|end| end > size) {
+            return Err(Errno::EINVAL);
+        }
+        self.install(index, at, len).map_err(|err| {
+            log::warn!("cladefsd: prefaulting a window's {len} bytes at {at:#x}: {err}");
+            Errno::EIO
+        })
+    }
+
+    /// The region of extent device `device`'s window, if the VM has one.
+    fn window_of(&self, device: &str) -> Option<usize> {
+        self.regions.iter().position(|r| r.described.pmem_id.as_deref() == Some(device))
     }
 
     fn next_id(&mut self) -> u64 {
@@ -463,32 +852,43 @@ impl Vm {
     /// persist, over its mapping: each run of the image's data its extent's part, placed, a hole
     /// zeros; then installs its pages ahead of the guest's touches. What the node's mapping
     /// placed before, it unplaces. Returns where it maps, in the VM process.
+    ///
+    /// Within its guest memory's budget (board 14703): a node whose runs would pass it is written
+    /// again first, whole, its bytes one run of new extents' (zeros too), which maps as a few file
+    /// entries, one a part, rather than refused, or the VM ended. One that passes it still is
+    /// mapped all the same, said once: the host's `vm.max_map_count` is too small for the VM.
     fn map_node(&mut self, index: usize, node: u64) -> Result<Range<u64>, String> {
         let described = self.regions[index].described.clone();
         let node_bytes = self.blocks.node_bytes();
         let start = (node * node_bytes).max(described.offset);
         let end = ((node + 1) * node_bytes).min(described.offset + described.size as u64);
-        let runs = self.blocks.runs(start, end - start).map_err(|err| format!("{err:#}"))?;
+        let (from, to) = (start - described.offset, end - described.offset);
         let mut listing = Listing::default();
-        for (range, contents) in runs {
-            let offset = range.start - described.offset;
-            let len = range.end - range.start;
-            let (extent, at) = match contents {
-                None | Some(Contents::Zeros) => {
-                    listing.entries.push(Entry::Zeros { offset, len });
-                    continue;
-                }
-                Some(Contents::Extent { extent, offset: at }) => {
-                    (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
-                }
-            };
-            (self.list_extent(&mut listing, &self.cell.clone(), extent, at, len, offset, None))
-                .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
+        self.list_image(&mut listing, index, from..to, None)?;
+        let mut steps = self.lay_out(index, &listing.entries);
+        if self.mappings(false) > self.budget.memory {
+            self.regions[index].layout.undo(steps);
+            // What it placed, unplaced, before the node's runs change.
+            drop(listing);
+            self.rewrite(start..end)?;
+            listing = Listing::default();
+            self.list_image(&mut listing, index, from..to, None)?;
+            steps = self.lay_out(index, &listing.entries);
+            if self.mappings(false) > self.budget.memory
+                && !std::mem::replace(&mut self.over_budget, true)
+            {
+                log::error!(
+                    "cladefsd: a VM's guest memory maps {} runs, past its budget of {} \
+                     (raise vm.max_map_count)",
+                    self.mappings(false),
+                    self.budget.memory
+                );
+            }
         }
+        drop(steps);
         let Listing { entries, fds, pieces, placed, .. } = listing;
         self.send_map(index, entries, &fds)?;
         let region = &mut self.regions[index];
-        let (from, to) = (start - described.offset, end - described.offset);
         cut(&mut region.pieces, from, to);
         let installs: Vec<(u64, u64)> =
             pieces.iter().map(|(offset, piece)| (*offset, piece.len)).collect();
@@ -501,6 +901,24 @@ impl Vm {
         }
         let host = |at: u64| described.base_host_virt_addr + (at - described.offset);
         Ok(host(start)..host(end))
+    }
+
+    /// Writes the image's bytes `range` again, as they are, and commits them: one run of new
+    /// extents' blocks, its holes' zeros too, where the runs were many (board 14703).
+    fn rewrite(&self, range: Range<u64>) -> Result<(), String> {
+        let mut bytes = vec![0; (range.end - range.start) as usize];
+        let read = (self.blocks.read(range.start, &mut bytes))
+            .map_err(|err| format!("reading its image at {:#x}: {err:#}", range.start))?;
+        if read != bytes.len() {
+            return Err(format!(
+                "{read} bytes of its image at {:#x}, of {}",
+                range.start,
+                bytes.len()
+            ));
+        }
+        (self.blocks.write(range.start, &bytes))
+            .and_then(|()| self.blocks.flush())
+            .map_err(|err| format!("writing its image at {:#x} again: {err:#}", range.start))
     }
 
     /// Lists `len` bytes of extent `extent` of `cell`'s, from its byte `at`, mapped at `offset` in
@@ -585,8 +1003,15 @@ impl Vm {
     /// changed then; failed with `EIO` if the VM process refuses the map, which ends the backend,
     /// as a map of guest memory refused does.
     fn window(&mut self, request: window::Request) -> Result<(), String> {
-        let window::Request { device, cell, entries, answer } = request;
-        let (answered, ended) = match self.map_window(&device, &cell, &entries) {
+        let window::Request { device, cell, change, answer } = request;
+        let changed = match change {
+            window::Change::Map(entries) => {
+                self.map_window(&device, &cell, &entries, Mapping::Guest)
+            }
+            window::Change::Restore => self.restore_window(&device, &cell),
+            window::Change::Prefault { at, len } => Ok(self.prefault(&device, at, len)),
+        };
+        let (answered, ended) = match changed {
             Ok(Ok(())) => (Ok(()), Ok(())),
             Ok(Err(errno)) => (Err(errno), Ok(())),
             Err(err) => (Err(Errno::EIO), Err(err)),
@@ -599,16 +1024,19 @@ impl Vm {
     /// Maps `entries` over the window of extent device `device`, the cell it serves `cell`: each
     /// extent's parts placed, held while any piece of the entry is mapped, its pages installed
     /// as the guest touches them. What refuses the change, or, outside, what ends the backend.
+    /// The guest's: `ENOMEM` if it would have the VM's windows' mappings more than they are, and
+    /// past their budget (board 14703), nothing changed: the guest's to reclaim from. A change
+    /// making them fewer is made, past the budget still, as a restore onto a host of a smaller
+    /// one leaves them (hotbed review 225).
     fn map_window(
         &mut self,
         device: &str,
         cell: &Arc<OpenCell>,
         entries: &[WindowEntry],
+        how: Mapping,
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
-        let Some(index) =
-            self.regions.iter().position(|r| r.described.pmem_id.as_deref() == Some(device))
-        else {
+        let Some(index) = self.window_of(device) else {
             return Ok(Err(Errno::ENOENT));
         };
         let size = self.regions[index].described.size as u64;
@@ -630,7 +1058,10 @@ impl Vm {
         let mut listing = Listing::default();
         // Where each entry's pieces end in the listing's.
         let mut ends = Vec::with_capacity(entries.len());
+        // The entries of extents freed since, a restore's, mapped zeros.
+        let mut freed = Vec::with_capacity(entries.len());
         for entry in entries {
+            let mut zeroed = false;
             match *entry {
                 WindowEntry::Zeros { at, len } => {
                     listing.entries.push(Entry::Zeros { offset: at, len });
@@ -649,13 +1080,27 @@ impl Vm {
                         at,
                         Some(&placed),
                     );
-                    // Refused, what it placed so far is unplaced as the listing goes.
-                    if let Err(errno) = listed {
-                        return Ok(Err(errno));
+                    match listed {
+                        Ok(()) => {}
+                        Err(Errno::ENOENT) if how == Mapping::Restore => {
+                            listing.entries.push(Entry::Zeros { offset: at, len });
+                            zeroed = true;
+                        }
+                        // Refused, what it placed so far is unplaced as the listing goes.
+                        Err(errno) => return Ok(Err(errno)),
                     }
                 }
             }
             ends.push(listing.pieces.len());
+            freed.push(zeroed);
+        }
+        let before = self.mappings(true);
+        let steps = self.lay_out(index, &listing.entries);
+        let after = self.mappings(true);
+        if how == Mapping::Guest && after > before && after > self.budget.windows {
+            // What it placed, unplaced as the listing goes.
+            self.regions[index].layout.undo(steps);
+            return Ok(Err(Errno::ENOMEM));
         }
         let Listing { entries: map, fds, pieces, .. } = listing;
         self.send_map(index, map, &fds)?;
@@ -663,11 +1108,24 @@ impl Vm {
         let region = &mut self.regions[index];
         let mut pieces = pieces.into_iter();
         let mut taken = 0;
-        for (entry, end) in entries.iter().zip(ends) {
+        for ((entry, end), zeroed) in entries.iter().zip(ends).zip(freed) {
             let (at, len) = entry.range();
             cut(&mut region.pieces, at, at + len);
             region.pieces.extend(pieces.by_ref().take(end - taken));
             taken = end;
+            cut(&mut region.mapped, at, at + len);
+            cut(&mut region.pending, at, at + len);
+            let mapped = match *entry {
+                _ if zeroed => Some(Mapped::Zeros),
+                WindowEntry::Extent { extent, offset, .. } => {
+                    Some(Mapped::Extent { extent, offset })
+                }
+                WindowEntry::Zeros { .. } => Some(Mapped::Zeros),
+                WindowEntry::Unmap { .. } => None,
+            };
+            if let Some(mapped) = mapped {
+                region.mapped.insert(at, (len, mapped));
+            }
         }
         Ok(Ok(()))
     }
@@ -695,15 +1153,27 @@ impl Vm {
     /// cell checkpointed); then each node they were in mapped anew, from the image, so that what
     /// was private is shared again. Failing before the remap, it leaves the VM as it was, its
     /// pages private still; a remap failing ends the VM, its memory then neither.
+    ///
+    /// Its windows' private pages are written into the image too, at each window's part of the
+    /// layout, and the record of what its windows map with them ([`record`], board 14696), which
+    /// a VM restored from the version maps its windows from; then each range of them mapped anew
+    /// from the image, shared again, as its windows' budget allows.
     fn persist(&mut self) -> Result<(), String> {
         let _deadline = Deadline::arm(&self.peer, self.persist_deadline)
             .map_err(|err| format!("a persist's deadline: {err}"))?;
-        let kept = (self.keep_private_pages_serving_faults())
-            .and_then(|touched| Ok((touched, self.version()?)));
+        let kept = (self.grow_image())
+            .and_then(|()| self.keep_private_pages_serving_faults())
+            .and_then(|kept| {
+                self.commit_image(&kept.windows)?;
+                Ok((kept, self.version()?))
+            });
         let result = match kept {
-            Ok((touched, version)) => {
-                for (index, node) in touched {
+            Ok((kept, version)) => {
+                for (index, node) in kept.nodes {
                     self.map_node(index, node)?;
+                }
+                for (index, range) in kept.windows {
+                    self.share_window_range(index, range)?;
                 }
                 version
             }
@@ -721,7 +1191,7 @@ impl Vm {
     /// its scan (`MADV_DONTNEED`), whose read would wait on the userfaultfd that only this thread
     /// serves, for ever, a kill of the VM process ending nothing. Each such page is installed
     /// zeros, so that the read ends, and the persist fails.
-    fn keep_private_pages_serving_faults(&self) -> Result<BTreeSet<(usize, u64)>, String> {
+    fn keep_private_pages_serving_faults(&self) -> Result<Kept, String> {
         let ps = page_size();
         let zeros = vec![0u8; ps as usize];
         std::thread::scope(|scope| {
@@ -754,6 +1224,72 @@ impl Vm {
                 keeping.join().map_err(|_| "keeping its private pages panicked".to_owned())?;
             faulted.and(kept)
         })
+    }
+
+    /// Its image made long enough to hold its windows' parts, if it has windows: to the start of
+    /// its windows' record, past its layout.
+    fn grow_image(&self) -> Result<(), String> {
+        if !self.regions.iter().any(Region::is_window) {
+            return Ok(());
+        }
+        let at = self.record_at();
+        let size = self.blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
+        if size < at {
+            self.blocks.resize(at).map_err(|err| format!("its image made {at} bytes: {err:#}"))?;
+        }
+        Ok(())
+    }
+
+    /// Where its windows' record is in its image ([`record::at`]).
+    fn record_at(&self) -> u64 {
+        record::at(self.regions.iter().map(Region::end).max().unwrap_or(0), page_size())
+    }
+
+    /// Takes each range of its windows' `kept`, private pages a persist wrote into the image, as
+    /// mapping the image there; writes the record of what its windows map, past its layout, if it
+    /// has windows; and commits its image.
+    fn commit_image(&mut self, kept: &[(usize, Range<u64>)]) -> Result<(), String> {
+        for (index, range) in kept {
+            let mapped = &mut self.regions[*index].mapped;
+            cut(mapped, range.start, range.end);
+            mapped.insert(range.start, (range.end - range.start, Mapped::Image));
+        }
+        if self.regions.iter().any(Region::is_window) {
+            let windows = (self.regions.iter())
+                .filter_map(|r| Some((r.described.pmem_id.clone()?, r.mapped.clone())))
+                .collect();
+            let bytes = Record { windows }.encode(page_size() as usize)?;
+            let at = self.record_at();
+            let end = at + bytes.len() as u64;
+            (self.blocks.resize(end))
+                .and_then(|()| self.blocks.write(at, &bytes))
+                .map_err(|err| format!("writing its windows' record at {at:#x}: {err:#}"))?;
+        }
+        self.blocks.flush().map_err(|err| format!("committing its image: {err:#}"))
+    }
+
+    /// Maps region `index`'s `range`, a window's whose private pages a persist kept, anew from the
+    /// image, so that they are shared again: as its windows' budget allows, else left private.
+    fn share_window_range(&mut self, index: usize, range: Range<u64>) -> Result<(), String> {
+        let placed = Arc::new(Placed::default());
+        let mut listing = Listing::default();
+        self.list_image(&mut listing, index, range.clone(), Some(&placed))?;
+        let steps = self.lay_out(index, &listing.entries);
+        if self.mappings(true) > self.budget.windows {
+            self.regions[index].layout.undo(steps);
+            return Ok(());
+        }
+        let Listing { entries, fds, pieces, .. } = listing;
+        self.send_map(index, entries, &fds)?;
+        let region = &mut self.regions[index];
+        cut(&mut region.pieces, range.start, range.end);
+        region.pieces.extend(pieces);
+        let installs: Vec<(u64, u64)> =
+            region.pieces.range(range.clone()).map(|(&at, piece)| (at, piece.len)).collect();
+        for (at, len) in installs {
+            self.install(index, at, len)?;
+        }
+        Ok(())
     }
 
     /// A version of its memory cell, made now; of an ephemeral cell, a checkpoint: what a persist
@@ -899,24 +1435,28 @@ fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiv
     passed
 }
 
+/// What a persist wrote of a VM's private pages into its image: the nodes of guest memory they
+/// were in, by region; and its windows' ranges they were, by region, offsets in it.
+struct Kept {
+    nodes: BTreeSet<(usize, u64)>,
+    windows: Vec<(usize, Range<u64>)>,
+}
+
 /// Writes the private pages of `peer`, the VM process whose memory `regions` are, into its memory
-/// cell's image, `blocks`, an all-zero one as a hole, and commits it: the nodes they were in, by
-/// region.
+/// cell's image, `blocks`, an all-zero one as a hole, uncommitted: guest memory's at its place in
+/// the image, a window's at the window's part of the layout, which the image holds
+/// ([`Vm::grow_image`]). What it wrote.
 fn keep_private_pages(
     peer: &Peer,
     regions: &[Region],
     blocks: &BlockDevice,
-) -> Result<BTreeSet<(usize, u64)>, String> {
+) -> Result<Kept, String> {
     let ps = page_size();
     let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
-    let mut touched = BTreeSet::new();
+    let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
     for (index, region) in regions.iter().enumerate() {
         let described = &region.described;
-        // A window's private pages are board 14696's.
-        if described.pmem_id.is_some() {
-            continue;
-        }
         let base = described.base_host_virt_addr;
         let runs = pagemap::private_runs(&pagemap, base, base + described.size as u64)
             .map_err(|err| format!("scanning its pagemap: {err}"))?;
@@ -928,16 +1468,57 @@ fn keep_private_pages(
                 let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
                 (peer.read(at, bytes))
                     .map_err(|err| format!("reading its memory at {at:#x}: {err}"))?;
-                write_pages(blocks, described.offset + (at - base), bytes, ps)?;
+                write_pages(blocks, region.image_at + (at - base), bytes, ps)?;
                 at += bytes.len() as u64;
+            }
+            if region.is_window() {
+                kept.windows.push((index, run.start - base..run.end - base));
+                continue;
             }
             let node_of = |at: u64| (described.offset + (at - base)) / blocks.node_bytes();
             let nodes = node_of(run.start)..=node_of(run.end - 1);
-            touched.extend(nodes.map(|node| (index, node)));
+            kept.nodes.extend(nodes.map(|node| (index, node)));
         }
     }
-    blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
-    Ok(touched)
+    Ok(kept)
+}
+
+/// The record of what a VM's windows map, which a persist kept in its memory cell's image,
+/// `blocks`, past its layout, `regions` ([`record`]): none if the image ends there, as a VM's
+/// never persisted with its windows does. An image past there holds one: anything else there,
+/// a header cut short or no magic, is refused (cladefs hotbed review 225), rather than the VM
+/// restored with its windows mapping nothing.
+fn read_record(blocks: &BlockDevice, regions: &[GuestRegion]) -> Result<Option<Record>, String> {
+    let ends = regions.iter().zip(image_layout(regions)).map(|(r, at)| at + r.size as u64);
+    let at = record::at(ends.max().unwrap_or(0), page_size());
+    let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
+    if image <= at {
+        return Ok(None);
+    }
+    if image < at + record::HEADER as u64 {
+        return Err(format!(
+            "its windows' record at {at:#x} cut short: its image ends at {image:#x}"
+        ));
+    }
+    let read = |at: u64, len: usize| -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; len];
+        let read = (blocks.read(at, &mut bytes))
+            .map_err(|err| format!("reading its windows' record at {at:#x}: {err:#}"))?;
+        match read == len {
+            true => Ok(bytes),
+            false => {
+                Err(format!("its windows' record at {at:#x} cut short, {read} of {len} bytes"))
+            }
+        }
+    };
+    let header: [u8; record::HEADER] =
+        read(at, record::HEADER)?.try_into().expect("a header's bytes");
+    let refused = |err: String| format!("its windows' record: {err}");
+    let Some(len) = Record::payload_len(&header).map_err(refused)? else {
+        return Err(format!("no windows' record at {at:#x}, where its image holds one"));
+    };
+    let payload = read(at + record::HEADER as u64, len as usize)?;
+    Record::decode(&payload).map(Some).map_err(refused)
 }
 
 /// The connection of the VM process `listener` listens for, which must come within `within`, the

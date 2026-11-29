@@ -233,15 +233,17 @@ impl CellClient {
     /// listening Unix stream socket this process bound where its vsock device connects the guest's
     /// connections to the device's port ([`GUEST_STREAM`], board 14663), each beginning with
     /// `token`, the device's configuration's: their uploaded commits answered once ordered if
-    /// `ordered_only`. Once a connection.
+    /// `ordered_only`; cladefs: and its window's, if it is the VM's pmem device `window`'s, which the
+    /// daemon maps through the VM's memory backend (board 14804). Once a connection.
     pub fn guest_stream(
         &self,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
+        window: Option<&str>,
         listener: BorrowedFd<'_>,
     ) -> Result<()> {
         let listener = crate::codec::Area(listener);
-        let request = Request::GuestStream { ordered_only, token, listener };
+        let request = Request::GuestStream { ordered_only, token, window, listener };
         let reply = self.client.request_blocking(&request)?;
         match reply.fds.is_empty() {
             true => Ok(()),

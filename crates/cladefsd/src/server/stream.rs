@@ -35,6 +35,8 @@
 //! cell, and answers it with nothing written, as an unanswered request is.
 
 use super::{Connection, Turn, Work, serve_future};
+#[cfg(target_os = "linux")]
+use crate::memory_backend::WindowEntry;
 use crate::reads::Kind;
 use crate::wire::{COMMIT, FREE, Header, INFO, READ, ROOT, WRITE};
 use bucket_cell::trace;
@@ -54,8 +56,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use zerocopy::{FromBytes, IntoBytes};
 
-/// The bounds a guest's requests on a stream keep to: its device's, with no window, which its
-/// VMM's device serves.
+/// The bounds a guest's data requests on a stream keep to: its device's, with no window; a pmem
+/// window's requests', those of the window ([`Connection::window`]).
 const BOUNDS: Bounds = Bounds {
     block_size: OpenCell::BLOCK_SIZE as u64,
     max_extent: MAX_EXTENT,
@@ -209,7 +211,11 @@ impl Reply {
         message.msg_iov = iov.as_ptr() as *mut _;
         message.msg_iovlen = iov.len() as _;
         loop {
+            // macOS's sockets say `SO_NOSIGPIPE` as they are accepted ([`accept`]).
+            #[cfg(target_os = "linux")]
             let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+            #[cfg(target_os = "macos")]
+            let flags = libc::MSG_DONTWAIT;
             // SAFETY: Sends the bytes `iov` describes, which `self` holds through the call.
             let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &message, flags) };
             if sent >= 0 {
@@ -433,6 +439,26 @@ fn on_stream(type_: u32) -> bool {
     )
 }
 
+/// cladefs board 14804: the requests a guest of a pmem window sends on its stream besides
+/// (`F_PMEM_WINDOW`): its window's.
+fn of_window(type_: u32) -> bool {
+    matches!(
+        type_,
+        protocol::VIRTIO_EXTENT_T_MAP
+            | protocol::VIRTIO_EXTENT_T_UNMAP
+            | protocol::VIRTIO_EXTENT_T_PRIVATE
+    )
+}
+
+/// A [`crate::wire::GUEST_STREAM`]: its streams' uploaded commits answered once ordered if
+/// `ordered_only`, each stream beginning with `token`; its guest's window the VM's pmem device
+/// `window`, if it named one.
+pub(super) struct Started<'a> {
+    pub ordered_only: bool,
+    pub token: [u8; STREAM_TOKEN_LEN],
+    pub window: Option<&'a str>,
+}
+
 /// What a guest tells its device beside its cell's requests goes to its VMM's device, on its
 /// queues: never on a stream, which refuses those requests before they are served ([`on_stream`]).
 struct OnItsQueues;
@@ -444,16 +470,17 @@ impl GuestNotices for OnItsQueues {
 }
 
 impl Connection {
-    /// Serves a [`crate::wire::GUEST_STREAM`]: accepts its guest's streams on `listener`, once its
-    /// cell is open, serving the requests of those that begin with `token` with it, their uploaded
-    /// commits answered once ordered if `ordered_only`.
-    pub(super) fn serve_guest_stream(
+    /// Serves a [`crate::wire::GUEST_STREAM`], `started`: accepts its guest's streams on
+    /// `listener`, once its cell is open, serving the requests of those that begin with its token
+    /// with it; its window's too, if it names one, through the VM's memory backend (board 14804).
+    pub(super) async fn serve_guest_stream(
         self: &Arc<Self>,
-        ordered_only: bool,
-        token: [u8; STREAM_TOKEN_LEN],
+        started: Started<'_>,
         listener: OwnedFd,
         answer: super::Answer,
     ) {
+        let Started { ordered_only, token, window } = started;
+        let named = window.is_some();
         let reply = answer.reply_header();
         let started = self.serving().and_then(|_| {
             let listener = Arc::new(check_listener(listener)?);
@@ -465,6 +492,10 @@ impl Connection {
                 GuestStream::Unstarted => {}
                 GuestStream::Listening { .. } => return Err(Errno::EEXIST),
                 GuestStream::Stopped => return Err(Errno::EBADF),
+            }
+            if let Some(window) = window {
+                // Unstarted until now, so never named before.
+                let _ = self.stream_window.set(window.into());
             }
             let streams = Arc::new(Mutex::new(Vec::new()));
             let (connection, accepting, accepted) =
@@ -481,7 +512,35 @@ impl Connection {
             *state = GuestStream::Listening { listener, streams };
             Ok(())
         });
+        // Its window, restored, maps what it did before the guest runs (board 14696).
+        let started = match started {
+            Ok(()) if named => self.restore_window().await,
+            started => started,
+        };
         answer.send(started, reply, Vec::new(), Vec::new());
+    }
+
+    /// Maps what its guest's window, restored, maps of its cell's extents, as the persist its VM
+    /// was restored from recorded them ([`crate::memory_backend::Window::restore`]): nothing if
+    /// its VM has no window of its memory backend's (`ENOSYS`), which no request of its then maps.
+    #[cfg(target_os = "linux")]
+    async fn restore_window(&self) -> Result<(), Errno> {
+        let open_cell = self.serving()?.clone();
+        let window = match self.window() {
+            Ok((window, _)) => window,
+            Err(Errno::ENOSYS) => return Ok(()),
+            Err(errno) => return Err(errno),
+        };
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.restore(device, open_cell).await.inspect_err(|errno| {
+            log::error!("cladefsd: restoring the window of extent device {device}: {errno:?}");
+        })
+    }
+
+    /// macOS's VMs have no memory backend, so no pmem window to restore.
+    #[cfg(not(target_os = "linux"))]
+    async fn restore_window(&self) -> Result<(), Errno> {
+        Ok(())
     }
 
     /// Accepts its guest's streams on `listener`, recording each in `streams`, and serves each on
@@ -508,15 +567,7 @@ impl Connection {
                 log::error!("cladefsd: waiting for a guest's stream: {err}");
                 return;
             }
-            // SAFETY: Accepts on a listener this holds, into a descriptor owned below.
-            let accepted = unsafe {
-                libc::accept4(
-                    listener.as_raw_fd(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                    libc::SOCK_CLOEXEC,
-                )
-            };
+            let accepted = accept(listener);
             if accepted < 0 {
                 let err = std::io::Error::last_os_error();
                 match err.raw_os_error() {
@@ -755,13 +806,22 @@ impl Connection {
             });
         answer.named(kind_of(type_), guest_request.as_ref());
         let mut written = vec![0u8; writable];
-        if !on_stream(type_) {
-            // Its response alone, the last bytes of what it writes: the rest zeros.
-            let response = Response { status: Errno::EINVAL.raw() as u32, reserved: 0 };
-            let at = writable - size_of::<Response>();
-            written[at..].copy_from_slice(response.as_bytes());
-            return answer.complete(written, Err(Errno::EINVAL));
-        }
+        // cladefs board 14804: a window's requests within its window ([`Self::window_bounds`]).
+        let bounds = match (on_stream(type_), of_window(type_)) {
+            (true, _) => Ok(BOUNDS),
+            (false, true) => self.window_bounds(),
+            (false, false) => Err(Errno::EINVAL),
+        };
+        let bounds = match bounds {
+            Ok(bounds) => bounds,
+            Err(errno) => {
+                // Its response alone, the last bytes of what it writes: the rest zeros.
+                let response = Response { status: errno.raw() as u32, reserved: 0 };
+                let at = writable - size_of::<Response>();
+                written[at..].copy_from_slice(response.as_bytes());
+                return answer.complete(written, Err(errno));
+            }
+        };
         // cladefs: its bytes held in its tenant's bytes in flight, as a socket's request's data is
         // (TASK-149.35): answered with nothing written if the connection ends waiting for room.
         let bytes = (readable.len() + writable) as u64;
@@ -779,7 +839,7 @@ impl Connection {
         }
         let dialect = Guest { notices: &OnItsQueues, ordered_only };
         let parent = answer.span.parent();
-        let served = handle(&*self, &dialect, BOUNDS, buffers);
+        let served = handle(&*self, &dialect, bounds, buffers);
         let handled = cladefs_core::request::within(guest_request, parent.around(served)).await;
         // What the device wrote: every writable byte, or nothing (`handle`).
         written.truncate(handled.len as usize);
@@ -822,6 +882,76 @@ impl Connection {
             at += piece;
         }
         true
+    }
+
+    /// cladefs board 14804: its guest's pmem window, the VM's memory backend's of the device its
+    /// stream named, and its bytes: found as the first of its requests comes, the VM process's
+    /// memory backend having registered it as it connected, before its guest ran. `EINVAL` if the
+    /// stream named none (a guest of another window's sending them), `ENOSYS` if the backend
+    /// serves none of the device's, as a cell with no window's `MAP` is.
+    #[cfg(target_os = "linux")]
+    fn window(&self) -> Result<(&crate::memory_backend::Window, u64), Errno> {
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        let window = match self.stream_windows.get() {
+            Some(window) => window,
+            None => {
+                let found = self.vm_windows()?;
+                self.stream_windows.get_or_init(|| found)
+            }
+        };
+        let len = window.len(device).ok_or(Errno::ENOSYS)?;
+        Ok((window, len))
+    }
+
+    /// Its VM process's windows, which its memory backend registered: `ENOSYS` if none.
+    #[cfg(target_os = "linux")]
+    fn vm_windows(&self) -> Result<crate::memory_backend::Window, Errno> {
+        use std::os::fd::AsFd;
+        let windows = self.tenant.memory_windows();
+        let found = match &self.peer.process {
+            Some(super::VmProcess::Pidfd(pidfd)) => windows.of(pidfd.as_fd()),
+            // This process's, a test's VM's, whose own pidfd names it as any other would.
+            _ => own_pidfd().and_then(|pidfd| windows.of(pidfd.as_fd())),
+        };
+        let found = found.map_err(|err| {
+            log::warn!("cladefsd: finding a guest stream's window: {err}");
+            Errno::EIO
+        })?;
+        found.ok_or(Errno::ENOSYS)
+    }
+
+    /// Changes its guest's pmem window as `entries` say, through its VM's memory backend.
+    #[cfg(target_os = "linux")]
+    async fn window_map(&self, entries: Vec<WindowEntry>) -> Result<(), Errno> {
+        let open_cell = self.serving()?.clone();
+        let (window, _) = self.window()?;
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.map(device, open_cell, entries).await
+    }
+
+    /// The bounds its guest's window requests keep to: a pmem window's, its VM's memory
+    /// backend's, of whole host pages, if its stream named one ([`Self::window`]); else its cell's
+    /// own DAX window's, of whole map units (`F_STREAM_WINDOW`), which the VMM's second stage
+    /// follows. `EINVAL` if its cell has no window.
+    fn window_bounds(&self) -> Result<Bounds, Errno> {
+        if self.stream_window.get().is_some() {
+            let len = self.pmem_window_len()?;
+            let map_alignment = cladefs_core::pages::page_size();
+            return Ok(Bounds { map_alignment, window: len, ..BOUNDS });
+        }
+        let len = self.serving()?.window_len()?.ok_or(Errno::EINVAL)?;
+        Ok(Bounds { map_alignment: cladefs_core::dax::map_unit(), window: len, ..BOUNDS })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn pmem_window_len(&self) -> Result<u64, Errno> {
+        self.window().map(|(_, len)| len)
+    }
+
+    /// macOS's VMs have no memory backend, so no pmem window.
+    #[cfg(not(target_os = "linux"))]
+    fn pmem_window_len(&self) -> Result<u64, Errno> {
+        Err(Errno::ENOSYS)
     }
 
     /// Its cell, to serve a request with: `EBADF` before it opened one, its halting's errno once a
@@ -867,16 +997,106 @@ fn socket_option(fd: &OwnedFd, name: libc::c_int) -> Option<libc::c_int> {
 /// listening Unix stream socket's, as the VM process may send any descriptor at all.
 fn check_listener(fd: OwnedFd) -> Result<OwnedFd, Errno> {
     let is = |name, value| socket_option(&fd, name) == Some(value);
-    match is(libc::SO_DOMAIN, libc::AF_UNIX)
-        && is(libc::SO_TYPE, libc::SOCK_STREAM)
-        && is(libc::SO_ACCEPTCONN, 1)
-    {
+    match is_unix(&fd) && is(libc::SO_TYPE, libc::SOCK_STREAM) && is_listening(&fd) {
         true => Ok(fd),
         false => Err(Errno::EINVAL),
     }
 }
 
+/// Whether `fd` listens (`SO_ACCEPTCONN`).
+#[cfg(target_os = "linux")]
+fn is_listening(fd: &OwnedFd) -> bool {
+    socket_option(fd, libc::SO_ACCEPTCONN) == Some(1)
+}
+
+/// Whether `fd` listens: macOS's sockets say nothing of it (`SO_ACCEPTCONN` reads `ENOPROTOOPT`),
+/// so one that doesn't fails its first accept, which shuts its stream down ([`accept_streams`]):
+/// its guest's streams refused, nothing else of the daemon's taken.
+#[cfg(target_os = "macos")]
+fn is_listening(_: &OwnedFd) -> bool {
+    true
+}
+
+/// Whether `fd` is a Unix socket's (`SO_DOMAIN`).
+#[cfg(target_os = "linux")]
+fn is_unix(fd: &OwnedFd) -> bool {
+    socket_option(fd, libc::SO_DOMAIN) == Some(libc::AF_UNIX)
+}
+
+/// Whether `fd` is a Unix socket's, as its name's family says: macOS has no `SO_DOMAIN`.
+#[cfg(target_os = "macos")]
+fn is_unix(fd: &OwnedFd) -> bool {
+    // SAFETY: Zeroes are an empty name.
+    let mut name: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut len = size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: Fills `name`, of `len` bytes, with the socket's name.
+    let got = unsafe { libc::getsockname(fd.as_raw_fd(), (&raw mut name).cast(), &mut len) };
+    got == 0 && libc::c_int::from(name.ss_family) == libc::AF_UNIX
+}
+
+/// Accepts a connection on `listener`, close-on-exec, into a descriptor of its own, or -1.
+#[cfg(target_os = "linux")]
+fn accept(listener: &OwnedFd) -> libc::c_int {
+    // SAFETY: Accepts on a listener this holds, into a descriptor its caller owns.
+    unsafe {
+        libc::accept4(
+            listener.as_raw_fd(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            libc::SOCK_CLOEXEC,
+        )
+    }
+}
+
+/// Accepts a connection on `listener`, close-on-exec, into a descriptor of its own, or -1: one
+/// whose sends to a peer gone fail `EPIPE` rather than raise `SIGPIPE` (`SO_NOSIGPIPE`), as
+/// macOS has no `MSG_NOSIGNAL` ([`Reply::write_now`]). macOS has no `accept4`: a fork between the
+/// accept and the flag would hand the child the descriptor, which the daemon never does.
+#[cfg(target_os = "macos")]
+fn accept(listener: &OwnedFd) -> libc::c_int {
+    // SAFETY: Accepts on a listener this holds, into a descriptor its caller owns.
+    let accepted =
+        unsafe { libc::accept(listener.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut()) };
+    if accepted < 0 {
+        return accepted;
+    }
+    let one: libc::c_int = 1;
+    // SAFETY: Sets flags of the descriptor just accepted, its caller's.
+    let set = unsafe {
+        libc::fcntl(accepted, libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::setsockopt(
+                accepted,
+                libc::SOL_SOCKET,
+                libc::SO_NOSIGPIPE,
+                (&raw const one).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            ) == 0
+    };
+    if !set {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: Closes the descriptor just accepted, which nothing else holds.
+        unsafe { libc::close(accepted) };
+        log::warn!("cladefsd: a guest stream's socket's flags: {err}");
+        return -1;
+    }
+    accepted
+}
+
+/// A pidfd of this process (`pidfd_open`).
+#[cfg(target_os = "linux")]
+fn own_pidfd() -> std::io::Result<OwnedFd> {
+    // SAFETY: Opens a pidfd of this process, owned below.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::getpid(), 0) };
+    if pidfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pidfd = libc::c_int::try_from(pidfd).map_err(std::io::Error::other)?;
+    // SAFETY: Just opened, this process's alone.
+    Ok(unsafe { OwnedFd::from_raw_fd(pidfd) })
+}
+
 /// The pid of the process at the other end of `socket` as it connected (`SO_PEERCRED`).
+#[cfg(target_os = "linux")]
 fn peer_pid(socket: &OwnedFd) -> Option<libc::pid_t> {
     let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
     let mut len = size_of::<libc::ucred>() as libc::socklen_t;
@@ -891,6 +1111,24 @@ fn peer_pid(socket: &OwnedFd) -> Option<libc::pid_t> {
         )
     };
     (read == 0 && credentials.pid > 0).then_some(credentials.pid)
+}
+
+/// The pid of the process at the other end of `socket` as it connected (`LOCAL_PEERPID`).
+#[cfg(target_os = "macos")]
+fn peer_pid(socket: &OwnedFd) -> Option<libc::pid_t> {
+    let mut pid: libc::pid_t = 0;
+    let mut len = size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: Reads the peer's pid into `pid`, of `len` bytes.
+    let read = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &mut len,
+        )
+    };
+    (read == 0 && pid > 0).then_some(pid)
 }
 
 /// A request's bytes, held in its tenant's bytes in flight until dropped.
@@ -984,10 +1222,12 @@ impl Backend for Connection {
         Connection::cell(self).map_or(0, |open_cell| open_cell.cell().id)
     }
 
-    /// A stream serves no window's requests, which its VMM's device does: no `PRIVATE`, nor
-    /// `MAP_ZEROS`.
+    /// A pmem window's guest's stream serves its window's requests, which copies on write: its
+    /// `PRIVATE`s and `MAP_ZEROS` (board 14804); a cell's own window's (`F_STREAM_WINDOW`), as that
+    /// window does (hotbed review 225). Another's serves none, its VMM's device does.
     fn copies_on_write(&self) -> bool {
-        false
+        self.stream_window.get().is_some()
+            || self.serving().is_ok_and(|open_cell| open_cell.window_copies().unwrap_or(false))
     }
 
     async fn read(
@@ -1036,14 +1276,27 @@ impl Backend for Connection {
         extents.iter().try_for_each(|extent| open_cell.free(*extent))
     }
 
-    /// Refused before it is served ([`on_stream`]).
-    async fn map_many(&self, _: &[WindowMapping], _: bool) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
+    /// A window's `MAP`: a pmem window's through its VM's memory backend, once its VM process
+    /// applied it (board 14804), the extents' checks (sealed, the cell's to read) the backend's,
+    /// as it places their pages; else its cell's own window's, as its VMM's queues would have it
+    /// (`F_STREAM_WINDOW`), the VMM's second stage following. A guest's asks no warming.
+    async fn map_many(&self, mappings: &[WindowMapping], _: bool) -> Result<(), Errno> {
+        if self.stream_window.get().is_none() {
+            self.serving()?.map_many(mappings).await?;
+            self.peer.acks.made_taking().await;
+            return Ok(());
+        }
+        self.pmem_map_many(mappings).await
     }
 
-    /// Refused before it is served ([`on_stream`]).
-    async fn unmap(&self, _: u64, _: u64) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
+    /// A window's `UNMAP`, as its `MAP` ([`Backend::map_many`]).
+    async fn unmap(&self, at: u64, len: u64) -> Result<(), Errno> {
+        if self.stream_window.get().is_none() {
+            self.serving()?.unmap(at, len)?;
+            self.peer.acks.made_taking().await;
+            return Ok(());
+        }
+        self.pmem_unmap(at, len).await
     }
 
     async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Errno> {
@@ -1064,13 +1317,106 @@ impl Backend for Connection {
     }
 }
 
-/// What a guest's requests ask of the cell besides: refused before they are served
+/// A pmem window's changes, through its VM's memory backend (board 14804): Linux's alone, whose
+/// VMs' memory a memory backend serves.
+impl Connection {
+    #[cfg(target_os = "linux")]
+    async fn pmem_map_many(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
+        use cladefs_core::MappingContents;
+        let entries = (mappings.iter())
+            .map(|&WindowMapping { window_offset: at, len, contents }| match contents {
+                MappingContents::Extent { extent, offset } => {
+                    WindowEntry::Extent { at, len, extent, offset }
+                }
+                MappingContents::Zeros => WindowEntry::Zeros { at, len },
+            })
+            .collect();
+        self.window_map(entries).await
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn pmem_unmap(&self, at: u64, len: u64) -> Result<(), Errno> {
+        self.window_map(vec![WindowEntry::Unmap { at, len }]).await
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn pmem_map_many(&self, _: &[WindowMapping]) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn pmem_unmap(&self, _: u64, _: u64) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prefault_pmem(&self, at: u64, len: u64) {
+        let (Ok(open_cell), Ok((window, _)), Some(device)) =
+            (self.serving(), self.window(), self.stream_window.get())
+        else {
+            return;
+        };
+        window.prefault(device, open_cell.clone(), at, len);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn prefault_pmem(&self, _: u64, _: u64) {}
+
+    /// Faults in the pages its cell's own window maps from `at`, `len` bytes, ahead of the
+    /// guest's touches (`MAP_PREFAULT` over the stream, `F_STREAM_WINDOW`), on a task of its own,
+    /// as it must not wait: each mapped in its VMM's second stage as a fault of the guest's would
+    /// have it, in its turn with the connection's other page-ins (TASK-149.34), so that the
+    /// guest's access faults on nothing, as its VMM's prefault had it on the queues. A hint: a
+    /// page that fails is left to the guest's access, as are all of one asked while another is
+    /// under way, so that hints pile up nothing behind the guest's own faults (hotbed review 225).
+    fn prefault_window(&self, at: u64, len: u64) {
+        let Some(window) = self.window.with(Mutex::lock).clone() else {
+            return;
+        };
+        if self.prefaulting.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        /// Says the prefault is done as it goes, however it ends.
+        struct Done(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let done = Done(self.prefaulting.clone());
+        let page_ins = self.page_ins.clone();
+        let unit = cladefs_core::dax::map_unit();
+        drop(tokio::spawn(async move {
+            let _done = done;
+            for offset in (at..at.saturating_add(len)).step_by(unit as usize) {
+                let Ok(_turn) = page_ins.acquire().await else {
+                    return;
+                };
+                if window.fault(offset, cladefs_core::Access::Read).await.is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+}
+
+/// What a guest's requests ask of the cell besides: a pmem window's hints (board 14804). Its
+/// `PRIVATE` changes nothing, a store's page copied in the VM process's kernel, with no exit; its
+/// `MAP_PREFAULT` has the pages mapped installed ahead of the guest's touches, which then fault
+/// on nothing, rather than as each is touched. The rest refused before they are served
 /// ([`on_stream`]), its VMM's device's.
 impl GuestBackend for Connection {
-    fn prefault(&self, _: u64, _: u64) {}
+    /// A pmem window's through its VM's memory backend; a cell's own window's (`F_STREAM_WINDOW`)
+    /// faulted in here ([`Connection::prefault_window`]).
+    fn prefault(&self, at: u64, len: u64) {
+        match self.stream_window.get() {
+            Some(_) => self.prefault_pmem(at, len),
+            None => self.prefault_window(at, len),
+        }
+    }
 
     async fn make_private(&self, _: u64, _: u64) -> Result<(), Errno> {
-        Err(Errno::EINVAL)
+        Ok(())
     }
 
     async fn answer_stats(&self, _: u64, _: Option<&str>) -> Result<(), Errno> {

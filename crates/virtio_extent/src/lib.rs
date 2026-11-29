@@ -63,7 +63,7 @@ pub use cladefs::extent_requests::{
 pub use requests::{Requests, Served};
 #[cfg(target_os = "linux")]
 pub use window::dax_window_at;
-pub use window::{DaxWindowError, PrefaultGuestMemory, WindowVm};
+pub use window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowVm};
 #[cfg(not(target_os = "linux"))]
 pub use window::{is_window, window_fault};
 pub use workers::{Popped, QueueInterrupt, RequestQueue, WorkerQueue, Workers};

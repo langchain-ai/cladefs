@@ -2168,6 +2168,16 @@ impl Dax {
     }
 
     /// Checks the window's range for a mapping of `len` bytes at `offset`.
+    /// The window's size in bytes.
+    pub fn size(&self) -> u64 {
+        self.window.size()
+    }
+
+    /// Whether its second stage copies on write, as a writer's does (backlog doc-13).
+    pub fn copies(&self) -> bool {
+        self.window.copying
+    }
+
     pub fn check_range(&self, offset: u64, len: u64) -> Result<()> {
         self.window.check_range(offset, len)
     }

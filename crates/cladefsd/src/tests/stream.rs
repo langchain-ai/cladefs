@@ -40,12 +40,17 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        Self::windowed(None)
+    }
+
+    /// Its guest's window the VM's pmem device `window`, if given (board 14804).
+    fn windowed(window: Option<&str>) -> Self {
         host();
         let dir = tempfile::tempdir().unwrap();
         let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
         let listener = dir.path().join("vsock.sock_5000");
         let bound = UnixListener::bind(&listener).unwrap();
-        cell.guest_stream(false, TOKEN, bound.as_fd()).unwrap();
+        cell.guest_stream(false, TOKEN, window, bound.as_fd()).unwrap();
         // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
         drop(bound);
         Self { cell, served, listener, _dir: dir }
@@ -230,6 +235,38 @@ fn a_guests_data_requests_are_served_on_its_stream() {
     rig.finish();
 }
 
+/// cladefs board 14804: a stream naming its guest's pmem window takes its window's requests, `MAP`,
+/// `UNMAP` and `PRIVATE`, which the VM's memory backend maps: where it serves no window, as here,
+/// with no backend, each fails `ENOSYS`, as a cell with no window's `MAP` does, and its data
+/// requests are served still.
+#[test]
+fn window_requests_need_the_vms_window() {
+    let rig = Rig::windowed(Some("extents"));
+    let cell = rig.cell.cell();
+    let mut stream = rig.stream();
+    let window = doc4::UnmapArgs { window_offset: 0, len: (BLOCK as u64).to_le() };
+    let map = bytes(
+        doc4::VIRTIO_EXTENT_T_MAP,
+        doc4::VIRTIO_EXTENT_MAP_ZEROS,
+        Some(doc4::MapArgs {
+            id: ExtentIdLe { cell: cell.to_le(), sequence: 1u64.to_le() },
+            offset: 0,
+            len: (BLOCK as u64).to_le(),
+            window_offset: 0,
+        }),
+        &[],
+    );
+    let unmap = bytes(doc4::VIRTIO_EXTENT_T_UNMAP, 0, Some(window), &[]);
+    let private = bytes(doc4::VIRTIO_EXTENT_T_PRIVATE, 0, Some(window), &[]);
+    for refused in [map, unmap, private] {
+        assert_eq!(request(&mut stream, &refused, RESPONSE), (vec![], errno(Errno::ENOSYS)));
+    }
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let (written, status) = request(&mut stream, &info, size_of::<Info>() + RESPONSE);
+    assert_eq!((written.len(), status), (size_of::<Info>(), 0));
+    rig.finish();
+}
+
 /// A write sent again on a stream, as its guest does once its connection is lost, its first send
 /// having sealed its extent, succeeds, changing nothing, its commit made: as a `WRITE_COMMIT`
 /// sent twice. Other bytes, or bytes past what the extent holds, are refused still (`EPERM`), as a
@@ -345,14 +382,17 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
     // Neither listening, nor a stream's.
     let (unconnected, _) = UnixStream::pair().unwrap();
-    assert_eq!(cell.guest_stream(false, TOKEN, unconnected.as_fd()).err(), Some(Errno::EINVAL));
+    assert_eq!(
+        cell.guest_stream(false, TOKEN, None, unconnected.as_fd()).err(),
+        Some(Errno::EINVAL)
+    );
     let datagram = std::os::unix::net::UnixDatagram::unbound().unwrap();
-    assert_eq!(cell.guest_stream(false, TOKEN, datagram.as_fd()).err(), Some(Errno::EINVAL));
+    assert_eq!(cell.guest_stream(false, TOKEN, None, datagram.as_fd()).err(), Some(Errno::EINVAL));
     let path = dir.path().join("vsock.sock_5000");
     let bound = UnixListener::bind(&path).unwrap();
-    cell.guest_stream(true, TOKEN, bound.as_fd()).unwrap();
+    cell.guest_stream(true, TOKEN, None, bound.as_fd()).unwrap();
     let again = UnixListener::bind(dir.path().join("again")).unwrap();
-    assert_eq!(cell.guest_stream(false, TOKEN, again.as_fd()).err(), Some(Errno::EEXIST));
+    assert_eq!(cell.guest_stream(false, TOKEN, None, again.as_fd()).err(), Some(Errno::EEXIST));
     drop(bound);
     let mut stream = UnixStream::connect(&path).unwrap();
     stream.write_all(&TOKEN).unwrap();

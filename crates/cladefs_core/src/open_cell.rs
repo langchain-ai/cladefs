@@ -1712,6 +1712,20 @@ impl OpenCell {
         Ok(())
     }
 
+    /// Whether the cell's DAX window copies on write, as a writer's does (backlog doc-13): none,
+    /// without a window.
+    pub fn window_copies(&self) -> Result<bool> {
+        let dax = self.dax.lock(&self.halt)?;
+        Ok(dax.as_ref().is_some_and(Dax::copies))
+    }
+
+    /// The DAX window's length in bytes, if the cell has one: what a guest's `MAP`, `UNMAP` and
+    /// `PRIVATE` sent over its stream keep within (`VIRTIO_EXTENT_F_STREAM_WINDOW`).
+    pub fn window_len(&self) -> Result<Option<u64>> {
+        let dax = self.dax.lock(&self.halt)?;
+        Ok(dax.as_ref().map(Dax::size))
+    }
+
     /// The DAX window's mappings, in order: what a snapshot of the VM records, to map them again
     /// where it is restored, at the same offsets, with [`OpenCell::map_many`]. Without a
     /// window, none. cladefs: a VM process with private pages, which no mapping names the bytes

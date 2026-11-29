@@ -137,6 +137,7 @@ static const struct cladefs_data_ops cladefs_dax_data_ops;
 static int cladefs_dax_break_layouts(struct inode *inode, loff_t start);
 static int cladefs_dax_zero_tail(struct inode *inode, loff_t old, loff_t size);
 static void cladefs_dax_put_region(struct cladefs_dax *dax, struct cladefs_dax_region *region);
+static bool cladefs_dax_reclaim(struct cladefs_dax *dax);
 
 static struct cladefs_dax *cladefs_dax_of(struct inode *inode)
 {
@@ -275,6 +276,33 @@ static long cladefs_dax_mapped(struct cladefs_dax *dax, struct cladefs_dax_range
 }
 
 /*
+ * cladefs: whether a map that failed `err` is tried again: -ENOMEM, the host's mappings of a pmem
+ * window spent (its VM's share of vm.max_map_count, boards 14703 and 14853), once a range is
+ * reclaimed, whose UNMAP gave some back, as a full window's are. Other inodes' ranges alone, tried
+ * (cladefs_dax_reclaim_range), as its caller holds its file's semaphore for writing, so dax.c's
+ * lock order holds. None reclaimed, the map fails as a full window does (cladefs_dax_map_err).
+ */
+static bool cladefs_dax_map_again(struct cladefs_dax *dax, int err)
+{
+	if (err != -ENOMEM)
+		return false;
+	atomic_long_inc(&dax->maps_spent);
+	return cladefs_dax_reclaim(dax);
+}
+
+/*
+ * cladefs: a map's error, as its caller takes it: the host's mappings spent, with nothing reclaimed
+ * under its file's semaphore, -EAGAIN, room may come (cladefs hotbed review 225). A fault makes
+ * room holding only what it holds, and tries again (cladefs_dax_make_room), as a read's or a write's
+ * map does (cladefs_dax_get_range, cladefs_dax_map_missing), whose own file's ranges it may then
+ * reclaim; failing as a full window does once none comes.
+ */
+static int cladefs_dax_map_err(int err)
+{
+	return err == -ENOMEM ? -EAGAIN : err;
+}
+
+/*
  * cladefs: maps the `count` maps `maps`, of `range`'s pages, in as few requests as the device takes,
  * or one by one if that fails, to say which: a sealed extent the device doesn't hold (-ENOENT),
  * never written, as zeros, a hole, as Fxfs reads it. An
@@ -315,23 +343,32 @@ static long cladefs_dax_map_all(struct cladefs_dax *dax, struct cladefs_dax_rang
 		trace_cladefs_dax_map(rebind ? CLADEFS_TRACE_MAP_REBIND : CLADEFS_TRACE_MAP_RANGE,
 				   range->file->ino, maps[0].window_offset, len, count);
 	}
-	err = cladefs_dax_device_map_many(dax, maps, count);
+	do {
+		err = cladefs_dax_device_map_many(dax, maps, count);
+	} while (cladefs_dax_map_again(dax, err));
 	atomic64_add(count, &dax->maps[CLADEFS_DAX_RANGE]);
 	for (i = 0; i < count; i++) {
 		struct cladefs_device_map *map = &maps[i];
 
 		if (err) {
 			/* If they failed, mapped again one by one, to say which, and why. */
-			int one = i && cladefs_dax_should_fail_fallbacks() ? -EIO :
-				  map->zeros ?
-				  cladefs_device_map_zeros(dax->dev, map->window_offset, map->len) :
-				  cladefs_device_map(dax->dev, map->cell, map->sequence, map->offset,
-						  map->len, map->window_offset, map->prefault);
+			int one;
 
+			do {
+				one = i && cladefs_dax_should_fail_fallbacks() ? -EIO :
+				      map->zeros ?
+				      cladefs_device_map_zeros(dax->dev, map->window_offset, map->len) :
+				      cladefs_device_map(dax->dev, map->cell, map->sequence, map->offset,
+							 map->len, map->window_offset, map->prefault);
+			} while (cladefs_dax_map_again(dax, one));
 			if (one == -ENOENT && !map->zeros) {
 				map->zeros = true;
-				one = cladefs_device_map_zeros(dax->dev, map->window_offset, map->len);
+				do {
+					one = cladefs_device_map_zeros(dax->dev, map->window_offset,
+								       map->len);
+				} while (cladefs_dax_map_again(dax, one));
 			}
+			one = cladefs_dax_map_err(one);
 			if (one == -EPERM)
 				atomic64_inc(&dax->open_maps);
 			if (one == -EPERM && rebind)
@@ -1113,6 +1150,8 @@ static int cladefs_dax_region_map(struct cladefs_dax *dax, struct cladefs_dax_re
 		WRITE_ONCE(region->mapped, to);
 	else if (err == -EPERM)
 		atomic64_inc(&dax->open_maps);
+	else if (err == -ENOMEM)
+		atomic_long_inc(&dax->maps_spent);
 	else if (err != -ENOENT)
 		pr_warn("cladefs: mapping pages %lu to %lu of extent %llx:%llu, of %lu pages, at %llu of the DAX window failed: %d\n",
 			from, to, region->cell, region->sequence, region->pages,
@@ -1191,9 +1230,12 @@ out:
 	cladefs_dax_put_region(dax, region);
 	/*
 	 * Its region can't reach it, its extent was never written, or is open still: a range of its
-	 * own maps it, or the holes it is.
+	 * own maps it, or the holes it is. The host's mappings of a pmem window spent (-ENOMEM): a
+	 * range of its own too, whose map reclaims for room (cladefs_dax_map_again), which this, under
+	 * its region's lock, can't.
 	 */
-	return err == -EXDEV || err == -ENOENT || err == -EPERM ? NULL : ERR_PTR(err);
+	return err == -EXDEV || err == -ENOENT || err == -EPERM || err == -ENOMEM ? NULL :
+										      ERR_PTR(err);
 }
 
 /*
@@ -1251,10 +1293,13 @@ static struct cladefs_dax_range *cladefs_dax_get_range(struct inode *inode, pgof
 	struct cladefs_dax *dax = cladefs_dax_of(inode);
 	struct cladefs_dax_range *range, *new;
 	unsigned long pages;
-	long mapped;
+	unsigned int waits = 0;
+	long mapped, seen;
 	int err;
 	cladefs_nofs_scope();
 
+again:
+	seen = atomic_long_read(&dax->released);
 	cladefs_nofs_down_read(&file->sem);
 	range = xa_load(&file->ranges, chunk);
 	if (range)
@@ -1312,6 +1357,16 @@ static struct cladefs_dax_range *cladefs_dax_get_range(struct inode *inode, pgof
 		cladefs_dax_free_range(dax, new, 0);
 	}
 	cladefs_nofs_up_write(&file->sem);
+	/*
+	 * cladefs: the host's mappings spent (cladefs_dax_map_err): room made, its semaphore let go,
+	 * and tried again, but by a fault, which makes room itself (hotbed review 225).
+	 */
+	if (err == -EAGAIN && !fault) {
+		if (++waits > CLADEFS_DAX_NO_ROOM_WAITS)
+			return ERR_PTR(-ENOSPC);
+		cladefs_dax_make_room(dax, seen);
+		goto again;
+	}
 	if (err)
 		return ERR_PTR(err);
 	range = new;
@@ -1539,15 +1594,17 @@ static void cladefs_dax_hole(struct iomap *iomap, loff_t length)
  * failures seed 1669). Prefaulted if `prefault`, a read's (cladefs_dax_map_pages).
  */
 static int cladefs_dax_map_missing(struct inode *inode, struct cladefs_dax_range *range,
-				unsigned long first, unsigned long last, bool prefault)
+				unsigned long first, unsigned long last, bool prefault, bool fault)
 {
 	struct cladefs_dax_file *file = range->file;
 	struct cladefs_dax *dax = cladefs_dax_of(inode);
 	unsigned long page, to;
-	long mapped;
+	unsigned int waits = 0;
+	long mapped, seen;
 	int err;
 
 	for (;;) {
+		seen = atomic_long_read(&dax->released);
 		cladefs_nofs_down_read(&file->sem);
 		if (cladefs_dax_pages_next_unmapped(range->state, first, last) == last)
 			return 0;
@@ -1562,6 +1619,16 @@ static int cladefs_dax_map_missing(struct inode *inode, struct cladefs_dax_range
 			err = mapped < 0 ? mapped : 0;
 		}
 		cladefs_nofs_up_write(&file->sem);
+		/*
+		 * cladefs: the host's mappings spent (cladefs_dax_map_err): room made, the semaphore let
+		 * go, and tried again, but by a fault, which makes room itself (hotbed review 225).
+		 */
+		if (err == -EAGAIN && !fault) {
+			if (++waits > CLADEFS_DAX_NO_ROOM_WAITS)
+				return -ENOSPC;
+			cladefs_dax_make_room(dax, seen);
+			continue;
+		}
 		if (err)
 			return err;
 	}
@@ -1623,7 +1690,7 @@ static int cladefs_dax_iomap_read(struct inode *inode, loff_t pos, loff_t length
 					   min_t(u64, range->pages,
 						 page + DIV_ROUND_UP(offset_in_page(pos) + length,
 								     PAGE_SIZE)),
-					   true);
+					   true, fault);
 		if (err) {
 			cladefs_dax_put_range(dax, range);
 			return err;
@@ -2543,7 +2610,7 @@ static int cladefs_dax_iomap_write(struct inode *inode, loff_t pos, loff_t lengt
 	end = min_t(loff_t, end, start + ((loff_t)min(range->pages, first + dax->iomap_pages) <<
 					  PAGE_SHIFT));
 	pages = DIV_ROUND_UP(end - start, PAGE_SIZE) - first;
-	err = cladefs_dax_map_missing(inode, range, first, first + pages, false);
+	err = cladefs_dax_map_missing(inode, range, first, first + pages, false, fault);
 	if (err)
 		goto put;
 	if (zero) {
