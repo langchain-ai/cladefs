@@ -1341,3 +1341,90 @@ fn drains_end_memory_backends() {
     let after = protocol::recv::<ToVmm>(&vmm.stream);
     assert!(matches!(after, Err(protocol::FrameError::Gone)), "{after:?}");
 }
+
+#[ignore = "board 15066: untrusted Handshake pmem sizes summing past u64::MAX panic image_layout"]
+#[test]
+fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let (socket, serving) = versions.serve_fork(versions.version, "overflow", PERSIST_DEADLINE);
+    let stream = UnixStream::connect(&socket).unwrap();
+    let uffd = userfaultfd();
+    // Each region individually passes `offset.checked_add(size)` and `base.checked_add(size)`,
+    // yet their sum overflows `u64` in `image_layout` (`at += size as u64`).
+    let huge = (u64::MAX - ps + 1) as usize;
+    let regions = vec![
+        GuestRegion {
+            base_host_virt_addr: ps,
+            size: (16 * ps) as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        },
+        GuestRegion {
+            base_host_virt_addr: 0,
+            size: huge,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: Some("a".into()),
+        },
+        GuestRegion {
+            base_host_virt_addr: 0,
+            size: huge,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: Some("b".into()),
+        },
+    ];
+    protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
+    let joined = serving.join();
+    assert!(
+        matches!(joined, Ok(Err(_))),
+        "hostile handshake must be refused cleanly with Ok(Err(_)), got panic/Ok: {joined:?}"
+    );
+}
+
+#[ignore = "board 15066: untrusted Handshake with duplicate pmem_id is accepted and collides image_at"]
+#[test]
+fn audit_handshake_duplicate_pmem_id_is_refused() {
+    let ps = page_size();
+    let versions = Versions::of(&pattern(2, (16 * ps) as usize), 0..0);
+    let (socket, serving) = versions.serve_fork(versions.version, "dup", PERSIST_DEADLINE);
+    let base = reserve(16 * ps);
+    let win_a = reserve(4 * ps);
+    let win_b = reserve(4 * ps);
+    let stream = UnixStream::connect(&socket).unwrap();
+    let uffd = userfaultfd();
+    let regions = vec![
+        GuestRegion {
+            base_host_virt_addr: base.as_ptr() as u64,
+            size: (16 * ps) as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        },
+        GuestRegion {
+            base_host_virt_addr: win_a.as_ptr() as u64,
+            size: (4 * ps) as usize,
+            offset: 16 * ps,
+            page_size: ps as usize,
+            pmem_id: Some("dup".into()),
+        },
+        GuestRegion {
+            base_host_virt_addr: win_b.as_ptr() as u64,
+            size: (4 * ps) as usize,
+            offset: 20 * ps,
+            page_size: ps as usize,
+            pmem_id: Some("dup".into()),
+        },
+    ];
+    protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
+    // If accepted, the backend sends Map frames instead of closing with an error.
+    let first = protocol::recv::<ToVmm>(&stream);
+    drop(stream);
+    let joined = serving.join().unwrap();
+    assert!(
+        joined.is_err() && matches!(first, Err(protocol::FrameError::Gone)),
+        "duplicate pmem_id handshake must be refused before mapping; first={first:?}, joined={joined:?}"
+    );
+}

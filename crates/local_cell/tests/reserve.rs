@@ -300,3 +300,144 @@ async fn writes_within_a_grant_are_never_refused() {
     assert_eq!(cell.granted().unwrap(), None);
     assert_eq!(footprint.pledged(), 0, "{held} held for the grant, given back");
 }
+
+#[ignore = "board 15062: grant + free of inherited extents bypasses disk allowance and starves disk"]
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_grant_free_inherited_bypasses_disk_cap_and_starves_disk() {
+    use bucket_cell::layout::{Location, test_cell};
+    use bucket_cell::recovery::State;
+    use local_cell::Parent;
+    use std::sync::Arc;
+
+    const MIB: u64 = 1 << 20;
+    let dir = MemDir::with_capacity(1 << 30);
+    let parent_cell = test_cell(99);
+    let mut parent_state = State::new(parent_cell);
+    parent_state.capacity = Some(1 << 30);
+    for seq in 1..=16u64 {
+        parent_state.extents.insert(
+            ExtentId::new(parent_cell.id, seq),
+            Location { key: "seg0".into(), offset: (seq - 1) * MIB, len: MIB },
+        );
+    }
+    let parent_state = Arc::new(parent_state);
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let keys = Ring::writing_under(CELL, extent_frame::Secret::from_bytes(&UNKEPT_DEK));
+    let checkpoint = LocalCheckpoint::fork(
+        Parent { cell: parent_cell, version: 1, at: 0, epoch: 1 },
+        &parent_state,
+        Vec::new(),
+    );
+    LocalCell::make_ephemeral(
+        &dir,
+        description,
+        None,
+        None,
+        &checkpoint,
+        keys.encrypting(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    let opening = EphemeralOpening { parent: Some(parent_state), keys, cache: None, held: None };
+    let cell = LocalCell::recover_unmade(dir.clone())
+        .unwrap()
+        .open_ephemeral(Options::default(), opening)
+        .unwrap();
+    cell.made().unwrap();
+
+    let (disk, footprint) = (dir.disk().disk().clone(), dir.footprint());
+    // Host disk allows only 4 MiB of local data beyond the tiny empty cell directory.
+    let allowance = disk.cells.charged() + 4 * MIB;
+    disk.govern(allowance, RECORDS, false);
+
+    // Granting 16 MiB succeeds with 0 bytes admitted because 16 MiB of parent extents live in the
+    // bucket and count in `space.unavailable()`.
+    cell.grant(16 * MIB).unwrap();
+    assert!(
+        disk.cells.charged() <= allowance,
+        "initial grant should not exceed allowance: charged {} > {allowance}",
+        disk.cells.charged()
+    );
+
+    // Freeing the 16 MiB of bucket-resident parent extents must NOT inflate host-disk charges past
+    // the 4 MiB allowance nor let the cell write 16 MiB of new local data past the disk cap.
+    for seq in 1..=16u64 {
+        cell.free(ExtentId::new(parent_cell.id, seq)).unwrap();
+    }
+    let charged_after_free = disk.cells.charged();
+    let pledged_after_free = footprint.pledged();
+    // Attempt to write 16 MiB of brand-new local own extents on a 4 MiB allowance.
+    let mut written_extents = 0u64;
+    for seq in 1..=16u64 {
+        if cell.write(ExtentId::new(CELL.id, seq), 0, &noise(seq, MIB as usize)).await.is_ok() {
+            written_extents += 1;
+        }
+    }
+    assert!(
+        charged_after_free <= allowance && footprint.bytes() <= allowance,
+        "freeing inherited bucket extents inflated disk.cells.charged() to {charged_after_free} (pledged={pledged_after_free}) > allowance {allowance}, and allowed {written_extents} MiB of new local writes (footprint.bytes()={})",
+        footprint.bytes()
+    );
+}
+
+#[ignore = "board 15062: overwriting an open extent within a small grant bypasses disk allowance"]
+#[tokio::test(flavor = "multi_thread")]
+async fn audit_grant_overwrite_open_extent_bypasses_disk_cap() {
+    const MIB: u64 = 1 << 20;
+    let dir = MemDir::with_capacity(1 << 30);
+    let cell = new_cell_of(&dir, Kept::Ephemeral, Options::default());
+    let (disk, footprint) = (dir.disk().disk().clone(), dir.footprint());
+    let allowance = disk.cells.charged() + footprint.admitted(MIB, MIB);
+    disk.govern(allowance, RECORDS, false);
+
+    cell.grant(MIB).unwrap();
+    let ext = ExtentId::new(CELL.id, 1);
+    cell.write(ext, 0, &noise(1, MIB as usize)).await.unwrap();
+    // Overwriting the open 1 MiB extent 8 times grows the open segment by 8 MiB while `grows == 0`.
+    for i in 2..=9u64 {
+        let _ = cell.write(ext, 0, &noise(i, MIB as usize)).await;
+    }
+    assert!(
+        footprint.bytes() <= allowance && disk.cells.charged() <= allowance,
+        "open-extent overwrites bypassed allowance {allowance}: bytes={}, charged={}",
+        footprint.bytes(),
+        disk.cells.charged()
+    );
+}
+
+#[ignore = "board 15063: closing a granted cell and removing its dir permanently leaks allotment/total pledged"]
+#[test]
+fn audit_closed_cell_grant_leaks_allotment_pledge_across_remove() {
+    use local_cell::{Host, HostDir, footprint, remove_cell_dir_on};
+    use std::sync::Arc;
+
+    const MIB: u64 = 1 << 20;
+    let host = Host::new();
+    let root = tempfile::tempdir().unwrap();
+    let allotment = footprint::allotment_on(&host, root.path()).unwrap();
+    let cell_path = root.path().join("cell");
+    std::fs::create_dir(&cell_path).unwrap();
+
+    let desc = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let dir = HostDir::new_on(&host, &cell_path).unwrap();
+    let cell = Arc::new(LocalCell::create(dir, desc, Options::default()).unwrap());
+    cell.grant(4 * MIB).unwrap();
+    let granted_pledge = allotment.pledged();
+    assert!(granted_pledge >= 4 * MIB, "expected grant pledge, got {granted_pledge}");
+
+    // Hold a stale Arc across close + remove (like a reader holding a closed LocalCell, board 5442).
+    let stale = Arc::clone(&cell);
+    futures::executor::block_on(cell.close()).unwrap();
+    let after_close = allotment.pledged();
+
+    remove_cell_dir_on(&host, &cell_path).unwrap();
+    drop(cell);
+    drop(stale);
+    assert_eq!(
+        (after_close, allotment.pledged(), footprint::total_on(&host).pledged()),
+        (0, 0, 0),
+        "close() leaked grant pledge ({after_close}) and remove_cell_dir permanently leaked allotment.pledged()={} and total.pledged()={}",
+        allotment.pledged(),
+        footprint::total_on(&host).pledged(),
+    );
+}

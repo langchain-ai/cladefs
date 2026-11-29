@@ -326,6 +326,62 @@ fn streams_past_the_protocols_bounds_are_closed() {
     rig.finish();
 }
 
+#[cfg(target_os = "linux")]
+#[ignore = "board 15067: authenticated stream reconnects during an in-flight request spawn unbounded threads"]
+#[test]
+fn audit_authenticated_reconnects_spawn_unbounded_threads() {
+    let rig = Rig::new();
+    // Hold stream 1's request in flight by opening a stream whose request is blocked on a tight
+    // tenant in-flight budget (or by filling stream 1's reply path after sending requests).
+    // Even simpler: set tenant in-flight limit to 1 byte so stream 1's INFO request parks in
+    // `take_in_flight` while we open 40 authenticated streams that all drop `Pending` immediately
+    // and park in `streaming.wait_idle()` (2 OS threads each = 80+ threads).
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let mut first = rig.stream();
+    // Warm up and verify the stream works.
+    assert_eq!(request(&mut first, &info, size_of::<Info>() + RESPONSE).1, 0);
+
+    let tenant = crate::server::default_tenant().unwrap();
+    tenant.in_flight().set_budget(Some(1));
+    tenant.in_flight().add(1);
+
+    // Send a request on `first`; its readable+writable > 1 while `held == 1` so it parks in
+    // `take_in_flight`, keeping `streaming.in_flight == 1`.
+    send(&mut first, 1, &info, size_of::<Info>() + RESPONSE);
+    // Give the reader thread a moment to admit the request.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+
+    let count_stream_threads = || -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                std::fs::read_to_string(e.path().join("comm"))
+                    .is_ok_and(|c| c.trim().starts_with("cladefsd stream"))
+            })
+            .count()
+    };
+
+    let mut extra = Vec::new();
+    for _ in 0..40 {
+        extra.push(rig.stream());
+    }
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let threads = count_stream_threads();
+
+    // Release the blocked request so cleanup completes cleanly.
+    tenant.in_flight().sub(1);
+    tenant.in_flight().set_budget(None);
+    drop(extra);
+    drop(first);
+    rig.finish();
+
+    assert!(
+        threads <= 24,
+        "40 authenticated reconnects spawned {threads} concurrent stream threads (expected bounded <= 24)"
+    );
+}
+
 /// A stream its guest's kernel connects, beginning with the device's token, supersedes those before
 /// it, which are shut down: its guest connected again, as after a reset, and is served on the new
 /// one, however many times (hotbed review 210).

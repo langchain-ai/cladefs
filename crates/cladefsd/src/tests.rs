@@ -9566,3 +9566,37 @@ fn promote_ephemeral_review_236_regressions() {
         "promotion must account segment bytes against upload budget (#1223)"
     );
 }
+
+#[cfg(not(madsim))]
+#[ignore = "board 15065: failed promotion leaving PROMOTING_MARKER permanently blocks DeleteCell with EBUSY"]
+#[test]
+fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let daemon = crate::Daemon::process();
+
+    let cell_path = dir.path().join("stuck-promoting");
+    control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &cell_path,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+
+    // Simulate a promotion that prepared an unpromoted Head (end == 0) and wrote PROMOTING_MARKER
+    // before failing/crashing prior to swapping Head.
+    control(crate::promote::prepare_on(daemon, cell_path.clone(), 0)).unwrap();
+    control(crate::promote::abort_on(daemon, cell_path.clone())).unwrap();
+    local_cell::mark_promoting_on(daemon.host.local(), &cell_path).unwrap();
+
+    // No promotion is running, Head.end == 0, yet DeleteCell refuses with EBUSY forever.
+    let res = delete_cell(&cell_path);
+    assert!(
+        res.is_ok(),
+        "DeleteCell permanently refused unpromoted cell with PROMOTING_MARKER: {res:?}"
+    );
+}
