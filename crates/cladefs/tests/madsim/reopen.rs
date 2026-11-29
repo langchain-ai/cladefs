@@ -118,9 +118,9 @@ async fn reopened_daemons_compute_what_live_ones_hold() {
 }
 
 /// Board 15027: a host whose part cache disk died serves on, that shard offline, and boots again,
-/// the shard offline from the start: one disk of a JBOD dying, and a restart, take no host down.
+/// the shard offline from the start: one disk of a JBOD dying, and a restart, take no host down;
+/// once the disk returns, probes initialize the shard and bring it back online.
 #[madsim::test]
-#[ignore = "board 15027: a host whose cache disk died boots not again until the disk is back"]
 async fn hosts_whose_cache_disk_died_boot_again() {
     let (bucket, _) = crate::world();
     let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT, None);
@@ -129,33 +129,58 @@ async fn hosts_whose_cache_disk_died_boot_again() {
     served(host, crate::STARTED_WITHIN).await.unwrap();
     host_fs::faults::kill_disk(host, &roots[0].join("cache1"));
     crate::restart_host(host).await;
-    served(host, crate::STARTED_WITHIN).await.expect("a host with one cache disk dead boots");
+    let daemon =
+        served(host, crate::STARTED_WITHIN).await.expect("a host with one cache disk dead boots");
+    let held = daemon.held();
+    let cache = held.part_cache.expect("part cache open in degraded mode");
+    assert!(cache.shards[0].is_some(), "healthy shard 0 initialized");
+    assert!(cache.shards[1].is_none(), "dead shard 1 starts offline/uninitialized");
+
+    host_fs::faults::revive_disk(host, &roots[0].join("cache1"));
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let cache = daemon.held().part_cache.expect("part cache");
+        if cache.shards.iter().all(Option::is_some) && cache.bytes.is_some() {
+            break;
+        }
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "revived shard 1 did not initialize within 30s: {cache:?}"
+        );
+        madsim::time::sleep(Duration::from_millis(250)).await;
+    }
 }
 
-/// Board 15049: a failed part-cache eviction (`Evicted::Punch` / `Evicted::Remove` EIO) drops
-/// parts or objects from memory and `cache.bytes()` while leaving them on disk until restart.
+/// Board 15049: a failed part-cache eviction (`Evicted::Punch` / `Evicted::Remove` EIO) restores
+/// parts or objects to memory (or queues pending removal) so nothing is left unaccounted on disk.
 #[test]
-#[ignore = "board 15049: failed part cache evictions drop parts/objects from memory while leaving them on disk"]
 fn part_cache_failed_evictions_leave_nothing_unaccounted_on_disk() {
     replays(18, "the part cache holds ");
 }
 
-/// Board 15050: `cladefsd::cells::discard_version` swallows `EIO` when removing a closed
-/// cell-at-version directory, leaking `cladefs-versions/<t>.<c>.<v>` on disk until restart and
-/// bypassing `opened_version`'s bucket head check if the shard recovers.
+/// Board 15050: `cladefsd::cells::discard_version` tracks failed removals in
+/// `pending_version_discards`, retries them in the disk governor, and refuses to reuse stale
+/// directories without re-checking the bucket head.
 #[test]
-#[ignore = "board 15050: failed version directory removals leak on disk and skip head checks on reuse"]
 fn failed_version_dir_removals_leave_nothing_for_a_fresh_daemon() {
     replays(123, "/cladefs-versions/");
 }
 
 /// Board 15051: empty parent directories under `cladefs-parts/` left by evictions (`Files::remove`)
-/// or failed `create`/`rename` are never pruned while the daemon runs, only by `Files::walk` at
-/// boot.
+/// or failed `create`/`rename` are pruned immediately rather than leaking until restart.
 #[test]
-#[ignore = "board 15051: empty parent directories under cladefs-parts/ leak until restart"]
 fn part_cache_empty_directories_do_not_leak_until_restart() {
     replays(1, "/cladefs-parts/tenants/");
+}
+
+/// Board 15110: `local_cell::upload::Uploader::drop_versions` calls `cell.forget_versions(ids)`
+/// before `writer.drop_versions` and `self.uploaded(commit)` succeed; when upload fails (e.g. EIO
+/// recording WAL ack), the live daemon forgets the local version in memory while its cut remains
+/// in the unacknowledged local segment footer on disk, so a fresh daemon resurrects it.
+#[test]
+#[ignore = "board 15110: Uploader::drop_versions forgets local versions in memory before upload succeeds"]
+fn failed_local_version_drops_do_not_forget_versions_in_memory() {
+    replays(139, "'s versions: ");
 }
 
 /// What a run says on its standard output before each finding, on a line: what a sweep reads.
@@ -647,14 +672,7 @@ async fn step(world: &World, run: &mut Run, step: Step) -> Result<(), String> {
         Step::ShardDies => {
             let shard = world.root.join("cache1");
             match run.shard_dead {
-                false => {
-                    // Board 15027: killing a cache disk while the host is mid-boot/restart wedges
-                    // boot forever; only kill it while the daemon is serving.
-                    if !crate::daemon_on(world.host).is_some_and(|daemon| daemon.serving()) {
-                        return Ok(());
-                    }
-                    host_fs::faults::kill_disk(world.host, &shard);
-                }
+                false => host_fs::faults::kill_disk(world.host, &shard),
                 true => host_fs::faults::revive_disk(world.host, &shard),
             }
             run.shard_dead = !run.shard_dead;
@@ -704,12 +722,6 @@ async fn crash(world: &World, run: &mut Run) -> Result<(), String> {
         _ => None,
     };
     madsim::time::sleep(Duration::from_micros(rng.gen_range(0..30_000))).await;
-    // Board 15027: a host whose cache disk is dead boots not again: the disk back first, as its
-    // operator would bring it, or the host serves never more. Goes with that bug's fix.
-    if run.shard_dead {
-        host_fs::faults::revive_disk(world.host, &world.root.join("cache1"));
-        run.shard_dead = false;
-    }
     crate::restart_host(world.host).await;
     // What it was doing told done or not: a child told made is the workload's to delete.
     if let Some(task) = under_way
@@ -836,6 +848,41 @@ async fn heal(world: &World, run: &mut Run) {
             }
         }
     }
+    // Wait for background recovery (probing revived JBOD shards, draining pending part-cache
+    // forgets, and draining pending version-dir discards) before the post-heal check.
+    if let Ok(live) = served(world.host, crate::STARTED_WITHIN).await {
+        let deadline = madsim::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let held = live.held();
+            let cache_ready = held
+                .part_cache
+                .as_ref()
+                .is_none_or(|c| c.bytes.is_some() && c.shards.iter().all(Option::is_some));
+            if held.pending_version_discards.is_empty() && cache_ready {
+                break;
+            }
+            if madsim::time::Instant::now() >= deadline {
+                if !held.pending_version_discards.is_empty() {
+                    let finding = format!(
+                        "after the heal: pending version discards did not drain: {:?}",
+                        held.pending_version_discards
+                    );
+                    println!("{FOUND}{finding}");
+                    run.found.push(finding);
+                }
+                if !cache_ready {
+                    let finding = format!(
+                        "after the heal: part cache did not finish recovering: {:?}",
+                        held.part_cache
+                    );
+                    println!("{FOUND}{finding}");
+                    run.found.push(finding);
+                }
+                break;
+            }
+            madsim::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 }
 
 /// Opens `opened`'s cell again through a guest of its own, as its VM process does once its cell
@@ -953,8 +1000,10 @@ async fn compared_on(
 ) -> Result<Vec<String>, String> {
     let daemon = served(shadow.id(), SHADOW_WITHIN).await;
     let daemon = daemon.map_err(|err| format!("the shadow: {err}"))?;
-    // Its part cache as its boot found it, before it reads anything.
+    // Its part cache (and its files on disk) as its boot found it, before opening cells reads
+    // into the small cache and evicts valid cached objects.
     let booted = daemon.held();
+    let after_boot = host_fs::walk_disk(shadow.id());
     // The live daemon's cells, opened again as their VM processes reconnect: their guests kept
     // until the shadow's state is read.
     let cells: Vec<CellId> = held.cells.keys().chain(held.failed.keys()).copied().collect();
@@ -1012,7 +1061,7 @@ async fn compared_on(
     found.extend(compare_cells(held, &reopened, decided));
     found.extend(compare_caches(held, &booted));
     found.extend(compare_keks(shadow, &daemon, held).await);
-    found.extend(thrown_away(held, before, &after, root));
+    found.extend(thrown_away(held, before, &after_boot, &after, root));
     drop(opened);
     Ok(found)
 }
@@ -1104,6 +1153,13 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
     let mut found = Vec::new();
     let mut shared_block_bytes = 0u64;
     for (disk, (on_disk, there)) in here.shards.iter().zip(&there.shards).enumerate() {
+        let Some(on_disk) = on_disk else { continue };
+        let Some(there) = there else {
+            found.push(format!(
+                "part cache disk {disk} initialized here, offline on a fresh daemon"
+            ));
+            continue;
+        };
         let keys: BTreeSet<&String> = on_disk.keys().chain(there.keys()).collect();
         for key in keys {
             let (kept, fresh) = (on_disk.get(key), there.get(key));
@@ -1136,7 +1192,9 @@ fn compare_caches(live: &Held, booted: &Held) -> Vec<String> {
             // A copy a fresh daemon finds that this one keeps on another disk, as one an
             // adoption there superseded (board 14755), or none at all, as one it forgot.
             let elsewhere: Vec<usize> = (here.shards.iter().enumerate())
-                .filter(|&(other, shard)| other != disk && shard.contains_key(key))
+                .filter(|&(other, shard)| {
+                    other != disk && shard.as_ref().is_some_and(|m| m.contains_key(key))
+                })
                 .map(|(other, _)| other)
                 .collect();
             let elsewhere = match (&kept_parts, elsewhere.as_slice()) {
@@ -1187,10 +1245,13 @@ async fn compare_keks(
 }
 
 /// What the shadow's boot and openings removed from the disk the live daemon left, `before`, and
-/// `after` them, that no state of the live daemon's accounts for (the module's docs).
+/// `after_boot` (for part-cache directories, before `open_cell` reads into the small cache and
+/// evicts valid cached objects) / `after` (for all other directories), that no state of the live
+/// daemon's accounts for (the module's docs).
 fn thrown_away(
     live: &Held,
     before: &BTreeMap<PathBuf, host_fs::mem::Stat>,
+    after_boot: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     after: &BTreeMap<PathBuf, host_fs::mem::Stat>,
     root: &Path,
 ) -> Vec<String> {
@@ -1198,9 +1259,32 @@ fn thrown_away(
     let relative = |path: &Path| path.strip_prefix("/").unwrap_or(path).to_owned();
     let cells = relative(&root.join("cells"));
     let kept: Vec<PathBuf> = live.open.iter().map(|dir| relative(dir)).collect();
+    let pending_discards: Vec<PathBuf> =
+        live.pending_version_discards.iter().map(|dir| relative(dir)).collect();
     let busy_cache = live.part_cache.as_ref().is_some_and(|cache| cache.bytes.is_none());
-    let caches: Vec<PathBuf> = KEPT.shards(root).iter().map(|dir| relative(dir)).collect();
-    let removed = before.keys().filter(|path| !after.contains_key(*path));
+    let shards = KEPT.shards(root);
+    let shard_roots: Vec<PathBuf> = shards.iter().map(|dir| relative(dir)).collect();
+    let uninitialized_shards: Vec<PathBuf> = shards
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| {
+            live.part_cache
+                .as_ref()
+                .is_some_and(|cache| cache.shards.get(i).is_some_and(Option::is_none))
+        })
+        .map(|(_, dir)| relative(dir))
+        .collect();
+    let cache_parts: Vec<PathBuf> = shards
+        .iter()
+        .flat_map(|dir| {
+            [relative(&dir.join("cladefs-parts")), relative(&dir.join("cladefs-superseding"))]
+        })
+        .collect();
+    let removed = before.keys().filter(|path| {
+        let in_shard = shard_roots.iter().any(|dir| path.starts_with(dir));
+        let checked = if in_shard { after_boot } else { after };
+        !checked.contains_key(*path)
+    });
     let unaccounted = removed.filter(|path| {
         // A cell's own files: compared as its state, above. Its tenant's staging directories are
         // not a cell's.
@@ -1209,12 +1293,15 @@ fn thrown_away(
             names.next().is_some_and(|cell| !cell.as_os_str().to_string_lossy().starts_with('.'))
         });
         let kept = kept.iter().any(|dir| path.starts_with(dir));
-        let cache_busy = busy_cache && caches.iter().any(|dir| path.starts_with(dir));
-        !(of_a_cell || kept || cache_busy)
+        let pending_discard = pending_discards.iter().any(|dir| path.starts_with(dir));
+        let uninitialized = uninitialized_shards.iter().any(|dir| path.starts_with(dir));
+        let cache_busy = busy_cache && cache_parts.iter().any(|dir| path.starts_with(dir));
+        !(of_a_cell || kept || pending_discard || uninitialized || cache_busy)
     });
     // A directory removed with what it held: said once.
     let mut said: Vec<&PathBuf> = Vec::new();
     for path in unaccounted {
+        log::debug!("reopen: thrown away /{} ({:?})", path.display(), before.get(path));
         if !said.iter().any(|dir| path.starts_with(dir)) {
             said.push(path);
         }

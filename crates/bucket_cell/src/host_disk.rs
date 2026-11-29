@@ -395,32 +395,41 @@ pub struct HostDisk {
 
 /// Per-host registry of alive filesystems' disks and governor wakeup signal, owned by
 /// [`crate::Host`].
+/// Per-host registry of live [`HostDisk`]s and their governor wakeup condvar (board 10962).
+#[derive(Clone, Debug)]
 pub(crate) struct Disks {
-    disks: Mutex<Vec<Weak<HostDisk>>>,
+    disks: Arc<Mutex<Vec<Weak<HostDisk>>>>,
     woken: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Disks {
     pub(crate) fn new() -> Self {
-        Self { disks: Mutex::new(Vec::new()), woken: Arc::new((Mutex::new(false), Condvar::new())) }
+        Self {
+            disks: Arc::new(Mutex::new(Vec::new())),
+            woken: Arc::new((Mutex::new(false), Condvar::new())),
+        }
     }
 }
 
 impl HostDisk {
     /// The disk of the filesystem `path` is on for `host`: the one alive already, if any is.
     pub fn of_on(host: &crate::Host, path: &Path) -> io::Result<Arc<Self>> {
+        Self::of_disks(&host.disks, path)
+    }
+
+    /// The disk of the filesystem `path` is on, registered in `disks`.
+    pub(crate) fn of_disks(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
         use host_fs::MetadataExt as _;
         let dev = host_fs::metadata(path)?.dev();
-        let mut disks = host.disks.disks.lock().unwrap();
-        disks.retain(|disk| disk.strong_count() > 0);
-        let found = disks.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev));
+        let mut live = disks.disks.lock().unwrap();
+        live.retain(|disk| disk.strong_count() > 0);
+        let found = live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev));
         if let Some(disk) = found {
             return Ok(disk);
         }
         let dir = host_fs::File::open(path)?;
-        let disk =
-            Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&host.disks.woken))));
-        disks.push(Arc::downgrade(&disk));
+        let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
+        live.push(Arc::downgrade(&disk));
         Ok(disk)
     }
 

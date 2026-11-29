@@ -11,6 +11,4 @@
 # BOARD TEST                                            PANIC
 14556 ephemeral_cells_survive_disk_faults                  the faults healed, the cell's migration from host \d+ failed: Errno\(EEXIST\)
 14617 regions::versions_forked_across_regions_are_mirrored_and_read_there non-determinism detected
-15049 reopen::reopened_daemons_compute_what_live_ones_hold check \d+, after [^:]+: (?:part cache disk \d+'s |the part cache holds \d+ bytes here, \d+ on a fresh daemon|/hosts/\S+/cladefs-parts/tenants/\S+/segments/\S+ left here, thrown away by a fresh daemon)
-15050 reopen::reopened_daemons_compute_what_live_ones_hold check \d+, after [^:]+: /hosts/\S+/cladefs-versions/\S+ left here, thrown away by a fresh daemon
-15051 reopen::reopened_daemons_compute_what_live_ones_hold check \d+, after [^:]+: /hosts/\S+/cladefs-parts/tenants(?:/[0-9a-z]+(?:/cells/[0-9a-z]+)?)? left here, thrown away by a fresh daemon
+15110 reopen::reopened_daemons_compute_what_live_ones_hold check \d+, after [^:]+: cell \S+'s versions: \{[^}]*\} here, \{[^}]*\} on a fresh daemon

@@ -108,8 +108,17 @@ struct ShardHealthState {
 
 impl ShardHealthState {
     fn new() -> Self {
+        Self::with_state(ShardHealth::Online)
+    }
+
+    /// Starts offline from boot when a JBOD shard's disk is dead at daemon startup (board 15027).
+    fn offline() -> Self {
+        Self::with_state(ShardHealth::Offline)
+    }
+
+    fn with_state(initial: ShardHealth) -> Self {
         Self {
-            state: AtomicU8::new(ShardHealth::Online as u8),
+            state: AtomicU8::new(initial as u8),
             probe_in_flight: AtomicBool::new(false),
             inner: Mutex::new(HealthInner {
                 window_start: Instant::now(),
@@ -269,10 +278,19 @@ pub struct Cache {
 /// index, persistent disk ID, and runtime health state.
 #[derive(Debug)]
 struct Shard {
+    /// Host disk registry so an offline-at-boot shard can register its [`HostDisk`] when probed
+    /// back online (board 15027).
+    disks: crate::host_disk::Disks,
+    /// Shard root directory (parent of `cladefs-parts/`, `cladefs-versions/`, `cladefs-superseding/`).
+    root: PathBuf,
     files: Files,
     /// Persistent random non-zero ID stored in `<root>/.disk-id`, keeping rendezvous hashing
-    /// stable even if configured paths are reordered.
-    disk_id: u64,
+    /// stable even if configured paths are reordered (`0` until an offline-at-boot shard initializes).
+    disk_id: AtomicU64,
+    /// Whether this shard has completed one-time on-disk initialization (locking, `.disk-id`,
+    /// wiping `cladefs-versions/`, walking `cladefs-parts/`). False only for a JBOD shard whose
+    /// disk was dead at daemon boot (board 15027), until a health probe initializes it.
+    initialized: AtomicBool,
     /// Last sampled filesystem size in bytes, used as placement weight for heterogeneous JBOD.
     disk_size: AtomicU64,
     /// The most it keeps, its budget, if it has one.
@@ -288,14 +306,14 @@ struct Shard {
     superseding: PathBuf,
     /// Runtime disk health state for JBOD failover.
     health: ShardHealthState,
-    /// The keys of the copies it held that other shards' adoptions superseded, dropped from its
-    /// index but whose files are not yet unlinked: put off on an offline disk (so a healthy disk's
-    /// adoption never blocks on its unlink), or failed. Each stays `removing` in its index, so
-    /// nothing is kept at its key here, until a drain unlinks it ([`Shard::drain_superseded`]);
-    /// the adopting shard's marker ([`SUPERSEDING`]) keeps it durable meanwhile (board 14755).
+    /// The keys of files dropped from the index whose unlinks are pending: superseded copies on an
+    /// offline or failing shard (board 14755), or failed-write/corrupt removals that hit `EIO`
+    /// (board 15049). Each stays `removing` in its index, so nothing is kept at its key here,
+    /// until a drain unlinks it ([`Shard::drain_superseded`]).
     pending_forgets: Mutex<Vec<String>>,
-    /// The directory, locked, so that no other cache opens it while this one has it.
-    _lock: host_fs::Flock,
+    /// The directory, locked, so that no other cache opens it while this one has it (`None` while
+    /// an offline-at-boot shard awaits initialization).
+    lock: Mutex<Option<host_fs::Flock>>,
 }
 
 /// The cache's index: the objects it keeps parts of, and those parts by when they were last read.
@@ -369,8 +387,10 @@ impl Object {
 enum Evicted {
     /// Punch the part's hole: where it is in the file.
     Punch { key: String, part: u64, place: Range<u64> },
-    /// Remove the file of the object, whose last part it was.
-    Remove(String),
+    /// Remove the file of the object, whose last part it was. `rollback` is `Some((parts, kept))`
+    /// when evicting a valid object for space, so if `remove_file` fails with `EIO` the object is
+    /// restored to the index rather than forgotten while remaining on disk (board 15049).
+    Remove { key: String, rollback: Option<(Parts, Vec<u64>)> },
 }
 
 impl Index {
@@ -435,7 +455,7 @@ impl Index {
         }
     }
 
-    /// Evicts what was read least recently, but tails whose objects keep or write other parts,
+    /// Evicts what was read least recently, but tails whose objects keep or work on other parts,
     /// until `len` bytes more fit in `limit`; or nothing, if they can't be made to. Returns whether
     /// they fit, and what the evictions leave to do. Chosen first, evicted only if enough: a fill
     /// that can't fit evicted all it could, emptying the cache for nothing (TASK-443.8).
@@ -449,9 +469,8 @@ impl Index {
             }
             let object = &self.objects[key];
             let kept = left.entry(key).or_insert(object.kept.len());
-            // A tail goes with its object's last part, and not while one is being written.
-            let writing = object.busy.values().any(|busy| *busy == Busy::Writing);
-            if *part == TAIL && (*kept > 1 || writing) {
+            // A tail goes with its object's last part, and not while any part of it is busy.
+            if *part == TAIL && (*kept > 1 || !object.busy.is_empty()) {
                 continue;
             }
             *kept -= 1;
@@ -461,8 +480,84 @@ impl Index {
         if self.bytes + len > limit.saturating_add(freed) {
             return (false, Vec::new());
         }
-        let evicted = chosen.into_iter().flat_map(|(key, part)| self.evict(&key, part)).collect();
+        // Objects whose tail was also chosen are unlinked whole in one step (preserving their full
+        // state for rollback if unlink fails with EIO, board 15049) instead of punching parts first.
+        let whole: HashSet<String> =
+            chosen.iter().filter_map(|(key, part)| (*part == TAIL).then(|| key.clone())).collect();
+        let mut evicted = Vec::new();
+        for (key, part) in chosen {
+            if whole.contains(&key) {
+                if part == TAIL {
+                    evicted.extend(self.evict_object(&key));
+                }
+            } else {
+                evicted.extend(self.evict(&key, part));
+            }
+        }
         (true, evicted)
+    }
+
+    /// Drops a whole, idle, valid object at `key` for space reclamation, keeping its `(Parts, kept)`
+    /// on the returned [`Evicted::Remove`] so a failed unlink restores it (board 15049).
+    fn evict_object(&mut self, key: &str) -> Option<Evicted> {
+        let (parts, kept_parts) = self.take_idle_object(key)?;
+        Some(Evicted::Remove { key: key.to_owned(), rollback: Some((parts, kept_parts)) })
+    }
+
+    /// Removes an idle object at `key` from `objects` and `by_use`, subtracts its bytes, marks it
+    /// `removing`, and returns its `(Parts, kept_parts)` in original LRU order so callers can
+    /// restore it deterministically on failure.
+    fn take_idle_object(&mut self, key: &str) -> Option<(Parts, Vec<u64>)> {
+        let object = self.objects.remove(key)?;
+        debug_assert!(object.busy.is_empty(), "evicting busy object {key}");
+        let mut kept_parts: Vec<(u64, u64)> = Vec::with_capacity(object.kept.len());
+        let mut gone = 0;
+        for (&part, &used) in &object.kept {
+            self.by_use.remove(&used);
+            gone += object.len(part);
+            kept_parts.push((part, used));
+        }
+        kept_parts.sort_unstable_by_key(|&(_, used)| used);
+        self.give(gone);
+        self.removing.insert(key.to_owned());
+        Some((object.parts, kept_parts.into_iter().map(|(part, _)| part).collect()))
+    }
+
+    /// Restores a valid object at `key` whose eviction unlink or replacing rename failed, so memory
+    /// stays consistent with the file still on disk (board 15049).
+    fn restore_object(&mut self, key: &str, parts: Parts, kept_parts: Vec<u64>) {
+        self.removing.remove(key);
+        let object = Object { parts, kept: HashMap::new(), busy: HashMap::new(), forgotten: false };
+        let bytes: u64 = kept_parts.iter().map(|&part| object.len(part)).sum();
+        self.objects.insert(key.to_owned(), object);
+        self.take(bytes);
+        // Non-tail parts first, then TAIL, so `used < object.kept[&TAIL]` holds.
+        for &part in &kept_parts {
+            if part != TAIL {
+                self.keep(key, part);
+            }
+        }
+        if kept_parts.contains(&TAIL) {
+            self.keep(key, TAIL);
+        }
+    }
+
+    /// Restores part `part` of `key` whose `punch_hole` failed with an I/O error: if the object is
+    /// not forgotten, its blocks remain allocated on disk so the part is kept and accounted again;
+    /// if the object was forgotten meanwhile, releases it for full removal (board 15049).
+    fn restore_punched(&mut self, key: &str, part: u64) -> Option<Evicted> {
+        let (forgotten, len) = {
+            let object = self.objects.get_mut(key).expect("an object its busy parts keep");
+            object.busy.remove(&part);
+            (object.forgotten, object.len(part))
+        };
+        if forgotten {
+            return self.release(key);
+        }
+        self.take(len);
+        self.keep(key, part);
+        self.touch(key, TAIL);
+        None
     }
 
     /// Drops part `part` of the object at `key`, kept: its tail drops the object. Returns what that
@@ -526,7 +621,7 @@ impl Index {
         }
         self.objects.remove(key);
         self.removing.insert(key.to_owned());
-        Some(Evicted::Remove(key.to_owned()))
+        Some(Evicted::Remove { key: key.to_owned(), rollback: None })
     }
 }
 
@@ -601,7 +696,14 @@ fn load_or_create_disk_id(root: &Path) -> io::Result<u64> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    // Outside the simulation: host-local disk cache identity generated once on a real disk.
+    #[cfg(madsim)]
+    let id = {
+        // Deterministic per shard path under madsim so determinism checks replay identical JBOD
+        // placement across runs without drawing from process-local `rand::thread_rng()`.
+        let digest = Sha256::digest(root.to_string_lossy().as_bytes());
+        u64::from_le_bytes(digest[..8].try_into().expect("sha256 has 32 bytes")) | 1
+    };
+    #[cfg(not(madsim))]
     let id = rand::random::<u64>() | 1;
     let tmp = root.join(".disk-id.new");
     let content = format!("{id}\n");
@@ -666,7 +768,7 @@ impl Shard {
         let parts_dir = dir.join(FILES);
         host_fs::create_dir_all(&parts_dir)?;
         host_fs::create_dir_all(&superseding)?;
-        let lock = lock(&parts_dir)?;
+        let flock = lock(&parts_dir)?;
         let disk_id = load_or_create_disk_id(dir)?;
         // What an earlier cache's host left of its cells at versions, which it alone had: they
         // hold nothing of their own.
@@ -675,19 +777,23 @@ impl Shard {
             _ => host_fs::create_dir(&versions)?,
         }
         let files = Files::new_on(host, parts_dir)?;
-        let sample_size = files.disk.sample().map_or(1, |s| s.size.max(1));
+        let disk = files.disk();
+        let sample_size = disk.sample().map_or(1, |s| s.size.max(1));
         let mut found = Vec::new();
         files.walk(Path::new(""), &mut found)?;
         // By when each was written last: it was read then, if not since.
         found.sort_by_key(|(_, found)| found.modified);
-        let mut kept = Index::new(files.disk.clone());
+        let mut kept = Index::new(disk);
         for (key, found) in found {
             kept.take(found.bytes());
             kept.insert(&key, found);
         }
         let shard = Self {
+            disks: host.disks.clone(),
+            root: dir.to_owned(),
             files,
-            disk_id,
+            disk_id: AtomicU64::new(disk_id),
+            initialized: AtomicBool::new(true),
             disk_size: AtomicU64::new(sample_size),
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
@@ -696,10 +802,86 @@ impl Shard {
             superseding,
             health: ShardHealthState::new(),
             pending_forgets: Mutex::new(Vec::new()),
-            _lock: lock,
+            lock: Mutex::new(Some(flock)),
         };
         shard.set_limit(u64::MAX)?;
         Ok(shard)
+    }
+
+    /// Creates an offline placeholder shard for a JBOD cache directory whose disk is dead at boot
+    /// (board 15027). The shard serves no reads or fills until [`Shard::probe`] finds the disk
+    /// healthy and runs [`Shard::initialize`].
+    fn open_offline(disks: crate::host_disk::Disks, dir: &Path, budget: u64) -> Self {
+        let versions = dir.join(VERSIONS);
+        let superseding = dir.join(SUPERSEDING);
+        let parts_dir = dir.join(FILES);
+        let files = Files::offline(parts_dir);
+        let kept = Index::new(files.disk());
+        Self {
+            disks,
+            root: dir.to_owned(),
+            files,
+            disk_id: AtomicU64::new(0),
+            initialized: AtomicBool::new(false),
+            disk_size: AtomicU64::new(1),
+            budget: AtomicU64::new(budget),
+            governed: AtomicU64::new(u64::MAX),
+            kept: Mutex::new(kept),
+            versions,
+            superseding,
+            health: ShardHealthState::offline(),
+            pending_forgets: Mutex::new(Vec::new()),
+            lock: Mutex::new(None),
+        }
+    }
+
+    fn is_initialized(&self) -> bool {
+        self.initialized.load(Ordering::Acquire)
+    }
+
+    fn disk_id(&self) -> u64 {
+        self.disk_id.load(Ordering::Relaxed)
+    }
+
+    /// Completes one-time on-disk initialization for a shard that booted offline (board 15027).
+    /// Returns `Ok(true)` if this call initialized it, `Ok(false)` if already initialized.
+    fn initialize(&self) -> io::Result<bool> {
+        let mut lock_slot = self.lock.lock().unwrap();
+        if self.is_initialized() {
+            return Ok(false);
+        }
+        host_fs::create_dir_all(&self.files.dir)?;
+        host_fs::create_dir_all(&self.superseding)?;
+        let flock = lock(&self.files.dir)?;
+        let disk_id = load_or_create_disk_id(&self.root)?;
+        match host_fs::remove_dir_all(&self.versions) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
+            _ => host_fs::create_dir(&self.versions)?,
+        }
+        bypassed(&self.files.dir)?;
+        let disk = HostDisk::of_disks(&self.disks, &self.files.dir)?;
+        let sample_size = disk.sample().map_or(1, |s| s.size.max(1));
+        let mut found = Vec::new();
+        self.files.walk(Path::new(""), &mut found)?;
+        found.sort_by_key(|(_, found)| found.modified);
+        {
+            let mut kept = self.kept.lock().unwrap();
+            kept.disk = disk.clone();
+            for (key, found) in found {
+                kept.take(found.bytes());
+                kept.insert(&key, found);
+            }
+        }
+        self.files.set_disk(disk);
+        self.disk_id.store(disk_id, Ordering::Relaxed);
+        self.disk_size.store(sample_size, Ordering::Relaxed);
+        *lock_slot = Some(flock);
+        self.initialized.store(true, Ordering::Release);
+        log::info!(
+            "cladefs: initialized previously offline part cache shard {}",
+            self.root.display()
+        );
+        Ok(true)
     }
 
     fn set_budget(&self, budget: u64) -> io::Result<u64> {
@@ -717,7 +899,7 @@ impl Shard {
     }
 
     fn weight(&self) -> u64 {
-        let allowance = self.files.disk.allowance();
+        let allowance = self.files.disk().allowance();
         if allowance < u64::MAX {
             allowance.max(1)
         } else {
@@ -733,15 +915,16 @@ impl Shard {
         res
     }
 
-    /// Probes its disk, if it isn't online. Returns whether the probe found it back (no longer
-    /// offline), so that what was put off on it can be done ([`Cache::drain`]).
-    fn probe(&self) -> bool {
+    /// Probes its disk, if it isn't online. Returns `Some(initialized_now)` when the probe finds
+    /// the shard no longer offline (so that what was put off on it can be done, and a shard that
+    /// booted offline runs post-initialization cleanup).
+    fn probe(&self) -> Option<bool> {
         if self.health.is_online() {
-            return false;
+            return None;
         }
-        let Some(root) = self.files.dir.parent() else { return false };
-        let path = root.join(PROBE_FILE);
-        let res = (|| -> io::Result<()> {
+        let path = self.root.join(PROBE_FILE);
+        let res = (|| -> io::Result<bool> {
+            host_fs::create_dir_all(&self.root)?;
             let block = crate::direct::DIRECT_BLOCK as usize;
             let mut wbuf = crate::direct::Buffer::new(block);
             wbuf.bytes_mut().fill(0x5a);
@@ -770,21 +953,31 @@ impl Shard {
             if rbuf.bytes() != wbuf.bytes() {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "probe mismatch"));
             }
-            Ok(())
+            if !self.is_initialized() {
+                return self.initialize();
+            }
+            Ok(false)
         })();
         match res {
-            Ok(()) => {
+            Ok(initialized_now) => {
                 self.health.on_io_success();
-                !self.health.is_offline()
+                (!self.health.is_offline()).then_some(initialized_now)
             }
             Err(err) => {
                 self.health.on_probe_error(&self.files.dir, &err);
                 log::warn!(
                     "cladefs: part cache shard {} health probe failed: {err}",
-                    root.display()
+                    self.root.display()
                 );
-                false
+                None
             }
+        }
+    }
+
+    fn queue_pending_forget(&self, key: &str) {
+        let mut pending = self.pending_forgets.lock().unwrap();
+        if !pending.iter().any(|existing| existing == key) {
+            pending.push(key.to_owned());
         }
     }
 
@@ -794,6 +987,10 @@ impl Shard {
     /// done), stays `removing` and pending until a drain ([`Shard::drain_superseded`]). Returns
     /// whether nothing of it is left to do.
     fn drop_superseded(&self, key: &str, defer: bool) -> bool {
+        if !self.is_initialized() {
+            self.queue_pending_forget(key);
+            return false;
+        }
         let (unlink, busy) = {
             let mut kept = self.kept.lock().unwrap();
             let unlink = kept.forget(key).is_some();
@@ -813,13 +1010,16 @@ impl Shard {
         } else if !unlink && !busy {
             return true;
         }
-        self.pending_forgets.lock().unwrap().push(key.to_owned());
+        self.queue_pending_forget(key);
         false
     }
 
     /// Unlinks the files of the superseded copies pending ([`Shard::drop_superseded`]) that it can:
     /// those still busy, or whose unlink fails, stay pending. Returns the keys of those gone.
     fn drain_superseded(&self) -> Vec<String> {
+        if !self.is_initialized() {
+            return Vec::new();
+        }
         let pending = std::mem::take(&mut *self.pending_forgets.lock().unwrap());
         let (mut gone, mut left) = (Vec::new(), Vec::new());
         for key in pending {
@@ -845,7 +1045,12 @@ impl Shard {
                 }
             }
         }
-        self.pending_forgets.lock().unwrap().extend(left);
+        let mut pending = self.pending_forgets.lock().unwrap();
+        for key in left {
+            if !pending.iter().any(|existing| existing == &key) {
+                pending.push(key);
+            }
+        }
         gone
     }
 
@@ -895,6 +1100,16 @@ impl Shard {
     fn has_key(&self, key: &str) -> bool {
         let kept = self.kept.lock().unwrap();
         kept.objects.contains_key(key)
+    }
+
+    /// Whether this shard holds `key`, is removing it, or booted offline and has not been walked
+    /// yet (so its disk may hold an earlier copy of `key` that must be superseded on recovery).
+    fn may_hold(&self, key: &str) -> bool {
+        if !self.is_initialized() {
+            return true;
+        }
+        let kept = self.kept.lock().unwrap();
+        kept.objects.contains_key(key) || kept.removing.contains(key)
     }
 
     fn holds(&self, key: &str, part: u64) -> bool {
@@ -981,7 +1196,7 @@ impl Shard {
             && object.parts != tail.parts
             && object.busy.is_empty()
         {
-            let gone = Vec::from_iter(kept.forget(key));
+            let gone = Vec::from_iter(kept.evict_object(key));
             drop(kept);
             self.evict(gone)?;
             kept = self.kept.lock().unwrap();
@@ -1076,42 +1291,58 @@ impl Shard {
         if len > self.capacity() {
             return Ok(false);
         }
-        let (fits, evicted) = {
+        let (replaced, evicted) = {
             let mut kept = self.kept.lock().unwrap();
-            match kept.objects.get(key) {
+            let replaced = match kept.objects.get(key) {
                 _ if kept.removing.contains(key) => return Ok(false),
                 Some(object) if !object.busy.is_empty() => return Ok(false),
-                // Its file goes with the rename, which replaces it.
-                Some(_) => {
-                    kept.forget(key);
-                }
+                // Its file goes with the rename, which replaces it; keep its state so a failed
+                // eviction or rename restores it rather than dropping an object still on disk
+                // (board 15049).
+                Some(_) => kept.take_idle_object(key),
                 None => {
                     kept.removing.insert(key.to_owned());
+                    None
                 }
-            }
-            let (fits, mut evicted) = kept.make_room(self.capacity(), len);
+            };
+            let (fits, evicted) = kept.make_room(self.capacity(), len);
             if fits {
                 kept.take(len);
             } else {
-                evicted.push(Evicted::Remove(key.to_owned()));
+                if let Some((parts, kept_parts)) = replaced {
+                    kept.restore_object(key, parts, kept_parts);
+                } else {
+                    kept.removing.remove(key);
+                }
+                return Ok(false);
             }
-            (fits, evicted)
+            (replaced, evicted)
         };
         let evicting = self.evict(evicted);
-        if !fits {
-            return evicting.map(|()| false);
-        }
         let renamed = evicting.and_then(|()| self.files.rename(from, key));
+        let prune_failed = if renamed.is_err() && replaced.is_none() {
+            self.files.prune_empty_parents(&self.files.path(key)).is_err()
+        } else {
+            false
+        };
         let mut kept = self.kept.lock().unwrap();
-        kept.removing.remove(key);
         match renamed {
             Ok(()) => {
+                kept.removing.remove(key);
                 kept.insert(key, found);
                 self.health.on_io_success();
                 Ok(true)
             }
             Err(err) => {
                 kept.give(len);
+                if let Some((parts, kept_parts)) = replaced {
+                    kept.restore_object(key, parts, kept_parts);
+                } else if prune_failed {
+                    drop(kept);
+                    self.queue_pending_forget(key);
+                } else {
+                    kept.removing.remove(key);
+                }
                 self.health.on_io_error(&self.files.dir, &err);
                 Err(err)
             }
@@ -1136,46 +1367,69 @@ impl Shard {
 
     fn capacity(&self) -> u64 {
         let base = self.budget.load(Ordering::Relaxed).min(self.governed.load(Ordering::Relaxed));
-        match self.files.disk.cache_cap() {
+        match self.files.disk().cache_cap() {
             Some(cap) => base.min(cap),
             None => base,
         }
     }
 
     fn allows_fills(&self) -> bool {
-        !self.health.is_offline() && self.files.disk.accepts_writes()
+        self.is_initialized() && !self.health.is_offline() && self.files.disk().accepts_writes()
     }
 
     fn bytes(&self) -> u64 {
         self.kept.lock().unwrap().bytes
     }
 
-    fn evict(&self, mut evicted: Vec<Evicted>) -> io::Result<()> {
+    fn evict(&self, evicted: Vec<Evicted>) -> io::Result<()> {
         let present = |done: io::Result<()>| match done {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             done => done,
         };
         let mut done = Ok(());
-        let mut at = 0;
-        while let Some(next) = evicted.get(at) {
-            at += 1;
+        let mut queue = std::collections::VecDeque::from(evicted);
+        while let Some(next) = queue.pop_front() {
             match next {
                 Evicted::Punch { key, part, place } => {
-                    let res = present(self.files.punch(key, place.clone()));
-                    if let Err(err) = &res {
-                        self.health.on_io_error(&self.files.dir, err);
+                    let res = present(self.files.punch(&key, place));
+                    match res {
+                        Ok(()) => {
+                            let gone = self.kept.lock().unwrap().freed(&key, part);
+                            queue.extend(gone);
+                        }
+                        Err(err) => {
+                            self.health.on_io_error(&self.files.dir, &err);
+                            done = done.and(Err(err));
+                            let gone = self.kept.lock().unwrap().restore_punched(&key, part);
+                            queue.extend(gone);
+                        }
                     }
-                    done = done.and(res);
-                    let gone = self.kept.lock().unwrap().freed(key, *part);
-                    evicted.extend(gone);
                 }
-                Evicted::Remove(key) => {
-                    let res = present(self.files.remove(key));
-                    if let Err(err) = &res {
-                        self.health.on_io_error(&self.files.dir, err);
+                Evicted::Remove { key, rollback } => {
+                    let res = present(self.files.remove_file(&key));
+                    match res {
+                        Ok(()) => {
+                            if let Err(err) = self.files.prune_empty_parents(&self.files.path(&key))
+                            {
+                                self.health.on_io_error(&self.files.dir, &err);
+                                done = done.and(Err(err));
+                                self.queue_pending_forget(&key);
+                            } else {
+                                self.kept.lock().unwrap().removing.remove(&key);
+                            }
+                        }
+                        Err(err) => {
+                            self.health.on_io_error(&self.files.dir, &err);
+                            done = done.and(Err(err));
+                            if let Some((parts, kept_parts)) = rollback {
+                                self.kept.lock().unwrap().restore_object(&key, parts, kept_parts);
+                            } else {
+                                // Leave `key` in `kept.removing` and queue a retry so the file is
+                                // unlinked once the disk recovers (board 15049).
+                                self.queue_pending_forget(&key);
+                            }
+                        }
                     }
-                    done = done.and(res);
-                    self.kept.lock().unwrap().removing.remove(key);
                 }
             }
         }
@@ -1219,7 +1473,10 @@ impl Cache {
     /// `budget` bytes of objects across all shards combined (`u64::MAX` for unlimited, governed
     /// per-filesystem by the disk governor). When `budget` is finite, it is apportioned across
     /// shards proportionally to each shard's filesystem size. Refuses an empty list or duplicate
-    /// directories.
+    /// directories. When multiple directories are configured and a subset fail with a disk I/O
+    /// error at startup, the failing shards start `Offline` so the host still boots in degraded
+    /// JBOD mode and re-initializes them when probes succeed (board 15027); a single-directory
+    /// cache or a JBOD cache where every directory fails still returns the error.
     pub fn open_all_on(host: &crate::Host, dirs: &[PathBuf], budget: u64) -> io::Result<Self> {
         if dirs.is_empty() {
             return Err(io::Error::new(
@@ -1227,36 +1484,87 @@ impl Cache {
                 "part cache requires at least one directory",
             ));
         }
+        let mut seen_raw = HashSet::new();
         let mut seen_dirs = HashSet::new();
         let mut seen_devs = HashSet::new();
         let mut shards = Vec::with_capacity(dirs.len());
+        let mut first_io_err: Option<io::Error> = None;
         for dir in dirs {
-            host_fs::create_dir_all(dir)?;
-            let canonical = host_fs::canonicalize(dir)?;
-            if !seen_dirs.insert(canonical.clone()) {
+            if !seen_raw.insert(dir.clone()) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("{}: duplicate part cache directory", dir.display()),
                 ));
             }
-            let shard = Shard::open_on(host, dir, u64::MAX)?;
-            if let Some(dev) = shard.files.disk.dev()
-                && !seen_devs.insert(dev)
-            {
-                log::warn!(
-                    "cladefs: part cache directory {} shares filesystem {dev:#x} with another shard",
-                    dir.display()
-                );
+            let opened = (|| -> io::Result<(PathBuf, Shard)> {
+                host_fs::create_dir_all(dir)?;
+                let canonical = host_fs::canonicalize(dir)?;
+                if !seen_dirs.insert(canonical.clone()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("{}: duplicate part cache directory", dir.display()),
+                    ));
+                }
+                let shard = Shard::open_on(host, dir, u64::MAX)?;
+                Ok((canonical, shard))
+            })();
+            match opened {
+                Ok((_, shard)) => {
+                    if let Some(dev) = shard.files.disk().dev()
+                        && !seen_devs.insert(dev)
+                    {
+                        log::warn!(
+                            "cladefs: part cache directory {} shares filesystem {dev:#x} with another shard",
+                            dir.display()
+                        );
+                    }
+                    shards.push(shard);
+                }
+                Err(err) if dirs.len() > 1 && is_disk_io_error(&err) => {
+                    log::error!(
+                        "cladefs: part cache shard {} offline at startup ({err}); continuing in degraded JBOD mode",
+                        dir.display()
+                    );
+                    first_io_err.get_or_insert(err);
+                    shards.push(Shard::open_offline(host.disks.clone(), dir, u64::MAX));
+                }
+                Err(err) => return Err(err),
             }
-            shards.push(shard);
         }
+        let healthy: Vec<u64> = shards
+            .iter()
+            .filter(|s| s.is_initialized())
+            .map(|s| s.disk_size.load(Ordering::Relaxed))
+            .collect();
+        if healthy.is_empty() {
+            return Err(first_io_err
+                .unwrap_or_else(|| io::Error::other("all part cache shards failed to open")));
+        }
+        // Apportion budgets giving offline shards the average healthy disk size so healthy shards
+        // stay within their normal share and offline shards inherit the expected budget on return.
+        let avg_healthy = (healthy.iter().map(|&w| u128::from(w.max(1))).sum::<u128>()
+            / healthy.len() as u128)
+            .max(1) as u64;
         let weights: Vec<u64> =
-            shards.iter().map(|s| s.disk_size.load(Ordering::Relaxed)).collect();
+            shards
+                .iter()
+                .map(|s| {
+                    if s.is_initialized() {
+                        s.disk_size.load(Ordering::Relaxed)
+                    } else {
+                        avg_healthy
+                    }
+                })
+                .collect();
         let budgets = apportion(budget, &weights);
         let cache = Self { shards, total_budget: budget, versions_rr: AtomicUsize::new(0) };
         cache.drop_superseded_found()?;
         for (shard, shard_budget) in cache.shards.iter().zip(budgets) {
-            shard.set_budget(shard_budget)?;
+            if shard.is_initialized() {
+                shard.set_budget(shard_budget)?;
+            } else {
+                shard.budget.store(shard_budget, Ordering::Relaxed);
+            }
         }
         Ok(cache)
     }
@@ -1266,10 +1574,13 @@ impl Cache {
     /// adopted objects (board 14755).
     fn drop_superseded_found(&self) -> io::Result<()> {
         for (at, shard) in self.shards.iter().enumerate() {
+            if !shard.is_initialized() || shard.health.is_offline() {
+                continue;
+            }
             for key in shard.superseding()? {
                 for (other_at, other) in self.shards.iter().enumerate() {
                     if other_at != at && other.has_key(&key) {
-                        other.drop_superseded(&key, false);
+                        other.drop_superseded(&key, other.health.is_offline());
                     }
                 }
                 self.settle_superseding(&key);
@@ -1281,10 +1592,12 @@ impl Cache {
     /// Removes the markers of `key` ([`SUPERSEDING`]) once no shard has a copy it superseded
     /// pending, on the shards not offline (an offline disk's stale marker costs a refetch).
     fn settle_superseding(&self, key: &str) {
-        if self.shards.iter().any(|shard| shard.pending(key)) {
+        if self.shards.iter().any(|shard| shard.pending(key) || !shard.is_initialized()) {
             return;
         }
-        for shard in self.shards.iter().filter(|shard| !shard.health.is_offline()) {
+        for shard in
+            self.shards.iter().filter(|shard| shard.is_initialized() && !shard.health.is_offline())
+        {
             shard.unmark_superseding(key);
         }
     }
@@ -1295,6 +1608,24 @@ impl Cache {
         for key in self.shards[at].drain_superseded() {
             self.settle_superseding(&key);
         }
+    }
+
+    /// Post-probe recovery hook: if `at` just completed cold initialization from an offline boot,
+    /// reconciles superseding markers across shards and enforces its budget before draining any
+    /// deferred forgets.
+    fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
+        if initialized_now {
+            if let Err(err) = self.drop_superseded_found() {
+                log::warn!(
+                    "cladefs: reconciling superseded copies after shard {at} recovery: {err}"
+                );
+            }
+            let budget = self.shards[at].budget.load(Ordering::Relaxed);
+            if let Err(err) = self.shards[at].set_budget(budget) {
+                log::warn!("cladefs: applying budget after shard {at} recovery: {err}");
+            }
+        }
+        self.drain(at);
     }
 
     /// Ranks shard indices for `key` by weighted rendezvous score (highest first), skipping
@@ -1309,12 +1640,11 @@ impl Cache {
             .shards
             .iter()
             .enumerate()
-            .filter(
-                |(_, s)| {
-                    if online_only { s.health.is_online() } else { !s.health.is_offline() }
-                },
-            )
-            .map(|(i, s)| (i, weighted_score(s.disk_id, s.weight(), key)))
+            .filter(|(_, s)| {
+                s.is_initialized()
+                    && if online_only { s.health.is_online() } else { !s.health.is_offline() }
+            })
+            .map(|(i, s)| (i, weighted_score(s.disk_id(), s.weight(), key)))
             .collect();
         scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         scored.into_iter().map(|(i, _)| i).collect()
@@ -1332,7 +1662,11 @@ impl Cache {
         let limits = apportion(bytes, &weights);
         let mut total = 0u64;
         for (shard, limit) in self.shards.iter().zip(limits) {
-            total += shard.set_limit(limit)?;
+            if shard.is_initialized() {
+                total += shard.set_limit(limit)?;
+            } else {
+                shard.governed.store(limit, Ordering::Relaxed);
+            }
         }
         Ok(total)
     }
@@ -1347,8 +1681,11 @@ impl Cache {
         bytes: u64,
         disk_size: u64,
     ) -> io::Result<Option<u64>> {
-        let matching: Vec<&Shard> =
-            self.shards.iter().filter(|s| Arc::ptr_eq(&s.files.disk, disk)).collect();
+        let matching: Vec<&Shard> = self
+            .shards
+            .iter()
+            .filter(|s| s.is_initialized() && Arc::ptr_eq(&s.files.disk(), disk))
+            .collect();
         if matching.is_empty() {
             return Ok(None);
         }
@@ -1385,7 +1722,8 @@ impl Cache {
 
         let now = Instant::now();
         for idx in 0..self.shards.len() {
-            // An online disk whose unlink of a superseded copy failed: retried as it is governed.
+            // An online disk whose unlink of a superseded copy or failed removal failed: retried
+            // as it is governed.
             if self.shards[idx].health.is_online()
                 && !self.shards[idx].pending_forgets.lock().unwrap().is_empty()
             {
@@ -1401,8 +1739,8 @@ impl Cache {
                     .name(format!("cache shard probe {idx}"))
                     .spawn(move || {
                         let _guard = ProbeGuard(&cache.shards[idx].health);
-                        if cache.shards[idx].probe() {
-                            cache.drain(idx);
+                        if let Some(initialized_now) = cache.shards[idx].probe() {
+                            cache.on_shard_recovered(idx, initialized_now);
                         }
                     });
                 if let Err(err) = spawned {
@@ -1413,8 +1751,8 @@ impl Cache {
             #[cfg(madsim)]
             {
                 let _guard = ProbeGuard(&self.shards[idx].health);
-                if host_fs::may_block(|| self.shards[idx].probe()) {
-                    host_fs::may_block(|| self.drain(idx));
+                if let Some(initialized_now) = host_fs::may_block(|| self.shards[idx].probe()) {
+                    host_fs::may_block(|| self.on_shard_recovered(idx, initialized_now));
                 }
             }
         }
@@ -1424,9 +1762,7 @@ impl Cache {
     pub fn shard_dirs(&self) -> Vec<PathBuf> {
         let mut out = Vec::with_capacity(self.shards.len() * 2);
         for shard in &self.shards {
-            if let Some(root) = shard.files.dir.parent() {
-                out.push(root.to_path_buf());
-            }
+            out.push(shard.root.clone());
             out.push(shard.files.dir.clone());
         }
         out
@@ -1434,7 +1770,7 @@ impl Cache {
 
     /// Runtime health state of each shard paired with its [`HostDisk`], for metrics.
     pub fn shard_states(&self) -> Vec<(Arc<HostDisk>, ShardHealth)> {
-        self.shards.iter().map(|s| (s.files.disk.clone(), s.health.get())).collect()
+        self.shards.iter().map(|s| (s.files.disk(), s.health.get())).collect()
     }
 
     #[cfg(test)]
@@ -1474,7 +1810,13 @@ impl Cache {
         let start = self.versions_rr.fetch_add(1, Ordering::Relaxed) % self.shards.len();
         for offset in 0..self.shards.len() {
             let shard = &self.shards[(start + offset) % self.shards.len()];
-            if shard.health.is_online() {
+            if shard.is_initialized() && shard.health.is_online() {
+                return &shard.versions;
+            }
+        }
+        for offset in 0..self.shards.len() {
+            let shard = &self.shards[(start + offset) % self.shards.len()];
+            if shard.is_initialized() {
                 return &shard.versions;
             }
         }
@@ -1611,7 +1953,11 @@ impl Cache {
             .shards
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.files.disk.dev() == Some(from_dev) && !s.health.is_offline())
+            .filter(|(_, s)| {
+                s.is_initialized()
+                    && s.files.disk().dev() == Some(from_dev)
+                    && !s.health.is_offline()
+            })
             .map(|(i, _)| i)
             .collect();
         if candidates.is_empty() {
@@ -1620,15 +1966,15 @@ impl Cache {
         // When multiple shards share one filesystem (e.g. unit tests on one tempdir), pick by
         // weighted rendezvous score; on JBOD production hosts there is one shard per filesystem.
         candidates.sort_by(|&a, &b| {
-            let sa = weighted_score(self.shards[a].disk_id, self.shards[a].weight(), key);
-            let sb = weighted_score(self.shards[b].disk_id, self.shards[b].weight(), key);
+            let sa = weighted_score(self.shards[a].disk_id(), self.shards[a].weight(), key);
+            let sb = weighted_score(self.shards[b].disk_id(), self.shards[b].weight(), key);
             sb.total_cmp(&sa).then_with(|| a.cmp(&b))
         });
         let target = candidates[0];
         // The copies the adoption supersedes go durably: marked before it, so that a restart
         // before their files are gone drops them rather than finding them again (board 14755).
         let holders: Vec<usize> = (0..self.shards.len())
-            .filter(|&i| i != target && self.shards[i].has_key(key))
+            .filter(|&i| i != target && self.shards[i].may_hold(key))
             .collect();
         if !holders.is_empty() {
             self.shards[target].mark_superseding(key)?;
@@ -1670,28 +2016,29 @@ impl Cache {
         done
     }
 
-    /// cladefs: the disk of the first shard's filesystem (doc-22).
-    pub fn disk(&self) -> &Arc<HostDisk> {
-        &self.shards[0].files.disk
+    /// cladefs: the disk of the first initialized shard's filesystem (doc-22).
+    pub fn disk(&self) -> Arc<HostDisk> {
+        self.shards.iter().find(|s| s.is_initialized()).unwrap_or(&self.shards[0]).files.disk()
     }
 
-    /// cladefs: all host disks backing this cache's JBOD shards.
+    /// cladefs: all host disks backing this cache's initialized JBOD shards.
     pub fn disks(&self) -> Vec<Arc<HostDisk>> {
-        self.shards.iter().map(|s| s.files.disk.clone()).collect()
+        self.shards.iter().filter(|s| s.is_initialized()).map(|s| s.files.disk()).collect()
     }
 
-    /// Whether any shard of this cache lives on the filesystem `dev` (`st_dev`), allowing
-    /// zero-copy `rename(2)` adoption from cell directories on `dev`.
+    /// Whether any initialized shard of this cache lives on the filesystem `dev` (`st_dev`),
+    /// allowing zero-copy `rename(2)` adoption from cell directories on `dev`.
     pub fn has_disk(&self, dev: u64) -> bool {
-        self.shards.iter().any(|s| s.files.disk.dev() == Some(dev))
+        self.shards.iter().any(|s| s.is_initialized() && s.files.disk().dev() == Some(dev))
     }
 
-    /// How many bytes the shard(s) on `disk` currently hold, or `None` if no shard is on `disk`.
+    /// How many bytes the shard(s) on `disk` currently hold, or `None` if no initialized shard is
+    /// on `disk`.
     pub fn bytes_on(&self, disk: &Arc<HostDisk>) -> Option<u64> {
         let mut found = false;
         let mut sum = 0u64;
         for shard in &self.shards {
-            if Arc::ptr_eq(&shard.files.disk, disk) {
+            if shard.is_initialized() && Arc::ptr_eq(&shard.files.disk(), disk) {
                 found = true;
                 sum += shard.bytes();
             }
@@ -1712,21 +2059,30 @@ impl Cache {
     }
 
     /// cladefs: what each shard keeps that an opening of its directory finds again (board 15001):
-    /// its objects' keys, with the parts of each it keeps (`TAIL` among them) and each part's byte
-    /// range in its file; but no part being written or punched, nor an object forgotten or being
-    /// removed, which no opening finds as kept. With the bytes they hold, none while a part is
-    /// busy, its bytes counted as it is written. Not where in their order of use each is, which an
-    /// opening has from their files' times.
+    /// `None` for a shard that booted offline and has not initialized yet, else its objects' keys
+    /// with the parts of each it keeps (`TAIL` among them) and each part's byte range in its file;
+    /// but no part being written or punched, nor an object forgotten or being removed, which no
+    /// opening finds as kept. With the bytes they hold, none while any shard is uninitialized, has
+    /// pending forgets, or has a part/object busy. Not where in their order of use each is, which
+    /// an opening has from their files' times.
     #[cfg(madsim)]
     pub fn holdings(&self) -> Holdings {
         let mut busy = false;
         let shards = (self.shards.iter())
             .map(|shard| {
-                let index = shard.kept.lock().unwrap();
-                (index.objects.iter())
-                    .filter(|(key, object)| !object.forgotten && !index.removing.contains(*key))
-                    .map(|(key, object)| {
-                        busy |= !object.busy.is_empty();
+                if !shard.is_initialized() {
+                    busy = true;
+                    return None;
+                }
+                let kept = {
+                    let index = shard.kept.lock().unwrap();
+                    busy |= !index.removing.is_empty();
+                    let mut out = BTreeMap::new();
+                    for (key, object) in &index.objects {
+                        busy |= object.forgotten || !object.busy.is_empty();
+                        if object.forgotten || index.removing.contains(key) || !object.readable() {
+                            continue;
+                        }
                         let parts = object
                             .kept
                             .keys()
@@ -1734,9 +2090,12 @@ impl Cache {
                             .filter(|part| !object.busy.contains_key(part))
                             .map(|part| (part, object.place(part)))
                             .collect();
-                        (key.clone(), parts)
-                    })
-                    .collect()
+                        out.insert(key.clone(), parts);
+                    }
+                    out
+                };
+                busy |= !shard.pending_forgets.lock().unwrap().is_empty();
+                Some(kept)
             })
             .collect();
         let bytes = (!busy).then(|| self.bytes());
@@ -1744,12 +2103,13 @@ impl Cache {
     }
 }
 
-/// cladefs: what a cache keeps ([`Cache::holdings`]): of each shard, in order, the parts of each
-/// object kept with their byte ranges, by its key; and the bytes they hold, if no part was busy.
+/// cladefs: what a cache keeps ([`Cache::holdings`]): of each shard, in order, `None` while booted
+/// offline and uninitialized, else the parts of each object kept with their byte ranges, by its
+/// key; and the bytes they hold, if no shard is uninitialized or busy.
 #[cfg(madsim)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Holdings {
-    pub shards: Vec<BTreeMap<String, BTreeMap<u64, Range<u64>>>>,
+    pub shards: Vec<Option<BTreeMap<String, BTreeMap<u64, Range<u64>>>>>,
     pub bytes: Option<u64>,
 }
 
@@ -1840,8 +2200,9 @@ enum Change {
 #[derive(Debug)]
 struct Files {
     dir: PathBuf,
-    /// cladefs: its filesystem's disk (doc-22).
-    disk: Arc<HostDisk>,
+    /// cladefs: its filesystem's disk (doc-22), replaced when an offline-at-boot shard initializes
+    /// (board 15027).
+    disk: Mutex<Arc<HostDisk>>,
     #[cfg(test)]
     cut: Option<std::sync::Arc<tests::Cut>>,
     /// The bytes read of its files, an opening's included.
@@ -1853,7 +2214,7 @@ impl Files {
     fn new_on(host: &crate::Host, dir: PathBuf) -> io::Result<Self> {
         bypassed(&dir)?;
         Ok(Self {
-            disk: HostDisk::of_on(host, &dir)?,
+            disk: Mutex::new(HostDisk::of_on(host, &dir)?),
             dir,
             #[cfg(test)]
             cut: None,
@@ -1862,8 +2223,49 @@ impl Files {
         })
     }
 
+    /// Placeholder `Files` for a JBOD shard whose disk is offline at boot (board 15027).
+    fn offline(dir: PathBuf) -> Self {
+        Self {
+            disk: Mutex::new(HostDisk::in_memory(crate::host_disk::Sample::default)),
+            dir,
+            #[cfg(test)]
+            cut: None,
+            #[cfg(test)]
+            bytes_read: AtomicU64::new(0),
+        }
+    }
+
+    fn disk(&self) -> Arc<HostDisk> {
+        self.disk.lock().unwrap().clone()
+    }
+
+    fn set_disk(&self, disk: Arc<HostDisk>) {
+        *self.disk.lock().unwrap() = disk;
+    }
+
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(key)
+    }
+
+    /// Removes empty parent directories of `path` up to (not including) `self.dir` so evicted or
+    /// failed creates/renames do not leak empty directories until restart (board 15051). Continues
+    /// climbing past `NotFound` (e.g. a partial `create_dir_all`), stops cleanly on non-empty
+    /// directories, and returns `Err` only on a disk I/O error so callers can retry later.
+    fn prune_empty_parents(&self, path: &Path) -> io::Result<()> {
+        let mut dir = path.parent();
+        while let Some(parent) = dir {
+            if parent == self.dir || !parent.starts_with(&self.dir) {
+                break;
+            }
+            match host_fs::remove_dir(parent) {
+                Ok(()) => dir = parent.parent(),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => dir = parent.parent(),
+                Err(err) if is_disk_io_error(&err) => return Err(err),
+                // Directory still holds another entry (ENOTEMPTY/EEXIST); stop climbing.
+                Err(_) => break,
+            }
+        }
+        Ok(())
     }
 
     /// Finds the objects in the files under `rel`, removing files of none, and directories left
@@ -1877,8 +2279,10 @@ impl Files {
             if kind.is_dir() {
                 if self.walk(&rel, found)? {
                     any = true;
-                } else if let Err(err) = host_fs::remove_dir(&path) {
-                    log::warn!("cladefs: removing {} from the cache: {err}", path.display());
+                } else if let Err(err) = host_fs::remove_dir(&path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(err);
                 }
                 continue;
             }
@@ -1936,11 +2340,29 @@ impl Files {
             return Ok(());
         }
         let path = self.path(key);
-        if let Some(parent) = path.parent() {
-            host_fs::create_dir_all(parent)?;
-        }
-        let file =
-            host_fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+        let mut retried = false;
+        let file = loop {
+            if let Some(parent) = path.parent()
+                && let Err(err) = host_fs::create_dir_all(parent)
+            {
+                // Best-effort cleanup; `keep_tail`'s `settle` retries via `evict` if disk I/O fails.
+                let _ = self.prune_empty_parents(&path);
+                return Err(err);
+            }
+            match host_fs::OpenOptions::new().create(true).write(true).truncate(false).open(&path) {
+                Ok(file) => break file,
+                // A concurrent `prune_empty_parents` may have removed `parent` between
+                // `create_dir_all` and `open`; retry once.
+                Err(err) if !retried && err.kind() == io::ErrorKind::NotFound => {
+                    retried = true;
+                }
+                Err(err) => {
+                    // Best-effort cleanup; `keep_tail`'s `settle` retries via `evict` if disk I/O fails.
+                    let _ = self.prune_empty_parents(&path);
+                    return Err(err);
+                }
+            }
+        };
         // Its file is the object's size from the first, so that what is not written to it is a
         // hole: some filesystems (APFS) fill what a write past the end skips.
         if file.metadata()?.len() < size && self.done(Change::Resize) {
@@ -1972,7 +2394,7 @@ impl Files {
         Ok(())
     }
 
-    fn remove(&self, key: &str) -> io::Result<()> {
+    fn remove_file(&self, key: &str) -> io::Result<()> {
         match self.done(Change::Remove) {
             true => host_fs::remove_file(self.path(key)),
             false => Ok(()),
@@ -1981,25 +2403,47 @@ impl Files {
 
     /// cladefs: removes the file of the object at `key`, if there, durably: its directory synced,
     /// so that a marker settled after ([`SUPERSEDING`]) goes no sooner than it on another disk
-    /// (Codex's review, hotbed review 212).
+    /// (Codex's review, hotbed review 212), then prunes any empty parent directories (board 15051).
     fn remove_durably(&self, key: &str) -> io::Result<()> {
-        match self.remove(key) {
+        match self.remove_file(key) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             removed => removed?,
         }
         let path = self.path(key);
-        host_fs::sync_dir(path.parent().unwrap_or(&self.dir))
+        let parent = path.parent().unwrap_or(&self.dir);
+        match host_fs::sync_dir(parent) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound && parent != self.dir => {
+                host_fs::sync_dir(&self.dir)?;
+            }
+            synced => synced?,
+        }
+        self.prune_empty_parents(&path)
     }
 
     /// Moves the file at `from` to be that of the object at `key`, replacing any there.
     fn rename(&self, from: &Path, key: &str) -> io::Result<()> {
         let path = self.path(key);
-        if let Some(parent) = path.parent() {
-            host_fs::create_dir_all(parent)?;
-        }
-        match self.done(Change::Rename) {
-            true => host_fs::rename(from, path),
-            false => Ok(()),
+        let mut retried = false;
+        loop {
+            if let Some(parent) = path.parent() {
+                host_fs::create_dir_all(parent)?;
+            }
+            if !self.done(Change::Rename) {
+                return Ok(());
+            }
+            match host_fs::rename(from, &path) {
+                Ok(()) => return Ok(()),
+                // A concurrent `prune_empty_parents` may have removed `path.parent()` between
+                // `create_dir_all` and `rename`; retry once if `from` still exists.
+                Err(err)
+                    if !retried
+                        && err.kind() == io::ErrorKind::NotFound
+                        && host_fs::exists(from).unwrap_or(false) =>
+                {
+                    retried = true;
+                }
+                Err(err) => return Err(err),
+            }
         }
     }
 
@@ -3324,7 +3768,7 @@ mod tests {
         {
             host_fs::write(&disk_id_path, corrupt).unwrap();
             let cache = Cache::open(dir.path(), 4 * PART).unwrap();
-            let id = cache.shards[0].disk_id;
+            let id = cache.shards[0].disk_id();
             assert_ne!(id, 0);
             assert_eq!(
                 host_fs::read_to_string(&disk_id_path).unwrap().trim().parse::<u64>().unwrap(),
@@ -3332,7 +3776,7 @@ mod tests {
             );
             drop(cache);
             let reopened = Cache::open(dir.path(), 4 * PART).unwrap();
-            assert_eq!(reopened.shards[0].disk_id, id, "regenerated disk id must persist");
+            assert_eq!(reopened.shards[0].disk_id(), id, "regenerated disk id must persist");
         }
 
         // Real I/O errors (such as EISDIR) must still propagate rather than being masked.
@@ -3409,5 +3853,30 @@ mod tests {
             "expected offline single shard to miss and Fetcher to fall back to bucket; \
              observed holds={holds}, tail={tail:?}, part={part:?}, fetcher_read={recovered:?}"
         );
+    }
+
+    #[test]
+    fn empty_parent_dirs_pruned_on_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 4 * PART).unwrap();
+        let first = Object::noise("cells/1/segments/0000000000001", PART, 1);
+        let second = Object::noise("cells/1/segments/0000000000002", PART, 2);
+        first.keep(&cache);
+        second.keep(&cache);
+        let parts_dir = cache.dir();
+        let segments_dir = parts_dir.join("cells/1/segments");
+        assert!(segments_dir.exists());
+
+        // Forgetting one sibling leaves the shared parent directory intact.
+        cache.forget(&first.key).unwrap();
+        assert!(segments_dir.exists());
+
+        // Forgetting the last sibling prunes empty parent directories up to (not including) `cladefs-parts`.
+        cache.forget(&second.key).unwrap();
+        assert!(!segments_dir.exists());
+        assert!(!parts_dir.join("cells/1").exists());
+        assert!(!parts_dir.join("cells").exists());
+        assert!(parts_dir.exists());
+        cache.check();
     }
 }
