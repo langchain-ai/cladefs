@@ -3121,4 +3121,58 @@ mod tests {
         assert_eq!(inline, via_with);
         assert_eq!(seen_threads, vec![caller; 4]);
     }
+
+    /// Reproducer: `Opening::of` returns `Ok(Opening::Locked(key))` for `Encryption::Encrypted`
+    /// and `Encryption::Sectors` even when `keys.encrypted()` is true and `keys.dek(key)` is
+    /// `None` (unlike `Encryption::Authenticated`, which returns `Err(Error::NoKey(key))`).
+    /// Because `Opening::Locked(_).key()` is `None`, both `Parts::in_suffix` and
+    /// `Frame::check_footer_opened` skip MAC verification, letting a forged frame tagged with an
+    /// unheld `KeyId` pass `extent_frame::footer` and `extent_frame::check_under`.
+    #[test]
+    #[ignore = "board 15084: Opening::of skips MAC verification for Encrypted/Sectors frames with unheld KeyId"]
+    fn forged_encrypted_frame_with_unheld_key_id_must_not_bypass_mac_check() {
+        let keys = Encrypting(holding(dek()));
+        assert!(keys.encrypted());
+
+        // Attacker frames a footer-only object (and a sectors object) using an unknown DEK and
+        // an unheld KeyId (different generation not present in `keys`).
+        let attacker_dek = Secret::from_bytes(&[0xee; extent_keys::KEY_LEN]);
+        let unheld_id = KeyId { cell: ID.cell, generation: ID.generation + 99 };
+        let forged_footer = b"forged-metadata-footer";
+
+        let encrypted_key = Arc::new(ObjectKey::new(
+            &attacker_dek,
+            unheld_id,
+            Salt([0x11; SALT_LEN]),
+            Keyed::Encrypted,
+        ));
+        let forged_encrypted = Packer::with(encrypted_key).finish(forged_footer);
+
+        let footer_res = super::footer(&forged_encrypted, &keys);
+        assert!(
+            matches!(footer_res, Err(Error::NoKey(id)) if id == unheld_id),
+            "extent_frame::footer must reject an Encrypted frame with unheld KeyId when \
+             keys.encrypted() is true, got {footer_res:?}"
+        );
+        let check_res = check_under(&forged_encrypted, &keys);
+        assert!(
+            matches!(check_res, Err(Error::NoKey(id)) if id == unheld_id),
+            "extent_frame::check_under must reject an Encrypted frame with unheld KeyId when \
+             keys.encrypted() is true, got {check_res:?}"
+        );
+
+        let sectors_key = Arc::new(ObjectKey::new(
+            &attacker_dek,
+            unheld_id,
+            Salt([0x22; SALT_LEN]),
+            Keyed::Sectors,
+        ));
+        let forged_sectors = Packer::in_place(sectors_key).finish(forged_footer);
+        let sectors_footer_res = super::footer(&forged_sectors, &keys);
+        assert!(
+            matches!(sectors_footer_res, Err(Error::NoKey(id)) if id == unheld_id),
+            "extent_frame::footer must reject a Sectors frame with unheld KeyId when \
+             keys.encrypted() is true, got {sectors_footer_res:?}"
+        );
+    }
 }

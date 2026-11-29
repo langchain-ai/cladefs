@@ -2738,4 +2738,66 @@ mod tests {
             );
         });
     }
+
+    /// Reproducer: `extent_frame::Opening::of` returns `Ok(Opening::Locked(key))` for
+    /// `Encryption::Encrypted` when `keys.dek(key)` is `None` even though `keys.encrypted()` is
+    /// true, and `recovery::segment_footer` calls `tail.open(&keys.of(cell.id))?` without checking
+    /// `parts.opens()`. An untrusted bucket can replace a segment with a forged footer framed
+    /// under an unheld `KeyId` and an attacker DEK, and authenticated `recover_from` silently
+    /// accepts the forged root without verifying any MAC.
+    #[test]
+    #[ignore = "board 15084: authenticated recovery accepts forged segment footer tagged with unheld KeyId"]
+    fn recovery_must_reject_forged_segment_footer_with_unheld_encrypted_key_id() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(InMemory::new());
+            let bucket = Arc::new(ObjectBucket::new(memory.clone(), ""));
+            let cell = test_cell(11);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let writer = Writer::open(bucket.clone(), cell, 10, 0).await.unwrap();
+            let mut chain = writer.chain();
+            let seg0 = SegmentBuilder::from(Commit {
+                tag: chain.tag(1),
+                root: Some(b"legit-root".to_vec()),
+                ..Commit::default()
+            })
+            .close(&mut chain)
+            .frame(writer.keys().encrypting());
+            let at = writer.add_segment(seg0).unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            let head = crate::head::get(&*bucket, cell).await.unwrap().unwrap();
+
+            // Overwrite segment 0 with a forged segment framed under a random attacker DEK and
+            // an unheld KeyId generation (999) not present in `writer.keys()`.
+            let attacker_dek = extent_frame::Secret::random();
+            let unheld_key = extent_frame::KeyId { cell: cell.id, generation: 999 };
+            let mut forged_chain =
+                crate::layout::Chain::new(cell, writer.epoch(), 0, writer.chain().next_sequence());
+            let forged_seg0 = SegmentBuilder::from(Commit {
+                tag: forged_chain.tag(1),
+                root: Some(b"forged-segment-root".to_vec()),
+                ..Commit::default()
+            })
+            .close(&mut forged_chain)
+            .frame((&attacker_dek, unheld_key));
+            let seg_key = layout::segment(cell, at, writer.epoch());
+            crate::bucket::Bucket::put(
+                &*bucket,
+                &seg_key,
+                forged_seg0.segment.read().unwrap().into(),
+                crate::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+            let verifier = ObjectBucket::new(memory, "");
+            let recovered = recover_from(&verifier, cell, None, Some(head), writer.keys()).await;
+            assert!(
+                recovered.is_err(),
+                "authenticated recover_from must reject a forged segment footer with an unheld \
+                 Encrypted KeyId; instead it recovered root {:?}",
+                recovered.ok().and_then(|r| r.state.root)
+            );
+        });
+    }
 }

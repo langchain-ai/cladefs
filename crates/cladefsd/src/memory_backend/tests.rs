@@ -1500,3 +1500,107 @@ fn failed_persist_does_not_leak_uncommitted_writes_into_later_snapshot() {
     );
     assert_eq!(restored.read(2 * ps, 3 * ps), dirty_page2);
 }
+
+/// Reproducer: `Vm::connect` runs blocking `protocol::recv::<FromVmm>(&stream)` with no
+/// `SO_RCVTIMEO` / `SO_SNDTIMEO` and no drain check once `accept_within` returns. A VM process
+/// that connects and stalls before sending `Handshake` bypasses `limits.connect`, permanently
+/// leaks the `"cladefsd memory"` thread, holds the `EmbeddedCell` write lock forever (`EBUSY`),
+/// and wedges `drain_daemon` until the drain timeout expires (`Left { embedded: 1 }`).
+#[test]
+#[ignore = "board 15085: memory_backend::Vm::connect blocks forever on stalled VM socket, wedging cell and drain"]
+fn stalled_vm_before_handshake_must_respect_connect_deadline_and_drain() {
+    let versions = Versions::of(&pattern(4, (16 * page_size()) as usize), 0..0);
+    let path = versions.dir.path().join("stalled");
+    MemoryCell::open_forked(&versions.socket, &path, versions.version, versions.size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon().clone();
+    let arena = tenant.memory_arena().clone();
+    let embedded = daemon
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(&daemon, &path, arena))
+        .unwrap();
+    let backend = versions.dir.path().join("stalled.sock");
+    let listening = super::Listening {
+        listener: UnixListener::bind(&backend).unwrap(),
+        socket: backend.clone(),
+    };
+    let connect = std::time::Duration::from_millis(200);
+    let limits = super::Limits { connect, ..super::Limits::default() };
+    let serving = super::serve(listening, tenant.clone(), embedded, limits);
+
+    // Connect and hold the socket open without sending a Handshake frame.
+    let stalled_stream = UnixStream::connect(&backend).unwrap();
+
+    // Wait well past `limits.connect` and attempt to drain the daemon.
+    std::thread::sleep(std::time::Duration::from_millis(600));
+    let drained = daemon
+        .runtime()
+        .handle()
+        .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(1)));
+
+    // Close the stalled socket before asserting so the leaked thread can unwind when the test fails.
+    drop(stalled_stream);
+    let _ = joined_within(serving, std::time::Duration::from_secs(5));
+
+    assert!(
+        drained.is_ok(),
+        "drain_daemon must not wedge when a connecting VM stalls before Handshake past \
+         limits.connect; got {drained:?}"
+    );
+}
+
+/// Reproducer: `Vm::page_in_pieces` (`Filling::Eager`, board 15017) pages in pinned extent parts
+/// and sends the arena memfd to the VM process without ever calling `PartSlab::list()`. When a
+/// whole-slab (`SLAB`-sized) part is subsequently evicted or revoked, `Held::drop` sees
+/// `listed == false` and returns the slab to `ArenaState::spares` unpunched instead of punching
+/// it out of the arena memfd. Reusing that unpunched spare slab for a new extent writes new
+/// plaintext directly into a stale `MAP_PRIVATE` mapping retained by the eager VM.
+#[test]
+#[ignore = "board 15086: eager memory_backend omits PartSlab::list(), leaving freed slabs unpunched in spares"]
+fn eager_vm_slabs_must_be_punched_when_freed_so_reuse_cannot_leak_into_stale_mappings() {
+    use cladefs_core::slabs::{SLAB, Wait};
+    let ps = page_size();
+    // Use a 2 MiB image so part 0 is a full `SLAB`-sized (1 MiB) part eligible for arena spares.
+    let size = 2 * SLAB;
+    let image = vec![0x11u8; size as usize];
+    let versions = Versions::of(&image, 0..0);
+    let (a, a_serving) = versions.restore_eager("eager-unlisted");
+    let _persisted = a.serve_maps();
+    // Fault the VM's MAP_PRIVATE mapping onto the arena memfd's slab pages.
+    assert_eq!(a.read(0, ps), vec![0x11u8; ps as usize]);
+
+    let tenant = default_tenant().unwrap();
+    let arena = tenant.memory_arena().id();
+
+    // Shut down the backend socket so the backend exits, drops `Placed`, and unpins the parts,
+    // while keeping `a`'s MAP_PRIVATE mapping alive (modeling a VM process retaining its mapping).
+    a.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let _ = joined_within(a_serving, std::time::Duration::from_secs(10));
+
+    // Evict all cached extents in the arena; every slab listed to the eager VM MUST be punched
+    // (never kept as an unpunched spare).
+    let evicted = cladefs_core::cache::evict_least_used(Some(arena), |_| false);
+    assert!(evicted >= SLAB, "expected at least one full slab evicted, got {evicted}");
+    let after_evict_bytes = cladefs_core::slabs::arena_bytes(arena);
+
+    // Allocate a fresh full slab in the same arena and write distinct secret bytes (0xDD) into it.
+    let reused = cladefs_core::slabs::alloc(arena, SLAB / ps, Wait::No).unwrap();
+    reused.write(0, &vec![0xDDu8; SLAB as usize]).unwrap();
+    let observed = a.read(0, ps);
+    drop(reused);
+
+    assert_eq!(
+        after_evict_bytes, 0,
+        "eager-mapped whole slab was kept as an unpunched spare ({after_evict_bytes} bytes left \
+         in arena) because page_in_pieces never called PartSlab::list()"
+    );
+    assert_ne!(
+        observed[0], 0xDD,
+        "stale eager VM mapping observed 0xDD from a newly allocated slab because the freed \
+         slab was reused from unpunched spares"
+    );
+}

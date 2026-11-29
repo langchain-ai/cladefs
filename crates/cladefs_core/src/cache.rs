@@ -2705,6 +2705,52 @@ mod placement {
             assert!(present_at(&cached, 0).is_none());
         });
     }
+
+    /// Reproducer: `CachedExtent::revoke()` (invoked by `ExtentCache::forget` on `ShredCell`,
+    /// `ShredTenant`, and `ForgetTenantKeys`) drops present full-slab `PartSlab`s without forcing
+    /// them to be punched. Because `Held::drop` passes `may_spare = !listed`, any unlisted full
+    /// slab returns to `ArenaState::spares` unpunched and unzeroed, leaving the shredded cell's
+    /// plaintext bytes readable in the tenant's arena memfd.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "board 15087: CachedExtent::revoke leaves full-slab plaintext unpunched in arena spares"]
+    fn revoked_full_slab_extent_must_be_punched_not_left_in_arena_spares() {
+        use std::os::unix::fs::FileExt as _;
+
+        let (arena, cached) = two_parts();
+        let ps = page_size() as usize;
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // Bring in part 1 (last part: no read-ahead into another part).
+            assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            let loc = present_at(&cached, part_pages).expect("part 1 present in arena");
+            assert_eq!(slabs::arena_bytes(arena), extent_frame::PART);
+
+            // Cryptographically shred / forget keys for this extent.
+            let evicted = cached.revoke();
+            assert_eq!(evicted, extent_frame::PART);
+
+            // Inspect the arena memfd directly at `loc.offset` (as any VM process of this tenant
+            // holding the arena memfd can).
+            let fd = slabs::arena_fd(arena).expect("arena memfd");
+            let file = std::fs::File::from(fd.try_clone().unwrap());
+            let mut page = vec![0u8; ps];
+            file.read_exact_at(&mut page, loc.offset).unwrap();
+
+            assert_eq!(
+                slabs::arena_bytes(arena),
+                0,
+                "revoked full-slab extent stayed populated as an unpunched spare in arena"
+            );
+            assert!(
+                page.iter().all(|&b| b == 0),
+                "shredded plaintext bytes (first byte {:#04x}) survived unpunched in the arena \
+                 memfd after CachedExtent::revoke()",
+                page[0]
+            );
+        });
+    }
 }
 
 #[cfg(test)]
