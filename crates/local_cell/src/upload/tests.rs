@@ -477,7 +477,6 @@ async fn a_disk_under_pressure_has_its_cells_uploaded_at_once() {
 /// the uploader woken only by asks, a segment filled, pressure or the lag bound (ea51cfc89). A
 /// guest's few fsyncs (ordered, local) then wait unuploaded indefinitely, lost with the host.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14752: one idle interval stops the uploader's interval for good"]
 async fn commits_after_an_idle_interval_are_uploaded_unasked() {
     let host = Runtime {
         handle: tokio::runtime::Handle::current(),
@@ -509,6 +508,48 @@ async fn commits_after_an_idle_interval_are_uploaded_unasked() {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while uploader.last_uploaded() < epoch {
         assert!(std::time::Instant::now() < deadline, "a commit not uploaded within 100 intervals");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Board 14752, filling: commits of a guest filling its segment ([`crate::segments::FILLING_BURST`]
+/// written, writes within [`crate::segments::FILLING_ACTIVE`]) hold intervals' closes off, each
+/// interval finding it filling; once it idles past that, the next interval closes and uploads the
+/// segment, unasked, as the interval stays armed through the closes it was refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn commits_of_a_filling_guest_are_uploaded_unasked_once_it_idles() {
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let bucket =
+        Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
+    let dir = MemDir::new();
+    let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
+    LocalCell::make(&dir, description, Some("memory:///filling"), None).unwrap();
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let options = Options {
+        interval: Duration::from_millis(50),
+        ack_coalesce: Duration::ZERO,
+        ..Options::default()
+    };
+    let recovering = LocalCell::recover_unmade(dir).unwrap();
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket.clone(), (1, options), &host)
+            .await
+            .unwrap();
+    cell.made().unwrap();
+    // 1.2 MiB in commits of 64 KiB, as a bulk write between fsyncs.
+    let chunk = vec![7; 64 << 10];
+    for sequence in 1..=19 {
+        cell.write(ExtentId::new(CELL.id, sequence), 0, &chunk).await.unwrap();
+        cell.commit(None).await.unwrap();
+    }
+    let epoch = cell.last_commit().unwrap();
+    let deadline = std::time::Instant::now() + crate::segments::FILLING_ACTIVE * 3;
+    while uploader.last_uploaded() < epoch {
+        assert!(std::time::Instant::now() < deadline, "a filling guest's commits never uploaded");
         std::thread::sleep(Duration::from_millis(10));
     }
 }

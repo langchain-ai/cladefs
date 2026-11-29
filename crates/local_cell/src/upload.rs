@@ -1859,7 +1859,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 if gathered.closed {
                     interval_wait = None;
                 }
-                close &= !gathered.closed;
+                // An urgent close stays wanted until done. An interval's is tried once, by this
+                // gather, and the interval armed again: one that found nothing to close (no commit
+                // since the segment opened) or the guest filling it waits for the next, rather
+                // than leave the interval unarmed for good (board 14752).
+                close &= urgent && !gathered.closed;
                 urgent &= !gathered.closed;
                 more = gathered.took;
                 freed = freed.max(gathered.freed);
