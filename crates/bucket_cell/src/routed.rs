@@ -1301,12 +1301,11 @@ mod tests {
         assert!(res.is_err(), "expected fast error for unrecorded member bucket 99, got {res:?}");
     }
 
-    /// Reproducer: cross-bucket writes (`lifecycle::fork_version` -> `refer`, `lifecycle::retire`
-    /// -> `mark_retired`, `evidence::write`) routed from a storage-2 home bucket to a storage-1
-    /// member bucket encode v36 objects using `home.ratchet()` instead of the target member's
-    /// `storage_for(parent)` gate.
+    /// Regression test (board 15151 / board 15200): cross-bucket writes (`lifecycle::fork_version`
+    /// -> `refer`, `lifecycle::retire` -> `mark_retired`, `evidence::write`) routed from a
+    /// storage-2 home bucket to a storage-1 member bucket must encode v35 objects using the target
+    /// member's `storage_for(parent)` gate rather than `home.ratchet()`.
     #[test]
-    #[ignore = "board 15200: cross-bucket refer/retire/evidence bypass target member storage ratchet"]
     fn cross_bucket_refer_retire_and_evidence_respect_member_storage_gate() {
         let home = Arc::new(Scripted::new(""));
         let member = Arc::new(Scripted::new(""));
@@ -1384,6 +1383,80 @@ mod tests {
                 mark_ver,
                 layout::FORMAT_STORAGE_V1,
                 "cross-bucket Retired mark in storage-1 member bucket must be v35, got v{mark_ver}"
+            );
+        });
+    }
+
+    /// Reproducer (board 15200): `Writer` opened on a `RoutedBucket` whose home bucket is at
+    /// storage 2 while the target cell's member bucket is gated at storage 1 reads
+    /// `self.bucket.ratchet().storage()` (home's ratchet = 2) in `Writer::bucket_format()`,
+    /// `Writer::checkpoint()`, and `Writer::acknowledge_with_checkpoint()`, encoding v36 segments
+    /// and checkpoints into the storage-1 member bucket.
+    #[test]
+    #[ignore = "board 15200: Writer on RoutedBucket writes v36 segments/checkpoints into storage-1 member bucket"]
+    fn routed_writer_respects_member_storage_gate() {
+        let home = Arc::new(Scripted::new(""));
+        let member = Arc::new(Scripted::new(""));
+        block_on(async {
+            crate::identity::format(&home.objects, &Default::default()).await.unwrap();
+            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            crate::bucket::create(&member.objects, layout::FORMATS, v1_gates.encode())
+                .await
+                .unwrap();
+            crate::gates::load_for_host(&member.objects, member.objects.ratchet()).await.unwrap();
+            crate::lifecycle::create(&member.objects, PARENT, 0).await.unwrap();
+
+            let routed = Arc::new(RoutedBucket::new(
+                home.clone(),
+                Arc::new(Members(BTreeMap::from([(2, member.clone())]))),
+            ));
+            assert_eq!(routed.ratchet().storage(), 2, "home bucket must be on storage 2");
+            assert_eq!(
+                routed.storage_for(PARENT).await.unwrap(),
+                1,
+                "member bucket 2 must be gated at storage 1"
+            );
+
+            let writer = crate::writer::Writer::open(routed, PARENT, 1, 0).await.unwrap();
+            let writer_fmt = writer.bucket_format();
+
+            // Write and acknowledge one segment, then write a checkpoint into bucket 2.
+            let mut chain = writer.chain();
+            let encrypting = writer.keys().try_encrypting().unwrap();
+            let ext = storage_device::ExtentId::new(PARENT.id, chain.next_sequence());
+            let commit = crate::batch::Commit {
+                tag: chain.tag(1),
+                extents: vec![(ext, b"payload".to_vec())],
+                own: Vec::new(),
+                own_preframed: Vec::new(),
+                frees: Vec::new(),
+                root: Some(b"root".to_vec()),
+                capacity: None,
+                next_sequence: chain.next_sequence() + 1,
+            };
+            let objects = crate::batch::SegmentBuilder::from(commit)
+                .close(&mut chain)
+                .frame_as(encrypting, layout::FORMAT_STORAGE_V1);
+            let seg = writer.add_segment(objects).unwrap();
+            writer.upload(seg).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            let ckpt_seg = writer.checkpoint().await.unwrap().expect("checkpoint written");
+            let ckpt_key = layout::checkpoint(PARENT, ckpt_seg, writer.epoch());
+            let ckpt_obj =
+                member.objects.get(&ckpt_key).await.expect("checkpoint written in bucket 2");
+            let ckpt_footer =
+                extent_frame::footer(&ckpt_obj.bytes, &writer.keys().of(PARENT.id)).unwrap();
+            let ckpt_ver: u32 = layout::decode(&ckpt_footer[..4]).unwrap();
+
+            assert_eq!(
+                writer_fmt,
+                layout::FORMAT_STORAGE_V1,
+                "Writer::bucket_format() for storage-1 member cell must be v35, got v{writer_fmt}"
+            );
+            assert_eq!(
+                ckpt_ver,
+                layout::FORMAT_STORAGE_V1,
+                "Writer::checkpoint() in storage-1 member bucket must be v35, got v{ckpt_ver}"
             );
         });
     }

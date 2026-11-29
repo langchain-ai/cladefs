@@ -4192,5 +4192,132 @@ pub(super) mod target {
                 cell_missing.exists()
             );
         }
+
+        /// Reproducer: when `target::take_over` fails after `host.accept(migration, child)` (e.g.
+        /// `migration::noting_taken` fails or `transfer_promotion` times out), a retry of
+        /// `MigrateHandOver` enters the `if host.accepted(migration)` branch and returns `Ok(true)`
+        /// without calling `pool.register_cell`, `forget(&daemon, migration)`, or
+        /// `daemon.migrations.note_incoming_accepted(migration, child)`. Because `incoming.active`
+        /// still contains `(child, migration)` while `entry.migrating` was cleared to `None`, every
+        /// `WaitEphemeralHandOver` call (both specific `migration` and `migration == 0`) skips the
+        /// on-disk fallback and hangs forever.
+        #[test]
+        #[ignore = "board 15206: target::take_over accepted retry skips note_incoming_accepted, permanently wedging WaitEphemeralHandOver"]
+        fn accepted_retry_wakes_wait_hand_over_and_registers_cell() {
+            use tonic::Code;
+            let daemon = Daemon::new();
+            daemon.serving.send_replace(true);
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            let migration = 0x63;
+            let cell = root.join("vm-accepted-retry");
+            let prepared = prepare_of(migration, &cell);
+            let child = CellId { tenant: prepared.tenant, id: prepared.cell };
+            let origin = bucket_cell::layout::Origin {
+                parent: CellId { tenant: prepared.parent_tenant, id: prepared.parent_cell },
+                at: prepared.at,
+                epoch: prepared.parent_epoch,
+            };
+            let (incarnation, token) = runtime.block_on(prepare(&daemon, prepared)).unwrap();
+
+            let description = format!(
+                "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
+                 ephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            )
+            .into_bytes();
+            let (len, crc) = (description.len() as u64, Some(extent_frame::crc(&description)));
+            runtime
+                .block_on(file(
+                    &daemon,
+                    MigrateFileRequest {
+                        migration,
+                        path: local_cell::DESCRIPTION.to_owned(),
+                        offset: 0,
+                        bytes: description,
+                        len,
+                        holes: Vec::new(),
+                    },
+                ))
+                .unwrap();
+            let ckpt = make_checkpoint_bytes(child, origin);
+            let (ckpt_len, ckpt_crc) = (ckpt.len() as u64, Some(extent_frame::crc(&ckpt)));
+            runtime
+                .block_on(file(
+                    &daemon,
+                    MigrateFileRequest {
+                        migration,
+                        path: local_cell::LOCAL_CHECKPOINT.to_owned(),
+                        offset: 0,
+                        bytes: ckpt,
+                        len: ckpt_len,
+                        holes: Vec::new(),
+                    },
+                ))
+                .unwrap();
+            let request = MigrateHandOverRequest {
+                migration,
+                incarnation,
+                files: vec![
+                    FileDigest { path: local_cell::DESCRIPTION.to_owned(), len, crc },
+                    FileDigest {
+                        path: local_cell::LOCAL_CHECKPOINT.to_owned(),
+                        len: ckpt_len,
+                        crc: ckpt_crc,
+                    },
+                ],
+                token,
+                #[allow(deprecated)]
+                placement_token: None,
+                #[allow(deprecated)]
+                bucket_backed: false,
+            };
+
+            // Attempt 1 accepts durably (`host.accept`) then fails before `host.note(&taken)` /
+            // `note_incoming_accepted`.
+            fail::cfg("migration::noting_taken", "1*return").unwrap();
+            let first = runtime.block_on(hand_over(&daemon, request.clone()));
+            fail::remove("migration::noting_taken");
+            assert_eq!(first.map_err(|s| s.code()), Err(Code::Internal));
+            assert!(host.accepted(migration).unwrap(), "migration must be durably accepted");
+
+            // Attempt 2 retries `MigrateHandOver` via the `accepted_before` path and succeeds.
+            let second = runtime.block_on(hand_over(&daemon, request));
+            assert_eq!(second.map_err(|s| s.code()), Ok(true));
+            let entry = host.entry(child).unwrap().expect("journal entry present");
+            assert!(entry.migrating.is_none(), "entry must be noted taken on disk");
+
+            // `WaitEphemeralHandOver` (for both explicit migration ID and migration=0) must return
+            // `Accepted` immediately instead of hanging forever.
+            let waited_exact = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, child, migration),
+                )
+                .await
+            });
+            assert!(
+                matches!(
+                    waited_exact,
+                    Ok(Ok(HandedOver { migration: m, cell: c })) if m == migration && c == child
+                ),
+                "WaitEphemeralHandOver(migration={migration:x}) hung or failed after accepted retry: \
+                 {waited_exact:?}"
+            );
+            let waited_any = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, child, 0),
+                )
+                .await
+            });
+            assert!(
+                matches!(waited_any, Ok(Ok(HandedOver { cell: c, .. })) if c == child),
+                "WaitEphemeralHandOver(migration=0) hung or failed after accepted retry: {waited_any:?}"
+            );
+        }
     }
 }

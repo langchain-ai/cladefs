@@ -1198,4 +1198,105 @@ mod tests {
              {parent_count} distinct versions, observed {inflight_segment_gets}"
         );
     }
+
+    /// Reproducer: cross-bucket mirroring violates the target bucket's storage-version ratchet in
+    /// both directions:
+    /// 1. When a storage-2 home bucket mirrors a version from a storage-1 parent bucket,
+    ///    `write_hold` writes `pin.hold()` (encoded with `own.ratchet()` = v36) into the storage-1
+    ///    parent bucket instead of encoding for the parent bucket's storage gate.
+    /// 2. When a storage-1 home bucket mirrors from a storage-2 parent bucket, `refer_here` copies
+    ///    v36 `Reference` bytes verbatim into the storage-1 home bucket instead of re-encoding for
+    ///    `own.ratchet()`.
+    #[test]
+    #[ignore = "board 15205: cross-bucket mirror write_hold and refer_here bypass target bucket storage ratchet"]
+    fn mirror_respects_storage_ratchet_in_both_buckets() {
+        use crate::object_bucket::ObjectBucket;
+        use crate::routed::{Resolve, RoutedBucket};
+        use object_store::memory::InMemory;
+        use std::collections::BTreeMap;
+        use std::sync::Arc;
+
+        struct Map(BTreeMap<u16, Arc<ObjectBucket>>);
+        impl Resolve<ObjectBucket> for Map {
+            fn open<'a>(
+                &'a self,
+                _: &'a ObjectBucket,
+                number: u16,
+            ) -> BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
+                let found = self.0.get(&number).cloned().ok_or(Error::NoBucket(number));
+                Box::pin(std::future::ready(found))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+
+            // Direction 1: storage-2 home bucket (1) mirrors from storage-1 parent bucket (2).
+            let home_v2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let parent_v1 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            crate::identity::format(&*home_v2, &Default::default()).await.unwrap();
+            bucket::create(&*parent_v1, layout::FORMATS, v1_gates.encode()).await.unwrap();
+            crate::gates::load_for_host(&*parent_v1, parent_v1.ratchet()).await.unwrap();
+
+            let (writer_v1, origin_v1) = crate::testing::versioned(
+                &parent_v1,
+                PARENT,
+                vec![(storage_device::ExtentId::new(PARENT.id, 1), b"v1-data".to_vec())],
+            )
+            .await;
+            writer_v1.checkpoint().await.unwrap();
+
+            let routed_v2 = RoutedBucket::new(
+                home_v2.clone(),
+                Arc::new(Map(BTreeMap::from([(2, parent_v1.clone())]))),
+            );
+            let mirrored = mirror(&routed_v2, &*home_v2, 1, PARENT, origin_v1.at).await.unwrap();
+            assert!(matches!(mirrored, Mirrored::Done { .. }), "mirror failed: {mirrored:?}");
+
+            let holds =
+                bucket::list(&*parent_v1, &layout::holds(PARENT, origin_v1.at, 1)).await.unwrap();
+            assert_eq!(holds.len(), 1, "expected 1 hold in parent bucket 2");
+            let hold_obj = parent_v1.get(&holds[0].key).await.unwrap();
+            let hold_ver: u32 = layout::decode(&hold_obj.bytes[..4]).unwrap();
+
+            // Direction 2: storage-1 home bucket (1) moves a v36 child reference from storage-2
+            // parent bucket (2) via `refer_here`.
+            let home_v1 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let parent_v2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            crate::identity::format(&*home_v1, &Default::default()).await.unwrap();
+            let home_v1_formats = home_v1.get(layout::FORMATS).await.unwrap().meta.version;
+            bucket::update(&*home_v1, layout::FORMATS, v1_gates.encode(), &home_v1_formats)
+                .await
+                .unwrap();
+            crate::gates::load_for_host(&*home_v1, home_v1.ratchet()).await.unwrap();
+            crate::identity::format(&*parent_v2, &Default::default()).await.unwrap();
+
+            let child_in_1 = CellId { tenant: 1, id: (1 << 48) | 77 };
+            let ref_key = layout::reference(PARENT, 9, child_in_1);
+            let v36_ref =
+                layout::encode(&Reference::of_format(1, layout::FORMAT.current));
+            bucket::create(&*parent_v2, &ref_key, v36_ref).await.unwrap();
+
+            let routed_v1 = RoutedBucket::new(
+                home_v1.clone(),
+                Arc::new(Map(BTreeMap::from([(2, parent_v2.clone())]))),
+            );
+            let (referred, _) = refer_here(&routed_v1, &*home_v1, 1, PARENT, 9).await.unwrap();
+            assert_eq!(referred, 1, "expected 1 moved reference in bucket 1");
+            let moved_obj = home_v1.get(&ref_key).await.unwrap();
+            let moved_ver: u32 = layout::decode(&moved_obj.bytes[..4]).unwrap();
+
+            assert_eq!(
+                hold_ver,
+                layout::FORMAT_STORAGE_V1,
+                "hold written by storage-2 mirror into storage-1 parent bucket must be v35, got v{hold_ver}"
+            );
+            assert_eq!(
+                moved_ver,
+                layout::FORMAT_STORAGE_V1,
+                "reference moved by refer_here into storage-1 home bucket must be v35, got v{moved_ver}"
+            );
+        });
+    }
 }
