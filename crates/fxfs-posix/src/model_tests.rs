@@ -64,6 +64,7 @@ use super::*;
 use fxfs::filesystem::{FlushReason, ForceMajor, FxFilesystemBuilder};
 use fxfs::fsck::{FsckOptions, fsck_with_options};
 use fxfs::hooks::Hooks;
+use fxfs::lock_keys;
 use fxfs::object_store::NewChildStoreOptions;
 use fxfs::object_store::directory::{MAX_INLINE_SYMLINK, MAX_LONG_SYMLINK};
 use fxfs::object_store::graveyard::Graveyard;
@@ -517,6 +518,10 @@ enum Op {
         file: usize,
         size: u64,
     },
+    /// What a truncate short of room leaves of a file that stays (`StoreObjectHandle::shrink`):
+    /// its graveyard entry `Trim`, which the graveyard finishes as the filesystem is next mounted.
+    /// A file so is live, its names and data its own (board 14733).
+    LeaveTrim(usize),
     Punch {
         file: usize,
         page: u64,
@@ -924,6 +929,7 @@ fn short_op() -> impl Strategy<Value = Op> {
             |(from, to, page, pages, to_page)| Op::Clone { from, to, page, pages, to_page }
         ),
         1 => (file(), 0u64..(64 << 10)).prop_map(|(file, size)| Op::Truncate { file, size }),
+        1 => file().prop_map(Op::LeaveTrim),
         1 => (file(), 0u64..16, 1u64..4)
             .prop_map(|(file, page, pages)| Op::Punch { file, page, pages }),
         1 => (file(), 0u8..3, 1usize..64, any::<u8>())
@@ -973,6 +979,7 @@ fn op() -> impl Strategy<Value = Op> {
         ),
         2 => (file(), offset(), length()).prop_map(|(file, at, len)| Op::Read { file, at, len }),
         3 => (file(), offset()).prop_map(|(file, size)| Op::Truncate { file, size }),
+        1 => file().prop_map(Op::LeaveTrim),
         2 => (file(), 0u64..32, 1u64..8)
             .prop_map(|(file, page, pages)| Op::Punch { file, page, pages }),
         1 => (file(), clone_page(), clone_pages())
@@ -2658,6 +2665,10 @@ impl<const KEEPS: bool> World<KEEPS> {
                 let dir = self.model.dirs[dir % self.model.dirs.len()];
                 self.refuses_bad_name(dir, BAD_NAMES[name % BAD_NAMES.len()]).await?;
             }
+            Op::LeaveTrim(file) => {
+                let Some(ino) = self.model.file(file) else { return Ok(()) };
+                self.leave_trim(ino).await.map_err(|e| format!("leaving {ino} to trim: {e:#}"))?;
+            }
             Op::Statfs => self.holds_statfs(&self.model).await?,
             Op::Sync => self.fs.sync().await.map_err(|e| format!("sync: {e:#}"))?,
             Op::Fsync => self.fs.fsync().await.map_err(|e| format!("fsync: {e:#}"))?,
@@ -2668,6 +2679,23 @@ impl<const KEEPS: bool> World<KEEPS> {
             Op::Crash => self.crash().await.map_err(|e| format!("after a crash: {e}"))?,
             _ => {}
         }
+        Ok(())
+    }
+
+    /// Leaves `ino`, a file, to trim, as a truncate short of room does
+    /// (`StoreObjectHandle::shrink`): its graveyard entry `Trim`, unless it has one, as Fxfs adds
+    /// none then.
+    async fn leave_trim(&self, ino: u64) -> Result<(), anyhow::Error> {
+        let volume = &self.fs.volume;
+        let entry = ObjectKey::graveyard_entry(volume.graveyard_directory_object_id(), ino);
+        if volume.tree().find(&entry).await?.is_some() {
+            return Ok(());
+        }
+        let keys = lock_keys![LockKey::object(volume.store_object_id(), ino)];
+        let mut transaction = volume.new_transaction(keys, Options::default()).await?;
+        let trim = Mutation::replace_or_insert_object(entry, ObjectValue::Trim);
+        transaction.add(volume.store_object_id(), trim);
+        transaction.commit().await?;
         Ok(())
     }
 

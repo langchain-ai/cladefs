@@ -1846,11 +1846,10 @@ mod tests {
     /// An object whose graveyard entry is `ObjectValue::Trim` is live: its truncate's trimming of
     /// what lies past its end was left to finish (a failed follow-up commit, which
     /// `truncate_with_options` logs and carries on past; a crash between its transactions; or an
-    /// image a tenant made, which fsck accepts). `Fxfs::in_graveyard` takes any entry for one no
-    /// name links, and `Inner::unlinked` evicts on it: unlinking one of a hard-linked file's two
-    /// names tombstones the file, its other name left dangling, its data gone.
+    /// image a tenant made, which fsck accepts). `Fxfs::in_graveyard` took any entry for one no
+    /// name links, and `Inner::unlinked` evicted on it: unlinking one of a hard-linked file's two
+    /// names tombstoned the file, its other name left dangling, its data gone (board 14733).
     #[test]
-    #[ignore = "board 14733: unlinking one name of a file whose graveyard entry is Trim tombstones the file"]
     fn unlinking_a_name_of_a_file_left_to_trim_keeps_its_other_name() {
         use fxfs::object_store::transaction::Options as TxnOptions;
         use fxfs::object_store::{Mutation, ObjectKey, ObjectValue};

@@ -308,7 +308,7 @@ async fn an_object_freed_in_a_batch_takes_a_trim_left_in_the_graveyard() {
         Mutation::replace_or_insert_object(entry, ObjectValue::Trim),
     );
     transaction.commit().await.unwrap();
-    assert!(fs.in_graveyard(ino).await.unwrap());
+    assert!(!fs.in_graveyard(ino).await.unwrap(), "a file left to trim is live (board 14733)");
 
     fs.unlink_later(root, b"a", ino).await.unwrap();
     fs.evict(ino, true);

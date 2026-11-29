@@ -695,10 +695,14 @@ impl<P: Platform> Fxfs<P> {
 
     /// Whether the object `ino` is in the graveyard: no name links it, and it is freed once the
     /// VFS lets go of it (`evict`), or the filesystem is mounted again. Its record counts one link
-    /// meanwhile (`ObjectStore::adjust_refs`).
+    /// meanwhile (`ObjectStore::adjust_refs`). Its graveyard entry says so, `ObjectValue::Some`,
+    /// as the last name's removal makes it (`ObjectStore::add_to_graveyard`): an entry
+    /// `ObjectValue::Trim` is a live file's, whose truncate left trimming past its end to finish
+    /// (`StoreObjectHandle::shrink`), named still (board 14733).
     pub async fn in_graveyard(&self, ino: u64) -> Result<bool, Error> {
         let entry = ObjectKey::graveyard_entry(self.volume.graveyard_directory_object_id(), ino);
-        Ok(self.volume.tree().find(&entry).await?.is_some())
+        let found = self.volume.tree().find(&entry).await?;
+        Ok(found.is_some_and(|item| matches!(item.value, ObjectValue::Some)))
     }
 
     /// The attributes of the object `ino`.
