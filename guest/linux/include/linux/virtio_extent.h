@@ -25,9 +25,9 @@
 /*
  * cladefs: 3 added F_STREAM and the configuration's stream_port (board 14663); 4 its stream_token
  * (hotbed review 210); 5 F_PMEM_WINDOW and the configuration's window_start and window_len (boards
- * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982).
+ * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982); 7 F_DISK (board 14870).
  */
-#define VIRTIO_EXTENT_VERSION 6
+#define VIRTIO_EXTENT_VERSION 7
 
 /* cladefs: the bytes of the configuration's stream_token. */
 #define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
@@ -102,6 +102,14 @@
  * which RESERVE goes on (board 14982).
  */
 #define VIRTIO_EXTENT_F_GRANT 15
+/*
+ * cladefs: the DAX window is the cell's block device, byte for byte: the guest reads and writes the
+ * disk in place, in its window, and its driver makes a disk of it (drivers/virtio_extent/disk.c).
+ * INFO's capacity is the disk's bytes; COMMIT, of no root, commits what the window was written
+ * since the last; UNMAP discards: its pages read zeros after, in the window and in the cell. READ,
+ * WRITE, FREE, ROOT, MAP and PRIVATE are refused. Offered with F_PMEM_WINDOW (board 14870).
+ */
+#define VIRTIO_EXTENT_F_DISK 16
 
 #define VIRTIO_EXTENT_T_READ 1
 #define VIRTIO_EXTENT_T_WRITE 2

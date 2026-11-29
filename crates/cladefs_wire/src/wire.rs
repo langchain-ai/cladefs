@@ -599,7 +599,8 @@ const _: () = {
 /// 210).
 /// Version 28: a [`GUEST_STREAM`] names its guest's pmem window after its token, whose `MAP`,
 /// `UNMAP` and `PRIVATE` come on its streams then (board 14804).
-pub const VERSION: u64 = 28;
+/// Version 29: [`GUEST_STREAM_DISK`], a window that is the cell's block device (board 14870).
+pub const VERSION: u64 = 29;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -758,6 +759,11 @@ pub const MAX_STATS: usize = cladefs_core::protocol::MAX_STATS;
 pub const GUEST_STREAM: u32 = 35;
 /// cladefs: a [`GUEST_STREAM`]'s guest's cache is `Unsafe`.
 pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
+/// cladefs: a [`GUEST_STREAM`]'s window, the pmem device it names, is the cell's block device,
+/// byte for byte (doc-4's `F_DISK`, board 14870): the daemon serves the window from the cell's
+/// image, a `COMMIT` writing what the guest wrote in the window into the image, an `UNMAP`
+/// discarding. With a window named alone.
+pub const GUEST_STREAM_DISK: u32 = 1 << 1;
 /// cladefs: the most bytes of the pmem device's ID a [`GUEST_STREAM`] names (board 14804).
 pub const GUEST_STREAM_WINDOW_MAX: usize = 64;
 /// cladefs: the bytes of a [`GUEST_STREAM`]'s token.

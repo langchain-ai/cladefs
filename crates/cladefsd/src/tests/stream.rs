@@ -50,7 +50,7 @@ impl Rig {
         let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
         let listener = dir.path().join("vsock.sock_5000");
         let bound = UnixListener::bind(&listener).unwrap();
-        cell.guest_stream(false, TOKEN, window, bound.as_fd()).unwrap();
+        cell.guest_stream(false, TOKEN, window, false, bound.as_fd()).unwrap();
         // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
         drop(bound);
         Self { cell, served, listener, _dir: dir }
@@ -439,16 +439,22 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     // Neither listening, nor a stream's.
     let (unconnected, _) = UnixStream::pair().unwrap();
     assert_eq!(
-        cell.guest_stream(false, TOKEN, None, unconnected.as_fd()).err(),
+        cell.guest_stream(false, TOKEN, None, false, unconnected.as_fd()).err(),
         Some(Errno::EINVAL)
     );
     let datagram = std::os::unix::net::UnixDatagram::unbound().unwrap();
-    assert_eq!(cell.guest_stream(false, TOKEN, None, datagram.as_fd()).err(), Some(Errno::EINVAL));
+    assert_eq!(
+        cell.guest_stream(false, TOKEN, None, false, datagram.as_fd()).err(),
+        Some(Errno::EINVAL)
+    );
     let path = dir.path().join("vsock.sock_5000");
     let bound = UnixListener::bind(&path).unwrap();
-    cell.guest_stream(true, TOKEN, None, bound.as_fd()).unwrap();
+    cell.guest_stream(true, TOKEN, None, false, bound.as_fd()).unwrap();
     let again = UnixListener::bind(dir.path().join("again")).unwrap();
-    assert_eq!(cell.guest_stream(false, TOKEN, None, again.as_fd()).err(), Some(Errno::EEXIST));
+    assert_eq!(
+        cell.guest_stream(false, TOKEN, None, false, again.as_fd()).err(),
+        Some(Errno::EEXIST)
+    );
     drop(bound);
     let mut stream = UnixStream::connect(&path).unwrap();
     stream.write_all(&TOKEN).unwrap();
@@ -614,7 +620,7 @@ fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
     .unwrap();
     let listener = mallory_dir.join("vsock.sock_5000");
     let bound = UnixListener::bind(&listener).unwrap();
-    mallory_cell.guest_stream(false, TOKEN, None, bound.as_fd()).unwrap();
+    mallory_cell.guest_stream(false, TOKEN, None, false, bound.as_fd()).unwrap();
     drop(bound);
 
     let (alice_sock, alice_srv) = UnixStream::pair().unwrap();

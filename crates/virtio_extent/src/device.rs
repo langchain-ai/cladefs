@@ -18,7 +18,7 @@ use crate::notices::{ConfigInterrupt, Notices};
 use crate::persist::{ConfigState, MappingState, Snapshot, SnapshotError, SnapshotMode, State};
 use crate::protocol::{
     Bounds, ConfigSpace, DAX_WINDOW_SHM_ID, MAX_EXTENT, MAX_ROOT, MAX_TAG_LEN, MAX_TRANSFER,
-    QUEUE_SIZE, STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
+    QUEUE_SIZE, STREAM_TOKEN_LEN, VIRTIO_EXTENT_F_DISK, VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT,
     VIRTIO_EXTENT_F_PMEM_WINDOW, VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_F_STREAM_WINDOW,
     VIRTIO_EXTENT_VERSION,
 };
@@ -32,8 +32,15 @@ pub type OnLost = Arc<dyn Fn() + Send + Sync>;
 
 /// `Ok` if a device `config` describes may have `window`, a pmem device's its VMM placed (board
 /// 14666): its guest's window requests go over its stream, so it has one; it has no window of its
-/// own; and its private pages are the window's at most.
-fn check_pmem_window(config: &Config, window: PmemWindow) -> Result<(), Error> {
+/// own; and its private pages are the window's at most. A disk's window is a pmem device's alone
+/// (board 14870).
+fn check_pmem_window(config: &Config, window: Option<PmemWindow>) -> Result<(), Error> {
+    let Some(window) = window else {
+        if config.disk {
+            return Err(Error::DiskWithoutPmemWindow(config.id.clone()));
+        }
+        return Ok(());
+    };
     if config.stream.is_none() {
         return Err(Error::PmemWindowWithoutStream(config.id.clone()));
     }
@@ -82,6 +89,11 @@ pub enum Error {
     )]
     PmemWindowWithoutStream(String),
     #[error(
+        "Extent device {0} is a disk, whose window is its VM's pmem device of its ID: it has none \
+         (a memory backend's pmem device of `size_mib`)"
+    )]
+    DiskWithoutPmemWindow(String),
+    #[error(
         "Extent device {0}: its DAX window is its VM's pmem device {0}, and it has a window of its \
          own configured too (dax_window_size)"
     )]
@@ -112,7 +124,8 @@ fn start_stream(
         .map_err(|err| Error::StreamListener(config.id.clone(), stream.listener.clone(), err))?;
     let ordered_only = config.cache_type.ordered_only();
     let window = pmem_window.map(|_| config.id.as_str());
-    cell.guest_stream(ordered_only, token, window, std::os::fd::AsFd::as_fd(&listener))
+    let disk = config.disk;
+    (cell.guest_stream(ordered_only, token, window, disk, std::os::fd::AsFd::as_fd(&listener)))
         .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
     Ok(Some(token))
 }
@@ -357,9 +370,7 @@ impl Device {
     ) -> Result<Self, Error> {
         let pmem_window = vm.pmem_window();
         let window_on_stream = vm.window_requests_on_stream();
-        if let Some(window) = pmem_window {
-            check_pmem_window(&config, window)?;
-        }
+        check_pmem_window(&config, pmem_window)?;
         let mut config_space = ConfigSpace::new_zeroed();
         config_space.version = VIRTIO_EXTENT_VERSION.to_le();
         config_space.num_request_queues = u32::from(queues).to_le();
@@ -514,6 +525,10 @@ impl Device {
     pub fn features(&self) -> u64 {
         let pmem_window = match self.pmem_window {
             None => 0,
+            // cladefs board 14870: a disk's window maps nothing but its cell's image.
+            Some(_) if self.config.disk => {
+                (1 << VIRTIO_EXTENT_F_PMEM_WINDOW) | (1 << VIRTIO_EXTENT_F_DISK)
+            }
             Some(_) => {
                 (1 << VIRTIO_EXTENT_F_PMEM_WINDOW)
                     | (1 << VIRTIO_EXTENT_F_MAP_MANY)
@@ -679,6 +694,11 @@ impl Device {
         // backend holds placed in the window (`release_cell`).
         if self.pmem_window.is_some() && mode == SnapshotMode::Migration {
             return Err(SnapshotError::PmemWindow(id));
+        }
+        // cladefs board 14870: a disk's window is its cell's image, which no persist keeps nor
+        // restore maps again yet.
+        if self.config.disk {
+            return Err(SnapshotError::Disk(id));
         }
         if mode == SnapshotMode::Versioned && !self.notices.frozen() {
             return Err(SnapshotError::NotFrozen(id));

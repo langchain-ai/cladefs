@@ -64,6 +64,12 @@ pub(super) enum Change {
     /// Installs the pages its window maps at `at`, `len` bytes, ahead of the guest's touches
     /// ([`Window::prefault`]).
     Prefault { at: u64, len: u64 },
+    /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
+    Disk,
+    /// Commits its disk ([`Window::commit`]).
+    Commit,
+    /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
+    Discard { at: u64, len: u64 },
 }
 
 /// A VM's windows, as its extent devices' streams change them: its memory backend, reached.
@@ -125,6 +131,36 @@ impl Window {
         if self.requests.send(request).is_ok() {
             self.bell.ring();
         }
+    }
+
+    /// cladefs board 14870: serves the window of extent device `device` as the block device of
+    /// `cell`, the cell the device serves, byte for byte, from then on: its image's nodes mapped as
+    /// the guest touches them, the image made the window's length if new, of zeros. What its
+    /// stream asks before any of its guest's requests; asked again, nothing. `EBUSY` if the window
+    /// is another cell's, or maps extents; `EINVAL` if the image is of another length than the
+    /// window.
+    pub async fn disk(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Disk).await
+    }
+
+    /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): what its
+    /// guest wrote in its window since the last, written into its image, which is committed.
+    /// `EINVAL` if the window is no disk.
+    pub async fn commit(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Commit).await
+    }
+
+    /// Discards `len` bytes at `at` of the disk of extent device `device`, serving `cell`, whole
+    /// pages: they read zeros from then on, in the window and in the image, once committed.
+    /// `EINVAL` if the window is no disk, or the range not whole pages of it.
+    pub async fn discard(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        at: u64,
+        len: u64,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Discard { at, len }).await
     }
 
     /// Asks its memory backend for `change` of extent device `device`'s window, and waits for its

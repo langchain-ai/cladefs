@@ -86,11 +86,13 @@ pub enum Request<'a> {
     /// cladefs: [`GUEST_STREAM`]: the guest's doc-4 requests come to `listener`, each stream
     /// beginning with `token`, its uploaded commits answered once ordered if `ordered_only`
     /// ([`GUEST_STREAM_UNSAFE`], board 14663); cladefs: its window the VM's pmem device `window`,
-    /// if it has one so, of [`GUEST_STREAM_WINDOW_MAX`] bytes at most (board 14804).
+    /// if it has one so, of [`GUEST_STREAM_WINDOW_MAX`] bytes at most (board 14804), the cell's
+    /// block device if `disk` ([`GUEST_STREAM_DISK`], board 14870).
     GuestStream {
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
         window: Option<&'a str>,
+        disk: bool,
         listener: Area<'a>,
     },
 }
@@ -216,7 +218,7 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
         MAPPINGS => MAPPINGS_QUIESCENT,
         MAP => MAP_WARM,
         STATS => STATS_GUEST,
-        GUEST_STREAM => GUEST_STREAM_UNSAFE,
+        GUEST_STREAM => GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK,
         FREE | UNMAP | ROOT | INFO | RESIZED | TRANSFER => 0,
         _ => return Err(Errno::EINVAL),
     })
@@ -445,9 +447,12 @@ impl<'a> Request<'a> {
                 &StatsBody { ask: *ask },
             )
             .carrying(guest.unwrap_or_default().as_bytes()),
-            Request::GuestStream { ordered_only, token, window, listener } => Encoded {
+            Request::GuestStream { ordered_only, token, window, disk, listener } => Encoded {
                 fd: Some(listener.0),
-                ..Encoded::empty(GUEST_STREAM, flag(*ordered_only, GUEST_STREAM_UNSAFE))
+                ..Encoded::empty(
+                    GUEST_STREAM,
+                    flag(*ordered_only, GUEST_STREAM_UNSAFE) | flag(*disk, GUEST_STREAM_DISK),
+                )
             }
             .carrying(&token[..])
             .followed_by(window.unwrap_or_default().as_bytes()),
@@ -696,7 +701,12 @@ impl<'a> Request<'a> {
                 let window = Some(window).filter(|window| !window.is_empty());
                 let listener = Area(fd.ok_or(Errno::EINVAL)?);
                 let ordered_only = has(GUEST_STREAM_UNSAFE);
-                Request::GuestStream { ordered_only, token: *token, window, listener }
+                // A disk is a window's.
+                let disk = has(GUEST_STREAM_DISK);
+                if disk && window.is_none() {
+                    return Err(Errno::EINVAL);
+                }
+                Request::GuestStream { ordered_only, token: *token, window, disk, listener }
             }
             _ => return Err(Errno::EINVAL),
         })
@@ -1639,12 +1649,14 @@ mod tests {
                 ordered_only: one,
                 token: [a as u8; STREAM_TOKEN_LEN],
                 window: None,
+                disk: false,
                 listener: Area(area),
             },
             Request::GuestStream {
                 ordered_only: one,
                 token: [b as u8; STREAM_TOKEN_LEN],
                 window: Some("extents"),
+                disk: one,
                 listener: Area(area),
             },
         ]
@@ -1814,6 +1826,7 @@ mod tests {
             ordered_only: false,
             token: [3; STREAM_TOKEN_LEN],
             window,
+            disk: false,
             listener: Area(area.as_fd()),
         };
         let message = sent(&stream(Some(&longest)), 1);
@@ -2378,6 +2391,7 @@ mod tests {
                     ordered_only: true,
                     token: [7; STREAM_TOKEN_LEN],
                     window: None,
+                    disk: false,
                     listener: Area(area.as_fd()),
                 },
                 Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_UNSAFE),
@@ -2389,10 +2403,23 @@ mod tests {
                     ordered_only: false,
                     token: [7; STREAM_TOKEN_LEN],
                     window: Some("extents"),
+                    disk: false,
                     listener: Area(area.as_fd()),
                 },
                 Header::new(GUEST_STREAM, 0),
                 [&[7; STREAM_TOKEN_LEN][..], b"extents"].concat(),
+            ),
+            // cladefs board 14870: a window that is the cell's disk.
+            (
+                Request::GuestStream {
+                    ordered_only: false,
+                    token: [7; STREAM_TOKEN_LEN],
+                    window: Some("disk"),
+                    disk: true,
+                    listener: Area(area.as_fd()),
+                },
+                Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_DISK),
+                [&[7; STREAM_TOKEN_LEN][..], b"disk"].concat(),
             ),
         ];
         for (request, header, payload) in cases {
@@ -2713,7 +2740,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (28, 0xe02e5e68602fe3aa);
+        const WIRE: (u64, u64) = (29, 0xb58a_6291_0eda_b4d2);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

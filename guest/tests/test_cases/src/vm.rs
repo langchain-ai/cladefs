@@ -325,6 +325,15 @@ impl Vm {
         push(&mut self.config["pmem"], serde_json::json!({ "id": id, "size_mib": window >> 20 }));
     }
 
+    /// cladefs: makes the extent-store device added last a disk, its window, a pmem device's of
+    /// `window` bytes ([`Vm::pmem_window`]), its cell's block device byte for byte, which its
+    /// guest's driver makes `/dev/vextN` of (doc-4's `F_DISK`, board 14870).
+    pub fn disk_window(&mut self, window: u64) {
+        self.pmem_window(window);
+        let devices = self.config["cladefs"].as_array_mut().expect("an array");
+        devices.last_mut().expect("a device added")["disk"] = true.into();
+    }
+
     /// cladefs: whether an extent-store device's window is a pmem device's ([`Vm::pmem_window`]).
     fn has_pmem_window(&self) -> bool {
         let backed = (self.config["pmem"].as_array().into_iter().flatten())

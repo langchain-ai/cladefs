@@ -42,6 +42,7 @@
 #include <linux/xarray.h>
 #include <net/sock.h>
 
+#include "disk.h"
 #include "pmem.h"
 #include "selftest.h"
 
@@ -187,6 +188,13 @@ struct virtio_extent {
 	struct vext_window window;
 	/* cladefs: its data requests' stream, if it has one (F_STREAM, board 14663). */
 	struct vext_stream stream;
+	/*
+	 * cladefs: its disk, if its window is its cell's block device (F_DISK, board 14870), which
+	 * `disk_work` adds once the kernel has booted (vext_booted): the disk asks the device's stream
+	 * first, whose vsock transport registers in an initcall after this driver's.
+	 */
+	struct vext_disk *disk;
+	struct work_struct disk_work;
 	atomic64_t unique;
 	/* The requests the device has taken, by type. */
 	atomic64_t requests[VIRTIO_EXTENT_T_LAST + 1];
@@ -234,6 +242,11 @@ struct virtio_extent {
 /* The bound devices. */
 static LIST_HEAD(devices);
 static DEFINE_MUTEX(devices_lock);
+/*
+ * cladefs: whether the kernel's initcalls are done, its vsock transport's among them, which a disk's
+ * stream needs (board 14870): a module's are, as it loads. Under devices_lock.
+ */
+static bool vext_booted = IS_MODULE(CONFIG_VIRTIO_EXTENT);
 /* cladefs: unbinding, for a device's `users` to go; not the device's, which then goes too. */
 static DECLARE_WAIT_QUEUE_HEAD(devices_unused);
 
@@ -2215,6 +2228,7 @@ static int vext_map_window(struct virtio_extent *vext)
 #endif
 
 static void vext_stats_work(struct work_struct *work);
+static void vext_disk_work(struct work_struct *work);
 
 static int vext_probe(struct virtio_device *vdev)
 {
@@ -2233,6 +2247,7 @@ static int vext_probe(struct virtio_device *vdev)
 	spin_lock_init(&vext->busy_lock);
 	mutex_init(&vext->stats_lock);
 	INIT_WORK(&vext->stats_work, vext_stats_work);
+	INIT_WORK(&vext->disk_work, vext_disk_work);
 	err = vext_read_config(vext);
 	if (err)
 		return err;
@@ -2275,6 +2290,9 @@ static int vext_probe(struct virtio_device *vdev)
 	}
 	mutex_lock(&devices_lock);
 	list_add(&vext->node, &devices);
+	/* cladefs: its disk now, if the kernel booted; else once it has (vext_boot_done). */
+	if (vext_booted && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
+		schedule_work(&vext->disk_work);
 	mutex_unlock(&devices_lock);
 	dev_info(&vdev->dev, "extent store \"%s\", cell %llx, %u request queue%s%s%s\n",
 		 vext->config.tag, vext->config.cell, vext->nr_queues,
@@ -2282,6 +2300,24 @@ static int vext_probe(struct virtio_device *vdev)
 		 vext->window.dax ? ", with a DAX window copying on write" : "",
 		 vext->stream.sender ? ", its data requests over vsock" : "");
 	return 0;
+}
+
+/*
+ * cladefs: adds the device's disk, its window its cell's block device (F_DISK, board 14870), the
+ * kernel booted: the disk asks its stream first. A device whose disk can't be made goes on without
+ * one, saying why.
+ */
+static void vext_disk_work(struct work_struct *work)
+{
+	struct virtio_extent *vext = container_of(work, struct virtio_extent, disk_work);
+	struct vext_disk *disk;
+
+	disk = vext_disk_add(vext, &vext->vdev->dev);
+	if (IS_ERR(disk)) {
+		dev_err(&vext->vdev->dev, "its disk: %ld\n", PTR_ERR(disk));
+		return;
+	}
+	vext->disk = disk;
 }
 
 bool virtio_extent_capacity(struct virtio_extent *vext, u64 *capacity, u64 *asked)
@@ -2454,6 +2490,9 @@ static void vext_remove(struct virtio_device *vdev)
 	mutex_lock(&devices_lock);
 	list_del(&vext->node);
 	mutex_unlock(&devices_lock);
+	/* cladefs: its disk first, whose bios go on using the device (board 14870). */
+	cancel_work_sync(&vext->disk_work);
+	vext_disk_remove(vext->disk);
 	/*
 	 * cladefs: a filesystem goes on using the device, whose window it maps, and which goes with
 	 * this: unbinding waits for it to unmount, which needs requests to go on (TASK-79.48).
@@ -2486,6 +2525,9 @@ static const unsigned int vext_features[] = {
 	VIRTIO_EXTENT_F_STATS,
 	VIRTIO_EXTENT_F_STREAM,
 	VIRTIO_EXTENT_F_GRANT,
+#if IS_ENABLED(CONFIG_FS_DAX)
+	VIRTIO_EXTENT_F_DISK,
+#endif
 };
 
 static struct virtio_driver vext_driver = {
@@ -2521,6 +2563,27 @@ static void __exit vext_exit(void)
 	vext_pmem_unregister();
 }
 module_exit(vext_exit);
+
+#ifndef MODULE
+/*
+ * cladefs: the kernel's initcalls done, its vsock transport registered (a device initcall, after
+ * this driver's), the disks of the devices bound so far are added; those bound later add theirs as
+ * they are (board 14870).
+ */
+static int __init vext_boot_done(void)
+{
+	struct virtio_extent *vext;
+
+	mutex_lock(&devices_lock);
+	vext_booted = true;
+	list_for_each_entry(vext, &devices, node)
+		if (virtio_has_feature(vext->vdev, VIRTIO_EXTENT_F_DISK))
+			schedule_work(&vext->disk_work);
+	mutex_unlock(&devices_lock);
+	return 0;
+}
+late_initcall(vext_boot_done);
+#endif
 
 MODULE_DEVICE_TABLE(virtio, vext_ids);
 MODULE_DESCRIPTION("The virtio extent-store device's driver");

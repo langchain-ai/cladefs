@@ -453,13 +453,25 @@ fn of_window(type_: u32) -> bool {
     )
 }
 
+/// cladefs board 14870: the requests a guest of a disk sends on its stream, its window its cell's
+/// block device (`F_DISK`): its disk's size (`INFO`), its commits (`COMMIT`, of no root), and its
+/// discards (`UNMAP`). Their bounds, the window's if of it.
+fn of_disk(type_: u32) -> Option<bool> {
+    match type_ {
+        protocol::VIRTIO_EXTENT_T_INFO | protocol::VIRTIO_EXTENT_T_COMMIT => Some(false),
+        protocol::VIRTIO_EXTENT_T_UNMAP => Some(true),
+        _ => None,
+    }
+}
+
 /// A [`crate::wire::GUEST_STREAM`]: its streams' uploaded commits answered once ordered if
 /// `ordered_only`, each stream beginning with `token`; its guest's window the VM's pmem device
-/// `window`, if it named one.
+/// `window`, if it named one, its cell's block device if `disk` (board 14870).
 pub(super) struct Started<'a> {
     pub ordered_only: bool,
     pub token: [u8; STREAM_TOKEN_LEN],
     pub window: Option<&'a str>,
+    pub disk: bool,
 }
 
 /// What a guest tells its device beside its cell's requests goes to its VMM's device, on its
@@ -482,7 +494,7 @@ impl Connection {
         listener: OwnedFd,
         answer: super::Answer,
     ) {
-        let Started { ordered_only, token, window } = started;
+        let Started { ordered_only, token, window, disk } = started;
         let named = window.is_some();
         let reply = answer.reply_header();
         let started = self.serving().and_then(|_| {
@@ -499,6 +511,7 @@ impl Connection {
             if let Some(window) = window {
                 // Unstarted until now, so never named before.
                 let _ = self.stream_window.set(window.into());
+                self.stream_disk.store(disk, Ordering::Release);
             }
             let streams = Arc::new(Mutex::new(Vec::new()));
             let (connection, accepting, accepted) =
@@ -516,8 +529,10 @@ impl Connection {
             *state = GuestStream::Listening { listener, streams };
             Ok(())
         });
-        // Its window, restored, maps what it did before the guest runs (board 14696).
+        // Its window, restored, maps what it did before the guest runs (board 14696); a disk's
+        // is its cell's image, from then on (board 14870).
         let started = match started {
+            Ok(()) if named && disk => self.attach_disk().await,
             Ok(()) if named => self.restore_window().await,
             started => started,
         };
@@ -545,6 +560,11 @@ impl Connection {
     #[cfg(not(target_os = "linux"))]
     async fn restore_window(&self) -> Result<(), Errno> {
         Ok(())
+    }
+
+    /// Whether its guest's window is its cell's block device (board 14870).
+    fn is_disk(&self) -> bool {
+        self.stream_disk.load(Ordering::Acquire)
     }
 
     /// Accepts its guest's streams on `listener`, recording each in `streams`, and serves each on
@@ -812,11 +832,19 @@ impl Connection {
             });
         answer.named(kind_of(type_), guest_request.as_ref());
         let mut written = vec![0u8; writable];
-        // cladefs board 14804: a window's requests within its window ([`Self::window_bounds`]).
-        let bounds = match (on_stream(type_), of_window(type_)) {
-            (true, _) => Ok(BOUNDS),
-            (false, true) => self.window_bounds(),
-            (false, false) => Err(Errno::EINVAL),
+        // cladefs board 14804: a window's requests within its window ([`Self::window_bounds`]);
+        // cladefs board 14870: a disk's guest's, its disk's alone.
+        let bounds = match self.is_disk() {
+            true => match of_disk(type_) {
+                Some(false) => Ok(BOUNDS),
+                Some(true) => self.window_bounds(),
+                None => Err(Errno::EINVAL),
+            },
+            false => match (on_stream(type_), of_window(type_)) {
+                (true, _) => Ok(BOUNDS),
+                (false, true) => self.window_bounds(),
+                (false, false) => Err(Errno::EINVAL),
+            },
         };
         let bounds = match bounds {
             Ok(bounds) => bounds,
@@ -1295,8 +1323,11 @@ impl Backend for Connection {
         self.pmem_map_many(mappings).await
     }
 
-    /// A window's `UNMAP`, as its `MAP` ([`Backend::map_many`]).
+    /// A window's `UNMAP`, as its `MAP` ([`Backend::map_many`]); a disk's discards (board 14870).
     async fn unmap(&self, at: u64, len: u64) -> Result<(), Errno> {
+        if self.is_disk() {
+            return self.disk_discard(at, len).await;
+        }
         if self.stream_window.get().is_none() {
             self.serving()?.unmap(at, len)?;
             self.peer.acks.made_taking().await;
@@ -1305,8 +1336,16 @@ impl Backend for Connection {
         self.pmem_unmap(at, len).await
     }
 
+    /// A disk's commits what its window was written since its last into its image, of no root
+    /// (board 14870), as a local commit: what a commit of its image is.
     async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Errno> {
         let open_cell = self.serving()?;
+        if self.is_disk() {
+            if root.is_some() {
+                return Err(Errno::EINVAL);
+            }
+            return self.disk_commit(open_cell.clone()).await;
+        }
         match commit {
             Commit::Uploaded => open_cell.commit(root).await,
             Commit::Local => open_cell.commit_local(root).await,
@@ -1318,8 +1357,13 @@ impl Backend for Connection {
         self.serving()?.root()
     }
 
+    /// A disk's capacity is its bytes, its window's (board 14870).
     async fn info(&self) -> Result<ExtentInfo, Errno> {
-        self.serving()?.info()
+        let info = self.serving()?.info()?;
+        if self.is_disk() {
+            return Ok(ExtentInfo { capacity: self.pmem_window_len()?, ..info });
+        }
+        Ok(info)
     }
 }
 
@@ -1352,6 +1396,52 @@ impl Connection {
 
     #[cfg(not(target_os = "linux"))]
     async fn pmem_unmap(&self, _: u64, _: u64) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    /// cladefs board 14870: serves its guest's window as its cell's block device, through its VM's
+    /// memory backend, before the guest runs ([`crate::memory_backend::Window::disk`]).
+    #[cfg(target_os = "linux")]
+    async fn attach_disk(&self) -> Result<(), Errno> {
+        let open_cell = self.serving()?.clone();
+        let (window, _) = self.window()?;
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.disk(device, open_cell).await.inspect_err(|errno| {
+            log::error!("cladefsd: extent device {device}'s window as its cell's disk: {errno:?}");
+        })
+    }
+
+    /// Commits its guest's disk, `open_cell`'s ([`crate::memory_backend::Window::commit`]).
+    #[cfg(target_os = "linux")]
+    async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+        let (window, _) = self.window()?;
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.commit(device, open_cell).await
+    }
+
+    /// Discards its guest's disk's `len` bytes at `at`
+    /// ([`crate::memory_backend::Window::discard`]).
+    #[cfg(target_os = "linux")]
+    async fn disk_discard(&self, at: u64, len: u64) -> Result<(), Errno> {
+        let open_cell = self.serving()?.clone();
+        let (window, _) = self.window()?;
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.discard(device, open_cell, at, len).await
+    }
+
+    /// macOS's VMs have no memory backend, so no disk.
+    #[cfg(not(target_os = "linux"))]
+    async fn attach_disk(&self) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn disk_commit(&self, _: Arc<OpenCell>) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn disk_discard(&self, _: u64, _: u64) -> Result<(), Errno> {
         Err(Errno::ENOSYS)
     }
 

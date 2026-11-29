@@ -236,7 +236,7 @@ fn vm(socket: &std::path::Path, dir: &std::path::Path, name: &str) -> (Arc<CellC
     let cell = Arc::new(CellClient::connect(socket, dir.join(name), 64 << 20).unwrap());
     let port = dir.join(format!("{name}.vsock_5000"));
     let bound = UnixListener::bind(&port).unwrap();
-    cell.guest_stream(false, TOKEN, None, bound.as_fd()).unwrap();
+    cell.guest_stream(false, TOKEN, None, false, bound.as_fd()).unwrap();
     // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
     drop(bound);
     (cell, port)

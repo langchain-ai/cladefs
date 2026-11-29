@@ -916,6 +916,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         stream_window: OnceLock::new(),
         #[cfg(all(target_os = "linux", not(madsim)))]
         stream_windows: OnceLock::new(),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        stream_disk: AtomicBool::new(false),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1608,6 +1610,10 @@ pub(super) struct Connection {
     stream_window: OnceLock<Box<str>>,
     #[cfg(all(target_os = "linux", not(madsim)))]
     stream_windows: OnceLock<crate::memory_backend::Window>,
+    /// cladefs: whether its guest's window is its cell's block device, a disk (board 14870):
+    /// set as its stream starts, if it names its window so.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    stream_disk: AtomicBool,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -1985,10 +1991,10 @@ impl Connection {
             Err(errno) => refuse(answer, errno),
             Ok(Request::Fault(fault)) => self.clone().fault(fault, answer).await,
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-            Ok(Request::GuestStream { ordered_only, token, window, listener }) => {
+            Ok(Request::GuestStream { ordered_only, token, window, disk, listener }) => {
                 match listener.0.try_clone_to_owned() {
                     Ok(listener) => {
-                        let stream = stream::Started { ordered_only, token, window };
+                        let stream = stream::Started { ordered_only, token, window, disk };
                         self.serve_guest_stream(stream, listener, answer).await
                     }
                     Err(err) => {

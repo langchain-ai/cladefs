@@ -123,6 +123,7 @@ its probe on seeing so after `DRIVER_OK`.
 | 13 | `VIRTIO_EXTENT_F_PMEM_WINDOW` | The DAX window is a virtio-pmem device's memory, the `window_len` bytes at `window_start`, not shared memory region 0, and is otherwise as `DAX`'s; its `MAP`, `UNMAP` and `PRIVATE` go over the stream (The window, boards 14666 and 14804). Offered with `STREAM`, never with `DAX`. |
 | 14 | `VIRTIO_EXTENT_F_STREAM_WINDOW` | With `DAX` and `STREAM`: the shared memory window's `MAP`, `UNMAP` and `PRIVATE` go over the stream too; the daemon changes the window itself and the VMM's second stage follows, as for a change the queues asked. `PRIVATE` is a hint there: a page becomes private as the guest first writes it; `MAP_PREFAULT`'s pages the daemon faults in ahead, into the VMM's stage, and a `MAP` or `UNMAP` is answered once the VMM has made what took access away. Offered where the VMM's stage maps what the daemon's faults do: libmachine's (the Mac port, 2026-11-29), not Firecracker's, whose KVM prefault the stream would go round (hotbed review 225). |
 | 15 | `VIRTIO_EXTENT_F_GRANT` | The guest holds a grant of the host's before it writes, which `RESERVE` asks for; the host refuses none of its writes within it for room (The grant, board 14982). Offered with `STREAM`. |
+| 16 | `VIRTIO_EXTENT_F_DISK` | The window is the cell's block device, byte for byte, which the guest reads and writes in place as a disk (The disk, board 14870): `INFO`'s `capacity` is its bytes, `COMMIT` of no root commits it, `UNMAP` discards; `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE` are refused. Offered with `PMEM_WINDOW`. |
 | 29 | `VIRTIO_RING_F_EVENT_IDX` | The ring's notification suppression: the device offers it, so that a guest's requests queued while it takes them, and its completions while the driver takes them, cost no exit each. |
 | 32 | `VIRTIO_F_VERSION_1` | Required. |
 
@@ -295,6 +296,48 @@ With `F_DAX`, the host's VMM takes KVM's faults on the window through userfaultf
 Linux 6.1 or later (TASK-50.4): `/dev/userfaultfd` (6.1), which a jailed VMM opens in its jail
 rather than the host enabling `vm.unprivileged_userfaultfd`; write protection of shared memory
 (`UFFD_FEATURE_WP_HUGETLBFS_SHMEM`, 5.19); and `MADV_POPULATE_WRITE` (5.14).
+
+### The disk
+
+*Added 2026-11-29 (board 14870), a spike.* With `VIRTIO_EXTENT_F_DISK`, the window is the cell's
+block device (`block_device::BlockDevice`), byte for byte: its byte N is the disk's byte N, and the
+guest reads and writes it in place, with no extents of its own. cladefs's driver makes a disk of it
+(`/dev/vextN`, drivers/virtio_extent/disk.c), whose window's dax_device is its DAX host, so that a
+stock filesystem mounts it, with `-o dax` too: ext4, XFS. Its bios are copied to and from the
+window, as pmem.c's are, the window's struct pages made a part at a time as they are reached, not
+all as the disk is added.
+
+The extent daemon serves the window from the cell's image through the VM's memory backend, as it
+serves guest memory from its memory cell's: listed lazy as the device's stream starts, each node of
+the image mapped as the guest first touches it, its extents' pages the daemon's, which a store
+copies into a private page. The image is made the window's length if new, of zeros; one of another
+length is refused (`EINVAL`), so the disk is as long as its window.
+
+- `INFO`'s `capacity` is the disk's bytes, the window's length. The driver asks it before it makes
+  its disk, which has the daemon serve the window by then.
+- `COMMIT`, of no root, commits the disk: the daemon writes the window's pages the guest wrote
+  since the last into the image, and commits it (an ordered commit, as `COMMIT` without
+  `COMMIT_UPLOADED` is). Synchronous userfaultfd write
+  protection (`UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED`, Linux 5.19+) tracks
+  the dirty set in O(dirty pages) regardless of window size: `Entry::File` pages are installed
+  write-protected (`UFFDIO_CONTINUE_MODE_WP` / `UFFDIO_COPY_MODE_WP`), `Entry::Zeros` ranges are
+  armed with `UFFDIO_WRITEPROTECT` while still `PROT_NONE`, the first store to a clean page faults
+  once to record its offset and unprotect it, and a commit re-arms write protection on only the
+  dirtied runs before reading them. The guest's vCPUs run meanwhile.
+  A page the guest stores to as the commit reads it is in the commit whole or torn, and in the next
+  whole: what the guest wrote before it sent the `COMMIT` is in it. cladefs's driver holds its
+  bios' copies off while one is in flight, so that no block a bio wrote tears; DAX's stores may,
+  as on pmem. A flush (`REQ_PREFLUSH`) and a write with `REQ_FUA` are each a `COMMIT`; a write bio
+  carrying both `REQ_PREFLUSH | REQ_FUA` (such as ext4/JBD2's journal commit block) copies under
+  the write lock and issues one atomic `COMMIT` so all prior writes and the bio land in the same
+  COW root.
+- `UNMAP` discards the window's whole pages it names: they read zeros from then on, in the window
+  and in the image, once committed.
+- The rest, `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE`, are refused (`EINVAL`).
+
+Known gaps of the spike: the pages the guest wrote stay private after a commit (mapping them back
+to the image's extents, shared again, is still to come), so the host holds them; the cell's kind
+says Fxfs; and a device that is a disk is never snapshotted.
 
 ## Requests
 

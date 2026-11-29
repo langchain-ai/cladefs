@@ -112,6 +112,8 @@ impl From<&ConfigState> for Config {
             cladefsd_socket: config.cladefsd_socket.clone(),
             cache_type: config.cache_type,
             stream: config.stream.clone(),
+            // cladefs board 14870: no disk's device is snapshotted (`SnapshotError::Disk`).
+            disk: false,
         }
     }
 }
@@ -539,6 +541,11 @@ pub enum SnapshotError {
          whose cells aren't migrated"
     )]
     PmemWindow(String),
+    #[error(
+        "Extent device {0} is a disk, whose window is its cell's image: no snapshot keeps it yet \
+         (board 14870)"
+    )]
+    Disk(String),
 }
 
 #[cfg(test)]
@@ -771,6 +778,7 @@ mod tests {
             cladefsd_socket: "/cladefsd.sock".into(),
             cache_type: CacheType::Writeback,
             stream: None,
+            disk: false,
         };
         let state = ConfigState::from(&config);
         assert_eq!(state.dax_private_max_bytes, Some(3 * 4096));

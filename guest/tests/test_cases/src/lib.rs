@@ -57,6 +57,8 @@ mod test_fxfs_guest_pmem_window;
 use test_fxfs_guest_pmem_window::TestFxfsGuestPmemWindow;
 mod test_fxfs_guest_pmem_window_snapshot;
 use test_fxfs_guest_pmem_window_snapshot::TestFxfsGuestPmemWindowSnapshot;
+mod test_dax_disk;
+use test_dax_disk::TestDaxDisk;
 mod test_fxfs_guest_park_resume;
 use test_fxfs_guest_park_resume::TestFxfsGuestParkResume;
 mod test_fxfs_guest_live_migration;
@@ -476,6 +478,11 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
         ),
         TestCase::new(
+            "pgbench-ext4-dax-disk",
+            &[Tag::Manual],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
+        ),
+        TestCase::new(
             "pgbench-ext4-blk-unsafe",
             &[Tag::PerfSingle],
             Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4BlkUnsafe)),
@@ -613,6 +620,7 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::Kernel, Tag::Nightly],
             Box::new(TestFxfsGuestPmemWindow),
         ),
+        TestCase::new("dax-disk", &[Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
         TestCase::new(
             "fxfs-guest-pmem-window-snapshot",
             &[Tag::Kernel, Tag::Nightly],

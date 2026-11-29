@@ -104,6 +104,11 @@ pub struct Config {
     /// connections to `port` reach `listener`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<StreamConfig>,
+    /// cladefs: the window is the cell's block device, byte for byte, which the guest reads and
+    /// writes in place, as a disk (doc-4's `DISK`, board 14870), rather than Fxfs's extents: of a
+    /// device whose window is its VM's pmem device's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub disk: bool,
 }
 
 fn writeback() -> CacheType {
@@ -196,6 +201,7 @@ mod tests {
             cladefsd_socket: "/cladefsd.sock".into(),
             cache_type: CacheType::Writeback,
             stream: None,
+            disk: false,
         }
     }
 

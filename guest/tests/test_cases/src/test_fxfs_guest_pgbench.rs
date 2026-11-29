@@ -81,6 +81,8 @@ pub enum Storage {
     FxfsDax,
     /// cladefs: ext4 with DAX on writable virtio-pmem, on a copy of a base image (TASK-131.5).
     Ext4DaxPmem,
+    /// cladefs: ext4 with DAX on a block-device cell's virtio-extent disk (board 14870).
+    Ext4DaxDisk,
     /// cladefs: ext4 on a virtio-blk disk whose flushes the host drops (Firecracker's cache_type
     /// Unsafe), on a copy of a base image: the sandbox team's runtime (TASK-91.8).
     Ext4BlkUnsafe,
@@ -237,6 +239,8 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
         /// `cell`, which the daemon at `cladefsd` serves, with a DAX window of
         /// `window` bytes if not 0.
         Cell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64 },
+        /// `cell` served as a block device over its virtio-extent DAX window (board 14870).
+        DiskCell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64 },
         /// The image at `image`, on writable virtio-pmem, which the guest mounts ext4 on, with DAX.
         Pmem(&'a Path),
         /// cladefs: the image at `image`, on a writable virtio-blk disk whose flushes go as `cache`
@@ -277,6 +281,12 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
         match device {
             Device::Cell { cell, cladefsd, window } => {
                 vm.cell_id_served("extents", cell, CAPACITY, window, cladefsd);
+            }
+            Device::DiskCell { cell, cladefsd, window } => {
+                vm.memory_backend(cladefsd);
+                vm.cell_id_served("extents", cell, CAPACITY, 0, cladefsd);
+                vm.disk_window(window);
+                vm.env(c"CLADEFS_PGBENCH_PMEM=/dev/vext0");
             }
             Device::Pmem(image) => {
                 let device = vm.pmem("pgbench", image)?;
@@ -549,7 +559,9 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             match self.storage {
-                Storage::Fxfs | Storage::FxfsDax => self.run_cells(test_setup, &root),
+                Storage::Fxfs | Storage::FxfsDax | Storage::Ext4DaxDisk => {
+                    self.run_cells(test_setup, &root)
+                }
                 Storage::Ext4DaxPmem => Self::run_images(test_setup, &root, Image::Pmem),
                 Storage::Ext4BlkUnsafe => {
                     Self::run_images(test_setup, &root, Image::Blk(DiskCache::Unsafe))
@@ -621,7 +633,11 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
             let forked = self.database != Database::Made;
             // cladefs: the base's VM, making the database, as much memory as a VM loading it needs.
             let memory = if forked { load_memory()? } else { 512 };
-            let device = Device::Cell { cell: base, cladefsd: &socket, window: 0 };
+            let device = if self.storage == Storage::Ext4DaxDisk {
+                Device::DiskCell { cell: base, cladefsd: &socket, window: PMEM_SIZE }
+            } else {
+                Device::Cell { cell: base, cladefsd: &socket, window: 0 }
+            };
             let mut machine = machine("base", device, memory)?;
             if forked {
                 machine.env(c"CLADEFS_PGBENCH_BASE_DATABASE=1");
@@ -660,7 +676,11 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
                     daemon_memory,
                 )?;
             }
-            let window = if self.storage == Storage::FxfsDax { window()? } else { 0 };
+            let window = match self.storage {
+                Storage::FxfsDax => window()?,
+                Storage::Ext4DaxDisk => PMEM_SIZE,
+                _ => 0,
+            };
             let served = Served { test_setup, root, socket, stats, base, window };
             if self.database == Database::Density {
                 let host = crate::measure::HostMemory::new(daemon.id(), metrics);
@@ -724,8 +744,11 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
                         .await
                 })
                 .map(|response| cladefs::CellId { tenant: response.tenant, id: response.cell })?;
-            let device =
-                Device::Cell { cell: fork, cladefsd: &served.socket, window: served.window };
+            let device = if self.storage == Storage::Ext4DaxDisk {
+                Device::DiskCell { cell: fork, cladefsd: &served.socket, window: served.window }
+            } else {
+                Device::Cell { cell: fork, cladefsd: &served.socket, window: served.window }
+            };
             let mut machine = machine(role, device, memory)?;
             if let Some(requests) = requests {
                 machine.vsock(requests.uds());
@@ -857,8 +880,16 @@ mod guest {
     fn mount(role: &str) {
         fs::create_dir_all(MNT).unwrap();
         let ext4 = |device: String, data| {
+            if device == "/dev/vext0" {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while !std::path::Path::new("/sys/block/vext0").exists() {
+                    assert!(std::time::Instant::now() < deadline, "no /dev/vext0 30 s after boot");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
             if role == "base" {
-                let status = Command::new("mkfs.ext4").args(["-q", "-F", &device]).status();
+                let status =
+                    Command::new("mkfs.ext4").args(["-q", "-F", "-b", "4096", &device]).status();
                 assert!(status.expect("mkfs.ext4").success(), "mkfs.ext4 {device}");
             }
             (device, "ext4", data)
@@ -916,6 +947,9 @@ mod guest {
         // What the filesystem waited on so far (TASK-91.7), on one line.
         let stats = fs::read_to_string("/proc/fs/cladefs/extents").unwrap_or_default();
         eprintln!("fxfs stats: {}", stats.lines().collect::<Vec<_>>().join(" "));
+        if let Ok(flushes) = fs::read_to_string("/sys/block/vext0/flushes") {
+            eprintln!("vext0 flushes: {}", flushes.trim());
+        }
         // And the device's interrupts and the requests completed without one (TASK-91.15).
         eprintln!("device completions: {}", device_completions().join(" "));
         // And the guest's CPU time so far, in USER_HZ ticks: user nice system idle iowait irq

@@ -25,8 +25,8 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// stream's first bytes are (hotbed review 210); version 5 [`VIRTIO_EXTENT_F_PMEM_WINDOW`] and the
 /// configuration's `window_start` and `window_len` (boards 14666, 14804), and
 /// [`VIRTIO_EXTENT_F_STREAM_WINDOW`]; version 6 [`VIRTIO_EXTENT_F_GRANT`] and
-/// [`VIRTIO_EXTENT_T_RESERVE`] (board 14982).
-pub const VIRTIO_EXTENT_VERSION: u32 = 6;
+/// [`VIRTIO_EXTENT_T_RESERVE`] (board 14982); version 7 [`VIRTIO_EXTENT_F_DISK`] (board 14870).
+pub const VIRTIO_EXTENT_VERSION: u32 = 7;
 
 /// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
 pub const STREAM_TOKEN_LEN: usize = 16;
@@ -98,6 +98,13 @@ pub const VIRTIO_EXTENT_F_STREAM_WINDOW: u32 = 14;
 /// host disk refused before, its filesystem's journal's among them. Offered with
 /// [`VIRTIO_EXTENT_F_STREAM`], which `RESERVE` goes on.
 pub const VIRTIO_EXTENT_F_GRANT: u32 = 15;
+/// cladefs: the DAX window is the cell's block device, byte for byte (`block_device::BlockDevice`),
+/// which the guest reads and writes in place, as a disk (board 14870): `INFO`'s capacity is its
+/// bytes; `COMMIT`, of no root, writes what the window was written since the last into the cell's
+/// image, and commits it; `UNMAP` discards, its pages reading zeros after, in the window and in the
+/// cell. `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE` are refused. Offered with
+/// [`VIRTIO_EXTENT_F_PMEM_WINDOW`].
+pub const VIRTIO_EXTENT_F_DISK: u32 = 16;
 
 pub const VIRTIO_EXTENT_T_READ: u32 = 1;
 pub const VIRTIO_EXTENT_T_WRITE: u32 = 2;

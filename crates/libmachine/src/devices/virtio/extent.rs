@@ -140,6 +140,7 @@ impl ExtentDevice {
                 ExtentCache::Unsafe => virtio_extent::CacheType::Unsafe,
             },
             stream,
+            disk: false,
         };
         config
             .validate()

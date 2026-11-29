@@ -240,10 +240,11 @@ impl CellClient {
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
         window: Option<&str>,
+        disk: bool,
         listener: BorrowedFd<'_>,
     ) -> Result<()> {
         let listener = crate::codec::Area(listener);
-        let request = Request::GuestStream { ordered_only, token, window, listener };
+        let request = Request::GuestStream { ordered_only, token, window, disk, listener };
         let reply = self.client.request_blocking(&request)?;
         match reply.fds.is_empty() {
             true => Ok(()),

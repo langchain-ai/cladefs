@@ -9,6 +9,7 @@ use std::fs::File;
 use std::os::fd::{AsRawFd, BorrowedFd};
 
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
+const UFFD_PAGEFAULT_FLAG_WP: u64 = 1 << 1;
 const UFFD_PAGEFAULT_FLAG_MINOR: u64 = 1 << 2;
 
 const fn ioc(dir: u64, nr: u64, size: usize) -> u64 {
@@ -18,7 +19,14 @@ const IOC_READ: u64 = 2;
 const IOC_READ_WRITE: u64 = 3;
 const UFFDIO_WAKE: u64 = ioc(IOC_READ, 0x02, size_of::<Range>());
 const UFFDIO_COPY: u64 = ioc(IOC_READ_WRITE, 0x03, size_of::<Copy>());
+const UFFDIO_WRITEPROTECT: u64 = ioc(IOC_READ_WRITE, 0x06, size_of::<WriteProtect>());
 const UFFDIO_CONTINUE: u64 = ioc(IOC_READ_WRITE, 0x07, size_of::<Continue>());
+/// `UFFDIO_COPY_MODE_WP`: the page installed write-protected.
+const UFFDIO_COPY_MODE_WP: u64 = 1 << 1;
+/// `UFFDIO_CONTINUE_MODE_WP`: the file page installed write-protected.
+const UFFDIO_CONTINUE_MODE_WP: u64 = 1 << 1;
+/// `UFFDIO_WRITEPROTECT_MODE_WP`: arm write-protection (clear when 0).
+const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -34,6 +42,12 @@ struct Copy {
     len: u64,
     mode: u64,
     copy: i64,
+}
+
+#[repr(C)]
+struct WriteProtect {
+    range: Range,
+    mode: u64,
 }
 
 #[repr(C)]
@@ -59,10 +73,12 @@ struct Msg {
 
 const _: () = assert!(size_of::<Msg>() == 32);
 
-/// A page fault: where, and whether minor (the page in the file, not in the page table).
+/// A page fault: where, whether write-protect, and whether minor (the page in the file, not in
+/// the page table).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Fault {
     pub address: u64,
+    pub wp: bool,
     pub minor: bool,
 }
 
@@ -137,24 +153,43 @@ impl Uffd {
         if read as usize != size_of::<Msg>() || msg.event != UFFD_EVENT_PAGEFAULT {
             return Ok(Next::Nothing);
         }
+        let wp = msg.flags & UFFD_PAGEFAULT_FLAG_WP != 0;
         let minor = msg.flags & UFFD_PAGEFAULT_FLAG_MINOR != 0;
-        Ok(Next::Fault(Fault { address: msg.address, minor }))
+        Ok(Next::Fault(Fault { address: msg.address, wp, minor }))
     }
 
     /// Installs the file's pages at `start`, `len` bytes, read-only in a private mapping (a store
     /// copies them in the kernel), waking what waits on them: `EEXIST` of a page there already.
-    pub fn continue_(&self, start: u64, len: u64) -> std::io::Result<()> {
-        let mut arg = Continue { range: Range { start, len }, mode: 0, mapped: 0 };
+    /// Write-protected if `protected`, so a disk's first store faults and marks the page dirty
+    /// (board 14870).
+    pub fn continue_(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
+        let mut arg = Continue {
+            range: Range { start, len },
+            mode: if protected { UFFDIO_CONTINUE_MODE_WP } else { 0 },
+            mapped: 0,
+        };
         self.ioctl(UFFDIO_CONTINUE, (&mut arg as *mut Continue).cast())
     }
 
-    /// Installs a private copy of `bytes` at `start`, waking what waits on it.
-    pub fn copy(&self, start: u64, bytes: &[u8]) -> std::io::Result<()> {
+    /// Sets (`protected`) or clears write-protection on the `len` bytes at `start`, waking what
+    /// waited on a write-protect fault when clearing (board 14870).
+    pub fn writeprotect(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
+        let mut arg = WriteProtect {
+            range: Range { start, len },
+            mode: if protected { UFFDIO_WRITEPROTECT_MODE_WP } else { 0 },
+        };
+        self.ioctl(UFFDIO_WRITEPROTECT, (&mut arg as *mut WriteProtect).cast())
+    }
+
+    /// Installs a private copy of `bytes` at `start`, waking what waits on it; write-protected if
+    /// `protected`, in a range registered so: a disk's, whose writes the kernel tracks (board
+    /// 14870), where an unprotected copy would be taken for one the guest wrote.
+    pub fn copy(&self, start: u64, bytes: &[u8], protected: bool) -> std::io::Result<()> {
         let mut arg = Copy {
             dst: start,
             src: bytes.as_ptr() as u64,
             len: bytes.len() as u64,
-            mode: 0,
+            mode: if protected { UFFDIO_COPY_MODE_WP } else { 0 },
             copy: 0,
         };
         self.ioctl(UFFDIO_COPY, (&mut arg as *mut Copy).cast())
