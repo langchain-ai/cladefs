@@ -545,4 +545,50 @@ mod tests {
         device.write(E, 1024, buffer.as_ref()).await.expect("write failed");
         assert_eq!(list.verify(&device, 4).await.expect("verify failed"), 4);
     }
+
+    /// board 15076: with `barriers_enabled = false`, a crash can leave a journal block on the device
+    /// before its newly-minted data extent was ever written. `ChecksumList::verify` reads the
+    /// extent via `device.read(...).await?` and propagates `NoExtent` instead of treating it as
+    /// `ChecksumState::Invalid` and rewinding `journal_offset`, permanently bricking mount.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15076: ChecksumList::verify fails with NoExtent on unwritten data extent instead of rewinding"]
+    async fn test_verify_unwritten_extent_rewinds_instead_of_erroring() {
+        let device = FakeDevice::new(2048, 512);
+        let mut list = ChecksumList::new(1);
+
+        // Push a checksum for an extent that never landed on `device`.
+        let c = fletcher64(&[1; 512], 0);
+        list.push(2, ExtentRange::new(E, 0..512), &[c], true).unwrap();
+
+        let verified_offset = list
+            .verify(&device, 10)
+            .await
+            .expect("verify should rewind past unwritten extent, not fail with NoExtent");
+        assert_eq!(verified_offset, 2);
+    }
+
+    /// board 15077: two 4 KiB-aligned overlapping `DataChecksums` records whose gap is smaller than
+    /// their `chunk_size` (e.g. `4096..12288` and `0..8192`, each with 1 checksum so
+    /// `chunk_size = 8192 <= MAX_BLOCK_SIZE`) cause `ChecksumList::push` to insert a
+    /// `ChecksumEntry` with an empty `checksums` vec, which panics with divide-by-zero in
+    /// `ChecksumList::verify` (and on any subsequent overlapping `push`) during mount.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15077: crafted overlapping DataChecksums causes divide-by-zero panic in ChecksumList::verify"]
+    async fn test_overlapping_misaligned_chunk_checksums_do_not_panic() {
+        let device = FakeDevice::new(2048, 4096);
+        let mut buffer = device.allocate_buffer(12288).await;
+        buffer.fill(0x22);
+        device.write(E, 0, buffer.as_ref()).await.expect("write failed");
+
+        let mut list = ChecksumList::new(1);
+        let c = fletcher64(&[0x22; 8192], 0);
+        // Two 4 KiB-aligned ranges with chunk_size = 8192 (<= MAX_BLOCK_SIZE), gap = 4096 < 8192.
+        list.push(2, ExtentRange::new(E, 4096..12288), &[c], true).unwrap();
+        let res = list.push(3, ExtentRange::new(E, 0..8192), &[c], true);
+        if res.is_ok() {
+            // Expected: either `push` rejects misaligned chunk overlap with Err(Inconsistent),
+            // or `verify` returns Ok/Err cleanly — NEVER a divide-by-zero panic.
+            let _ = list.verify(&device, 10).await;
+        }
+    }
 }

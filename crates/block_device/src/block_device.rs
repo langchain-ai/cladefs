@@ -616,4 +616,211 @@ mod tests {
         assert_eq!(reads.load(Ordering::Relaxed) - before, 1 + 4, "reads of one page");
         assert_eq!(inner.pages.nodes_held(), 3);
     }
+
+    /// Wraps a `FakeDevice` and panics if any caller requests an unbounded transfer buffer
+    /// (> 64 MiB), proving OOM requests safely without exhausting test-runner memory.
+    struct CappedAllocDevice(FakeDevice);
+
+    impl Device for CappedAllocDevice {
+        fn allocate_buffer(&self, size: usize) -> storage_device::buffer::BufferFuture<'_> {
+            assert!(
+                size <= 64 << 20,
+                "unbounded allocation requested from untrusted root: {size} bytes"
+            );
+            self.0.allocate_buffer(size)
+        }
+
+        fn block_size(&self) -> u32 {
+            self.0.block_size()
+        }
+
+        fn block_count(&self) -> u64 {
+            self.0.block_count()
+        }
+
+        fn read<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+            offset: u64,
+            buffer: storage_device::buffer::MutableBufferRef<'life1>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.read(extent, offset, buffer)
+        }
+
+        fn write_with_opts<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+            offset: u64,
+            buffer: storage_device::buffer::BufferRef<'life1>,
+            write_opts: storage_device::WriteOptions<'life2>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.write_with_opts(extent, offset, buffer, write_opts)
+        }
+
+        fn cell(&self) -> u64 {
+            self.0.cell()
+        }
+
+        fn next_sequence<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<u64, Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.next_sequence()
+        }
+
+        fn free<'life0, 'async_trait>(
+            &'life0 self,
+            extent: ExtentId,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.free(extent)
+        }
+
+        fn root<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<u8>, Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.root()
+        }
+
+        fn commit_root<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            root: &'life1 [u8],
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.commit_root(root)
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.close()
+        }
+
+        fn flush<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), Error>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.0.flush()
+        }
+
+        fn is_read_only(&self) -> bool {
+            self.0.is_read_only()
+        }
+    }
+
+    /// board 15079: `Root::decode` and `Pages::open` never bound `blocks: u32` in `TreeRoot.sparse`
+    /// (or `Ref.blocks`). A crafted root with `sparse = [(extent, u32::MAX)]` passes `open()` and
+    /// makes `read_owners` request a 32 GiB buffer allocation (`owner_blocks(u32::MAX, bs) * bs`)
+    /// on the first `flush()`.
+    #[test]
+    #[ignore = "board 15079: crafted block_device Root with sparse blocks = u32::MAX triggers 32 GiB OOM in read_owners"]
+    fn crafted_root_with_huge_sparse_blocks_is_refused_without_oom() {
+        let device = FakeDevice::new(1 << 16, 4096).calm();
+        let crafted = Root {
+            minted: 10,
+            tree: crate::format::TreeRoot {
+                size: 0,
+                height: 0,
+                top: None,
+                sparse: vec![(ExtentId::new(device.cell(), 1), u32::MAX)],
+            },
+            ..Root::default()
+        };
+        block_on(device.commit_root(&crafted.encode())).unwrap();
+
+        if let Ok(blocks) =
+            BlockDevice::open(DeviceHolder::new(CappedAllocDevice(device)), Options::default())
+        {
+            blocks.write(0, &vec![1; 4096]).unwrap();
+            assert!(
+                blocks.flush().is_err(),
+                "expected crafted root with u32::MAX sparse blocks to be refused"
+            );
+        }
+    }
+
+    /// board 15081: `BlockDevice::commit_root` frees `dying` extents once `dying.len() >= DYING_KEPT`
+    /// even while `inner.fetches > 0` prevents `refresh()` from remapping the window — freeing an
+    /// extent on the extent device while the window still maps it and a reader holds `fetch()`.
+    #[test]
+    #[ignore = "board 15081: commit_root frees dying extents while fetch() still pins them in the DAX window"]
+    fn commit_root_does_not_free_extent_while_fetched_in_window() {
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let window = Box::new(crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32));
+        let blocks =
+            BlockDevice::open_mapped(DeviceHolder::new(device), window, Options::default())
+                .unwrap();
+
+        blocks.write(0, &vec![0xAA; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(0, BLOCK as u64).unwrap();
+        let Some(Contents::Extent { extent: fetched_extent, .. }) = runs[0].1 else {
+            panic!("expected an extent for page 0");
+        };
+
+        // Hold a fetched pointer into the mapped window (`inner.fetches == 1`).
+        let ptr = blocks.fetch(0, BLOCK as u64).unwrap().expect("page 0 must be fetched");
+        assert!(!ptr.is_null());
+
+        // Overwrite page 0 and flush past DYING_KEPT so `commit_root` runs `free(device, &dying)`.
+        for i in 0..=(DYING_KEPT as u8 + 2) {
+            blocks.write(0, &vec![i; BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+
+        let still_present = blocks.device().extents().contains(&fetched_extent);
+        blocks.unfetch();
+        assert!(
+            still_present,
+            "extent {fetched_extent:?} was freed on the extent device while still mapped and held by fetch()"
+        );
+    }
 }

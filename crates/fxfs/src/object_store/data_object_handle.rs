@@ -1856,4 +1856,58 @@ mod tests {
             .expect("no attribute data found");
         assert!(rdata.is_empty());
     }
+
+    /// board 15074: after a multi-transaction `shrink` commits size=0 and inserts `ObjectValue::Trim`
+    /// (e.g. a crash before `trim_some` finishes, or `truncate_with_options` swallowing a failed
+    /// follow-up trim commit), `txn_write` / `write_or_append` at an offset past EOF grows the file
+    /// without finishing the pending trim, silently resurrecting truncated extents as non-zero data.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15074: write past EOF after incomplete multi-txn truncate resurrects stale data"]
+    async fn test_write_past_eof_after_incomplete_truncate_does_not_resurrect_data() {
+        let device = DeviceHolder::new(FakeDevice::new(65536, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let object = create_test_object(fs.clone(), false).await;
+        let bs = fs.block_size().get();
+
+        // Create 1200 separate non-contiguous extents so `shrink(0)` hits TRANSACTION_ROOM and
+        // leaves untrimmed extents behind with `ObjectValue::Trim` in the graveyard.
+        let mut block = object.allocate_buffer(bs as usize).await;
+        block.fill(0xAB);
+        let num_extents: u64 = 1200;
+        for i in 0..num_extents {
+            object
+                .write_or_append(Some(i * 2 * bs), block.as_ref())
+                .await
+                .expect("write_or_append failed");
+        }
+
+        // Perform the first transaction of `truncate_with_options(0)` (same state as crashing
+        // right after `shrink` commits or `truncate_with_options` swallowing a trim failure).
+        let mut transaction = object.new_transaction().await.expect("new_transaction failed");
+        let needs_trim = object.shrink(&mut transaction, 0).await.expect("shrink failed");
+        assert!(needs_trim.0, "expected multi-transaction trim to leave NeedsTrim(true)");
+        transaction.commit().await.expect("commit shrink failed");
+        assert_eq!(object.get_size(), 0);
+
+        // Write a single block past the old EOF without calling `grow()`.
+        let far_offset = (num_extents * 2 + 4) * bs;
+        let mut tail = object.allocate_buffer(bs as usize).await;
+        tail.fill(0xCD);
+        object
+            .write_or_append(Some(far_offset), tail.as_ref())
+            .await
+            .expect("write_or_append past EOF failed");
+
+        // Even after graveyard trimming runs, it uses `TrimMode::UseSize` (the new larger size).
+        fs.graveyard().flush().await;
+
+        let read_back =
+            object.read_bytes(0..far_offset).await.expect("read_bytes after truncate+write failed");
+        assert!(
+            read_back.iter().all(|&b| b == 0),
+            "truncated bytes were resurrected after writing past EOF (found {} non-zero bytes)",
+            read_back.iter().filter(|&&b| b != 0).count()
+        );
+        fs.close().await.expect("close failed");
+    }
 }

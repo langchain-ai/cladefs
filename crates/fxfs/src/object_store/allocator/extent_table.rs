@@ -1663,4 +1663,34 @@ mod tests {
             table.check();
         }
     }
+
+    /// board 15078: `ExtentInfo::references` clamps non-`>1` ranges to `1` because `ExtentInfo` does
+    /// not track which subranges have count 0. Replaying a duplicate `Deallocate` on an already
+    /// deallocated subrange of a shared extent decrements `allocated` to 0 and frees the entire
+    /// extent even though another live subrange still occupies it.
+    #[test]
+    #[ignore = "board 15078: duplicate Deallocate on shared extent prematurely kills and frees live extent"]
+    fn duplicate_deallocate_does_not_free_live_shared_extent() {
+        let mut table = ExtentTable::default();
+        let extent = ExtentId::new(DEFAULT_CELL, 7);
+        commit(&mut table, &ExtentRange::new(extent, 0..2 * BS), Applied::Replayed);
+
+        // First deallocation frees block 0; block 1 (`BS..2*BS`) is still live.
+        let head = ExtentRange::new(extent, 0..BS);
+        let first = table.recount(&head, -1, Applied::Replayed).expect("first recount failed");
+        assert_eq!(first.died, None);
+        assert!(table.is_alive(extent));
+
+        // Duplicate deallocation on already-freed `0..BS` must be rejected as Inconsistent,
+        // NOT kill the extent and queue it for freeing while `BS..2*BS` is live.
+        let second = table.recount(&head, -1, Applied::Replayed);
+        assert!(
+            second.is_err(),
+            "duplicate deallocation of already-freed subrange should fail with Inconsistent, \
+             got {second:?} (alive={}, dead={:?})",
+            table.is_alive(extent),
+            table.dead_extents(),
+        );
+        assert!(table.is_alive(extent), "live shared extent must not be killed by duplicate free");
+    }
 }

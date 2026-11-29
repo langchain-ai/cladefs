@@ -4919,4 +4919,71 @@ mod tests {
         assert!(FxfsError::NotFound.matches(&merged.err().expect("the merged layer is there")));
         fs.close().await.expect("close failed");
     }
+
+    /// board 15075: `record_reaches_inner` filters `unrecorded_reaches` with `extents.is_alive()`,
+    /// which returns `false` while a staging extent is still `ExtentState::Pending`. If T1 and T2
+    /// both allocate from a fresh `Pending` staging extent, T2 writes and drops, a sync runs
+    /// `record_reaches()`, and then T1 commits, T2's reach is permanently discarded and remounting
+    /// undercounts the extent relative to what the device holds.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15075: record_reaches_inner drops unrecorded reaches for Pending staging extents"]
+    async fn test_dropped_pending_shared_allocation_reach_survives_sync_and_remount() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let store = fs.root_store();
+        let store_id = store.store_object_id();
+        let allocator = fs.allocator();
+        let bs = fs.block_size().get();
+
+        // Seal any existing staging extent so the next shared allocations start a fresh Pending one.
+        flush_device(&fs).await;
+
+        let mut t1 = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction t1 failed");
+        let mut t2 = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction t2 failed");
+
+        let r1 = allocator
+            .allocate_shared(&mut t1, store_id, bs)
+            .await
+            .expect("allocate_shared t1 failed");
+        let r2 = allocator
+            .allocate_shared(&mut t2, store_id, bs)
+            .await
+            .expect("allocate_shared t2 failed");
+        assert_eq!(r1.extent, r2.extent, "expected both allocations in the same staging extent");
+        assert_eq!(r1.range, 0..bs);
+        assert_eq!(r2.range, bs..2 * bs);
+        let staging = r1.extent;
+
+        // T2 writes its range on the device, then aborts/drops without committing.
+        let device = fs.device();
+        let mut buf = device.allocate_buffer(bs as usize).await;
+        buf.fill(0x55);
+        device.write(staging, r2.range.start, buf.as_ref()).await.expect("write r2 failed");
+        drop(t2);
+
+        // A sync runs `record_reaches()` while `staging` is still `Pending` (T1 uncommitted).
+        fs.sync(SyncOptions::default()).await.expect("sync failed");
+
+        // Now T1 writes and commits `0..bs`, transitioning `staging` from Pending -> Allocated.
+        device.write(staging, r1.range.start, buf.as_ref()).await.expect("write r1 failed");
+        drop(buf);
+        drop(device);
+        t1.commit().await.expect("commit t1 failed");
+
+        let fs = remount(fs).await;
+        let device_len = fs.device().extent_len(staging).expect("staging extent missing on device");
+        let counted = fs.allocator().extent_counted(staging);
+        assert!(
+            counted >= device_len,
+            "remount undercounted staging extent {staging:?}: allocator counted {counted} bytes, \
+             but extent store device holds {device_len} bytes"
+        );
+        fs.close().await.expect("close failed");
+    }
 }
