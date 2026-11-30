@@ -612,7 +612,24 @@ impl Connection {
         let Started { ordered_only, frozen, token, window, disk } = started;
         let named = window.is_some();
         let reply = answer.reply_header();
-        let started = self.serving().and_then(|_| {
+        let started = self.serving().and_then(|open_cell| {
+            if let Some(kind) = open_cell.kind() {
+                if disk && kind != bucket_cell::cell::Kind::Disk {
+                    log::warn!(
+                        "cladefsd: refusing F_DISK guest stream for cell {} of kind {}",
+                        open_cell.cell(),
+                        kind.name()
+                    );
+                    return Err(Errno::EINVAL);
+                }
+                if !disk && kind == bucket_cell::cell::Kind::Disk {
+                    log::warn!(
+                        "cladefsd: refusing non-disk guest stream for Kind::Disk cell {}",
+                        open_cell.cell()
+                    );
+                    return Err(Errno::EINVAL);
+                }
+            }
             let listener = Arc::new(check_listener(listener)?);
             // cladefs: started under the lock its stop takes, so that none starts once the
             // connection stopped it, which no stop would then reach: its accepting would hold the
@@ -1736,6 +1753,16 @@ impl Connection {
         let mut guard = self.dax_disk.lock().await;
         if guard.is_some() {
             return Ok(());
+        }
+        if let Some(kind) = open_cell.kind()
+            && kind != bucket_cell::cell::Kind::Disk
+        {
+            log::warn!(
+                "cladefsd: refusing F_DISK DAX attach for cell {} of kind {}",
+                open_cell.cell(),
+                kind.name()
+            );
+            return Err(Errno::EINVAL);
         }
         let unit = cladefs_core::dax::map_unit();
         let cell_cap = open_cell.info()?.capacity;

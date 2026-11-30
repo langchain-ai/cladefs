@@ -259,6 +259,77 @@ fn head_clone() -> Head {
     }
 }
 
+/// Checks format 36 heads convert to format 37 heads cleanly, rejects v31..=v36 heads carrying a
+/// `Kind::Disk` wire discriminant, and enforces `Head::encode_for_storage` gating for `storage`
+/// versions 1, 2, and 3 (doc-28).
+#[test]
+fn v36_heads_convert_and_disk_kind_is_gated_until_storage_v3() {
+    let cases = formats::golden::cases(FORMAT, env!("CARGO_MANIFEST_DIR"), 36);
+    for (name, bytes) in cases {
+        if matches!(
+            name.as_str(),
+            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" | "head-promoting"
+        ) {
+            let decoded = Head::decode(CELL, &bytes).unwrap();
+            assert_eq!(decoded.format, 36, "{name}");
+        }
+    }
+
+    // Tampering a v37 `Kind::Disk` head's leading format down to v36 (or v35) must be rejected by
+    // `Head::decode` because `KindV1` has only 3 variants (`Fxfs`, `Sqlite`, `Memory`).
+    let disk_head = head_disk();
+    for older in [35u32, 36u32] {
+        let mut forged = layout::encode(&Head { format: older, ..disk_head.clone() });
+        forged[..4].copy_from_slice(&older.to_le_bytes());
+        assert!(
+            matches!(Head::decode(CELL, &forged), Err(crate::Error::Corrupt(_))),
+            "v{older} head carrying Kind::Disk discriminant must be rejected"
+        );
+    }
+
+    // `encode_for_storage`: storage=1 writes v35, storage=2 writes v36, both refuse `Kind::Disk`
+    // with `FormatGated { needed: 3 }`; storage=3 writes v37 with `Kind::Disk`.
+    let fxfs_head = head_root();
+    let (fmt1, bytes1) = fxfs_head.encode_for_storage(1).unwrap();
+    assert_eq!(fmt1, layout::FORMAT_STORAGE_V1);
+    assert_eq!(Head::decode(CELL, &bytes1).unwrap().format, layout::FORMAT_STORAGE_V1);
+
+    let (fmt2, bytes2) = fxfs_head.encode_for_storage(2).unwrap();
+    assert_eq!(fmt2, layout::FORMAT_STORAGE_V2);
+    assert_eq!(Head::decode(CELL, &bytes2).unwrap().format, layout::FORMAT_STORAGE_V2);
+
+    for gated in [1u32, 2u32] {
+        assert!(
+            matches!(
+                disk_head.encode_for_storage(gated),
+                Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_DISK_KIND,
+                    gated: g,
+                }) if g == gated
+            ),
+            "storage={gated} must refuse Kind::Disk"
+        );
+    }
+
+    let (fmt3, bytes3) = disk_head.encode_for_storage(layout::STORAGE_DISK_KIND).unwrap();
+    assert_eq!(fmt3, FORMAT.current);
+    assert_eq!(Head::decode(CELL, &bytes3).unwrap(), disk_head);
+}
+
+fn head_disk() -> Head {
+    Head {
+        format: FORMAT.current,
+        owner: 0x77,
+        made: Made::Root,
+        kind: Some(CellKind::Disk),
+        epoch: 1,
+        holder: 0x101,
+        token: 3,
+        ..Head::default()
+    }
+}
+
 fn collector_lease() -> CollectorLease {
     let mut kinds = BTreeMap::new();
     kinds.insert("head".into(), Sum { objects: 1, bytes: 128 });
@@ -421,6 +492,7 @@ impl formats::golden::Family for BucketLayout {
             ("head-clone", layout::encode(&head_clone())),
             ("head-fast-wal", layout::encode(&head_fast_wal())),
             ("head-promoting", layout::encode(&head_promoting())),
+            ("head-disk", layout::encode(&head_disk())),
             ("collector-lease", layout::encode(&collector_lease())),
             ("identity", layout::encode(&identity_obj())),
             ("registry", layout::encode(&registry_obj())),
@@ -504,7 +576,19 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(35)),
             },
-            36 => Self::read_as(case, bytes, Some(36)),
+            36 => match case {
+                "head-root" | "head-forking" | "head-clone" | "head-fast-wal"
+                | "head-promoting" => {
+                    let head: layout::v36::Head =
+                        layout::decode(bytes).map_err(|err| err.to_string())?;
+                    if head.format != 36 {
+                        return Err(format!("expected format 36 head, got {}", head.format));
+                    }
+                    Ok(format!("{head:#?}"))
+                }
+                _ => Self::read_as(case, bytes, Some(36)),
+            },
+            37 => Self::read_as(case, bytes, Some(37)),
             _ => Err(format!("no decoder of version {version}")),
         }
     }
@@ -518,12 +602,13 @@ impl formats::golden::Family for BucketLayout {
             31 => layout::v31::Head::fingerprint(),
             32..=34 => layout::v32::Head::fingerprint(),
             35 => layout::v35::Head::fingerprint(),
-            36 => Head::fingerprint(),
+            36 => layout::v36::Head::fingerprint(),
+            37 => Head::fingerprint(),
             _ => return None,
         };
         let mirror = match version {
             31..=33 => layout::v33::Mirror::fingerprint(),
-            34..=36 => Mirror::fingerprint(),
+            34..=37 => Mirror::fingerprint(),
             _ => return None,
         };
         Some(
@@ -553,9 +638,8 @@ impl BucketLayout {
     fn read_as(case: &str, bytes: &[u8], version: Option<u32>) -> Result<String, String> {
         let fmt = |res: Result<String, crate::Error>| res.map_err(|err| err.to_string());
         match case {
-            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" | "head-promoting" => {
-                fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}")))
-            }
+            "head-root" | "head-forking" | "head-clone" | "head-fast-wal" | "head-promoting"
+            | "head-disk" => fmt(Head::decode(CELL, bytes).map(|head| format!("{head:#?}"))),
             "collector-lease" => {
                 fmt(CollectorLease::decode(CELL, bytes).map(|lease| format!("{lease:#?}")))
             }

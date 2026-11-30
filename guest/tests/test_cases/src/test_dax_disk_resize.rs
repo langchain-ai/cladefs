@@ -44,7 +44,7 @@ fn chunk_pattern(seed: u8, chunk_index: usize) -> Vec<u8> {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, create_cell, setup_rootfs};
+    use crate::common::{cladefs_guest_should_run, create_disk_cell, setup_rootfs};
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::Context;
@@ -152,7 +152,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let root = setup_rootfs(&test_setup)?;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
-            let cell = create_cell(&cladefsd, INITIAL)?;
+            let cell = create_disk_cell(&cladefsd, INITIAL)?;
             boot(&test_setup, &root, "grow", cell, &cladefsd, true)?;
             boot(&test_setup, &root, "reopen", cell, &cladefsd, false)
         }

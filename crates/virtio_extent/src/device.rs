@@ -404,6 +404,9 @@ impl Device {
         let cell = daemon
             .map(|daemon| hear_lost(daemon, &config.id, &on_lost))
             .and_then(|daemon| match &making {
+                Making::Boot if config.disk => {
+                    daemon.open_disk(&config.path_on_host, config.capacity)
+                }
                 Making::Boot => daemon.open(&config.path_on_host, config.capacity),
                 Making::Restore { snapshot, .. } => match snapshot.target {
                     cladefs::CellSnapshot::Version(version) if version.version == 0 => {

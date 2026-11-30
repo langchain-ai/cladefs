@@ -43,7 +43,13 @@ impl Error {
             .or_else(|| {
                 self.0
                     .chain()
-                    .any(|cause| cause.is::<local_cell::Format>())
+                    .any(|cause| {
+                        cause.is::<local_cell::Format>()
+                            || matches!(
+                                cause.downcast_ref::<bucket_cell::Error>(),
+                                Some(bucket_cell::Error::FormatGated { .. })
+                            )
+                    })
                     .then_some(Errno::ENOTSUP)
             })
             .or_else(|| {

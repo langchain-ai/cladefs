@@ -212,7 +212,7 @@ impl<'a> Encoded<'a> {
 /// The flags requests of `kind` know: `EINVAL` for a kind no request is of.
 fn known_flags(kind: u32) -> Result<u32, Errno> {
     Ok(match kind {
-        OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_MEMORY | OPEN_EPHEMERAL,
+        OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_MEMORY | OPEN_EPHEMERAL | OPEN_DISK,
         READ => READ_TRANSFER,
         WRITE => cladefs_core::protocol::WRITE_SHARED_FLAGS | WRITE_TRANSFER,
         COMMIT => cladefs_core::protocol::COMMIT_SHARED_FLAGS,
@@ -311,7 +311,8 @@ impl<'a> Request<'a> {
                     Opening::Create(capacity, kind) => {
                         let flags = OPEN_CREATE
                             | flag(*kind == Kind::Sqlite, OPEN_SQLITE)
-                            | flag(*kind == Kind::Memory, OPEN_MEMORY);
+                            | flag(*kind == Kind::Memory, OPEN_MEMORY)
+                            | flag(*kind == Kind::Disk, OPEN_DISK);
                         (
                             flags,
                             OpenBody {
@@ -325,7 +326,8 @@ impl<'a> Request<'a> {
                         let flags = OPEN_CREATE
                             | OPEN_EPHEMERAL
                             | flag(*kind == Kind::Sqlite, OPEN_SQLITE)
-                            | flag(*kind == Kind::Memory, OPEN_MEMORY);
+                            | flag(*kind == Kind::Memory, OPEN_MEMORY)
+                            | flag(*kind == Kind::Disk, OPEN_DISK);
                         (
                             flags,
                             OpenBody {
@@ -519,6 +521,10 @@ impl<'a> Request<'a> {
                         unused(&[cell, cell_version, tenant])?;
                         Opening::Create(capacity, Kind::Memory)
                     }
+                    flags if flags == OPEN_CREATE | OPEN_DISK => {
+                        unused(&[cell, cell_version, tenant])?;
+                        Opening::Create(capacity, Kind::Disk)
+                    }
                     flags if flags == OPEN_CREATE | OPEN_EPHEMERAL => {
                         unused(&[cell, cell_version, tenant])?;
                         Opening::CreateEphemeral(capacity, Kind::Fxfs)
@@ -530,6 +536,10 @@ impl<'a> Request<'a> {
                     flags if flags == OPEN_CREATE | OPEN_EPHEMERAL | OPEN_MEMORY => {
                         unused(&[cell, cell_version, tenant])?;
                         Opening::CreateEphemeral(capacity, Kind::Memory)
+                    }
+                    flags if flags == OPEN_CREATE | OPEN_EPHEMERAL | OPEN_DISK => {
+                        unused(&[cell, cell_version, tenant])?;
+                        Opening::CreateEphemeral(capacity, Kind::Disk)
                     }
                     OPEN_FORK => Opening::ForkOf { tenant, cell, version: cell_version, capacity },
                     OPEN_EPHEMERAL => {
@@ -1746,9 +1756,11 @@ mod tests {
             open(Opening::Create(a, Kind::Fxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),
+            open(Opening::Create(a, Kind::Disk)),
             open(Opening::CreateEphemeral(a, Kind::Fxfs)),
             open(Opening::CreateEphemeral(a, Kind::Sqlite)),
             open(Opening::CreateEphemeral(a, Kind::Memory)),
+            open(Opening::CreateEphemeral(a, Kind::Disk)),
             open(Opening::ForkOf { tenant: c, cell: b, version: d, capacity: a }),
             open(Opening::LocalEphemeral { tenant: c, cell: b, committed: d, capacity: a }),
             open(Opening::ExistingEphemeralMemory { tenant: 0, cell: 0, capacity: a }),
@@ -3040,7 +3052,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (32, 0x6f1b_7059_fc56_048c);
+        const WIRE: (u64, u64) = (33, 0xde71_6984_6905_706a);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

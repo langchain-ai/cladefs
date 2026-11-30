@@ -42,7 +42,34 @@ use storage_device::ExtentId;
 /// 19: an ephemeral cell's local checkpoint rest holds `parent: Option<Parent>` so standalone
 /// (parentless) host-local ephemeral cells — such as ephemeral memory cells for local VM
 /// suspend/resume — need no parent version in a bucket.
-pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 19);
+/// 20: a cell description may name `kind disk` (`Kind::Disk`, ungated at `storage` v3); version
+/// 18 and 19 descriptions refuse `kind disk`.
+pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 20);
+
+/// Cell directory format written when a bucket's `storage` ratchet is below `STORAGE_DISK_KIND`
+/// (v1 or v2, doc-28), keeping local directories readable across rolling upgrades and rollbacks.
+pub const FORMAT_STORAGE_V2: u32 = 19;
+
+/// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28).
+pub const fn format_for_storage(storage: u32) -> u32 {
+    if storage >= bucket_cell::layout::STORAGE_DISK_KIND {
+        FORMAT.current
+    } else {
+        FORMAT_STORAGE_V2
+    }
+}
+
+/// Returns the storage ratchet version governing `dir` (defaulting to `CURRENT_STORAGE` for
+/// unkept local-only test directories with no host bucket).
+pub(crate) fn storage_for_dir<D: Dir>(dir: &D) -> u32 {
+    dir.host().map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage())
+}
+
+/// Returns the cell directory format version to write for `dir` based on its bucket's storage
+/// ratchet.
+pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> u32 {
+    format_for_storage(storage_for_dir(dir))
+}
 
 /// What a cell's description starts with, its version after it.
 pub const DESCRIPTION_HEADER: &str = "cladefs cell directory ";
@@ -150,7 +177,7 @@ fn number(fields: &HashMap<String, String>, key: &str) -> Result<u64, Error> {
 impl CellFile {
     pub(crate) fn parse(text: &str) -> Result<Self, Error> {
         let mut lines = text.lines();
-        version_of(lines.next().unwrap_or_default())?;
+        let format = version_of(lines.next().unwrap_or_default())?;
         let fields = fields(lines)?;
         let token = fields.contains_key("token").then(|| number(&fields, "token")).transpose()?;
         let forced =
@@ -170,6 +197,10 @@ impl CellFile {
         let kind = (fields.get("kind"))
             .map(|kind| Kind::named(kind).ok_or_else(|| anyhow!("bad kind {kind:?}")))
             .transpose()?;
+        ensure!(
+            format >= 20 || kind != Some(Kind::Disk),
+            "bad kind \"disk\" for cell directory version {format}"
+        );
         let ephemeral = match fields.get("ephemeral").map(String::as_str) {
             None => false,
             Some("yes") => true,
@@ -192,7 +223,26 @@ impl CellFile {
         })
     }
 
+    /// Formats `self` for a bucket gated at `storage` (doc-28): writes v20 when `storage >= 3`,
+    /// or v19 when `storage < 3` (refusing `Kind::Disk` with `bucket_cell::Error::FormatGated`).
+    pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
+        if storage < bucket_cell::layout::STORAGE_DISK_KIND && self.kind == Some(Kind::Disk) {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_DISK_KIND,
+                gated: storage,
+            }
+            .into());
+        }
+        Ok(self.text_as(format_for_storage(storage)))
+    }
+
+    #[cfg(test)]
     pub(crate) fn text(&self) -> String {
+        self.text_as(FORMAT.current)
+    }
+
+    fn text_as(&self, format: u32) -> String {
         let Self {
             block_size,
             cell,
@@ -206,10 +256,8 @@ impl CellFile {
             version,
             ephemeral,
         } = self;
-        let mut text = format!(
-            "{DESCRIPTION_HEADER}{}\nblock_size {block_size}\ncell {cell}\n",
-            FORMAT.current
-        );
+        let mut text =
+            format!("{DESCRIPTION_HEADER}{format}\nblock_size {block_size}\ncell {cell}\n");
         text += &format!("capacity {capacity}\n");
         if let Some(url) = bucket {
             text += &format!("bucket {url}\n");
@@ -512,12 +560,19 @@ fn hash(payload: &[u8]) -> u64 {
     rapidhash::rapidhash_seeded(payload, SEED ^ payload.len() as u64)
 }
 
-/// cladefs: `record` as a file of a cell directory holds it: the version it is of, [`FORMAT`]'s
-/// current, then its bincode (doc-28): what [`read_versioned`] reads.
-pub(crate) fn versioned<R: Serialize>(record: &R) -> Vec<u8> {
-    let mut bytes = FORMAT.current.to_le_bytes().to_vec();
+/// cladefs: `record` as a file of a cell directory holds it: the version it is of (`format`),
+/// then its bincode (doc-28): what [`read_versioned`] reads.
+pub(crate) fn versioned_as<R: Serialize>(record: &R, format: u32) -> Vec<u8> {
+    let mut bytes = format.to_le_bytes().to_vec();
     bincode::serialize_into(&mut bytes, record).expect("records serialize");
     bytes
+}
+
+/// cladefs: `record` tagged with [`FORMAT`]'s current version (tests only: production callers
+/// must use [`versioned_as`] with the directory's storage-gated format, doc-28).
+#[cfg(test)]
+pub(crate) fn versioned<R: Serialize>(record: &R) -> Vec<u8> {
+    versioned_as(record, FORMAT.current)
 }
 
 /// cladefs: the record `bytes` hold, as [`versioned`] wrote it: refused if its version is one this
@@ -728,7 +783,7 @@ mod tests {
             // cladefs: and versions of the frozen family this build doesn't read (doc-28), newer
             // ones a rollback finds, and lines saying none.
             "cladefs cell directory 17",
-            "cladefs cell directory 20",
+            "cladefs cell directory 21",
             "cladefs cell directory +18",
             "cladefs cell directory 018x",
             "cladefs cell directory ",
@@ -741,16 +796,59 @@ mod tests {
                 found.to_string(),
                 format!(
                     "a cell directory saying {older:?}: this build reads cladefs cell directory 18 \
-                     to 19"
+                     to 20"
                 )
             );
         }
         let header = format!("{DESCRIPTION_HEADER}{}", FORMAT.current);
-        assert!(file.text().starts_with("cladefs cell directory 19\n"));
-        // Version 18 descriptions remain readable (doc-28).
-        let v18 =
-            file.text().replacen("cladefs cell directory 19\n", "cladefs cell directory 18\n", 1);
-        assert_eq!(CellFile::parse(&v18).unwrap(), file);
+        assert!(file.text().starts_with("cladefs cell directory 20\n"));
+        // Version 18 and 19 descriptions remain readable (doc-28).
+        for older in [18u32, 19u32] {
+            let old = file.text().replacen(
+                "cladefs cell directory 20\n",
+                &format!("cladefs cell directory {older}\n"),
+                1,
+            );
+            assert_eq!(CellFile::parse(&old).unwrap(), file);
+        }
+        // `Kind::Disk` requires cell directory v20 (`storage` v3) and is rejected in v18/v19.
+        let disk = CellFile { kind: Some(Kind::Disk), ..kept.clone() };
+        assert!(disk.text().ends_with("\nkind disk\n"));
+        assert_eq!(CellFile::parse(&disk.text()).unwrap(), disk);
+        for older in [18u32, 19u32] {
+            let forged = disk.text().replacen(
+                "cladefs cell directory 20\n",
+                &format!("cladefs cell directory {older}\n"),
+                1,
+            );
+            assert!(
+                CellFile::parse(&forged).is_err(),
+                "v{older} description carrying kind disk must be rejected"
+            );
+        }
+        for gated in [1u32, 2u32] {
+            assert!(
+                kept.text_for_storage(gated).unwrap().starts_with("cladefs cell directory 19\n"),
+                "storage={gated} must write cell directory v19"
+            );
+            let err = disk.text_for_storage(gated).unwrap_err();
+            assert!(
+                matches!(
+                    err.downcast_ref::<bucket_cell::Error>(),
+                    Some(bucket_cell::Error::FormatGated {
+                        family: "storage",
+                        needed: bucket_cell::layout::STORAGE_DISK_KIND,
+                        gated: g,
+                    }) if *g == gated
+                ),
+                "storage={gated} must refuse Kind::Disk: {err:#}"
+            );
+        }
+        assert!(
+            disk.text_for_storage(bucket_cell::layout::STORAGE_DISK_KIND)
+                .unwrap()
+                .starts_with("cladefs cell directory 20\n")
+        );
         let capacity = "capacity 4096\n";
         assert!(CellFile::parse(&format!("{header}\nblock_size 4096\n{capacity}")).is_err());
         assert!(CellFile::parse(&format!("{header}\nblock_size 4096\ncell 1\n")).is_err());

@@ -234,7 +234,7 @@ pub async fn import_disk_keeping_on(
                 host,
                 path,
                 (disk_size, tenant),
-                bucket_cell::cell::Kind::Fxfs,
+                bucket_cell::cell::Kind::Disk,
                 keeping,
             )
             .await?
@@ -243,7 +243,7 @@ pub async fn import_disk_keeping_on(
                 host,
                 path,
                 (disk_size, tenant),
-                bucket_cell::cell::Kind::Fxfs,
+                bucket_cell::cell::Kind::Disk,
                 keeping,
             )
             .await?
@@ -813,7 +813,7 @@ impl DiskImporter {
         archive: &mut TarReader<impl Read>,
         size: u64,
     ) -> anyhow::Result<FileData> {
-        let mut chunks = Vec::new();
+        let mut chunks: Vec<SpillChunk> = Vec::new();
         let mut offset = 0u64;
         while offset < size {
             let len = archive.read_entry_data(&mut self.chunk)?;
@@ -842,11 +842,15 @@ impl DiskImporter {
                     .write_all(&self.chunk[run.start..run.end])
                     .context("writing regular file data to spill file")?;
                 self.spill_len = next_spill;
-                chunks.push(SpillChunk {
-                    logical_offset: offset + run.start as u64,
-                    spill_offset,
-                    len: run_len,
-                });
+                let logical_offset = offset + run.start as u64;
+                if let Some(last) = chunks.last_mut()
+                    && last.logical_offset.checked_add(last.len) == Some(logical_offset)
+                    && last.spill_offset.checked_add(last.len) == Some(spill_offset)
+                {
+                    last.len += run_len;
+                } else {
+                    chunks.push(SpillChunk { logical_offset, spill_offset, len: run_len });
+                }
             }
             offset += len as u64;
         }
@@ -3203,6 +3207,11 @@ mod tests {
             std::sync::Arc::new(rt.block_on(cladefs_core::OpenCell::open(cell_dir)).unwrap());
         let info = cell.info().unwrap();
         let held_bytes = info.used;
+        assert_eq!(
+            cell.kind(),
+            Some(bucket_cell::cell::Kind::Disk),
+            "imported disk cell must have Kind::Disk"
+        );
         let device = crate::storage::OpenCellDevice::new(cell, None).unwrap();
         let blocks = block_device::BlockDevice::open(
             storage_device::DeviceHolder::new(device),

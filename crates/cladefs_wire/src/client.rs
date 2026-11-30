@@ -1109,6 +1109,13 @@ impl DaemonConnection {
         self.opening(Path::new(&target), Opening::Create(capacity, Kind::Memory))
     }
 
+    /// Creates and opens a new managed block-device disk cell (`Kind::Disk`) for `tenant` with
+    /// `capacity` bytes on a disk chosen automatically by the daemon.
+    pub fn create_disk_cell(self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {
+        let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
+        self.opening(Path::new(&target), Opening::Create(capacity, Kind::Disk))
+    }
+
     /// Forks version `from` into a new managed cell for `tenant` on a disk chosen automatically by
     /// the daemon (hotbed question 547).
     pub fn open_forked_cell(
@@ -1154,6 +1161,23 @@ impl DaemonConnection {
         capacity: u64,
     ) -> Result<CellClient, Error> {
         self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Memory))
+    }
+
+    /// cladefs: the cell at `cell_dir`, as [`DaemonConnection::open`] has it, made, if it doesn't
+    /// exist, a block-device disk cell (`Kind::Disk`, `VIRTIO_EXTENT_F_DISK`) rather than an Fxfs
+    /// one.
+    pub fn open_disk(self, cell_dir: impl AsRef<Path>, capacity: u64) -> Result<CellClient, Error> {
+        self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
+    }
+
+    /// cladefs: creates (or reopens) a standalone host-local ephemeral block-device disk cell
+    /// (`Kind::Disk`) at `cell_dir` with `capacity` bytes (zero bucket uploads).
+    pub fn open_disk_ephemeral(
+        self,
+        cell_dir: impl AsRef<Path>,
+        capacity: u64,
+    ) -> Result<CellClient, Error> {
+        self.opening(cell_dir.as_ref(), Opening::CreateEphemeral(capacity, Kind::Disk))
     }
 
     /// cladefs: reopens an existing host-local ephemeral memory cell at `cell_dir` in place

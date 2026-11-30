@@ -1100,7 +1100,7 @@ fn cladefsctl_and_daemon_import_disk_cells() {
     let ver = u64::from_str_radix(parts[1], 16).unwrap();
     assert_ne!(ver, 0);
 
-    // 2. Forking that version succeeds through the daemon.
+    // 2. Forking that version succeeds through the daemon and inherits `Kind::Disk`.
     let forked = daemon
         .runtime
         .block_on(daemon.client.fork_cell(ForkCellRequest {
@@ -1112,6 +1112,40 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .unwrap()
         .into_inner();
     assert_ne!(forked.cell, base.id);
+    let forked_id = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
+    // Opening a `Kind::Disk` cell as Fxfs (`open`) is refused with EINVAL, while `open_disk` works.
+    let wrong_kind = cladefs::DaemonConnection::connect(&daemon.vms)
+        .unwrap()
+        .open(forked_id.to_string(), 16 << 20)
+        .err()
+        .expect("opening Kind::Disk cell as Fxfs must fail");
+    assert_eq!(wrong_kind.errno(), Some(Errno::EINVAL), "{wrong_kind}");
+    let disk_client = cladefs::DaemonConnection::connect(&daemon.vms)
+        .unwrap()
+        .open_disk(forked_id.to_string(), 16 << 20)
+        .unwrap();
+    drop(disk_client);
+
+    // 2b. `cladefsctl create --kind disk` creates a `Kind::Disk` cell, and opening an Fxfs cell
+    //     as `open_disk` is refused with EINVAL.
+    let (ok, disk_out, stderr) = cladefsctl(&control, &["create", "--kind", "disk", "16777216"]);
+    assert!(ok, "cladefsctl create --kind disk failed: {stderr}");
+    let created_disk: cladefs::CellId = disk_out.trim().parse().unwrap();
+    let (ok, fxfs_out, stderr) = cladefsctl(&control, &["create", "16777216"]);
+    assert!(ok, "cladefsctl create failed: {stderr}");
+    let created_fxfs: cladefs::CellId = fxfs_out.trim().parse().unwrap();
+    let disk_as_fxfs = cladefs::DaemonConnection::connect(&daemon.vms)
+        .unwrap()
+        .open(created_disk.to_string(), 16 << 20)
+        .err()
+        .expect("opening Kind::Disk cell as Fxfs must fail");
+    assert_eq!(disk_as_fxfs.errno(), Some(Errno::EINVAL), "{disk_as_fxfs}");
+    let fxfs_as_disk = cladefs::DaemonConnection::connect(&daemon.vms)
+        .unwrap()
+        .open_disk(created_fxfs.to_string(), 16 << 20)
+        .err()
+        .expect("opening Kind::Fxfs cell as Disk must fail");
+    assert_eq!(fxfs_as_disk.errno(), Some(Errno::EINVAL), "{fxfs_as_disk}");
 
     // 3. Host directory import into an ephemeral ext4 disk cell via control RPC.
     let host_dir = dir.path().join("host-dir");

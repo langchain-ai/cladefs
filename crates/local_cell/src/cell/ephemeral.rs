@@ -131,13 +131,13 @@ impl From<v18::Rest> for Rest {
     }
 }
 
-/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18 or v19).
+/// Decodes a versioned [`Rest`] from `bytes` (cell-directory v18..=v20).
 fn decode_rest(bytes: &[u8]) -> Result<Rest, Error> {
     use bincode::Options as _;
     let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
     crate::layout::read_versioned_with(bytes, |version, payload| match version {
         18 => Ok(Rest::from(options.deserialize::<v18::Rest>(payload)?)),
-        19 => Ok(options.deserialize::<Rest>(payload)?),
+        19.. => Ok(options.deserialize::<Rest>(payload)?),
         _ => unreachable!("FORMAT.check admitted unknown cell directory version {version}"),
     })
 }
@@ -199,7 +199,7 @@ pub(crate) fn rest_written(version: u32, bytes: &[u8]) -> Result<String, Error> 
         ensure!(found == version, "expected version {version}, found {found}");
         match version {
             18 => Ok(format!("{:#?}", options.deserialize::<v18::Rest>(payload)?)),
-            19 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
+            19 | 20 => Ok(format!("{:#?}", options.deserialize::<Rest>(payload)?)),
             _ => bail!("no local checkpoint rest decoder for version {version}"),
         }
     })
@@ -216,7 +216,7 @@ pub(crate) fn rest_read(bytes: &[u8]) -> Result<(), Error> {
 pub(crate) fn rest_fingerprint(version: u32) -> Option<String> {
     match version {
         18 => Some(<v18::Rest as TypeFingerprint>::fingerprint()),
-        19 => Some(<Rest as TypeFingerprint>::fingerprint()),
+        19 | 20 => Some(<Rest as TypeFingerprint>::fingerprint()),
         _ => None,
     }
 }
@@ -297,6 +297,7 @@ impl LocalCheckpoint {
         &self,
         encrypting: impl bucket_cell::layout::KeyArg,
         bucket_format: u32,
+        dir_format: u32,
     ) -> Vec<u8> {
         let mut own = self.own.clone();
         own.sort_unstable_by_key(|(id, _)| *id);
@@ -318,7 +319,7 @@ impl LocalCheckpoint {
         // review 241 finding 1241), and its frame the extent frames'.
         extent_frame::table::encode(
             entries,
-            crate::layout::versioned(&rest),
+            crate::layout::versioned_as(&rest, dir_format),
             &[],
             encrypting.as_key(),
             bucket_format,
@@ -392,7 +393,8 @@ impl LocalCheckpoint {
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<(), Error> {
         let bucket_format = super::bucket_layout_format(dir.host());
-        dir.replace(LOCAL_CHECKPOINT, &self.encode_as(encrypting, bucket_format))
+        let dir_format = crate::layout::format_for_dir(dir);
+        dir.replace(LOCAL_CHECKPOINT, &self.encode_as(encrypting, bucket_format, dir_format))
             .context("writing an ephemeral cell's local checkpoint")?;
         dir.sync_dir("").context("syncing an ephemeral cell's local checkpoint")?;
         Ok(())
@@ -1000,7 +1002,8 @@ pub(crate) fn promote_dir<D: Dir>(
         described.forced = None;
         described.forced_after = None;
         described.writer_copies.clear();
-        dir.replace(DESCRIPTION, described.text().as_bytes())
+        let text = described.text_for_storage(crate::layout::storage_for_dir(&*dir))?;
+        dir.replace(DESCRIPTION, text.as_bytes())
             .context("replacing cell description for promoted cell")?;
         dir.sync_dir("").context("syncing promoted cell description")?;
     }

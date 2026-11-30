@@ -1979,7 +1979,8 @@ mod tests {
                     gated: 1,
                 }
             );
-            // Ratchet to storage 2 -> promotion succeeds and writes v36 Head.
+            // Ratchet to storage 2 -> promotion succeeds and writes v36 Head, while `Kind::Disk`
+            // stays gated until storage 3.
             ratchet
                 .advance(formats::Gates {
                     storage: layout::STORAGE_PROMOTING_HEAD,
@@ -1992,8 +1993,40 @@ mod tests {
             let raw_v2 =
                 bucket::get(&*gated_bucket, &layout::head(gated_solo)).await.unwrap().unwrap();
             let fmt_v2 = u32::from_le_bytes(raw_v2.bytes[..4].try_into().unwrap());
-            assert_eq!(fmt_v2, layout::FORMAT.current, "storage=2 must write v36 Head");
+            assert_eq!(fmt_v2, layout::FORMAT_STORAGE_V2, "storage=2 must write v36 Head");
             assert_eq!(Head::decode(gated_solo, &raw_v2.bytes).unwrap().promoting, Some(0x777));
+
+            let gated_disk = test_cell(22);
+            let pkeys_disk = make_pkeys(gated_disk, 0xaa, false).await;
+            let disk_err =
+                promote_ephemeral(&*gated_bucket, gated_disk, Kind::Disk, None, 0x778, &pkeys_disk)
+                    .await
+                    .unwrap_err();
+            assert_eq!(
+                disk_err,
+                Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_DISK_KIND,
+                    gated: layout::STORAGE_PROMOTING_HEAD,
+                }
+            );
+            // Ratchet to storage 3 -> `Kind::Disk` promotion succeeds and writes v37 Head.
+            ratchet
+                .advance(formats::Gates {
+                    storage: layout::STORAGE_DISK_KIND,
+                    fxfs: formats::gates::CURRENT_FXFS,
+                })
+                .unwrap();
+            promote_ephemeral(&*gated_bucket, gated_disk, Kind::Disk, None, 0x778, &pkeys_disk)
+                .await
+                .unwrap();
+            let raw_v3 =
+                bucket::get(&*gated_bucket, &layout::head(gated_disk)).await.unwrap().unwrap();
+            let fmt_v3 = u32::from_le_bytes(raw_v3.bytes[..4].try_into().unwrap());
+            assert_eq!(fmt_v3, layout::FORMAT.current, "storage=3 must write v37 Head");
+            let decoded_v3 = Head::decode(gated_disk, &raw_v3.bytes).unwrap();
+            assert_eq!(decoded_v3.kind, Some(Kind::Disk));
+            assert_eq!(decoded_v3.promoting, Some(0x778));
         });
     }
 
@@ -2600,7 +2633,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(rotated.format, layout::FORMAT.current);
+            assert_eq!(rotated.format, layout::FORMAT_STORAGE_V2);
             // Re-pin member to storage 1 (simulating interrupted ratchet) and spread.
             let m_ver = bucket::get(&member, layout::FORMATS).await.unwrap().unwrap().meta.version;
             bucket::update(&member, layout::FORMATS, v1_gates.encode(), &m_ver).await.unwrap();

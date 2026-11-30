@@ -984,6 +984,7 @@ impl Cladefsd for Control {
             Ok(CellKind::Fxfs) => Kind::Fxfs,
             Ok(CellKind::Sqlite) => Kind::Sqlite,
             Ok(CellKind::Memory) => Kind::Memory,
+            Ok(CellKind::Disk) => Kind::Disk,
             Err(_) => return Err(status(Errno::EINVAL)),
         };
         let pool = Arc::clone(self.disk_pool()?);

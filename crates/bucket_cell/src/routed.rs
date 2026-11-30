@@ -1321,7 +1321,11 @@ mod tests {
                 home.clone(),
                 Arc::new(Members(BTreeMap::from([(2, member.clone())]))),
             );
-            assert_eq!(routed.ratchet().storage(), 2, "home bucket must be on storage 2");
+            assert_eq!(
+                routed.ratchet().storage(),
+                formats::gates::CURRENT_STORAGE,
+                "home bucket must be on CURRENT_STORAGE"
+            );
             assert_eq!(
                 routed.storage_for(PARENT).await.unwrap(),
                 1,
@@ -1410,7 +1414,11 @@ mod tests {
                 home.clone(),
                 Arc::new(Members(BTreeMap::from([(2, member.clone())]))),
             ));
-            assert_eq!(routed.ratchet().storage(), 2, "home bucket must be on storage 2");
+            assert_eq!(
+                routed.ratchet().storage(),
+                formats::gates::CURRENT_STORAGE,
+                "home bucket must be on CURRENT_STORAGE"
+            );
             assert_eq!(
                 routed.storage_for(PARENT).await.unwrap(),
                 1,

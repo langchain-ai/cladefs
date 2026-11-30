@@ -54,10 +54,12 @@
 
 use crate::dir::{Dir, File, not_found, read_file};
 use crate::framed::{read_frame, read_whole};
+#[cfg(test)]
+use crate::layout::versioned;
 use crate::layout::{
     FORMAT, FRAMING, LOGS, OPEN_SEGMENTS, SEGMENTS, SegmentId, cell_dir, decode_with, extent_path,
-    frame_salted, list_numbers, log_path, open_segment_path, read_versioned, segment_path,
-    versioned,
+    format_for_dir, frame_salted, list_numbers, log_path, open_segment_path, read_versioned,
+    segment_path, versioned_as,
 };
 use crate::raw::{RawEncryption, SECTOR};
 use crate::segments::{fold, footer_last, segment_footer};
@@ -148,7 +150,7 @@ impl StartFile {
                 .context("writing the WAL's start"))
         });
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
-        let record = frame_salted(&versioned(&Slot { serial, start }), 0);
+        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)), 0);
         assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
@@ -428,10 +430,12 @@ impl LogRecord {
 /// cladefs: `FXLG`, then the cell directory's version (doc-28, board 10044), where logs of 16 and
 /// 17 said `FXLOG\0\0\x04`; and each record says its version too, as a log may outlive the build
 /// that headed it ([`crate::layout::versioned`]).
-pub(crate) const LOG_MAGIC: &[u8; 8] = &{
-    let version = FORMAT.current.to_le_bytes();
+pub(crate) const fn log_magic_for(format: u32) -> [u8; 8] {
+    let version = format.to_le_bytes();
     [b'F', b'X', b'L', b'G', version[0], version[1], version[2], version[3]]
-};
+}
+
+pub(crate) const LOG_MAGIC: &[u8; 8] = &log_magic_for(FORMAT.current);
 
 /// What a log of 18 on begins with, its version after it.
 const LOG_KIND: &[u8; 4] = b"FXLG";
@@ -469,11 +473,16 @@ const LOG_SIGNED: usize = LOG_FIELDS + 8 + 4 + SALT_LEN;
 pub(crate) const LOG_HASHED: usize = LOG_HEADER - LOG_HASH;
 
 /// cladefs: the header of `segment`'s log, its records salted with `salt`, MACed by `encryption`,
-/// which encrypts its raw file and log ([`LOG_MAGIC`]).
-pub(crate) fn log_header(salt: u64, segment: SegmentId, encryption: &RawEncryption) -> Vec<u8> {
+/// tagged with cell-directory version `format` (doc-28).
+pub(crate) fn log_header_as(
+    salt: u64,
+    segment: SegmentId,
+    encryption: &RawEncryption,
+    format: u32,
+) -> Vec<u8> {
     let mut header = vec![0; LOG_RECORDS as usize];
     let fields = [salt, segment.cell, segment.number].map(u64::to_le_bytes);
-    header[..LOG_MAGIC.len()].copy_from_slice(LOG_MAGIC);
+    header[..LOG_MAGIC.len()].copy_from_slice(&log_magic_for(format));
     header[LOG_MAGIC.len()..LOG_FIELDS].copy_from_slice(fields.as_flattened());
     let mut at = LOG_FIELDS;
     let key = (encryption.key.cell.to_le_bytes(), encryption.key.generation.to_le_bytes());
@@ -487,6 +496,13 @@ pub(crate) fn log_header(salt: u64, segment: SegmentId, encryption: &RawEncrypti
     let hash = rapidhash::rapidhash(&header[..at]);
     header[at..at + LOG_HASH].copy_from_slice(&hash.to_le_bytes());
     header
+}
+
+/// cladefs: the header of `segment`'s log at [`FORMAT`]'s current version (tests only: production
+/// callers must use [`log_header_as`] with the directory's storage-gated format, doc-28).
+#[cfg(test)]
+pub(crate) fn log_header(salt: u64, segment: SegmentId, encryption: &RawEncryption) -> Vec<u8> {
+    log_header_as(salt, segment, encryption, FORMAT.current)
 }
 
 /// cladefs: a segment's log's header, as its bytes say ([`LogHeader::of`]): the salt of its
@@ -574,13 +590,28 @@ pub(crate) struct SegmentLog<F> {
     salt: u64,
     /// cladefs: what MACs its records (TASK-411.5).
     encryption: Arc<RawEncryption>,
+    /// Cell-directory format version stamped on appended records (doc-28).
+    format: u32,
 }
 
 impl<F: File> SegmentLog<F> {
-    /// A segment's log, `file`, holding no records yet, after its header ([`log_header`]), made or
-    /// reused with it, its records salted with `salt`; cladefs: and MACed by `encryption`.
+    /// A segment's log, `file`, holding no records yet, after its header ([`log_header_as`]), made
+    /// or reused with it, its records salted with `salt`, MACed by `encryption`, and tagged with
+    /// cell-directory version `format`.
+    pub fn new_with_format(
+        file: Arc<F>,
+        salt: u64,
+        encryption: Arc<RawEncryption>,
+        format: u32,
+    ) -> Self {
+        Self { file, end: LOG_RECORDS, salt, encryption, format }
+    }
+
+    /// A segment's log tagged with [`FORMAT`]'s current version (tests only: production callers
+    /// must use [`SegmentLog::new_with_format`]).
+    #[cfg(test)]
     pub fn new(file: Arc<F>, salt: u64, encryption: Arc<RawEncryption>) -> Self {
-        Self { file, end: LOG_RECORDS, salt, encryption }
+        Self::new_with_format(file, salt, encryption, FORMAT.current)
     }
 
     /// The current byte offset where the next record will be appended.
@@ -606,7 +637,7 @@ impl<F: File> SegmentLog<F> {
     ) -> Result<(), Error> {
         let mut at = self.end;
         for record in records {
-            let record = &framed(record, at, self.salt, &self.encryption);
+            let record = &framed_as(record, at, self.salt, &self.encryption, self.format);
             self.file.write_at(record, at)?;
             crate::written::wrote(crate::written::Kind::Log, record.len());
             at += record.len() as u64;
@@ -619,18 +650,30 @@ impl<F: File> SegmentLog<F> {
     }
 }
 
-/// `record` as a log holds it at `at`: encoded, MACed at `at` by `encryption` (TASK-411.5), and
-/// framed, salted with `salt` ([`LOG_MAGIC`]).
+/// `record` as a log holds it at `at`: encoded at cell-directory version `format`, MACed at `at`
+/// by `encryption` (TASK-411.5), and framed, salted with `salt` ([`LOG_MAGIC`]).
+pub(crate) fn framed_as(
+    record: &LogRecord,
+    at: u64,
+    salt: u64,
+    encryption: &RawEncryption,
+    format: u32,
+) -> Vec<u8> {
+    let mut payload = versioned_as(record, format);
+    let mac = encryption.mac(at, &payload);
+    payload.extend_from_slice(&mac);
+    frame_salted(&payload, salt)
+}
+
+/// `record` framed at [`FORMAT`]'s current version (tests only).
+#[cfg(test)]
 pub(crate) fn framed(
     record: &LogRecord,
     at: u64,
     salt: u64,
     encryption: &RawEncryption,
 ) -> Vec<u8> {
-    let mut payload = versioned(record);
-    let mac = encryption.mac(at, &payload);
-    payload.extend_from_slice(&mac);
-    frame_salted(&payload, salt)
+    framed_as(record, at, salt, encryption, FORMAT.current)
 }
 
 /// A cell's WAL as its directory holds it, recovered ([`recover`]): its start; its segments,

@@ -24,6 +24,7 @@
 use crate::error::{Errno, Error};
 use crate::faults::failpoint;
 use anyhow::Context as _;
+use bucket_cell::Bucket as _;
 use bucket_cell::cache::Cache;
 use bucket_cell::cell;
 use bucket_cell::layout::{CellId, Child};
@@ -531,6 +532,16 @@ pub async fn create_unmade_on(
         }
         let url = bucket.map_or_else(|| bucket_for(path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_on(host, &url)?;
+        if kind == cell::Kind::Disk {
+            let storage = bucket.ratchet().storage();
+            if storage < bucket_cell::layout::STORAGE_DISK_KIND {
+                return Err(Failure::Bucket(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: bucket_cell::layout::STORAGE_DISK_KIND,
+                    gated: storage,
+                }));
+            }
+        }
         let (cell, initial_head) = match of {
             CellOf::New(tenant) => {
                 let cell = new_cell(&bucket, tenant).await?;
@@ -1053,6 +1064,16 @@ pub async fn create_ephemeral_unmade_on(
 ) -> Result<(Arc<LocalCell<HostDir>>, Arc<RoutedBucket>, bucket_cell::keys::RingHold), Failure> {
     let url = bucket_for(path)?;
     let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
+    if kind == cell::Kind::Disk {
+        let storage = bucket.ratchet().storage();
+        if storage < bucket_cell::layout::STORAGE_DISK_KIND {
+            return Err(Failure::Bucket(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_DISK_KIND,
+                gated: storage,
+            }));
+        }
+    }
     let cell = new_cell(&bucket, tenant).await?;
     let runtime = crate::bucket::runtime_on(host)?;
     let (checkpoint, ring, ring_hold) =
@@ -1632,10 +1653,10 @@ mod tests {
             .await
             .unwrap();
 
-        // A host whose home ratchet is storage 2 (e.g. a ratcheted daemon or fresh CLI Host)
-        // opens the storage-1 bucket via `host_cell::bucket_on`.
+        // A host whose home ratchet is `CURRENT_STORAGE` (e.g. a ratcheted daemon or fresh CLI
+        // Host) opens the storage-1 bucket via `host_cell::bucket_on`.
         let host = crate::Host::new();
-        assert_eq!(host.bucket_host().ratchet().storage(), 2);
+        assert_eq!(host.bucket_host().ratchet().storage(), formats::gates::CURRENT_STORAGE);
         let opened = bucket_on(&host, &url).unwrap();
 
         let cell = CellId { tenant: 7, id: 42 };
@@ -1719,5 +1740,163 @@ mod tests {
             gets_before,
             "dangling symlink AlreadyExists check must not consult the bucket"
         );
+    }
+
+    /// Storage v2 -> v3 upgrade boundary and crash recovery (doc-28):
+    /// - While gated at `storage = 2`, creating `Kind::Disk` fails hard with `FormatGated`
+    ///   (`ENOTSUP`), while `Kind::Fxfs` writes `cell directory 19` and `bucket layout` v36.
+    /// - After ratcheting to `storage = 3`, a `Kind::Fxfs` cell with unclosed local WAL from
+    ///   storage v2 recovers cleanly, and creating `Kind::Disk` writes `cell directory 20`
+    ///   (`kind disk`) and `bucket layout` v37.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn storage_v2_to_v3_upgrade_and_crash_recovery() {
+        use bucket_cell::Bucket as _;
+        use bucket_cell::layout::{self, FORMAT_STORAGE_V2, STORAGE_DISK_KIND};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bucket_dir = dir.path().join("bucket");
+        host_fs::may_block(|| host_fs::create_dir(&bucket_dir).unwrap());
+        let url = format!("file://{}/", bucket_dir.display());
+
+        let seed = bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap();
+        let v2_gates = formats::Gates { storage: 2, fxfs: formats::gates::CURRENT_FXFS };
+        seed.put(layout::FORMATS, v2_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
+            .await
+            .unwrap();
+
+        let host = crate::Host::new();
+        host.bucket_host().ratchet().load(v2_gates).unwrap();
+        crate::bucket::set_kms_on(&host, Arc::new(extent_keys::testing::KnownKms)).unwrap();
+        let keeping = keeping_on(&host).unwrap();
+
+        // 1. At storage=2, `Kind::Disk` is refused with FormatGated (ENOTSUP) and leaves no dir.
+        let disk_blocked = dir.path().join("disk-blocked");
+        let err = create_unmade_on(
+            &host,
+            &disk_blocked,
+            MIB,
+            new(),
+            cell::Kind::Disk,
+            Some(&url),
+            keeping.clone(),
+        )
+        .await
+        .err()
+        .expect("storage=2 must refuse Kind::Disk");
+        assert!(
+            matches!(
+                err,
+                Failure::Bucket(bucket_cell::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_DISK_KIND,
+                    gated: 2,
+                })
+            ),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(crate::Error::from(err).errno(), Some(Errno::ENOTSUP));
+
+        // 2. At storage=2, `Kind::Fxfs` writes cell directory v19 and bucket layout v36.
+        let fxfs_path = dir.path().join("fxfs-v2");
+        let fxfs = create_unmade_on(
+            &host,
+            &fxfs_path,
+            MIB,
+            new(),
+            cell::Kind::Fxfs,
+            Some(&url),
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        upload::blocking(|| fxfs.made()).unwrap();
+        let fxfs_cell = fxfs.local.description().cell;
+        let store_v2 =
+            host_fs::may_block(|| host_fs::read_to_string(fxfs_path.join("store")).unwrap());
+        assert!(
+            store_v2.starts_with("cladefs cell directory 19\n"),
+            "storage=2 must write v19 store: {store_v2}"
+        );
+        let ext = storage_device::ExtentId::new(fxfs_cell.id, 1);
+        fxfs.local.write(ext, 0, &[0x5a; 4096]).await.unwrap();
+        fxfs.local.commit(None).await.unwrap();
+        let head_v2 = seed.get(&layout::head(fxfs_cell)).await.unwrap();
+        assert_eq!(
+            u32::from_le_bytes(head_v2.bytes[..4].try_into().unwrap()),
+            FORMAT_STORAGE_V2,
+            "storage=2 must write v36 bucket Head"
+        );
+        // Simulate crash without flushing/uploading the latest ordered WAL commit cleanly.
+        let fxfs_uploader = fxfs.uploader;
+        let fxfs_local = fxfs.local;
+        drop(fxfs_uploader);
+        host_fs::may_block(|| drop(fxfs_local));
+
+        // 3. Ratchet bucket + host to storage=3.
+        let v3_gates =
+            formats::Gates { storage: STORAGE_DISK_KIND, fxfs: formats::gates::CURRENT_FXFS };
+        seed.put(
+            layout::FORMATS,
+            v3_gates.encode().into(),
+            bucket_cell::bucket::PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
+        host.bucket_host().ratchet().advance(v3_gates).unwrap();
+
+        // 4. Recover the v19/v36 `Kind::Fxfs` cell after upgrade and verify its data survived.
+        let recovered = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
+            .for_host()
+            .open(&fxfs_path)
+            .await
+            .unwrap();
+        assert_eq!(recovered.kind(), Some(cell::Kind::Fxfs));
+        let mut buf = vec![0u8; 4096];
+        recovered
+            .read(ext, 0, &mut [crate::VolatileSliceMut::from(buf.as_mut_slice())])
+            .await
+            .unwrap();
+        assert_eq!(buf, vec![0x5a; 4096]);
+        recovered.close().await;
+
+        // 5. Creating `Kind::Disk` now succeeds, writes cell directory v20 + bucket Head v37,
+        //    and reopens as `Kind::Disk`.
+        let disk_path = dir.path().join("disk-v3");
+        let disk = create_unmade_on(
+            &host,
+            &disk_path,
+            MIB,
+            new(),
+            cell::Kind::Disk,
+            Some(&url),
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        upload::blocking(|| disk.made()).unwrap();
+        let disk_cell = disk.local.description().cell;
+        let store_v3 =
+            host_fs::may_block(|| host_fs::read_to_string(disk_path.join("store")).unwrap());
+        assert!(
+            store_v3.starts_with("cladefs cell directory 20\n"),
+            "storage=3 must write v20 store: {store_v3}"
+        );
+        assert!(store_v3.contains("\nkind disk\n"), "v20 store must record kind disk: {store_v3}");
+        let head_v3 = seed.get(&layout::head(disk_cell)).await.unwrap();
+        assert_eq!(
+            u32::from_le_bytes(head_v3.bytes[..4].try_into().unwrap()),
+            layout::FORMAT.current,
+            "storage=3 must write v37 bucket Head"
+        );
+        assert_eq!(
+            layout::Head::decode(disk_cell, &head_v3.bytes).unwrap().kind,
+            Some(cell::Kind::Disk)
+        );
+        disk.close().await;
+
+        let reopened_disk = open_on(&host, &disk_path, keeping).await.unwrap();
+        assert_eq!(reopened_disk.local.kind(), Some(cell::Kind::Disk));
+        reopened_disk.close().await;
+        tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
     }
 }

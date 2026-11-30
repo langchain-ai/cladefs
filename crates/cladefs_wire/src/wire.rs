@@ -623,7 +623,8 @@ const _: () = {
 /// Version 32: added [`DISK_DIRTY`]/[`DISK_DIRTY_ACK`] for snapshotting dirty DAX-window disk
 /// pages from a VM process's second stage (macOS HVF `F_DAX` + `F_DISK`), and allowed
 /// [`GUEST_STREAM_DISK`] without a pmem window name.
-pub const VERSION: u64 = 32;
+/// Version 33: added [`OPEN_DISK`] for opening/creating `Kind::Disk` block-device cells.
+pub const VERSION: u64 = 33;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -822,11 +823,14 @@ pub const OPEN_SQLITE: u32 = 1 << 3;
 /// memory cell in place.
 pub const OPEN_MEMORY: u32 = 1 << 4;
 /// cladefs: host-local ephemeral cell open (doc-25): with [`OPEN_CREATE`] (and optionally
-/// [`OPEN_SQLITE`] or [`OPEN_MEMORY`]), creates a standalone ephemeral cell with zero bucket
-/// uploads; alone, reopens an existing ephemeral cell in place at `cell_version` (`committed`) for
-/// local VM restore (`EEXIST` on mismatch); with [`OPEN_MEMORY`], reopens an existing ephemeral
-/// memory cell in place.
+/// [`OPEN_SQLITE`], [`OPEN_MEMORY`], or [`OPEN_DISK`]), creates a standalone ephemeral cell with
+/// zero bucket uploads; alone, reopens an existing ephemeral cell in place at `cell_version`
+/// (`committed`) for local VM restore (`EEXIST` on mismatch); with [`OPEN_MEMORY`], reopens an
+/// existing ephemeral memory cell in place.
 pub const OPEN_EPHEMERAL: u32 = 1 << 5;
+/// cladefs: with [`OPEN_CREATE`], the cell made is a block-device disk cell (`Kind::Disk`,
+/// `VIRTIO_EXTENT_F_DISK` / `/dev/vextN`), not an Fxfs one.
+pub const OPEN_DISK: u32 = 1 << 6;
 /// cladefs: [`OpenedBody::flags`] bit indicating the opened cell is host-local ephemeral.
 pub const OPENED_EPHEMERAL: u32 = 1 << 0;
 /// cladefs: [`ForkedBody::flags`] bit indicating a host-local quiesced ephemeral snapshot

@@ -775,6 +775,23 @@ pub fn create_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::Ce
     Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
 }
 
+/// Creates a new block-device disk cell (`CellKind::Disk`, `VIRTIO_EXTENT_F_DISK`) of `capacity`
+/// bytes on the daemon at `cladefsd` (default tenant 0) and returns its assigned
+/// [`cladefs::CellId`].
+pub fn create_disk_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
+    let response = control(cladefsd)?.call(async |client| {
+        client
+            .create_cell(CreateCellRequest {
+                capacity,
+                kind: CellKind::Disk.into(),
+                ..Default::default()
+            })
+            .await
+    })?;
+    Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
+}
+
 /// Creates a new Fxfs cell of `capacity` bytes on the shared `CLADEFSD` daemon, saves its cell ID
 /// under `dir/<name>.cell`, and returns `(cell_id, canonical_on_disk_path)`.
 pub fn create_shared_cell(

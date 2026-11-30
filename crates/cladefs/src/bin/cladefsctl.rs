@@ -8,8 +8,8 @@
 //!
 //! ```sh
 //! # Through the daemon (`CLADEFSD_GRPC`, or `--config PATH` naming it): cells by TENANT/CELL.
-//! cladefsctl create [--tenant TENANT] CAPACITY
-//! cladefsctl take CAPACITY TENANT/CELL [TOKEN]
+//! cladefsctl create [--tenant TENANT] [--kind fxfs|sqlite|memory|disk] CAPACITY
+//! cladefsctl take [--kind fxfs|sqlite|memory|disk] CAPACITY TENANT/CELL [TOKEN]
 //! cladefsctl place TENANT/CELL TOKEN
 //! cladefsctl sync TENANT/CELL
 //! cladefsctl import [--fs fxfs|ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF]
@@ -491,8 +491,8 @@ mod cli {
     fn usage() -> anyhow::Error {
         anyhow::anyhow!(
             "usage (daemon via --config PATH / CLADEFSD_GRPC): \
-         cladefsctl create [--tenant TENANT] CAPACITY | \
-         cladefsctl take CAPACITY TENANT/CELL [TOKEN] | \
+         cladefsctl create [--tenant TENANT] [--kind fxfs|sqlite|memory|disk] CAPACITY | \
+         cladefsctl take [--kind fxfs|sqlite|memory|disk] CAPACITY TENANT/CELL [TOKEN] | \
          cladefsctl place TENANT/CELL TOKEN | \
          cladefsctl sync TENANT/CELL | \
          cladefsctl import [--fs fxfs|ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
@@ -575,11 +575,13 @@ mod cli {
         Create {
             tenant: u64,
             capacity: u64,
+            kind: cladefs::cladefsd::control::proto::CellKind,
         },
         Take {
             capacity: u64,
             cell: cladefs::CellId,
             token: Option<u64>,
+            kind: cladefs::cladefsd::control::proto::CellKind,
         },
         Place {
             target: cladefs::CellId,
@@ -991,20 +993,59 @@ mod cli {
                 |id: &str, what| id.parse().with_context(|| format!("{what} must be a number"));
             let tenant = |tenant: &str| self::id("TENANT", tenant);
             let target = parse_cell;
+            let cell_kind = |name: &str| {
+                use cladefs::cladefsd::control::proto::CellKind;
+                match name {
+                    "fxfs" => Ok(CellKind::Fxfs),
+                    "sqlite" => Ok(CellKind::Sqlite),
+                    "memory" => Ok(CellKind::Memory),
+                    "disk" => Ok(CellKind::Disk),
+                    other => anyhow::bail!(
+                        "unknown --kind {other:?} (expected fxfs, sqlite, memory, or disk)"
+                    ),
+                }
+            };
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
             Ok(match words[..] {
-                ["take", size, cell, ref rest @ ..] if rest.len() <= 1 => Self::Take {
-                    capacity: capacity(size)?,
-                    cell: parse_cell(cell)?,
-                    token: rest.first().map(|rest| token(rest)).transpose()?,
-                },
-                ["create", "--tenant", t, size] => {
-                    Self::Create { tenant: tenant(t)?, capacity: capacity(size)? }
+                ["take", ref rest @ ..] => {
+                    let mut kind = cladefs::cladefsd::control::proto::CellKind::Fxfs;
+                    let mut r = rest;
+                    while let ["--kind", k, tail @ ..] = r {
+                        kind = cell_kind(k)?;
+                        r = tail;
+                    }
+                    match r {
+                        [size, cell, tail @ ..] if tail.len() <= 1 => Self::Take {
+                            capacity: capacity(size)?,
+                            cell: parse_cell(cell)?,
+                            token: tail.first().map(|rest| token(rest)).transpose()?,
+                            kind,
+                        },
+                        _ => return Err(usage()),
+                    }
                 }
-                ["create", size] => Self::Create {
-                    tenant: bucket_cell::layout::DEFAULT_TENANT,
-                    capacity: capacity(size)?,
-                },
+                ["create", ref rest @ ..] => {
+                    let mut t = bucket_cell::layout::DEFAULT_TENANT;
+                    let mut kind = cladefs::cladefsd::control::proto::CellKind::Fxfs;
+                    let mut r = rest;
+                    loop {
+                        match r {
+                            ["--tenant", v, tail @ ..] => {
+                                t = tenant(v)?;
+                                r = tail;
+                            }
+                            ["--kind", k, tail @ ..] => {
+                                kind = cell_kind(k)?;
+                                r = tail;
+                            }
+                            _ => break,
+                        }
+                    }
+                    match r {
+                        [size] => Self::Create { tenant: t, capacity: capacity(size)?, kind },
+                        _ => return Err(usage()),
+                    }
+                }
                 ["place", cell, given] => {
                     Self::Place { target: target(cell)?, token: token(given)? }
                 }
@@ -1282,23 +1323,23 @@ mod cli {
                 };
             }
             match self {
-                Self::Create { tenant, capacity, .. } => {
+                Self::Create { tenant, capacity, kind } => {
                     let request = CreateCellRequest {
                         capacity,
                         tenant,
-                        kind: CellKind::Fxfs.into(),
+                        kind: kind.into(),
                         ..Default::default()
                     };
                     let made = call!("making a cell", create_cell, request);
                     println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
                 }
-                Self::Take { capacity, cell, token, .. } => {
+                Self::Take { capacity, cell, token, kind } => {
                     let request = CreateCellRequest {
                         capacity,
                         tenant: cell.tenant,
                         cell: cell.id,
                         token,
-                        kind: CellKind::Fxfs.into(),
+                        kind: kind.into(),
                         ..Default::default()
                     };
                     call!(format!("taking cell {cell}"), create_cell, request);

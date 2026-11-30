@@ -275,6 +275,8 @@ const (
 	CellKind_CELL_KIND_SQLITE CellKind = 1
 	// A VM's memory: a block_device whose contents are its image (TASK-456).
 	CellKind_CELL_KIND_MEMORY CellKind = 2
+	// A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. ext4 or XFS; storage v3+).
+	CellKind_CELL_KIND_DISK CellKind = 3
 )
 
 // Enum value maps for CellKind.
@@ -283,11 +285,13 @@ var (
 		0: "CELL_KIND_FXFS",
 		1: "CELL_KIND_SQLITE",
 		2: "CELL_KIND_MEMORY",
+		3: "CELL_KIND_DISK",
 	}
 	CellKind_value = map[string]int32{
 		"CELL_KIND_FXFS":   0,
 		"CELL_KIND_SQLITE": 1,
 		"CELL_KIND_MEMORY": 2,
+		"CELL_KIND_DISK":   3,
 	}
 )
 
@@ -6959,11 +6963,12 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"FsyncLevel\x12\x17\n" +
 	"\x13FSYNC_LEVEL_ORDERED\x10\x00\x12\x19\n" +
 	"\x11FSYNC_LEVEL_LOCAL\x10\x01\x1a\x02\b\x01\x12\x18\n" +
-	"\x14FSYNC_LEVEL_FAST_WAL\x10\x03\"\x04\b\x02\x10\x02*\x16FSYNC_LEVEL_REPLICATED*J\n" +
+	"\x14FSYNC_LEVEL_FAST_WAL\x10\x03\"\x04\b\x02\x10\x02*\x16FSYNC_LEVEL_REPLICATED*^\n" +
 	"\bCellKind\x12\x12\n" +
 	"\x0eCELL_KIND_FXFS\x10\x00\x12\x14\n" +
 	"\x10CELL_KIND_SQLITE\x10\x01\x12\x14\n" +
-	"\x10CELL_KIND_MEMORY\x10\x02*\x80\x01\n" +
+	"\x10CELL_KIND_MEMORY\x10\x02\x12\x12\n" +
+	"\x0eCELL_KIND_DISK\x10\x03*\x80\x01\n" +
 	"\x10ImportFilesystem\x12\x1a\n" +
 	"\x16IMPORT_FILESYSTEM_FXFS\x10\x00\x12\x1a\n" +
 	"\x16IMPORT_FILESYSTEM_EXT4\x10\x01\x12\x19\n" +

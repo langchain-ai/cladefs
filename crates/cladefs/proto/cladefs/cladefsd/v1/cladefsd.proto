@@ -600,6 +600,8 @@ enum CellKind {
   CELL_KIND_SQLITE = 1;
   // A VM's memory: a block_device whose contents are its image (TASK-456).
   CELL_KIND_MEMORY = 2;
+  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. ext4 or XFS; storage v3+).
+  CELL_KIND_DISK = 3;
 }
 
 // The cell made.

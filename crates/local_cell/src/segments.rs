@@ -22,7 +22,7 @@ use crate::layout::{
 };
 use crate::raw::{RawEncryption, RawFile};
 use crate::timings::{self, Timing, durable, framing as framing_phase};
-use crate::wal::{LogHeader, log_header, new_salt};
+use crate::wal::{LogHeader, log_header_as, new_salt};
 use anyhow::{Context as _, Error, anyhow, bail, ensure};
 use bucket_cell::keys::Ring;
 use extent_frame::segment::{Chain, Contents, Continued, Footer, NewVersion, epoch_of};
@@ -2304,14 +2304,15 @@ pub(crate) fn fold(cell: u64, commits: &[Contents]) -> Contents {
 }
 
 /// cladefs: writes the header of `segment`'s log, its records salted `salt`, to `log`, and syncs it
-/// (`wal::log_header`), MACed by `encryption`.
+/// (`wal::log_header_as`), MACed by `encryption`, tagged with cell-directory version `format`.
 fn write_header<F: File>(
     log: &F,
     salt: u64,
     segment: SegmentId,
     encryption: &RawEncryption,
+    format: u32,
 ) -> io::Result<()> {
-    let header = log_header(salt, segment, encryption);
+    let header = log_header_as(salt, segment, encryption, format);
     log.write_at(&header, 0)?;
     crate::written::wrote(crate::written::Kind::Log, header.len());
     log.sync()
@@ -2329,8 +2330,9 @@ pub(crate) fn create_log_file<D: Dir>(
     spare: Option<SegmentId>,
 ) -> Result<Arc<D::File>, Error> {
     let path = log_path(segment);
+    let format = crate::layout::format_for_dir(dir);
     let headed = |log: D::File| -> io::Result<D::File> {
-        write_header(&log, salt, segment, encryption)?;
+        write_header(&log, salt, segment, encryption, format)?;
         Ok(log)
     };
     let create_fresh = || -> io::Result<D::File> {
@@ -2341,7 +2343,7 @@ pub(crate) fn create_log_file<D: Dir>(
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => dir.open(&path, false)?,
             Err(err) => return Err(err),
         };
-        if let Err(err) = write_header(&log, salt, segment, encryption) {
+        if let Err(err) = write_header(&log, salt, segment, encryption, format) {
             // Remove the unheaded file so a retry starts cleanly; ignore remove failure since the
             // AlreadyExists arm above handles a leftover file.
             let _ = dir.remove(&path);

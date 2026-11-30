@@ -513,14 +513,21 @@ daemon_file=$(grep -om1 '[a-z]*d-stats\.txt' "$root/scripts/guest_results.py" ||
 daemon_file=${daemon_file:-cladefsd-stats.txt}
 daemon_file=${daemon_file%-stats.txt}
 bucket_dir=
+bucket_data=
 if [[ -z ${CLADEFSD_BUCKET:-} && $os == Darwin ]]; then
     # On a Mac, which has no /dev/shm nor flock(1), on the run's volume, removed as the run exits.
     bucket_dir=$(mktemp -d "$results_in/cladefs-e2e-bucket.XXXXXX")
+    bucket_data=$bucket_dir
 elif [[ -z ${CLADEFSD_BUCKET:-} ]]; then
     # In memory, owned: the next run removes it if this one is killed outright (e2e-bucket.sh).
     source "$(dirname "${BASH_SOURCE[0]}")/lib/e2e-bucket.sh"
     e2e_bucket /dev/shm
     bucket_dir=$e2e_bucket_dir
+    # Keep the bucket root in a clean subdirectory separate from $bucket_dir/.owner so
+    # bucket_cell::gates::load_for_host does not mistake the flock sentinel for existing objects
+    # of a pre-ratchet bucket.
+    bucket_data=$bucket_dir/bucket
+    mkdir -p "$bucket_data"
 fi
 cache_dir=
 if [[ -z ${CLADEFSD_PART_CACHE+set} ]]; then
@@ -584,7 +591,7 @@ fi
 # The run's bucket, which the daemon keeps its cells in, named to the cases too: a case whose
 # daemon of its own forks a version the run's daemon made reads it there (bench-fork's cold and
 # predicted forks).
-export CLADEFS_E2E_BUCKET="${CLADEFSD_BUCKET:-file://$bucket_dir}"
+export CLADEFS_E2E_BUCKET="${CLADEFSD_BUCKET:-file://$bucket_data}"
 ${cladefsd_run[@]+"${cladefsd_run[@]}"} \
 env CLADEFSD_BUCKET="$CLADEFS_E2E_BUCKET" \
     CLADEFSD_ROOTS="$disk_dir" \
@@ -644,7 +651,7 @@ done
 # cladefs: the run's own bucket, whole, and its part cache, encrypted and holding no known plaintext,
 # as each case's cells were (TASK-411.15).
 if [[ -n ${CLADEFS_E2E_ENCRYPTED:-} ]] &&
-    ! "$runner" encrypted --bucket "${CLADEFSD_BUCKET:-file://$bucket_dir}" \
+    ! "$runner" encrypted --bucket "${CLADEFSD_BUCKET:-file://$bucket_data}" \
         "$disk_dir" ${cache_dir:+"$cache_dir"} 2> "$results/encrypted.txt"; then
     echo "the run's bucket or part cache isn't encrypted: see $results/encrypted.txt; the first:" >&2
     sed -n 1,3p "$results/encrypted.txt" >&2

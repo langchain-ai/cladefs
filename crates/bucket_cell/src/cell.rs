@@ -23,21 +23,56 @@ pub enum Kind {
     Sqlite,
     /// A VM's memory: a `block_device` whose contents are its image (TASK-456).
     Memory,
+    /// A block-device disk image (`VIRTIO_EXTENT_F_DISK` / `/dev/vextN`, e.g. ext4 or XFS),
+    /// ungated at `storage` v3 (`bucket layout` v37, `cell directory` v20).
+    Disk,
 }
 
 impl Kind {
-    /// Its name, as a cell's description says it: `fxfs`, `sqlite` or `memory`.
+    /// Its name, as a cell's description says it: `fxfs`, `sqlite`, `memory` or `disk`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Fxfs => "fxfs",
             Self::Sqlite => "sqlite",
             Self::Memory => "memory",
+            Self::Disk => "disk",
         }
     }
 
     /// The kind `name` names ([`Kind::name`]).
     pub fn named(name: &str) -> Option<Self> {
-        [Self::Fxfs, Self::Sqlite, Self::Memory].into_iter().find(|kind| kind.name() == name)
+        [Self::Fxfs, Self::Sqlite, Self::Memory, Self::Disk]
+            .into_iter()
+            .find(|kind| kind.name() == name)
+    }
+}
+
+/// Frozen `Kind` enum as serialized in `bucket layout` v31..=v36 heads (before `Kind::Disk` was
+/// added at `storage` v3 / v37, doc-28). Kept with its exact 3-variant definition so frozen
+/// `TypeFingerprint`s stay identical and v31..=v36 decoders reject `Kind::Disk` discriminants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+pub(crate) enum KindV1 {
+    Fxfs,
+    Sqlite,
+    Memory,
+}
+
+impl KindV1 {
+    pub(crate) fn into_current(self) -> Kind {
+        match self {
+            Self::Fxfs => Kind::Fxfs,
+            Self::Sqlite => Kind::Sqlite,
+            Self::Memory => Kind::Memory,
+        }
+    }
+
+    pub(crate) fn try_from_current(kind: Kind) -> Option<Self> {
+        match kind {
+            Kind::Fxfs => Some(Self::Fxfs),
+            Kind::Sqlite => Some(Self::Sqlite),
+            Kind::Memory => Some(Self::Memory),
+            Kind::Disk => None,
+        }
     }
 }
 

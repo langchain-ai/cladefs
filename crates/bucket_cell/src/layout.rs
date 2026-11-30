@@ -130,17 +130,31 @@ pub struct Child {
 /// overloading `token == u64::MAX`, cross-host decommissioning cannot end another host's active
 /// promotion, and the collector reaps stranded prepared heads (forks and standalone cells alike)
 /// once that incarnation is decommissioned; version 31..=35 heads decode with `promoting: None`.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 36);
+/// 37: [`crate::cell::Kind::Disk`] distinguishes `VIRTIO_EXTENT_F_DISK` block-device cells from
+/// Fxfs cells; version 31..=36 heads decode through frozen `KindV1` (rejecting `Kind::Disk`).
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 31, 37);
 
 /// Bucket `storage` ratchet version that ungates `bucket layout` v36 ([`Head::promoting`]).
 pub const STORAGE_PROMOTING_HEAD: u32 = 2;
 
+/// Bucket `storage` ratchet version that ungates `bucket layout` v37 ([`crate::cell::Kind::Disk`]).
+pub const STORAGE_DISK_KIND: u32 = 3;
+
 /// Bucket layout format written when a bucket's `storage` ratchet is still at version 1 (doc-28).
 pub const FORMAT_STORAGE_V1: u32 = 35;
 
+/// Bucket layout format written when a bucket's `storage` ratchet is still at version 2 (doc-28).
+pub const FORMAT_STORAGE_V2: u32 = 36;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
 pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_PROMOTING_HEAD { FORMAT.current } else { FORMAT_STORAGE_V1 }
+    if storage >= STORAGE_DISK_KIND {
+        FORMAT.current
+    } else if storage >= STORAGE_PROMOTING_HEAD {
+        FORMAT_STORAGE_V2
+    } else {
+        FORMAT_STORAGE_V1
+    }
 }
 
 /// cladefs: the prefix of every tenant's cells' objects: all the bucket's cells (TASK-364).
@@ -1065,7 +1079,7 @@ pub(crate) mod v31 {
         pub(crate) format: u32,
         pub(crate) owner: u64,
         pub(crate) made: crate::record::Made,
-        pub(crate) kind: Option<crate::cell::Kind>,
+        pub(crate) kind: Option<crate::cell::KindV1>,
         pub(crate) keks: Vec<crate::keys::Kek>,
         pub(crate) shredded: bool,
         pub(crate) deks: Vec<crate::keys::Dek>,
@@ -1104,7 +1118,7 @@ pub(crate) mod v31 {
                 format: self.format,
                 owner: self.owner,
                 made: self.made,
-                kind: self.kind,
+                kind: self.kind.map(crate::cell::KindV1::into_current),
                 keks: self.keks,
                 shredded: self.shredded,
                 deks: self.deks,
@@ -1157,7 +1171,7 @@ pub(crate) mod v32 {
         pub(crate) format: u32,
         pub(crate) owner: u64,
         pub(crate) made: crate::record::Made,
-        pub(crate) kind: Option<crate::cell::Kind>,
+        pub(crate) kind: Option<crate::cell::KindV1>,
         pub(crate) keks: Vec<crate::keys::Kek>,
         pub(crate) shredded: bool,
         pub(crate) deks: Vec<crate::keys::Dek>,
@@ -1189,7 +1203,7 @@ pub(crate) mod v32 {
                 format: self.format,
                 owner: self.owner,
                 made: self.made,
-                kind: self.kind,
+                kind: self.kind.map(crate::cell::KindV1::into_current),
                 keks: self.keks,
                 shredded: self.shredded,
                 deks: self.deks,
@@ -1222,7 +1236,7 @@ pub(crate) mod v35 {
         pub(crate) format: u32,
         pub(crate) owner: u64,
         pub(crate) made: crate::record::Made,
-        pub(crate) kind: Option<crate::cell::Kind>,
+        pub(crate) kind: Option<crate::cell::KindV1>,
         pub(crate) keks: Vec<crate::keys::Kek>,
         pub(crate) shredded: bool,
         pub(crate) deks: Vec<crate::keys::Dek>,
@@ -1245,7 +1259,7 @@ pub(crate) mod v35 {
                 format: self.format,
                 owner: self.owner,
                 made: self.made,
-                kind: self.kind,
+                kind: self.kind.map(crate::cell::KindV1::into_current),
                 keks: self.keks,
                 shredded: self.shredded,
                 deks: self.deks,
@@ -1264,12 +1278,16 @@ pub(crate) mod v35 {
             }
         }
 
-        pub(crate) fn from_current(head: &super::Head) -> Self {
-            Self {
+        pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
+            let kind = match head.kind {
+                Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
+                None => None,
+            };
+            Some(Self {
                 format: super::FORMAT_STORAGE_V1,
                 owner: head.owner,
                 made: head.made,
-                kind: head.kind,
+                kind,
                 keks: head.keks.clone(),
                 shredded: head.shredded,
                 deks: head.deks.clone(),
@@ -1284,7 +1302,92 @@ pub(crate) mod v35 {
                 versions: head.versions.clone(),
                 replication: head.replication.clone(),
                 fast_wal: head.fast_wal.clone(),
+            })
+        }
+    }
+}
+
+/// Frozen format 36 head type, kept for reading existing v36 heads and encoding heads on buckets
+/// whose `storage` ratchet is still at version 2 (doc-28, before `Kind::Disk` at storage v3).
+pub(crate) mod v36 {
+    use super::{FastWal, Replication, Version};
+    use fprint::TypeFingerprint;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+    pub(crate) struct Head {
+        pub(crate) format: u32,
+        pub(crate) owner: u64,
+        pub(crate) made: crate::record::Made,
+        pub(crate) kind: Option<crate::cell::KindV1>,
+        pub(crate) keks: Vec<crate::keys::Kek>,
+        pub(crate) shredded: bool,
+        pub(crate) deks: Vec<crate::keys::Dek>,
+        pub(crate) inherited: Vec<crate::keys::InheritedDek>,
+        pub(crate) epoch: u64,
+        pub(crate) holder: u64,
+        pub(crate) token: u64,
+        pub(crate) end: u64,
+        pub(crate) swaps: u64,
+        pub(crate) runs: Vec<(u64, u64)>,
+        pub(crate) checkpoint: Option<(u64, u64)>,
+        pub(crate) versions: Vec<Version>,
+        pub(crate) replication: Option<Replication>,
+        pub(crate) fast_wal: Option<FastWal>,
+        pub(crate) promoting: Option<u64>,
+    }
+
+    impl Head {
+        pub(crate) fn into_current(self) -> super::Head {
+            super::Head {
+                format: self.format,
+                owner: self.owner,
+                made: self.made,
+                kind: self.kind.map(crate::cell::KindV1::into_current),
+                keks: self.keks,
+                shredded: self.shredded,
+                deks: self.deks,
+                inherited: self.inherited,
+                epoch: self.epoch,
+                holder: self.holder,
+                token: self.token,
+                end: self.end,
+                swaps: self.swaps,
+                runs: self.runs,
+                checkpoint: self.checkpoint,
+                versions: self.versions,
+                replication: self.replication,
+                fast_wal: self.fast_wal,
+                promoting: self.promoting,
             }
+        }
+
+        pub(crate) fn try_from_current(head: &super::Head) -> Option<Self> {
+            let kind = match head.kind {
+                Some(kind) => Some(crate::cell::KindV1::try_from_current(kind)?),
+                None => None,
+            };
+            Some(Self {
+                format: super::FORMAT_STORAGE_V2,
+                owner: head.owner,
+                made: head.made,
+                kind,
+                keks: head.keks.clone(),
+                shredded: head.shredded,
+                deks: head.deks.clone(),
+                inherited: head.inherited.clone(),
+                epoch: head.epoch,
+                holder: head.holder,
+                token: head.token,
+                end: head.end,
+                swaps: head.swaps,
+                runs: head.runs.clone(),
+                checkpoint: head.checkpoint,
+                versions: head.versions.clone(),
+                replication: head.replication.clone(),
+                fast_wal: head.fast_wal.clone(),
+                promoting: head.promoting,
+            })
         }
     }
 }
@@ -1381,7 +1484,8 @@ impl Head {
             31 => decode::<v31::Head>(bytes)?.into_current(cell),
             32..=34 => decode::<v32::Head>(bytes)?.into_current(),
             35 => decode::<v35::Head>(bytes)?.into_current(),
-            36.. => decode(bytes)?,
+            36 => decode::<v36::Head>(bytes)?.into_current(),
+            37.. => decode(bytes)?,
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
         };
         // Runs name every segment: the first from 0, each after the one before, within 0..end.
@@ -1428,12 +1532,28 @@ impl Head {
     }
 
     /// Encodes `self` for a bucket whose `storage` ratchet is at `storage` (doc-28, board 15005):
-    /// writes v36 when `storage >= STORAGE_PROMOTING_HEAD`, or v35 when `storage < 2` (failing hard
-    /// with [`crate::Error::FormatGated`] if `promoting` is set).
+    /// writes v37 when `storage >= STORAGE_DISK_KIND`, v36 when `storage >= STORAGE_PROMOTING_HEAD`
+    /// (refusing `Kind::Disk` with [`crate::Error::FormatGated`]), or v35 when `storage < 2`
+    /// (refusing `Kind::Disk` or `promoting`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_PROMOTING_HEAD {
+        if storage >= STORAGE_DISK_KIND {
             let head = Self { format: FORMAT.current, ..self.clone() };
             return Ok((FORMAT.current, encode(&head)));
+        }
+        if self.kind == Some(crate::cell::Kind::Disk) {
+            return Err(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_DISK_KIND,
+                gated: storage,
+            });
+        }
+        if storage >= STORAGE_PROMOTING_HEAD {
+            let head = v36::Head::try_from_current(self).ok_or(crate::Error::FormatGated {
+                family: "storage",
+                needed: STORAGE_DISK_KIND,
+                gated: storage,
+            })?;
+            return Ok((FORMAT_STORAGE_V2, encode(&head)));
         }
         if self.promoting.is_some() {
             return Err(crate::Error::FormatGated {
@@ -1442,7 +1562,11 @@ impl Head {
                 gated: storage,
             });
         }
-        let head = v35::Head::from_current(self);
+        let head = v35::Head::try_from_current(self).ok_or(crate::Error::FormatGated {
+            family: "storage",
+            needed: STORAGE_DISK_KIND,
+            gated: storage,
+        })?;
         Ok((FORMAT_STORAGE_V1, encode(&head)))
     }
 

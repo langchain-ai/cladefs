@@ -54,7 +54,7 @@ fn pattern(len: usize, seed: u8) -> Vec<u8> {
 mod host {
     use super::*;
     use crate::common::{
-        cladefs_guest_should_run, control, create_cell, memory_socket, serve_forked_memory,
+        cladefs_guest_should_run, control, create_disk_cell, memory_socket, serve_forked_memory,
         serve_forked_memory_with_diffs, setup_rootfs, spawn_host_daemon,
     };
     use crate::vm::{Firecracker, Vm};
@@ -99,7 +99,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let dir = &test_setup.tmp_dir;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
-            let cell = create_cell(&cladefsd, INITIAL)?;
+            let cell = create_disk_cell(&cladefsd, INITIAL)?;
 
             // 1. Boot, format XFS + DAX, grow online 320 -> 768 MiB, write dirty data, snapshot.
             let uds_boot = uds("daxdisk-snap", "boot");
@@ -430,6 +430,7 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
                     capacity: INITIAL,
                     tenant: disk_src.0,
                     cell: disk_src.1,
+                    kind: cladefs::cladefsd::control::proto::CellKind::Disk.into(),
                     ..Default::default()
                 })
                 .await

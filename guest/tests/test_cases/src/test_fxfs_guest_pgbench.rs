@@ -634,7 +634,12 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let daemon_memory = daemon_memory()?;
             let mut daemon =
                 crate::common::spawn_daemon(test_setup, &socket, "cladefsd", &env, daemon_memory)?;
-            let base = crate::common::create_cell(&socket, CAPACITY)?;
+            let base = match self.storage {
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
+                    crate::common::create_disk_cell(&socket, CAPACITY)?
+                }
+                _ => crate::common::create_cell(&socket, CAPACITY)?,
+            };
             let forked = self.database != Database::Made;
             // cladefs: the base's VM, making the database, as much memory as a VM loading it needs.
             let memory = if forked { load_memory()? } else { 512 };

@@ -1196,6 +1196,16 @@ impl Vm {
         if !region.mapped.is_empty() || !region.pending.is_empty() {
             return Ok(Err(Errno::EBUSY));
         }
+        if let Some(kind) = cell.kind()
+            && kind != bucket_cell::cell::Kind::Disk
+        {
+            log::warn!(
+                "cladefsd: refusing F_DISK attach on {device} for cell {} of kind {}",
+                cell.cell(),
+                kind.name()
+            );
+            return Ok(Err(Errno::EINVAL));
+        }
         let window_len = region.described.size as u64;
         let ps = page_size();
         let cell_cap = match cell.info() {

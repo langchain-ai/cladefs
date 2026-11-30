@@ -396,7 +396,8 @@ pub fn place<D: Dir>(dir: &D, token: u64, force: bool) -> Result<(), Error> {
     }
     described.token = Some(token);
     described.forced = force.then_some(token);
-    dir.replace(DESCRIPTION, described.text().as_bytes())?;
+    let text = described.text_for_storage(crate::layout::storage_for_dir(dir))?;
+    dir.replace(DESCRIPTION, text.as_bytes())?;
     dir.sync_dir("")?;
     Ok(())
 }

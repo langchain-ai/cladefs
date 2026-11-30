@@ -60,9 +60,11 @@ impl formats::golden::Family for Files {
             ephemeral: false,
             ..described()
         };
+        let disk = CellFile { kind: Some(Kind::Disk), ephemeral: false, ..described() };
         vec![
             ("description", described().text().into_bytes()),
             ("description-least", least.text().into_bytes()),
+            ("description-disk", disk.text().into_bytes()),
             ("wal", crate::wal::golden::start()),
             ("log", crate::wal::golden::log()),
             ("local-checkpoint-rest", crate::cell::ephemeral::golden_rest()),
@@ -72,7 +74,7 @@ impl formats::golden::Family for Files {
     }
 
     fn written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
-        if !matches!(version, 18 | 19) {
+        if !matches!(version, 18 | 19 | 20) {
             return Err(format!("no decoder of version {version}"));
         }
         Self::read_written(version, case, bytes)
@@ -93,7 +95,7 @@ impl Files {
     /// `bytes` decoded as `version` wrote `case`, as its `{:#?}`.
     fn read_written(version: u32, case: &str, bytes: &[u8]) -> Result<String, String> {
         let said = match case {
-            "description" | "description-least" => {
+            "description" | "description-least" | "description-disk" => {
                 let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
                 CellFile::parse(text).map(|file| format!("{file:#?}"))
             }
@@ -111,7 +113,7 @@ impl Files {
     /// `bytes` read by this build's current reader for `case`.
     fn read_current(case: &str, bytes: &[u8]) -> Result<(), String> {
         let res = match case {
-            "description" | "description-least" => {
+            "description" | "description-least" | "description-disk" => {
                 let text = std::str::from_utf8(bytes).map_err(|err| err.to_string())?;
                 CellFile::parse(text).map(drop)
             }

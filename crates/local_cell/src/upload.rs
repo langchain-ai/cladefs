@@ -63,7 +63,7 @@ use bucket_cell::mirror::Mirrored;
 use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
-use bucket_cell::{Body, Objects, Recovered, Writer, head, lifecycle};
+use bucket_cell::{Body, Bucket as _, Objects, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
 use fprint::TypeFingerprint;
 use futures::StreamExt as _;
@@ -716,8 +716,11 @@ pub async fn create_standalone_ephemeral(
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
     let ring = keys::ring(bucket, &cell_keys, cell, &head, true).await?;
     let holding = runtime.keys.ring.hold(ring.clone());
-    let checkpoint =
-        crate::LocalCheckpoint::root(capacity, crate::layout::versioned(&ephemeral_keys));
+    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage());
+    let checkpoint = crate::LocalCheckpoint::root(
+        capacity,
+        crate::layout::versioned_as(&ephemeral_keys, dir_format),
+    );
     Ok((checkpoint, ring, holding))
 }
 
@@ -1504,8 +1507,12 @@ impl<D: Dir> Uploader<D> {
             at: at.origin.at,
             epoch: at.origin.epoch,
         };
-        let checkpoint =
-            crate::LocalCheckpoint::fork(parent, &at.state, crate::layout::versioned(&keys));
+        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
+        let checkpoint = crate::LocalCheckpoint::fork(
+            parent,
+            &at.state,
+            crate::layout::versioned_as(&keys, dir_format),
+        );
         Ok((checkpoint, ring))
     }
 

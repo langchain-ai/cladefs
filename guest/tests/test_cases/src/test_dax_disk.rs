@@ -38,7 +38,7 @@ fn byte_at(offset: usize, seed: u8) -> u8 {
 #[host]
 mod host {
     use super::*;
-    use crate::common::{cladefs_guest_should_run, create_cell, setup_rootfs};
+    use crate::common::{cladefs_guest_should_run, create_disk_cell, setup_rootfs};
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::Context;
@@ -93,7 +93,7 @@ RUN apk add --no-cache e2fsprogs util-linux
             let root = setup_rootfs(&test_setup)?;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
-            let cell = create_cell(&cladefsd, CAPACITY)?;
+            let cell = create_disk_cell(&cladefsd, CAPACITY)?;
             boot(&test_setup, &root, "write", cell, &cladefsd)?;
             boot(&test_setup, &root, "read", cell, &cladefsd)
         }
