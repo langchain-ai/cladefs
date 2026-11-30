@@ -633,4 +633,40 @@ mod tests {
             assert_eq!(gap.log.shredded_tenants, vec![5]);
         });
     }
+
+    #[ignore = "board 15307: events::decode accepts latest_seq == u64::MAX so events::publish poisons layout::EVENTS cluster-wide"]
+    #[test]
+    fn publish_must_not_poison_events_when_untrusted_latest_seq_is_u64_max() {
+        let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
+        block_on(async {
+            let now = bucket.now();
+            let crafted = EventLog {
+                latest_seq: u64::MAX,
+                oldest_seq: u64::MAX,
+                events: vec![Event {
+                    seq: u64::MAX,
+                    unix_ms: now,
+                    kind: Some(EventKind::TenantShredded(TenantShredded { tenant: 1 })),
+                }],
+                shredded_tenants: vec![1],
+                decommissioned_hosts: Vec::new(),
+                bucket_peers: Vec::new(),
+            };
+            bucket::create(&bucket, layout::EVENTS, encode(&crafted)).await.unwrap();
+
+            // Either `events::decode` / `events::publish` refuses the exhausted sequence counter,
+            // or publishing must leave `layout::EVENTS` decodable and deliverable to pollers.
+            // Currently `EventLog::apply` saturates `next_seq = u64::MAX`, pushes a duplicate
+            // `seq == u64::MAX` event, commits the corrupt `EventLog`, and permanently bricks
+            // `events::get`, `Poller::poll`, and every subsequent `events::publish` cluster-wide.
+            if publish(&bucket, Publish::TenantShredded(42)).await.is_ok() {
+                let got = get(&bucket).await.expect(
+                    "events::publish wrote an undecodable layout::EVENTS object that permanently \
+                     bricks cluster-wide revocation polling",
+                );
+                let log = got.expect("events object must exist");
+                assert!(log.shredded_tenants.contains(&42));
+            }
+        });
+    }
 }

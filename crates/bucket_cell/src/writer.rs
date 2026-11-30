@@ -1535,4 +1535,76 @@ mod tests {
             );
         });
     }
+
+    #[ignore = "board 15308: Head::decode accepts end == u64::MAX causing Chain::follow and Writer::acknowledge to overflow/wrap segment numbers"]
+    #[test]
+    fn writer_must_not_overflow_on_untrusted_head_end_u64_max() {
+        futures::executor::block_on(async {
+            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let cell = test_cell(77);
+            lifecycle::create(&*bucket, cell, 0).await.unwrap();
+            let initial = Writer::open(bucket.clone(), cell, 1, 0).await.unwrap();
+            let encrypting = initial.keys().encrypting().clone();
+
+            // Write an authenticated checkpoint at segment `u64::MAX - 1` (covering `0..u64::MAX`)
+            // and a head with `end == u64::MAX`, `runs == [(0, 1)]`.
+            let cp_seg = u64::MAX - 1;
+            let state = crate::recovery::State {
+                through: Some(cp_seg),
+                next_sequence: 1,
+                ..crate::recovery::State::new(cell)
+            };
+            let cp_bytes = crate::checkpoint::encode(&state, &encrypting);
+            bucket::create(&*bucket, &layout::checkpoint(cell, cp_seg, 1), cp_bytes).await.unwrap();
+
+            let read = head::read(&*bucket, cell).await.unwrap();
+            let mut crafted = read.head().unwrap().unwrap();
+            crafted.end = u64::MAX;
+            crafted.runs = vec![(0, 1)];
+            crafted.checkpoint = Some((cp_seg, 1));
+            bucket
+                .put(
+                    &layout::head(cell),
+                    layout::encode(&crafted).into(),
+                    bucket::PutMode::Overwrite,
+                )
+                .await
+                .unwrap();
+
+            // `Head::decode` or `Writer::open` must refuse `end == u64::MAX` cleanly rather than
+            // returning a `Writer` whose `Chain::close` / `Writer::add_segment` panics on
+            // `footer.segment + 1` in debug builds (or wraps `next_segment` to 0 in release).
+            let opened = Writer::open(bucket.clone(), cell, 2, 1).await;
+            let writer = match opened {
+                Err(_) => return,
+                Ok(writer) => writer,
+            };
+            let footer = Footer {
+                cell,
+                segment: writer.chain().next_segment(),
+                epoch: writer.epoch(),
+                contents: Contents {
+                    commits: vec![1],
+                    extents: vec![],
+                    own: vec![],
+                    frees: vec![],
+                    root: Some(b"r".to_vec()),
+                    next_sequence: writer.chain().next_sequence(),
+                    capacity: None,
+                    continued: None,
+                    versions: vec![],
+                },
+            };
+            let seg_bytes =
+                Segment { data: Vec::new(), footer: footer.clone() }.encode(&encrypting);
+            let data_len = extent_frame::Frame::of(&seg_bytes).unwrap().data_len;
+            let objects = Objects { footer, segment: seg_bytes.into(), own: vec![], data_len };
+            let res = writer.add_segment(objects);
+            assert!(
+                res.is_err(),
+                "Writer::add_segment must refuse segment u64::MAX instead of wrapping next_segment to 0 (got {res:?}, next_segment={})",
+                writer.chain().next_segment()
+            );
+        });
+    }
 }

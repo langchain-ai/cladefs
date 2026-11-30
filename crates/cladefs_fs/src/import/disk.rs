@@ -2738,4 +2738,80 @@ mod tests {
         );
         res.expect("XFS import of 2,500 empty files should succeed");
     }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[ignore = "board 15306: DiskImporter::materialize_ext4 allows arbitrary host file read via debugfs ea_set -f option injection"]
+    #[test]
+    fn ext4_import_must_not_read_host_files_via_debugfs_ea_set_option_injection() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let secret = b"TOP_SECRET_HOST_KMS_KEY_12345\n";
+        let secret_path = dir.path().join("host-secret.txt");
+        std::fs::write(&secret_path, secret).unwrap();
+        let flag = format!("-f{}", secret_path.display());
+        let debugfs = find_tool("debugfs").unwrap();
+
+        let mut leaks = Vec::new();
+
+        // Vector 1: untrusted PAX xattr name `-f<host_path>` with value `user.leaked` emits
+        // `ea_set "/loot" -f<host_path> "user.leaked"`, causing GNU getopt in debugfs's
+        // `do_set_xattr` to read `<host_path>` from the host into `/loot`'s `user.leaked` xattr.
+        let tar_name = layer(&[Entry::new("loot", Kind::File(b"x"))
+            .mtime(MTIME)
+            .xattrs(&[(&flag, b"user.leaked")])])
+        .unwrap();
+        let img_name = dir.path().join("ext4-name.img");
+        let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+        let res_name = imp.apply_layer(tar_name.as_slice()).and_then(|()| {
+            imp.write_to_image_file(&img_name)?;
+            Ok(())
+        });
+        if res_name.is_ok() {
+            let ea = Command::new(&debugfs)
+                .args(["-R", "ea_get /loot user.leaked"])
+                .arg(&img_name)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&ea.stdout);
+            if stdout.contains("TOP_SECRET_HOST_KMS_KEY_12345") {
+                leaks.push(format!("vector 1 (xattr name): {stdout}"));
+            }
+        }
+
+        // Vector 2: completely legal Linux xattr name `user.leaked` with value `-f<host_path>`
+        // emits `ea_set "/loot" user.leaked "-f<host_path>"`; without `--`, GNU getopt permutes
+        // the trailing `-f<host_path>` option and reads `<host_path>` from the host verbatim.
+        let tar_val = layer(&[Entry::new("loot", Kind::File(b"x"))
+            .mtime(MTIME)
+            .xattrs(&[("user.leaked", flag.as_bytes())])])
+        .unwrap();
+        let img_val = dir.path().join("ext4-val.img");
+        let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+        let res_val = imp.apply_layer(tar_val.as_slice()).and_then(|()| {
+            imp.write_to_image_file(&img_val)?;
+            Ok(())
+        });
+        if res_val.is_ok() {
+            let ea = Command::new(&debugfs)
+                .args(["-R", "ea_get /loot user.leaked"])
+                .arg(&img_val)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&ea.stdout);
+            if stdout.contains("TOP_SECRET_HOST_KMS_KEY_12345") {
+                leaks.push(format!("vector 2 (xattr value): {stdout}"));
+            }
+        }
+
+        assert!(
+            leaks.is_empty(),
+            "ext4 import leaked host file via debugfs `ea_set` `-f` option injection:\n{}",
+            leaks.join("\n")
+        );
+        assert!(
+            res_name.is_err(),
+            "DiskImporter accepted invalid `-f...` xattr name instead of refusing it"
+        );
+    }
 }
