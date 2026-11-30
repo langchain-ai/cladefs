@@ -423,6 +423,7 @@ impl OpenCell {
             opening: CellRwLock::new("opening", ()),
             changes: CellMutex::new("changes", WindowChanges::default()),
             flush_turns: Default::default(),
+            window_freed: Default::default(),
             halt,
             fetcher,
             closed: false,

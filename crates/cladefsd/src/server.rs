@@ -1968,6 +1968,11 @@ impl Connection {
     /// whatever.
     fn held_for(&self, header: &Header) -> u64 {
         match header.kind {
+            // `F_DISK` `MAPPINGS` always returns an empty payload; charging `peer.mappings` here
+            // would needlessly block `receive()` on `tenant.in_flight` while a disk stream
+            // `COMMIT` awaits `DISK_DIRTY_ACK` (hotbed review 270 finding 1491).
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            MAPPINGS if self.is_disk() => stream_bytes(header),
             MAPPINGS => stream_bytes(header) + self.peer.mappings.load(Ordering::Relaxed),
             _ => stream_bytes(header),
         }

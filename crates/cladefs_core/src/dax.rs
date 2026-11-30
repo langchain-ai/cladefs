@@ -1406,7 +1406,11 @@ impl Window {
     /// in the window, then their pages in memory mapped, in runs across the pieces, where a `MAP`
     /// each made a change of its own, of a run at least (TASK-92.14). What a snapshot's window
     /// held is mapped again so, as its VM is restored.
-    fn map_many<'a>(self: &Arc<Self>, pieces: impl IntoIterator<Item = Piece<'a>>) {
+    fn map_many_with<'a>(
+        self: &Arc<Self>,
+        pieces: impl IntoIterator<Item = Piece<'a>>,
+        private: Private,
+    ) {
         let ps = page_size();
         let dropped = {
             let mut state = self.state.with(Mutex::lock);
@@ -1416,7 +1420,7 @@ impl Window {
             let mut dropped = Vec::new();
             for Piece { offset, source, source_offset, len } in pieces {
                 let (removed, forgotten) =
-                    self.place(&mut state, offset, source, source_offset, len, Private::End);
+                    self.place(&mut state, offset, source, source_offset, len, private);
                 dropped.extend(removed);
                 self.unmapped(&state, forgotten);
                 match mapped_runs.last_mut() {
@@ -2203,6 +2207,17 @@ impl Dax {
     /// [`Dax::map_zeros`] would, where it names no source, in one change of the second stage
     /// (TASK-92.14).
     pub fn map_many(&mut self, mappings: &[DaxMapping]) {
+        self.map_many_with(mappings, Private::End);
+    }
+
+    /// Maps `mappings` in order while keeping existing private pages in the stage
+    /// ([`Private::Keep`]): used when refreshing `F_DISK` `DaxWindow` entries after `BlockDevice`
+    /// compaction frees an old extent without discarding uncommitted/clean private guest pages.
+    pub fn map_many_keeping_private(&mut self, mappings: &[DaxMapping]) {
+        self.map_many_with(mappings, Private::Keep);
+    }
+
+    fn map_many_with(&mut self, mappings: &[DaxMapping], private: Private) {
         let zeros = &self.zeros;
         let pieces = mappings.iter().map(|DaxMapping { offset, len, source }| {
             let (source, source_offset) = match source {
@@ -2212,7 +2227,7 @@ impl Dax {
             };
             Piece { offset: *offset, len: *len, source, source_offset }
         });
-        self.window.map_many(pieces);
+        self.window.map_many_with(pieces, private);
     }
 
     /// Unmaps `len` bytes of the window at `offset`: the guest's `UNMAP`.
@@ -3344,5 +3359,41 @@ pub mod tests {
             stage.pages()
         );
         assert!(!window.maps_pages(), "window still holds PTE to evicted slab after rebind");
+    }
+
+    /// Hotbed review 270 finding 1489: refreshing a window range after `map_zeros_over` (freed
+    /// extent) with `map_many_keeping_private` updates the backing source for future faults while
+    /// preserving private pages (`Private::Keep`) instead of ending them (`Private::End`).
+    #[test]
+    fn map_many_keeping_private_refreshes_freed_source_without_ending_private() {
+        let ps = page_size();
+        let old = TestSource::numbered(2, 0x10);
+        let new = TestSource::numbered(2, 0x50);
+        let stage = Arc::new(Recorded::default());
+        let (mut dax, window) = Dax::copying(2 * ps, stage.clone()).unwrap();
+        dax.map(0, &old.source(), 0, 2 * ps);
+        futures::executor::block_on(window.fault(0, Access::Read)).unwrap();
+        futures::executor::block_on(window.fault(ps, Access::Read)).unwrap();
+        let _ = stage.unmaps();
+
+        // Freeing `old` replaces its window mappings with zeros, keeping private pages.
+        let freed = dax.map_zeros_over(&old.source());
+        assert_eq!(freed.len(), 1);
+        assert_eq!(freed[0], 0..2 * ps);
+        assert_eq!(stage.unmaps(), [(0, 2, Private::Keep)]);
+
+        // Refreshing the chunk with `new` via `map_many_keeping_private` must send `Private::Keep`
+        // (never `Private::End`) and serve `new`'s bytes on the next fault.
+        dax.map_many_keeping_private(&[DaxMapping {
+            offset: 0,
+            len: 2 * ps,
+            source: Some((new.source(), 0)),
+        }]);
+        assert!(
+            stage.unmaps().iter().all(|(_, _, priv_mode)| *priv_mode == Private::Keep),
+            "map_many_keeping_private must never end private pages"
+        );
+        futures::executor::block_on(window.fault(ps, Access::Read)).unwrap();
+        assert_eq!(stage.pages(), [0, 1]);
     }
 }

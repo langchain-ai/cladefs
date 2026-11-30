@@ -589,7 +589,7 @@ fn plan(config: &Value) -> Result<Plan, String> {
         {
             let id = string(device, "id")?;
             let bytes = size_mib
-                .checked_shl(20)
+                .checked_mul(1 << 20)
                 .ok_or_else(|| format!("pmem {id:?} size_mib {size_mib} overflows"))?;
             pmem_window_sizes.insert(id, bytes);
             continue;
@@ -965,5 +965,16 @@ mod tests {
             !err.contains("two daemons"),
             "override validation falsely rejected single new socket across 2 devices: {err}"
         );
+    }
+
+    #[test]
+    fn plan_rejects_overflowing_pmem_size_mib() {
+        let config = serde_json::json!({
+            "boot-source": { "kernel_image_path": "/dev/null" },
+            "machine-config": { "vcpu_count": 1, "mem_size_mib": 128 },
+            "pmem": [{ "id": "disk", "size_mib": (1u64 << 44) + 64 }]
+        });
+        let err = plan(&config).err().expect("overflowing size_mib must be rejected");
+        assert!(err.contains("overflows"), "unexpected error: {err}");
     }
 }

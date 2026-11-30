@@ -709,6 +709,22 @@ impl CellClient {
         blocking(self.unmap_async(window_offset, len))
     }
 
+    /// Unmaps the entire DAX window (`0..len`) and completes a synchronous round-trip so the
+    /// daemon sees both `DaxWindow::maps_pages() == false` and all `Stage::Unmap` `ACK`s before
+    /// the connection closes during [`virtio_extent::Device::release_cell`] (hotbed review 270
+    /// finding 1492).
+    pub fn unmap_window_for_release(&self, len: u64) -> Result<()> {
+        if len == 0 {
+            return Ok(());
+        }
+        self.unmap(0, len)?;
+        // `Told::Stage(Unmap)` arrives and is ACKed synchronously on the receive thread before the
+        // `UNMAP` reply; this round-trip guarantees `cladefsd` has processed that `Made::Ack`
+        // before the socket shuts down.
+        self.client.request_blocking(&Request::Info)?;
+        Ok(())
+    }
+
     /// [`CellClient::unmap`], waiting for the daemon holding no thread.
     pub async fn unmap_async(&self, window_offset: u64, len: u64) -> Result<()> {
         self.client.request(&Request::Unmap { window_offset, len }).await.map(drop)

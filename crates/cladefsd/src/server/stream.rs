@@ -1009,6 +1009,12 @@ impl Connection {
                 readable.len() == size_of::<RequestHeader>() + size_of::<protocol::ResizedArgs>()
                     && writable == size_of::<Response>()
             }
+            // An `F_DISK` `COMMIT` carries no payload and on macOS waits on VM-wire `DISK_DIRTY_ACK`
+            // (hotbed review 270 finding 1491).
+            protocol::VIRTIO_EXTENT_T_COMMIT if self.is_disk() => {
+                readable.len() == size_of::<RequestHeader>() + size_of::<protocol::CommitArgs>()
+                    && writable == size_of::<Response>()
+            }
             _ => false,
         };
         if !skips_in_flight {
@@ -1784,9 +1790,53 @@ impl Connection {
             }
         }
         if !mappings.is_empty() {
-            open_cell.map_many(&mappings).await?;
+            // Keep existing private (`Unit::Private` / `Unit::CleanPrivate`) pages intact when
+            // populating or refreshing chunk mappings after `BlockDevice` compaction frees an
+            // extent (hotbed review 270 finding 1489).
+            open_cell.map_many_keeping_private(&mappings).await?;
         }
         disk.mapped_chunks.insert(chunk, chunk_end);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn pull_and_apply_dirty_disk(&self, disk: &mut DaxDisk) -> Result<(), Errno> {
+        let (units, file) = self.request_disk_dirty().await?;
+        let unit = cladefs_core::dax::map_unit();
+        if units > 0 {
+            let Some(file) = file else {
+                return Err(Errno::EINVAL);
+            };
+            if units > disk.size / unit {
+                return Err(Errno::EINVAL);
+            }
+            if let Err(errno) = apply_dirty_disk_file(&disk.blocks, file, units, unit, disk.size) {
+                if errno == Errno::EIO {
+                    let _ = disk.blocks.abort_staged();
+                    disk.failed = true;
+                }
+                return Err(errno);
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_dax_disk(disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
+        let freed_before = open_cell.window_freed_seq();
+        if let Err(err) = disk.blocks.flush() {
+            log::error!("cladefsd: flushing DAX disk: {err:#}");
+            disk.failed = true;
+            return Err(Errno::EIO);
+        }
+        disk.pending_discards.clear();
+        // If `BlockDevice::flush` freed a compacted extent that was mapped in `DaxWindow`,
+        // `OpenCell::free` replaced its entries with `Origin::Zeros` and unmapped `Unit::Named`
+        // from `HvfSecondStage`; clear `mapped_chunks` so the next fault refreshes live extents
+        // from `disk.blocks` via `map_many_keeping_private` (hotbed review 270 finding 1489).
+        if open_cell.window_freed_seq() != freed_before {
+            disk.mapped_chunks.clear();
+        }
         Ok(())
     }
 
@@ -1820,12 +1870,17 @@ impl Connection {
         }
         open_cell.set_capacity(capacity).await?;
         if capacity > disk.size {
-            if let Err(err) = disk.blocks.resize(capacity).and_then(|()| disk.blocks.flush()) {
+            // Pull and apply dirty guest pages coherently before flushing the resize so
+            // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board 15269,
+            // hotbed review 270 finding 1494).
+            self.pull_and_apply_dirty_disk(disk).await?;
+            if let Err(err) = disk.blocks.resize(capacity) {
                 log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
+                let _ = disk.blocks.abort_staged();
                 disk.failed = true;
                 return Err(Errno::EIO);
             }
-            disk.pending_discards.clear();
+            Self::flush_dax_disk(disk, open_cell)?;
             disk.size = capacity;
             self.stream_disk_size.store(capacity, Ordering::Release);
             self.tell_capacity(capacity, false)?;
@@ -1834,7 +1889,7 @@ impl Connection {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) async fn disk_commit(&self, _open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+    pub(super) async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
         let mut guard = self.dax_disk.lock().await;
         let Some(disk) = guard.as_mut() else {
             // Snapshot/quiesce before the guest activated the DAX window: nothing dirty.
@@ -1843,34 +1898,13 @@ impl Connection {
         if disk.failed {
             return Err(Errno::EIO);
         }
-        let (units, file) = self.request_disk_dirty().await?;
-        let unit = cladefs_core::dax::map_unit();
-        if units > 0 {
-            let Some(file) = file else {
-                return Err(Errno::EINVAL);
-            };
-            if units > disk.size / unit {
-                return Err(Errno::EINVAL);
-            }
-            if let Err(errno) = apply_dirty_disk_file(&disk.blocks, file, units, unit, disk.size) {
-                if errno == Errno::EIO {
-                    disk.failed = true;
-                }
-                return Err(errno);
-            }
-        }
-        if let Err(err) = disk.blocks.flush() {
-            log::error!("cladefsd: flushing DAX disk: {err:#}");
-            disk.failed = true;
-            return Err(Errno::EIO);
-        }
-        disk.pending_discards.clear();
+        self.pull_and_apply_dirty_disk(disk).await?;
+        Self::flush_dax_disk(disk, &open_cell)?;
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
     async fn disk_discard(&self, at: u64, len: u64) -> Result<(), Errno> {
-        const CHUNK: u64 = 2 << 20;
         let open_cell = self.serving()?.clone();
         let unit = cladefs_core::dax::map_unit();
         let mut guard = self.dax_disk.lock().await;
@@ -1891,27 +1925,17 @@ impl Connection {
             return Err(Errno::EIO);
         }
         dax_disk_add_range(&mut disk.pending_discards, at..end);
-        // Atomically replace any already-mapped portion with Zeros (`Private::End`) so both
-        // `Unit::Private` and `Unit::CleanPrivate` in `HvfSecondStage` are dropped and freed.
-        let mut zero_maps = Vec::new();
-        for chunk in at / CHUNK..end.div_ceil(CHUNK) {
-            let Some(&mapped_end) = disk.mapped_chunks.get(&chunk) else {
-                continue;
-            };
-            let from = (chunk * CHUNK).max(at);
-            let to = mapped_end.min(end);
-            if from < to {
-                zero_maps.push(WindowMapping {
-                    window_offset: from,
-                    len: to - from,
-                    contents: cladefs_core::MappingContents::Zeros,
-                });
-            }
-        }
-        if !zero_maps.is_empty() {
-            open_cell.map_many(&zero_maps).await?;
-            self.peer.acks.made_taking().await;
-        }
+        // Atomically replace the entire discarded range with Zeros (`Private::End`), even if
+        // `mapped_chunks` was recently cleared by compaction, so every `Unit::Private` and
+        // `Unit::CleanPrivate` in `HvfSecondStage` is dropped and freed.
+        open_cell
+            .map_many(&[WindowMapping {
+                window_offset: at,
+                len,
+                contents: cladefs_core::MappingContents::Zeros,
+            }])
+            .await?;
+        self.peer.acks.made_taking().await;
         Ok(())
     }
 
@@ -2104,7 +2128,9 @@ fn dax_disk_overlay_discards(
 }
 
 /// Reads `units` `(offset: u64, data: [u8; unit])` records from `fd` (untrusted VM process file)
-/// and writes or discards each unit in `blocks`.
+/// and writes or discards each unit in `blocks`. Validates that `fd` is a regular file of exact
+/// expected size and that every record's offset is valid before mutating `blocks` (hotbed review
+/// 270 finding 1493).
 #[cfg(target_os = "macos")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn apply_dirty_disk_file(
@@ -2116,20 +2142,43 @@ fn apply_dirty_disk_file(
 ) -> Result<(), Errno> {
     use std::io::{Seek as _, SeekFrom};
     let unit_len = usize::try_from(unit).map_err(|_| Errno::EINVAL)?;
+    let record_len = 8u64.checked_add(unit).ok_or(Errno::EINVAL)?;
+    let expected_len = units.checked_mul(record_len).ok_or(Errno::EINVAL)?;
     // outside the simulation: wraps the received SCM_RIGHTS descriptor from the VM process.
     let mut file = std::fs::File::from(fd);
+    let meta = file.metadata().map_err(|_| Errno::EINVAL)?;
+    if !meta.is_file() || meta.len() != expected_len {
+        return Err(Errno::EINVAL);
+    }
     file.seek(SeekFrom::Start(0)).map_err(|_| Errno::EIO)?;
-    let mut reader = std::io::BufReader::with_capacity(64 << 10, file);
+    // Pass 1: validate every record header and full readability before mutating `blocks`.
     let mut off_buf = [0u8; 8];
     let mut page_buf = vec![0u8; unit_len];
+    {
+        let mut reader = std::io::BufReader::with_capacity(64 << 10, &mut file);
+        let mut checked = 0u64;
+        while checked < units {
+            reader.read_exact(&mut off_buf).map_err(|_| Errno::EINVAL)?;
+            reader.read_exact(&mut page_buf).map_err(|_| Errno::EINVAL)?;
+            let offset = u64::from_le_bytes(off_buf);
+            let end = offset.checked_add(unit).ok_or(Errno::EINVAL)?;
+            if !offset.is_multiple_of(unit) || end > disk_size {
+                return Err(Errno::EINVAL);
+            }
+            checked = checked.checked_add(1).ok_or(Errno::EINVAL)?;
+        }
+    }
+    // Pass 2: apply validated records into `blocks`.
+    file.seek(SeekFrom::Start(0)).map_err(|_| Errno::EIO)?;
+    let mut reader = std::io::BufReader::with_capacity(64 << 10, file);
     let mut done = 0u64;
     while done < units {
-        reader.read_exact(&mut off_buf).map_err(|_| Errno::EINVAL)?;
-        reader.read_exact(&mut page_buf).map_err(|_| Errno::EINVAL)?;
+        reader.read_exact(&mut off_buf).map_err(|_| Errno::EIO)?;
+        reader.read_exact(&mut page_buf).map_err(|_| Errno::EIO)?;
         let offset = u64::from_le_bytes(off_buf);
-        let end = offset.checked_add(unit).ok_or(Errno::EINVAL)?;
+        let end = offset.checked_add(unit).ok_or(Errno::EIO)?;
         if !offset.is_multiple_of(unit) || end > disk_size {
-            return Err(Errno::EINVAL);
+            return Err(Errno::EIO);
         }
         let res = if page_buf.iter().all(|&b| b == 0) {
             blocks.discard(offset, unit)
@@ -2140,7 +2189,7 @@ fn apply_dirty_disk_file(
             log::error!("cladefsd: writing dirty DAX disk unit at {offset:#x}: {err:#}");
             return Err(Errno::EIO);
         }
-        done = done.checked_add(1).ok_or(Errno::EINVAL)?;
+        done = done.checked_add(1).ok_or(Errno::EIO)?;
     }
     Ok(())
 }
@@ -2173,5 +2222,63 @@ fn make_stop_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
         }
         // SAFETY: Both descriptors were just created by `pipe2`.
         Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod dax_disk_tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn apply_dirty_disk_file_refuses_non_regular_and_partial_without_mutating_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let unit = cladefs_core::dax::map_unit();
+        let disk_size = 4 * unit;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let cell_dir = dir.path().join("cell");
+        let open_cell =
+            rt.block_on(cladefs_core::open_cell::OpenCell::create(&cell_dir, disk_size)).unwrap();
+        let dev = storage_device::DeviceHolder::new(
+            cladefs_fs::OpenCellDevice::new(Arc::new(open_cell), None).unwrap(),
+        );
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.resize(disk_size).unwrap();
+        let initial = vec![0x42u8; unit as usize];
+        blocks.write(0, &initial).unwrap();
+        blocks.flush().unwrap();
+
+        // 1. Non-regular fd (/dev/zero) must be refused with EINVAL without mutating `blocks`.
+        // outside the simulation: macOS unit test verifying untrusted non-regular fd refusal.
+        let dev_zero = std::fs::File::open("/dev/zero").unwrap();
+        assert_eq!(
+            apply_dirty_disk_file(&blocks, OwnedFd::from(dev_zero), 1, unit, disk_size),
+            Err(Errno::EINVAL)
+        );
+
+        // 2. Truncated file (exact size mismatch) must be refused with EINVAL.
+        let mut trunc = tempfile::tempfile().unwrap();
+        trunc.write_all(&0u64.to_le_bytes()).unwrap();
+        assert_eq!(
+            apply_dirty_disk_file(&blocks, OwnedFd::from(trunc), 1, unit, disk_size),
+            Err(Errno::EINVAL)
+        );
+
+        // 3. Valid record 0 followed by unaligned record 1 must fail with EINVAL and leave record
+        //    0 unapplied in `blocks` (no partial staged mutation).
+        let mut bad = tempfile::tempfile().unwrap();
+        bad.write_all(&0u64.to_le_bytes()).unwrap();
+        bad.write_all(&vec![0x99u8; unit as usize]).unwrap();
+        bad.write_all(&123u64.to_le_bytes()).unwrap();
+        bad.write_all(&vec![0x77u8; unit as usize]).unwrap();
+        bad.flush().unwrap();
+        assert_eq!(
+            apply_dirty_disk_file(&blocks, OwnedFd::from(bad), 2, unit, disk_size),
+            Err(Errno::EINVAL)
+        );
+
+        let mut readback = vec![0u8; unit as usize];
+        assert_eq!(blocks.read(0, &mut readback).unwrap(), unit as usize);
+        assert_eq!(readback, initial, "malformed dirty disk file mutated blocks");
     }
 }

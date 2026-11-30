@@ -3867,7 +3867,6 @@ fn disk_detach_releases_open_cell_and_allows_reattach_and_persist() {
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 }
 
-#[ignore = "board 15292: Vm::detach_disk leaves stale faults in pending_faults and kills the VM memory backend"]
 #[test]
 fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     use std::os::fd::AsFd;

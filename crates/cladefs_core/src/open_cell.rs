@@ -245,6 +245,9 @@ pub struct OpenCell {
     /// ([`OpenCell::flush_turned`]): how a commit's lag is told in turns, which the daemon's
     /// load stretches, rather than in time (TASK-110).
     flush_turns: std::sync::atomic::AtomicU64,
+    /// Monotonic counter bumped whenever `OpenCell::free` replaces a live `DaxWindow` extent
+    /// mapping with zeros (hotbed review 270 finding 1489).
+    window_freed: std::sync::atomic::AtomicU64,
     /// cladefs: what each of its locks is locked through: set by a panic holding one, after which
     /// it serves nothing more (`crate::halt`, TASK-153.16).
     halt: Halt,
@@ -1207,11 +1210,21 @@ impl OpenCell {
         let mut dax = self.dax.lock(&self.halt)?;
         let Some(dax) = dax.as_mut() else { return Ok(()) };
         let freed = dax.map_zeros_over(&cached);
+        if !freed.is_empty() {
+            self.window_freed.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
         let mut changes = self.changes.lock(&self.halt)?;
         for range in freed {
             changes.record(range.start, range.end - range.start, WindowChangeKind::Freed);
         }
         Ok(())
+    }
+
+    /// Monotonic sequence bumped whenever [`OpenCell::free`] replaces a live `DaxWindow` mapping
+    /// with zeros (used by `F_DAX` + `F_DISK` to invalidate cached chunk mappings after
+    /// `BlockDevice` compaction frees a dead extent).
+    pub fn window_freed_seq(&self) -> u64 {
+        self.window_freed.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Commits what was written and freed, and `root` as the open cell's root if given, uploaded
@@ -1589,16 +1602,28 @@ impl OpenCell {
     /// ([`OpenCell::window_mappings`]) are mapped again so as its VM is restored, where a `MAP`
     /// each took a change of their own (TASK-92.14).
     pub async fn map_many(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, false).await
+        self.map_many_with(mappings, false, crate::dax::Private::End).await
+    }
+
+    /// Maps `mappings` while keeping existing private pages in the stage (`Private::Keep`): used
+    /// when lazily populating or refreshing `F_DAX` + `F_DISK` chunk mappings so live dirty or
+    /// clean-private guest pages are never discarded.
+    pub async fn map_many_keeping_private(&self, mappings: &[WindowMapping]) -> Result<()> {
+        self.map_many_with(mappings, false, crate::dax::Private::Keep).await
     }
 
     /// cladefs: [`OpenCell::map_many`], warming each mapped extent range in the daemon's
     /// [`ExtentCache`] before installing the mappings (`MAP_MANY_WARM`, board 11681).
     pub async fn map_many_warm(&self, mappings: &[WindowMapping]) -> Result<()> {
-        self.map_many_with(mappings, true).await
+        self.map_many_with(mappings, true, crate::dax::Private::End).await
     }
 
-    async fn map_many_with(&self, mappings: &[WindowMapping], warm: bool) -> Result<()> {
+    async fn map_many_with(
+        &self,
+        mappings: &[WindowMapping],
+        warm: bool,
+        private: crate::dax::Private,
+    ) -> Result<()> {
         let start = std::time::Instant::now();
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
@@ -1661,7 +1686,10 @@ impl OpenCell {
                     break;
                 }
             }
-            dax.map_many(&pieces[..kept]);
+            match private {
+                crate::dax::Private::End => dax.map_many(&pieces[..kept]),
+                crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces[..kept]),
+            }
         }
         // Each recorded as its own MAP would have it, the one that failed too, but zeros'. When no
         // refused accesses wait to be matched, only the tail of `WindowChanges::MOST` entries can

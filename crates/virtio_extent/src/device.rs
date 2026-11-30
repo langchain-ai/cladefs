@@ -765,6 +765,11 @@ impl Device {
                 })?;
             self.notices.set_frozen(frozen);
             if self.window_created {
+                if let Some(window) = &self.window {
+                    self.cell()
+                        .unmap_window_for_release(window.len())
+                        .map_err(|errno| ReleaseError::Mappings(id.clone(), errno))?;
+                }
                 self.released_mappings = Some(Vec::new());
                 self.window_created = false;
             }
@@ -793,6 +798,11 @@ impl Device {
             })?;
         self.notices.set_frozen(frozen);
         if self.window_created {
+            if let Some(window) = &self.window {
+                self.cell()
+                    .unmap_window_for_release(window.len())
+                    .map_err(|errno| ReleaseError::Mappings(id.clone(), errno))?;
+            }
             self.released_mappings = Some(mappings);
             self.window_created = false;
         }

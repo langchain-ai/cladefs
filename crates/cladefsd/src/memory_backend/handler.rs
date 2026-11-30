@@ -1791,6 +1791,22 @@ impl Vm {
         region.disk = None;
         region.nodes.clear();
         region.pieces.clear();
+        // Prune any faults drained into `pending_faults` while `send_map` waited for `Mapped` and
+        // wake any thread still sleeping in `handle_userfault` on the detached window: the region
+        // is now `Entry::None` (unregistered from userfaultfd), so issuing `UFFDIO_WRITEPROTECT`
+        // on those stale faults would fail with `ENOENT` and kill the VM's memory backend, while
+        // `mmap(MAP_FIXED)` alone does not wake threads already parked in `fault_wqh` (board
+        // 15292).
+        #[cfg(target_os = "linux")]
+        {
+            let base = self.regions[index].described.base_host_virt_addr;
+            self.pending_faults.retain(|fault| !(base..base + window_len).contains(&fault.address));
+            if window_len > 0
+                && let Filling::Faults(uffd) = &self.filling
+            {
+                let _ = uffd.wake(base, window_len);
+            }
+        }
         Ok(Ok(()))
     }
 
@@ -1904,6 +1920,17 @@ impl Vm {
             })
             .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
+        // A late-arriving stale fault on a detached window region whose entire layout is
+        // `Entry::None` (unregistered from userfaultfd) has no VMA left to unprotect; wake any
+        // thread parked in `handle_userfault` and drop the fault rather than failing with `ENOENT`
+        // and killing the VM memory backend (board 15292).
+        if self.regions[index].is_window()
+            && self.regions[index].disk.is_none()
+            && self.regions[index].layout.0.is_empty()
+        {
+            let _ = self.uffd().wake(address, ps);
+            return Ok(());
+        }
         if fault.wp {
             let stale_reclaimed = {
                 let region = &mut self.regions[index];

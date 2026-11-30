@@ -737,6 +737,19 @@ impl HvfSecondStage {
         let _ = std::fs::remove_file(&path);
         let mut writer = std::io::BufWriter::with_capacity(64 << 10, file);
         let unit_len = self.unit as usize;
+        let mut transitioned = Vec::with_capacity(dirty.len());
+        let rollback = |state: &mut State, transitioned: &[u64]| {
+            for &at in transitioned {
+                self.guest.unmap(at, self.unit);
+                // SAFETY: `at + unit_len <= memory.len` because every unit offset in `state.units`
+                // is unit-aligned within `self.size == memory.len`, and `memory` outlives the stage.
+                unsafe {
+                    let ptr = NonNull::new_unchecked(memory.base.as_ptr().add(at as usize));
+                    self.guest.map(at, ptr, self.unit, true);
+                }
+                state.units.insert(at, Unit::Private);
+            }
+        };
         for &at in &dirty {
             // Re-arm read-only BEFORE reading the bytes so any concurrent guest store traps and
             // waits for `self.state` rather than slipping past this commit.
@@ -748,14 +761,23 @@ impl HvfSecondStage {
                 self.guest.map(at, ptr, self.unit, false);
             }
             state.units.insert(at, Unit::CleanPrivate);
+            transitioned.push(at);
             // SAFETY: Same bounds as above; now mapped RO to the guest and guarded by `state`.
             let bytes = unsafe {
                 std::slice::from_raw_parts(memory.base.as_ptr().add(at as usize), unit_len)
             };
-            writer.write_all(&at.to_le_bytes()).map_err(|_| Errno::EIO)?;
-            writer.write_all(bytes).map_err(|_| Errno::EIO)?;
+            if writer.write_all(&at.to_le_bytes()).is_err() || writer.write_all(bytes).is_err() {
+                rollback(&mut state, &transitioned);
+                return Err(Errno::EIO);
+            }
         }
-        let file = writer.into_inner().map_err(|_| Errno::EIO)?;
+        let file = match writer.into_inner() {
+            Ok(file) => file,
+            Err(_) => {
+                rollback(&mut state, &transitioned);
+                return Err(Errno::EIO);
+            }
+        };
         Ok((dirty.len() as u64, Some(OwnedFd::from(file))))
     }
 
@@ -1255,7 +1277,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15290: HvfSecondStage::snapshot_dirty_disk clears Unit::Private before temp-file write/flush succeeds"]
     fn snapshot_dirty_disk_preserves_dirty_units_on_write_error() {
         const CHILD_ENV: &str = "CLADEFS_HVF_SNAPSHOT_FSIZE_CHILD";
         if std::env::var_os(CHILD_ENV).is_none() {
