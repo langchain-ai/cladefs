@@ -1588,6 +1588,35 @@ impl Vm {
         Ok(Ok(()))
     }
 
+    /// Detaches extent device `device`'s attached disk (for `release_cell` live migration or
+    /// connection teardown): verifies `cell` matches the attached disk, remaps the disk pmem
+    /// region to `Entry::None`, and drops `region.disk`, `region.nodes`, and `region.pieces` so no
+    /// `OpenCell` or `Placed` reference remains held by the memory backend. Idempotent if no disk
+    /// is attached.
+    fn detach_disk(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+    ) -> Result<Result<(), Errno>, String> {
+        let Some(index) = self.window_of(device) else {
+            return Ok(Ok(()));
+        };
+        match &self.regions[index].disk {
+            None => return Ok(Ok(())),
+            Some(disk) if !Arc::ptr_eq(&disk.cell, cell) => return Ok(Err(Errno::EBUSY)),
+            Some(_) => {}
+        }
+        let window_len = self.regions[index].described.size as u64;
+        let entries = vec![Entry::None { offset: 0, len: window_len }];
+        drop(self.lay_out(index, &entries));
+        self.send_map(index, entries, &[])?;
+        let region = &mut self.regions[index];
+        region.disk = None;
+        region.nodes.clear();
+        region.pieces.clear();
+        Ok(Ok(()))
+    }
+
     /// The region of extent device `device`'s window, if the VM has one.
     fn window_of(&self, device: &str) -> Option<usize> {
         self.regions.iter().position(|r| r.described.pmem_id.as_deref() == Some(device))
@@ -1980,6 +2009,7 @@ impl Vm {
             window::Change::ResizeDisk { new_size } => unit(self.resize_disk(&device, new_size)),
             window::Change::Commit => unit(self.commit_disk(&device)),
             window::Change::Discard { at, len } => unit(self.discard_disk(&device, at, len)),
+            window::Change::DetachDisk => unit(self.detach_disk(&device, &cell)),
         };
         let (answered, ended) = match changed {
             Ok(Ok(val)) => (Ok(val), Ok(())),

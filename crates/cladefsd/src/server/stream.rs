@@ -589,10 +589,16 @@ impl Connection {
                 GuestStream::Stopped => return Err(Errno::EBADF),
             }
             self.frozen.store(frozen, Ordering::Release);
+            #[cfg(target_os = "linux")]
+            if disk && !named {
+                return Err(Errno::EINVAL);
+            }
             if let Some(window) = window {
                 // Unstarted until now, so never named before.
                 let _ = self.stream_window.set(window.into());
-                self.stream_disk.store(disk, Ordering::Release);
+            }
+            if disk {
+                self.stream_disk.store(true, Ordering::Release);
             }
             let (stop_read, stop_write) = make_stop_pipe().map_err(|err| {
                 log::error!("cladefsd: creating guest stream stop pipe: {err}");
@@ -621,10 +627,13 @@ impl Connection {
             Ok(())
         });
         // Its window, restored, maps what it did before the guest runs (board 14696); a disk's
-        // is its cell's image, from then on (board 14870).
+        // is its cell's image, from then on (board 14870). For a DAX-window disk (`F_DAX` +
+        // `F_DISK`, macOS), the window may already exist or arrive next in `Request::Window`.
         let started = match started {
             Ok(()) if named && disk => self.attach_disk().await,
             Ok(()) if named => self.restore_window().await,
+            #[cfg(target_os = "macos")]
+            Ok(()) if disk => self.attach_dax_disk_if_windowed().await,
             started => started,
         };
         answer.send(started, reply, Vec::new(), Vec::new());
@@ -1123,7 +1132,11 @@ impl Connection {
             let map_alignment = cladefs_core::pages::page_size();
             return Ok(Bounds { map_alignment, window: len, ..BOUNDS });
         }
-        let len = self.serving()?.window_len()?.ok_or(Errno::EINVAL)?;
+        let len = if self.is_disk() {
+            self.stream_disk_size.load(Ordering::Acquire)
+        } else {
+            self.serving()?.window_len()?.ok_or(Errno::EINVAL)?
+        };
         Ok(Bounds { map_alignment: cladefs_core::dax::map_unit(), window: len, ..BOUNDS })
     }
 
@@ -1607,10 +1620,28 @@ impl Connection {
 
     /// Commits its guest's disk, `open_cell`'s ([`crate::memory_backend::Window::commit`]).
     #[cfg(target_os = "linux")]
-    async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+    pub(super) async fn disk_commit(&self, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
         let (window, _) = self.window()?;
         let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
         window.commit(device, open_cell).await
+    }
+
+    /// Detaches an attached pmem-window disk from its VM's memory backend during connection
+    /// teardown so no `OpenCell` reference lingers on `release_cell` or close.
+    #[cfg(target_os = "linux")]
+    pub(super) async fn detach_disk(&self) {
+        let (Some(open_cell), Some(device)) = (self.cell(), self.stream_window.get()) else {
+            return;
+        };
+        let Ok((window, _)) = self.window() else {
+            return;
+        };
+        if let Err(errno) = window.detach_disk(device, open_cell.clone()).await
+            && errno != Errno::EIO
+            && errno != Errno::ENOENT
+        {
+            log::warn!("cladefsd: detaching disk {device} on teardown: {errno:?}");
+        }
     }
 
     /// Discards its guest's disk's `len` bytes at `at`
@@ -1623,25 +1654,270 @@ impl Connection {
         window.discard(device, open_cell, at, len).await
     }
 
-    /// macOS's VMs have no memory backend, so no disk.
+    /// macOS's VMs have no memory backend, so no pmem-window disk.
     #[cfg(not(target_os = "linux"))]
     async fn attach_disk(&self) -> Result<(), Errno> {
         Err(Errno::ENOSYS)
     }
 
-    #[cfg(not(target_os = "linux"))]
-    pub(super) async fn resize_disk(&self, _: &Arc<OpenCell>, _: u64) -> Result<(), Errno> {
-        Err(Errno::ENOSYS)
+    /// Attaches a DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF) if the window already exists.
+    #[cfg(target_os = "macos")]
+    async fn attach_dax_disk_if_windowed(&self) -> Result<(), Errno> {
+        let window_size = self.window.with(Mutex::lock).as_ref().map(|w| w.size());
+        if let Some(window_size) = window_size {
+            let open_cell = self.serving()?.clone();
+            self.attach_dax_disk(&open_cell, window_size).await?;
+        }
+        Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
-    async fn disk_commit(&self, _: Arc<OpenCell>) -> Result<(), Errno> {
-        Err(Errno::ENOSYS)
+    /// Opens and attaches `open_cell`'s `BlockDevice` as the backing image of a `F_DAX` + `F_DISK`
+    /// DAX window of `window_len` bytes on macOS HVF.
+    #[cfg(target_os = "macos")]
+    pub(super) async fn attach_dax_disk(
+        &self,
+        open_cell: &Arc<OpenCell>,
+        window_len: u64,
+    ) -> Result<(), Errno> {
+        let mut guard = self.dax_disk.lock().await;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let unit = cladefs_core::dax::map_unit();
+        let cell_cap = open_cell.info()?.capacity;
+        let initial_len = (cell_cap.min(window_len) / unit) * unit;
+        let opened = cladefs_fs::OpenCellDevice::new(open_cell.clone(), None).and_then(|device| {
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(device),
+                block_device::Options { max_extent_blocks: 512 },
+            )?;
+            let size = blocks.size()?;
+            if size == 0 {
+                anyhow::ensure!(
+                    initial_len > 0,
+                    "disk cell capacity {cell_cap} / window {window_len} smaller than unit {unit}"
+                );
+                blocks.resize(initial_len)?;
+                blocks.flush()?;
+            }
+            Ok((blocks.size()?, blocks))
+        });
+        let (size, blocks) = match opened {
+            Ok((size, blocks)) if size > 0 && size <= window_len && size.is_multiple_of(unit) => {
+                (size, blocks)
+            }
+            Ok((size, _)) => {
+                log::warn!(
+                    "cladefsd: a DAX disk's image of {size} bytes, not whole {unit}-byte units \
+                     within its window's {window_len}"
+                );
+                return Err(Errno::EINVAL);
+            }
+            Err(err) => {
+                log::error!(
+                    "cladefsd: opening cell {:?}'s image as a DAX disk: {err:#}",
+                    open_cell.cell()
+                );
+                return Err(Errno::EIO);
+            }
+        };
+        self.stream_disk_size.store(size, Ordering::Release);
+        *guard = Some(DaxDisk {
+            blocks,
+            window_len,
+            size,
+            mapped_chunks: std::collections::BTreeMap::new(),
+            pending_discards: Vec::new(),
+            failed: false,
+        });
+        Ok(())
     }
 
-    #[cfg(not(target_os = "linux"))]
-    async fn disk_discard(&self, _: u64, _: u64) -> Result<(), Errno> {
-        Err(Errno::ENOSYS)
+    /// Ensures the 2 MiB chunk containing `offset` of an attached `F_DAX` + `F_DISK` disk is
+    /// mapped into `open_cell`'s `DaxWindow` before resolving a guest read/write fault there.
+    #[cfg(target_os = "macos")]
+    pub(super) async fn ensure_dax_disk_chunk(&self, offset: u64) -> Result<(), Errno> {
+        const CHUNK: u64 = 2 << 20;
+        let open_cell = self.serving()?.clone();
+        let mut guard = self.dax_disk.lock().await;
+        let Some(disk) = guard.as_mut() else {
+            return Err(Errno::ENOENT);
+        };
+        if disk.failed {
+            return Err(Errno::EIO);
+        }
+        if offset >= disk.size {
+            return Err(Errno::ENOENT);
+        }
+        let chunk = offset / CHUNK;
+        let chunk_start = chunk * CHUNK;
+        let chunk_end = (chunk_start + CHUNK).min(disk.size);
+        let mapped_end = disk.mapped_chunks.get(&chunk).copied().unwrap_or(chunk_start);
+        if mapped_end >= chunk_end {
+            return Ok(());
+        }
+        let runs = disk.blocks.runs(mapped_end, chunk_end - mapped_end).map_err(|err| {
+            log::error!("cladefsd: listing DAX disk runs at {mapped_end:#x}: {err:#}");
+            Errno::EIO
+        })?;
+        let mut mappings = Vec::new();
+        for (raw_run, raw_contents) in runs {
+            for (run, contents) in
+                dax_disk_overlay_discards(raw_run, raw_contents, &disk.pending_discards)
+            {
+                let len = run.end - run.start;
+                if len == 0 {
+                    continue;
+                }
+                let mapped = match contents {
+                    None | Some(block_device::Contents::Zeros) => {
+                        cladefs_core::MappingContents::Zeros
+                    }
+                    Some(block_device::Contents::Extent { extent, offset: at }) => {
+                        cladefs_core::MappingContents::Extent {
+                            extent: ExtentId::new(extent.cell, extent.sequence),
+                            offset: at,
+                        }
+                    }
+                };
+                mappings.push(WindowMapping { window_offset: run.start, len, contents: mapped });
+            }
+        }
+        if !mappings.is_empty() {
+            open_cell.map_many(&mappings).await?;
+        }
+        disk.mapped_chunks.insert(chunk, chunk_end);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn resize_disk(
+        &self,
+        open_cell: &Arc<OpenCell>,
+        capacity: u64,
+    ) -> Result<(), Errno> {
+        let _resizing = self.disk_resizing.lock().await;
+        let unit = cladefs_core::dax::map_unit();
+        if capacity == 0 || !capacity.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        let mut guard = self.dax_disk.lock().await;
+        let Some(disk) = guard.as_mut() else {
+            return Err(Errno::EINVAL);
+        };
+        if disk.failed {
+            return Err(Errno::EIO);
+        }
+        if capacity > disk.window_len {
+            return Err(Errno::EINVAL);
+        }
+        if capacity < disk.size {
+            return Err(Errno::ENOTSUP);
+        }
+        let (_, held) = crate::cells::capacity(open_cell)?;
+        if capacity < held {
+            return Err(Errno::ENOSPC);
+        }
+        open_cell.set_capacity(capacity).await?;
+        if capacity > disk.size {
+            if let Err(err) = disk.blocks.resize(capacity).and_then(|()| disk.blocks.flush()) {
+                log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
+                disk.failed = true;
+                return Err(Errno::EIO);
+            }
+            disk.pending_discards.clear();
+            disk.size = capacity;
+            self.stream_disk_size.store(capacity, Ordering::Release);
+            self.tell_capacity(capacity, false)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn disk_commit(&self, _open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+        let mut guard = self.dax_disk.lock().await;
+        let Some(disk) = guard.as_mut() else {
+            // Snapshot/quiesce before the guest activated the DAX window: nothing dirty.
+            return Ok(());
+        };
+        if disk.failed {
+            return Err(Errno::EIO);
+        }
+        let (units, file) = self.request_disk_dirty().await?;
+        let unit = cladefs_core::dax::map_unit();
+        if units > 0 {
+            let Some(file) = file else {
+                return Err(Errno::EINVAL);
+            };
+            if units > disk.size / unit {
+                return Err(Errno::EINVAL);
+            }
+            if let Err(errno) = apply_dirty_disk_file(&disk.blocks, file, units, unit, disk.size) {
+                if errno == Errno::EIO {
+                    disk.failed = true;
+                }
+                return Err(errno);
+            }
+        }
+        if let Err(err) = disk.blocks.flush() {
+            log::error!("cladefsd: flushing DAX disk: {err:#}");
+            disk.failed = true;
+            return Err(Errno::EIO);
+        }
+        disk.pending_discards.clear();
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn disk_discard(&self, at: u64, len: u64) -> Result<(), Errno> {
+        const CHUNK: u64 = 2 << 20;
+        let open_cell = self.serving()?.clone();
+        let unit = cladefs_core::dax::map_unit();
+        let mut guard = self.dax_disk.lock().await;
+        let Some(disk) = guard.as_mut() else {
+            return Err(Errno::EINVAL);
+        };
+        if disk.failed {
+            return Err(Errno::EIO);
+        }
+        let Some(end) = at.checked_add(len).filter(|&end| end <= disk.size) else {
+            return Err(Errno::EINVAL);
+        };
+        if len == 0 || !at.is_multiple_of(unit) || !len.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        if let Err(err) = disk.blocks.discard(at, len) {
+            log::error!("cladefsd: discarding {len} bytes of DAX disk at {at:#x}: {err:#}");
+            return Err(Errno::EIO);
+        }
+        dax_disk_add_range(&mut disk.pending_discards, at..end);
+        // Atomically replace any already-mapped portion with Zeros (`Private::End`) so both
+        // `Unit::Private` and `Unit::CleanPrivate` in `HvfSecondStage` are dropped and freed.
+        let mut zero_maps = Vec::new();
+        for chunk in at / CHUNK..end.div_ceil(CHUNK) {
+            let Some(&mapped_end) = disk.mapped_chunks.get(&chunk) else {
+                continue;
+            };
+            let from = (chunk * CHUNK).max(at);
+            let to = mapped_end.min(end);
+            if from < to {
+                zero_maps.push(WindowMapping {
+                    window_offset: from,
+                    len: to - from,
+                    contents: cladefs_core::MappingContents::Zeros,
+                });
+            }
+        }
+        if !zero_maps.is_empty() {
+            open_cell.map_many(&zero_maps).await?;
+            self.peer.acks.made_taking().await;
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) async fn detach_disk(&self) {
+        self.dax_disk.lock().await.take();
     }
 
     #[cfg(target_os = "linux")]
@@ -1750,6 +2026,123 @@ impl GuestBackend for Connection {
     async fn grant(&self, ceiling: u64) -> Result<(), Errno> {
         self.serving()?.grant(ceiling)
     }
+}
+
+/// State of an attached `F_DAX` + `F_DISK` block device on macOS HVF.
+#[cfg(target_os = "macos")]
+pub(super) struct DaxDisk {
+    blocks: Arc<block_device::BlockDevice>,
+    window_len: u64,
+    size: u64,
+    /// Map of 2 MiB chunk index -> exclusive byte offset up to which that chunk has been mapped
+    /// into `OpenCell`'s `DaxWindow` (handles online grow inside a partially-mapped tail chunk).
+    mapped_chunks: std::collections::BTreeMap<u64, u64>,
+    /// Sorted, non-overlapping byte ranges discarded since the last `blocks.flush()`, overlaid
+    /// onto `blocks.runs()` so newly faulted chunks never see stale committed extents.
+    pending_discards: Vec<std::ops::Range<u64>>,
+    failed: bool,
+}
+
+#[cfg(target_os = "macos")]
+fn dax_disk_add_range(ranges: &mut Vec<std::ops::Range<u64>>, added: std::ops::Range<u64>) {
+    if added.is_empty() {
+        return;
+    }
+    ranges.push(added);
+    ranges.sort_by_key(|r| r.start);
+    let mut merged: Vec<std::ops::Range<u64>> = Vec::with_capacity(ranges.len());
+    for range in ranges.drain(..) {
+        match merged.last_mut() {
+            Some(last) if range.start <= last.end => last.end = last.end.max(range.end),
+            _ => merged.push(range),
+        }
+    }
+    *ranges = merged;
+}
+
+#[cfg(target_os = "macos")]
+fn dax_disk_overlay_discards(
+    run: std::ops::Range<u64>,
+    contents: Option<block_device::Contents>,
+    discards: &[std::ops::Range<u64>],
+) -> Vec<(std::ops::Range<u64>, Option<block_device::Contents>)> {
+    if discards.is_empty() || !matches!(contents, Some(block_device::Contents::Extent { .. })) {
+        return vec![(run, contents)];
+    }
+    let Some(block_device::Contents::Extent { extent, offset }) = contents else {
+        unreachable!();
+    };
+    let mut out = Vec::new();
+    let mut cursor = run.start;
+    for d in discards {
+        if d.end <= cursor {
+            continue;
+        }
+        if d.start >= run.end {
+            break;
+        }
+        if d.start > cursor {
+            out.push((
+                cursor..d.start,
+                Some(block_device::Contents::Extent {
+                    extent,
+                    offset: offset + (cursor - run.start),
+                }),
+            ));
+        }
+        let zero_end = d.end.min(run.end);
+        out.push((d.start.max(cursor)..zero_end, Some(block_device::Contents::Zeros)));
+        cursor = zero_end;
+    }
+    if cursor < run.end {
+        out.push((
+            cursor..run.end,
+            Some(block_device::Contents::Extent { extent, offset: offset + (cursor - run.start) }),
+        ));
+    }
+    out
+}
+
+/// Reads `units` `(offset: u64, data: [u8; unit])` records from `fd` (untrusted VM process file)
+/// and writes or discards each unit in `blocks`.
+#[cfg(target_os = "macos")]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn apply_dirty_disk_file(
+    blocks: &block_device::BlockDevice,
+    fd: OwnedFd,
+    units: u64,
+    unit: u64,
+    disk_size: u64,
+) -> Result<(), Errno> {
+    use std::io::{Seek as _, SeekFrom};
+    let unit_len = usize::try_from(unit).map_err(|_| Errno::EINVAL)?;
+    // outside the simulation: wraps the received SCM_RIGHTS descriptor from the VM process.
+    let mut file = std::fs::File::from(fd);
+    file.seek(SeekFrom::Start(0)).map_err(|_| Errno::EIO)?;
+    let mut reader = std::io::BufReader::with_capacity(64 << 10, file);
+    let mut off_buf = [0u8; 8];
+    let mut page_buf = vec![0u8; unit_len];
+    let mut done = 0u64;
+    while done < units {
+        reader.read_exact(&mut off_buf).map_err(|_| Errno::EINVAL)?;
+        reader.read_exact(&mut page_buf).map_err(|_| Errno::EINVAL)?;
+        let offset = u64::from_le_bytes(off_buf);
+        let end = offset.checked_add(unit).ok_or(Errno::EINVAL)?;
+        if !offset.is_multiple_of(unit) || end > disk_size {
+            return Err(Errno::EINVAL);
+        }
+        let res = if page_buf.iter().all(|&b| b == 0) {
+            blocks.discard(offset, unit)
+        } else {
+            blocks.write(offset, &page_buf)
+        };
+        if let Err(err) = res {
+            log::error!("cladefsd: writing dirty DAX disk unit at {offset:#x}: {err:#}");
+            return Err(Errno::EIO);
+        }
+        done = done.checked_add(1).ok_or(Errno::EINVAL)?;
+    }
+    Ok(())
 }
 
 /// Creates a close-on-exec wakeup pipe `(read_end, write_end)` so `stop_guest_stream` wakes

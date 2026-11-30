@@ -82,6 +82,10 @@ pub struct ConfigState {
     /// device's path is its own (its load's override, `cladefs_overrides`). A snapshot of a guest
     /// that sent them so, restored without one, refuses its driver's features.
     pub stream: Option<crate::config::StreamConfig>,
+    /// cladefs: whether the window is the cell's block device (`VIRTIO_EXTENT_F_DISK`): carried
+    /// in-memory here rather than inside frozen V3 `State` (Firecracker restores it from
+    /// `virtio_state.avail_features`, libmachine from its own snapshot header).
+    pub disk: bool,
 }
 
 impl From<&Config> for ConfigState {
@@ -96,6 +100,7 @@ impl From<&Config> for ConfigState {
             cladefsd_socket: config.cladefsd_socket.clone(),
             cache_type: config.cache_type,
             stream: config.stream.clone(),
+            disk: config.disk,
         }
     }
 }
@@ -112,8 +117,7 @@ impl From<&ConfigState> for Config {
             cladefsd_socket: config.cladefsd_socket.clone(),
             cache_type: config.cache_type,
             stream: config.stream.clone(),
-            // cladefs board 14870: no disk's device is snapshotted (`SnapshotError::Disk`).
-            disk: false,
+            disk: config.disk,
         }
     }
 }
@@ -312,6 +316,7 @@ impl From<StateV3> for State {
                 },
                 // Never in a snapshot: its restore's own, as its load gives it.
                 stream: None,
+                disk: false,
             },
             window_addr: state.window_addr,
             target: match state.target {
@@ -362,6 +367,7 @@ impl From<StateV2> for State {
                 },
                 // Never in a snapshot: its restore's own, as its load gives it.
                 stream: None,
+                disk: false,
             },
             window_addr: state.window_addr,
             target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
@@ -564,6 +570,7 @@ mod tests {
                 cladefsd_socket: "/cladefsd.sock".into(),
                 cache_type: CacheType::Unsafe,
                 stream: None,
+                disk: false,
             },
             window_addr: Some(1 << 40),
             target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
@@ -599,6 +606,7 @@ mod tests {
                 cladefsd_socket: "/run/cladefsd.sock".into(),
                 cache_type: CacheType::Writeback,
                 stream: None,
+                disk: false,
             },
             window_addr: None,
             target: cladefs::CellSnapshot::Version(cladefs::CellVersion {

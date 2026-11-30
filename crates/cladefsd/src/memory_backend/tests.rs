@@ -3613,3 +3613,83 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
         assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
     }
 }
+
+/// Detaching an `F_DISK` window (`Window::detach_disk`) drops the memory backend's `OpenCell` and
+/// `BlockDevice` references (so `release_cell` can close/hand over the cell), is idempotent, lets
+/// the disk re-attach preserving its grown size and committed data, and allows `Vm::persist` to
+/// snapshot guest RAM cleanly while a disk is attached without disturbing disk contents.
+#[test]
+fn disk_detach_releases_open_cell_and_allows_reattach_and_persist() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(2, (16 * ps) as usize), 0..0);
+    let initial_size: u64 = 1 << 20;
+    let grown_size: u64 = 2 << 20;
+    let window_len: u64 = 4 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_path = versions.dir.path().join("f-disk-detach");
+    let created =
+        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, initial_size));
+    drop(created.unwrap());
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    let baseline_refs = std::sync::Arc::strong_count(&disk_cell);
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "disk-detach-vm", std::time::Duration::from_secs(30));
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    let persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(initial_size));
+    assert!(
+        std::sync::Arc::strong_count(&disk_cell) > baseline_refs,
+        "attached disk must hold an OpenCell reference in Vm"
+    );
+
+    // Grow, dirty, and commit.
+    runtime.block_on(disk_cell.set_capacity(grown_size * 2)).unwrap();
+    assert_eq!(runtime.block_on(window.resize_disk("disk", disk_cell.clone(), grown_size)), Ok(()));
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base, 0x5A, ps as usize);
+        std::ptr::write_bytes(base.add(initial_size as usize), 0xA5, ps as usize);
+    }
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    // Persisting guest memory while the disk is attached succeeds and leaves disk pages intact.
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    let result = persisted.recv().unwrap();
+    let version: Result<cladefs_core::CellVersion, _> = serde_json::from_value(result.clone());
+    assert!(version.is_ok(), "persist failed with attached disk: {result}");
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0x5Au8; ps as usize]);
+    assert_eq!(vmm.read_window(0, initial_size, initial_size + ps), vec![0xA5u8; ps as usize]);
+
+    // Detach drops every `OpenCell` reference held by `Vm` and is idempotent.
+    assert_eq!(runtime.block_on(window.detach_disk("disk", disk_cell.clone())), Ok(()));
+    assert_eq!(
+        std::sync::Arc::strong_count(&disk_cell),
+        baseline_refs,
+        "detach_disk leaked an OpenCell reference in Vm"
+    );
+    assert_eq!(runtime.block_on(window.detach_disk("disk", disk_cell.clone())), Ok(()));
+
+    // Re-attaching (migration abort path) restores the grown size and committed bytes.
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(grown_size));
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0x5Au8; ps as usize]);
+    assert_eq!(vmm.read_window(0, initial_size, initial_size + ps), vec![0xA5u8; ps as usize]);
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+}

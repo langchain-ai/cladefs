@@ -124,7 +124,7 @@ impl ExtentDevice {
                 ExtentCache::Unsafe => virtio_extent::CacheType::Unsafe,
             },
             stream: Some(stream),
-            disk: false,
+            disk: store.disk,
         };
         config
             .validate()

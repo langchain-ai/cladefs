@@ -20,7 +20,7 @@ use cladefs_core::{Commit, MappingContents, VolatileSlice, VolatileSliceMut, Win
 use cladefs_core::{DaxWindow, Errno, OpenCell, SecondStage};
 use local_cell::shared::SharedLock;
 use std::collections::HashMap;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -906,6 +906,10 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         shrinking: Shrinking::new(),
         privates: SharedLock::new("connection privates", Mutex::new(Some(HashMap::new()))),
         resized_acks: SharedLock::new("connection resized_acks", Mutex::new(Some(HashMap::new()))),
+        disk_dirty_acks: SharedLock::new(
+            "connection disk_dirty_acks",
+            Mutex::new(Some(HashMap::new())),
+        ),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         next_vmm_ack: AtomicU64::new(1),
         frozen: AtomicBool::new(false),
@@ -930,6 +934,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         stream_disk_size: AtomicU64::new(0),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         disk_resizing: tokio::sync::Mutex::new(()),
+        #[cfg(all(target_os = "macos", not(madsim)))]
+        dax_disk: tokio::sync::Mutex::new(None),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1000,6 +1006,7 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
     connection.shrinking.stop();
     connection.privates.with(Mutex::lock).take();
     connection.resized_acks.with(Mutex::lock).take();
+    connection.disk_dirty_acks.with(Mutex::lock).take();
     // Its requests received are served still, as they were before it went.
     loop {
         let drained = connection.drained.listen();
@@ -1007,6 +1014,13 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
             break;
         }
         drained.await;
+    }
+    // Detach any attached F_DISK block device from the memory backend (Linux) or DAX disk state
+    // (macOS) before closing the cell so no `OpenCell` reference lingers when `release_cell` hands
+    // the cell over for live migration or connection teardown closes it.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    if connection.is_disk() {
+        connection.detach_disk().await;
     }
     // What it committed is durable before another connection may open its cell.
     let behind = connection.behind.with(Mutex::lock).take();
@@ -1059,8 +1073,8 @@ fn receive(
                 // cladefs: what the stage operations cost, counted before what waits for them goes
                 // on (TASK-91.16). What says so malformed, nothing replies to: it is dropped, as
                 // what isn't said (TASK-160.9).
-                Ok(Some((message, _)))
-                    if [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK]
+                Ok(Some((mut message, _)))
+                    if [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK, DISK_DIRTY_ACK]
                         .contains(&message.header.kind) =>
                 {
                     match Made::decode(&message) {
@@ -1100,13 +1114,25 @@ fn receive(
                                 let _ = reply.send(());
                             }
                         }
+                        Ok(Made::DiskDirtyAck { id, status }) => {
+                            let file = message.fds.pop();
+                            if let Some(reply) = connection
+                                .disk_dirty_acks
+                                .with(Mutex::lock)
+                                .as_mut()
+                                .and_then(|acks| acks.remove(&id))
+                            {
+                                let _ = reply.send(status.map(|units| (units, file)));
+                            }
+                        }
                         Err(errno) => log::warn!(
                             "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
                             match message.header.kind {
                                 ACK => "ACK",
                                 STAGE_COUNTS => "STAGE_COUNTS",
                                 PRIVATE_ACK => "PRIVATE_ACK",
-                                _ => "RESIZED_ACK",
+                                RESIZED_ACK => "RESIZED_ACK",
+                                _ => "DISK_DIRTY_ACK",
                             },
                             message.header,
                         ),
@@ -1627,6 +1653,16 @@ pub(super) struct Connection {
     /// cladefs: guest stream `RESIZED` requests waiting for the VM process's [`RESIZED_ACK`]
     /// (board 15014, hotbed review 247); `None` once the connection stops receiving.
     resized_acks: SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<()>>>>>,
+    /// cladefs: `F_DAX` + `F_DISK` commits waiting for the VM process's [`DISK_DIRTY_ACK`];
+    /// `None` once the connection stops receiving.
+    #[allow(clippy::type_complexity)]
+    disk_dirty_acks: SharedLock<
+        Mutex<
+            Option<
+                HashMap<u64, tokio::sync::oneshot::Sender<Result<(u64, Option<OwnedFd>), Errno>>>,
+            >,
+        >,
+    >,
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     next_vmm_ack: AtomicU64,
     /// cladefs: whether the guest's filesystem is frozen as reported over its stream
@@ -1672,6 +1708,10 @@ pub(super) struct Connection {
     /// Serializes online DAX disk resizes on this connection.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     disk_resizing: tokio::sync::Mutex<()>,
+    /// Attached DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF), holding its `BlockDevice` and
+    /// lazily-mapped chunk table.
+    #[cfg(all(target_os = "macos", not(madsim)))]
+    dax_disk: tokio::sync::Mutex<Option<stream::DaxDisk>>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -1761,6 +1801,10 @@ impl Drop for Connection {
     /// A lock a panic poisoned is taken all the same: what it guards is whole, each changed at
     /// once, and what it holds must go, in this order, whatever panicked.
     fn drop(&mut self) {
+        // Drop any DAX-window disk (`BlockDevice` -> `OpenCellDevice` -> `Arc<OpenCell>`) before
+        // taking `self.open_cell` so `Arc::into_inner(open_cell)` sees the last strong reference.
+        #[cfg(all(target_os = "macos", not(madsim)))]
+        drop(self.dax_disk.get_mut().take());
         let open_cell = self.open_cell.take();
         let window = self.window.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let phase = self.phase.get_mut().get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -1873,7 +1917,7 @@ impl Connection {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, what));
         }
         // cladefs: nor what its stage operations cost, which it says unasked (TASK-91.16).
-        if [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK].contains(&header.kind) {
+        if [ACK, STAGE_COUNTS, PRIVATE_ACK, RESIZED_ACK, DISK_DIRTY_ACK].contains(&header.kind) {
             return Ok(Charge::none(&self));
         }
         // cladefs: one `MAPPINGS` at a time, the next waiting for the last's reply, as the credit
@@ -1961,6 +2005,7 @@ impl Connection {
         self.ending.notify(usize::MAX);
         self.privates.with(Mutex::lock).take();
         self.resized_acks.with(Mutex::lock).take();
+        self.disk_dirty_acks.with(Mutex::lock).take();
     }
 
     /// cladefs: forwards a guest stream `PRIVATE` request for a cell's own DAX window to the VM
@@ -2028,6 +2073,39 @@ impl Connection {
             return Err(Errno::EIO);
         }
         rx.await.map_err(|_| Errno::EIO)
+    }
+
+    /// cladefs: asks the VM process's second stage to re-arm dirty private disk units read-only
+    /// and snapshot their bytes into a temp file (`Told::DiskDirty` / `Made::DiskDirtyAck`).
+    #[cfg(all(target_os = "macos", not(madsim)))]
+    pub(super) async fn request_disk_dirty(&self) -> Result<(u64, Option<OwnedFd>), Errno> {
+        struct Pending<'a> {
+            connection: &'a Connection,
+            id: u64,
+        }
+        impl Drop for Pending<'_> {
+            fn drop(&mut self) {
+                if let Some(acks) = self.connection.disk_dirty_acks.with(Mutex::lock).as_mut() {
+                    acks.remove(&self.id);
+                }
+            }
+        }
+        let id = self.next_vmm_ack.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut acks = self.disk_dirty_acks.with(Mutex::lock);
+            let Some(acks) = acks.as_mut() else {
+                return Err(Errno::EIO);
+            };
+            acks.insert(id, tx);
+        }
+        let _pending = Pending { connection: self, id };
+        let (header, payload) = Told::DiskDirty { id }.encode();
+        if let Err(err) = self.peer.sender.send(header, payload, &[]) {
+            log::warn!("cladefsd: asking a VM process for dirty disk pages: {err}");
+            return Err(Errno::EIO);
+        }
+        rx.await.unwrap_or(Err(Errno::EIO))
     }
 
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
@@ -2315,6 +2393,24 @@ impl Connection {
                 Ok(())
             }
             Request::Mappings { quiescent } => {
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                if self.is_disk() {
+                    if *quiescent {
+                        let _resizing = self.disk_resizing.lock().await;
+                        self.disk_commit(open_cell.clone()).await?;
+                        if !open_cell.is_quiescent()? {
+                            open_cell.commit_ordered(None).await?;
+                        }
+                        if !open_cell.is_quiescent()? {
+                            return Err(Errno::EBUSY);
+                        }
+                    }
+                    if self.frozen.load(Ordering::Acquire) {
+                        reply.flags |= MAPPINGS_FROZEN;
+                    }
+                    *payload = Vec::new();
+                    return Ok(());
+                }
                 if *quiescent && !open_cell.is_quiescent()? {
                     return Err(Errno::EBUSY);
                 }
@@ -2334,6 +2430,20 @@ impl Connection {
                 if *require_frozen && !self.frozen.load(Ordering::Acquire) {
                     return Err(Errno::EPERM);
                 }
+                // For an F_DISK device, flush any dirty disk pages and pending discards into the
+                // cell's `BlockDevice` (and seal any uncommitted dying frees left by
+                // `BlockDevice::flush`) before creating a consistent cell version/checkpoint.
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                let _disk_guard = if self.is_disk() {
+                    let guard = self.disk_resizing.lock().await;
+                    self.disk_commit(open_cell.clone()).await?;
+                    if !open_cell.is_quiescent()? {
+                        open_cell.commit_ordered(None).await?;
+                    }
+                    Some(guard)
+                } else {
+                    None
+                };
                 // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
                 // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window
                 // holds private pages, whose bytes no extent holds (TASK-203). Each refusal says
@@ -2408,7 +2518,14 @@ impl Connection {
                 self.peer.set_window(window.size());
                 // cladefs: its gauges, and its runs' budget, as its VM process says (TASK-111.5).
                 self.report.windowed(window.gauges(), *budget);
+                let window_size = window.size();
                 *self.window.with(Mutex::lock) = Some(window);
+                #[cfg(all(target_os = "macos", not(madsim)))]
+                if self.is_disk() && self.stream_window.get().is_none() {
+                    self.attach_dax_disk(open_cell, window_size).await?;
+                }
+                #[cfg(not(all(target_os = "macos", not(madsim))))]
+                let _ = window_size;
                 Ok(())
             }
             Request::Resized { capacity, took } => {
@@ -2430,6 +2547,10 @@ impl Connection {
         let began = std::time::Instant::now();
         let faulted = async {
             let window = self.window.with(Mutex::lock).clone().ok_or(Errno::EBADF)?;
+            #[cfg(all(target_os = "macos", not(madsim)))]
+            if self.is_disk() && self.stream_window.get().is_none() {
+                self.ensure_dax_disk_chunk(offset).await?;
+            }
             // cladefs: in its turn, as what it pages in holds memory (TASK-149.34).
             let _turn = self.page_ins.acquire().await.map_err(|_| Errno::EIO)?;
             window.fault(offset, cladefs_core::Access::Read).await?;

@@ -1,0 +1,734 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! VM snapshots, forks, and live migration of `F_DISK` DAX block-device VMs (`/dev/vext0`):
+//!
+//! 1. **`dax-disk-snapshot`**:
+//!    - Boots a VM with a 1 GiB DAX window and a 320 MiB `F_DISK` cell (`XFS`, `-o dax=always`).
+//!    - Writes `before-grow` (8 MiB, synced), grows the cell online via `ResizeCell` to 768 MiB,
+//!      runs `xfs_growfs`, writes `after-grow` (8 MiB, synced) plus `dirty-at-snap` (1 MiB,
+//!      **not** `fsync`ed, still dirty in the DAX window!).
+//!    - Pauses the VM (no `fsfreeze`!) and takes a versioned snapshot (`persist_memory`): the
+//!      extent daemon commits dirty disk pages into the disk cell's `BlockDevice` and makes a
+//!      consistent disk cell version alongside the memory cell version, saving the grown capacity.
+//!    - Resumes the original VM and verifies it can keep writing and `xfs_repair -n` passes.
+//!    - Forks two independent VMs from the snapshot: verifies both see `/dev/vext0` at 768 MiB,
+//!      DAX reads all three files (`before-grow`, `after-grow`, `dirty-at-snap`), independent writes
+//!      stay isolated, and `xfs_repair -n` passes on both forks.
+//!
+//! 2. **`dax-disk-live-migration`**:
+//!    - Boots a VM on daemon A with an `F_DISK` cell (`XFS`, `-o dax=always`), takes a base
+//!      memory-backend snapshot, and loads `src` with `track_dirty_pages: true`.
+//!    - Writes `round1` (4 MiB, synced) plus `dirty-abort` (1 MiB, unsynced).
+//!    - Pauses `src`, takes `Diff` snapshot `diff1` with `for_migration: true` (verifies 0 cell
+//!      versions created), exercises abort-safe `PATCH /cladefs/extents Released` (verifies
+//!      `Resume` and `CreateSnapshot` are refused while released), then `Open` + `Resumed`!
+//!    - Verifies `src` continues running, reads `round1` and `dirty-abort`, and writes `round2`.
+//!    - Pauses `src`, takes `Diff` snapshot `diff2` with `for_migration: true`, releases the disk
+//!      cell (`Released`), `SyncCell` on daemon A, `CreateCell` + `PlaceCell(token=2)` on daemon B,
+//!      `PUT /snapshot/load` on `dst` with `serve_forked_memory_with_diffs(&[diff1, diff2])`,
+//!      resumes `dst`, `DropCell` on daemon A.
+//!    - Verifies `dst` sees all files with DAX, writes `after-migration`, unmounts, and passes
+//!      `xfs_repair -n`, with 0 cell versions created on the migrated disk cell.
+
+use macros::{guest, host};
+
+pub struct TestDaxDiskSnapshot;
+pub struct TestDaxDiskLiveMigration;
+
+const MIB: u64 = 1 << 20;
+#[cfg(feature = "host")]
+const WINDOW: u64 = 1024 * MIB;
+const INITIAL: u64 = 320 * MIB;
+const GROWN: u64 = 768 * MIB;
+const SNAP_PORT: u32 = 5071;
+const MIG_PORT: u32 = 5072;
+
+#[cfg_attr(feature = "host", allow(dead_code))]
+fn pattern(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| seed ^ ((i % 251) as u8)).collect()
+}
+
+#[host]
+mod host {
+    use super::*;
+    use crate::common::{
+        cladefs_guest_should_run, control, create_cell, memory_socket, serve_forked_memory,
+        serve_forked_memory_with_diffs, setup_rootfs, spawn_host_daemon,
+    };
+    use crate::vm::{Firecracker, Vm};
+    use crate::{ShouldRun, Test, TestOutcome, TestSetup};
+    use anyhow::{Context, ensure};
+    use cladefs::cladefsd::control::proto::{
+        CreateCellRequest, DropCellRequest, ListCellsRequest, ListVersionsRequest,
+        PlaceCellRequest, ResizeCellRequest, SyncCellRequest,
+    };
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    const CONTAINERFILE: &str = "\
+FROM alpine:3.22
+RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
+";
+
+    const RAM_MIB: u32 = 512;
+
+    fn uds(tag: &str, name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("cladefs-{tag}-{}-{name}.vsock", std::process::id()))
+    }
+
+    fn listen(uds: &Path, port: u32) -> anyhow::Result<UnixListener> {
+        let path = format!("{}_{port}", uds.display());
+        let _ = std::fs::remove_file(&path);
+        UnixListener::bind(&path).with_context(|| format!("binding {path}"))
+    }
+
+    fn hear(reader: &mut BufReader<UnixStream>, expected: &str) -> anyhow::Result<()> {
+        let mut line = String::new();
+        reader.read_line(&mut line)?;
+        ensure!(line.trim() == expected, "guest said {line:?}, expected {expected:?}");
+        Ok(())
+    }
+
+    impl TestDaxDiskSnapshot {
+        fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
+            let root = setup_rootfs(test_setup)?;
+            let dir = &test_setup.tmp_dir;
+            let cladefsd: PathBuf =
+                std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
+            let cell = create_cell(&cladefsd, INITIAL)?;
+
+            // 1. Boot, format XFS + DAX, grow online 320 -> 768 MiB, write dirty data, snapshot.
+            let uds_boot = uds("daxdisk-snap", "boot");
+            let listen_boot = listen(&uds_boot, SNAP_PORT)?;
+            let mut vm = Vm::new(2, RAM_MIB)?;
+            vm.memory_backend(&cladefsd);
+            vm.guest_kernel()?;
+            vm.cell_id_served("disk", cell, INITIAL, 0, &cladefsd);
+            vm.disk_window(WINDOW);
+            vm.read_only_root();
+            vm.vsock(&uds_boot);
+            let mut boot =
+                vm.spawn_api(&root, &test_setup.test_case, "boot", &Vm::api_socket("boot"))?;
+            let mut guest_stream =
+                boot.accept_within(&listen_boot, Some(Duration::from_secs(120)))?;
+            let mut reader = BufReader::new(guest_stream.try_clone()?);
+            hear(&mut reader, "ready-for-grow")?;
+
+            control(&cladefsd)?.call(async |client| {
+                client
+                    .resize_cell(ResizeCellRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        capacity: GROWN,
+                    })
+                    .await
+            })?;
+            writeln!(guest_stream, "grown")?;
+            hear(&mut reader, "ready-for-snapshot")?;
+
+            // Pause without fsfreeze and take a versioned snapshot.
+            boot.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            let snapshot = dir.join("disk-boot.state");
+            let persisted = boot.persist_memory(&snapshot)?;
+            ensure!(persisted.version != 0, "persist made no memory version: {persisted:?}");
+
+            // Resume original VM and confirm it continues writing cleanly after snapshot.
+            drop(reader);
+            drop(guest_stream);
+            boot.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+            let mut orig_stream =
+                boot.accept_within(&listen_boot, Some(Duration::from_secs(120)))?;
+            writeln!(orig_stream, "original")?;
+            hear(&mut BufReader::new(orig_stream), "done-original")?;
+            boot.kill()?;
+
+            // 2. Fork two independent VMs from the snapshot and verify grown size, DAX, dirty
+            //    pages captured at snapshot, and divergence between forks.
+            for fork_name in ["fork-a", "fork-b"] {
+                let uds_fork = uds("daxdisk-snap", fork_name);
+                let listen_fork = listen(&uds_fork, SNAP_PORT)?;
+                let mem_sock = memory_socket(fork_name);
+                let fork_mem = serve_forked_memory(&cladefsd, persisted, &mem_sock)?;
+                let overrides = serde_json::json!([{ "id": "disk", "path_on_host": "0/0" }]);
+                let overrides = Vm::streamed_overrides(overrides, &["disk"], &uds_fork)?;
+                let mut forked =
+                    Firecracker::spawn(dir, fork_name, &Vm::api_socket(fork_name), None, &[])?;
+                forked.memory = Some(fork_mem);
+                forked.request(
+                    "PUT",
+                    "/snapshot/load",
+                    &serde_json::json!({
+                        "snapshot_path": snapshot,
+                        "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock },
+                        "resume_vm": true,
+                        "vsock_override": { "uds_path": uds_fork },
+                        "cladefs_overrides": overrides,
+                    }),
+                )?;
+                let mut stream =
+                    forked.accept_within(&listen_fork, Some(Duration::from_secs(120)))?;
+                writeln!(stream, "{fork_name}")?;
+                hear(&mut BufReader::new(stream), &format!("done-{fork_name}"))?;
+                forked.kill()?;
+            }
+            println!("OK dax-disk-snapshot");
+            Ok(())
+        }
+    }
+
+    impl Test for TestDaxDiskSnapshot {
+        fn should_run(&self) -> ShouldRun {
+            cladefs_guest_should_run()
+        }
+
+        fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
+            Some(crate::rootfs::Image::new(CONTAINERFILE))
+        }
+
+        fn timeout_secs(&self) -> u64 {
+            300
+        }
+
+        fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
+            if let Err(err) = self.run(&test_setup) {
+                eprintln!("{err:#}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+
+        fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
+            let output = String::from_utf8_lossy(&stdout);
+            if !output.contains("OK dax-disk-snapshot") {
+                return TestOutcome::Fail(format!("missing OK dax-disk-snapshot\n{output}"));
+            }
+            TestOutcome::Pass
+        }
+    }
+
+    impl TestDaxDiskLiveMigration {
+        fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
+            let root = setup_rootfs(test_setup)?;
+            let dir = &test_setup.tmp_dir;
+
+            let bucket_dir = dir.join("shared-bucket");
+            std::fs::create_dir_all(&bucket_dir)?;
+            let bucket_url = format!("file://{}/", bucket_dir.display());
+            let src_roots = dir.join("src-cells");
+            let dst_roots = dir.join("dst-cells");
+            std::fs::create_dir_all(&src_roots)?;
+            std::fs::create_dir_all(&dst_roots)?;
+
+            let sockets = tempfile::Builder::new().prefix("cladefs-daxmig").tempdir()?;
+            let src_sock = sockets.path().join("src.sock");
+            let dst_sock = sockets.path().join("dst.sock");
+            let _src_daemon = spawn_host_daemon(
+                test_setup,
+                &src_sock,
+                "src",
+                &[
+                    ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+                    ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
+                    ("CLADEFSD_ROOTS", src_roots.as_os_str()),
+                    ("CLADEFSD_UPLOAD_INTERVAL", std::ffi::OsStr::new("3600")),
+                ],
+                2 << 30,
+            )?;
+            let _dst_daemon = spawn_host_daemon(
+                test_setup,
+                &dst_sock,
+                "dst",
+                &[
+                    ("CLADEFSD_BUCKET", std::ffi::OsStr::new(&bucket_url)),
+                    ("CLADEFSD_TOKEN", std::ffi::OsStr::new("1")),
+                    ("CLADEFSD_ROOTS", dst_roots.as_os_str()),
+                ],
+                2 << 30,
+            )?;
+            let src_ctrl = control(&src_sock)?;
+            let dst_ctrl = control(&dst_sock)?;
+
+            // 1. Boot VM on daemon A, format XFS + DAX, take base snapshot `v1`.
+            let uds_boot = uds("daxdisk-mig", "boot");
+            let listen_boot = listen(&uds_boot, MIG_PORT)?;
+            let mut boot_vm = Vm::new(2, RAM_MIB)?;
+            boot_vm.memory_backend(&src_sock);
+            boot_vm.guest_kernel()?;
+            boot_vm.new_cell_served("disk", INITIAL, 0, &src_sock);
+            boot_vm.disk_window(WINDOW);
+            boot_vm.read_only_root();
+            boot_vm.vsock(&uds_boot);
+            let mut boot_fc =
+                boot_vm.spawn_api(&root, &test_setup.test_case, "boot", &Vm::api_socket("boot"))?;
+            let stream = boot_fc.accept_within(&listen_boot, Some(Duration::from_secs(120)))?;
+            hear(&mut BufReader::new(stream), "boot-ready")?;
+
+            let boot_cells: Vec<_> = src_ctrl
+                .call(async |c| c.list_cells(ListCellsRequest {}).await)?
+                .stores
+                .into_iter()
+                .filter(|c| c.stat.as_ref().is_some_and(|s| s.capacity == INITIAL))
+                .collect();
+            ensure!(boot_cells.len() == 1, "expected 1 boot disk cell, got {}", boot_cells.len());
+            let boot_disk = (boot_cells[0].tenant, boot_cells[0].cell);
+
+            boot_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            let snap_base = dir.join("base.state");
+            let v1 = boot_fc.persist_memory(&snap_base)?;
+            boot_fc.kill()?;
+
+            // Upload both base memory version `v1` and `boot_disk` to the shared bucket so `dst`
+            // on daemon B can fork `v1` and read `disk_src`'s ancestor extents from the bucket.
+            src_ctrl.call(async |c| {
+                c.sync_cell(SyncCellRequest { tenant: v1.tenant, cell: v1.cell }).await
+            })?;
+            src_ctrl.call(async |c| {
+                c.sync_cell(SyncCellRequest { tenant: boot_disk.0, cell: boot_disk.1 }).await
+            })?;
+
+            // 2. Load `src` on daemon A with `track_dirty_pages: true` and find its forked disk cell.
+            let src_before: std::collections::HashSet<(u64, u64)> = src_ctrl
+                .call(async |c| c.list_cells(ListCellsRequest {}).await)?
+                .stores
+                .into_iter()
+                .map(|c| (c.tenant, c.cell))
+                .collect();
+
+            let uds_src = uds("daxdisk-mig", "src");
+            let listen_src = listen(&uds_src, MIG_PORT)?;
+            let mem_src = memory_socket("src");
+            let _src_mem = serve_forked_memory(&src_sock, v1, &mem_src)?;
+            let mut src_fc = Firecracker::spawn(dir, "src", &Vm::api_socket("src"), None, &[])?;
+            src_fc.request(
+                "PUT",
+                "/snapshot/load",
+                &serde_json::json!({
+                    "snapshot_path": snap_base,
+                    "mem_backend": { "backend_type": "Mappings", "backend_path": mem_src },
+                    "track_dirty_pages": true,
+                    "resume_vm": true,
+                    "vsock_override": { "uds_path": uds_src },
+                    "cladefs_overrides": Vm::streamed_overrides(
+                        serde_json::json!([{
+                            "id": "disk",
+                            "path_on_host": "0/0",
+                            "cladefsd_socket": src_sock,
+                        }]),
+                        &["disk"],
+                        &uds_src,
+                    )?,
+                }),
+            )?;
+
+            let disk_src = src_ctrl
+                .call(async |c| c.list_cells(ListCellsRequest {}).await)?
+                .stores
+                .into_iter()
+                .find(|c| {
+                    !src_before.contains(&(c.tenant, c.cell))
+                        && c.stat.as_ref().is_some_and(|s| s.capacity == INITIAL)
+                })
+                .map(|c| (c.tenant, c.cell))
+                .context("finding restored src disk cell")?;
+
+            let mut stream = src_fc.accept_within(&listen_src, Some(Duration::from_secs(120)))?;
+            writeln!(stream, "src")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            hear(&mut reader, "round1-ready")?;
+
+            // 3. Test `for_migration` Diff snapshot + abort-safe `Released` -> `Open` + resume.
+            src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            let diff1 = dir.join("diff1.mem");
+            src_fc.request(
+                "PUT",
+                "/snapshot/create",
+                &serde_json::json!({
+                    "snapshot_type": "Diff",
+                    "snapshot_path": dir.join("mig1.state"),
+                    "mem_file_path": diff1,
+                    "for_migration": true,
+                }),
+            )?;
+            let versions = src_ctrl.call(async |c| {
+                c.list_versions(ListVersionsRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+            })?;
+            ensure!(
+                versions.versions.is_empty(),
+                "for_migration snapshot must create 0 versions: {:?}",
+                versions.versions
+            );
+
+            // Release disk cell; verify Resume & CreateSnapshot are refused while released.
+            src_fc.request(
+                "PATCH",
+                "/cladefs/disk",
+                &serde_json::json!({ "state": "Released" }),
+            )?;
+            ensure!(
+                src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" })).is_err(),
+                "Resume must be refused while disk cell is released"
+            );
+            ensure!(
+                src_fc
+                    .request(
+                        "PUT",
+                        "/snapshot/create",
+                        &serde_json::json!({
+                            "snapshot_type": "Diff",
+                            "snapshot_path": dir.join("released-fail.state"),
+                            "mem_file_path": dir.join("released-fail.mem"),
+                            "for_migration": true,
+                        }),
+                    )
+                    .is_err(),
+                "CreateSnapshot must be refused while disk cell is released"
+            );
+
+            // Abort migration: reopen disk cell and resume `src`.
+            src_fc.request("PATCH", "/cladefs/disk", &serde_json::json!({ "state": "Open" }))?;
+            drop(reader);
+            drop(stream);
+            src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+            let mut stream = src_fc.accept_within(&listen_src, Some(Duration::from_secs(120)))?;
+            writeln!(stream, "continue-after-abort")?;
+            let mut reader = BufReader::new(stream.try_clone()?);
+            hear(&mut reader, "round2-ready")?;
+
+            // 4. Live migrate `src` -> `dst` on daemon B through the shared bucket!
+            let uds_dst = uds("daxdisk-mig", "dst");
+            let listen_dst = listen(&uds_dst, MIG_PORT)?;
+            let mut dst_fc = Firecracker::spawn(dir, "dst", &Vm::api_socket("dst"), None, &[])?;
+
+            src_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
+            let snap_mig2 = dir.join("mig2.state");
+            let diff2 = dir.join("diff2.mem");
+            src_fc.request(
+                "PUT",
+                "/snapshot/create",
+                &serde_json::json!({
+                    "snapshot_type": "Diff",
+                    "snapshot_path": snap_mig2,
+                    "mem_file_path": diff2,
+                    "for_migration": true,
+                }),
+            )?;
+            src_fc.request(
+                "PATCH",
+                "/cladefs/disk",
+                &serde_json::json!({ "state": "Released" }),
+            )?;
+
+            src_ctrl.call(async |c| {
+                c.sync_cell(SyncCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+            })?;
+            dst_ctrl.call(async |c| {
+                c.create_cell(CreateCellRequest {
+                    capacity: INITIAL,
+                    tenant: disk_src.0,
+                    cell: disk_src.1,
+                    ..Default::default()
+                })
+                .await
+            })?;
+            dst_ctrl.call(async |c| {
+                c.place_cell(PlaceCellRequest { tenant: disk_src.0, cell: disk_src.1, token: 2 })
+                    .await
+            })?;
+
+            let mem_dst = memory_socket("dst");
+            let _dst_mem =
+                serve_forked_memory_with_diffs(&dst_sock, v1, &mem_dst, &[diff1, diff2])?;
+            let disk_dst_ref = cladefs::CellId { tenant: disk_src.0, id: disk_src.1 }.to_string();
+            dst_fc.request(
+                "PUT",
+                "/snapshot/load",
+                &serde_json::json!({
+                    "snapshot_path": snap_mig2,
+                    "mem_backend": { "backend_type": "Mappings", "backend_path": mem_dst },
+                    "resume_vm": false,
+                    "vsock_override": { "uds_path": uds_dst },
+                    "cladefs_overrides": Vm::streamed_overrides(
+                        serde_json::json!([{
+                            "id": "disk",
+                            "path_on_host": disk_dst_ref,
+                            "cladefsd_socket": dst_sock,
+                        }]),
+                        &["disk"],
+                        &uds_dst,
+                    )?,
+                }),
+            )?;
+            dst_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Resumed" }))?;
+
+            // Source releases the migrated cell completely after destination starts.
+            drop(reader);
+            drop(stream);
+            src_fc.kill()?;
+            src_ctrl.call(async |c| {
+                c.drop_cell(DropCellRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+            })?;
+
+            let mut dst_stream =
+                dst_fc.accept_within(&listen_dst, Some(Duration::from_secs(120)))?;
+            writeln!(dst_stream, "dst")?;
+            hear(&mut BufReader::new(dst_stream), "done-dst")?;
+            dst_fc.kill()?;
+
+            let dst_versions = dst_ctrl.call(async |c| {
+                c.list_versions(ListVersionsRequest { tenant: disk_src.0, cell: disk_src.1 }).await
+            })?;
+            ensure!(
+                dst_versions.versions.is_empty(),
+                "migrated disk cell must have 0 versions: {:?}",
+                dst_versions.versions
+            );
+
+            println!("OK dax-disk-live-migration");
+            Ok(())
+        }
+    }
+
+    impl Test for TestDaxDiskLiveMigration {
+        fn should_run(&self) -> ShouldRun {
+            cladefs_guest_should_run()
+        }
+
+        fn rootfs_image(&self) -> Option<crate::rootfs::Image> {
+            Some(crate::rootfs::Image::new(CONTAINERFILE))
+        }
+
+        fn timeout_secs(&self) -> u64 {
+            300
+        }
+
+        fn start_vm(self: Box<Self>, test_setup: TestSetup) -> anyhow::Result<()> {
+            if let Err(err) = self.run(&test_setup) {
+                eprintln!("{err:#}");
+                std::process::exit(1);
+            }
+            std::process::exit(0);
+        }
+
+        fn check(self: Box<Self>, stdout: Vec<u8>, _test_setup: TestSetup) -> TestOutcome {
+            let output = String::from_utf8_lossy(&stdout);
+            if !output.contains("OK dax-disk-live-migration") {
+                return TestOutcome::Fail(format!("missing OK dax-disk-live-migration\n{output}"));
+            }
+            TestOutcome::Pass
+        }
+    }
+}
+
+#[guest]
+mod guest {
+    use super::*;
+    use crate::Test;
+    use crate::guest_fxfs::{is_dax, role_from_host, try_vsock_connect};
+    use nix::libc;
+    use std::ffi::CString;
+    use std::fs;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::time::{Duration, Instant};
+
+    const DEVICE: &str = "/dev/vext0";
+    const MNT: &str = "/mnt";
+
+    fn disk_bytes() -> u64 {
+        let sectors: u64 =
+            fs::read_to_string("/sys/block/vext0/size").unwrap().trim().parse().unwrap();
+        sectors * 512
+    }
+
+    fn wait_for_disk_bytes(expected: u64) {
+        let start = Instant::now();
+        while disk_bytes() != expected {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "disk size stayed {}, expected {expected}",
+                disk_bytes()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn run(program: &str, args: &[&str]) {
+        let status = std::process::Command::new(program)
+            .args(args)
+            .stdout(std::process::Stdio::from(std::io::stderr()))
+            .status()
+            .unwrap();
+        assert!(status.success(), "{program} {args:?}: {status}");
+    }
+
+    fn mount_xfs() {
+        let source = CString::new(DEVICE).unwrap();
+        let target = CString::new(MNT).unwrap();
+        let data = CString::new("dax=always").unwrap();
+        // SAFETY: plain NUL-terminated C strings alive for the call.
+        let ret = unsafe {
+            libc::mount(source.as_ptr(), target.as_ptr(), c"xfs".as_ptr(), 0, data.as_ptr().cast())
+        };
+        assert_eq!(ret, 0, "mount xfs -o dax=always: {}", std::io::Error::last_os_error());
+    }
+
+    fn umount() {
+        let target = CString::new(MNT).unwrap();
+        // SAFETY: plain NUL-terminated C string alive for the call.
+        let ret = unsafe { libc::umount(target.as_ptr()) };
+        assert_eq!(ret, 0, "umount: {}", std::io::Error::last_os_error());
+    }
+
+    fn write_file(path: &str, data: &[u8], sync: bool) {
+        let mut f = fs::File::create(path).unwrap();
+        f.write_all(data).unwrap();
+        if sync {
+            f.sync_all().unwrap();
+        }
+    }
+
+    fn verify_file(path: &str, expected: &[u8]) {
+        let mut actual = Vec::with_capacity(expected.len());
+        fs::File::open(path).unwrap().read_to_end(&mut actual).unwrap();
+        assert_eq!(actual, expected, "content mismatch in {path}");
+    }
+
+    fn connect_host(port: u32) -> (fs::File, BufReader<fs::File>) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Ok(stream) = try_vsock_connect(port) {
+                let reader = BufReader::new(stream.try_clone().unwrap());
+                return (stream, reader);
+            }
+            assert!(Instant::now() < deadline, "timed out connecting to host vsock port {port}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Tells the host `msg` on `stream`, waits for the host to pause/reset/close the connection,
+    /// then reconnects via [`role_from_host`] to receive the next command on the resumed or
+    /// restored VM.
+    fn hand_off(port: u32, mut stream: fs::File, msg: &str) -> (String, fs::File) {
+        writeln!(stream, "{msg}").unwrap();
+        let mut wait = String::new();
+        let _ = BufReader::new(stream).read_line(&mut wait);
+        role_from_host(port)
+    }
+
+    impl Test for TestDaxDiskSnapshot {
+        fn in_guest(self: Box<Self>) {
+            assert_eq!(disk_bytes(), INITIAL, "initial disk size");
+            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
+            mount_xfs();
+
+            let before = pattern(8 * MIB as usize, 0x11);
+            let after = pattern(8 * MIB as usize, 0x22);
+            let dirty = pattern(MIB as usize, 0x33);
+
+            write_file("/mnt/before-grow", &before, true);
+            assert!(is_dax("/mnt/before-grow"), "before-grow must be DAX");
+
+            let (mut stream, mut reader) = connect_host(SNAP_PORT);
+            writeln!(stream, "ready-for-grow").unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "grown");
+            wait_for_disk_bytes(GROWN);
+            run("xfs_growfs", &[MNT]);
+
+            write_file("/mnt/after-grow", &after, true);
+            // Leave `dirty-at-snap` unsynced so snapshot must commit dirty DAX disk pages!
+            write_file("/mnt/dirty-at-snap", &dirty, false);
+            assert!(is_dax("/mnt/after-grow"), "after-grow must be DAX");
+            assert!(is_dax("/mnt/dirty-at-snap"), "dirty-at-snap must be DAX");
+
+            // Host pauses, snapshots, then either resumes original or loads a fork.
+            drop(reader);
+            let (who, mut stream) = hand_off(SNAP_PORT, stream, "ready-for-snapshot");
+
+            assert_eq!(disk_bytes(), GROWN, "{who}: disk size must remain GROWN");
+            verify_file("/mnt/before-grow", &before);
+            verify_file("/mnt/after-grow", &after);
+            verify_file("/mnt/dirty-at-snap", &dirty);
+            assert!(is_dax("/mnt/before-grow"), "{who}: before-grow DAX");
+            assert!(is_dax("/mnt/dirty-at-snap"), "{who}: dirty-at-snap DAX");
+
+            // Confirm forks are isolated from each other and from the original VM.
+            for other in ["original", "fork-a", "fork-b"] {
+                if other != who {
+                    assert!(
+                        !fs::exists(format!("/mnt/only-{other}")).unwrap(),
+                        "{who} saw another VM's file only-{other}"
+                    );
+                }
+            }
+            let own = pattern(2 * MIB as usize, who.as_bytes()[who.len() - 1]);
+            write_file(&format!("/mnt/only-{who}"), &own, true);
+            verify_file(&format!("/mnt/only-{who}"), &own);
+
+            umount();
+            run("xfs_repair", &["-n", DEVICE]);
+            writeln!(stream, "done-{who}").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    impl Test for TestDaxDiskLiveMigration {
+        fn in_guest(self: Box<Self>) {
+            assert_eq!(disk_bytes(), INITIAL, "initial disk size");
+            run("mkfs.xfs", &["-q", "-f", "-b", "size=4096", "-m", "reflink=0", DEVICE]);
+            mount_xfs();
+
+            let base_data = pattern(4 * MIB as usize, 0x41);
+            write_file("/mnt/base", &base_data, true);
+            assert!(is_dax("/mnt/base"), "base must be DAX");
+
+            let (stream, _) = connect_host(MIG_PORT);
+            let (who, stream) = hand_off(MIG_PORT, stream, "boot-ready");
+            assert_eq!(who, "src");
+
+            // Round 1 on `src`: synced + dirty unsynced data before abort-safe release/reopen.
+            let round1 = pattern(4 * MIB as usize, 0x52);
+            let dirty_abort = pattern(MIB as usize, 0x63);
+            write_file("/mnt/round1", &round1, true);
+            write_file("/mnt/dirty-abort", &dirty_abort, false);
+
+            // After abort-safe Released -> Open -> Resumed, vsock reconnects and disk stays live.
+            let (next, stream) = hand_off(MIG_PORT, stream, "round1-ready");
+            assert_eq!(next, "continue-after-abort");
+            verify_file("/mnt/base", &base_data);
+            verify_file("/mnt/round1", &round1);
+            verify_file("/mnt/dirty-abort", &dirty_abort);
+
+            // Round 2 on `src`: synced + dirty unsynced data before real live migration to `dst`.
+            let round2 = pattern(4 * MIB as usize, 0x74);
+            let dirty_mig = pattern(MIB as usize, 0x85);
+            write_file("/mnt/round2", &round2, true);
+            write_file("/mnt/dirty-mig", &dirty_mig, false);
+
+            // Resumed on `dst`!
+            let (dst_who, mut stream) = hand_off(MIG_PORT, stream, "round2-ready");
+            assert_eq!(dst_who, "dst");
+            assert_eq!(disk_bytes(), INITIAL, "dst disk size");
+            verify_file("/mnt/base", &base_data);
+            verify_file("/mnt/round1", &round1);
+            verify_file("/mnt/dirty-abort", &dirty_abort);
+            verify_file("/mnt/round2", &round2);
+            verify_file("/mnt/dirty-mig", &dirty_mig);
+            assert!(is_dax("/mnt/round2"), "dst round2 DAX");
+            assert!(is_dax("/mnt/dirty-mig"), "dst dirty-mig DAX");
+
+            let after = pattern(2 * MIB as usize, 0x96);
+            write_file("/mnt/after-migration", &after, true);
+            verify_file("/mnt/after-migration", &after);
+
+            umount();
+            run("xfs_repair", &["-n", DEVICE]);
+            writeln!(stream, "done-dst").unwrap();
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+}

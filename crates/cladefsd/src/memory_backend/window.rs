@@ -74,6 +74,9 @@ pub(super) enum Change {
     Commit,
     /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
     Discard { at: u64, len: u64 },
+    /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
+    /// `BlockDevice` handles so the cell can be closed or handed over ([`Window::detach_disk`]).
+    DetachDisk,
 }
 
 /// A VM's windows, as its extent devices' streams change them: its memory backend, reached.
@@ -178,6 +181,14 @@ impl Window {
         len: u64,
     ) -> Result<(), Errno> {
         self.ask(device, cell, Change::Discard { at, len }).await
+    }
+
+    /// Detaches the attached disk of extent device `device` (serving `cell`), remapping the pmem
+    /// region to `Entry::None` and dropping the backend's `OpenCell`/`BlockDevice`/`Placed`
+    /// handles so the cell can close cleanly on `release_cell` or connection teardown. Idempotent
+    /// if already detached.
+    pub async fn detach_disk(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::DetachDisk).await
     }
 
     /// Asks its memory backend for `change` of extent device `device`'s window, and waits for its

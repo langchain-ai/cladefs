@@ -491,20 +491,32 @@ impl CellClient {
     /// or quiesces and checkpoints a host-local ephemeral cell at its latest commit (`EBUSY` while
     /// an extent is open or the window holds private pages).
     pub fn snapshot_cell(&self) -> Result<CellSnapshot> {
-        self.snapshot_cell_with(false)
+        self.snapshot_cell_with(false, false)
+    }
+
+    /// Snapshots an `F_DISK` block-device cell: skips the local private-page refusal because the
+    /// daemon commits any dirty private disk pages (`DISK_DIRTY`) into the cell's `BlockDevice`
+    /// before creating the version/checkpoint.
+    pub fn snapshot_disk_cell(&self) -> Result<CellSnapshot> {
+        self.snapshot_cell_with(false, true)
     }
 
     /// [`CellClient::snapshot_cell`], also requiring the guest's filesystem to be frozen on the
     /// connection's stream (`FORK_FROZEN`, returning `EPERM` when unfrozen, board 15014).
     pub fn snapshot_cell_frozen(&self) -> Result<CellSnapshot> {
-        self.snapshot_cell_with(true)
+        self.snapshot_cell_with(true, false)
     }
 
-    fn snapshot_cell_with(&self, require_frozen: bool) -> Result<CellSnapshot> {
+    fn snapshot_cell_with(
+        &self,
+        require_frozen: bool,
+        allow_private: bool,
+    ) -> Result<CellSnapshot> {
         // cladefs: not while its window holds private pages, whose bytes no extent holds: a VM
         // restored from the snapshot would read their sources' old bytes (TASK-203). This process
-        // alone knows of them (doc-26).
-        if self.private_pages() > 0 {
+        // alone knows of them (doc-26). `F_DISK` flushes its dirty private pages via `DISK_DIRTY`
+        // inside `Request::Version`.
+        if !allow_private && self.private_pages() > 0 {
             return Err(Errno::EBUSY);
         }
         let reply = self.client.request_blocking(&Request::Version { require_frozen })?;
@@ -876,6 +888,27 @@ impl CellClient {
                     WindowWork::Prefault { offset, len } => {
                         stage.prefault(offset, len);
                     }
+                    WindowWork::DiskDirty { id } => {
+                        #[cfg(target_os = "macos")]
+                        let snapshot = stage.snapshot_dirty_disk();
+                        #[cfg(not(target_os = "macos"))]
+                        let snapshot: std::result::Result<
+                            (u64, Option<OwnedFd>),
+                            Errno,
+                        > = Err(Errno::ENOTSUP);
+                        let (status, file) = match snapshot {
+                            Ok((units, file)) => (Ok(units), file),
+                            Err(errno) => (Err(errno), None),
+                        };
+                        let (header, payload) = Made::DiskDirtyAck { id, status }.encode();
+                        let fd = file.as_ref().map(AsFd::as_fd);
+                        if let Err(err) = client.sender.send(header, &payload, fd.as_slice()) {
+                            if !client.closing.load(Ordering::Acquire) && !client.lost.happened() {
+                                log::error!("acknowledging disk_dirty to the extent daemon: {err}");
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         })
@@ -1241,6 +1274,7 @@ struct CapacityState {
 enum WindowWork {
     MakePrivate { id: u64, offset: u64, len: u64 },
     Prefault { offset: u64, len: u64 },
+    DiskDirty { id: u64 },
 }
 
 /// The connection, its requests waiting for replies, and the window's second stage, which the
@@ -1559,6 +1593,24 @@ impl Client {
                 Ok(Told::Prefault { offset, len }) => {
                     if let Some(tx) = self.window_work.lock().unwrap().as_ref() {
                         let _ = tx.send(WindowWork::Prefault { offset, len });
+                    }
+                    continue;
+                }
+                // cladefs: F_DAX + F_DISK commit asking the second stage for its dirty disk units.
+                Ok(Told::DiskDirty { id }) => {
+                    let sent = self
+                        .window_work
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(WindowWork::DiskDirty { id }).is_ok());
+                    if !sent {
+                        let (header, payload) =
+                            Made::DiskDirtyAck { id, status: Err(Errno::EINVAL) }.encode();
+                        if let Err(err) = self.sender.send(header, &payload, &[]) {
+                            log::error!("refusing disk_dirty to the extent daemon: {err}");
+                            break;
+                        }
                     }
                     continue;
                 }

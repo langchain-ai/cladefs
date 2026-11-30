@@ -28,10 +28,15 @@ use crate::window::{DaxWindowError, PmemWindow, PrefaultGuestMemory, WindowMemor
 pub type OnLost = Arc<dyn Fn() + Send + Sync>;
 
 /// `Ok` if a device `config` describes may have `window`, a pmem device's its VMM placed (board
-/// 14666): it has no window of its own, and its private pages are the window's at most. A disk's
-/// window is a pmem device's alone (board 14870).
+/// 14666): it has no window of its own, and its private pages are the window's at most. On Linux
+/// a disk's window is a pmem device's (`F_PMEM_WINDOW`); on macOS a disk may use its own DAX
+/// window (`F_DAX` + `F_DISK`, Hypervisor.framework).
 fn check_pmem_window(config: &Config, window: Option<PmemWindow>) -> Result<(), Error> {
     let Some(window) = window else {
+        #[cfg(target_os = "macos")]
+        if config.disk && config.dax_window_size.is_some() {
+            return Ok(());
+        }
         if config.disk {
             return Err(Error::DiskWithoutPmemWindow(config.id.clone()));
         }
@@ -465,9 +470,15 @@ impl Device {
                     }
                 };
                 let window = WindowMemory::new(vm, size, at)?;
-                // cladefs: the window copies on write (backlog doc-13).
-                config_space.private_max =
-                    private_max(window.len(), config.dax_private_max_bytes).to_le();
+                // cladefs: the window copies on write (backlog doc-13). For a DAX-window disk
+                // (`F_DAX` + `F_DISK`), default to the full window so every page of the disk can
+                // be dirtied between commits without hitting `ENOMEM`.
+                let max_bytes = if config.disk {
+                    Some(config.dax_private_max_bytes.unwrap_or(window.len()))
+                } else {
+                    config.dax_private_max_bytes
+                };
+                config_space.private_max = private_max(window.len(), max_bytes).to_le();
                 Some(window)
             }
             None => None,
@@ -641,17 +652,45 @@ impl Device {
         if self.cell.is_none() {
             return Err(SnapshotError::Released(id));
         }
+        // cladefs: a disk's window is its cell's block device (`F_DISK`). Guests do not freeze it
+        // with `VIRTIO_EXTENT_T_FREEZE`; on a paused VM the extent daemon commits dirty disk pages
+        // and pending discards into the block device before making a version or checking
+        // quiescence for live migration.
+        if self.config.disk {
+            match mode {
+                SnapshotMode::Versioned => {
+                    let target = self
+                        .cell()
+                        .snapshot_disk_cell()
+                        .map_err(|errno| SnapshotError::Version(id.clone(), errno))?;
+                    self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
+                }
+                SnapshotMode::Migration => {
+                    let (_, frozen) =
+                        self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
+                            if errno == cladefs::Errno::EBUSY {
+                                SnapshotError::NotQuiescent(id.clone())
+                            } else {
+                                SnapshotError::Mappings(id.clone(), errno)
+                            }
+                        })?;
+                    self.notices.set_frozen(frozen);
+                    let target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
+                        tenant: self.cell().tenant(),
+                        cell: self.cell().cell(),
+                        version: 0,
+                    });
+                    self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
+                }
+            }
+            return Ok(());
+        }
         // A pmem window's mappings and private pages are the memory backend's, not the cell's:
         // its persist keeps them, and its restore maps them again (board 14696), as the
         // checks below can't see them. A migration hands the cell over, whose extents' parts the
         // backend holds placed in the window (`release_cell`).
         if self.pmem_window.is_some() && mode == SnapshotMode::Migration {
             return Err(SnapshotError::PmemWindow(id));
-        }
-        // cladefs board 14870: a disk's window is its cell's image, which no persist keeps nor
-        // restore maps again yet.
-        if self.config.disk {
-            return Err(SnapshotError::Disk(id));
         }
         if self.pmem_window.is_some() {
             let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
@@ -714,13 +753,32 @@ impl Device {
         if self.cell.is_none() {
             return Ok(());
         }
+        let id = self.config.id.clone();
+        if self.config.disk {
+            let (_, frozen) =
+                self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
+                    if errno == cladefs::Errno::EBUSY {
+                        ReleaseError::NotQuiescent(id.clone())
+                    } else {
+                        ReleaseError::Mappings(id.clone(), errno)
+                    }
+                })?;
+            self.notices.set_frozen(frozen);
+            if self.window_created {
+                self.released_mappings = Some(Vec::new());
+                self.window_created = false;
+            }
+            // Drops the last `Arc<CellClient>`, detaching the disk from the memory backend (Linux)
+            // or DAX window (macOS) on teardown so `SyncCell`/`HandOverCell` can acquire it alone.
+            drop(self.cell.take());
+            return Ok(());
+        }
         // cladefs hotbed review 219: the memory backend holds the cell's extents' parts placed in
         // a pmem window, which a cell handed over would leave held; no VM of a memory backend's
-        // hands its cells over.
+        // hands its non-disk cells over.
         if self.pmem_window.is_some() {
-            return Err(ReleaseError::PmemWindow(self.config.id.clone()));
+            return Err(ReleaseError::PmemWindow(id));
         }
-        let id = self.config.id.clone();
         let private = self.cell().private_pages();
         if private > 0 {
             return Err(ReleaseError::Private(id, private));
@@ -849,8 +907,14 @@ impl Device {
         let snapshot = self
             .snapshot()
             .expect("an extent device's cell is snapshotted before the device is saved");
+        let mut config = ConfigState::from(&self.config);
+        // Preserve any online resize (`ResizeCell`) rather than writing the initial boot capacity.
+        let (capacity, _) = self.notices.resizing.known();
+        if capacity != 0 {
+            config.capacity = capacity;
+        }
         State {
-            config: ConfigState::from(&self.config),
+            config,
             window_addr: self.window.as_ref().map(WindowMemory::guest_addr),
             target: snapshot.target,
             mappings: snapshot.mappings.iter().map(MappingState::from).collect(),

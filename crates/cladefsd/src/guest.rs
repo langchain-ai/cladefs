@@ -210,6 +210,14 @@ async fn receive(mut receiver: AsyncReceiver, sender: Arc<AsyncSender>, waiting:
                 }
                 continue;
             }
+            Ok(Told::DiskDirty { id }) => {
+                let (header, payload) =
+                    crate::codec::Made::DiskDirtyAck { id, status: Err(Errno::EINVAL) }.encode();
+                if sender.send(header, payload, &[]).is_err() {
+                    break;
+                }
+                continue;
+            }
             Ok(Told::Stage(stage)) => {
                 log::error!(
                     "a simulated guest, with no window, told of a stage operation: {stage:?}"

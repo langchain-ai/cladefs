@@ -211,9 +211,11 @@ pub struct ExtentStore {
     pub cache: ExtentCache,
     /// The vsock port (of the host, CID 2) over which the guest's driver sends its requests of the
     /// cell, and its DAX window's, to the extent daemon, which serves them itself (doc-4's stream,
-    /// `F_STREAM` and `F_STREAM_WINDOW`): unique in its machine. None: they go on the device's
-    /// queues, which this process serves.
+    /// `F_STREAM` and `F_STREAM_WINDOW`): unique in its machine. None: automatically assigned.
     pub stream_port: Option<u32>,
+    /// When `true`, the DAX window backs the cell's block device byte for byte
+    /// (`VIRTIO_EXTENT_F_DISK`, `/dev/vextN`) instead of Fxfs extents. Requires `dax_window_size`.
+    pub disk: bool,
 }
 
 impl ExtentStore {
@@ -230,6 +232,7 @@ impl ExtentStore {
             dax_private_max_bytes: None,
             cache: ExtentCache::Writeback,
             stream_port: None,
+            disk: false,
         }
     }
 }

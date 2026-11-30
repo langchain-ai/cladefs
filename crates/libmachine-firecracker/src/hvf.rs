@@ -579,9 +579,20 @@ fn plan(config: &Value) -> Result<Plan, String> {
         },
     };
     let mut pmems = Vec::new();
+    let mut pmem_window_sizes = std::collections::HashMap::new();
     for device in array(config, "pmem")? {
         if device["root_device"].as_bool().unwrap_or(false) {
             return Err("a pmem root device isn't supported".into());
+        }
+        if let Some(size_mib) = device["size_mib"].as_u64()
+            && device["path_on_host"].is_null()
+        {
+            let id = string(device, "id")?;
+            let bytes = size_mib
+                .checked_shl(20)
+                .ok_or_else(|| format!("pmem {id:?} size_mib {size_mib} overflows"))?;
+            pmem_window_sizes.insert(id, bytes);
+            continue;
         }
         let mut pmem = libmachine::Pmem::new(string(device, "path_on_host")?);
         pmem.read_only = device["read_only"].as_bool().unwrap_or(false);
@@ -628,13 +639,16 @@ fn plan(config: &Value) -> Result<Plan, String> {
         if let Some(id) = device["id"].as_str() {
             store.id = id.to_owned();
         }
-        store.dax_window_size = device["dax_window_size"].as_u64();
+        store.dax_window_size = device["dax_window_size"]
+            .as_u64()
+            .or_else(|| pmem_window_sizes.get(&store.id).copied());
         store.dax_private_max_bytes = device["dax_private_max_bytes"].as_u64();
         store.cache = match device["cache_type"].as_str() {
             Some("Unsafe") => ExtentCache::Unsafe,
             _ => ExtentCache::Writeback,
         };
         store.stream_port = device["stream"]["port"].as_u64().and_then(|p| u32::try_from(p).ok());
+        store.disk = device["disk"].as_bool().unwrap_or(false);
         stores.push(store);
     }
 
@@ -894,7 +908,9 @@ mod tests {
         put_u32(&mut state, 0); // disks: []
         put_u32(&mut state, 2); // extent_stores: 2 devices
         put_snap_bytes(&mut state, &encode_extent_state_v3("dev0", "root", "cell:1:1", old_socket));
+        state.push(0); // disk: false
         put_snap_bytes(&mut state, &encode_extent_state_v3("dev1", "data", "cell:1:2", old_socket));
+        state.push(0); // disk: false
         let kept =
             serde_json::to_vec(&Kept { vsock: None, cladefsd_socket: Some(old_socket.to_owned()) })
                 .unwrap();

@@ -413,6 +413,16 @@ pub struct PrivateCountsBody {
     pub request_ns: u64,
 }
 
+/// Inline body of [`DISK_DIRTY_ACK`] when `status == 0`: how many dirty map-unit records were
+/// written into the attached temporary file descriptor (0 when clean, with no descriptor).
+#[repr(C)]
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+pub struct DiskDirtyBody {
+    pub units: u64,
+}
+
 /// Inline body of [`STAGE_MAP`].
 #[repr(C)]
 #[derive(
@@ -610,7 +620,10 @@ const _: () = {
 /// DAX window to the VM process's second stage, and [`PREFAULT`] asks the VM process to install
 /// and hypervisor-prefault pages mapped for a stream `MAP_PREFAULT`.
 /// Version 31: removed `COMMIT_LOCAL` and `WRITE_LOCAL` (commits are ordered or uploaded alone).
-pub const VERSION: u64 = 31;
+/// Version 32: added [`DISK_DIRTY`]/[`DISK_DIRTY_ACK`] for snapshotting dirty DAX-window disk
+/// pages from a VM process's second stage (macOS HVF `F_DAX` + `F_DISK`), and allowed
+/// [`GUEST_STREAM_DISK`] without a pmem window name.
+pub const VERSION: u64 = 32;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -775,12 +788,17 @@ pub const PRIVATE_ACK: u32 = 36;
 /// to its device configuration space (board 15014): `id` is non-zero, `status` is 0, with no
 /// payload, flags, or descriptors. Nothing replies.
 pub const RESIZED_ACK: u32 = 37;
+/// cladefs: the VM process's answer to a daemon's [`DISK_DIRTY`] request `id`: `id` is non-zero,
+/// `status` is 0 (with [`DiskDirtyBody`] naming how many dirty unit records are in the attached
+/// descriptor when `units > 0`, and no descriptor when `units == 0`) or a negative Linux errno
+/// (empty body, no descriptor). Nothing replies.
+pub const DISK_DIRTY_ACK: u32 = 38;
 /// cladefs: a [`GUEST_STREAM`]'s guest's cache is `Unsafe`.
 pub const GUEST_STREAM_UNSAFE: u32 = 1 << 0;
-/// cladefs: a [`GUEST_STREAM`]'s window, the pmem device it names, is the cell's block device,
-/// byte for byte (doc-4's `F_DISK`, board 14870): the daemon serves the window from the cell's
-/// image, a `COMMIT` writing what the guest wrote in the window into the image, an `UNMAP`
-/// discarding. With a window named alone.
+/// cladefs: a [`GUEST_STREAM`]'s window — either the pmem device it names (`F_PMEM_WINDOW`) or the
+/// connection's own DAX window (`F_DAX`) — is the cell's block device, byte for byte (doc-4's
+/// `F_DISK`, board 14870): the daemon serves the window from the cell's image, a `COMMIT` writing
+/// what the guest wrote in the window into the image, an `UNMAP` discarding.
 pub const GUEST_STREAM_DISK: u32 = 1 << 1;
 /// cladefs: a [`GUEST_STREAM`]'s guest's filesystem is already frozen (restored from a frozen
 /// snapshot or reopened after a frozen migration abort, board 15014).
@@ -899,6 +917,10 @@ pub const MAKE_PRIVATE: u32 = 112;
 /// cladefs: asks the VM process to install and hypervisor-prefault [`RangeBody`] (`offset`, `len`)
 /// of its DAX window for a guest stream `MAP_PREFAULT` hint (board 15014). Nothing replies.
 pub const PREFAULT: u32 = 113;
+/// cladefs: asks the VM process to re-arm dirty private disk units read-only on its DAX window's
+/// second stage and snapshot their bytes for a `F_DAX` + `F_DISK` commit: `id` is non-zero and
+/// echoed back in [`DISK_DIRTY_ACK`].
+pub const DISK_DIRTY: u32 = 114;
 // 107 asked the guest to seal, writable DAX's (TASK-153.15), not reused.
 /// A stage operation the daemon waits for the VM process to acknowledge ([`ACK`]), as it must for
 /// one that takes access to a page away, before it frees the page or shares it.

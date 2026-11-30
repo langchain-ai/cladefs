@@ -128,7 +128,7 @@ its probe on seeing so after `DRIVER_OK`.
 | 11 | `VIRTIO_EXTENT_F_STATS` | The configuration holds `stats_asked`, which changes while the device runs: the host asks for the guest's stats, which it answers with `STATS` (Stats, TASK-111.4). |
 | 13 | `VIRTIO_EXTENT_F_PMEM_WINDOW` | The DAX window is a virtio-pmem device's memory, the `window_len` bytes at `window_start`, not shared memory region 0, and is otherwise as `DAX`'s (The window, boards 14666 and 14804). Never offered with `DAX`. |
 | 15 | `VIRTIO_EXTENT_F_GRANT` | The guest holds a grant of the host's before it writes, which `RESERVE` asks for; the host refuses none of its writes within it for room (The grant, board 14982). |
-| 16 | `VIRTIO_EXTENT_F_DISK` | The window is the cell's block device, byte for byte, which the guest reads and writes in place as a disk (The disk, board 14870): `INFO`'s `capacity` is its bytes, `COMMIT` of no root commits it, `UNMAP` discards; `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE` are refused. Offered with `PMEM_WINDOW`. |
+| 16 | `VIRTIO_EXTENT_F_DISK` | The window is the cell's block device, byte for byte, which the guest reads and writes in place as a disk (The disk, board 14870): `INFO`'s `capacity` is its bytes, `COMMIT` of no root commits it, `UNMAP` discards; `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE` are refused. Offered with `PMEM_WINDOW` (Linux) or `DAX` (macOS HVF). |
 | 32 | `VIRTIO_F_VERSION_1` | Required. |
 
 Bits 1, 9 and 10 were `DAX_WRITE`, `SEAL` and `DAX_COW` (copy on write beside writable mappings,
@@ -342,8 +342,28 @@ over-provisioned above the initial disk size at zero upfront `struct page` cost.
   later reads re-fault those nodes as shared arena mappings (`Entry::File`), bounding VMM private
   RSS without penalizing hot working sets.
 
-Known gaps of the spike: the cell's kind says Fxfs; and snapshots, live migration, and macOS HVF
-for `F_DISK` are still to come.
+#### Snapshots, forks, live migration, and macOS HVF
+
+- **Snapshots and forks.** A paused `F_DISK` VM needs no guest `FREEZE`: before saving device state
+  and persisting guest RAM, the extent daemon commits any dirty disk pages and pending discards into
+  the disk cell's `BlockDevice`, seals uncommitted frees, and makes a consistent cell version (or
+  ephemeral checkpoint) alongside the memory cell version. The memory backend excludes disk regions
+  from its private-page dump and window record; a restored or forked VM attaches the forked disk
+  cell's `BlockDevice` at its committed size (preserving any online `ResizeCell` growth
+  `<= window_len`).
+- **Live migration.** A paused `F_DISK` VM supports no-version `for_migration` snapshots (`Diff`
+  guest-RAM snapshots) and abort-safe cell hand-over (`PATCH /cladefs/{id}` `Released` / `Open`).
+  Releasing commits dirty disk pages and detaches the disk region (`Entry::None`) in the memory
+  backend so `SyncCell` / `HandOverCell` / `DropCell` can acquire the cell alone; reopening on abort
+  re-attaches the disk cell cleanly.
+- **macOS HVF (`F_DAX` + `F_DISK`).** On Hypervisor.framework (`libmachine`), where there is no
+  Linux memory backend or userfaultfd, `F_DISK` pairs with `F_DAX` (64-bit PCI SHM BAR +
+  `HvfSecondStage`). The daemon maps 2 MiB chunks of the `BlockDevice` lazily into the connection's
+  `DaxWindow` on fault; writes trap into `HvfSecondStage`'s private memory, and `COMMIT` /
+  snapshots re-arm dirty units read-only (`CleanPrivate`) and stream their bytes back to the daemon
+  (`DISK_DIRTY` / `DISK_DIRTY_ACK`) to flush into `BlockDevice`.
+
+Remaining known gap: the cell's kind still says Fxfs.
 
 ## Requests
 

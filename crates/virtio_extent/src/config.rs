@@ -8,10 +8,10 @@
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::{
-    DAX_WINDOW_ALIGNMENT, MAX_TAG_LEN, VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_FREE_MANY,
-    VIRTIO_EXTENT_F_FREEZE, VIRTIO_EXTENT_F_GRANT, VIRTIO_EXTENT_F_MAP_MANY,
-    VIRTIO_EXTENT_F_MAP_PREFAULT, VIRTIO_EXTENT_F_RESIZE, VIRTIO_EXTENT_F_STATS,
-    VIRTIO_EXTENT_F_WRITE_COMMIT,
+    DAX_WINDOW_ALIGNMENT, MAX_TAG_LEN, VIRTIO_EXTENT_F_DAX, VIRTIO_EXTENT_F_DISK,
+    VIRTIO_EXTENT_F_FREE_MANY, VIRTIO_EXTENT_F_FREEZE, VIRTIO_EXTENT_F_GRANT,
+    VIRTIO_EXTENT_F_MAP_MANY, VIRTIO_EXTENT_F_MAP_PREFAULT, VIRTIO_EXTENT_F_RESIZE,
+    VIRTIO_EXTENT_F_STATS, VIRTIO_EXTENT_F_WRITE_COMMIT,
 };
 
 /// cladefs: what the device does with the guest's asks for uploaded commits, as a block device's
@@ -159,9 +159,12 @@ impl Config {
             | (1 << VIRTIO_EXTENT_F_FREE_MANY)
             | (1 << VIRTIO_EXTENT_F_STATS);
         if self.dax_window_size.is_some() {
-            features |= (1 << VIRTIO_EXTENT_F_DAX)
-                | (1 << VIRTIO_EXTENT_F_MAP_MANY)
-                | (1 << VIRTIO_EXTENT_F_MAP_PREFAULT);
+            features |= 1 << VIRTIO_EXTENT_F_DAX;
+            if self.disk {
+                features |= 1 << VIRTIO_EXTENT_F_DISK;
+            } else {
+                features |= (1 << VIRTIO_EXTENT_F_MAP_MANY) | (1 << VIRTIO_EXTENT_F_MAP_PREFAULT);
+            }
         }
         // cladefs: a grant, whose RESERVE goes on the stream, holding room for its guest's writes,
         // its filesystem's journal's among them (board 14982).

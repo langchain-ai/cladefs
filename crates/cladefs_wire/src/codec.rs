@@ -710,11 +710,7 @@ impl<'a> Request<'a> {
                 let listener = Area(fd.ok_or(Errno::EINVAL)?);
                 let ordered_only = has(GUEST_STREAM_UNSAFE);
                 let frozen = has(GUEST_STREAM_FROZEN);
-                // A disk is a window's.
                 let disk = has(GUEST_STREAM_DISK);
-                if disk && window.is_none() {
-                    return Err(Errno::EINVAL);
-                }
                 Request::GuestStream { ordered_only, frozen, token: *token, window, disk, listener }
             }
             _ => return Err(Errno::EINVAL),
@@ -866,6 +862,10 @@ pub enum Made {
     /// cladefs: [`RESIZED_ACK`] (board 15014): VM process applied [`Told::Resized`] `id` to its
     /// configuration space.
     ResizedAck { id: u64 },
+    /// cladefs: [`DISK_DIRTY_ACK`]: result of [`Told::DiskDirty`] operation `id`: `Ok(units)` with
+    /// an attached temp file descriptor when `units > 0` (and no descriptor when `units == 0`), or
+    /// `Err(errno)`.
+    DiskDirtyAck { id: u64, status: Result<u64, Errno> },
 }
 
 /// cladefs: what a VM process says of its window's second stage, as [`STAGE_COUNTS`] says it.
@@ -937,17 +937,27 @@ impl Made {
                 (Header { status, ..Header::new(PRIVATE_ACK, id) }, Vec::new())
             }
             Made::ResizedAck { id } => (Header::new(RESIZED_ACK, id), Vec::new()),
+            Made::DiskDirtyAck { id, status } => match status {
+                Ok(units) => (
+                    Header::new(DISK_DIRTY_ACK, id).with_body(&DiskDirtyBody { units }),
+                    Vec::new(),
+                ),
+                Err(errno) => {
+                    (Header { status: -errno.raw(), ..Header::new(DISK_DIRTY_ACK, id) }, Vec::new())
+                }
+            },
         }
     }
 
     /// What `message` says: `EINVAL` unless it is an [`ACK`] (no payload), a [`STAGE_COUNTS`]
     /// (carrying [`PrivateCountsBody`] as its payload), a [`PRIVATE_ACK`] (no payload, non-zero
-    /// `id`, non-positive `status`), or a [`RESIZED_ACK`] (no payload, non-zero `id`, `status == 0`),
-    /// of no flags or descriptors.
+    /// `id`, non-positive `status`), a [`RESIZED_ACK`] (no payload, non-zero `id`, `status == 0`),
+    /// or a [`DISK_DIRTY_ACK`] (no payload, non-zero `id`, 1 descriptor iff `status == 0 && units > 0`),
+    /// of no flags.
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(message: &Message) -> Result<Self, Errno> {
         let Header { kind, flags, id, status, .. } = message.header;
-        if flags != 0 || !message.fds.is_empty() {
+        if flags != 0 || (kind != DISK_DIRTY_ACK && !message.fds.is_empty()) {
             return Err(Errno::EINVAL);
         }
         match kind {
@@ -992,6 +1002,31 @@ impl Made {
                 message.header.decode_empty()?;
                 Ok(Made::ResizedAck { id })
             }
+            DISK_DIRTY_ACK => {
+                if id == 0 || !message.payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                let status = match status {
+                    0 => {
+                        let DiskDirtyBody { units } = message.header.decode_body()?;
+                        let expected_fds = usize::from(units > 0);
+                        if message.fds.len() != expected_fds {
+                            return Err(Errno::EINVAL);
+                        }
+                        Ok(units)
+                    }
+                    neg if neg < 0 => {
+                        message.header.decode_empty()?;
+                        if !message.fds.is_empty() {
+                            return Err(Errno::EINVAL);
+                        }
+                        let raw = neg.checked_neg().ok_or(Errno::EINVAL)?;
+                        Err(Errno::from_raw(raw))
+                    }
+                    _ => return Err(Errno::EINVAL),
+                };
+                Ok(Made::DiskDirtyAck { id, status })
+            }
             _ => Err(Errno::EINVAL),
         }
     }
@@ -1017,6 +1052,10 @@ pub enum Told {
     /// cladefs: [`PREFAULT`]: install and hypervisor-prefault `len` bytes of the DAX window at
     /// `offset` for a guest stream `MAP_PREFAULT` hint (board 15014).
     Prefault { offset: u64, len: u64 },
+    /// cladefs: [`DISK_DIRTY`]: re-arm dirty private disk units read-only on the DAX window's
+    /// second stage and snapshot them for a `F_DAX` + `F_DISK` commit, answering with
+    /// [`Made::DiskDirtyAck`] for `id`.
+    DiskDirty { id: u64 },
 }
 
 impl Told {
@@ -1046,6 +1085,7 @@ impl Told {
                 Header::new(PREFAULT, 0).with_body(&RangeBody { offset: *offset, len: *len }),
                 Vec::new(),
             ),
+            Told::DiskDirty { id } => (Header::new(DISK_DIRTY, *id), Vec::new()),
         }
     }
 
@@ -1104,6 +1144,14 @@ impl Told {
                 let body: RangeBody = header.decode_body()?;
                 check_window_range(body.offset, body.len)?;
                 Ok(Told::Prefault { offset: body.offset, len: body.len })
+            }
+            DISK_DIRTY => {
+                if id == 0 || !payload.is_empty() {
+                    return Err(Errno::EINVAL);
+                }
+                known(0)?;
+                header.decode_empty()?;
+                Ok(Told::DiskDirty { id })
             }
             _ => Stage::decode(header, payload).map(Told::Stage),
         }
@@ -2689,12 +2737,41 @@ mod tests {
         let (resized_ack, resized_ack_payload) = Made::ResizedAck { id: 7 }.encode();
         assert!(resized_ack_payload.is_empty());
         assert_eq!(resized_ack, Header::new(RESIZED_ACK, 7));
+        let (disk_dirty, disk_dirty_payload) = Told::DiskDirty { id: 11 }.encode();
+        assert!(disk_dirty_payload.is_empty());
+        assert_eq!(Told::decode(&disk_dirty, &disk_dirty_payload), Ok(Told::DiskDirty { id: 11 }));
+        assert_eq!(Told::decode(&Header::new(DISK_DIRTY, 0), &[]), Err(Errno::EINVAL));
+        let (disk_clean, _) = Made::DiskDirtyAck { id: 11, status: Ok(0) }.encode();
+        assert_eq!(
+            Made::decode(&Message { header: disk_clean, payload: vec![], fds: vec![] }),
+            Ok(Made::DiskDirtyAck { id: 11, status: Ok(0) })
+        );
+        let (disk_dirty_some, _) = Made::DiskDirtyAck { id: 12, status: Ok(3) }.encode();
+        assert_eq!(
+            Made::decode(&Message { header: disk_dirty_some, payload: vec![], fds: vec![] }),
+            Err(Errno::EINVAL),
+            "units > 0 without fd must be refused"
+        );
+        let fd = OwnedFd::from(tempfile::tempfile().unwrap());
+        assert_eq!(
+            Made::decode(&Message { header: disk_dirty_some, payload: vec![], fds: vec![fd] }),
+            Ok(Made::DiskDirtyAck { id: 12, status: Ok(3) })
+        );
+        let fd_extra = OwnedFd::from(tempfile::tempfile().unwrap());
+        assert_eq!(
+            Made::decode(&Message { header: disk_clean, payload: vec![], fds: vec![fd_extra] }),
+            Err(Errno::EINVAL),
+            "units == 0 with fd must be refused"
+        );
         for bad in [
             Header::new(PRIVATE_ACK, 0),
             Header { status: 1, ..Header::new(PRIVATE_ACK, 1) },
             Header { status: i32::MIN, ..Header::new(PRIVATE_ACK, 1) },
             Header::new(RESIZED_ACK, 0),
             Header { status: -1, ..Header::new(RESIZED_ACK, 1) },
+            Header::new(DISK_DIRTY_ACK, 0),
+            Header { status: 1, ..Header::new(DISK_DIRTY_ACK, 1) },
+            Header { status: i32::MIN, ..Header::new(DISK_DIRTY_ACK, 1) },
         ] {
             let msg = Message { header: bad, payload: vec![], fds: vec![] };
             assert_eq!(Made::decode(&msg), Err(Errno::EINVAL));
@@ -2725,6 +2802,7 @@ mod tests {
                 Told::Resized { id: nonzero_id, capacity: a, took: ask },
                 Told::MakePrivate { id: nonzero_id, offset: priv_offset, len: priv_len },
                 Told::Prefault { offset: priv_offset, len: priv_len },
+                Told::DiskDirty { id: nonzero_id },
             ]);
             for told in told {
                 let (h, p) = told.encode();
@@ -2743,6 +2821,10 @@ mod tests {
                     status: if ask { Ok(()) } else { Err(Errno::ENOMEM) },
                 },
                 Made::ResizedAck { id: nonzero_id },
+                Made::DiskDirtyAck {
+                    id: nonzero_id,
+                    status: if ask { Ok(0) } else { Err(Errno::EIO) },
+                },
             ];
             for made in made {
                 let (header, payload) = made.encode();
@@ -2958,7 +3040,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (31, 0x9908_b6cf_560d_00f6);
+        const WIRE: (u64, u64) = (32, 0x6f1b_7059_fc56_048c);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),
@@ -3031,6 +3113,7 @@ mod tests {
             Told::Resized { id: 4, capacity: 1 << 29, took: true },
             Told::MakePrivate { id: 3, offset: 4096, len: 8192 },
             Told::Prefault { offset: 4096, len: 8192 },
+            Told::DiskDirty { id: 5 },
         ]);
         for told in told {
             let (h, p) = told.encode();
@@ -3046,6 +3129,8 @@ mod tests {
             Made::Counts { stage: other, private: [1, 64, 5, 2, 9] },
             Made::PrivateAck { id: 3, status: Err(Errno::ENOMEM) },
             Made::ResizedAck { id: 4 },
+            Made::DiskDirtyAck { id: 5, status: Ok(3) },
+            Made::DiskDirtyAck { id: 5, status: Err(Errno::EIO) },
         ] {
             let (h, p) = made.encode();
             header(&mut hashed, h);

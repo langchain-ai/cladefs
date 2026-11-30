@@ -65,7 +65,7 @@ use codec::{Decoder, Encoder};
 
 /// The snapshot format this libmachine writes and reads; any other is
 /// refused.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 
 const MAGIC: [u8; 8] = *b"lmsnap\0\0";
 const HEADER_LEN: usize = 64;
@@ -136,6 +136,7 @@ impl MachineHeader {
         e.count(self.extent_stores.len());
         for store in &self.extent_stores {
             e.bytes(&store.encode());
+            e.bool(store.config.disk);
         }
         e.bytes(&self.caller_data);
     }
@@ -164,9 +165,11 @@ impl MachineHeader {
         let n = d.count(4)?;
         let extent_stores = (0..n)
             .map(|_| {
-                virtio_extent::persist::State::decode(d.bytes()?).map_err(|e| {
+                let mut state = virtio_extent::persist::State::decode(d.bytes()?).map_err(|e| {
                     Error::Snapshot(format!("the snapshot's extent store device: {e}"))
-                })
+                })?;
+                state.config.disk = d.bool()?;
+                Ok(state)
             })
             .collect::<Result<_>>()?;
         let caller_data = d.bytes()?.to_vec();
@@ -678,6 +681,7 @@ fn extent_store(state: &virtio_extent::persist::State) -> ExtentStore {
             virtio_extent::CacheType::Unsafe => ExtentCache::Unsafe,
         },
         stream_port: config.stream.as_ref().map(|stream| stream.port),
+        disk: config.disk,
     }
 }
 
