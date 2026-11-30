@@ -2820,19 +2820,29 @@ impl<D: Dir> LocalCell<D> {
         let mut state = self.writable()?;
         let state = &mut *state;
         let packing = state.uncommitted.remove(extent);
-        if let Some(Packing::Own(_)) = packing {
-            // Its raw file, which it is not sealed from, or a write abandoned created.
-            state.unreferenced.doomed.push(open_extent_path(extent));
+        let was_open = packing.is_some();
+        if let Some(Packing::Own(raw)) = packing {
+            // Unlink an unsealed open-extent raw file immediately instead of deferring to
+            // `unreferenced.doomed`: no durable commit references it, and deferring would let a
+            // later `flush()` unlink a newly recreated `open_extent_path(extent)` if the caller
+            // reopens the same `ExtentId` before that flush runs (board 15270).
+            drop(raw);
+            let path = open_extent_path(extent);
+            if let Err(err) = self.dir.remove(&path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                log::warn!("local_cell: removing freed open extent {path}: {err}");
+            }
         }
         let Some(entry) = state.extents.remove(&extent) else { return Ok(()) };
-        if packing.is_some() {
+        if was_open {
             state.uncommitted.shrank(entry.len);
             if let Some(footprint) = self.dir.footprint() {
                 footprint.set_open(state.uncommitted.open_bytes());
             }
         }
         // cladefs: sealed, the cell's own is written no more (TASK-79.6).
-        if packing.is_none() && extent.cell == self.cell.id {
+        if !was_open && extent.cell == self.cell.id {
             state.spent.insert(extent.sequence);
         }
         state.space.removed(entry.len, extent.cell == self.cell.id);
@@ -2841,11 +2851,10 @@ impl<D: Dir> LocalCell<D> {
         // one's goes at once:
         // no commit held it, so that no reader needs it, and what it took of segments is dead
         // space, counted so (TASK-79.2). Of a file of its own it has none, which its seal would
-        // have made, but its raw file, which goes with the next commit: nothing else of it to let
-        // go of, which would take the file the extent's next opening seals at that path
-        // (TASK-79.1). What it took of either its writer wasted, until the next commit
-        // (TASK-79.2).
-        if packing.is_none() {
+        // have made, and its raw file was removed above: nothing else of it to let go of, which
+        // would take the file the extent's next opening seals at that path (TASK-79.1). What it
+        // took of either its writer wasted, until the next commit (TASK-79.2).
+        if !was_open {
             state.segments.displace(extent, &entry.data);
             // cladefs: for the bucket, until the commit that frees it is acknowledged there, as the
             // segment holding its seal is by then (TASK-165.9).
@@ -6135,7 +6144,6 @@ mod tests {
     /// `link_fresh_own`) to fail with non-transient `ENOENT` and permanently fail the cell.
     #[cfg(not(feature = "shuttle"))]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 15270: flush of prior free() unlinks newly recreated open_extent_path(extent) and permanently poisons cell with ENOENT"]
     async fn flush_of_prior_free_must_not_unlink_reopened_own_extent_raw_file() {
         let dir = crate::MemDir::new();
         let description = Description {
