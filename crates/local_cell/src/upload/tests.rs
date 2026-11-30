@@ -1913,7 +1913,6 @@ async fn uploader_with_upload_closed_false_wakes_when_background_framing_complet
 /// v36 segment footers and v36 own-extent footers directly into the storage-1 member bucket,
 /// violating doc-28's storage ratchet contract.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15225: local_cell frames segment and own-extent footers using home host ratchet instead of member bucket storage gate"]
 async fn routed_member_cell_upload_must_respect_member_storage_gate() {
     use bucket_cell::bucket::Bucket as _;
     use bucket_cell::layout::{self, FORMAT_STORAGE_V1};
@@ -1951,7 +1950,11 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
         home.clone(),
         Arc::new(Members(BTreeMap::from([(2, member.clone())]))),
     ));
-    assert_eq!(routed.ratchet().storage(), 2, "home bucket must be on storage 2");
+    assert_eq!(
+        routed.ratchet().storage(),
+        formats::gates::CURRENT_STORAGE,
+        "home bucket must be on current storage version"
+    );
     assert_eq!(
         routed.storage_for(MEMBER_CELL).await.unwrap(),
         1,
@@ -1960,7 +1963,7 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
 
     let tmp = tempfile::tempdir().unwrap();
     let local_host = crate::Host::new();
-    assert_eq!(local_host.bucket().ratchet().storage(), 2);
+    assert_eq!(local_host.bucket().ratchet().storage(), formats::gates::CURRENT_STORAGE);
     let description =
         Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: MEMBER_CELL };
     let dir = blocking(|| {

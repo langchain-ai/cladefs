@@ -105,6 +105,8 @@ pub struct Writer<B: Bucket> {
     /// cladefs: the decoded state its recovery started from, if any ([`Recovered::layer`]), which
     /// its state's map shares, as the cell opened with its state does (TASK-453).
     layer: Option<Arc<State>>,
+    /// Active storage gate version for `cell`'s owning bucket (board 15200).
+    storage: std::sync::atomic::AtomicU32,
 }
 
 struct Inner {
@@ -224,6 +226,7 @@ impl<B: Bucket> Writer<B> {
         let floor = if rules().epoch_sequences { epoch << EPOCH_SHIFT } else { 0 };
         let chain = Chain::new(cell, epoch, held.head.end, state.next_sequence.max(floor));
         let taken = TakenCell::of(held.head.clone(), &state, chain);
+        let storage = bucket.storage_for(cell).await?;
         let checkpoint = held.head.checkpoint.map(|(segment, _)| segment);
         let writer = Self {
             bucket,
@@ -245,6 +248,7 @@ impl<B: Bucket> Writer<B> {
             }),
             keys,
             layer,
+            storage: std::sync::atomic::AtomicU32::new(storage),
         };
         Ok(writer)
     }
@@ -261,10 +265,16 @@ impl<B: Bucket> Writer<B> {
         &self.budget
     }
 
-    /// The bucket layout format version gated by this writer's bucket ratchet (doc-28, board
-    /// 15048).
+    /// The active storage format ratchet version for this writer's cell's owning bucket
+    /// (board 15200).
+    pub fn storage(&self) -> u32 {
+        self.storage.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The bucket layout format version gated by this writer's cell's owning bucket ratchet
+    /// (doc-28, board 15048, board 15200).
     pub fn bucket_format(&self) -> u32 {
-        layout::format_for_storage(self.bucket.ratchet().storage())
+        layout::format_for_storage(self.storage())
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -703,6 +713,9 @@ impl<B: Bucket> Writer<B> {
                 .saturating_mul(3)
                 .max(1)
         };
+        let storage = self.bucket.storage_for(self.cell).await?;
+        self.storage.store(storage, std::sync::atomic::Ordering::Release);
+        let format = layout::format_for_storage(storage);
         let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
         let (state, checkpoint_bytes) = {
             let inner = self.inner();
@@ -714,7 +727,6 @@ impl<B: Bucket> Writer<B> {
                 state.spent.insert_run(start, end);
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
-            let format = layout::format_for_storage(self.bucket.ratchet().storage());
             let (checkpoint_bytes, _kept) =
                 crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
             (state, checkpoint_bytes)
@@ -913,7 +925,9 @@ impl<B: Bucket> Writer<B> {
         let key = layout::checkpoint(self.cell, segment, self.epoch);
         // One this writer wrote before, of the same segment, holds the same extents, perhaps
         // elsewhere: it stands, at its key, written once.
-        let format = layout::format_for_storage(self.bucket.ratchet().storage());
+        let storage = self.bucket.storage_for(self.cell).await?;
+        self.storage.store(storage, std::sync::atomic::Ordering::Release);
+        let format = layout::format_for_storage(storage);
         let (checkpoint, kept) =
             crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
         bucket::create(&*self.bucket, &key, checkpoint).await?;

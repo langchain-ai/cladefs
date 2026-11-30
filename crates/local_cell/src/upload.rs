@@ -2719,6 +2719,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
         let keys = writer.keys().clone();
         let mut recovering = recovering;
+        // Propagate the target cell's owning bucket storage gate into `LocalCell` framing and WAL
+        // recovery so routed member cells respect their member bucket's ratchet (board 15225).
+        recovering.with_bucket_storage(writer.storage());
 
         // cladefs: Fast WAL takeover fencing, recovery, and activation (doc-29).
         let taken_head = writer.head().await;

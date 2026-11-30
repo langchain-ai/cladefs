@@ -392,7 +392,7 @@ impl LocalCheckpoint {
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<(), Error> {
-        let bucket_format = super::bucket_layout_format(dir.host());
+        let bucket_format = super::bucket_layout_format(dir.host(), None);
         let dir_format = crate::layout::format_for_dir(dir);
         dir.replace(LOCAL_CHECKPOINT, &self.encode_as(encrypting, bucket_format, dir_format))
             .context("writing an ephemeral cell's local checkpoint")?;
@@ -583,7 +583,7 @@ impl<D: Dir> Recovering<D> {
         mut options: Options,
         opening: EphemeralOpening,
     ) -> Result<LocalCell<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
@@ -599,7 +599,7 @@ impl<D: Dir> Recovering<D> {
         );
         let segment = |number| SegmentId { cell: cell.id, number };
         // Close any segments left open at a crash in place as Encryption::Sectors.
-        recovered.close(&*dir, cell, &keys, true)?;
+        recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
 
         // Its extents: its parent's version's (if forked), its local checkpoint's over them, its
         // WAL's over those.
@@ -761,6 +761,7 @@ impl<D: Dir> Recovering<D> {
             held,
             keys,
             ephemeral: Some(Ephemeral::of(cell, &checkpoint)),
+            bucket_storage,
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -774,13 +775,13 @@ impl<D: Dir> Recovering<D> {
     /// reading its parent's version from the bucket, closing any open segment left by a crash
     /// (board 14975). Used by `PromoteEphemeralCell` to re-pack live extents into bucket segments.
     pub fn open_ephemeral_delta(self, keys: Arc<Ring>) -> Result<EphemeralDelta<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
         let CellFile { cell, capacity, ephemeral, version, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
         let checkpoint = LocalCheckpoint::read_under(&*dir, &keys.of(cell.id))?;
         // Close any segments left open at a crash in place as `Encryption::Sectors`.
-        recovered.close(&*dir, cell, &keys, true)?;
+        recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
 
         let mut replay = Ephemeral::of(cell, &checkpoint);
         for (footer, number) in &recovered.segments {

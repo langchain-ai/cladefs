@@ -709,6 +709,7 @@ impl Recovered {
         cell: CellId,
         keys: &bucket_cell::keys::Ring,
         sectors: bool,
+        bucket_storage: Option<u32>,
     ) -> Result<(), Error> {
         if self.closing.is_empty() {
             return Ok(());
@@ -737,9 +738,9 @@ impl Recovered {
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
-            let storage = dir
-                .host()
-                .map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage());
+            let storage = bucket_storage
+                .or_else(|| dir.host().map(|h| h.bucket().ratchet().storage()))
+                .unwrap_or(formats::gates::CURRENT_STORAGE);
             let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
                 &footer,
                 bucket_cell::layout::format_for_storage(storage),
@@ -1566,7 +1567,7 @@ mod tests {
     /// a cell opens it holding its keys (TASK-411.9).
     fn recover_closing(dir: &MemDir) -> Result<Recovered, Error> {
         let mut recovered = recover(dir, CELL, None)?;
-        recovered.close(dir, CELL, &bucket_cell::testing::ring([CELL]), false)?;
+        recovered.close(dir, CELL, &bucket_cell::testing::ring([CELL]), false, None)?;
         Ok(recovered)
     }
 
@@ -1641,7 +1642,7 @@ mod tests {
         // Recovered again before it is framed, it holds the same.
         assert_eq!(recover(&dir, CELL, None).unwrap().segments, recovered.segments);
         let keys = bucket_cell::testing::ring([CELL]);
-        recovered.close(&dir, CELL, &keys, false).unwrap();
+        recovered.close(&dir, CELL, &keys, false, None).unwrap();
         assert!(recovered.closing.is_empty());
         assert_eq!((files(&dir, OPEN_SEGMENTS), files(&dir, LOGS)), (vec![], vec![]));
         let path = segment_path(segment(0));

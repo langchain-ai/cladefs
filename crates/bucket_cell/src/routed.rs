@@ -336,30 +336,35 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
     }
 
     async fn storage_for(&self, cell: layout::CellId) -> Result<u32, crate::Error> {
+        let Some(route) = &self.route else {
+            return Ok(self.home.ratchet().storage());
+        };
         let key = layout::head(cell);
-        let mut failures = 0;
+        let Some(number) = layout::routed_to(&key) else {
+            return Ok(self.home.ratchet().storage());
+        };
+        if self.own_number_answered(route).await? == Some(number) {
+            return Ok(self.home.ratchet().storage());
+        }
+        // Retry only transient transport failures while resolving the member bucket; fail fast on
+        // permanent errors such as `Error::NoBucket`, corrupt identity, or refusal (board 15199).
+        let mut failures = 0u32;
         let member = loop {
-            match self.member(&key).await {
+            match self.numbered(number).await {
                 Ok(member) => break member,
-                Err(Error::Refused(refusal)) => {
-                    return Err(crate::bucket::Refused { key, refusal }.into());
-                }
-                // Transient member lookup failure: back off and retry, matching `bucket::get`.
-                Err(_) => {
-                    failures += 1;
+                Err(err) if crate::identity::unreached(&err) => {
+                    failures = failures.saturating_add(1);
                     self.home.pause(failures).await;
                 }
+                Err(err) => return Err(err),
             }
         };
-        match member {
-            Some(member) => match crate::gates::get(&*member).await? {
-                Some(gates) => {
-                    gates.validate()?;
-                    Ok(gates.storage)
-                }
-                None => Ok(formats::gates::OLDEST_STORAGE),
-            },
-            None => Ok(self.home.ratchet().storage()),
+        match crate::gates::get(&*member).await? {
+            Some(gates) => {
+                gates.validate()?;
+                Ok(gates.storage)
+            }
+            None => Ok(formats::gates::OLDEST_STORAGE),
         }
     }
 
@@ -1291,7 +1296,6 @@ mod tests {
     /// (such as `Error::NoBucket`) because `self.member(&key)` collapses all resolution errors into
     /// `Error::Unavailable`, which `storage_for` retries forever.
     #[test]
-    #[ignore = "board 15199: RoutedBucket::storage_for loops forever on permanent NoBucket resolution error"]
     fn storage_for_fails_fast_on_unknown_member_bucket() {
         let home = Arc::new(FailOnSpin(Scripted::new("")));
         block_on(crate::identity::format(&home.0.objects, &Default::default())).unwrap();
@@ -1397,7 +1401,6 @@ mod tests {
     /// `Writer::checkpoint()`, and `Writer::acknowledge_with_checkpoint()`, encoding v36 segments
     /// and checkpoints into the storage-1 member bucket.
     #[test]
-    #[ignore = "board 15200: Writer on RoutedBucket writes v36 segments/checkpoints into storage-1 member bucket"]
     fn routed_writer_respects_member_storage_gate() {
         let home = Arc::new(Scripted::new(""));
         let member = Arc::new(Scripted::new(""));

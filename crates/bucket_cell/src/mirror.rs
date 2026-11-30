@@ -218,7 +218,14 @@ impl Pin {
         layout::hold(parent, at, number, self.run)
     }
 
-    /// The bytes of this mirror run's hold.
+    /// The bytes of this mirror run's hold, encoded for the target parent bucket's layout format
+    /// (board 15205).
+    fn hold_as(&self, format: u32) -> Vec<u8> {
+        layout::encode(&Reference::of_format(self.run, format))
+    }
+
+    /// The bytes of this mirror run's hold in `own`'s format (for tests).
+    #[cfg(test)]
     fn hold(&self) -> Vec<u8> {
         self.bytes.clone()
     }
@@ -482,9 +489,16 @@ async fn hold_then_copy(
 }
 
 /// Creates this run's write-once `hold` (`PutMode::Create`, board 11699): disjoint per run, never
-/// colliding with another mirror run's hold.
-async fn write_hold(bucket: &impl Bucket, hold: &str, pin: &Pin) -> Result<(), Refused> {
-    bucket::create(bucket, hold, pin.hold()).await.map(drop)
+/// colliding with another mirror run's hold. Encodes the hold `Reference` using the target parent
+/// bucket's storage gate rather than `own.ratchet()` (board 15205).
+async fn write_hold(bucket: &impl Bucket, hold: &str, pin: &Pin) -> Result<(), Error> {
+    let storage = match layout::cell_of(hold) {
+        Some(parent) => bucket.storage_for(parent).await?,
+        None => bucket.ratchet().storage(),
+    };
+    let format = layout::format_for_storage(storage);
+    bucket::create(bucket, hold, pin.hold_as(format)).await.map(drop)?;
+    Ok(())
 }
 
 /// Gives a mirror run up: unconditionally deletes this run's own `hold` in the parent's bucket,
@@ -623,6 +637,7 @@ async fn refer_here(
     parent: CellId,
     at: u64,
 ) -> Result<(usize, usize), Error> {
+    let own_format = layout::format_for_storage(own.ratchet().storage());
     let listed = bucket::list(bucket, &layout::origin(parent, at)).await?;
     let mut moved = Vec::new();
     for meta in listed {
@@ -631,8 +646,11 @@ async fn refer_here(
             continue;
         }
         let Some(object) = bucket::get(bucket, &meta.key).await? else { continue };
-        layout::Reference::decode(&object.bytes)?;
-        bucket::create(own, &meta.key, object.bytes).await?;
+        let reference = layout::Reference::decode(&object.bytes)?;
+        // Re-encode the reference under `own`'s storage ratchet so a storage-1 home bucket never
+        // receives v36 bytes copied verbatim from a storage-2 parent bucket (board 15205).
+        let encoded = layout::encode(&Reference::of_format(reference.owner, own_format));
+        bucket::create(own, &meta.key, encoded).await?;
         moved.push(meta.key);
     }
     // A crash with the references written here, still standing there (a test's).
@@ -1208,7 +1226,6 @@ mod tests {
     ///    v36 `Reference` bytes verbatim into the storage-1 home bucket instead of re-encoding for
     ///    `own.ratchet()`.
     #[test]
-    #[ignore = "board 15205: cross-bucket mirror write_hold and refer_here bypass target bucket storage ratchet"]
     fn mirror_respects_storage_ratchet_in_both_buckets() {
         use crate::object_bucket::ObjectBucket;
         use crate::routed::{Resolve, RoutedBucket};

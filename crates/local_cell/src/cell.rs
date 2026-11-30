@@ -234,6 +234,9 @@ pub struct LocalCell<D: Dir> {
     cuts: Mutex<BTreeMap<u64, NewVersion>>,
     /// cladefs: the URL of the bucket its cell is kept in, if its description names one.
     bucket: Option<String>,
+    /// Active storage ratchet version of this cell's owning bucket (board 15225), overriding
+    /// `dir.host().bucket().ratchet().storage()` for routed member buckets.
+    bucket_storage: Option<u32>,
     /// Its directory, taken for this process ([`Dir::take`]), and claimed for its opening
     /// ([`Dir::claim`]): closing it lets go of both, but of the taking what holds it still
     /// ([`LocalCell::hold_dir`]).
@@ -644,6 +647,7 @@ struct Framer<D: Dir> {
     held: Arc<HeldParts>,
     cache_only: Arc<std::sync::atomic::AtomicBool>,
     stop_retries: Arc<std::sync::atomic::AtomicBool>,
+    bucket_storage: Option<u32>,
 }
 
 impl<D: Dir> Clone for Framer<D> {
@@ -658,6 +662,7 @@ impl<D: Dir> Clone for Framer<D> {
             held: self.held.clone(),
             cache_only: self.cache_only.clone(),
             stop_retries: self.stop_retries.clone(),
+            bucket_storage: self.bucket_storage,
         }
     }
 }
@@ -707,7 +712,7 @@ impl<D: Dir> Framer<D> {
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
             drop(state);
-            let bucket_format = bucket_layout_format(self.dir.host());
+            let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
             let framed = whole.and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format));
             state = self.lock();
             if framed.is_ok() {
@@ -954,7 +959,7 @@ impl<D: Dir> Framer<D> {
             };
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
-            let bucket_format = bucket_layout_format(self.dir.host());
+            let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
             match state
                 .standing
                 .whole()
@@ -1137,9 +1142,17 @@ pub struct Recovering<D: Dir> {
     claim: Claim<D>,
     file: CellFile,
     wal: Recovered,
+    /// Owning bucket's active storage gate version, when known from `Bucket::storage_for`
+    /// (board 15225).
+    bucket_storage: Option<u32>,
 }
 
 impl<D: Dir> Recovering<D> {
+    /// Sets the active storage gate version of this cell's owning bucket (board 15225).
+    pub(crate) fn with_bucket_storage(&mut self, storage: u32) {
+        self.bucket_storage = Some(storage);
+    }
+
     /// The cell.
     pub fn cell(&self) -> CellId {
         self.file.cell
@@ -1285,13 +1298,13 @@ impl<D: Dir> Recovering<D> {
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
-        let Self { dir, taken, claim, file, wal: mut recovered } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
         // cladefs: the segments its recovery closed again framed, first, under its keys, as nothing
         // before them is (TASK-411.9).
-        recovered.close(&*dir, cell, &keys, false)?;
+        recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
         // cladefs: what the bucket acknowledged goes into the host's cache by a rename, which can't
         // cross filesystems: a cell elsewhere than any of the cache's JBOD disks is refused, not
         // left to read every segment back from the bucket (TASK-359).
@@ -1442,6 +1455,7 @@ impl<D: Dir> Recovering<D> {
             held,
             keys,
             ephemeral: None,
+            bucket_storage,
         };
         Ok(LocalCell::assemble(
             (dir, taken, claim),
@@ -1475,6 +1489,7 @@ struct Assembled<D: Dir> {
     held: Option<Arc<HeldParts>>,
     keys: Arc<Ring>,
     ephemeral: Option<ephemeral::Ephemeral>,
+    bucket_storage: Option<u32>,
 }
 
 impl<D: Dir> LocalCell<D> {
@@ -1511,6 +1526,7 @@ impl<D: Dir> LocalCell<D> {
             held,
             keys,
             ephemeral,
+            bucket_storage,
         } = assembled;
         // cladefs: its footprint reserves for its own work as it frames and seals: in place, if it
         // is ephemeral (doc-22, board 14868).
@@ -1539,6 +1555,7 @@ impl<D: Dir> LocalCell<D> {
             block_size,
             cell,
             bucket,
+            bucket_storage,
             kind,
             version,
             cuts: Mutex::new(cuts),
@@ -1653,16 +1670,18 @@ pub struct Relocating {
     pub data: Vec<u8>,
 }
 
-fn bucket_layout_format(host: Option<&Arc<crate::Host>>) -> u32 {
-    let storage = host.map_or(formats::gates::CURRENT_STORAGE, |h| h.bucket().ratchet().storage());
+fn bucket_layout_format(host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> u32 {
+    let storage = storage
+        .or_else(|| host.map(|h| h.bucket().ratchet().storage()))
+        .unwrap_or(formats::gates::CURRENT_STORAGE);
     bucket_cell::layout::format_for_storage(storage)
 }
 
 /// cladefs: the footer of `extent`'s own file, the object it is in the bucket: it names the extent,
 /// so that one copied to another's key is refused (`bucket_cell::layout::own_extent`,
 /// TASK-411.3).
-fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>) -> Vec<u8> {
-    bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host))
+fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> Vec<u8> {
+    bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, storage))
 }
 
 /// cladefs: the files at the paths of `leaving` leave a cell directory `dir`, the objects in the
@@ -1863,7 +1882,7 @@ impl<D: Dir> LocalCell<D> {
         };
         ensure!(!file.ephemeral, "ephemeral cells do not use fast WAL remote recovery");
         let wal = crate::wal::drop_all(&*dir, file.cell)?;
-        Ok(Recovering { dir, taken, claim, file, wal })
+        Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
     }
 
     /// opening.
@@ -1884,7 +1903,7 @@ impl<D: Dir> LocalCell<D> {
         let ephemeral =
             if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
         let wal = crate::wal::recover(&*dir, file.cell, ephemeral)?;
-        Ok(Recovering { dir, taken, claim, file, wal })
+        Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
     }
 
     /// cladefs: the sequence numbers of the cell's own extents it freed once sealed, which it
@@ -2512,6 +2531,7 @@ impl<D: Dir> LocalCell<D> {
             held: self.held.clone(),
             cache_only: self.cache_only.clone(),
             stop_retries: self.stop_retries.clone(),
+            bucket_storage: self.bucket_storage,
         }
     }
 
@@ -3694,7 +3714,8 @@ impl<D: Dir> LocalCell<D> {
         match framed {
             Some(file) => {
                 let end = packer.end();
-                let (tail, _parts) = packer.finish_parts(&own_footer(extent, self.dir.host()));
+                let (tail, _parts) =
+                    packer.finish_parts(&own_footer(extent, self.dir.host(), self.bucket_storage));
                 let size = end + tail.len() as u64;
                 if let Err(err) = file.write_at(&tail, end).and_then(|()| file.write_back(0, size))
                 {
@@ -3709,7 +3730,11 @@ impl<D: Dir> LocalCell<D> {
                 let mut in_place = extent_frame::Packer::in_place(raw.sectors().clone());
                 in_place.push_raw_parts(raw_parts);
                 let end = in_place.end();
-                let (tail, parts) = in_place.finish_parts(&own_footer(extent, self.dir.host()));
+                let (tail, parts) = in_place.finish_parts(&own_footer(
+                    extent,
+                    self.dir.host(),
+                    self.bucket_storage,
+                ));
                 Ok((0, StagedOwn::InPlaceFromRaw { extent, raw, parts, tail, end, raw_path, path }))
             }
         }
@@ -3769,7 +3794,8 @@ impl<D: Dir> LocalCell<D> {
                 written::wrote(written::Kind::Own, packed.len());
             }
             let end = packer.end();
-            let (tail, _parts) = packer.finish_parts(&own_footer(extent, self.dir.host()));
+            let (tail, _parts) =
+                packer.finish_parts(&own_footer(extent, self.dir.host(), self.bucket_storage));
             let size = end + tail.len() as u64;
             file.write_at(&tail, end)?;
             written::wrote(written::Kind::Own, tail.len());
@@ -4336,7 +4362,7 @@ impl<D: Dir> LocalCell<D> {
                         }));
                     }
                     let keys = self.keys.clone();
-                    let bucket_format = bucket_layout_format(self.dir.host());
+                    let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
                     Ok(Closed {
                         number,
                         footer,
@@ -4454,7 +4480,7 @@ impl<D: Dir> LocalCell<D> {
                         }));
                     }
                     let keys = self.keys.clone();
-                    let bucket_format = bucket_layout_format(self.dir.host());
+                    let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
                     closed.push(Closed {
                         number,
                         footer,
@@ -4694,7 +4720,7 @@ impl<D: Dir> LocalCell<D> {
         // claim has been released and another opening may own the directory (review 245).
         {
             let mut state = self.state()?;
-            if state.standing.is_closed() {
+            if state.standing.is_closed() || self.opened.with(Mutex::lock).is_none() {
                 return Ok(());
             }
             // Retry any framing or durable-sync work deferred on the caller-thread path.

@@ -388,10 +388,15 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     }
 }
 
-/// Checks that `bucket`'s storage format ratchet supports v36 `Head::promoting` BEFORE writing
-/// any local prepare markers or tokens (board 15048, review 241 finding 1248).
-fn check_storage_gate(bucket: &RoutedBucket, context: &str) -> Result<(), Status> {
-    let storage = bucket.ratchet().storage();
+/// Checks that `cell`'s owning bucket storage format ratchet supports v36 `Head::promoting`
+/// BEFORE writing any local prepare markers or tokens (board 15048, review 241 finding 1248,
+/// board 15200).
+async fn check_storage_gate(
+    bucket: &RoutedBucket,
+    cell: bucket_cell::layout::CellId,
+    context: &str,
+) -> Result<(), Status> {
+    let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
     if storage < bucket_cell::layout::STORAGE_PROMOTING_HEAD {
         return Err(bucket_err_status(
             context,
@@ -501,7 +506,8 @@ async fn prepare_inner(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url)?;
-    check_storage_gate(&bucket, &format!("preparing promotion of {}", meta.cell))?;
+    check_storage_gate(&bucket, meta.cell, &format!("preparing promotion of {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -843,7 +849,7 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url)?;
-    check_storage_gate(&bucket, &format!("promoting {}", meta.cell))?;
+    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
