@@ -618,9 +618,6 @@ struct Vm {
     registered: Option<window::Registered>,
     /// What the reader rings as it passes one on.
     bell: Arc<Bell>,
-    /// What a disk's commit thread rings as it finishes, waking the fault loop at once.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
-    commit_bell: Arc<Bell>,
     /// A persist that came as a map waited for its answer: served after.
     persist_due: Option<PersistAsked>,
     /// Faults read from `uffd` while waiting for a live `Map` answer (`UFFD_FEATURE_EVENT_REMAP`):
@@ -639,6 +636,11 @@ struct Vm {
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
     runtime: tokio::runtime::Handle,
+    /// Persistent worker thread for disk commits (board 14870), spawned lazily on first disk attach.
+    /// Dropped after `Vm::drop` shuts down the socket and after `filling` closes the userfaultfd,
+    /// so joining cannot block on a stuck `peer.read`.
+    #[cfg(target_os = "linux")]
+    committer: Option<CommitWorker>,
 }
 
 impl Vm {
@@ -756,7 +758,6 @@ impl Vm {
             windows,
             registered: None,
             bell: Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?),
-            commit_bell: Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?),
             persist_due: None,
             #[cfg(target_os = "linux")]
             pending_faults: std::collections::VecDeque::new(),
@@ -767,6 +768,8 @@ impl Vm {
             budget: limits.mappings,
             over_budget: false,
             runtime,
+            #[cfg(target_os = "linux")]
+            committer: None,
         };
         // Its regions listed before anything reads its socket but this thread: guest memory's
         // all-hole top-level spans as contiguous `Entry::Zeros` (avoiding per-node UFFD faults and
@@ -1120,6 +1123,10 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
         };
+        #[cfg(target_os = "linux")]
+        if self.committer.is_none() {
+            self.committer = Some(CommitWorker::spawn(&self.peer)?);
+        }
         let disk = Disk {
             cell: cell.clone(),
             blocks,
@@ -1138,9 +1145,9 @@ impl Vm {
     /// window since its last commit (recorded by synchronous uffd-wp faults), re-armed for write
     /// protection before reading so any subsequent store faults into the next commit, written into
     /// its image, and the image committed. Its vCPUs run meanwhile: the reads and image commit run
-    /// on a thread of their own, this one serving faults (including WP faults on re-armed pages).
-    /// `EINVAL` if the window is no disk, `EIO` if the image fails to be written, which fails the
-    /// disk.
+    /// on the VM's persistent commit worker thread, this one serving faults (including WP faults on
+    /// re-armed pages). `EINVAL` if the window is no disk, `EIO` if the image fails to be written,
+    /// which fails the disk.
     #[cfg(not(target_os = "linux"))]
     fn commit_disk(&mut self, _device: &str) -> Result<Result<(), Errno>, String> {
         Ok(Err(Errno::ENOTSUP))
@@ -1160,8 +1167,15 @@ impl Vm {
         }
         let blocks = disk.blocks.clone();
         let dirty = std::mem::take(&mut disk.dirty);
+        if self.committer.is_none() {
+            self.committer = Some(CommitWorker::spawn(&self.peer)?);
+        }
         let ps = page_size();
-        let mut runs: Vec<Range<u64>> = Vec::new();
+        let mut runs = self
+            .committer
+            .as_mut()
+            .map_or_else(Vec::new, |worker| std::mem::take(&mut worker.runs));
+        runs.clear();
         for page in dirty {
             match runs.last_mut() {
                 Some(last) if last.end == page => last.end = page + ps,
@@ -1176,42 +1190,49 @@ impl Vm {
                 .map_err(|err| format!("protecting {:#x}: {err}", base + run.start))?;
         }
         let wp_ns = t0.elapsed().as_nanos() as u64;
-        let peer = self.peer.try_clone().map_err(|err| format!("its VM process: {err}"))?;
-        let done = self.commit_bell.clone();
-        done.answer();
-        let finished = AtomicBool::new(false);
-        let (committed, served) = std::thread::scope(|scope| {
-            let disk = Changed { peer: &peer, base, runs: &runs, blocks: &blocks };
-            let done_ref = &done;
-            let finished_ref = &finished;
-            let committing = scope.spawn(move || {
-                struct Signal<'a>(&'a AtomicBool, &'a Bell);
-                impl Drop for Signal<'_> {
-                    fn drop(&mut self) {
-                        self.0.store(true, Ordering::Release);
-                        self.1.ring();
-                    }
-                }
-                let _signal = Signal(finished_ref, done_ref);
-                disk.commit(wp_ns)
-            });
+        let mut worker = self.committer.take().expect("commit worker spawned above");
+        let bell = worker.bell.clone();
+        bell.answer();
+        let mut disconnected = false;
+        let (committed, served) = if worker.submit(CommitJob { blocks, base, wp_ns }, runs) {
             let mut served = Ok(());
-            // No return while it runs: the scope would wait for it.
-            while !finished.load(Ordering::Acquire) && served.is_ok() {
-                served = match self.uffd().next(100, Some(done.read.as_fd())) {
+            let committed = loop {
+                match worker.try_recv() {
+                    Ok((result, runs)) => {
+                        worker.runs = runs;
+                        break Some(result);
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break Some(Err("it panicked".into()));
+                    }
+                    Err(TryRecvError::Empty) => {}
+                }
+                if served.is_err() {
+                    break None;
+                }
+                served = match self.uffd().next(100, Some(bell.fd())) {
                     Ok(Next::Fault(fault)) => self.fault(fault),
                     Ok(Next::Also) => {
-                        done.answer();
+                        bell.answer();
                         Ok(())
                     }
                     Ok(Next::Nothing) => Ok(()),
                     Err(err) => Err(format!("its faults: {err}")),
                 };
-            }
-            let committed = committing.join().unwrap_or_else(|_| Err("it panicked".into()));
+            };
             (committed, served)
-        });
+        } else {
+            disconnected = true;
+            (Some(Err("it panicked".into())), Ok(()))
+        };
+        if !disconnected {
+            // Put back before `served?` so on a fault error `Vm::drop` shuts down the socket and
+            // closes the userfaultfd before `CommitWorker::drop` joins the worker thread.
+            self.committer = Some(worker);
+        }
         served?;
+        let committed = committed.expect("commit result when fault loop succeeded");
         let Some(disk) = self.regions[index].disk.as_mut() else {
             return Err("a disk gone as it committed".into());
         };
@@ -2481,46 +2502,139 @@ fn node_bytes(blocks: &BlockDevice) -> u64 {
     blocks.node_bytes().next_multiple_of(page_size())
 }
 
-/// A disk's dirty runs, as a commit of it reads them (board 14870): window-relative ranges in the
+/// One disk commit sent to [`CommitWorker`] (board 14870): window-relative dirty ranges in the
 /// VM process's memory from `base`, and the disk's image, `blocks`.
 #[cfg(target_os = "linux")]
-struct Changed<'a> {
-    peer: &'a Peer,
+struct CommitJob {
+    blocks: Arc<BlockDevice>,
     base: u64,
-    runs: &'a [Range<u64>],
-    blocks: &'a BlockDevice,
+    wp_ns: u64,
+}
+
+/// Persistent worker thread that reads dirty disk runs from the VM process, writes them into the
+/// disk's image, and flushes it while the `Vm` thread keeps serving `userfaultfd` faults. Owns a
+/// cloned [`Peer`] and a reusable read buffer so flushes avoid per-commit thread spawns, fd dups,
+/// and buffer allocations.
+#[cfg(target_os = "linux")]
+struct CommitWorker<J = CommitJob> {
+    jobs: Option<mpsc::Sender<(J, Vec<Range<u64>>)>>,
+    done: Receiver<(Result<DiskStats, String>, Vec<Range<u64>>)>,
+    bell: Arc<Bell>,
+    runs: Vec<Range<u64>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 #[cfg(target_os = "linux")]
-impl Changed<'_> {
-    /// Reads `self.runs` from the VM process, writes them into its image (an all-zero page as a
-    /// hole), and commits the image.
-    fn commit(&self, wp_ns: u64) -> Result<DiskStats, String> {
-        let ps = page_size();
-        let max_run = self.runs.iter().map(|run| (run.end - run.start) as usize).max().unwrap_or(0);
-        let mut buf = vec![0u8; max_run.min(PERSIST_CHUNK)];
-        let (mut pages, mut read_ns, mut write_ns) = (0u64, 0u64, 0u64);
-        for run in self.runs {
-            pages += (run.end - run.start) / ps;
-            let mut at = run.start;
-            while at < run.end {
-                let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
-                let t = Instant::now();
-                let addr = self.base + at;
-                (self.peer.read(addr, bytes))
-                    .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
-                read_ns += t.elapsed().as_nanos() as u64;
-                let t = Instant::now();
-                write_pages(self.blocks, at, bytes, ps)?;
-                write_ns += t.elapsed().as_nanos() as u64;
-                at += bytes.len() as u64;
-            }
-        }
-        let t = Instant::now();
-        self.blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
-        let flush_ns = t.elapsed().as_nanos() as u64;
-        Ok(DiskStats { commits: 1, pages, wp_faults: 0, wp_ns, read_ns, write_ns, flush_ns })
+impl CommitWorker<CommitJob> {
+    fn spawn(peer: &Peer) -> Result<Self, String> {
+        let peer = peer.try_clone().map_err(|err| format!("its VM process: {err}"))?;
+        Self::spawn_with(move |buf, job, runs| {
+            commit_runs(&peer, buf, &job.blocks, job.base, runs, job.wp_ns)
+        })
     }
+}
+
+#[cfg(target_os = "linux")]
+impl<J: Send + 'static> CommitWorker<J> {
+    fn spawn_with<F>(mut run: F) -> Result<Self, String>
+    where
+        F: FnMut(&mut Vec<u8>, &J, &[Range<u64>]) -> Result<DiskStats, String> + Send + 'static,
+    {
+        let bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+        let (jobs_tx, jobs_rx) = mpsc::channel::<(J, Vec<Range<u64>>)>();
+        let (done_tx, done_rx) = mpsc::channel();
+        let bell_worker = bell.clone();
+        // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
+        let thread = std::thread::Builder::new()
+            .name("cladefsd disk commit".into())
+            .spawn(move || {
+                struct RingOnExit(Arc<Bell>);
+                impl Drop for RingOnExit {
+                    fn drop(&mut self) {
+                        self.0.ring();
+                    }
+                }
+                // Declared before `done_tx` so on panic `done_tx` drops (disconnecting `done_rx`)
+                // before `RingOnExit` rings `bell`, waking the fault loop immediately.
+                let _on_exit = RingOnExit(bell_worker.clone());
+                let done_tx = done_tx;
+                let mut buf = Vec::new();
+                while let Ok((job, runs)) = jobs_rx.recv() {
+                    let result = run(&mut buf, &job, &runs);
+                    let sent = done_tx.send((result, runs)).is_ok();
+                    bell_worker.ring();
+                    if !sent {
+                        break;
+                    }
+                }
+            })
+            .map_err(|err| format!("spawning disk commit worker: {err}"))?;
+        Ok(Self {
+            jobs: Some(jobs_tx),
+            done: done_rx,
+            bell,
+            runs: Vec::new(),
+            thread: Some(thread),
+        })
+    }
+
+    fn submit(&self, job: J, runs: Vec<Range<u64>>) -> bool {
+        self.jobs.as_ref().is_some_and(|jobs| jobs.send((job, runs)).is_ok())
+    }
+
+    fn try_recv(&self) -> Result<(Result<DiskStats, String>, Vec<Range<u64>>), TryRecvError> {
+        self.done.try_recv()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<J> Drop for CommitWorker<J> {
+    fn drop(&mut self) {
+        self.jobs.take();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Reads `runs` from `peer` at `base`, writes them into `blocks` (all-zero pages as holes), and
+/// commits `blocks`, reusing `buf` across commits.
+#[cfg(target_os = "linux")]
+fn commit_runs(
+    peer: &Peer,
+    buf: &mut Vec<u8>,
+    blocks: &BlockDevice,
+    base: u64,
+    runs: &[Range<u64>],
+    wp_ns: u64,
+) -> Result<DiskStats, String> {
+    let ps = page_size();
+    let max_run = runs.iter().map(|run| (run.end - run.start) as usize).max().unwrap_or(0);
+    let need = max_run.min(PERSIST_CHUNK);
+    if buf.len() < need {
+        buf.resize(need, 0);
+    }
+    let (mut pages, mut read_ns, mut write_ns) = (0u64, 0u64, 0u64);
+    for run in runs {
+        pages += (run.end - run.start) / ps;
+        let mut at = run.start;
+        while at < run.end {
+            let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
+            let t = Instant::now();
+            let addr = base + at;
+            (peer.read(addr, bytes))
+                .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
+            read_ns += t.elapsed().as_nanos() as u64;
+            let t = Instant::now();
+            write_pages(blocks, at, bytes, ps)?;
+            write_ns += t.elapsed().as_nanos() as u64;
+            at += bytes.len() as u64;
+        }
+    }
+    let t = Instant::now();
+    blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
+    let flush_ns = t.elapsed().as_nanos() as u64;
+    Ok(DiskStats { commits: 1, pages, wp_faults: 0, wp_ns, read_ns, write_ns, flush_ns })
 }
 
 /// The record of what a VM's windows map, which a persist kept in its memory cell's image,
@@ -2629,4 +2743,79 @@ fn write_pages(blocks: &BlockDevice, offset: u64, bytes: &[u8], ps: u64) -> Resu
         page = end;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod commit_worker_tests {
+    use super::*;
+    use std::thread::ThreadId;
+
+    #[test]
+    fn commit_worker_reuses_thread_buffer_and_runs() {
+        let seen_threads: Arc<Mutex<Vec<(ThreadId, usize)>>> = Arc::default();
+        let seen = seen_threads.clone();
+        let mut worker = CommitWorker::<u64>::spawn_with(move |buf, &wp_ns, runs| {
+            let need = runs.iter().map(|r| (r.end - r.start) as usize).max().unwrap_or(0);
+            if buf.len() < need {
+                buf.resize(need, 0);
+            }
+            seen.lock().unwrap().push((std::thread::current().id(), buf.capacity()));
+            Ok(DiskStats {
+                commits: 1,
+                pages: runs.len() as u64,
+                wp_faults: 0,
+                wp_ns,
+                read_ns: 0,
+                write_ns: 0,
+                flush_ns: 0,
+            })
+        })
+        .unwrap();
+
+        let mut prev_runs_cap = 0;
+        for i in 1..=3u64 {
+            let mut runs = std::mem::take(&mut worker.runs);
+            runs.clear();
+            runs.push(0..4096 * i);
+            worker.bell.answer();
+            assert!(worker.submit(i * 10, runs));
+            let (res, runs) = loop {
+                match worker.try_recv() {
+                    Ok(done) => break done,
+                    Err(TryRecvError::Empty) => worker.bell.wait(1000).unwrap(),
+                    Err(TryRecvError::Disconnected) => panic!("worker disconnected"),
+                }
+            };
+            let stats = res.unwrap();
+            assert_eq!(stats.commits, 1);
+            assert_eq!(stats.pages, 1);
+            assert_eq!(stats.wp_ns, i * 10);
+            assert!(runs.capacity() >= prev_runs_cap);
+            prev_runs_cap = runs.capacity();
+            worker.runs = runs;
+        }
+
+        let log = seen_threads.lock().unwrap();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].0, log[1].0);
+        assert_eq!(log[1].0, log[2].0);
+        assert!(log[2].1 >= 4096 * 3);
+    }
+
+    #[test]
+    fn commit_worker_panic_rings_bell_and_disconnects() {
+        let worker = CommitWorker::<()>::spawn_with(|_, _, _| -> Result<DiskStats, String> {
+            panic!("boom");
+        })
+        .unwrap();
+        worker.bell.answer();
+        assert!(worker.submit((), vec![0..4096]));
+        loop {
+            match worker.try_recv() {
+                Err(TryRecvError::Disconnected) => break,
+                Err(TryRecvError::Empty) => worker.bell.wait(1000).unwrap(),
+                Ok(_) => panic!("expected disconnect after panic"),
+            }
+        }
+    }
 }
