@@ -50,7 +50,7 @@ use cladefs_core::{
     Commit, Errno, ExtentId, ExtentInfo, OpenCell, VolatileSlice, VolatileSliceMut, WindowMapping,
     WriteBarriers,
 };
-use std::io::{Read, Write};
+use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -196,27 +196,81 @@ impl Reply {
         size_of::<StreamReply>() + self.written.len()
     }
 
-    /// Writes what is left of it to `stream`, waiting for room.
-    fn write_rest(&self, mut stream: &UnixStream) -> std::io::Result<()> {
-        let head = self.head.as_bytes();
-        stream.write_all(head.get(self.skip..).unwrap_or_default())?;
-        stream.write_all(&self.written[self.skip.saturating_sub(head.len())..])
+    /// Writes what is left of it to `stream`, waiting for room up to `stall` without progress
+    /// before failing with `TimedOut` (board 15124): a guest that stops reading replies must not
+    /// pin global `in_flight` budget indefinitely.
+    fn write_rest(&self, stream: &UnixStream, stall: std::time::Duration) -> std::io::Result<()> {
+        let mut skip = self.skip;
+        let total = self.len();
+        let mut moved = std::time::Instant::now();
+        while skip < total {
+            let wrote = self.write_from(stream, skip)?;
+            if wrote > 0 {
+                skip += wrote;
+                moved = std::time::Instant::now();
+                continue;
+            }
+            let left = stall.saturating_sub(moved.elapsed());
+            if left.is_zero() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("guest stream took no reply bytes for {stall:?}"),
+                ));
+            }
+            let wait_ms =
+                i32::try_from(left.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX).max(1);
+            let mut pfd =
+                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+            // SAFETY: Polls a socket descriptor this holds.
+            let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 && moved.elapsed() >= stall {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("guest stream took no reply bytes for {stall:?}"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Writes what it can of it to `stream` now, without waiting (`MSG_DONTWAIT`): the bytes it
     /// wrote, 0 if the stream's socket is full.
     fn write_now(&self, stream: &UnixStream) -> std::io::Result<usize> {
-        let iov = [
-            libc::iovec {
-                iov_base: self.head.as_bytes().as_ptr() as *mut _,
-                iov_len: size_of::<StreamReply>(),
-            },
-            libc::iovec { iov_base: self.written.as_ptr() as *mut _, iov_len: self.written.len() },
-        ];
+        self.write_from(stream, 0)
+    }
+
+    /// Writes what it can of it from byte `skip` to `stream` now, without waiting
+    /// (`MSG_DONTWAIT`): the bytes it wrote, 0 if the stream's socket is full.
+    fn write_from(&self, stream: &UnixStream, skip: usize) -> std::io::Result<usize> {
+        let head = self.head.as_bytes();
+        let head_rest = head.get(skip..).unwrap_or_default();
+        let body_rest = &self.written[skip.saturating_sub(head.len())..];
+        let mut iov = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 2];
+        let mut iov_len = 0;
+        if !head_rest.is_empty() {
+            iov[iov_len] =
+                libc::iovec { iov_base: head_rest.as_ptr() as *mut _, iov_len: head_rest.len() };
+            iov_len += 1;
+        }
+        if !body_rest.is_empty() {
+            iov[iov_len] =
+                libc::iovec { iov_base: body_rest.as_ptr() as *mut _, iov_len: body_rest.len() };
+            iov_len += 1;
+        }
+        if iov_len == 0 {
+            return Ok(0);
+        }
         // SAFETY: Zeroes are no name, no control data, and no flags; its padding, on musl, private.
         let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
-        message.msg_iov = iov.as_ptr() as *mut _;
-        message.msg_iovlen = iov.len() as _;
+        message.msg_iov = iov.as_mut_ptr();
+        message.msg_iovlen = iov_len as _;
         loop {
             // macOS's sockets say `SO_NOSIGPIPE` as they are accepted ([`accept`]).
             #[cfg(target_os = "linux")]
@@ -268,9 +322,9 @@ impl Writer {
     /// credit: the stream shut down if it fails.
     fn write(&self, writing: &mut Writing, reply: Reply, credit: &Credit) {
         if !writing.failed
-            && let Err(err) = reply.write_rest(&self.stream)
+            && let Err(err) = reply.write_rest(&self.stream, super::stall_bound())
         {
-            log::info!("cladefsd: replying on a guest's stream: {err}");
+            log::warn!("cladefsd: replying on a guest's stream: {err}");
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
             writing.failed = true;
         }

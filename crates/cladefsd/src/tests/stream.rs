@@ -578,11 +578,10 @@ fn streams_are_accepted_again_once_descriptors_free() {
     rig.finish();
 }
 
-/// A guest stream that stops reading replies while keeping its VM control socket healthy blocks
-/// `write_replies` forever with no write timeout or watchdog, pinning up to `STREAM_BYTES` (64 MiB)
-/// of `tenant.in_flight` and global `total_in_flight` and permanently starving other tenants.
+/// A guest stream that stops reading replies while keeping its VM control socket healthy must be
+/// torn down by the reply stall timeout (`STALL`), releasing its global `total_in_flight` budget
+/// so other tenants are not starved (board 15124).
 #[test]
-#[ignore = "board 15124: stalled guest stream pins global in-flight budget and starves other tenants"]
 fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
     use crate::client::Opening;
     use crate::server::{Tenant, serve_connection};
@@ -835,4 +834,49 @@ fn private_on_stream_makes_dax_pages_private() {
     rig.finish();
     // SAFETY: Unmaps the window created above after `rig` dropped the cell.
     assert_eq!(unsafe { libc::munmap(addr, window_size as usize) }, 0);
+}
+
+/// board 15124: a guest stream that keeps making read progress across more than `STALL` total wall
+/// time is not killed prematurely, while a stream that stops reading is torn down so the guest can
+/// reconnect and continue cleanly.
+#[test]
+fn guest_stream_stall_timeout_allows_progress_and_clean_reconnect() {
+    use std::io::Read as _;
+    use std::time::Duration;
+
+    crate::server::STALL_GIVEN.set(Duration::from_millis(300)).unwrap();
+    let rig = Rig::new();
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let writable = (doc4::MAX_TRANSFER as usize) - 64;
+
+    // 1. Slow-but-progressing reader: read an ~8 MiB reply in chunks spaced 30ms apart (~450ms
+    // total, > 300ms STALL) and verify the stream stays alive and completes the reply.
+    let mut progressing = rig.stream();
+    send(&mut progressing, 1, &info, writable);
+    let mut head = doc4::StreamReply::default();
+    progressing.read_exact(head.as_mut_bytes()).unwrap();
+    let body_len = u32::from_le(head.written) as usize;
+    assert_eq!(body_len, writable);
+    let mut remaining = body_len;
+    let mut chunk = vec![0u8; 512 << 10];
+    while remaining > 0 {
+        let take = remaining.min(chunk.len());
+        progressing.read_exact(&mut chunk[..take]).unwrap();
+        remaining -= take;
+        if remaining > 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    // Stream is still usable for another request.
+    assert_eq!(request(&mut progressing, &info, size_of::<Info>() + RESPONSE).1, 0);
+
+    // 2. Stalled reader: send a full ~8 MiB reply and stop reading; daemon tears it down within
+    // STALL so a freshly connected stream can take over without blocking.
+    send(&mut progressing, 2, &info, writable);
+    std::thread::sleep(Duration::from_millis(600));
+    let mut reconnected = rig.stream();
+    assert_eq!(request(&mut reconnected, &info, size_of::<Info>() + RESPONSE).1, 0);
+    drop(progressing);
+    drop(reconnected);
+    rig.finish();
 }
