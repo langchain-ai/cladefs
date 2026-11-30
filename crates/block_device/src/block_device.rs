@@ -1210,4 +1210,25 @@ mod tests {
             "reopen after uncommitted stage() must reclaim staged orphan extents"
         );
     }
+
+    /// `Root::decode` accepts an untrusted `Root` with `minted == u64::MAX`; `BlockDevice::open`
+    /// sets `inner.mint = u64::MAX` and the first `flush()` runs unchecked `next += 1`, panicking
+    /// with arithmetic overflow in debug builds or wrapping sequence numbers to `0` and overwriting
+    /// live earlier extents in release builds.
+    #[test]
+    #[ignore = "board 15311: crafted block_device Root with minted == u64::MAX panics or wraps sequence numbers on flush"]
+    fn crafted_root_with_minted_u64_max_must_not_panic_or_wrap() {
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let crafted = Root { minted: u64::MAX, ..Root::default() };
+        block_on(device.commit_root(&crafted.encode())).unwrap();
+
+        if let Ok(blocks) = BlockDevice::open(DeviceHolder::new(device), Options::default()) {
+            blocks.write(0, &vec![0xAB; BLOCK]).unwrap();
+            let res = blocks.flush();
+            assert!(
+                res.is_err(),
+                "expected flush() on a root with minted == u64::MAX to return Err rather than wrap or succeed: {res:?}"
+            );
+        }
+    }
 }

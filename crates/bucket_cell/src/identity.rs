@@ -703,4 +703,34 @@ mod tests {
             assert_eq!(format(&bucket, &Details::default()).await, Err(refused));
         });
     }
+
+    /// Untrusted `buckets` registry object with `version == u64::MAX`: `parse_registry` accepts it
+    /// and `add` / `record_master_key` run unchecked `changed.version += 1` — panicking in debug
+    /// builds and wrapping to `version = 0` in release builds, after which `spread` (`copy.version
+    /// >= registry.version`) permanently refuses to replicate the updated registry to any bucket.
+    #[test]
+    #[ignore = "board 15310: identity::add overflows registry version == u64::MAX, panicking in debug or permanently splitting bucket registry in release"]
+    fn registry_version_u64_max_must_not_panic_or_split_cluster() {
+        futures::executor::block_on(async {
+            let (root, replica, new_bucket) = (memory(), memory(), memory());
+            format(&root, &Details::default()).await.unwrap();
+            let (mut reg, version) = registry_versioned(&root).await.unwrap().unwrap();
+            reg.version = u64::MAX;
+            let encoded = layout::encode(&reg);
+            bucket::update(&root, layout::BUCKETS, encoded.clone(), &version).await.unwrap();
+            bucket::create(&replica, layout::BUCKETS, encoded).await.unwrap();
+
+            if let Ok((_added, updated)) =
+                add(&root, &Details::default(), &new_bucket, at("memory:///new", "east")).await
+            {
+                assert!(updated.version > 0, "registry version wrapped to 0 after u64::MAX");
+                spread(&updated, &replica).await.unwrap();
+                assert_eq!(
+                    registry(&replica).await.unwrap().as_ref().map(|r| r.buckets.len()),
+                    Some(updated.buckets.len()),
+                    "spread silently skipped replica after registry version wrapped to 0"
+                );
+            }
+        });
+    }
 }

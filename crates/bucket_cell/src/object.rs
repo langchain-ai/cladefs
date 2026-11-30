@@ -210,4 +210,37 @@ mod tests {
         assert_eq!(bucket.served(tail(&*bucket, KEY)).0, Err(corrupt.clone()));
         assert_eq!(Tail::of(KEY, bytes), Err(corrupt));
     }
+
+    /// `Frame::of_trailer` only checks u64 overflow on `footer_len` / `parts() * ENTRY` with no
+    /// upper bound, so `object::tail` trusts an unauthenticated trailer claiming `footer_len = 2 GiB`
+    /// and issues a second unbounded `get_range(0..(2 GiB + TRAILER))` before any CRC or MAC check,
+    /// allowing a tampered bucket object to OOM `cladefsd`.
+    #[test]
+    #[ignore = "board 15312: object::tail issues unbounded second get_range on untrusted trailer footer_len before CRC/MAC check"]
+    fn tail_rejects_unbounded_footer_len_before_second_get_range() {
+        let mut bytes = vec![0u8; TAIL as usize];
+        bytes.extend_from_slice(&layout::with_footer(
+            &[1u8; 64],
+            &"footer",
+            crate::testing::encrypting(layout::test_cell(1)),
+        ));
+        assert!(bytes.len() as u64 > TAIL);
+        let trailer = bytes.len() - extent_frame::TRAILER as usize;
+        // Patch unauthenticated trailer lengths: data_len=0, stored_len=0, footer_len=2 GiB.
+        bytes[trailer..trailer + 8].copy_from_slice(&0u64.to_le_bytes());
+        bytes[trailer + 8..trailer + 16].copy_from_slice(&0u64.to_le_bytes());
+        bytes[trailer + 16..trailer + 24].copy_from_slice(&(2u64 << 30).to_le_bytes());
+
+        let bucket = holding(bytes);
+        let (res, asked) = bucket.served(tail(&*bucket, KEY));
+        assert!(
+            matches!(res, Err(Error::Corrupt(_))),
+            "expected Corrupt for unbounded trailer footer_len, got {res:?}"
+        );
+        assert_eq!(
+            asked.len(),
+            1,
+            "object::tail must reject an unbounded trailer before issuing a second get_range; issued: {asked:?}"
+        );
+    }
 }

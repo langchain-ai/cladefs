@@ -2246,4 +2246,34 @@ mod tests {
             .expect("untrusted Held run past MAX_RAW_SEGMENT_BYTES must be rejected, not panic");
         assert!(recovered.segments.is_empty());
     }
+
+    /// Untrusted WAL `wal` start file with `Slot { serial: u64::MAX, start: Some(10) }`:
+    /// `StartFile::read` accepts `serial == u64::MAX`, and the next `StartFile::write` does
+    /// unchecked `self.serial + 1` — panicking in debug builds and wrapping to `serial = 0` in
+    /// release builds, where `max_by_key(|slot| slot.serial)` on recovery silently rolls the WAL
+    /// start back to the old `u64::MAX` slot.
+    #[test]
+    #[ignore = "board 15309: StartFile::write overflows serial == u64::MAX, panicking in debug or rolling WAL start back in release"]
+    fn adv_start_file_serial_u64_max_must_not_panic_or_roll_back() {
+        let dir = MemDir::new();
+        let file = dir.create(START, false).unwrap();
+        let record = frame_salted(&versioned(&Slot { serial: u64::MAX, start: Some(10) }), 0);
+        file.write_at(&record, (u64::MAX % 2) * SLOT).unwrap();
+        file.sync().unwrap();
+
+        match StartFile::read(&dir) {
+            Err(_) => {}
+            Ok((mut start_file, start)) => {
+                assert_eq!(start, Some(10));
+                if start_file.write(&dir, Some(20)).is_ok() {
+                    let (_, recovered) = StartFile::read(&dir).expect("re-reading start file");
+                    assert_eq!(
+                        recovered,
+                        Some(20),
+                        "StartFile::write wrapped serial u64::MAX to 0 and rolled WAL start back to {recovered:?}"
+                    );
+                }
+            }
+        }
+    }
 }
