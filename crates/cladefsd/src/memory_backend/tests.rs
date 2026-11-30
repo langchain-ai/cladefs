@@ -1125,7 +1125,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         }],
     };
     protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
-    let vmm = FakeVmm { base, size, windows: Vec::new(), uffd: Some(uffd), stream };
+    let vmm = FakeVmm { base, size, windows: Vec::new(), uffd: Some(uffd), wp: false, stream };
     let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     match msg {
         ToVmm::Map { id, region: 0, entries } => {
@@ -1185,8 +1185,14 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         }],
     };
     protocol::send(&stream2, &handshake2, &[uffd2.as_raw_fd()]).unwrap();
-    let vmm2 =
-        FakeVmm { base: base2, size, windows: Vec::new(), uffd: Some(uffd2), stream: stream2 };
+    let vmm2 = FakeVmm {
+        base: base2,
+        size,
+        windows: Vec::new(),
+        uffd: Some(uffd2),
+        wp: false,
+        stream: stream2,
+    };
     let (msg2, fds2) = protocol::recv::<ToVmm>(&vmm2.stream).unwrap();
     match msg2 {
         ToVmm::Map { id, region: 0, entries } => {
