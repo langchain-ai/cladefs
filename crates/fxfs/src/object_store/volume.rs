@@ -191,31 +191,37 @@ impl RootVolume {
         // as it was in the last iteration.
         let volume_dir = self.volume_directory();
         let store = volume_dir.store();
+        let root_store = self.filesystem.root_store();
         let extra_keys = extra_keys.into_iter();
         let mut lock_keys = Vec::with_capacity(extra_keys.size_hint().1.unwrap_or(2) + 2);
         lock_keys.extend(extra_keys);
         lock_keys.push(LockKey::object(store.store_object_id(), volume_dir.object_id()));
         let orig_len = lock_keys.len();
-        let mut transaction = None;
+        let mut transaction: Option<(u64, Vec<u64>, Transaction<'_>)> = None;
         loop {
             lock_keys.truncate(orig_len);
-            let object_id = match volume_dir.lookup(name).await? {
+            let (object_id, locked_objects) = match volume_dir.lookup(name).await? {
                 Some((object_id, ObjectDescriptor::Volume)) => {
                     // We have to ensure that the store isn't flushed while we delete it, because
                     // deleting the store will remove references to it from ObjectManager which are
                     // then updated by flushing.
                     lock_keys.push(LockKey::flush(object_id));
-                    // cladefs: and its layers are locked, as other volumes (snapshots) may share
-                    // them, and release them too.
-                    let root_store = self.filesystem.root_store();
-                    for layer in load_store_info(&root_store, object_id).await?.parent_objects() {
-                        lock_keys.push(LockKey::object(root_store.store_object_id(), layer));
+                    // cladefs: lock the volume's StoreInfo object (`object_id`) and every
+                    // persistent layer in `root_store`, because `delete_volume_impl` adjusts
+                    // their refcounts and snapshots may share those layers (board 15291).
+                    let mut objects =
+                        load_store_info(&root_store, object_id).await?.parent_objects();
+                    objects.push(object_id);
+                    objects.sort_unstable();
+                    objects.dedup();
+                    for &obj in &objects {
+                        lock_keys.push(LockKey::object(root_store.store_object_id(), obj));
                     }
-                    object_id
+                    (object_id, objects)
                 }
                 None => {
                     if allow_not_found {
-                        INVALID_OBJECT_ID
+                        (INVALID_OBJECT_ID, Vec::new())
                     } else {
                         bail!(FxfsError::NotFound);
                     }
@@ -223,14 +229,24 @@ impl RootVolume {
                 _ => bail!(anyhow!(FxfsError::Inconsistent).context("Expected volume")),
             };
 
-            // If the IDs match, return the transaction now.
+            // If both the volume ID and every locked layer/StoreInfo object match what the held
+            // transaction locked, return the transaction now (holding `LockKey::flush(object_id)`
+            // guarantees no concurrent flush can add or replace layers once they match).
             match transaction {
-                Some(result @ (id, _)) if id == object_id => return Ok(result),
+                Some((id, prev_objects, txn))
+                    if id == object_id && prev_objects == locked_objects =>
+                {
+                    return Ok((id, txn));
+                }
                 _ => {}
             }
 
+            // Drop the previous transaction before acquiring a new lock set to avoid self-deadlock
+            // on the locks already held.
+            drop(transaction.take());
             transaction = Some((
                 object_id,
+                locked_objects,
                 store
                     .new_transaction(
                         LockKeys::Vec(lock_keys.clone()),
@@ -476,7 +492,6 @@ mod tests {
         fs.close().await.unwrap();
     }
 
-    #[ignore = "board 15291: RootVolume::acquire_transaction_for_remove_volume omits locks on layers created by a concurrent flush"]
     #[fuchsia_async::run_singlethreaded(test)]
     async fn test_acquire_transaction_for_remove_volume_locks_layers_from_concurrent_flush() {
         use std::pin::pin;

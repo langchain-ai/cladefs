@@ -744,8 +744,39 @@ impl SuperBlockManager {
         .context("Failed to commit the root");
 
         if let Err(err) = commit_res {
-            let _ = device.free_extents(&[new_extent.extent]).await;
-            self.known.lock().in_flight.retain(|(e, _)| *e != new_extent.extent);
+            // Never free `new_extent.extent` without first verifying via `device.root()` that the
+            // durable `Root` does not reference it (board 15278): `commit_root` may have persisted
+            // the new `Root` before returning an uncertain/lost-reply transport error.
+            let mut state = self.state.lock().await;
+            match Root::read(device.as_ref()).await {
+                Ok(durable)
+                    if durable.super_block.as_ref().map(|sb| sb.extent)
+                        != Some(new_extent.extent)
+                        && !durable.retired_super_block.contains(&new_extent.extent) =>
+                {
+                    drop(state);
+                    let _ = device.free_extents(&[new_extent.extent]).await;
+                    self.known.lock().in_flight.retain(|(e, _)| *e != new_extent.extent);
+                }
+                Ok(durable) => {
+                    if let Some(old) = state.root.super_block.clone()
+                        && durable.retired_super_block.contains(&old.extent)
+                    {
+                        state.retired_sizes.insert(old.extent, old.len());
+                    }
+                    state.retired_sizes.retain(|e, _| durable.retired_super_block.contains(e));
+                    state.root = durable;
+                    state.unsealed_super_blocks.clear();
+                    state.unsealed_journal_freed_to =
+                        state.unsealed_journal_freed_to.max(state.root.journal_freed_to);
+                    self.sync_known(&state);
+                }
+                Err(_) => {
+                    // Cannot determine whether `commit_root` persisted `new_extent`: leave it
+                    // intact and keep it in `known.in_flight` rather than risking freeing an active
+                    // super-block extent.
+                }
+            }
             return Err(err);
         }
 
@@ -1765,7 +1796,6 @@ mod tests {
     /// `Root::super_block` to `new_extent`) before returning an uncertain transport/lost-reply
     /// error, `save` deletes the live active super-block extent and permanently bricks remount.
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15278: SuperBlockManager::save frees active super-block extent on uncertain commit_root error"]
     async fn test_save_does_not_free_active_super_block_on_uncertain_commit_root_error() {
         use anyhow::{Error, anyhow};
         use async_trait::async_trait;
