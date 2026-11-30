@@ -21,11 +21,6 @@ use super::protocol::*;
 /// compiled apart, with nothing chosen at run time: the guest's device's
 /// ([`super::Guest`], doc-4 as it is) and a local process's ring's ([`Process`]).
 pub trait Dialect<S: Backend>: Sync {
-    /// The bit of a `COMMIT`'s flags that has it complete once local, synced to the host's disk
-    /// ([`crate::Commit::Local`]), if the dialect has one.
-    const COMMIT_LOCAL: Option<u32>;
-    /// The bit of a `WRITE`'s flags that has its commit complete once local, if it has one.
-    const WRITE_LOCAL: Option<u32>;
     /// The bit of a `MAP`'s flags that has the daemon warm each mapped range in its extent cache
     /// first (board 11681), if it has one.
     const MAP_WARM: Option<u32>;
@@ -60,29 +55,24 @@ pub trait Dialect<S: Backend>: Sync {
 }
 
 /// A local process's requests, on its ring to the extent daemon (board 14378): doc-4's data
-/// requests, `READ`, `WRITE`, `FREE`, `MAP`, `UNMAP`, `COMMIT`, `ROOT` and `INFO`, with the flags of
-/// a cell kept outside a VM besides ([`EXTENT_RING_COMMIT_LOCAL`], [`EXTENT_RING_WRITE_LOCAL`],
-/// [`EXTENT_RING_MAP_WARM`]). What a guest's alone ask, its VMM's (`MAP_PREFAULT`, `PRIVATE`,
-/// `FREEZE`) and its answers to the daemon (`STATS`, `RESIZED`), it doesn't serve: the process
-/// does the first itself, and says the others on its socket.
+/// requests, `READ`, `WRITE`, `FREE`, `MAP`, `UNMAP`, `COMMIT`, `ROOT` and `INFO`, with
+/// [`EXTENT_RING_MAP_WARM`] besides. What a guest's alone ask, its VMM's (`MAP_PREFAULT`,
+/// `PRIVATE`, `FREEZE`) and its answers to the daemon (`STATS`, `RESIZED`), it doesn't serve: the
+/// process does the first itself, and says the others on its socket.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Process;
 
 impl<S: Backend> Dialect<S> for Process {
-    const COMMIT_LOCAL: Option<u32> = Some(EXTENT_RING_COMMIT_LOCAL);
-    const WRITE_LOCAL: Option<u32> = Some(EXTENT_RING_WRITE_LOCAL);
     const MAP_WARM: Option<u32> = Some(EXTENT_RING_MAP_WARM);
 
     fn known_flags(&self, type_: u32) -> Option<u32> {
         Some(match type_ {
-            VIRTIO_EXTENT_T_WRITE => crate::protocol::WRITE_SHARED_FLAGS | EXTENT_RING_WRITE_LOCAL,
+            VIRTIO_EXTENT_T_WRITE => crate::protocol::WRITE_SHARED_FLAGS,
             VIRTIO_EXTENT_T_FREE => VIRTIO_EXTENT_FREE_MANY,
             VIRTIO_EXTENT_T_MAP => {
                 VIRTIO_EXTENT_MAP_MANY | VIRTIO_EXTENT_MAP_ZEROS | EXTENT_RING_MAP_WARM
             }
-            VIRTIO_EXTENT_T_COMMIT => {
-                crate::protocol::COMMIT_SHARED_FLAGS | EXTENT_RING_COMMIT_LOCAL
-            }
+            VIRTIO_EXTENT_T_COMMIT => crate::protocol::COMMIT_SHARED_FLAGS,
             VIRTIO_EXTENT_T_READ
             | VIRTIO_EXTENT_T_UNMAP
             | VIRTIO_EXTENT_T_ROOT
@@ -207,8 +197,7 @@ async fn serve<S: Backend, D: Dialect<S>>(
             // A barrier before orders, without waiting for the disk or the bucket (doc-4); one
             // after, with WRITE_COMMIT, waits as a COMMIT does. One round trip to the daemon either
             // way.
-            let (mut barriers, has_root) =
-                crate::protocol::decode_write_barriers(flags, D::WRITE_LOCAL)?;
+            let (mut barriers, has_root) = crate::protocol::decode_write_barriers(flags)?;
             // cladefs: the root that commit sets, after the data (WRITE_ROOT).
             let root;
             if has_root {
@@ -308,7 +297,7 @@ async fn serve<S: Backend, D: Dialect<S>>(
         }
         VIRTIO_EXTENT_T_COMMIT => {
             let args: CommitArgs = reader.obj()?;
-            let (commit, has_root) = crate::protocol::decode_commit_flags(flags, D::COMMIT_LOCAL)?;
+            let (commit, has_root) = crate::protocol::decode_commit_flags(flags)?;
             let mut root = None;
             if has_root {
                 let len = u32::from_le(args.root_len);

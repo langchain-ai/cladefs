@@ -152,17 +152,12 @@ pub const VIRTIO_EXTENT_MAP_MANY: u32 = 1 << 1;
 pub const VIRTIO_EXTENT_MAP_PREFAULT: u32 = 1 << 2;
 pub const VIRTIO_EXTENT_MAP_ZEROS: u32 = crate::protocol::MAP_ZEROS;
 
-/// cladefs (board 14378): the flags of a local process's requests alone, on its ring to the extent
-/// daemon (`Process`), which a guest's device refuses as it knows none of them: a `COMMIT` that
-/// completes once local, synced to the host's disk, as a database's on a local filesystem do
-/// (TASK-301); a `WRITE` whose commit does; and a `MAP` that warms each mapped range in the
-/// daemon's extent cache first (board 11681). Each at a bit its type's doc-4 flags leave free.
-pub const EXTENT_RING_COMMIT_LOCAL: u32 = 1 << 2;
-pub const EXTENT_RING_WRITE_LOCAL: u32 = 1 << 4;
+/// cladefs (board 14378): the flag of a local process's requests alone, on its ring to the extent
+/// daemon (`Process`), which a guest's device refuses as it knows none of it: a `MAP` that warms
+/// each mapped range in the daemon's extent cache first (board 11681). At a bit its type's doc-4
+/// flags leave free.
 pub const EXTENT_RING_MAP_WARM: u32 = 1 << 4;
 const _: () = {
-    assert!(EXTENT_RING_COMMIT_LOCAL & crate::protocol::COMMIT_SHARED_FLAGS == 0);
-    assert!(EXTENT_RING_WRITE_LOCAL & crate::protocol::WRITE_SHARED_FLAGS == 0);
     assert!(
         EXTENT_RING_MAP_WARM
             & (VIRTIO_EXTENT_MAP_MANY | VIRTIO_EXTENT_MAP_PREFAULT | VIRTIO_EXTENT_MAP_ZEROS | 1)
@@ -305,7 +300,7 @@ pub fn ordered_only(type_: u32, flags: u32) -> u32 {
 /// `WRITE_ROOT` sets the caller reads, after the data.
 pub fn write_barriers(flags: u32) -> Option<crate::WriteBarriers<'static>> {
     // Refused flags, a WRITE's no barriers say: None, what the caller refuses the request with.
-    crate::protocol::decode_write_barriers(flags, None).ok().map(|(barriers, _)| barriers)
+    crate::protocol::decode_write_barriers(flags).ok().map(|(barriers, _)| barriers)
 }
 
 /// A driver took `acked` of the features the device offered, `offered`, with all of them: as a

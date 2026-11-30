@@ -787,8 +787,7 @@ async fn write(opened: &mut Opened, count: u64) -> Result<(), String> {
         written.push((extent, block));
     }
     let level = match madsim::rand::thread_rng().gen_range(0..10) {
-        0..3 => Commit::Ordered,
-        3..6 => Commit::Local,
+        0..5 => Commit::Ordered,
         _ => Commit::Uploaded,
     };
     let committed = opened.guest.commit(level).await;
@@ -810,7 +809,11 @@ async fn free(opened: &mut Opened) -> Result<(), String> {
     opened.blocks.remove(&extent);
     opened.ordered.remove(&extent);
     opened.guest.free(extent).await.map_err(|errno| format!("freeing {extent:?}: {errno:?}"))?;
-    opened.guest.commit(Commit::Local).await.map_err(|errno| format!("committing: {errno:?}"))?;
+    opened
+        .guest
+        .commit(Commit::Uploaded)
+        .await
+        .map_err(|errno| format!("committing: {errno:?}"))?;
     opened.at_rest();
     Ok(())
 }

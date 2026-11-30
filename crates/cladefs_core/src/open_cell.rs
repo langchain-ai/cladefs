@@ -383,13 +383,11 @@ impl CommitRequest {
 /// When a commit completes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Commit {
-    /// Once ordered: the open cell makes it local soon after.
+    /// Once ordered (or in the fast WAL when the cell's fsync level is `Fsync::FastWal`): the
+    /// open cell makes it local soon after when not using fast WAL.
     Ordered,
-    /// cladefs: once local, synced to the host's disk, not waiting for the bucket (`COMMIT_LOCAL`):
-    /// what a database's commit waits for, as SQLite's own does on a local filesystem (TASK-301).
-    Local,
-    /// Once uploaded (`COMMIT_UPLOADED`): its segments acknowledged by the bucket, if the open cell
-    /// has one; local, if not.
+    /// Once uploaded (`COMMIT_UPLOADED`): its segments acknowledged by the bucket (or appended to
+    /// the fast WAL on a fast-WAL cell), if the open cell has one; local, if not.
     Uploaded,
 }
 
@@ -398,7 +396,6 @@ impl Commit {
     pub fn level(self) -> &'static str {
         match self {
             Commit::Ordered => "ordered",
-            Commit::Local => "local",
             Commit::Uploaded => "uploaded",
         }
     }
@@ -1224,15 +1221,10 @@ impl OpenCell {
         self.commit_with(root, Commit::Uploaded).await
     }
 
-    /// cladefs: commits as [`OpenCell::commit`] does, completing once local, synced to the
-    /// host's disk, not waiting for the bucket (`COMMIT_LOCAL`, TASK-301).
-    pub async fn commit_local(&self, root: Option<&[u8]>) -> Result<()> {
-        self.commit_with(root, Commit::Local).await
-    }
-
-    /// cladefs: commits as [`OpenCell::commit`] does, but completing once ordered: a
-    /// barrier, ordering what came before before what comes after (`COMMIT` without
-    /// `COMMIT_UPLOADED`). [`OpenCell::flush`] makes the commits ordered so far local.
+    /// cladefs: commits as [`OpenCell::commit`] does, but completing once ordered (or in the fast
+    /// WAL when the cell's fsync level is `Fsync::FastWal`): a barrier, ordering what came before
+    /// before what comes after (`COMMIT` without `COMMIT_UPLOADED`). [`OpenCell::flush`] makes the
+    /// commits ordered so far local.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         self.commit_with(root, Commit::Ordered).await
     }
@@ -1242,7 +1234,8 @@ impl OpenCell {
     #[cfg(test)]
     pub async fn frame_open_segment(&self) -> Result<()> {
         self.local.close_segment().map_err(errno)?;
-        self.commit_local(None).await?;
+        self.commit_ordered(None).await?;
+        self.flush().await?;
         self.local.wait_framed().await.map_err(errno)
     }
 
@@ -1410,18 +1403,11 @@ impl OpenCell {
                     return Err(Errno::ENOTSUP);
                 }
             },
-            (CommitRequest::Commit(Commit::Local), Some(_)) => Waiting::FastWal,
             (CommitRequest::Commit(commit), _) => Waiting::Commit(commit),
         };
         let waited = match commit {
             Waiting::FastWal => self.make_fast_wal().await,
-            // cladefs: each level including the one before (doc-12): local, as ordered, within the
-            // lag; uploaded, past it.
             Waiting::Commit(Commit::Uploaded) => self.make_uploaded().await,
-            Waiting::Commit(Commit::Local) => match self.flush().await {
-                Ok(()) => self.within_lag().await,
-                Err(errno) => Err(errno),
-            },
             Waiting::Commit(Commit::Ordered) => self.within_lag().await,
         };
         stats::add_since(Counter::CommitWaitNs, waiting);

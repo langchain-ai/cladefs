@@ -202,27 +202,37 @@ struct Control {
     holds: Holds,
 }
 
+/// A mounted cell's path hold and its background flusher's stop channel: dropped together once the
+/// cell is detached, written back and closed, or fails to attach.
+struct HeldCell {
+    _hold: crate::cells::MountHold,
+    _stop_flush: tokio::sync::oneshot::Sender<()>,
+}
+
 /// cladefs: the daemon's holds of the cells attached, by their paths in the directory of cells
 /// (TASK-475.3): while the mount has a cell, a VM process opening it, or the daemon's control API
 /// working on it, fails with `EBUSY` at once. Taken before a cell opens, let go once it is
 /// detached, written back and closed, or failed to attach.
-type Holds = Arc<Mutex<BTreeMap<PathBuf, crate::cells::MountHold>>>;
+type Holds = Arc<Mutex<BTreeMap<PathBuf, HeldCell>>>;
 
 /// Opens the cell directory at `path` as `open`, [`mount_cell`]'s, does, held for the mount first
-/// ([`Holds`]), the hold awaited, holding no thread (board 2946), and kept in `holds` if it opens.
+/// ([`Holds`]), the hold awaited, holding no thread (board 2946), starts a background flusher for
+/// its ordered commits (`flush_weak_behind`), and keeps both in `holds` if it opens.
 async fn held_open(
     daemon: Arc<crate::Daemon>,
     holds: Holds,
     path: PathBuf,
-    open: impl Future<Output = Result<Filesystem, Error>>,
+    open: impl Future<Output = Result<(Filesystem, Weak<cladefs_core::OpenCell>), Error>>,
 ) -> Result<Filesystem, Error> {
     let hold = crate::cells::hold_mounted(&daemon, &path).await.map_err(|errno| {
         Error::new(
             anyhow::Error::new(errno).context(format!("holding {} for the mount", path.display())),
         )
     })?;
-    let fs = open.await?;
-    holds.lock().unwrap().insert(path, hold);
+    let (fs, open_cell) = open.await?;
+    let (stop_flush, stopped) = tokio::sync::oneshot::channel();
+    drop(daemon.spawn(crate::server::flush_weak_behind(Arc::clone(&daemon), open_cell, stopped)));
+    holds.lock().unwrap().insert(path, HeldCell { _hold: hold, _stop_flush: stop_flush });
     Ok(fs)
 }
 
@@ -243,12 +253,17 @@ fn reserve<R>(
 async fn mount_ephemeral_cell(
     daemon: &Arc<crate::Daemon>,
     path: &Path,
-) -> Result<Filesystem, Error> {
+) -> Result<(Filesystem, Weak<cladefs_core::OpenCell>), Error> {
     let keeping = crate::cells::mount_keeping(daemon).map_err(Error::from)?;
     let storage = Storage::open_on_keeping(&daemon.host, path, keeping).await?;
+    let open_cell = storage.open_cell_weak().unwrap_or_default();
     let mut options = cladefs_fs::Options::new();
     options.runtime(daemon.runtime().handle().clone());
-    options.mount(storage).await.map_err(|err| err.context(format!("mounting {}", path.display())))
+    let fs = options
+        .mount(storage)
+        .await
+        .map_err(|err| err.context(format!("mounting {}", path.display())))?;
+    Ok((fs, open_cell))
 }
 
 /// Takes a cell's filesystem, the cell `of` says, into a cell directory at `path` in the bucket at
@@ -264,7 +279,7 @@ async fn mount_cell(
     (of, capacity): (CellOf, u64),
     token: Option<u64>,
     upload_interval: Option<std::time::Duration>,
-) -> Result<Filesystem, Error> {
+) -> Result<(Filesystem, Weak<cladefs_core::OpenCell>), Error> {
     let new = matches!(of, CellOf::New(_) | CellOf::Named(_));
     // Its tenant's directory, made once for all its cells.
     if let Some(tenant) = path.parent() {
@@ -277,6 +292,7 @@ async fn mount_cell(
     }
     let storage =
         Storage::take_on_keeping(&daemon.host, path, (of, capacity), url, token, keeping).await?;
+    let open_cell = storage.open_cell_weak().unwrap_or_default();
     let mounting = async {
         let mut options = cladefs_fs::Options::new();
         options.runtime(daemon.runtime().handle().clone());
@@ -294,7 +310,8 @@ async fn mount_cell(
         }
         Ok(fs)
     };
-    mounting.await.map_err(|err| err.context(format!("mounting {}", path.display())))
+    let fs = mounting.await.map_err(|err| err.context(format!("mounting {}", path.display())))?;
+    Ok((fs, open_cell))
 }
 
 /// The capacity a cell taking a cell's filesystem is made with, until its cell says its own,

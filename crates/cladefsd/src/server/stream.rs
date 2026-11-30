@@ -1450,7 +1450,6 @@ impl Backend for Connection {
         match barriers.after {
             None => Ok(()),
             Some(Commit::Uploaded) => open_cell.commit(barriers.root).await,
-            Some(Commit::Local) => open_cell.commit_local(barriers.root).await,
             Some(Commit::Ordered) => open_cell.commit_ordered(barriers.root).await,
         }
     }
@@ -1487,7 +1486,7 @@ impl Backend for Connection {
     }
 
     /// A disk's commits what its window was written since its last into its image, of no root
-    /// (board 14870), as a local commit: what a commit of its image is.
+    /// (board 14870), as an ordered commit: what a commit of its image is.
     async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Errno> {
         let open_cell = self.serving()?;
         if self.is_disk() {
@@ -1498,7 +1497,6 @@ impl Backend for Connection {
         }
         match commit {
             Commit::Uploaded => open_cell.commit(root).await,
-            Commit::Local => open_cell.commit_local(root).await,
             Commit::Ordered => open_cell.commit_ordered(root).await,
         }
     }

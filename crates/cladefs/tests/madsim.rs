@@ -2005,7 +2005,8 @@ async fn ephemeral_promotion_survives_crashes_and_takeover() {
     let (parent, child) = fork_ephemeral(&node(0), &manager).await.unwrap();
     let child_id = cladefs::CellId { tenant: 0, id: child };
 
-    // Write 4 ephemeral blocks with Commit::Local on host 1.
+    // Write 4 ephemeral blocks on host 1 and flush them locally (ephemeral cells have no uploader,
+    // so Commit::Uploaded completes once flushed to host disk).
     let mut expected: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     for seq in 1..=4u64 {
         expected.insert(seq, block_of(1, seq));
@@ -2020,7 +2021,7 @@ async fn ephemeral_promotion_survives_crashes_and_takeover() {
                 for (seq, block) in expected {
                     let extent = cladefs::ExtentId { cell: child, sequence: seq };
                     guest.write(extent, 0, &block).await.unwrap();
-                    guest.commit(cladefs::Commit::Local).await.unwrap();
+                    guest.commit(cladefs::Commit::Uploaded).await.unwrap();
                 }
                 guest.close();
             }
@@ -2071,7 +2072,7 @@ async fn ephemeral_promotion_survives_crashes_and_takeover() {
                 for (seq, block) in extra {
                     let extent = cladefs::ExtentId { cell: child, sequence: seq };
                     guest.write(extent, 0, &block).await.unwrap();
-                    guest.commit(cladefs::Commit::Local).await.unwrap();
+                    guest.commit(cladefs::Commit::Uploaded).await.unwrap();
                 }
                 guest.close();
             }
@@ -2370,7 +2371,7 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
                 }
                 let extent = cladefs::ExtentId { cell, sequence };
                 guest.write(extent, 0, &block_of(1, sequence)).await.unwrap();
-                guest.commit(cladefs::Commit::Local).await.unwrap();
+                guest.commit(cladefs::Commit::Uploaded).await.unwrap();
             }
             guest.close();
             let writing =

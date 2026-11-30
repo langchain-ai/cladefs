@@ -36,10 +36,7 @@ pub struct Guest<'a, N: GuestNotices> {
 }
 
 impl<S: GuestBackend, N: GuestNotices> Dialect<S> for Guest<'_, N> {
-    // Its commits complete once uploaded or ordered, its cell kept in the bucket: no local flag,
-    // nor any warming, which its MAPs ask of no one.
-    const COMMIT_LOCAL: Option<u32> = None;
-    const WRITE_LOCAL: Option<u32> = None;
+    // Its MAPs ask no warming of anyone.
     const MAP_WARM: Option<u32> = None;
 
     fn known_flags(&self, type_: u32) -> Option<u32> {

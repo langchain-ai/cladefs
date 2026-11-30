@@ -241,7 +241,9 @@ pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime,
         building.worker_threads(threads).thread_name("cladefs bucket");
         // TASK-685.1: madsim's runtime starts no threads of its own.
         #[cfg(not(madsim))]
-        building.on_thread_start(crate::shared::prepare_thread);
+        building
+            .max_blocking_threads(crate::host::FLUSH_TURNS)
+            .on_thread_start(crate::shared::prepare_thread);
         building.enable_all().build().map_err(|err| Failure::local(err, "the bucket runtime"))
     })
 }

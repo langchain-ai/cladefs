@@ -586,8 +586,8 @@ code does not have yet are said so.
   `committed`, `LocalCell::last_commit_held` and the trace's `cladefs.commit`.
 - **fence**: being cut off by a later taking alone (a writer, a placement, a collector pass). An open cell stopped after a panic or a shred is **halted** (`cladefs::halt`).
 - **lease**: only the collector's; writers have none since TASK-407.
-- **durable**: names no level; say **local** or **uploaded**, in code too (`Commit::Local`,
-  `COMMIT_UPLOADED`, the `local_lag` stats, the trace's `cladefs.level`).
+- **durable**: names no level; say **local** or **uploaded**, in code too (`COMMIT_UPLOADED`,
+  the `local_lag` stats, the trace's `cladefs.level`).
 - **cache**: the extent cache, the part cache, the cell page cache, the host's page cache. Name it,
   env vars too (`CLADEFSD_PART_CACHE`, `CLADEFSD_PART_CACHE_BYTES`).
 - **region**: the guest's; virtio's is a **shared memory region**.

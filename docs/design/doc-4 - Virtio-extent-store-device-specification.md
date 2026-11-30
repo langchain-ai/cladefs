@@ -507,11 +507,9 @@ in any window.
 - **With `COMMIT_UPLOADED`** (bit 0), it completes once everything before it is uploaded, its
   segments acknowledged by the bucket; local, if the cell has no bucket. Unmount and `sync` use
   it.
-- cladefs: the extent daemon's wire has a third level, which no guest's device asks for:
-  `COMMIT_LOCAL` (`WRITE_LOCAL` for a write's commit), which completes once everything before it is
-  local, synced to the host's disk, not waiting for the bucket: what a database on the daemon
-  commits with, as SQLite's own on a local filesystem does (crates/sqlite_cladefs, the user's
-  decision of 2026-11-09, TASK-301).
+- *(Retired in wire version 31)*: the extent daemon's wire once had a third level, `COMMIT_LOCAL`
+  (`WRITE_LOCAL`), which synced directly to the host's disk without waiting for the bucket. All
+  commits now use ordered (or fast WAL when configured) or uploaded alone.
 
 ### `ROOT`
 

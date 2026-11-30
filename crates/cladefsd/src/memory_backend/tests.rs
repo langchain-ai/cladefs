@@ -2116,7 +2116,7 @@ fn restore_window_with_multipart_extents_must_not_exceed_to_vmm_max() {
     let big = vec![0x5Au8; OpenCell::MAX_EXTENT as usize];
     let slice = [VolatileSlice::from(&big[..])];
     runtime.block_on(dev_cell.write(ext_id, 0, &slice)).unwrap();
-    runtime.block_on(dev_cell.commit_local(None)).unwrap();
+    runtime.block_on(dev_cell.commit_ordered(None)).unwrap();
 
     // Build a persisted window record with 16,384 non-overlapping mappings of that 64 MiB extent.
     // `restore_window` chunks by `MAP_RANGES = 16384` `WindowEntry`s, so all 16,384 entries land

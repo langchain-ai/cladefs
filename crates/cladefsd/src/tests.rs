@@ -8995,6 +8995,36 @@ fn embedded_cells_pages_are_of_their_tenants_arenas() {
     );
 }
 
+#[cfg(not(madsim))]
+#[test]
+fn embedded_cells_flush_ordered_commits_in_background() {
+    use crate::cells::CellWriter as _;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[dir.path().join("disk0")]).unwrap();
+    let embedded =
+        futures::executor::block_on(daemon.create_embedded(0, 1 << 24, Kind::Sqlite)).unwrap();
+    let open_cell = embedded.cell().unwrap().clone();
+    let ext = ExtentId { cell: open_cell.cell().id, sequence: 1 };
+    let data = vec![0xABu8; OpenCell::BLOCK_SIZE as usize];
+    futures::executor::block_on(async {
+        open_cell.write(ext, 0, &[VolatileSlice::from(&data[..])]).await.unwrap();
+        open_cell.commit_ordered(Some(b"root")).await.unwrap();
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while open_cell.flush_pending() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "embedded cell's background flusher did not flush ordered commit within 5s"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(open_cell.flush_turns() > 0);
+    drop(open_cell);
+    drop(embedded);
+}
+
 /// Board 14975: promoting a forked ephemeral disk cell (even after its parent version was dropped)
 /// and a standalone ephemeral disk cell into their home bucket preserves every live extent, root,
 /// parent frees, and spent sequences, retires the ephemeral reference and journal note, and lets

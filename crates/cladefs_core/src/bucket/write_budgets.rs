@@ -125,7 +125,8 @@ async fn a_hosts_cell_writes_what_its_design_says() {
         for at in 0..extents_per_burst {
             write(&open_cell, next(), &data[at % data.len()]).await;
         }
-        open_cell.commit_local(None).await.unwrap();
+        open_cell.commit_ordered(None).await.unwrap();
+        open_cell.flush().await.unwrap();
     }
     // The last commit's copies framed too, as the open segment closes for its upload.
     open_cell.frame_open_segment().await.unwrap();
@@ -141,7 +142,8 @@ async fn a_hosts_cell_writes_what_its_design_says() {
             let data: Vec<u8> = (0..SMALL_FILE).map(|i| seed ^ (i % 251) as u8).collect();
             write(&open_cell, next(), &data).await;
         }
-        open_cell.commit_local(None).await.unwrap();
+        open_cell.commit_ordered(None).await.unwrap();
+        open_cell.flush().await.unwrap();
     }
     // Their segment framed, as it closes for its upload.
     open_cell.frame_open_segment().await.unwrap();
@@ -162,7 +164,8 @@ async fn a_hosts_cell_writes_what_its_design_says() {
         tails += framing_overhead(large_extent as u64)
             + bucket_cell::layout::own_extent_footer(extent).len() as u64;
     }
-    open_cell.commit_local(None).await.unwrap();
+    open_cell.commit_ordered(None).await.unwrap();
+    open_cell.flush().await.unwrap();
     let own = delta(before, local_cell::written());
 
     let guests = (BURSTS as usize * BURST) as u64;

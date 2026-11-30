@@ -2448,7 +2448,6 @@ mod tests {
         assert_eq!(open_cell.write(extent, 0, &[VolatileSlice::from(&data[..])]).await, Err(EROFS));
         assert_eq!(open_cell.free(kept), Err(EROFS));
         assert_eq!(open_cell.commit_ordered(None).await, Err(EROFS));
-        assert_eq!(open_cell.commit_local(None).await, Err(EROFS));
         let made = open_cell.make_version(None).await.err().and_then(|err| err.errno());
         assert_eq!(made, Some(EROFS));
         assert_eq!(open_cell.set_capacity(2 << 30).await, Err(EROFS));
@@ -3487,40 +3486,6 @@ mod tests {
             options,
             |gated| &gated.shut,
             |open_cell| Box::pin(open_cell.commit_ordered(None)),
-        )
-        .await;
-    }
-
-    /// TASK-582: a local commit, synced to the host's disk, waits at the lag bound as an ordered
-    /// one does, each level including the one before (doc-12): what a lost host costs, and what
-    /// its disk holds, stays within the bound, as SQLite's and memory cells' commits, all local,
-    /// go on while the bucket is out of reach.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn local_commits_wait_at_the_lag_bound() {
-        let interval = Duration::from_millis(1);
-        let options = local_cell::upload::Options { interval, max_lag: 2, ..Default::default() };
-        waits_at_the_lag_bound(
-            options,
-            |gated| &gated.shut,
-            |open_cell| Box::pin(open_cell.commit_local(None)),
-        )
-        .await;
-    }
-
-    /// TASK-582: as [`local_commits_wait_at_the_lag_bound`], at a bound in bytes, as
-    /// [`commits_wait_at_the_lag_bound_in_bytes`] sets it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn local_commits_wait_at_the_lag_bound_in_bytes() {
-        let interval = Duration::from_millis(1);
-        let options = local_cell::upload::Options {
-            interval,
-            max_lag_bytes: 3 * BLOCK as u64,
-            ..Default::default()
-        };
-        waits_at_the_lag_bound(
-            options,
-            |gated| &gated.shut,
-            |open_cell| Box::pin(open_cell.commit_local(None)),
         )
         .await;
     }

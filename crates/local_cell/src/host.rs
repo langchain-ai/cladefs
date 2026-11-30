@@ -17,10 +17,15 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Most concurrent `LocalCell::flush` disk syncs per host: bounds blocking threads spawned on the
+/// bucket and daemon runtimes when hundreds of cells' uploaders or background flushers flush at
+/// once (board 744, board 2944, sqlite density).
+pub(crate) const FLUSH_TURNS: usize = 32;
+
 /// Explicit per-host state for `local_cell` (board 10962): owns the `bucket_cell::Host`, page
 /// cache, directory locks/claims, disk footprints, uploader count, bucket Tokio runtime,
 /// durability lag histogram, staged commit buffer budget, failed-making unmade set, unpacked
-/// part cache, and deferred-durability table.
+/// part cache, deferred-durability table, and host-wide flush concurrency semaphore.
 pub struct Host {
     bucket: Arc<bucket_cell::Host>,
     pages: OnceLock<Arc<crate::pages::PageCache>>,
@@ -33,6 +38,7 @@ pub struct Host {
     pub(crate) left_unmade: Mutex<HashSet<PathBuf>>,
     unpacked: Arc<crate::framed::Unpacked>,
     pub(crate) deferred: Mutex<HashMap<PathBuf, Arc<crate::deferral::Deferral>>>,
+    pub(crate) flush_turns: tokio::sync::Semaphore,
 }
 
 impl Host {
@@ -56,6 +62,7 @@ impl Host {
             left_unmade: Mutex::new(HashSet::new()),
             unpacked,
             deferred: Mutex::new(HashMap::new()),
+            flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
         })
     }
 

@@ -4,8 +4,8 @@
 # Killer: cladefsd::tests::hostile::what_requests_hold_is_within_the_credit
 --- a/crates/cladefs_wire/src/codec.rs
 +++ b/crates/cladefs_wire/src/codec.rs
-@@ -458,7 +458,9 @@
-                 let (commit, has_root) = decode_commit_flags(flags, Some(COMMIT_LOCAL))?;
+@@ -620,7 +620,9 @@
+                 let (commit, has_root) = decode_commit_flags(flags)?;
                  let root = if has_root {
                      // cladefs: no more than a root holds (TASK-149.17).
 -                    check_root_len(payload.len())?;

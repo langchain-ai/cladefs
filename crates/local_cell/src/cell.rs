@@ -4649,10 +4649,17 @@ impl<D: Dir> LocalCell<D> {
             // cladefs: and its waits to run (TASK-336).
             let waits = Waits::start();
             let mut logs = self.flushing.lock().await;
+            // Bound concurrent disk syncs across all cells on this host so hundreds of uploaders
+            // or background flushers waking together don't explode runtime blocking threads.
+            let _turn = match self.dir.host() {
+                Some(host) => Some(host.flush_turns.acquire().await.expect("never closed")),
+                None => None,
+            };
             let mut timed = Flush::default();
             timed.phases.took(flush::WAIT, asked);
             // Its syncs on the disk, holding the thread: handed its other tasks meanwhile.
             let flushed = crate::upload::blocking(|| self.flush_locked(&mut logs, &mut timed));
+            drop(_turn);
             drop(logs);
             timed.phases.runnable_us = waits.us();
             timings::flushed(self.cell.id, &timed);

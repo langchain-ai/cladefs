@@ -1982,7 +1982,7 @@ async fn frees_between_a_maps_lookup_and_its_install_leave_no_mapping() {
 /// TASK-636 (board 2702), TASK-550 (board 2496), TASK-582 (board 2560): every mutating request on
 /// an `OpenCell` passes through `admit(Changing::*)`, so halted (`EIO`), shredded (`EACCES`),
 /// read-only/version (`EROFS`), and fenced (`EROFS`) stores refuse every mutation with the right
-/// errno, and `commit_local` fails once unuploaded commits pass the lag bound.
+/// errno.
 #[tokio::test(flavor = "multi_thread")]
 async fn standing_gate_refuses_every_mutation_when_halted_shredded_fenced_or_readonly() {
     use crate::dax::SecondStage;
@@ -2022,7 +2022,6 @@ async fn standing_gate_refuses_every_mutation_when_halted_shredded_fenced_or_rea
             ),
             ("free", local_cell::upload::blocking(|| cell.free(ext)).err(), expected_contents),
             ("commit", cell.commit(None).await.err(), expected_contents),
-            ("commit_local", cell.commit_local(None).await.err(), expected_contents),
             ("commit_ordered", cell.commit_ordered(None).await.err(), expected_contents),
             (
                 "create_copying_dax_window",

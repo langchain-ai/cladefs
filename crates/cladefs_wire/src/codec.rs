@@ -214,8 +214,8 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
     Ok(match kind {
         OPEN => OPEN_CREATE | OPEN_FORK | OPEN_SQLITE | OPEN_MEMORY | OPEN_EPHEMERAL,
         READ => READ_TRANSFER,
-        WRITE => cladefs_core::protocol::WRITE_SHARED_FLAGS | WRITE_TRANSFER | WRITE_LOCAL,
-        COMMIT => cladefs_core::protocol::COMMIT_SHARED_FLAGS | COMMIT_LOCAL,
+        WRITE => cladefs_core::protocol::WRITE_SHARED_FLAGS | WRITE_TRANSFER,
+        COMMIT => cladefs_core::protocol::COMMIT_SHARED_FLAGS,
         FAULT => FAULT_PROBE,
         WINDOW => WINDOW_COPYING,
         FORK => FORK_QUIESCENT | FORK_DROP | FORK_FROZEN,
@@ -234,7 +234,6 @@ fn write_barrier_flags(barriers: WriteBarriers<'_>) -> u32 {
     flags |= match barriers.after {
         None => 0,
         Some(Commit::Ordered) => WRITE_COMMIT,
-        Some(Commit::Local) => WRITE_COMMIT | WRITE_LOCAL,
         Some(Commit::Uploaded) => WRITE_COMMIT | WRITE_UPLOADED,
     };
     if barriers.root.is_some() {
@@ -418,7 +417,6 @@ impl<'a> Request<'a> {
             }
             Request::Commit { commit, root } => {
                 let flags = flag(root.is_some(), COMMIT_ROOT)
-                    | flag(*commit == Commit::Local, COMMIT_LOCAL)
                     | flag(*commit == Commit::Uploaded, COMMIT_UPLOADED);
                 Encoded::empty(COMMIT, flags).carrying(root.unwrap_or_default())
             }
@@ -570,8 +568,7 @@ impl<'a> Request<'a> {
             }
             WRITE => {
                 let body: WriteBody = header.decode_body()?;
-                let (mut barriers, has_root) =
-                    decode_write_barriers(flags & !WRITE_TRANSFER, Some(WRITE_LOCAL))?;
+                let (mut barriers, has_root) = decode_write_barriers(flags & !WRITE_TRANSFER)?;
                 // The data, and the root after it in the payload, if any.
                 let (data, root) = match has(WRITE_TRANSFER) {
                     true => (Data::Transfer { at: body.transfer_at, len: body.data_len }, payload),
@@ -620,7 +617,7 @@ impl<'a> Request<'a> {
             }
             COMMIT => {
                 header.decode_empty()?;
-                let (commit, has_root) = decode_commit_flags(flags, Some(COMMIT_LOCAL))?;
+                let (commit, has_root) = decode_commit_flags(flags)?;
                 let root = if has_root {
                     // cladefs: no more than a root holds (TASK-149.17).
                     check_root_len(payload.len())?;
@@ -1637,7 +1634,7 @@ mod tests {
             ),
             (path(), proptest::collection::vec(extent, 0..8)),
             ("[a-zA-Z0-9._-]{1,64}", "(\\PC{0,16}\n){0,8}"),
-            prop_oneof![Just(Commit::Ordered), Just(Commit::Local), Just(Commit::Uploaded)],
+            prop_oneof![Just(Commit::Ordered), Just(Commit::Uploaded)],
             any::<bool>(),
         )
             .prop_map(
@@ -2144,10 +2141,13 @@ mod tests {
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
         refused(WRITE, WRITE_UPLOADED, b"data");
-        refused(WRITE, WRITE_LOCAL, b"data");
+        // Retired `WRITE_LOCAL` (wire version 31).
+        refused(WRITE, 1 << 5, b"data");
+        refused(WRITE, WRITE_COMMIT | (1 << 5), b"data");
         refused(WRITE, WRITE_ROOT, b"data");
-        refused(WRITE, WRITE_COMMIT | WRITE_UPLOADED | WRITE_LOCAL, b"data");
-        refused(COMMIT, COMMIT_UPLOADED | COMMIT_LOCAL, b"");
+        // Retired `COMMIT_LOCAL` (wire version 31).
+        refused(COMMIT, 1 << 2, b"");
+        refused(COMMIT, COMMIT_UPLOADED | (1 << 2), b"");
         refused(FAULT, 1 << 0, b"");
         refused(FAULT, 1 << 1, b"");
         refused(FORK, 0, b"");
@@ -2958,7 +2958,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (30, 0x9934_e52c_adf4_2a42);
+        const WIRE: (u64, u64) = (31, 0x9908_b6cf_560d_00f6);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

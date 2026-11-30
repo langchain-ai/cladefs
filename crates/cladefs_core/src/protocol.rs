@@ -126,54 +126,33 @@ pub fn check_stats_text(payload: &[u8]) -> Result<&str, Errno> {
 }
 
 /// Decodes a `WRITE`'s barrier/commit flags (excluding transport-specific bits such as
-/// `WRITE_TRANSFER`), optionally allowing a `local_bit` for `Commit::Local`. Returns the
-/// [`WriteBarriers`] (with `root: None`) and whether [`WRITE_ROOT`] is set.
+/// `WRITE_TRANSFER`). Returns the [`WriteBarriers`] (with `root: None`) and whether [`WRITE_ROOT`]
+/// is set.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn decode_write_barriers(
-    flags: u32,
-    local_bit: Option<u32>,
-) -> Result<(WriteBarriers<'static>, bool), Errno> {
-    let local_mask = local_bit.unwrap_or(0);
-    let known = WRITE_SHARED_FLAGS | local_mask;
-    if flags & !known != 0 {
+pub fn decode_write_barriers(flags: u32) -> Result<(WriteBarriers<'static>, bool), Errno> {
+    if flags & !WRITE_SHARED_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
     let has = |bit: u32| flags & bit != 0;
     let commit = has(WRITE_COMMIT);
     let uploaded = has(WRITE_UPLOADED);
-    let local = local_bit.is_some_and(has);
     let has_root = has(WRITE_ROOT);
-    // Commit-dependent flags without WRITE_COMMIT, or both uploaded and local at once.
-    if (!commit && (uploaded || local || has_root)) || (uploaded && local) {
+    // Commit-dependent flags without WRITE_COMMIT.
+    if !commit && (uploaded || has_root) {
         return Err(Errno::EINVAL);
     }
-    let after = commit.then_some(match (uploaded, local) {
-        (true, false) => Commit::Uploaded,
-        (false, true) => Commit::Local,
-        (false, false) => Commit::Ordered,
-        (true, true) => unreachable!("checked above"),
-    });
+    let after = commit.then_some(if uploaded { Commit::Uploaded } else { Commit::Ordered });
     let barriers = WriteBarriers { before: has(WRITE_BARRIER), after, root: None };
     Ok((barriers, has_root))
 }
 
-/// Decodes a `COMMIT`'s flags, optionally allowing a `local_bit` for `Commit::Local`. Returns the
-/// [`Commit`] level and whether [`COMMIT_ROOT`] is set.
+/// Decodes a `COMMIT`'s flags. Returns the [`Commit`] level and whether [`COMMIT_ROOT`] is set.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub fn decode_commit_flags(flags: u32, local_bit: Option<u32>) -> Result<(Commit, bool), Errno> {
-    let local_mask = local_bit.unwrap_or(0);
-    let known = COMMIT_SHARED_FLAGS | local_mask;
-    if flags & !known != 0 {
+pub fn decode_commit_flags(flags: u32) -> Result<(Commit, bool), Errno> {
+    if flags & !COMMIT_SHARED_FLAGS != 0 {
         return Err(Errno::EINVAL);
     }
     let has = |bit: u32| flags & bit != 0;
-    let uploaded = has(COMMIT_UPLOADED);
-    let local = local_bit.is_some_and(has);
-    let commit = match (uploaded, local) {
-        (true, true) => return Err(Errno::EINVAL),
-        (true, false) => Commit::Uploaded,
-        (false, true) => Commit::Local,
-        (false, false) => Commit::Ordered,
-    };
+    let commit = if has(COMMIT_UPLOADED) { Commit::Uploaded } else { Commit::Ordered };
     Ok((commit, has(COMMIT_ROOT)))
 }

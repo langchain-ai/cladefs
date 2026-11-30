@@ -23,8 +23,8 @@
 //! It is work a drain waits for, as a connection is (`drain`): its holder lets it go, closing its
 //! database, for the daemon to drain; and a daemon draining opens none (`EBUSY`).
 //!
-//! Its commits are made local by its device's flushes (`OpenCellDevice::flush`, a SQLite
-//! transaction's), so it needs no flusher behind it, as a connection's ordered commits do.
+//! Its ordered commits are made local in the background by [`crate::server::flush_behind`], as a
+//! connection's are, and stopped before its cell closes on drop.
 
 use crate::Daemon;
 use crate::cells::{self, CellWriter, Hold};
@@ -41,6 +41,8 @@ pub struct EmbeddedCell {
     daemon: Arc<Daemon>,
     /// Its cell, once open.
     open_cell: OnceLock<Arc<OpenCell>>,
+    /// Its background flusher (`flush_behind`), stopped and awaited before releasing `open_cell`.
+    behind: Mutex<Option<(tokio::sync::oneshot::Sender<()>, tokio::task::JoinHandle<()>)>>,
     /// Its hold of its cell's path, once it has one: let go after its cell closes.
     hold: Mutex<Option<Hold>>,
     /// Whether it is going, its cell to be let go to the next that asks: from its drop on.
@@ -101,10 +103,15 @@ impl Drop for EmbeddedCell {
     /// connection's drop does, whatever drops it last closing no cell in its drop, which blocks.
     fn drop(&mut self) {
         self.going.store(true, Ordering::Release);
+        let behind = self.behind.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let open_cell = self.open_cell.take();
         let hold = self.hold.get_mut().unwrap_or_else(PoisonError::into_inner).take();
         let doing = self.doing.take();
         drop(self.daemon.spawn(async move {
+            if let Some((stop, task)) = behind {
+                drop(stop);
+                let _ = task.await;
+            }
             // Its cell, opened under its hold, says as it closes, which the table waits for
             // (`cell_table::SaysClosed`, board 14748).
             if let Some(open_cell) = open_cell {
@@ -197,6 +204,7 @@ async fn embed(
     let embedded = Arc::new(EmbeddedCell {
         daemon: Arc::clone(daemon),
         open_cell: OnceLock::new(),
+        behind: Mutex::new(None),
         hold: Mutex::new(None),
         going: AtomicBool::new(false),
         doing: Some(doing),
@@ -214,6 +222,13 @@ async fn embed(
     if let Some(cut_short) = open_cell.cut_short() {
         hold.when_wanted(cut_short);
     }
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let task = daemon.spawn(crate::server::flush_behind(
+        Arc::clone(daemon),
+        Arc::clone(&open_cell),
+        stopped,
+    ));
+    *embedded.behind.lock().unwrap_or_else(PoisonError::into_inner) = Some((stop, task));
     assert!(embedded.open_cell.set(open_cell).is_ok(), "an embedded cell opened twice");
     *embedded.hold.lock().unwrap_or_else(PoisonError::into_inner) = Some(hold);
     Ok(embedded)

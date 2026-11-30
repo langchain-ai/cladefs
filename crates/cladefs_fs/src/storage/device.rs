@@ -17,8 +17,8 @@
 //!   scales to half the remaining room while FUSE cells are attached so multi-file reads don't
 //!   thrash zstd decompression (board 12313).
 //!
-//! - Flushing commits the cell, synced to the host's disk (`COMMIT_LOCAL`), within its uploader's
-//!   lag; closing commits it uploaded, as a closed image's cell is whole in its bucket.
+//! - Flushing commits the cell ordered (or waits for the fast WAL on a fast-WAL cell), within its
+//!   uploader's lag; closing commits it uploaded, as a closed image's cell is whole in its bucket.
 //! - Its commits run on the bucket runtime, off Fxfs's executor threads, as their disk work's
 //!   `block_in_place` hands that runtime's other tasks on (board 5614).
 //! - A commit starts a pass of the collector of the image's own bucket, if it is due (`collect`).
@@ -48,9 +48,6 @@ pub struct OpenCellDevice {
     /// as fields drop in order, so that it lets the cell go last, closing it.
     #[allow(dead_code, reason = "held for its drop")]
     holder: Option<Arc<dyn std::any::Any + Send + Sync>>,
-    /// Durability level for `POST_BARRIER`, `commit_root`, and `flush`: `Local` for host tools and
-    /// FUSE mounts, `Ordered` for a guest disk whose `COMMIT` matches doc-4 (board 14870).
-    commit_level: Commit,
 }
 
 impl OpenCellDevice {
@@ -60,22 +57,7 @@ impl OpenCellDevice {
         let capacity = cell.info().map_err(Error::new).context("the cell's capacity")?.capacity;
         let allocator = TransferBudget::new(block_size as usize, TRANSFER_BUDGET);
         let block_count = capacity / block_size as u64;
-        Ok(Self {
-            cell,
-            collecting,
-            allocator,
-            block_count,
-            holder: None,
-            commit_level: Commit::Local,
-        })
-    }
-
-    /// Commits at `Commit::Ordered` instead of `Commit::Local`: matches doc-4's `COMMIT` without
-    /// `COMMIT_UPLOADED` (doc-2 requirement 2), for a guest disk served over a DAX window (board
-    /// 14870).
-    pub fn ordered(mut self) -> Self {
-        self.commit_level = Commit::Ordered;
-        self
+        Ok(Self { cell, collecting, allocator, block_count, holder: None })
     }
 
     /// cladefs: `cell` as a device, which `holder` holds open and closes once let go: kept as long
@@ -94,7 +76,6 @@ impl OpenCellDevice {
         let committing = async move {
             match commit {
                 Commit::Uploaded => cell.commit(root.as_deref()).await,
-                Commit::Local => cell.commit_local(root.as_deref()).await,
                 Commit::Ordered => cell.commit_ordered(root.as_deref()).await,
             }
         };
@@ -161,7 +142,7 @@ impl Device for OpenCellDevice {
         };
         written.with_context(|| format!("writing {extent:?} at {offset}"))?;
         if flags.contains(WriteFlags::POST_BARRIER) {
-            self.commit(write_opts.root, self.commit_level).await?;
+            self.commit(write_opts.root, Commit::Ordered).await?;
         }
         Ok(())
     }
@@ -187,7 +168,7 @@ impl Device for OpenCellDevice {
     }
 
     async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        self.commit(Some(root), self.commit_level).await.context("committing the image's root")
+        self.commit(Some(root), Commit::Ordered).await.context("committing the image's root")
     }
 
     /// Commits, uploaded: a closed image's cell is whole in its bucket.
@@ -196,7 +177,7 @@ impl Device for OpenCellDevice {
     }
 
     async fn flush(&self) -> Result<(), Error> {
-        self.commit(None, self.commit_level).await.context("flushing the image")
+        self.commit(None, Commit::Ordered).await.context("flushing the image")
     }
 
     fn atomic_commits(&self) -> bool {

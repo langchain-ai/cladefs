@@ -454,6 +454,15 @@ impl Storage {
         }
     }
 
+    /// cladefs: a weak reference to this storage's open cell, if it is an image cell, for
+    /// background flushers that must not keep the cell alive past unmount.
+    pub fn open_cell_weak(&self) -> Option<Weak<OpenCell>> {
+        match &self.kind {
+            Kind::Image { cell, .. } => Some(Weak::clone(cell)),
+            Kind::Memory => None,
+        }
+    }
+
     /// Deletes the image at `path` on `host`.
     pub async fn delete_on(
         host: &Arc<cladefs_core::Host>,

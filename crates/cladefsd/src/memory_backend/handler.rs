@@ -1114,24 +1114,22 @@ impl Vm {
             return Ok(Err(Errno::EBUSY));
         }
         let len = region.described.size as u64;
-        let opened = cladefs_fs::OpenCellDevice::new(cell.clone(), None)
-            .map(cladefs_fs::OpenCellDevice::ordered)
-            .and_then(|device| {
-                // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
-                // threshold) so bulk writes stay in fast segments instead of copying into per-extent
-                // own files.
-                let blocks = BlockDevice::open(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )?;
-                let size = blocks.size()?;
-                if size == 0 {
-                    // A new disk, of zeros.
-                    blocks.resize(len)?;
-                    blocks.flush()?;
-                }
-                Ok((blocks.size()?, blocks))
-            });
+        let opened = cladefs_fs::OpenCellDevice::new(cell.clone(), None).and_then(|device| {
+            // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
+            // threshold) so bulk writes stay in fast segments instead of copying into per-extent
+            // own files.
+            let blocks = BlockDevice::open(
+                storage_device::DeviceHolder::new(device),
+                block_device::Options { max_extent_blocks: 512 },
+            )?;
+            let size = blocks.size()?;
+            if size == 0 {
+                // A new disk, of zeros.
+                blocks.resize(len)?;
+                blocks.flush()?;
+            }
+            Ok((blocks.size()?, blocks))
+        });
         let blocks = match opened {
             Ok((size, blocks)) if size == len => blocks,
             Ok((size, _)) => {

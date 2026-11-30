@@ -6,9 +6,8 @@
 //! filesystem keeps itself on: for what keeps itself on the host's daemon from outside a VM, as a
 //! SQLite cell does (crates/sqlite_cladefs, TASK-300). Its reads of sealed extents are the
 //! daemon's, from its cache, which every cell and VM it serves shares; its writes, frees and
-//! commits are requests of the daemon, as a VM's device's are. Its commits and flushes are local,
-//! synced to the host's disk (`COMMIT_LOCAL`), as a database's on a local filesystem are, not
-//! waiting for the bucket (the user, 2026-11-09, TASK-301); closing it waits for that.
+//! commits are requests of the daemon, as a VM's device's are. Its commits and flushes are ordered
+//! (or wait for the fast WAL on a fast-WAL cell); closing it waits for the bucket.
 
 use crate::CellClient;
 use anyhow::{Context as _, Error, ensure};
@@ -83,7 +82,7 @@ impl Device for DaemonDevice {
         );
         let barriers = WriteBarriers {
             before: flags.contains(WriteFlags::PRE_BARRIER),
-            after: flags.contains(WriteFlags::POST_BARRIER).then_some(Commit::Local),
+            after: flags.contains(WriteFlags::POST_BARRIER).then_some(Commit::Ordered),
             root: write_opts.root,
         };
         let bytes = buffer.as_slice();
@@ -122,7 +121,7 @@ impl Device for DaemonDevice {
     }
 
     async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        self.client.commit_async(Some(root), Commit::Local).await.map_err(Error::new)
+        self.client.commit_async(Some(root), Commit::Ordered).await.map_err(Error::new)
     }
 
     /// Waits for what it committed to be in object storage, as a closed image's cell is whole
@@ -132,7 +131,7 @@ impl Device for DaemonDevice {
     }
 
     async fn flush(&self) -> Result<(), Error> {
-        self.client.commit_async(None, Commit::Local).await.map_err(Error::new)
+        self.client.commit_async(None, Commit::Ordered).await.map_err(Error::new)
     }
 
     fn is_read_only(&self) -> bool {

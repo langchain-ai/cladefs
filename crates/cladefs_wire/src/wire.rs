@@ -549,8 +549,8 @@ const _: () = {
 /// [`Header`]'s layout, [`OPEN`]'s and [`REPLY`]'s kinds and a reply's status, is what no version
 /// moves. `the_wire_is_its_version` (codec.rs) fails on a change to the wire without a new one.
 /// Version 4: a request may say the guest request it is a call for ([`REQUEST`], TASK-260).
-/// Version 5: a commit may complete once local, synced to the host's disk ([`COMMIT_LOCAL`],
-/// [`WRITE_LOCAL`], TASK-301). Version 6: an [`OPEN`] may make a SQLite cell
+/// Version 5: a commit could complete once local, synced to the host's disk (`COMMIT_LOCAL`,
+/// `WRITE_LOCAL`, TASK-301; retired in Version 31). Version 6: an [`OPEN`] may make a SQLite cell
 /// ([`OPEN_SQLITE`], TASK-364), and cells are kept in their prefixes. Version
 /// 7: a [`FORK`] names no cell: its reply says the one the daemon gave (TASK-364). Version 8:
 /// an [`OPEN`] may make a memory cell ([`OPEN_MEMORY`], TASK-456.2). Version 9: the
@@ -609,7 +609,8 @@ const _: () = {
 /// interrupt, [`MAKE_PRIVATE`]/[`PRIVATE_ACK`] forward stream `PRIVATE` requests for a cell's own
 /// DAX window to the VM process's second stage, and [`PREFAULT`] asks the VM process to install
 /// and hypervisor-prefault pages mapped for a stream `MAP_PREFAULT`.
-pub const VERSION: u64 = 30;
+/// Version 31: removed `COMMIT_LOCAL` and `WRITE_LOCAL` (commits are ordered or uploaded alone).
+pub const VERSION: u64 = 31;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -835,9 +836,7 @@ pub const MAPPING_ZEROS: u64 = 1 << 1;
 pub const COMMIT_UPLOADED: u32 = cladefs_core::protocol::COMMIT_UPLOADED;
 /// A `COMMIT` that sets the root: doc-4's `COMMIT_ROOT`, at its bit.
 pub const COMMIT_ROOT: u32 = cladefs_core::protocol::COMMIT_ROOT;
-/// cladefs: a `COMMIT` that completes once local, synced to the host's disk, not waiting for the
-/// bucket (TASK-301): not with [`COMMIT_UPLOADED`]. Not doc-4's.
-pub const COMMIT_LOCAL: u32 = 1 << 2;
+// `COMMIT`'s bit 2 was `COMMIT_LOCAL` (TASK-301, retired in wire version 31), not reused.
 pub const WRITE_BARRIER: u32 = cladefs_core::protocol::WRITE_BARRIER;
 pub const WRITE_COMMIT: u32 = cladefs_core::protocol::WRITE_COMMIT;
 /// A `WRITE`'s commit completes once uploaded: doc-4's `WRITE_UPLOADED`, at its bit, as are
@@ -847,9 +846,7 @@ pub const WRITE_UPLOADED: u32 = cladefs_core::protocol::WRITE_UPLOADED;
 pub const WRITE_ROOT: u32 = cladefs_core::protocol::WRITE_ROOT;
 /// Not doc-4's: a `WRITE`'s data is in the transfer area.
 pub const WRITE_TRANSFER: u32 = 1 << 4;
-/// cladefs: a `WRITE`'s commit completes once local, synced to the host's disk (TASK-301): not
-/// with [`WRITE_UPLOADED`]. Not doc-4's.
-pub const WRITE_LOCAL: u32 = 1 << 5;
+// `WRITE`'s bit 5 was `WRITE_LOCAL` (TASK-301, retired in wire version 31), not reused.
 pub const READ_TRANSFER: u32 = 1 << 0;
 // `FAULT`'s bit 0 was `FAULT_WRITE` (doc-26) and bit 1 was always-true `FAULT_PAGE` (board 11697),
 // neither reused.
@@ -2034,7 +2031,7 @@ mod tests {
             MAX_PAYLOAD,
             cladefs_core::WriteBarriers {
                 before: false,
-                after: Some(cladefs_core::Commit::Local),
+                after: Some(cladefs_core::Commit::Ordered),
                 root: Some(&root),
             },
         );

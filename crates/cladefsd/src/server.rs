@@ -2315,7 +2315,6 @@ impl Connection {
             }
             Request::Unmap { window_offset, len } => open_cell.unmap(*window_offset, *len),
             Request::Commit { commit: Commit::Uploaded, root } => open_cell.commit(*root).await,
-            Request::Commit { commit: Commit::Local, root } => open_cell.commit_local(*root).await,
             Request::Commit { commit: Commit::Ordered, root } => {
                 open_cell.commit_ordered(*root).await
             }
@@ -3115,6 +3114,37 @@ impl Drop for TransferArea {
     }
 }
 
+/// One turn of [`flush_behind`]: returns `false` if the flusher should stop after a failure or
+/// panic.
+async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> bool {
+    if !open_cell.flush_pending() {
+        open_cell.flush_turned();
+        return true;
+    }
+    let flushed = async {
+        let _turn = daemon.flush_turns.acquire().await.expect("never closed");
+        match open_cell.flush_pending() {
+            true => open_cell.flush().await,
+            false => Ok(()),
+        }
+    };
+    match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(flushed)).await {
+        Ok(Ok(())) => {
+            open_cell.flush_turned();
+            true
+        }
+        Ok(Err(err)) => {
+            log::error!("cladefsd: making a cell's commits durable: {err:?}");
+            false
+        }
+        // Its panic went through the cell (board 1212).
+        Err(_) => {
+            open_cell.halt(|| "a panic making its commits durable".into());
+            false
+        }
+    }
+}
+
 /// cladefs: makes `open_cell`'s commits durable within [`FLUSH_EVERY`] of being ordered, until
 /// `stopped` says to stop: on the daemon's runtime, [`FLUSHES`] cells' flushes at once
 /// ([`FLUSH_TURNS`]), each holding its thread only for its syncs (board 2944). Looking at every
@@ -3124,34 +3154,30 @@ impl Drop for TransferArea {
 /// more threads do them than [`FLUSHES`], the work beyond waiting its turn, holding none. What the
 /// guest frees leaves the host's disk with the segments acknowledged in the bucket, whose collector
 /// takes it back, not collected behind the guest's commits as it was (TASK-79.2, TASK-165.8).
-async fn flush_behind(
+pub(crate) async fn flush_behind(
     daemon: Arc<Daemon>,
     open_cell: Arc<OpenCell>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
     while tokio::time::timeout(FLUSH_EVERY, &mut stopped).await.is_err() {
-        if !open_cell.flush_pending() {
-            open_cell.flush_turned();
-            continue;
+        if !flush_turn(&daemon, &open_cell).await {
+            break;
         }
-        let flushed = async {
-            let _turn = daemon.flush_turns.acquire().await.expect("never closed");
-            match open_cell.flush_pending() {
-                true => open_cell.flush().await,
-                false => Ok(()),
-            }
-        };
-        match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(flushed)).await {
-            Ok(Ok(())) => open_cell.flush_turned(),
-            Ok(Err(err)) => {
-                log::error!("cladefsd: making a cell's commits durable: {err:?}");
-                break;
-            }
-            // Its panic went through the cell (board 1212).
-            Err(_) => {
-                open_cell.halt(|| "a panic making its commits durable".into());
-                break;
-            }
+    }
+}
+
+/// As [`flush_behind`], holding only a weak reference to `open_cell` so a FUSE mount closing its
+/// `Storage` drops the last strong reference directly.
+#[cfg(all(feature = "mount", target_os = "linux", not(madsim)))]
+pub(crate) async fn flush_weak_behind(
+    daemon: Arc<Daemon>,
+    open_cell: std::sync::Weak<OpenCell>,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) {
+    while tokio::time::timeout(FLUSH_EVERY, &mut stopped).await.is_err() {
+        let Some(open_cell) = open_cell.upgrade() else { break };
+        if !flush_turn(&daemon, &open_cell).await {
+            break;
         }
     }
 }

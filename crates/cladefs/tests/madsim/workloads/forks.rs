@@ -721,7 +721,7 @@ async fn burst(round: u64, forks: Arc<Forks>, made: futures::channel::oneshot::S
         if guest.write(extent, 0, &block).await.is_err() {
             break;
         }
-        if guest.commit(cladefs::Commit::Local).await.is_err() {
+        if guest.commit(cladefs::Commit::Ordered).await.is_err() {
             break;
         }
         held.insert(sequence, block);
