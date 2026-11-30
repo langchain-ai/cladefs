@@ -408,8 +408,10 @@ impl Drop for Disk {
     fn drop(&mut self) {
         let s = &self.stats;
         if s.commits > 0 {
+            let f = self.blocks.flush_stats();
             log::info!(
-                "cladefsd: disk {} commits, {} pages ({} wp faults): wp {:.1}ms, read {:.1}ms, write {:.1}ms, flush {:.1}ms",
+                "cladefsd: disk {} commits, {} pages ({} wp faults): wp {:.1}ms, read {:.1}ms, write {:.1}ms, flush {:.1}ms \
+                 (flushes={}, sparse_chunks={}, plan_sparse={:.1}ms, plan_rest={:.1}ms, write_commit={:.1}ms, free={:.1}ms, apply={:.1}ms)",
                 s.commits,
                 s.pages,
                 s.wp_faults,
@@ -417,6 +419,13 @@ impl Drop for Disk {
                 s.read_ns as f64 / 1e6,
                 s.write_ns as f64 / 1e6,
                 s.flush_ns as f64 / 1e6,
+                f.flushes,
+                f.sparse_chunks,
+                f.plan_sparse_ns as f64 / 1e6,
+                f.plan_rest_ns as f64 / 1e6,
+                f.write_commit_ns as f64 / 1e6,
+                f.free_ns as f64 / 1e6,
+                f.apply_ns as f64 / 1e6,
             );
         }
     }
@@ -1108,9 +1117,12 @@ impl Vm {
         let opened = cladefs_fs::OpenCellDevice::new(cell.clone(), None)
             .map(cladefs_fs::OpenCellDevice::ordered)
             .and_then(|device| {
+                // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
+                // threshold) so bulk writes stay in fast segments instead of copying into per-extent
+                // own files.
                 let blocks = BlockDevice::open(
                     storage_device::DeviceHolder::new(device),
-                    block_device::Options::default(),
+                    block_device::Options { max_extent_blocks: 512 },
                 )?;
                 let size = blocks.size()?;
                 if size == 0 {
@@ -3016,11 +3028,18 @@ fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), String> {
         .map_err(|err| format!("writing its image at {:#x} again: {err:#}", range.start))
 }
 
+/// Returns true if every byte in `page` is zero, checking 16-byte chunks at a time.
+fn is_all_zero(page: &[u8]) -> bool {
+    let mut chunks = page.chunks_exact(16);
+    chunks.all(|c| u128::from_ne_bytes(c.try_into().unwrap()) == 0)
+        && chunks.remainder().iter().all(|&b| b == 0)
+}
+
 /// Writes `bytes`, whole pages of `ps` bytes, at `offset` in `blocks`: runs of all-zero pages
 /// discarded, holes, the rest written.
 fn write_pages(blocks: &BlockDevice, offset: u64, bytes: &[u8], ps: u64) -> Result<(), String> {
     let ps = ps as usize;
-    let zero = |page: usize| bytes[page * ps..(page + 1) * ps].iter().all(|byte| *byte == 0);
+    let zero = |page: usize| is_all_zero(&bytes[page * ps..(page + 1) * ps]);
     let pages = bytes.len() / ps;
     let mut page = 0;
     while page < pages {

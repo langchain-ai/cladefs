@@ -100,6 +100,18 @@ struct Staged {
     dead: Vec<ExtentId>,
 }
 
+/// Cumulative phase timings of [`BlockDevice::flush`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FlushStats {
+    pub flushes: u64,
+    pub sparse_chunks: u64,
+    pub plan_sparse_ns: u64,
+    pub plan_rest_ns: u64,
+    pub write_commit_ns: u64,
+    pub free_ns: u64,
+    pub apply_ns: u64,
+}
+
 /// What a block device holds, under its lock.
 struct Inner {
     pages: Pages,
@@ -116,6 +128,7 @@ struct Inner {
     failed: Option<String>,
     /// How many pages are held, fetched ([`BlockDevice::fetch`]).
     fetches: u32,
+    flush_stats: FlushStats,
 }
 
 /// A block device on an extent device. See the module docs.
@@ -220,6 +233,7 @@ impl BlockDevice {
             staged: None,
             failed: None,
             fetches: 0,
+            flush_stats: FlushStats::default(),
         };
         let Some(root) = root else {
             let made = Root { minted: inner.mint, ..Root::default() };
@@ -501,6 +515,11 @@ impl BlockDevice {
         Ok(self.lock()?.pages.size())
     }
 
+    /// Cumulative timing breakdown of [`BlockDevice::flush`] calls.
+    pub fn flush_stats(&self) -> FlushStats {
+        self.inner.lock().unwrap().flush_stats
+    }
+
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
     /// bounding dirty in-memory state across multi-chunk operations while keeping a single atomic
     /// commit boundary at the next [`BlockDevice::flush`] (board 15220).
@@ -605,6 +624,7 @@ impl BlockDevice {
             return Ok(());
         }
         let device = &**self.device;
+        let t_plan = std::time::Instant::now();
         let mut plan = if changed {
             let (cell, mut next) = (device.cell(), inner.mint);
             let mint = || {
@@ -618,6 +638,11 @@ impl BlockDevice {
         } else {
             inner.pages.empty_plan()
         };
+        let plan_ns = t_plan.elapsed().as_nanos() as u64;
+        inner.flush_stats.flushes += 1;
+        inner.flush_stats.sparse_chunks += plan.sparse_chunks;
+        inner.flush_stats.plan_sparse_ns += plan.plan_sparse_ns;
+        inner.flush_stats.plan_rest_ns += plan_ns.saturating_sub(plan.plan_sparse_ns);
         let staged = inner.staged.take();
         if let Some(staged) = &staged {
             plan.dead.extend(staged.dead.iter().copied());
@@ -627,7 +652,9 @@ impl BlockDevice {
             return Err(err);
         }
         if changed {
+            let t_apply = std::time::Instant::now();
             inner.pages.apply(plan);
+            inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
         }
         // Mapped again a batch at a time: read from memory or the extent device meanwhile.
         if inner.pages.stale_chunks() >= REMAP_BATCH {
@@ -663,6 +690,7 @@ impl BlockDevice {
         }
         root.minted = inner.mint;
         let encoded = root.encode();
+        let t_write = std::time::Instant::now();
         let written = block_on(async {
             if let Some((extent, bytes)) = &list {
                 let mut buffer = device.allocate_buffer(bytes.len()).await;
@@ -672,6 +700,7 @@ impl BlockDevice {
             }
             plan.write(device, Some(&encoded)).await
         });
+        inner.flush_stats.write_commit_ns += t_write.elapsed().as_nanos() as u64;
         match written {
             Ok(()) => {}
             Err(Failure::Writing(error)) => {
@@ -688,10 +717,12 @@ impl BlockDevice {
                 return Err(error);
             }
         }
+        let t_free = std::time::Instant::now();
         inner.dying = match list.is_some() || dying.len() >= DYING_KEPT {
             true => block_on(free(device, &dying)),
             false => dying,
         };
+        inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
         inner.list = list.map(|(extent, _)| extent);
         Ok(())
     }
@@ -787,6 +818,108 @@ mod tests {
         assert_eq!(page, vec![3; BLOCK]);
         assert_eq!(reads.load(Ordering::Relaxed) - before, 1 + 4, "reads of one page");
         assert_eq!(inner.pages.nodes_held(), 3);
+    }
+
+    /// Repeated small overwrites to recently written extents serve owner trailers from cache
+    /// without reading them back from the device on every commit.
+    #[test]
+    fn repeated_flushes_hit_cached_owners_with_zero_reads() {
+        let mut device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = reads.clone();
+        device.set_op_callback(move |op| {
+            if matches!(op, Op::Read) {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.write(0, &vec![1u8; BLOCK * 16]).unwrap();
+        blocks.flush().unwrap();
+
+        let before = reads.load(Ordering::Relaxed);
+        for round in 2u8..12 {
+            // Overwrite the same 2 blocks repeatedly; previous extents become dead or stay live
+            // without going sparse, so cached owners must avoid any device read.
+            blocks.write(0, &vec![round; BLOCK * 2]).unwrap();
+            blocks.flush().unwrap();
+        }
+        assert_eq!(
+            reads.load(Ordering::Relaxed) - before,
+            0,
+            "unexpected owner reads during flush"
+        );
+        let mut got = vec![0u8; BLOCK * 2];
+        blocks.read(0, &mut got).unwrap();
+        assert_eq!(got, vec![11u8; BLOCK * 2]);
+    }
+
+    /// Data chunks and radix-tree nodes live in separate extents so unrelated updates do not push
+    /// small data extents below 50% live; reopening cold still computes live counts accurately and
+    /// triggers sparse compaction once live blocks drop below 50%, and small discards clear blocks.
+    #[test]
+    fn split_data_and_node_extents_and_live_counts_across_reopen() {
+        let mut device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let reads = Arc::new(AtomicU64::new(0));
+        let counted = reads.clone();
+        device.set_op_callback(move |op| {
+            if matches!(op, Op::Read) {
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        });
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.write(0, &vec![1u8; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+
+        // An unrelated write replaces only the radix-tree nodes; the 4-block data extent stays
+        // 100% live and does not become sparse or require any device reads.
+        let before = reads.load(Ordering::Relaxed);
+        blocks.write((BLOCK * 100) as u64, &vec![2u8; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        blocks.write((BLOCK * 101) as u64, &vec![2u8; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(reads.load(Ordering::Relaxed) - before, 0);
+        assert_eq!(blocks.flush_stats().sparse_chunks, 0);
+
+        // Reopen cold (empty owner cache and live_counts) and overwrite blocks 0..3 one by one.
+        let reopened =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        // 3/4 live (75%) -> not sparse.
+        reopened.write(0, &vec![3u8; BLOCK]).unwrap();
+        reopened.flush().unwrap();
+        // 2/4 live (50%) -> still not sparse.
+        reopened.write(BLOCK as u64, &vec![4u8; BLOCK]).unwrap();
+        reopened.flush().unwrap();
+        assert_eq!(reopened.flush_stats().sparse_chunks, 0);
+        // 1/4 live (25%) -> marked sparse on this commit, compacted on the next commit.
+        reopened.write((BLOCK * 2) as u64, &vec![5u8; BLOCK]).unwrap();
+        reopened.flush().unwrap();
+        assert_eq!(reopened.flush_stats().sparse_chunks, 0);
+        // Next unrelated commit rewrites the single surviving block (block 3) from the sparse extent.
+        reopened.write((BLOCK * 102) as u64, &vec![6u8; BLOCK]).unwrap();
+        reopened.flush().unwrap();
+        assert_eq!(reopened.flush_stats().sparse_chunks, 1);
+
+        // Exercise small-discard fast path (<= 64 blocks) on block 3.
+        reopened.discard((BLOCK * 3) as u64, BLOCK as u64).unwrap();
+        reopened.flush().unwrap();
+
+        // Reopen again and verify contents and extent accounting.
+        let final_dev =
+            BlockDevice::open(reopened.device().snapshot().unwrap(), Options::default()).unwrap();
+        assert_eq!(final_dev.device().extents(), final_dev.extents().unwrap());
+        let mut got = vec![0u8; BLOCK * 4];
+        final_dev.read(0, &mut got).unwrap();
+        assert_eq!(&got[..BLOCK], &vec![3u8; BLOCK][..]);
+        assert_eq!(&got[BLOCK..BLOCK * 2], &vec![4u8; BLOCK][..]);
+        assert_eq!(&got[BLOCK * 2..BLOCK * 3], &vec![5u8; BLOCK][..]);
+        assert_eq!(&got[BLOCK * 3..BLOCK * 4], &vec![0u8; BLOCK][..]);
+        let mut tail = vec![0u8; BLOCK * 3];
+        final_dev.read((BLOCK * 100) as u64, &mut tail).unwrap();
+        assert_eq!(&tail[..BLOCK], &vec![2u8; BLOCK][..]);
+        assert_eq!(&tail[BLOCK..BLOCK * 2], &vec![2u8; BLOCK][..]);
+        assert_eq!(&tail[BLOCK * 2..BLOCK * 3], &vec![6u8; BLOCK][..]);
     }
 
     /// Wraps a `FakeDevice` and panics if any caller requests an unbounded transfer buffer
