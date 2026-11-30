@@ -2771,4 +2771,85 @@ mod tests {
             assert_eq!(c_m2.unwrap_dyn(9, &wrapped).await.unwrap().expose(), &secret_bytes);
         });
     }
+
+    /// `shred_buckets_inner` falls back to `vars.numbered(number).get("CLADEFS_KMS")` whenever a
+    /// member bucket's registry entry has `details.kms == None` — ignoring `details.master_key_id`.
+    /// When the host's own bucket uses a named KMS (`CLADEFS_KMS`) and a member bucket uses
+    /// `BucketKms` (`master_key_id` recorded in the registry), keyless `shred_buckets` (which runs
+    /// without per-bucket master keys) inherits `CLADEFS_KMS` into the member bucket, silently
+    /// skipping tombstoning `tenants/<T>/kek` there and never publishing `TenantShredded` to
+    /// `events`.
+    #[test]
+    #[ignore = "board 15296: keyless shred_buckets inherits host CLADEFS_KMS into BucketKms member buckets, bypassing shredding"]
+    fn keyless_shred_buckets_must_destroy_bucket_kms_member_even_when_host_sets_cladefs_kms() {
+        use crate::identity::Details;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let mk = |name: &str| {
+                let path = dir.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                format!("file://{}", path.display())
+            };
+            let urls = [mk("home"), mk("member")];
+            let [home, member] = urls.each_ref().map(|u| ObjectBucket::from_url(u).unwrap());
+            let local_kms_dir = dir.path().join("local-kms");
+            let kms_url = format!("local://{}", local_kms_dir.display());
+            let master_hex = "11".repeat(32);
+            let master_keys = MasterKeys::parse(&master_hex, "test").unwrap();
+            let master_id = master_keys.newest().id().to_string();
+
+            // Bucket 1 (home) uses a named external KMS; bucket 2 (member) uses BucketKms with its
+            // master_key_id explicitly recorded in the registry (details.kms == None).
+            identity::format(&home, &Details::default()).await.unwrap();
+            identity::add(
+                &home,
+                &Details::default(),
+                &member,
+                Details {
+                    url: Some(urls[1].clone()),
+                    master_key_id: Some(master_id),
+                    ..Details::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            // Create tenant 7's KEK object in bucket 2 (BucketKms).
+            let member_arc = Arc::new(member);
+            let member_kms = BucketKms::new(member_arc.clone(), master_keys);
+            let secret = Secret::random();
+            let wrapped = member_kms.wrap(7, &secret).await.unwrap();
+            assert!(
+                matches!(
+                    KekObject::decode(7, &object(&*member_arc, 7).unwrap()).unwrap(),
+                    KekObject::Kek { .. }
+                ),
+                "bucket 2 should hold live KEK before shred"
+            );
+
+            // Keyless `shred_buckets` runs with the host's `CLADEFS_KMS` set for bucket 1 and NO
+            // `CLADEFSD_BUCKET_2_CLADEFS_MASTER_KEY` (because shredding needs no master key).
+            let home_routed = Arc::new(home.routed(Arc::new(Registered::new(Vec::new()))));
+            let vars = vars_of(&[(KMS_VAR.to_owned(), kms_url)]);
+            let shredded = shred_buckets(&home_routed, &vars, 7, Duration::from_secs(5)).await;
+
+            assert!(
+                shredded.destroyed.contains(&(2, Destroyed::Now)),
+                "keyless shred_buckets skipped destroying BucketKms member bucket 2: {shredded:?}"
+            );
+            let after = KekObject::decode(7, &object(&*member_arc, 7).unwrap()).unwrap();
+            assert_eq!(
+                after,
+                KekObject::Tombstone { tenant: 7 },
+                "bucket 2's KEK object must be replaced with a tombstone"
+            );
+            member_kms.forget(7);
+            assert!(
+                matches!(member_kms.unwrap(7, &wrapped).await, Err(Error::Destroyed { tenant: 7 })),
+                "bucket 2 must refuse unwrapping tenant 7 after shred"
+            );
+        });
+    }
 }

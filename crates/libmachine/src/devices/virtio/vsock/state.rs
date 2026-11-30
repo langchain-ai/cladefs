@@ -1482,4 +1482,49 @@ mod tests {
             }
         }
     }
+
+    /// 1) `State::release` on a connected stream with unread `tx` and zero guest credit neither
+    /// drops `tx` nor emits `Op::Shutdown` (because `next_op` requires `tx.is_empty() ||
+    /// peer_done_receiving`), deadlocking close and pinning `TX_CAPACITY` of host RAM.
+    /// 2) Even when `tx` is empty and `Op::Shutdown(SHUTDOWN_BOTH)` is sent, `State` never evicts
+    /// or resets `released` connections ignored by an untrusted guest, so 1,024 released
+    /// connections permanently fill `MAX_CONNECTIONS` and reject all subsequent `State::connect()`
+    /// calls (bricking the host's guest agent).
+    #[test]
+    #[ignore = "board 15295: State::release with stalled/unresponsive guest never sends Shutdown with buffered tx and permanently exhausts MAX_CONNECTIONS"]
+    fn released_connections_with_stalled_or_unresponsive_guest_must_not_exhaust_slots() {
+        // Part 1: host writes until guest credit is 0 with buffered `tx` remaining, then releases.
+        let mut s = ready();
+        let (id, _host_port) = connected(&mut s);
+        // `connected()` grants `buf_alloc = 65536`; write >64 KiB so credit reaches 0 with tx left.
+        let _ = s.write(id, &vec![0xAB; 128 * 1024]);
+        let drained = drain(&mut s, 65536);
+        assert!(
+            drained.iter().any(|(h, _)| h.op == Op::Rw),
+            "expected guest credit to be consumed by Rw packets"
+        );
+        // Release while buffered `tx` still waits on zero guest credit.
+        s.release(id);
+        let after_release = drain(&mut s, 4096);
+        assert!(
+            after_release.iter().any(|(h, _)| matches!(h.op, Op::Shutdown | Op::Rst)),
+            "released connection with zero guest credit and buffered tx emitted no Shutdown/Rst: \
+             {after_release:?}"
+        );
+
+        // Part 2: 1,024 released connections whose guest ignores Shutdown(SHUTDOWN_BOTH) must not
+        // permanently brick `State::connect()` for the guest agent.
+        let mut s = ready();
+        for _ in 0..MAX_CONNECTIONS {
+            let (id, _) = connected(&mut s);
+            s.release(id);
+            let _ = drain(&mut s, 4096);
+        }
+        assert!(
+            s.connect(AGENT_PORT).is_ok(),
+            "host connect() permanently bricked after {MAX_CONNECTIONS} released connections \
+             ignored by guest (conns.len() = {})",
+            s.connection_count()
+        );
+    }
 }

@@ -3203,6 +3203,82 @@ pub(super) mod target {
             }
         }
 
+        /// `target::take_over` calls `ephemeral_host::not_its_on` BEFORE `prune_extra_files`: if a
+        /// buggy or untrusted peer stages a valid cell (`store` + `local-checkpoint`) and sends a
+        /// hand-over whose `files` list omits `local-checkpoint`, `not_its_on` passes on the
+        /// pre-pruned directory, `prune_extra_files` deletes `local-checkpoint`, the gutted
+        /// unopenable directory is renamed into place, and `hand_over` returns `Ok(true)` so the
+        /// source deletes the only live copy.
+        #[test]
+        #[ignore = "board 15294: target::take_over runs prune_extra_files after not_its_on, accepting and installing a gutted cell"]
+        fn hand_over_must_validate_after_pruning_unlisted_files() {
+            let daemon = Daemon::new();
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime =
+                tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let migration = 0x25;
+            let cell = root.join("vm-gutted");
+            let child = CellId { tenant: 1, id: 7 };
+            let origin = Origin { parent: CellId { tenant: 1, id: 2 }, at: 3, epoch: 1 };
+            let (incarnation, token) =
+                runtime.block_on(prepare(&daemon, prepare_of(migration, &cell))).unwrap();
+
+            let store_bytes = format!(
+                "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket memory:///cells\n\
+                 ephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            )
+            .into_bytes();
+            let ckpt_bytes = make_checkpoint_bytes(child, origin);
+
+            for (path, bytes) in [
+                (local_cell::DESCRIPTION.to_owned(), store_bytes.clone()),
+                (local_cell::LOCAL_CHECKPOINT.to_owned(), ckpt_bytes),
+            ] {
+                let len = bytes.len() as u64;
+                let piece = MigrateFileRequest {
+                    migration,
+                    path,
+                    offset: 0,
+                    bytes,
+                    len,
+                    holes: Vec::new(),
+                };
+                runtime.block_on(file(&daemon, piece)).unwrap();
+            }
+
+            // Omit `local-checkpoint` from the hand-over manifest so `prune_extra_files` deletes
+            // it after `not_its_on` has already validated the unpruned staging directory.
+            let files = vec![FileDigest {
+                path: local_cell::DESCRIPTION.to_owned(),
+                len: store_bytes.len() as u64,
+                crc: Some(extent_frame::crc(&store_bytes)),
+            }];
+            let request = MigrateHandOverRequest {
+                migration,
+                incarnation,
+                files,
+                token,
+                #[allow(deprecated)]
+                placement_token: None,
+                #[allow(deprecated)]
+                bucket_backed: false,
+            };
+            let answered = runtime.block_on(hand_over(&daemon, request)).map_err(|s| s.code());
+            assert_eq!(
+                answered,
+                Ok(false),
+                "hand-over omitting required local-checkpoint must be refused rather than \
+                 pruning it after validation and accepting a corrupt cell (local-checkpoint \
+                 exists after rename: {})",
+                cell.join(local_cell::LOCAL_CHECKPOINT).exists()
+            );
+            assert!(!cell.exists(), "corrupt cell directory must not be moved into place");
+            assert!(!host.accepted(migration).unwrap());
+        }
+
         /// A source hand-over must write its durable marker away from the control worker.
         #[test]
         fn hand_overs_write_the_source_marker_on_a_blocking_thread() {
