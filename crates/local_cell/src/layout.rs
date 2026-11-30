@@ -334,9 +334,11 @@ pub(crate) fn open_segment_path(segment: SegmentId) -> String {
     numbered_path(OPEN_SEGMENTS, segment.cell, segment.number)
 }
 
-/// The path of the raw file of `extent`, stored on its own, while it is open.
-pub(crate) fn open_extent_path(extent: ExtentId) -> String {
-    numbered_path(OPEN_EXTENTS, extent.cell, extent.sequence)
+/// The path of the raw file of `extent`, stored on its own, for a specific `opening` while it is
+/// open: opening-qualified so a deferred unlink of a freed opening never collides with a later
+/// reopening of the same `ExtentId` (board 15270, review 273 #1514).
+pub(crate) fn open_extent_path(extent: ExtentId, opening: u64) -> String {
+    format!("{}/{}-{opening:x}", cell_dir(OPEN_EXTENTS, extent.cell), Padded(extent.sequence))
 }
 
 /// The path of the file of `extent`, stored on its own, in its cell's directory.
@@ -468,16 +470,6 @@ pub(crate) struct Extent {
 pub(crate) enum FileKey {
     Segment(SegmentId),
     Own(ExtentId),
-}
-
-impl FileKey {
-    /// Its paths: framed, and raw, while it is open.
-    pub(crate) fn paths(&self) -> [String; 2] {
-        match self {
-            Self::Segment(segment) => [segment_path(*segment), open_segment_path(*segment)],
-            Self::Own(extent) => [extent_path(*extent), open_extent_path(*extent)],
-        }
-    }
 }
 
 /// The files `extents`' data is in: of a cell's, those of its own layer

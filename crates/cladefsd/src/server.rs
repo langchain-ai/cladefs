@@ -39,7 +39,7 @@ const WORKERS: usize = 8;
 /// sockets: there a `GUEST_STREAM` is refused `ENOTSUP`, the interpreter and the cell it serves
 /// with run by the simulation's other paths.
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-mod stream;
+pub(crate) mod stream;
 
 /// cladefs: how many of a connection's faults and `PRIVATE`s the daemon resolves at once
 /// (TASK-149.34), each paging in what it waits for: a part of an extent, a MiB, and the two after

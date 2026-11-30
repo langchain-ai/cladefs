@@ -85,19 +85,20 @@ const MAX_PENDING: usize = 8;
 /// How long a stream has to send its token once accepted, after which it is closed.
 const TOKEN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Active stream generation and total requests in flight across a connection's streams
-/// ([`Streaming`]).
+/// Active stream generation, accept order watermark, and total requests in flight across a
+/// connection's streams ([`Streaming`]).
 #[derive(Default)]
 struct StreamingState {
     in_flight: usize,
     generation: u64,
+    active_accept_seq: u64,
 }
 
 /// A connection's streams' requests in flight, from their reading to their replies' writing, every
 /// stream's together: what a stream superseding others waits on to be none before it reads
 /// ([`Connection::read_requests`]), together with the active stream generation that fences older
 /// streams out of [`Credit::take`] and [`Connection::admit`] even if bytes remain buffered in
-/// `sk_receive_queue` after `shutdown(Both)` (board 15315).
+/// `sk_receive_queue` after `shutdown(Both)` (board 15315, review 273 #1513, #1517).
 #[derive(Default)]
 pub(super) struct Streaming {
     state: Mutex<StreamingState>,
@@ -105,12 +106,28 @@ pub(super) struct Streaming {
 }
 
 impl Streaming {
-    /// Advances the active stream generation, fencing every older stream, and returns the new
-    /// generation.
-    fn supersede(&self) -> u64 {
+    /// Advances the active stream generation if `accept_seq` is newer than the currently active
+    /// authenticated socket, fencing every older stream and waking any superseded `wait_idle`
+    /// waiters (review 273 #1513, #1517). Returns `None` if a newer accepted socket is already
+    /// active (or the guest stream has been stopped).
+    fn supersede(&self, accept_seq: u64) -> Option<u64> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if accept_seq <= state.active_accept_seq {
+            return None;
+        }
+        state.active_accept_seq = accept_seq;
         state.generation = state.generation.wrapping_add(1);
-        state.generation
+        self.idle.notify_all();
+        Some(state.generation)
+    }
+
+    /// Permanently fences all streams on this connection when the guest stream stops and wakes
+    /// any readers parked in `wait_idle`.
+    fn stop(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.active_accept_seq = u64::MAX;
+        state.generation = state.generation.wrapping_add(1);
+        self.idle.notify_all();
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -135,12 +152,44 @@ impl Streaming {
         }
     }
 
-    /// Waits for none to be in flight.
-    fn wait_idle(&self) {
+    /// Waits for none to be in flight, exiting early if `generation` is superseded or stopped
+    /// (review 273 #1517, board 15067). Returns whether `generation` is still current.
+    fn wait_idle(&self, generation: u64) -> bool {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while state.in_flight > 0 {
+        while state.in_flight > 0 && state.generation == generation {
             state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
+        state.generation == generation
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_hooks {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::LazyLock;
+
+    #[derive(Default)]
+    pub(crate) struct Probe {
+        pub(crate) credit_waits: AtomicUsize,
+        pub(crate) readers_exited: AtomicUsize,
+    }
+
+    static PROBES: LazyLock<Mutex<HashMap<[u8; STREAM_TOKEN_LEN], Arc<Probe>>>> =
+        LazyLock::new(Mutex::default);
+
+    pub(crate) fn register(token: [u8; STREAM_TOKEN_LEN]) -> Arc<Probe> {
+        let probe = Arc::new(Probe::default());
+        PROBES.lock().unwrap().insert(token, probe.clone());
+        probe
+    }
+
+    pub(crate) fn unregister(token: [u8; STREAM_TOKEN_LEN]) {
+        PROBES.lock().unwrap().remove(&token);
+    }
+
+    pub(super) fn get(token: &[u8; STREAM_TOKEN_LEN]) -> Option<Arc<Probe>> {
+        PROBES.lock().unwrap().get(token).cloned()
     }
 }
 
@@ -463,11 +512,20 @@ impl Credit {
     /// Waits for room for a request more, of `bytes`, and counts it if `generation` is still the
     /// active stream: room for one whatever its size, with none held. Returns `false` if a newer
     /// stream superseded `generation` (board 15315).
-    fn take(&self, bytes: u64, generation: u64) -> bool {
+    fn take(
+        &self,
+        bytes: u64,
+        generation: u64,
+        #[cfg(test)] probe: Option<&test_hooks::Probe>,
+    ) -> bool {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         while held.0 >= STREAM_REQUESTS || (held.0 > 0 && held.1 + bytes > STREAM_BYTES) {
             if !self.connection.is_current(generation) {
                 return false;
+            }
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.credit_waits.fetch_add(1, Ordering::Release);
             }
             held = self.done.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
@@ -496,6 +554,9 @@ struct Reading {
     stream: Arc<UnixStream>,
     streams: Streams,
     pending: Option<Pending>,
+    /// Monotonic acceptance sequence assigned when `accept()` returned this socket so a delayed
+    /// older socket can never supersede a newer authenticated replacement (review 273 #1513).
+    accept_seq: u64,
 }
 
 /// A stream accepted and yet to send its token, counted in its connection's ([`MAX_PENDING`]).
@@ -812,6 +873,7 @@ impl Connection {
             )
         };
         let mut failing = false;
+        let mut next_accept_seq = 0u64;
         loop {
             // Waited for here, not in the accept, which the VM process may make return at once
             // (`O_NONBLOCK`, the listener's file its too), which would spin; woken by `stop_read`
@@ -896,8 +958,14 @@ impl Connection {
                 );
                 continue;
             };
+            next_accept_seq += 1;
             let stream = Arc::new(UnixStream::from(socket));
-            let reading = Reading { stream, streams: streams.clone(), pending: Some(pending) };
+            let reading = Reading {
+                stream,
+                streams: streams.clone(),
+                pending: Some(pending),
+                accept_seq: next_accept_seq,
+            };
             if let Err(err) = self.clone().serve_stream(reading, ordered_only, token) {
                 log::error!("cladefsd: serving a guest's stream: {err}");
             }
@@ -967,8 +1035,15 @@ impl Connection {
             }
             // Advance stream generation before shutting down older streams so no older reader
             // waking from `credit.take()` can drain buffered bytes in `sk_receive_queue` and
-            // admit a stale request past `wait_idle()` (board 15315).
-            let generation = self.streaming.supersede();
+            // admit a stale request past `wait_idle()` (board 15315). Reject any socket accepted
+            // before an already-active authenticated stream (review 273 #1513).
+            let Some(generation) = self.streaming.supersede(reading.accept_seq) else {
+                log::info!(
+                    "cladefsd: closing stale guest stream (accept_seq {}) older than active stream",
+                    reading.accept_seq
+                );
+                return None;
+            };
             for older in open.iter() {
                 let _ = older.shutdown(std::net::Shutdown::Both);
             }
@@ -977,8 +1052,7 @@ impl Connection {
         };
         let slot = Slot { stream: reading.stream.clone(), streams: reading.streams.clone() };
         let _ = replies.slot.set(slot);
-        self.streaming.wait_idle();
-        self.streaming.is_current(generation).then_some(generation)
+        self.streaming.wait_idle(generation).then_some(generation)
     }
 
     /// Reads the requests of the stream `reading` holds, admitting each in the connection's turns,
@@ -990,6 +1064,20 @@ impl Connection {
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) {
+        #[cfg(test)]
+        let probe = test_hooks::get(&token);
+        #[cfg(test)]
+        struct ExitMark(Option<Arc<test_hooks::Probe>>);
+        #[cfg(test)]
+        impl Drop for ExitMark {
+            fn drop(&mut self) {
+                if let Some(probe) = &self.0 {
+                    probe.readers_exited.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+        #[cfg(test)]
+        let _exit_mark = ExitMark(probe.clone());
         let mut reading = reading;
         let Some(generation) = self.begins(&mut reading, replies, &token) else {
             return;
@@ -1026,7 +1114,11 @@ impl Connection {
             // again whole. Refused immediately if a newer stream has superseded `generation`
             // (board 15315).
             let held = (readable + writable) as u64;
-            if !replies.credit.take(held, generation) {
+            #[cfg(test)]
+            let took = replies.credit.take(held, generation, probe.as_deref());
+            #[cfg(not(test))]
+            let took = replies.credit.take(held, generation);
+            if !took {
                 return;
             }
             let mut bytes = vec![0u8; readable];
@@ -1069,7 +1161,7 @@ impl Connection {
             let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *state, GuestStream::Stopped)
         };
-        let _ = self.streaming.supersede();
+        self.streaming.stop();
         if let GuestStream::Listening { listener, _stop, streams } = stopped {
             // Drop `_stop` first so `accept_streams` wakes immediately on both Linux and macOS.
             drop(_stop);

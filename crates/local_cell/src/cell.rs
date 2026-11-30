@@ -2412,13 +2412,15 @@ impl<D: Dir> LocalCell<D> {
             let (packing, opening) = match state.uncommitted.opening(extent) {
                 Some(opened) => opened,
                 None => {
+                    let next_opening = state.uncommitted.next_opening();
                     let packing = if to_segment {
                         Packing::Segment
                     } else {
                         // Raw until it is sealed, when it is framed in its own file.
-                        Packing::Own(Arc::new(self.create_raw(extent)?))
+                        Packing::Own(Arc::new(self.create_raw(extent, next_opening)?))
                     };
                     let opening = state.uncommitted.open(extent, packing.clone());
+                    debug_assert_eq!(opening, next_opening);
                     (packing, opening)
                 }
             };
@@ -2491,8 +2493,8 @@ impl<D: Dir> LocalCell<D> {
     /// way, so that the extent may be written anew before that flush (TASK-79.5). cladefs:
     /// encrypted under its cell's newest DEK, from a salt of its own kept in memory alone, as the
     /// file never outlives the process: an opening removes those left (TASK-411.5).
-    fn create_raw(&self, extent: ExtentId) -> Result<RawFile<D::File>, Error> {
-        let (dir, path) = (&*self.dir, open_extent_path(extent));
+    fn create_raw(&self, extent: ExtentId, opening: u64) -> Result<RawFile<D::File>, Error> {
+        let (dir, path) = (&*self.dir, open_extent_path(extent, opening));
         let created = match dir.create(&path, true) {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 dir.remove(&path).and_then(|()| dir.create(&path, true))
@@ -2840,20 +2842,32 @@ impl<D: Dir> LocalCell<D> {
     pub fn free(&self, extent: ExtentId) -> Result<(), Error> {
         let mut state = self.writable()?;
         let state = &mut *state;
-        let packing = state.uncommitted.remove(extent);
-        let was_open = packing.is_some();
-        if let Some(Packing::Own(raw)) = packing {
-            // Unlink an unsealed open-extent raw file immediately instead of deferring to
-            // `unreferenced.doomed`: no durable commit references it, and deferring would let a
-            // later `flush()` unlink a newly recreated `open_extent_path(extent)` if the caller
-            // reopens the same `ExtentId` before that flush runs (board 15270).
-            drop(raw);
-            let path = open_extent_path(extent);
-            if let Err(err) = self.dir.remove(&path)
-                && err.kind() != io::ErrorKind::NotFound
-            {
-                log::warn!("local_cell: removing freed open extent {path}: {err}");
+        // Handle an open `Packing::Own` raw file BEFORE mutating `uncommitted`/`extents`:
+        // - If no concurrent `Write` or reader holds the `Arc<RawFile>` (`strong_count == 1`),
+        //   unlink its opening-specific raw file immediately and propagate non-`NotFound` errors
+        //   so the caller sees the failure and state stays intact for retry (review 273 #1515).
+        //   Unlinking before dropping `raw` also marks the cached file unlinked so dirty pages are
+        //   discarded instead of written back on close.
+        // - If another handle still pins the inode (`strong_count > 1`), keep the opening-specific
+        //   path linked in `unreferenced.doomed` so `Footprint` keeps charging its allocated
+        //   blocks until handles drain and `flush()` removes it without colliding with any later
+        //   reopening of `extent` (board 15270, review 273 #1514).
+        let mut defer_unlink: Option<String> = None;
+        if let Some((Packing::Own(raw), opening)) = state.uncommitted.opening_ref(extent) {
+            let path = open_extent_path(extent, opening);
+            if Arc::strong_count(raw) == 1 {
+                if let Err(err) = self.dir.remove(&path)
+                    && err.kind() != io::ErrorKind::NotFound
+                {
+                    return Err(err).with_context(|| format!("removing freed open extent {path}"));
+                }
+            } else {
+                defer_unlink = Some(path);
             }
+        }
+        let was_open = state.uncommitted.remove(extent).is_some();
+        if let Some(path) = defer_unlink {
+            state.unreferenced.doomed.push(path);
         }
         let Some(entry) = state.extents.remove(&extent) else { return Ok(()) };
         if was_open {
@@ -3544,20 +3558,19 @@ impl<D: Dir> LocalCell<D> {
             // cladefs: opened by a write abandoned, none since: defer removing its raw file until
             // the whole `seal_open` batch succeeds so a partial-seal abort never leaves an
             // unlinked open inode behind (TASK-79.5, review 250 #1339).
-            if let Some(Packing::Own(_)) = state.uncommitted.packing(extent) {
-                staged.abandoned_raw.push(open_extent_path(extent));
+            if let Some((Packing::Own(_), opening)) = state.uncommitted.opening_ref(extent) {
+                staged.abandoned_raw.push(open_extent_path(extent, opening));
             }
             return Ok(0);
         };
         // In the bucket: encrypted there.
         let Some(entry) = entry.own().cloned() else { return Ok(0) };
         let large = entry.len >= self.options.large_extent;
-        match (&entry.data, state.uncommitted.packing(extent)) {
+        match (&entry.data, state.uncommitted.opening(extent)) {
             (Data::Bucket(_), _) => return Ok(0),
             // Written to a raw file of its own, which it is framed from, or in.
-            (Data::Own, Some(Packing::Own(raw))) => {
-                let raw = raw.clone();
-                let (copied, item) = self.seal_own(extent, raw, entry.len)?;
+            (Data::Own, Some((Packing::Own(raw), opening))) => {
+                let (copied, item) = self.seal_own(extent, opening, raw, entry.len)?;
                 staged.own.push(item);
                 return Ok(copied);
             }
@@ -3652,10 +3665,11 @@ impl<D: Dir> LocalCell<D> {
     fn seal_own(
         &self,
         extent: ExtentId,
+        opening: u64,
         raw: Arc<RawFile<D::File>>,
         len: u64,
     ) -> Result<(u64, StagedOwn<D::File>), Error> {
-        let (raw_path, path) = (open_extent_path(extent), extent_path(extent));
+        let (raw_path, path) = (open_extent_path(extent, opening), extent_path(extent));
         let (dek, key) = self.keys.try_encrypting()?;
         let mut packer = extent_frame::Packer::new((&dek, key));
         let sectors = raw.sectors();
@@ -5503,15 +5517,20 @@ fn remove_unheld<D: Dir>(
     named: &BTreeSet<ExtentId>,
 ) -> Result<(), Error> {
     let held = files_of(extents.own());
-    for (kind, own) in [(EXTENTS, true), (OPEN_EXTENTS, false)] {
-        for number in list_numbers(dir, &cell_dir(kind, cell))? {
-            let extent = ExtentId::new(cell, number);
-            if own && (held.contains(&FileKey::Own(extent)) || named.contains(&extent)) {
-                continue;
-            }
-            let path = numbered_path(kind, cell, number);
-            dir.remove(&path).with_context(|| format!("removing {path}"))?;
+    for number in list_numbers(dir, &cell_dir(EXTENTS, cell))? {
+        let extent = ExtentId::new(cell, number);
+        if held.contains(&FileKey::Own(extent)) || named.contains(&extent) {
+            continue;
         }
+        let path = numbered_path(EXTENTS, cell, number);
+        dir.remove(&path).with_context(|| format!("removing {path}"))?;
+    }
+    // Open-extent raw files carry an opening suffix (`<seq>-<opening>`) and never survive crash
+    // recovery, so remove every entry in `open-extents/<cell>/` regardless of naming scheme.
+    let open_dir = cell_dir(OPEN_EXTENTS, cell);
+    for name in dir.list(&open_dir)? {
+        let path = format!("{open_dir}/{name}");
+        dir.remove(&path).with_context(|| format!("removing {path}"))?;
     }
     dir.barrier()?;
     Ok(())

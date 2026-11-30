@@ -49,12 +49,20 @@ impl Rig {
     }
 
     fn configured(window: Option<&str>, frozen: bool) -> Self {
+        Self::configured_with_token(window, frozen, TOKEN)
+    }
+
+    fn configured_with_token(
+        window: Option<&str>,
+        frozen: bool,
+        token: [u8; doc4::STREAM_TOKEN_LEN],
+    ) -> Self {
         host();
         let dir = tempfile::tempdir().unwrap();
         let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
         let listener = dir.path().join("vsock.sock_5000");
         let bound = UnixListener::bind(&listener).unwrap();
-        cell.guest_stream(false, frozen, TOKEN, window, false, bound.as_fd()).unwrap();
+        cell.guest_stream(false, frozen, token, window, false, bound.as_fd()).unwrap();
         // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
         drop(bound);
         Self { cell, served, listener, _dir: dir }
@@ -62,8 +70,12 @@ impl Rig {
 
     /// A guest's stream, connected, its token sent, as its kernel's driver does.
     fn stream(&self) -> UnixStream {
+        self.stream_with_token(&TOKEN)
+    }
+
+    fn stream_with_token(&self, token: &[u8; doc4::STREAM_TOKEN_LEN]) -> UnixStream {
         let mut stream = UnixStream::connect(&self.listener).unwrap();
-        stream.write_all(&TOKEN).unwrap();
+        stream.write_all(token).unwrap();
         stream
     }
 
@@ -1055,10 +1067,13 @@ fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
 
 #[test]
 fn superseded_stream_must_not_execute_buffered_commit_after_takeover() {
+    use std::sync::atomic::Ordering;
     use std::time::{Duration, Instant};
 
-    let rig = Rig::new();
-    let mut stream1 = rig.stream();
+    let token = *b"board15315-token";
+    let probe = crate::server::stream::test_hooks::register(token);
+    let rig = Rig::configured_with_token(None, false, token);
+    let mut stream1 = rig.stream_with_token(&token);
 
     // Fill Stream 1's 64 MiB `STREAM_BYTES` credit without reading any replies so `write_replies`
     // stalls on the socket send buffer and the 9th pipelined request blocks inside
@@ -1083,16 +1098,12 @@ fn superseded_stream_must_not_execute_buffered_commit_after_takeover() {
     );
     send(&mut stream1, 9, &stale_commit, RESPONSE);
 
+    // Synchronize directly on THIS reader entering `Credit::take`'s wait loop (review 273 #1518).
     let deadline = Instant::now() + Duration::from_secs(5);
-    while crate::memory::in_flight_held_on(crate::Daemon::process()) < (60 << 20) {
-        assert!(
-            Instant::now() < deadline,
-            "stream1 did not saturate STREAM_BYTES credit (held {})",
-            crate::memory::in_flight_held_on(crate::Daemon::process())
-        );
-        std::thread::sleep(Duration::from_millis(10));
+    while probe.credit_waits.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "stream1 reader never entered Credit::take wait");
+        std::thread::sleep(Duration::from_millis(5));
     }
-    std::thread::sleep(Duration::from_millis(50));
     assert_eq!(
         rig.cell.root().unwrap(),
         Vec::<u8>::new(),
@@ -1101,17 +1112,22 @@ fn superseded_stream_must_not_execute_buffered_commit_after_takeover() {
 
     // Stream 2 connects with the valid token and supersedes Stream 1 (`begins()` shuts down
     // Stream 1 and waits on `streaming.wait_idle()`).
-    let mut stream2 = rig.stream();
+    let mut stream2 = rig.stream_with_token(&token);
     let (_, status) = request(&mut stream2, &info, size_of::<Info>() + RESPONSE);
     assert_eq!(status, 0);
 
-    // Give Stream 1's reader thread time to execute its already-buffered request if buggy.
-    std::thread::sleep(Duration::from_millis(200));
+    // Synchronize on Stream 1's reader thread exiting completely before asserting the root.
+    let exit_deadline = Instant::now() + Duration::from_secs(5);
+    while probe.readers_exited.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < exit_deadline, "superseded stream1 reader did not exit");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let root_after = rig.cell.root().unwrap();
 
     drop(stream2);
     drop(stream1);
     rig.finish();
+    crate::server::stream::test_hooks::unregister(token);
 
     assert_eq!(
         root_after,
@@ -1120,4 +1136,48 @@ fn superseded_stream_must_not_execute_buffered_commit_after_takeover() {
          mutating cell root to {:?}",
         String::from_utf8_lossy(&root_after)
     );
+}
+
+#[test]
+fn delayed_older_socket_cannot_supersede_replacement_stream() {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    let token = *b"review273-1513tk";
+    let probe = crate::server::stream::test_hooks::register(token);
+    let rig = Rig::configured_with_token(None, false, token);
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+
+    // Connect stream 1 first (receiving accept_seq = 1), but delay sending its token until after
+    // stream 2 (accept_seq = 2) has already authenticated and served a request (review 273 #1513).
+    let mut older = UnixStream::connect(&rig.listener).unwrap();
+    let mut newer = rig.stream_with_token(&token);
+    assert_eq!(request(&mut newer, &info, size_of::<Info>() + RESPONSE).1, 0);
+
+    // Now the delayed older socket sends the valid token and a stale COMMIT.
+    older.write_all(&token).unwrap();
+    let stale_root = b"delayed-older-root";
+    let commit_args = CommitArgs { root_len: (stale_root.len() as u32).to_le(), reserved: 0 };
+    let stale_commit = bytes(
+        doc4::VIRTIO_EXTENT_T_COMMIT,
+        doc4::VIRTIO_EXTENT_COMMIT_ROOT,
+        Some(commit_args),
+        stale_root,
+    );
+    send(&mut older, 1, &stale_commit, RESPONSE);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe.readers_exited.load(Ordering::Acquire) == 0 {
+        assert!(Instant::now() < deadline, "stale older reader was not rejected and closed");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // Newer stream must still be alive and serving, and the stale COMMIT must not have executed.
+    assert_eq!(request(&mut newer, &info, size_of::<Info>() + RESPONSE).1, 0);
+    assert_eq!(rig.cell.root().unwrap(), Vec::<u8>::new());
+
+    drop(newer);
+    drop(older);
+    rig.finish();
+    crate::server::stream::test_hooks::unregister(token);
 }

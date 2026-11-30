@@ -370,6 +370,19 @@ impl LocalCheckpoint {
         Self::decode(bytes, &extent_frame::NoKeys)
     }
 
+    /// Relative paths (under the cell directory) of every local segment file referenced by live
+    /// extents in this checkpoint (review 273 #1511).
+    pub fn required_segments(&self, cell: CellId) -> Result<BTreeSet<String>, Error> {
+        let mut paths = BTreeSet::new();
+        for (_, location) in &self.own {
+            let number = number_of(cell, &location.key).with_context(|| {
+                format!("bad segment key {:?} in cell {cell}'s local checkpoint", location.key)
+            })?;
+            paths.insert(segment_path(SegmentId { cell: cell.id, number }));
+        }
+        Ok(paths)
+    }
+
     /// The local checkpoint in `dir`, checked by its CRCs alone (no key required).
     pub fn read<D: Dir>(dir: &D) -> Result<Self, Error> {
         Self::read_under(dir, &extent_frame::NoKeys)

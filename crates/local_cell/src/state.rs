@@ -20,9 +20,7 @@ use crate::durability::Syncs;
 use crate::extents::{Entry, Extents};
 use crate::framed::{Files, Framed};
 use crate::kept::{Kept, KeptExtents};
-use crate::layout::{
-    Change, Data, EXTENTS, Extent, FileKey, Piece, SegmentId, cell_dir, extent_path,
-};
+use crate::layout::{Change, Data, EXTENTS, Extent, Piece, SegmentId, cell_dir, extent_path};
 use crate::raw::RawFile;
 #[cfg(any(test, feature = "audit"))]
 use crate::segments::Recount;
@@ -345,7 +343,7 @@ impl<F: File> State<F> {
             }
             Data::Own => {
                 self.own_files.forget(extent);
-                self.unreferenced.doomed.extend(FileKey::Own(extent).paths());
+                self.unreferenced.doomed.push(extent_path(extent));
             }
             Data::Bucket(_) => {}
         }
@@ -1072,6 +1070,16 @@ impl<F> Uncommitted<F> {
     /// Where `extent`'s data goes, and its opening's number, if it is open.
     pub fn opening(&self, extent: ExtentId) -> Option<(Packing<F>, u64)> {
         self.open.get(&extent).map(|open| (open.packing.clone(), open.opening))
+    }
+
+    /// Borrowed view of where `extent`'s data goes and its opening's number, if it is open.
+    pub fn opening_ref(&self, extent: ExtentId) -> Option<(&Packing<F>, u64)> {
+        self.open.get(&extent).map(|open| (&open.packing, open.opening))
+    }
+
+    /// The opening number that the next [`Uncommitted::open`] call will assign.
+    pub fn next_opening(&self) -> u64 {
+        self.openings + 1
     }
 
     /// Whether `extent` is open.

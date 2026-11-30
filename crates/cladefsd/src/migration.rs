@@ -2468,42 +2468,19 @@ pub(super) mod target {
         if local_cell::upload::blocking(|| host.accepted(migration))
             .map_err(|err| status("reading its acceptance", err))?
         {
-            // Accepted before: what is left of noting it so, as asking again finishes it (board
-            // 5721): its acceptance made durable again, and the cell noted taken. A failure past
-            // the acceptance's writing left it there but not for good; answered yes at once, a
-            // crash then lost it, and its entry, its cell's source having let the cell go.
-            local_cell::upload::blocking(|| -> Result<(), Status> {
-                if let Some(child) = host.accepted_cell(migration).map_err(journal)? {
-                    host.accept(migration, child)
-                        .map_err(|err| status("remembering it accepted", err))?;
-                }
-                Ok(())
-            })?;
-            if let Some(taken) = noted_taken(&daemon, &host, migration).await? {
-                // Complete staged-promotion ownership transfer on retry if an earlier attempt
-                // crashed or timed out after `host.accept` (board 15163, review 246 #1318).
-                let bucket = cladefs_core::host_cell::bucket_on(&daemon.host, &taken.bucket)
-                    .map_err(|err| status("its bucket", err))?;
-                let transferring = bucket_cell::lifecycle::transfer_promotion(
-                    &*bucket,
-                    taken.child,
-                    host.incarnation(),
-                );
-                match tokio::time::timeout(BUCKET_BOUND, transferring).await {
-                    Ok(transferred) => {
-                        transferred.map_err(|err| status("transferring staged promotion", err))?
-                    }
-                    Err(_) => {
-                        return Err(Status::unavailable(format!(
-                            "transferring staged promotion for {} timed out",
-                            taken.child
-                        )));
-                    }
-                }
-            }
+            finish_accepted(&daemon, &host, migration).await?;
             return Ok(true);
         }
         let Some((_taking, entry)) = held(&daemon, &host, migration).await? else {
+            // An overlapping hand-over may have durably accepted the cell and cleared `Receiving`
+            // while we waited for the per-cell lock: recheck durable acceptance so we never reply
+            // `false` (refused) after acceptance (review 273 #1512).
+            if local_cell::upload::blocking(|| host.accepted(migration))
+                .map_err(|err| status("reading its acceptance", err))?
+            {
+                finish_accepted(&daemon, &host, migration).await?;
+                return Ok(true);
+            }
             log::warn!("cladefsd: refusing migration {migration:x}: not taking it");
             return Ok(false);
         };
@@ -2531,13 +2508,16 @@ pub(super) mod target {
                         // Remove any staged segments reaped on the source after an earlier round
                         // (board 5376), plus any unlisted control files, BEFORE validating the
                         // staged cell so a manifest omitting a required file (e.g.
-                        // `local-checkpoint`) cannot pass validation and be renamed into place
-                        // gutted (board 8455, board 15294).
-                        None => match prune_extra_files(&staged, &files) {
-                            Err(err) => Some(format!("pruning staged files: {err}")),
-                            Ok(()) => ephemeral_host::not_its_on(&local, &staged, &entry)
-                                .unwrap_or_else(|err| Some(format!("it does not open: {err:#}"))),
-                        },
+                        // `local-checkpoint` or a live segment) cannot pass validation and be
+                        // renamed into place gutted (board 8455, board 15294, review 273 #1511).
+                        // Transient prune I/O errors return a retryable error preserving staging
+                        // rather than refusing and discarding the transfer (review 273 #1516).
+                        None => {
+                            prune_extra_files(&staged, &files)
+                                .map_err(|err| status("pruning staged files", err))?;
+                            ephemeral_host::not_its_on(&local, &staged, &entry)
+                                .unwrap_or_else(|err| Some(format!("it does not open: {err:#}")))
+                        }
                     },
                 };
                 Ok((moved_before, lacking))
@@ -2617,6 +2597,49 @@ pub(super) mod target {
     fn prune_extra_files(staged: &Path, files: &[FileDigest]) -> std::io::Result<()> {
         let keep: HashSet<&str> = files.iter().map(|digest| digest.path.as_str()).collect();
         prune_dir(staged, "", &keep)
+    }
+
+    /// Completes durable acceptance finalization for a migration already recorded accepted in
+    /// `host`'s journal (board 5721, board 15163, review 273 #1512).
+    async fn finish_accepted(
+        daemon: &Arc<Daemon>,
+        host: &Arc<ephemeral_host::Host>,
+        migration: u64,
+    ) -> Result<(), Status> {
+        // Accepted before: what is left of noting it so, as asking again finishes it (board
+        // 5721): its acceptance made durable again, and the cell noted taken. A failure past
+        // the acceptance's writing left it there but not for good; answered yes at once, a
+        // crash then lost it, and its entry, its cell's source having let the cell go.
+        local_cell::upload::blocking(|| -> Result<(), Status> {
+            if let Some(child) = host.accepted_cell(migration).map_err(journal)? {
+                host.accept(migration, child)
+                    .map_err(|err| status("remembering it accepted", err))?;
+            }
+            Ok(())
+        })?;
+        if let Some(taken) = noted_taken(daemon, host, migration).await? {
+            // Complete staged-promotion ownership transfer on retry if an earlier attempt
+            // crashed or timed out after `host.accept` (board 15163, review 246 #1318).
+            let bucket = cladefs_core::host_cell::bucket_on(&daemon.host, &taken.bucket)
+                .map_err(|err| status("its bucket", err))?;
+            let transferring = bucket_cell::lifecycle::transfer_promotion(
+                &*bucket,
+                taken.child,
+                host.incarnation(),
+            );
+            match tokio::time::timeout(BUCKET_BOUND, transferring).await {
+                Ok(transferred) => {
+                    transferred.map_err(|err| status("transferring staged promotion", err))?
+                }
+                Err(_) => {
+                    return Err(Status::unavailable(format!(
+                        "transferring staged promotion for {} timed out",
+                        taken.child
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn prune_dir(dir: &Path, prefix: &str, keep: &HashSet<&str>) -> std::io::Result<()> {

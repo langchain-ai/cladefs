@@ -568,6 +568,38 @@ pub fn not_its_on(
             entry.origin
         )));
     }
+    // Verify every local segment referenced by live extents in `local-checkpoint` is present and
+    // readable as a regular file on the pruned staged tree before accepting ownership (review 273
+    // #1511).
+    let required = match checkpoint.required_segments(entry.child) {
+        Ok(paths) => paths,
+        Err(err) => {
+            return Ok(Some(format!(
+                "{}'s local-checkpoint has invalid segment reference: {err:#}",
+                dir.display()
+            )));
+        }
+    };
+    for rel in required {
+        let seg_path = dir.join(&rel);
+        let meta = match host_fs::symlink_metadata(&seg_path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(format!("{} is missing live segment {rel}", dir.display())));
+            }
+            Err(err) => return Err(err.into()),
+        };
+        if !meta.is_file() {
+            return Ok(Some(format!(
+                "{}'s live segment {rel} is not a regular file",
+                dir.display()
+            )));
+        }
+        if meta.len() == 0 {
+            return Ok(Some(format!("{}'s live segment {rel} is empty", dir.display())));
+        }
+        host_fs::File::open(&seg_path)?;
+    }
     Ok(None)
 }
 
