@@ -2641,4 +2641,65 @@ mod tests {
         let _ = basic.read_aligned(AttributeId::DATA, u64::MAX - 4095, buf.as_mut()).await;
         fs.close().await.expect("close failed");
     }
+
+    #[ignore = "board 15284: remove_extended_attribute_in_transaction panics in release mode on TrimResult::Incomplete"]
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_remove_extended_attribute_with_many_extents_does_not_panic() {
+        let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(65536, 4096)))
+            .await
+            .expect("new_empty failed");
+        let store = fs.root_store();
+        let bs = fs.block_size().get();
+        let mut transaction = store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        let handle = ObjectStore::create_object(&store, &mut transaction, HandleOptions::default())
+            .await
+            .expect("create_object failed");
+        let attr_id = AttributeId::XATTR_RANGE_START;
+        let num_extents: u64 = 1200;
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::extended_attribute(handle.object_id(), b"user.many".to_vec()),
+                ObjectValue::extended_attribute(attr_id),
+            ),
+        );
+        transaction.add(
+            store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::attribute(handle.object_id(), attr_id, AttributeKey::Attribute),
+                ObjectValue::attribute(2 * num_extents * bs),
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+
+        let basic =
+            StoreObjectHandle::new(store.clone(), handle.object_id(), HandleOptions::default());
+        let mut buf = basic.allocate_buffer(bs as usize).await;
+        buf.as_mut_slice().fill(0x5a);
+        // Attach 500 non-adjacent single-block extents to the xattr attribute so `trim_some` hits
+        // `transaction.is_full()` and returns `TrimResult::Incomplete`.
+        for i in 0..num_extents {
+            let mut txn = store
+                .new_transaction(
+                    lock_keys![LockKey::object(store.store_object_id(), handle.object_id())],
+                    Options::default(),
+                )
+                .await
+                .expect("new_transaction failed");
+            let off = 2 * i * bs;
+            basic
+                .multi_write(&mut txn, attr_id, &[off..off + bs], buf.as_mut())
+                .await
+                .expect("multi_write failed");
+            txn.commit().await.expect("commit failed");
+        }
+
+        // Removing the xattr must handle `TrimResult::Incomplete` cleanly (multi-transaction or
+        // error) instead of panicking on `assert_matches!(trim_result, TrimResult::Done(_))`.
+        let _ = basic.remove_extended_attribute(b"user.many".to_vec()).await;
+        fs.close().await.expect("close failed");
+    }
 }

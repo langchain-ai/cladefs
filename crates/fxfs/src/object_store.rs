@@ -2237,4 +2237,88 @@ mod tests {
             );
         }
     }
+
+    /// `ObjectStore::trim_some` (`TrimMode::UseSize`) skips non-`ObjectValue::Attribute` records
+    /// by returning `TrimResult::Done(Some(found.next()))`, where `AttributeId::next` computes
+    /// unchecked `Self(self.0 + 1)`. On a crafted image containing a non-`Attribute` record at
+    /// `AttributeId(u64::MAX)` (such as a tombstoned attribute `ObjectValue::None`), `trim()`
+    /// panics with integer overflow in debug builds and wraps to `AttributeId(0)` in release
+    /// builds, looping infinitely in `trim_or_tombstone` and permanently wedging the graveyard
+    /// reaper and unmount.
+    #[test]
+    #[ignore = "board 15286: ObjectStore::trim_some overflows AttributeId::next on AttributeId(u64::MAX), panicking or infinite-looping graveyard trim"]
+    fn test_trim_attribute_id_u64_max_does_not_overflow_or_loop() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = std::panic::catch_unwind(|| {
+                let mut ex = fuchsia_async::LocalExecutor::new();
+                ex.run_singlethreaded(async {
+                    let fs = test_filesystem().await;
+                    let root_volume = root_volume(fs.clone()).await.expect("root_volume failed");
+                    let store = root_volume
+                        .new_volume("trim_max_attr", NewChildStoreOptions::default())
+                        .await
+                        .expect("new_volume failed");
+                    let store_id = store.store_object_id();
+
+                    let mut txn = store
+                        .new_transaction(lock_keys![], Options::default())
+                        .await
+                        .expect("new_transaction failed");
+                    let obj =
+                        ObjectStore::create_object(&store, &mut txn, HandleOptions::default())
+                            .await
+                            .expect("create_object failed");
+                    let oid = obj.object_id();
+                    txn.add(
+                        store_id,
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::attribute(
+                                oid,
+                                AttributeId(u64::MAX),
+                                super::AttributeKey::Attribute,
+                            ),
+                            ObjectValue::None,
+                        ),
+                    );
+                    txn.add(
+                        store_id,
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::graveyard_entry(store.graveyard_directory_object_id(), oid),
+                            ObjectValue::Trim,
+                        ),
+                    );
+                    txn.commit().await.expect("commit failed");
+
+                    let guard = fs.truncate_guard(store_id, oid).await;
+                    let trim_res = store.trim(oid, &guard).await;
+                    drop(guard);
+                    let _ = fs.close().await;
+                    trim_res
+                })
+            });
+            let _ = tx.send(res);
+        });
+
+        match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(e))) => {
+                // Returning a clean error is also acceptable; panicking or looping forever is not.
+                let _ = e;
+            }
+            Ok(Err(payload)) => {
+                let msg = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| payload.downcast_ref::<&str>().copied())
+                    .unwrap_or("<non-string panic>");
+                panic!("ObjectStore::trim panicked on AttributeId(u64::MAX): {msg}");
+            }
+            Err(_) => {
+                panic!(
+                    "ObjectStore::trim hung (infinite loop after AttributeId(u64::MAX).next() wrapped to 0)"
+                );
+            }
+        }
+    }
 }

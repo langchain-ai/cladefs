@@ -5251,4 +5251,88 @@ mod tests {
         );
         fs.close().await.expect("close failed");
     }
+
+    /// `Allocator::open` reads the allocator info object via
+    /// `handle.contents(handle.get_size() as usize)` with no upper bound (unlike
+    /// `ObjectStore::load_store_info_from_handle`, which caps reads at
+    /// `MAX_STORE_INFO_SERIALIZED_SIZE`). A crafted disk image whose allocator object has a huge
+    /// sparse `ObjectValue::Attribute { size }` (up to `MAX_FILE_SIZE`) causes `Allocator::open` to
+    /// allocate and read unbounded memory on mount, OOM-aborting the host daemon or guest kernel.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15285: Allocator::open calls handle.contents(handle.get_size()) unboundedly, allowing OOM on mount of crafted image"]
+    async fn test_allocator_open_rejects_oversized_allocator_info_without_reading_it() {
+        use crate::object_store::{AttributeId, AttributeKey, ObjectKey, ObjectValue};
+
+        const OVERSIZED_BYTES: u64 = 32 * 1024 * 1024; // 32 MiB >> MAX_STORE_INFO_SERIALIZED_SIZE
+
+        let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(4096, 4096)))
+            .await
+            .expect("new_empty failed");
+        let root_store = fs.root_store();
+        let allocator = fs.allocator();
+        let allocator_object_id = allocator.object_id();
+
+        // Flush once so `AllocatorInfo` is persisted in the allocator object.
+        allocator.flush().await.expect("allocator flush failed");
+
+        // Allocate a real 4 KiB extent and attach it at the tail of an oversized (32 MiB) sparse
+        // allocator object so any unbounded `handle.contents(get_size())` must allocate 32 MiB and
+        // read past the valid `AllocatorInfo` header at offset 0.
+        let bs = fs.block_size().get();
+        let mut txn = root_store
+            .new_transaction(
+                lock_keys![
+                    LockKey::object(root_store.store_object_id(), allocator_object_id),
+                    LockKey::object_attribute(
+                        root_store.store_object_id(),
+                        allocator_object_id,
+                        AttributeId::DATA,
+                    ),
+                ],
+                Options::default(),
+            )
+            .await
+            .expect("new_transaction failed");
+        let tail_range = allocator
+            .allocate(&mut txn, root_store.store_object_id(), bs)
+            .await
+            .expect("allocate failed");
+        let device = fs.device();
+        let buf = device.allocate_buffer(bs as usize).await;
+        device.write(tail_range.extent, tail_range.range.start, buf.as_ref()).await.unwrap();
+        drop(buf);
+        drop(device);
+        txn.add(
+            root_store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::extent(
+                    allocator_object_id,
+                    AttributeId::DATA,
+                    (OVERSIZED_BYTES - bs)..OVERSIZED_BYTES,
+                ),
+                ObjectValue::extent(tail_range.extent, tail_range.range.start),
+            ),
+        );
+        txn.add(
+            root_store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::attribute(
+                    allocator_object_id,
+                    AttributeId::DATA,
+                    AttributeKey::Attribute,
+                ),
+                ObjectValue::attribute(OVERSIZED_BYTES),
+            ),
+        );
+        txn.commit().await.expect("commit failed");
+        fs.close().await.expect("close failed");
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let opened = FxFilesystem::open(device).await;
+        assert!(
+            opened.is_err(),
+            "Allocator::open accepted a 32 MiB AllocatorInfo object without enforcing a serialized size bound"
+        );
+    }
 }

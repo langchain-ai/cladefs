@@ -2657,4 +2657,51 @@ mod tests {
             "/tmp sticky bit not preserved in XFS: {tmp_mode_out}"
         );
     }
+
+    #[ignore = "board 15283: DiskImporter::spill_tar_file allows all-zero tar bomb to bypass max_spill_bytes"]
+    #[test]
+    fn disk_importer_rejects_oversized_all_zero_tar_file_during_apply_layer() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        // 128 MiB of zeros compresses to ~130 KiB in gzip, while exceeding both disk_size (4 MiB)
+        // and max_spill_bytes (64 MiB).
+        let huge_zero_len: u64 = 128 << 20;
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Regular);
+        header.set_size(huge_zero_len);
+        header.set_mode(0o644);
+        header.set_uid(0);
+        header.set_gid(0);
+        header.set_mtime(MTIME);
+        header.set_path("zeros.bin").unwrap();
+        header.set_cksum();
+        gz.write_all(header.as_bytes()).unwrap();
+        let zeros = vec![0u8; 64 << 10];
+        let mut remaining = huge_zero_len;
+        while remaining > 0 {
+            let step = (remaining as usize).min(zeros.len());
+            gz.write_all(&zeros[..step]).unwrap();
+            remaining -= step as u64;
+        }
+        // Standard 1024-byte zero tar trailer.
+        gz.write_all(&[0u8; 1024]).unwrap();
+        let compressed = gz.finish().unwrap();
+        assert!(
+            compressed.len() < 1 << 20,
+            "expected tiny compressed bomb, got {}",
+            compressed.len()
+        );
+
+        let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+        let res = imp.apply_layer(compressed.as_slice());
+        assert!(
+            res.is_err(),
+            "DiskImporter::apply_layer accepted a 128 MiB all-zero tar file for a 4 MiB disk \
+             (spill_len={}, max_spill_bytes={})",
+            imp.spill_len,
+            imp.max_spill_bytes
+        );
+    }
 }
