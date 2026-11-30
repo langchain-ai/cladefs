@@ -2704,4 +2704,38 @@ mod tests {
             imp.max_spill_bytes
         );
     }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[ignore = "board 15289: DiskImporter::materialize_xfs deadlocks writing xfs_db stdin while stdout pipe fills"]
+    #[test]
+    fn xfs_import_with_many_files_must_not_deadlock_on_xfs_db_pipes() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        // ~2,500 files produces >200 KiB of xfs_db stdin commands and >200 KiB of xfs_db stdout,
+        // exceeding Linux's 64 KiB pipe buffer and deadlocking unless stdout/stderr are drained
+        // concurrently while writing stdin.
+        let names: Vec<String> = (0..2_500).map(|i| format!("d/f{i:04}")).collect();
+        let entries: Vec<Entry<'_>> =
+            names.iter().map(|name| Entry::new(name, Kind::File(b"")).mtime(MTIME)).collect();
+        let tar = layer(&entries).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("xfs-many.img");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let res = (|| -> anyhow::Result<()> {
+                let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs)?;
+                imp.apply_layer(tar.as_slice())?;
+                imp.write_to_image_file(&img)?;
+                Ok(())
+            })();
+            let _ = tx.send(res);
+        });
+
+        let res = rx.recv_timeout(Duration::from_secs(15)).expect(
+            "DiskImporter::materialize_xfs deadlocked on xfs_db stdin/stdout pipes for 2,500 files",
+        );
+        res.expect("XFS import of 2,500 empty files should succeed");
+    }
 }

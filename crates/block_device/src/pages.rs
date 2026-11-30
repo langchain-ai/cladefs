@@ -2094,4 +2094,59 @@ mod tests {
         );
         assert_eq!(got, new, "failed Pages::discard must leave uncommitted write (0xBB) intact");
     }
+
+    #[test]
+    #[ignore = "board 15287: Pages::plan panics on corrupt/crafted leaf with duplicate block refs"]
+    fn corrupt_leaf_with_duplicate_block_refs_must_not_panic_in_plan() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let data_ext = ExtentId::new(storage_device::fake_device::DEFAULT_CELL, 1);
+        let node_ext = ExtentId::new(storage_device::fake_device::DEFAULT_CELL, 2);
+
+        // Extent 1: 2 data blocks + owners claiming (0, 0) and (0, 1).
+        let owners1 = format::encode_owners(&[Owner::new(0, 0), Owner::new(0, 1)], BLOCK);
+        let mut buf1 = block_on(device.allocate_buffer(2 * BLOCK + owners1.len()));
+        buf1.as_mut_slice()[..2 * BLOCK].fill(0x11);
+        buf1.as_mut_slice()[2 * BLOCK..].copy_from_slice(&owners1);
+        block_on(device.write(data_ext, 0, buf1.as_ref())).unwrap();
+
+        // Extent 2: level-1 leaf node mapping slot 0 -> data_ext[0], slot 1 -> data_ext[1],
+        // and slot 2 -> data_ext[0] (duplicate reference to the same extent block).
+        let r0 = Ref { extent: data_ext, block: 0, blocks: 2 };
+        let r1 = Ref { extent: data_ext, block: 1, blocks: 2 };
+        let mut node_block = vec![0u8; BLOCK];
+        format::encode_node(&mut node_block, 1, 0, &[Some(r0), Some(r1), Some(r0)]);
+        let owners2 = format::encode_owners(&[Owner::new(1, 0)], BLOCK);
+        let mut buf2 = block_on(device.allocate_buffer(BLOCK + owners2.len()));
+        buf2.as_mut_slice()[..BLOCK].copy_from_slice(&node_block);
+        buf2.as_mut_slice()[BLOCK..].copy_from_slice(&owners2);
+        block_on(device.write(node_ext, 0, buf2.as_ref())).unwrap();
+
+        let root = TreeRoot {
+            size: 3 * BLOCK as u64,
+            height: 1,
+            top: Some(Ref { extent: node_ext, block: 0, blocks: 1 }),
+            sparse: Vec::new(),
+        };
+        let mut pages = Pages::open(BLOCK, &root).unwrap();
+        let mut next = 10u64;
+        let mut mint = || {
+            next += 1;
+            ExtentId::new(storage_device::fake_device::DEFAULT_CELL, next)
+        };
+
+        // Commit 1 overwrites chunk 0: owner scan counts only (0, 1) live and caches live_counts[data_ext] = 1.
+        block_on(pages.write(&device, 0, &vec![0xAA; BLOCK])).unwrap();
+        let plan1 = block_on(pages.plan(&device, &mut mint, 16)).unwrap();
+        block_on(plan1.write(&device, None)).unwrap();
+        pages.apply(plan1);
+
+        // Commit 2 overwrites chunks 1 and 2: releases 2 refs to data_ext while live_counts[data_ext] == 1.
+        // Must return Err cleanly instead of panicking inside shared cladefsd.
+        block_on(pages.write(&device, BLOCK as u64, &vec![0xBB; 2 * BLOCK])).unwrap();
+        let res = block_on(pages.plan(&device, &mut mint, 16));
+        assert!(
+            res.is_err(),
+            "Pages::plan must return an error on corrupt duplicate block refs instead of panicking"
+        );
+    }
 }

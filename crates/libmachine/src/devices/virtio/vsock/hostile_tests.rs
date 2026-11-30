@@ -95,3 +95,58 @@ fn listen_port_any_is_refused_and_never_acts_as_wildcard() {
     }
     assert!(res.is_err(), "Vsock::listen(u32::MAX) must refuse VMADDR_PORT_ANY");
 }
+
+/// Guest resets while unaccepted connections sit in a listener backlog must release those
+/// connections from `State::conns` instead of permanently leaking them until `MAX_CONNECTIONS`
+/// wedges every future host or guest vsock connection (and leaking up to 256 MiB of rx buffers).
+#[test]
+#[ignore = "board 15288: State::reset_all leaks unaccepted backlog connections in State::conns, wedging vsock"]
+fn driver_reset_with_unaccepted_backlog_does_not_leak_conns_or_wedge_vsock() {
+    use super::state::{MAX_BACKLOG, MAX_CONNECTIONS};
+
+    let (mut dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
+    let listener = vsock.listen(7000).unwrap();
+
+    // 8 rounds * 128 backlog entries = 1024 = MAX_CONNECTIONS.
+    let rounds = MAX_CONNECTIONS.div_ceil(MAX_BACKLOG);
+    for round in 0..rounds {
+        dev.activate(0);
+        let mut d = Driver::new(3, false);
+        let mut posted = 0usize;
+        for i in 0..MAX_BACKLOG {
+            let req = Header {
+                src_cid: GUEST_CID,
+                dst_cid: HOST_CID,
+                src_port: 10_000 + (round * MAX_BACKLOG + i) as u32,
+                dst_port: 7000,
+                len: 0,
+                socket_type: TYPE_STREAM,
+                op: Op::Request,
+                flags: 0,
+                buf_alloc: 256 << 10,
+                fwd_cnt: 0,
+            };
+            d.post(TX, &[(req.encode().to_vec(), false)]);
+            posted += 1;
+            if posted == usize::from(Driver::SIZE) {
+                dev.process_queue(TX, &mut d.queues, &d.mem);
+                let _ = d.used(TX);
+                posted = 0;
+            }
+        }
+        if posted > 0 {
+            dev.process_queue(TX, &mut d.queues, &d.mem);
+            let _ = d.used(TX);
+        }
+        dev.reset();
+    }
+
+    drop(listener);
+    dev.activate(0);
+
+    let res = dev.shared.lock().connect(8000);
+    assert!(
+        res.is_ok(),
+        "host vsock connect permanently wedged after {rounds} guest resets with unaccepted backlog: {res:?}"
+    );
+}
