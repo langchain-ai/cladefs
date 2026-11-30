@@ -874,7 +874,9 @@ impl Daemon {
         image: PathBuf,
         reference: Option<String>,
     ) -> anyhow::Result<cladefs_core::CellId> {
-        import_image(self, tenant, capacity, image, reference)
+        // Box the deep cells::import / Fxfs future so callers (libcladefs, embedders) do not
+        // inherit its full async layout recursion depth.
+        Box::pin(import_image(self, tenant, capacity, image, reference))
             .await
             .map_err(|status| anyhow::anyhow!("importing an image: {}", status.message()))
     }

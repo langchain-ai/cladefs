@@ -41,6 +41,8 @@
 #![cfg(not(madsim))]
 #![deny(missing_docs)]
 #![deny(clippy::undocumented_unsafe_blocks)]
+// cladefs: its daemon wrappers hold cladefsd's cell futures, which nest deeper than the default.
+#![recursion_limit = "256"]
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
