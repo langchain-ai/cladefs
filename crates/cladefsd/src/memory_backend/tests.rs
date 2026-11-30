@@ -3819,3 +3819,95 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
         "memory backend exited with error after detach_disk with in-flight WP fault"
     );
 }
+
+#[ignore = "board 15316: Vm::map_window and disk ops omit disk/cell ownership checks, allowing another cell to clobber an attached F_DISK window"]
+#[test]
+fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(5, (16 * ps) as usize), 0..0);
+    let disk_size: u64 = 1 << 20;
+    let window_len: u64 = 2 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+
+    let cell1_path = versions.dir.path().join("f-disk-owner");
+    drop(
+        runtime
+            .block_on(cladefs_core::open_cell::OpenCell::create(&cell1_path, disk_size))
+            .unwrap(),
+    );
+    let embedded1 = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &cell1_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let cell1 = embedded1.open_cell().clone();
+
+    let cell2_path = versions.dir.path().join("f-disk-foreign");
+    drop(
+        runtime
+            .block_on(cladefs_core::open_cell::OpenCell::create(&cell2_path, disk_size))
+            .unwrap(),
+    );
+    let embedded2 = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &cell2_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let cell2 = embedded2.open_cell().clone();
+
+    let (backend, serving) = versions.serve_fork(
+        versions.version,
+        "disk-ownership-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", cell1.clone())), Ok(disk_size));
+
+    // Write and commit 0x5A to page 0 of cell1's attached disk.
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves UFFD faults.
+    unsafe { std::ptr::write_bytes(base, 0x5A, ps as usize) };
+    assert_eq!(runtime.block_on(window.commit("disk", cell1.clone())), Ok(()));
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0x5Au8; ps as usize]);
+
+    // 1. `map_window` on a window with an attached `F_DISK` must be refused (`EBUSY`), not
+    //    silently clobber the disk VMA and leave dual disk+mapped state.
+    let map_res = runtime.block_on(window.map(
+        "disk",
+        cell2.clone(),
+        vec![WindowEntry::Zeros { at: 0, len: ps }],
+    ));
+
+    // 2. Foreign-cell `discard` on cell1's attached disk must be refused (`EBUSY`), not discard
+    //    cell1's data.
+    let discard_res = runtime.block_on(window.discard("disk", cell2.clone(), 0, ps));
+
+    let page0_after = vmm.read_window(0, 0, ps);
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    assert_eq!(
+        map_res,
+        Err(cladefs_core::Errno::EBUSY),
+        "map_window succeeded on an attached F_DISK window, clobbering its VMA"
+    );
+    assert_eq!(
+        discard_res,
+        Err(cladefs_core::Errno::EBUSY),
+        "discard_disk accepted a foreign cell and discarded the attached disk's blocks"
+    );
+    assert_eq!(page0_after, vec![0x5Au8; ps as usize], "page 0 of cell1's disk was clobbered");
+}

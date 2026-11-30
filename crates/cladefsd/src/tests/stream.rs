@@ -989,3 +989,128 @@ fn slow_drip_guest_stream_cannot_starve_other_tenants() {
         Ok(())
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "board 15314: Connection::serve_guest_stream leaks live accept thread and wedges GUEST_STREAM on attach_disk failure"]
+fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
+    use std::time::Duration;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
+
+    // Request a disk guest stream naming a pmem window when this process has no memory backend:
+    // `attach_disk` fails with `ENOSYS` AFTER `serve_guest_stream` already spawned the accept
+    // thread and installed `GuestStream::Listening` + `stream_disk = true`.
+    let failed_path = dir.path().join("failed.sock");
+    let failed_listener = UnixListener::bind(&failed_path).unwrap();
+    let err = cell
+        .guest_stream(false, false, TOKEN, Some("disk0"), true, failed_listener.as_fd())
+        .expect_err("disk guest stream without a memory backend must fail");
+    assert_eq!(err, Errno::ENOSYS);
+    drop(failed_listener);
+
+    // 1. A failed `GUEST_STREAM` must tear down its accept thread and listener rather than
+    //    accepting connections and serving an unattached disk.
+    let leaked_served = UnixStream::connect(&failed_path).ok().is_some_and(|mut stream| {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        if stream.write_all(&TOKEN).is_err() {
+            return false;
+        }
+        let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+        send(&mut stream, 1, &info, size_of::<Info>() + RESPONSE);
+        let mut head = StreamReply::default();
+        stream.read_exact(head.as_mut_bytes()).is_ok()
+    });
+
+    // 2. Retrying a valid `GUEST_STREAM` on the same connection must succeed instead of failing
+    //    permanently with `EEXIST`.
+    let retry_path = dir.path().join("retry.sock");
+    let retry_listener = UnixListener::bind(&retry_path).unwrap();
+    let retry_res = cell.guest_stream(false, false, TOKEN, None, false, retry_listener.as_fd());
+    drop(retry_listener);
+
+    drop(cell);
+    served.join().unwrap();
+
+    assert!(
+        !leaked_served,
+        "failed GUEST_STREAM leaked a live accept thread that still accepted and served connections"
+    );
+    assert_eq!(
+        retry_res,
+        Ok(()),
+        "failed GUEST_STREAM left GuestStream::Listening installed, permanently wedging retries"
+    );
+}
+
+#[test]
+#[ignore = "board 15315: superseded guest stream executes already-buffered COMMIT past shutdown and wait_idle, rolling back root"]
+fn superseded_stream_must_not_execute_buffered_commit_after_takeover() {
+    use std::time::{Duration, Instant};
+
+    let rig = Rig::new();
+    let mut stream1 = rig.stream();
+
+    // Fill Stream 1's 64 MiB `STREAM_BYTES` credit without reading any replies so `write_replies`
+    // stalls on the socket send buffer and the 9th pipelined request blocks inside
+    // `replies.credit.take(held)` while its body stays buffered in Stream 1's kernel recv queue.
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let full_writable = doc4::MAX_TRANSFER as usize;
+    for tag in 1..=7u64 {
+        send(&mut stream1, tag, &info, full_writable);
+    }
+    // 7 * (16 + 8 MiB) = 56 MiB + 112; the 8th brings total held credit to exactly 64 MiB.
+    let eighth_writable = full_writable - (8 * info.len());
+    send(&mut stream1, 8, &info, eighth_writable);
+
+    // Pipeline a 9th request: COMMIT setting a stale root. It must block in `credit.take()`.
+    let stale_root = b"stale-root";
+    let commit_args = CommitArgs { root_len: (stale_root.len() as u32).to_le(), reserved: 0 };
+    let stale_commit = bytes(
+        doc4::VIRTIO_EXTENT_T_COMMIT,
+        doc4::VIRTIO_EXTENT_COMMIT_ROOT,
+        Some(commit_args),
+        stale_root,
+    );
+    send(&mut stream1, 9, &stale_commit, RESPONSE);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::memory::in_flight_held_on(crate::Daemon::process()) < (60 << 20) {
+        assert!(
+            Instant::now() < deadline,
+            "stream1 did not saturate STREAM_BYTES credit (held {})",
+            crate::memory::in_flight_held_on(crate::Daemon::process())
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(
+        rig.cell.root().unwrap(),
+        Vec::<u8>::new(),
+        "9th request should still be blocked on credit before takeover"
+    );
+
+    // Stream 2 connects with the valid token and supersedes Stream 1 (`begins()` shuts down
+    // Stream 1 and waits on `streaming.wait_idle()`).
+    let mut stream2 = rig.stream();
+    let (_, status) = request(&mut stream2, &info, size_of::<Info>() + RESPONSE);
+    assert_eq!(status, 0);
+
+    // Give Stream 1's reader thread time to execute its already-buffered request if buggy.
+    std::thread::sleep(Duration::from_millis(200));
+    let root_after = rig.cell.root().unwrap();
+
+    drop(stream2);
+    drop(stream1);
+    rig.finish();
+
+    assert_eq!(
+        root_after,
+        Vec::<u8>::new(),
+        "superseded Stream 1 executed its buffered COMMIT after shutdown(Both) + wait_idle(), \
+         mutating cell root to {:?}",
+        String::from_utf8_lossy(&root_after)
+    );
+}

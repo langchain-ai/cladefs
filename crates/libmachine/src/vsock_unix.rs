@@ -246,4 +246,32 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    #[ignore = "board 15313: vsock_unix::Server::drop leaks vsock-accept thread, listener FD, and Vsock state"]
+    fn dropping_server_stops_accept_thread_and_releases_listener() {
+        use crate::devices::virtio::vsock::{GUEST_CID, VsockDevice};
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vsock.sock");
+        let listener = UnixListener::bind(&path).unwrap();
+        let (dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
+        let server = Server::start(listener, path, &vsock, GuestPorts::Listed(vec![])).unwrap();
+        let stopped = Arc::downgrade(&server.stopped);
+
+        drop(server);
+        drop(vsock);
+        drop(dev);
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while stopped.upgrade().is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            stopped.upgrade().is_none(),
+            "vsock-accept thread stayed blocked in accept(2) after Server::drop, permanently \
+             leaking the OS thread, UnixListener FD, and Vsock state"
+        );
+    }
 }
