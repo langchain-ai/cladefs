@@ -54,7 +54,7 @@ pub(super) struct Request {
     /// The cell the device serves, whose extents the change names.
     pub cell: Arc<OpenCell>,
     pub change: Change,
-    pub answer: tokio::sync::oneshot::Sender<Result<(), Errno>>,
+    pub answer: tokio::sync::oneshot::Sender<Result<u64, Errno>>,
 }
 
 /// What a request changes.
@@ -68,6 +68,8 @@ pub(super) enum Change {
     Prefault { at: u64, len: u64 },
     /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
     Disk,
+    /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
+    ResizeDisk { new_size: u64 },
     /// Commits its disk ([`Window::commit`]).
     Commit,
     /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
@@ -137,12 +139,25 @@ impl Window {
 
     /// cladefs board 14870: serves the window of extent device `device` as the block device of
     /// `cell`, the cell the device serves, byte for byte, from then on: its image's nodes mapped as
-    /// the guest touches them, the image made the window's length if new, of zeros. What its
-    /// stream asks before any of its guest's requests; asked again, nothing. `EBUSY` if the window
-    /// is another cell's, or maps extents; `EINVAL` if the image is of another length than the
-    /// window.
-    pub async fn disk(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Disk).await
+    /// the guest touches them, the image sized to `min(cell.capacity, window_len)` if new, of
+    /// zeros, returning the attached disk size in bytes. What its stream asks before any of its
+    /// guest's requests; asked again, returns the attached size. `EBUSY` if the window is another
+    /// cell's, or maps extents; `EINVAL` if the image is past the window or not whole pages.
+    pub async fn disk(&self, device: &str, cell: Arc<OpenCell>) -> Result<u64, Errno> {
+        self.ask_u64(device, cell, Change::Disk).await
+    }
+
+    /// Grows the attached disk of extent device `device`, serving `cell`, to `new_size` bytes
+    /// (whole host pages, `<= window_len`), committing the new size and exposing the grown tail in
+    /// the VM's window. `EINVAL` if not a disk, unaligned, or past the window; `ENOTSUP` if
+    /// shrinking.
+    pub async fn resize_disk(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        new_size: u64,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::ResizeDisk { new_size }).await
     }
 
     /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): what its
@@ -168,6 +183,17 @@ impl Window {
     /// Asks its memory backend for `change` of extent device `device`'s window, and waits for its
     /// answer.
     async fn ask(&self, device: &str, cell: Arc<OpenCell>, change: Change) -> Result<(), Errno> {
+        self.ask_u64(device, cell, change).await.map(|_| ())
+    }
+
+    /// Asks its memory backend for `change` of extent device `device`'s window, and returns its
+    /// numeric answer.
+    async fn ask_u64(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        change: Change,
+    ) -> Result<u64, Errno> {
         let (answer, answered) = tokio::sync::oneshot::channel();
         let request = Request { device: device.to_owned(), cell, change, answer };
         self.requests.send(request).map_err(|_| Errno::EIO)?;

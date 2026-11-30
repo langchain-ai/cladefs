@@ -29,19 +29,24 @@
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_extent.h>
+#include <linux/workqueue.h>
 
 #include "disk.h"
 
 struct vext_disk {
 	struct virtio_extent *vext;
+	struct device *dev;
 	struct gendisk *disk;
 	/* The window, the disk's bytes, and their dax_device. */
 	struct dax_device *dax;
+	/* The window's total bytes (`dax` ceiling) and the disk's current logical size. */
 	u64 len;
+	u64 size;
 	/* The host's page size: what a discard is rounded in to. */
 	u32 map_alignment;
 	/* Held, read, by the bios' copies, and, written, by a flush: none copies while one runs. */
 	struct rw_semaphore copying;
+	struct work_struct resize_work;
 	int index;
 	/* Flushes, and the time they took, all told. */
 	atomic64_t flushes, flush_ns;
@@ -258,6 +263,34 @@ out:
 	return err;
 }
 
+/*
+ * Queries the host's authoritative disk size on a configuration change and grows the gendisk
+ * online up to the DAX window ceiling. Runs on the system workqueue because both `INFO` and
+ * `set_capacity_and_notify` may sleep.
+ */
+static void vext_disk_resize_work(struct work_struct *work)
+{
+	struct vext_disk *vd = container_of(work, struct vext_disk, resize_work);
+	u64 size;
+	int err;
+
+	err = vext_disk_size(vd, vd->dev, &size);
+	if (err)
+		return;
+	if (size > vd->size) {
+		vd->size = size;
+		set_capacity_and_notify(vd->disk, size >> SECTOR_SHIFT);
+		dev_info(vd->dev, "disk %s resized to %llu bytes\n", vd->disk->disk_name, size);
+	}
+}
+
+static void vext_disk_config_changed(void *arg)
+{
+	struct vext_disk *vd = arg;
+
+	schedule_work(&vd->resize_work);
+}
+
 struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 {
 	const struct vext_config *config = virtio_extent_config(vext);
@@ -277,8 +310,10 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	if (!vd)
 		return ERR_PTR(-ENOMEM);
 	vd->vext = vext;
+	vd->dev = dev;
 	vd->map_alignment = config->map_alignment;
 	init_rwsem(&vd->copying);
+	INIT_WORK(&vd->resize_work, vext_disk_resize_work);
 	vd->dax = virtio_extent_dax(vext, &vd->len);
 	err = -ENODEV;
 	if (!vd->dax || vd->map_alignment < PAGE_SIZE) {
@@ -289,6 +324,7 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	err = vext_disk_size(vd, dev, &size);
 	if (err)
 		goto free;
+	vd->size = size;
 	vd->index = ida_alloc(&vext_disk_ida, GFP_KERNEL);
 	if (vd->index < 0) {
 		err = vd->index;
@@ -309,7 +345,11 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	err = device_add_disk(dev, vd->disk, vext_disk_attr_groups);
 	if (err)
 		goto remove_host;
-	dev_info(dev, "disk %s, of %llu bytes, its DAX window's\n", vd->disk->disk_name, size);
+	virtio_extent_set_config_changed(vext, vext_disk_config_changed, vd);
+	/* Re-check once in case a resize landed between initial INFO and callback registration. */
+	schedule_work(&vd->resize_work);
+	dev_info(dev, "disk %s, of %llu bytes, in %llu-byte DAX window\n", vd->disk->disk_name,
+		 size, vd->len);
 	return vd;
 
 remove_host:
@@ -327,6 +367,8 @@ void vext_disk_remove(struct vext_disk *vd)
 {
 	if (!vd)
 		return;
+	virtio_extent_set_config_changed(vd->vext, NULL, NULL);
+	cancel_work_sync(&vd->resize_work);
 	del_gendisk(vd->disk);
 	dax_remove_host(vd->disk);
 	put_disk(vd->disk);

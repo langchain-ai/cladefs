@@ -297,13 +297,23 @@ window, as pmem.c's are, the window's struct pages made a part at a time as they
 all as the disk is added.
 
 The extent daemon serves the window from the cell's image through the VM's memory backend, as it
-serves guest memory from its memory cell's: listed lazy as the device's stream starts, each node of
-the image mapped as the guest first touches it, its extents' pages the daemon's, which a store
-copies into a private page. The image is made the window's length if new, of zeros; one of another
-length is refused (`EINVAL`), so the disk is as long as its window.
+serves guest memory from its memory cell's: listed lazy over `0..disk_size` as the device's stream
+starts, each node of the image mapped as the guest first touches it, its extents' pages the
+daemon's, which a store copies into a private page. A new image is sized to
+`min(cell.capacity, window_len)` (rounded down to whole host pages), of zeros; an existing image
+must be non-empty, page-aligned, and `<= window_len` (`EINVAL` otherwise). Because `vext_disk`
+allocates `struct page`s lazily one 128 MiB memory section at a time, the DAX window can be
+over-provisioned above the initial disk size at zero upfront `struct page` cost.
 
-- `INFO`'s `capacity` is the disk's bytes, the window's length. The driver asks it before it makes
-  its disk, which has the daemon serve the window by then.
+- `INFO`'s `capacity` is the disk's current logical size (`<= window_len`). The driver asks it
+  before it makes its disk, which has the daemon serve the window by then.
+- **Online grow (`ResizeCell` / `cladefsctl resize`)**: growing an attached disk up to `window_len`
+  (whole host pages) raises the cell's capacity, resizes and flushes the `BlockDevice`, exposes the
+  grown tail (`old_size..new_size`) in the VM's window without disturbing dirty pages below
+  `old_size`, updates the size returned by `INFO`, and raises a configuration-change interrupt; the
+  guest driver re-queries `INFO` on a workqueue and calls `set_capacity_and_notify`, allowing online
+  filesystem growth (`xfs_growfs`, `resize2fs`). Shrinking an attached disk online is refused
+  (`ENOTSUP`), and growing past `window_len` is refused (`EINVAL`).
 - `COMMIT`, of no root, commits the disk: the daemon writes the window's pages the guest wrote
   since the last into the image, and commits it (an ordered commit, as `COMMIT` without
   `COMMIT_UPLOADED` is). Synchronous userfaultfd write

@@ -926,6 +926,10 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         stream_windows: OnceLock::new(),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         stream_disk: AtomicBool::new(false),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        stream_disk_size: AtomicU64::new(0),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        disk_resizing: tokio::sync::Mutex::new(()),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1661,6 +1665,13 @@ pub(super) struct Connection {
     /// set as its stream starts, if it names its window so.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     stream_disk: AtomicBool,
+    /// Current logical byte size of the attached DAX disk (`F_DISK`), updated on attach and online
+    /// grow before telling the guest.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    stream_disk_size: AtomicU64,
+    /// Serializes online DAX disk resizes on this connection.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    disk_resizing: tokio::sync::Mutex<()>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -2899,6 +2910,12 @@ impl Connection {
     /// blocking thread.
     pub(super) async fn resize(&self, capacity: u64) -> Result<(), Errno> {
         let open_cell = self.cell().ok_or(Errno::EBADF)?.clone();
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        if self.is_disk() {
+            let resized = self.resize_disk(&open_cell, capacity).await;
+            cladefs_core::open_cell::release(open_cell).await;
+            return resized;
+        }
         let resized = self
             .shrinking
             .resize(

@@ -366,6 +366,8 @@ struct Region {
 struct Disk {
     cell: Arc<OpenCell>,
     blocks: Arc<BlockDevice>,
+    /// Current logical size of the disk in bytes (whole host pages, `<= region.described.size`).
+    size: u64,
     /// Window byte offsets (page-aligned) of pages dirtied since the last commit.
     dirty: BTreeSet<u64>,
     /// Sorted, disjoint byte ranges discarded via `discard_disk` since the last commit so lazy
@@ -1094,16 +1096,17 @@ impl Vm {
     }
 
     /// Makes extent device `device`'s window the block device of `cell`, the cell the device serves
-    /// (board 14870): its image opened, made the window's length if new, of zeros, and the window
-    /// listed lazy over it, its nodes mapped as the guest touches them, as guest memory's are.
-    /// What its stream asks before it serves any of its guest's requests; asked again, nothing.
-    /// `EBUSY` if the window is another cell's disk already, or maps extents; `EINVAL` if the image
-    /// is of another length than the window; `EIO` if the image can't be opened or made.
+    /// (board 14870): its image opened, sized to `min(cell.capacity, window_len)` if new, of zeros,
+    /// and the window listed lazy over `0..size`, its nodes mapped as the guest touches them, as
+    /// guest memory's are. What its stream asks before it serves any of its guest's requests; asked
+    /// again, returns the attached size. `EBUSY` if the window is another cell's disk already, or
+    /// maps extents; `EINVAL` if the image is past the window or not whole pages; `EIO` if the
+    /// image can't be opened or made.
     fn attach_disk(
         &mut self,
         device: &str,
         cell: &Arc<OpenCell>,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<u64, Errno>, String> {
         if matches!(self.filling, Filling::Eager) {
             return Ok(Err(Errno::ENOTSUP));
         }
@@ -1112,12 +1115,22 @@ impl Vm {
         };
         let region = &self.regions[index];
         if let Some(disk) = &region.disk {
-            return Ok(if Arc::ptr_eq(&disk.cell, cell) { Ok(()) } else { Err(Errno::EBUSY) });
+            return Ok(if Arc::ptr_eq(&disk.cell, cell) {
+                Ok(disk.size)
+            } else {
+                Err(Errno::EBUSY)
+            });
         }
         if !region.mapped.is_empty() || !region.pending.is_empty() {
             return Ok(Err(Errno::EBUSY));
         }
-        let len = region.described.size as u64;
+        let window_len = region.described.size as u64;
+        let ps = page_size();
+        let cell_cap = match cell.info() {
+            Ok(info) => info.capacity,
+            Err(errno) => return Ok(Err(errno)),
+        };
+        let initial_len = (cell_cap.min(window_len) / ps) * ps;
         let opened = cladefs_fs::OpenCellDevice::new(cell.clone(), None).and_then(|device| {
             // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
             // threshold) so bulk writes stay in fast segments instead of copying into per-extent
@@ -1128,16 +1141,25 @@ impl Vm {
             )?;
             let size = blocks.size()?;
             if size == 0 {
+                anyhow::ensure!(
+                    initial_len > 0,
+                    "disk cell capacity {cell_cap} / window {window_len} smaller than page {ps}"
+                );
                 // A new disk, of zeros.
-                blocks.resize(len)?;
+                blocks.resize(initial_len)?;
                 blocks.flush()?;
             }
             Ok((blocks.size()?, blocks))
         });
-        let blocks = match opened {
-            Ok((size, blocks)) if size == len => blocks,
+        let (size, blocks) = match opened {
+            Ok((size, blocks)) if size > 0 && size <= window_len && size.is_multiple_of(ps) => {
+                (size, blocks)
+            }
             Ok((size, _)) => {
-                log::warn!("cladefsd: a disk's image of {size} bytes, its window's {len}");
+                log::warn!(
+                    "cladefsd: a disk's image of {size} bytes, not whole {ps}-byte pages within \
+                     its window's {window_len}"
+                );
                 return Ok(Err(Errno::EINVAL));
             }
             Err(err) => {
@@ -1152,15 +1174,68 @@ impl Vm {
         let disk = Disk {
             cell: cell.clone(),
             blocks,
+            size,
             dirty: BTreeSet::new(),
             pending_discards: Vec::new(),
             failed: false,
             stats: DiskStats::default(),
         };
         self.regions[index].disk = Some(disk);
-        let entries = vec![Entry::Lazy { offset: 0, len }];
+        let entries = vec![Entry::Lazy { offset: 0, len: size }];
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
+        Ok(Ok(size))
+    }
+
+    /// Grows extent device `device`'s attached disk to `new_size` bytes (whole host pages,
+    /// `<= window_len`): commits the resized [`BlockDevice`] root and exposes `old_size..new_size`
+    /// in the VM's window without disturbing any already-mapped or dirty pages below `old_size`.
+    fn resize_disk(&mut self, device: &str, new_size: u64) -> Result<Result<(), Errno>, String> {
+        let ps = page_size();
+        let Some(index) = self.window_of(device) else {
+            return Ok(Err(Errno::ENOENT));
+        };
+        let window_len = self.regions[index].described.size as u64;
+        if new_size == 0 || new_size > window_len || !new_size.is_multiple_of(ps) {
+            return Ok(Err(Errno::EINVAL));
+        }
+        let Some(disk) = self.regions[index].disk.as_mut() else {
+            return Ok(Err(Errno::EINVAL));
+        };
+        if disk.failed {
+            return Ok(Err(Errno::EIO));
+        }
+        let old_size = disk.size;
+        if new_size < old_size {
+            return Ok(Err(Errno::ENOTSUP));
+        }
+        if new_size == old_size {
+            return Ok(Ok(()));
+        }
+        if let Err(err) = disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush()) {
+            log::error!("cladefsd: resizing a disk to {new_size} bytes: {err:#}");
+            disk.failed = true;
+            return Ok(Err(Errno::EIO));
+        }
+        disk.pending_discards.clear();
+        let nb = node_bytes(&disk.blocks);
+        let tail_node = old_size / nb;
+        let mut entries = Vec::with_capacity(2);
+        if !old_size.is_multiple_of(nb) && self.regions[index].nodes.contains_key(&tail_node) {
+            // `tail_node` was already faulted in up to `old_size` and may hold dirty guest pages
+            // below `old_size`: expose the newly grown tail of that node as UFFD-WP zeros without
+            // remapping anything below `old_size`.
+            let tail_end = ((tail_node + 1) * nb).min(new_size);
+            entries.push(Entry::Zeros { offset: old_size, len: tail_end - old_size });
+            if tail_end < new_size {
+                entries.push(Entry::Lazy { offset: tail_end, len: new_size - tail_end });
+            }
+        } else {
+            entries.push(Entry::Lazy { offset: old_size, len: new_size - old_size });
+        }
+        drop(self.lay_out(index, &entries));
+        self.send_map(index, entries, &[])?;
+        self.regions[index].disk.as_mut().expect("disk checked above").size = new_size;
         Ok(Ok(()))
     }
 
@@ -1287,10 +1362,10 @@ impl Vm {
         let Some(index) = self.window_of(device) else {
             return Ok(Err(Errno::ENOENT));
         };
-        let size = self.regions[index].described.size as u64;
         let Some(disk) = &self.regions[index].disk else {
             return Ok(Err(Errno::EINVAL));
         };
+        let size = disk.size;
         if disk.failed {
             return Ok(Err(Errno::EIO));
         }
@@ -1493,8 +1568,12 @@ impl Vm {
         let windows = self.regions[index].is_window();
         let budget = if windows { self.budget.windows } else { self.budget.memory };
         let node_bytes = node_bytes(&blocks);
+        let region_end = match &self.regions[index].disk {
+            Some(disk) => image_start + disk.size,
+            None => image_start + described.size as u64,
+        };
         let start = (node * node_bytes).max(image_start);
-        let end = ((node + 1) * node_bytes).min(image_start + described.size as u64);
+        let end = ((node + 1) * node_bytes).min(region_end);
         let (from, to) = (start - image_start, end - image_start);
         let mut listing = Listing::default();
         self.list_image(&mut listing, index, from..to, None)?;
@@ -1682,18 +1761,20 @@ impl Vm {
     /// as a map of guest memory refused does.
     fn window(&mut self, request: window::Request) -> Result<(), String> {
         let window::Request { device, cell, change, answer } = request;
+        let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
         let changed = match change {
             window::Change::Map(entries) => {
-                self.map_window(&device, &cell, &entries, Mapping::Guest)
+                unit(self.map_window(&device, &cell, &entries, Mapping::Guest))
             }
-            window::Change::Restore => self.restore_window(&device, &cell),
-            window::Change::Prefault { at, len } => Ok(self.prefault(&device, at, len)),
+            window::Change::Restore => unit(self.restore_window(&device, &cell)),
+            window::Change::Prefault { at, len } => unit(Ok(self.prefault(&device, at, len))),
             window::Change::Disk => self.attach_disk(&device, &cell),
-            window::Change::Commit => self.commit_disk(&device),
-            window::Change::Discard { at, len } => self.discard_disk(&device, at, len),
+            window::Change::ResizeDisk { new_size } => unit(self.resize_disk(&device, new_size)),
+            window::Change::Commit => unit(self.commit_disk(&device)),
+            window::Change::Discard { at, len } => unit(self.discard_disk(&device, at, len)),
         };
         let (answered, ended) = match changed {
-            Ok(Ok(())) => (Ok(()), Ok(())),
+            Ok(Ok(val)) => (Ok(val), Ok(())),
             Ok(Err(errno)) => (Err(errno), Ok(())),
             Err(err) => (Err(Errno::EIO), Err(err)),
         };

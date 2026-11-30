@@ -654,7 +654,7 @@ impl Connection {
     }
 
     /// Whether its guest's window is its cell's block device (board 14870).
-    fn is_disk(&self) -> bool {
+    pub(super) fn is_disk(&self) -> bool {
         self.stream_disk.load(Ordering::Acquire)
     }
 
@@ -1115,7 +1115,11 @@ impl Connection {
     /// follows. `EINVAL` if its cell has no window.
     fn window_bounds(&self) -> Result<Bounds, Errno> {
         if self.stream_window.get().is_some() {
-            let len = self.pmem_window_len()?;
+            let len = if self.is_disk() {
+                self.stream_disk_size.load(Ordering::Acquire)
+            } else {
+                self.pmem_window_len()?
+            };
             let map_alignment = cladefs_core::pages::page_size();
             return Ok(Bounds { map_alignment, window: len, ..BOUNDS });
         }
@@ -1505,11 +1509,14 @@ impl Backend for Connection {
         self.serving()?.root()
     }
 
-    /// A disk's capacity is its bytes, its window's (board 14870).
+    /// A disk's capacity is its current logical size (board 14870), `<= window_len`.
     async fn info(&self) -> Result<ExtentInfo, Errno> {
         let info = self.serving()?.info()?;
         if self.is_disk() {
-            return Ok(ExtentInfo { capacity: self.pmem_window_len()?, ..info });
+            return Ok(ExtentInfo {
+                capacity: self.stream_disk_size.load(Ordering::Acquire),
+                ..info
+            });
         }
         Ok(info)
     }
@@ -1554,9 +1561,48 @@ impl Connection {
         let open_cell = self.serving()?.clone();
         let (window, _) = self.window()?;
         let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
-        window.disk(device, open_cell).await.inspect_err(|errno| {
+        let size = window.disk(device, open_cell).await.inspect_err(|errno| {
             log::error!("cladefsd: extent device {device}'s window as its cell's disk: {errno:?}");
-        })
+        })?;
+        self.stream_disk_size.store(size, Ordering::Release);
+        Ok(())
+    }
+
+    /// Grows an attached DAX disk (`F_DISK`) online up to its DAX window length: validates bounds,
+    /// grows the cell's capacity, resizes and flushes the underlying `BlockDevice` while exposing
+    /// the newly grown window tail, updates `stream_disk_size`, and notifies the guest via a
+    /// configuration-change interrupt. Online shrinking is refused (`ENOTSUP`).
+    #[cfg(target_os = "linux")]
+    pub(super) async fn resize_disk(
+        &self,
+        open_cell: &Arc<OpenCell>,
+        capacity: u64,
+    ) -> Result<(), Errno> {
+        let _resizing = self.disk_resizing.lock().await;
+        let ps = cladefs_core::pages::page_size();
+        if capacity == 0 || !capacity.is_multiple_of(ps) {
+            return Err(Errno::EINVAL);
+        }
+        let (window, window_len) = self.window()?;
+        if capacity > window_len {
+            return Err(Errno::EINVAL);
+        }
+        let current = self.stream_disk_size.load(Ordering::Acquire);
+        if capacity < current {
+            return Err(Errno::ENOTSUP);
+        }
+        let (_, held) = crate::cells::capacity(open_cell)?;
+        if capacity < held {
+            return Err(Errno::ENOSPC);
+        }
+        open_cell.set_capacity(capacity).await?;
+        if capacity > current {
+            let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+            window.resize_disk(device, open_cell.clone(), capacity).await?;
+            self.stream_disk_size.store(capacity, Ordering::Release);
+            self.tell_capacity(capacity, false)?;
+        }
+        Ok(())
     }
 
     /// Commits its guest's disk, `open_cell`'s ([`crate::memory_backend::Window::commit`]).
@@ -1580,6 +1626,11 @@ impl Connection {
     /// macOS's VMs have no memory backend, so no disk.
     #[cfg(not(target_os = "linux"))]
     async fn attach_disk(&self) -> Result<(), Errno> {
+        Err(Errno::ENOSYS)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn resize_disk(&self, _: &Arc<OpenCell>, _: u64) -> Result<(), Errno> {
         Err(Errno::ENOSYS)
     }
 

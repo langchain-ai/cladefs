@@ -2651,7 +2651,7 @@ fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
     let runtime = tenant.daemon().runtime().handle().clone();
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
 
-    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(()));
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
 
     // Issue an UNCOMMITTED discard of page 0 (`window.commit` is never called).
     assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, ps)), Ok(()));
@@ -2937,7 +2937,7 @@ fn commit_disk_concurrent_write_must_not_leak_post_commit_bytes_into_commit() {
 
     let runtime = tenant.daemon().runtime().handle().clone();
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(()));
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
 
     // Dirty every page of the disk with `0xAA` before starting Commit #1.
     let pre_commit_byte: u8 = 0xAA;
@@ -3020,4 +3020,114 @@ fn commit_disk_concurrent_write_must_not_leak_post_commit_bytes_into_commit() {
         &committed_last[..8],
         &expected[..8]
     );
+}
+
+/// Online `F_DISK` resize: a fresh disk starts at `min(cell.capacity, window_len)`, refuses shrink
+/// (`ENOTSUP`) and past-window / unaligned sizes (`EINVAL`), grows across a partial node boundary
+/// without clobbering uncommitted dirty guest pages below `old_size`, exposes the grown tail as
+/// zeros with working UFFD-WP dirty tracking, and persists the grown size and writes across reopen.
+#[test]
+fn disk_resize_grows_across_partial_node_without_clobbering_dirty_pages() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let initial_size: u64 = 1 << 20; // 1 MiB: not a multiple of 4 KiB node_bytes (696,320)
+    let grown_size: u64 = 3 << 20;
+    let window_len: u64 = 4 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_path = versions.dir.path().join("f-disk-resize");
+    let cell_cap: u64 = initial_size;
+    let created = runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, cell_cap));
+    drop(created.unwrap());
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "disk-resize-vm", std::time::Duration::from_secs(30));
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    // Brand-new disk cell sizes to `min(cell.capacity, window_len)` = `initial_size`.
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(initial_size));
+
+    // Discard past `initial_size` is rejected while disk is still `initial_size`.
+    assert_eq!(
+        runtime.block_on(window.discard("disk", disk_cell.clone(), initial_size, ps)),
+        Err(Errno::EINVAL)
+    );
+
+    // Fault in and dirty the last page of the initial disk (inside the partial boundary node),
+    // leaving it UNCOMMITTED across the resize.
+    let before_end_off = initial_size - ps;
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(before_end_off as usize), 0x42, ps as usize);
+    }
+
+    // Invalid resize requests are refused without affecting the disk.
+    assert_eq!(
+        runtime.block_on(window.resize_disk("disk", disk_cell.clone(), initial_size - ps)),
+        Err(Errno::ENOTSUP)
+    );
+    assert_eq!(
+        runtime.block_on(window.resize_disk("disk", disk_cell.clone(), window_len + ps)),
+        Err(Errno::EINVAL)
+    );
+    assert_eq!(
+        runtime.block_on(window.resize_disk("disk", disk_cell.clone(), initial_size + 512)),
+        Err(Errno::EINVAL)
+    );
+
+    // Grow cell capacity and resize the disk online to `grown_size`.
+    runtime.block_on(disk_cell.set_capacity(grown_size * 2)).unwrap();
+    assert_eq!(runtime.block_on(window.resize_disk("disk", disk_cell.clone(), grown_size)), Ok(()));
+
+    // The uncommitted dirty page below `initial_size` must survive untouched.
+    assert_eq!(
+        vmm.read_window(0, before_end_off, initial_size),
+        vec![0x42u8; ps as usize],
+        "resize clobbered uncommitted dirty page below old_size"
+    );
+
+    // The newly grown tail (both in the partial boundary node and in a fresh later node) reads as
+    // zeros and tracks dirty writes via UFFD-WP.
+    let partial_tail_off = initial_size;
+    let fresh_node_off = grown_size - ps;
+    assert_eq!(vmm.read_window(0, partial_tail_off, partial_tail_off + ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, fresh_node_off, fresh_node_off + ps), vec![0u8; ps as usize]);
+
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(partial_tail_off as usize), 0x77, ps as usize);
+        std::ptr::write_bytes(base.add(fresh_node_off as usize), 0x99, ps as usize);
+    }
+
+    // Commit and shut down.
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    // Reopen a fresh `BlockDevice` and verify the durable size and all three pages.
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    assert_eq!(fresh_blocks.size().unwrap(), grown_size);
+    for (off, expected) in
+        [(before_end_off, 0x42u8), (partial_tail_off, 0x77u8), (fresh_node_off, 0x99u8)]
+    {
+        let mut buf = vec![0u8; ps as usize];
+        assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
+        assert_eq!(buf, vec![expected; ps as usize], "mismatch at offset {off:#x}");
+    }
 }
