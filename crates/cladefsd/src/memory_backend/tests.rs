@@ -3210,7 +3210,6 @@ fn disk_resize_grows_across_partial_node_without_clobbering_dirty_pages() {
 /// `budget.windows` (and on a real VM past `vm.max_map_count`, causing `MapRefused` -> backend
 /// failure -> VM crash).
 #[test]
-#[ignore = "board 15264: Vm::discard_disk bypasses budget.windows and splits F_DISK VMAs without bound"]
 fn disk_discard_must_respect_window_mapping_budget() {
     use std::os::fd::AsFd;
 
@@ -3283,6 +3282,101 @@ fn disk_discard_must_respect_window_mapping_budget() {
     );
 }
 
+/// When `Vm::discard_disk` collapses an over-budget `F_DISK` node that also holds uncommitted
+/// dirty guest pages (board 15264), it must keep window VMAs within `budget.windows`, zero the
+/// discarded pages in guest memory, preserve every surviving dirty page, keep uncommitted discards
+/// uncommitted on crash, and commit both discards and surviving dirty pages cleanly on `commit`.
+#[test]
+fn disk_discard_over_budget_preserves_dirty_pages_and_uncommitted_semantics() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+
+    let disk_path = versions.dir.path().join("f-disk-discard-budget-dirty");
+    let disk_size: u64 = 2 << 20;
+    {
+        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
+        let full: Vec<u8> =
+            (0..disk_size / ps).flat_map(|p| vec![((p % 250) as u8) + 1; ps as usize]).collect();
+        cell.write(0, &full).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+    }
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let budget = super::Budget { memory: 1024, windows: 16 };
+    let limits =
+        super::Limits { persist: PERSIST_DEADLINE, mappings: budget, ..super::Limits::default() };
+    let (backend, serving) = versions.serve_fork_limited(
+        versions.version,
+        "disk-discard-budget-dirty-vm",
+        limits,
+        versions.size,
+    );
+    let windows = [("disk", disk_size)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
+
+    // Materialize node 0 and dirty page 1 (odd) before issuing 20 alternating even-page discards.
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(ps as usize), 0xE7, ps as usize);
+    }
+    for page in (0..40u64).step_by(2) {
+        assert_eq!(
+            runtime.block_on(window.discard("disk", disk_cell.clone(), page * ps, ps)),
+            Ok(()),
+            "discard at page {page} failed"
+        );
+    }
+
+    let after_vmas = mappings_in(vmm.window_addr(0, 0), disk_size);
+    assert!(
+        after_vmas <= budget.windows,
+        "dirty node discard exceeded budget.windows ({}): {after_vmas}",
+        budget.windows
+    );
+    // Discarded even pages read zeros; surviving dirty page 1 holds 0xE7; untouched odd page 3
+    // still holds its original committed byte (`(3 % 250) + 1 = 4`).
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, 38 * ps, 39 * ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, ps, 2 * ps), vec![0xE7u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, 3 * ps, 4 * ps), vec![4u8; ps as usize]);
+
+    // Writing to a previously discarded page after collapse must still trap UFFD-WP and commit.
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add((4 * ps) as usize), 0x9B, ps as usize);
+    }
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    for (page, expected) in [(0u64, 0u8), (1, 0xE7), (2, 0), (3, 4), (4, 0x9B), (38, 0)] {
+        let mut buf = vec![0u8; ps as usize];
+        assert_eq!(fresh_blocks.read(page * ps, &mut buf).unwrap(), ps as usize);
+        assert_eq!(buf, vec![expected; ps as usize], "mismatch at page {page}");
+    }
+}
+
 /// `Vm::resize_disk` calls `disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush())`
 /// without first committing `disk.dirty`, durably committing any uncommitted `discard_disk`
 /// staged in `disk.blocks` while leaving concurrent dirty guest writes in RAM uncommitted.
@@ -3290,7 +3384,6 @@ fn disk_discard_must_respect_window_mapping_budget() {
 /// pages is permanently wiped to zeros (and a discarded-then-rewritten page becomes neither
 /// old nor new data — silently corrupted to zeros).
 #[test]
-#[ignore = "board 15269: Vm::resize_disk flushes disk.blocks without committing disk.dirty, durably committing uncommitted discards"]
 fn disk_resize_must_not_commit_uncommitted_discard() {
     use std::os::fd::AsFd;
 
@@ -3374,6 +3467,86 @@ fn disk_resize_must_not_commit_uncommitted_discard() {
          0xBC nor dirty 0xCD)",
         got1[0]
     );
+}
+
+/// Growing an `F_DISK` disk while uncommitted discards are pending defers the `BlockDevice` flush
+/// until `window.commit` (board 15269), at which point the grown size, remaining discards,
+/// rewritten dirty pages, and new writes into the grown tail all commit atomically together.
+#[test]
+fn disk_resize_with_pending_discard_commits_coherently_on_next_commit() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let initial_size: u64 = 1 << 20;
+    let grown_size: u64 = 2 << 20;
+    let window_len: u64 = 4 << 20;
+
+    let disk_path = versions.dir.path().join("f-disk-resize-discard-commit");
+    {
+        let cell = MemoryCell::open(&versions.socket, &disk_path, initial_size).unwrap();
+        cell.write(0, &vec![0xABu8; ps as usize]).unwrap();
+        cell.write(ps, &vec![0xBCu8; ps as usize]).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+    }
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) = versions.serve_fork(
+        versions.version,
+        "disk-resize-discard-commit-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(initial_size));
+
+    // Discard pages 0 and 1, rewrite page 1, grow the disk, read zeros in the grown tail, write
+    // into the grown tail, and commit everything coherently.
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0xABu8; ps as usize]);
+    assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, 2 * ps)), Ok(()));
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(ps as usize), 0xCD, ps as usize);
+    }
+
+    runtime.block_on(disk_cell.set_capacity(grown_size * 2)).unwrap();
+    assert_eq!(runtime.block_on(window.resize_disk("disk", disk_cell.clone(), grown_size)), Ok(()));
+
+    // Grown tail reads zeros immediately even before flush.
+    assert_eq!(vmm.read_window(0, initial_size, initial_size + ps), vec![0u8; ps as usize]);
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(initial_size as usize), 0xEF, ps as usize);
+    }
+
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    assert_eq!(fresh_blocks.size().unwrap(), grown_size);
+    for (off, expected) in [(0u64, 0u8), (ps, 0xCD), (initial_size, 0xEF)] {
+        let mut buf = vec![0u8; ps as usize];
+        assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
+        assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
+    }
 }
 
 /// Clean private anonymous pages written to an `F_DISK` window are reclaimed back to `Entry::Lazy`

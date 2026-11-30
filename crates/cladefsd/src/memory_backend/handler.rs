@@ -1288,12 +1288,20 @@ impl Vm {
         if new_size == old_size {
             return Ok(Ok(()));
         }
-        if let Err(err) = disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush()) {
+        // Never flush `disk.blocks` while uncommitted discards are staged in it: flushing would
+        // durably commit those discards ahead of uncommitted guest writes in `disk.dirty`
+        // (board 15269). When discards are pending, grow `disk.blocks` in memory only so the next
+        // `commit_disk` commits the grown size, remaining discards, and dirty pages atomically.
+        let resized = if disk.pending_discards.is_empty() {
+            disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush())
+        } else {
+            disk.blocks.resize(new_size)
+        };
+        if let Err(err) = resized {
             log::error!("cladefsd: resizing a disk to {new_size} bytes: {err:#}");
             disk.failed = true;
             return Ok(Err(Errno::EIO));
         }
-        disk.pending_discards.clear();
         let nb = node_bytes(&disk.blocks);
         let tail_node = old_size / nb;
         let mut entries = Vec::with_capacity(2);
@@ -1564,28 +1572,197 @@ impl Vm {
         let node_bytes = node_bytes(&disk.blocks);
         let region = &self.regions[index];
         let mut entries: Vec<Entry> = Vec::new();
+        let mut affected_nodes: Vec<u64> = Vec::new();
         for node in at / node_bytes..end.div_ceil(node_bytes) {
             if !region.nodes.contains_key(&node) {
                 continue;
             }
+            affected_nodes.push(node);
             let (from, to) = ((node * node_bytes).max(at), ((node + 1) * node_bytes).min(end));
             match entries.last_mut() {
                 Some(Entry::Zeros { offset, len }) if *offset + *len == from => *len += to - from,
                 _ => entries.push(Entry::Zeros { offset: from, len: to - from }),
             }
         }
+        let mut collapsed = false;
         if !entries.is_empty() {
-            drop(self.lay_out(index, &entries));
-            self.send_map(index, entries, &[])?;
+            let steps = self.lay_out(index, &entries);
+            #[cfg(target_os = "linux")]
+            if self.mappings(true) > self.budget.windows {
+                // Splitting materialized `F_DISK` nodes with `Entry::Zeros` would exceed
+                // `budget.windows` (board 15264): undo the split and collapse the affected nodes
+                // back into `Entry::Lazy` (reinstalling any surviving dirty pages via `uffd.copy`)
+                // without flushing `disk.blocks` or adding VMAs.
+                self.regions[index].layout.undo(steps);
+                self.collapse_discarded_nodes(index, &affected_nodes, at..end, node_bytes, size)?;
+                collapsed = true;
+            } else {
+                drop(steps);
+                self.send_map(index, entries, &[])?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (&affected_nodes, &mut collapsed);
+                drop(steps);
+                self.send_map(index, entries, &[])?;
+            }
         }
         let region = &mut self.regions[index];
-        cut(&mut region.pieces, at, end);
+        if !collapsed {
+            cut(&mut region.pieces, at, end);
+            if let Some(disk) = &mut region.disk {
+                disk.clear_private_range(at..end, node_bytes);
+            }
+        }
         if let Some(disk) = &mut region.disk {
             disk.dirty.retain(|&page| !(at..end).contains(&page));
-            disk.clear_private_range(at..end, node_bytes);
             add_range(&mut disk.pending_discards, at..end);
         }
         Ok(Ok(()))
+    }
+
+    /// Collapses materialized `F_DISK` `nodes` affected by an uncommitted `discard` (`at..end`)
+    /// back into `Entry::Lazy` VMAs when splitting them with `Entry::Zeros` would exceed
+    /// `self.budget.windows` (board 15264). Clean nodes become lazy (re-faulting lazily later via
+    /// `map_node` / `materialize_disk_node`); nodes with surviving dirty pages outside `discard`
+    /// have their dirty pages write-protected and snapshotted before the atomic `Entry::Lazy`
+    /// `mremap`, then reinstalled into the single anonymous VMA via `uffd.copy` with UFFD-WP
+    /// preserved on clean pages.
+    #[cfg(target_os = "linux")]
+    fn collapse_discarded_nodes(
+        &mut self,
+        index: usize,
+        nodes: &[u64],
+        discard: Range<u64>,
+        node_bytes: u64,
+        disk_size: u64,
+    ) -> Result<(), String> {
+        let ps = page_size();
+        let base = self.regions[index].described.base_host_virt_addr;
+        let blocks =
+            self.regions[index].disk.as_ref().expect("disk checked by caller").blocks.clone();
+
+        struct DirtyNode {
+            node: u64,
+            start: u64,
+            end: u64,
+            bytes: Vec<u8>,
+            surviving_dirty: std::collections::BTreeSet<u64>,
+        }
+
+        let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
+        let mut dirty_nodes: Vec<DirtyNode> = Vec::new();
+        let mut lazy_entries: Vec<Entry> = Vec::new();
+        let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
+
+        for &node in nodes {
+            let start = node * node_bytes;
+            let end = ((node + 1) * node_bytes).min(disk_size);
+            if start >= end {
+                continue;
+            }
+            match lazy_entries.last_mut() {
+                Some(Entry::Lazy { offset, len }) if *offset + *len == start => {
+                    *len += end - start;
+                    lazy_ranges.last_mut().expect("lazy_ranges mirrors lazy_entries").end = end;
+                }
+                _ => {
+                    lazy_entries.push(Entry::Lazy { offset: start, len: end - start });
+                    lazy_ranges.push(start..end);
+                }
+            }
+            let surviving_dirty: std::collections::BTreeSet<u64> = self.regions[index]
+                .disk
+                .as_ref()
+                .expect("disk checked by caller")
+                .dirty
+                .range(start..end)
+                .copied()
+                .filter(|p| !discard.contains(p))
+                .collect();
+            if surviving_dirty.is_empty() {
+                clean_nodes.push((node, start, end));
+                continue;
+            }
+            // Write-protect every surviving dirty page before reading so no concurrent vCPU write
+            // can race between `peer.read` and the atomic `Entry::Lazy` `mremap`.
+            for &page in &surviving_dirty {
+                self.uffd()
+                    .writeprotect(base + page, ps, true)
+                    .map_err(|err| format!("protecting {:#x}: {err}", base + page))?;
+            }
+            let len = (end - start) as usize;
+            let mut bytes = vec![0u8; len];
+            let read = blocks
+                .read(start, &mut bytes)
+                .map_err(|err| format!("reading disk node at {start:#x}: {err:#}"))?;
+            if read != len {
+                return Err(format!("{read} bytes of disk node at {start:#x}, of {len}"));
+            }
+            for &page in &surviving_dirty {
+                let within = (page - start) as usize;
+                let addr = base + page;
+                self.peer
+                    .read(addr, &mut bytes[within..within + ps as usize])
+                    .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
+            }
+            dirty_nodes.push(DirtyNode { node, start, end, bytes, surviving_dirty });
+        }
+
+        if lazy_entries.is_empty() {
+            return Ok(());
+        }
+        drop(self.lay_out(index, &lazy_entries));
+        self.send_map(index, lazy_entries, &[])?;
+
+        for &(node, start, end) in &clean_nodes {
+            let region = &mut self.regions[index];
+            drop(region.nodes.remove(&node));
+            cut(&mut region.pieces, start, end);
+            if let Some(disk) = &mut region.disk
+                && let Some((pages, _)) = disk.private_nodes.remove(&node)
+            {
+                disk.private_pages = disk.private_pages.saturating_sub(pages.len() as u64);
+            }
+        }
+
+        for dirty in dirty_nodes {
+            let len = (dirty.end - dirty.start) as usize;
+            for off in (0..len).step_by(ps as usize) {
+                let page_off = dirty.start + off as u64;
+                let wp = !dirty.surviving_dirty.contains(&page_off);
+                let address = base + page_off;
+                match self.uffd().copy(address, &dirty.bytes[off..off + ps as usize], wp) {
+                    Ok(()) => {}
+                    Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+                    Err(err) => return Err(format!("installing disk page {address:#x}: {err}")),
+                }
+            }
+            let region = &mut self.regions[index];
+            cut(&mut region.pieces, dirty.start, dirty.end);
+            drop(region.nodes.insert(dirty.node, Placed::default()));
+            if let Some(disk) = &mut region.disk {
+                disk.note_private_range(dirty.node, dirty.start..dirty.end, ps);
+            }
+        }
+
+        // Drop stale pre-`mremap` WP faults and wake any vCPUs sleeping in `fault_wqh` on the
+        // replaced ranges so they retry on the new `Entry::Lazy` VMA.
+        self.pending_faults.retain(|fault| {
+            if !fault.wp {
+                return true;
+            }
+            let Some(off) = fault.address.checked_sub(base) else {
+                return true;
+            };
+            !lazy_ranges.iter().any(|r| r.contains(&off))
+        });
+        for r in &lazy_ranges {
+            self.uffd()
+                .wake(base + r.start, r.end - r.start)
+                .map_err(|err| format!("waking collapsed {:#x}: {err}", base + r.start))?;
+        }
+        Ok(())
     }
 
     /// Detaches extent device `device`'s attached disk (for `release_cell` live migration or
