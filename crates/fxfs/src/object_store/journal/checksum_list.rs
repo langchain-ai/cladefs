@@ -591,4 +591,40 @@ mod tests {
             let _ = list.verify(&device, 10).await;
         }
     }
+
+    /// `ChecksumList::mark_referenced` executes `for _ in 0..delta.unsigned_abs()` per block,
+    /// while `Journal::validate_mutation` accepts any non-zero `i64` for
+    /// `AllocatorMutation::Reference { delta }`. A single crafted journal record with
+    /// `delta = i64::MAX` spins for 2^63-1 iterations on one block during mount (uninterruptible
+    /// CPU hang / soft-lockup in the guest kernel), and repeated large positive deltas can wrap
+    /// `Block::shared` in release builds.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15276: ChecksumList::mark_referenced loops O(|delta|) on untrusted Reference delta, hanging mount"]
+    async fn test_mark_referenced_large_delta_completes_in_constant_time() {
+        let mut list = ChecksumList::new(0);
+        let range = ExtentRange::new(E, 0..4096);
+        list.push(1, range.clone(), &[fletcher64(&[1; 4096], 0)], true).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let range_clone = range.clone();
+        std::thread::spawn(move || {
+            list.mark_referenced(2, range_clone.clone(), i64::MAX);
+            list.mark_referenced(3, range_clone.clone(), i64::MAX);
+            list.mark_referenced(4, range_clone.clone(), 2);
+            list.mark_deallocated(5, range_clone);
+            let _ = tx.send(list);
+        });
+        let mut list = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("mark_referenced(delta = i64::MAX) hung instead of completing in O(1)");
+
+        // Even if an optimizer collapsed the loop, `shared` must not wrap to 0 and skip
+        // verifying an invalid block.
+        let device = FakeDevice::new(64, 4096);
+        let verified = list.verify(&device, 10).await.unwrap();
+        assert_eq!(
+            verified, 1,
+            "large positive reference deltas must not wrap shared refcount to 0 and skip verify"
+        );
+    }
 }

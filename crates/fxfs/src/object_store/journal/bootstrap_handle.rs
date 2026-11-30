@@ -437,4 +437,52 @@ mod tests {
         truncate_spans_at(&mut spans, 4 * bs);
         assert_eq!(spans.last().unwrap().end_offset(), 4 * bs);
     }
+
+    /// `JournalExtentHandle::try_push_stream_span` validates each individual `JournalSpan` but
+    /// never enforces `MAX_ROOT_SPANS` (64). During replay of an untrusted journal, chained
+    /// `JournalRecord::JournalSpan` records (each ~35 bytes, ~110 per 4 KiB block) append
+    /// unbounded spans to `JournalExtentHandle`, causing unbounded `unused_tail` memory
+    /// amplification (`spans * 4096` `ExtentId`s) and running `allocator.on_replay_complete`
+    /// before `Root::validate` fails.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15275: JournalExtentHandle::try_push_stream_span accepts unbounded JournalSpan records past MAX_ROOT_SPANS"]
+    async fn test_try_push_stream_span_enforces_max_root_spans() {
+        use crate::object_store::journal::super_block::MAX_ROOT_SPANS;
+
+        let bs = BLOCK_SIZE.get();
+        let device = Arc::new(FakeDevice::new(32, bs as u32));
+        let mut prev =
+            JournalSpan { start_offset: 0, block_count: 1, cell: DEFAULT_CELL, base_sequence: 10 };
+        let mut handle = JournalExtentHandle::new(device, vec![prev.clone()]);
+
+        for i in 1..MAX_ROOT_SPANS {
+            let next = JournalSpan {
+                start_offset: prev.end_offset(),
+                block_count: 1,
+                cell: DEFAULT_CELL,
+                base_sequence: 10 + i as u64,
+            };
+            handle
+                .try_push_stream_span(next.clone(), prev.cell, prev.end_sequence())
+                .expect("spans within MAX_ROOT_SPANS should succeed");
+            prev = next;
+        }
+        assert_eq!(handle.span_count(), MAX_ROOT_SPANS);
+
+        let overflow = JournalSpan {
+            start_offset: prev.end_offset(),
+            block_count: 1,
+            cell: DEFAULT_CELL,
+            base_sequence: 10 + MAX_ROOT_SPANS as u64,
+        };
+        let err = handle
+            .try_push_stream_span(overflow, prev.cell, prev.end_sequence())
+            .expect_err("pushing past MAX_ROOT_SPANS must be rejected");
+        assert!(FxfsError::Inconsistent.matches(&err), "expected Inconsistent, got {err:?}");
+        assert!(
+            handle.span_count() <= MAX_ROOT_SPANS,
+            "span_count grew past MAX_ROOT_SPANS: {}",
+            handle.span_count()
+        );
+    }
 }

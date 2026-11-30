@@ -2663,6 +2663,122 @@ mod placement {
         );
     }
 
+    /// `CachedExtent::place_pinned` awaits `self.place(pages)` and only increments `table.pins`
+    /// afterward. On a multi-part extent where part 0 is already `Present` and staged to a VM
+    /// while part 1 is `Filling`, `place()` records part 0's slab location and yields without
+    /// pinning part 0. Eviction (`evict_least_used`) then frees part 0's staged slab (since
+    /// `pins[0] == 0` and `is_staged() == true`, clearing `homes[0]`), and `place_pinned` returns
+    /// the dead/freed `Placement` location to non-UFFD `list_extent` callers.
+    #[test]
+    #[ignore = "board 15274: CachedExtent::place_pinned pins after place() drops parts lock, returning freed slab on eviction"]
+    fn place_pinned_must_not_return_evicted_staged_slab() {
+        use std::sync::atomic::AtomicBool;
+        use std::task::{Context, Poll};
+
+        struct GatedPart1 {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+            released: Arc<AtomicBool>,
+        }
+
+        impl Contents for GatedPart1 {
+            fn read<'a>(
+                &'a self,
+                offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                let released = Arc::clone(&self.released);
+                Box::pin(async move {
+                    if offset >= extent_frame::PART && !released.load(Ordering::Acquire) {
+                        started.notify_one();
+                        while !released.load(Ordering::Acquire) {
+                            release.notified().await;
+                        }
+                    }
+                    for (at, byte) in buf.iter_mut().enumerate() {
+                        *byte = ((offset + at as u64) / extent_frame::PART + 1) as u8;
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(AtomicBool::new(false));
+        let arena = slabs::create_arena().unwrap();
+        let extent = ExtentId { cell: 14629, sequence: u64::from(arena.0) };
+        let len = 2 * extent_frame::PART;
+        let cached = Arc::new(CachedExtent::new(
+            arena,
+            extent,
+            Box::new(GatedPart1 {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                released: Arc::clone(&released),
+            }),
+            len,
+        ));
+        let pages = cached.pages();
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // Fill part 0; also start filling part 1 and wait until part 1 is genuinely Filling.
+            let wait_part1 = started.notified();
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            let mut fill_part1 = Box::pin(cached.clone().bring_in(part_pages));
+            let waker = futures::task::noop_waker_ref();
+            let mut cx = Context::from_waker(waker);
+            let _ = fill_part1.as_mut().poll(&mut cx);
+            wait_part1.await;
+
+            // Stage part 0 to a live VM process (as a DAX/UFFD fault does).
+            let vm = slabs::VmProcessId::connected();
+            {
+                let table = cached.parts.with(Mutex::lock);
+                let PartSlot::Present(slab) = &table.slots[0] else {
+                    panic!("part 0 must be present");
+                };
+                slab.stage_to(vm);
+            }
+
+            // Start place_pinned(0..pages): records part 0's slab location and suspends on part 1.
+            let mut fut = Box::pin(cached.place_pinned(0..pages));
+            assert!(
+                matches!(fut.as_mut().poll(&mut cx), Poll::Pending),
+                "expected place_pinned() to suspend while part 1 is Filling"
+            );
+
+            // Relief evicts part 0 while place_pinned is suspended (pins[0] == 0 and slab 0 is
+            // staged, so eviction frees slab 0 and drops homes[0]).
+            let evicted = evict_least_used(Some(arena), |_| false);
+            assert!(evicted > 0, "expected staged part 0 to be evicted");
+
+            // Release part 1 so place_pinned completes.
+            released.store(true, Ordering::Release);
+            release.notify_one();
+            assert_eq!(fill_part1.await, Ok(true));
+
+            let placed = fut.await.expect("place_pinned should succeed");
+            // Part 0 was supposed to stay pinned at `placed[0].at`; instead it was evicted and
+            // freed (reloading it allocates a different slab, or it is no longer present there).
+            let present_before_reload = present_at(&cached, 0);
+            assert_eq!(
+                present_before_reload,
+                Some(placed[0].at),
+                "place_pinned returned freed/evicted slab {:?} (present={:?}, is_free={:?})",
+                placed[0].at,
+                present_before_reload,
+                slabs::is_free(placed[0].at)
+            );
+
+            cached.unplace_pinned(0..pages);
+            vm.gone();
+        });
+    }
+
     /// A part placed while present is placed where it is; a revoked extent places nothing, and
     /// gives up the homes it had.
     #[test]

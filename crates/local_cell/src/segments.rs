@@ -3185,4 +3185,63 @@ mod tests {
             assert_eq!(framed.parts.frame.data_len, BLOCK);
         }
     }
+
+    /// When `Dir::link` returns `io::ErrorKind::Unsupported` (its default trait implementation),
+    /// `frame_in_place` returns `Ok(None)` and `frame_segment` falls back to writing a copy. In
+    /// the non-ephemeral path, `in_place == true` overwrote `packer` with
+    /// `Packer::in_place(sectors)` (`Encryption::Sectors`) and left `packed` either empty
+    /// (`sampled == true`) or holding AES-GCM ciphertext (`!sampled`), so the fallback writes
+    /// zeros or mismatched bytes under an `Encryption::Sectors` tail, silently corrupting the
+    /// framed segment.
+    #[test]
+    #[ignore = "board 15273: frame_segment corrupts non-ephemeral incompressible segment when Dir::link returns Unsupported"]
+    fn in_place_fallback_without_hard_links_must_not_corrupt_segment() {
+        struct NoLinkDir(MemDir);
+
+        impl Dir for NoLinkDir {
+            type File = MemFile;
+            fn create(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                self.0.create(path, data)
+            }
+            fn open(&self, path: &str, data: bool) -> io::Result<Self::File> {
+                self.0.open(path, data)
+            }
+            fn remove(&self, path: &str) -> io::Result<()> {
+                self.0.remove(path)
+            }
+            fn rename(&self, from: &str, to: &str) -> io::Result<()> {
+                self.0.rename(from, to)
+            }
+            fn replace(&self, path: &str, bytes: &[u8]) -> io::Result<()> {
+                self.0.replace(path, bytes)
+            }
+            fn create_dir(&self, path: &str) -> io::Result<()> {
+                self.0.create_dir(path)
+            }
+            fn list(&self, path: &str) -> io::Result<Vec<String>> {
+                self.0.list(path)
+            }
+            fn sync_dir(&self, path: &str) -> io::Result<()> {
+                self.0.sync_dir(path)
+            }
+            fn barrier(&self) -> io::Result<()> {
+                self.0.barrier()
+            }
+        }
+
+        let dir = MemDir::new();
+        let (mut segments, keys) = encrypted_opened(&dir, [9; 32]);
+        let noise = bytes_of(7, 2 * PART, false);
+        let (number, file, at) = segments.reserve(noise.len() as u64).unwrap();
+        file.write_at(&noise, at).unwrap();
+        segments.held(number, (at, noise.len() as u64));
+        let unframed = segments.close(&dir, 1, 0).unwrap();
+
+        let no_link = NoLinkDir(dir);
+        let framed = unframed.frame(&no_link, Vec::new()).unwrap();
+        let object = read_whole(&*framed.file).unwrap();
+        let decoded = extent_frame::data(&object, &keys.of(CELL.id))
+            .expect("framed segment written via Dir::link Unsupported fallback must decode");
+        assert_eq!(decoded, noise);
+    }
 }
