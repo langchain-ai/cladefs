@@ -3693,3 +3693,129 @@ fn disk_detach_releases_open_cell_and_allows_reattach_and_persist() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 }
+
+#[ignore = "board 15292: Vm::detach_disk leaves stale faults in pending_faults and kills the VM memory backend"]
+#[test]
+fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
+    use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(9, (16 * ps) as usize), 0..0);
+    let disk_size: u64 = 1 << 20;
+    let window_len: u64 = 2 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_path = versions.dir.path().join("f-disk-detach-fault");
+    let created =
+        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, disk_size));
+    drop(created.unwrap());
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) = versions.serve_fork(
+        versions.version,
+        "disk-detach-fault-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+
+    // Step 1: Attach disk and handle its initial `Entry::Lazy` map.
+    let vmm_map = vmm.clone();
+    let (attach_tx, attach_rx) = std::sync::mpsc::channel();
+    let rt_attach = runtime.clone();
+    let win_attach = window.clone();
+    let cell_attach = disk_cell.clone();
+    std::thread::spawn(move || {
+        let _ = attach_tx.send(rt_attach.block_on(win_attach.disk("disk", cell_attach)));
+    });
+    let (msg, fds) = protocol::recv::<ToVmm>(&vmm_map.stream).unwrap();
+    let ToVmm::Map { id, region, entries } = msg else { panic!("expected attach map: {msg:?}") };
+    vmm_map.apply(id, region, &entries, &fds);
+    assert_eq!(attach_rx.recv().unwrap(), Ok(disk_size));
+
+    // Step 2: Write page 0 (materializes node 0) and commit (re-arms UFFD-WP on page 0).
+    let base_addr = vmm.window_addr(0, 0);
+    let writer1 = std::thread::spawn(move || {
+        // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+        unsafe { std::ptr::write_volatile(base_addr as *mut u8, 0x5A) };
+    });
+    let (msg, fds) = protocol::recv::<ToVmm>(&vmm_map.stream).unwrap();
+    let ToVmm::Map { id, region, entries } = msg else { panic!("expected node 0 map: {msg:?}") };
+    vmm_map.apply(id, region, &entries, &fds);
+    writer1.join().unwrap();
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    // Step 3: Start `detach_disk` and pause right when `ToVmm::Map(Entry::None)` arrives.
+    let (detach_tx, detach_rx) = std::sync::mpsc::channel();
+    let rt_detach = runtime.clone();
+    let win_detach = window.clone();
+    let cell_detach = disk_cell.clone();
+    std::thread::spawn(move || {
+        let _ = detach_tx.send(rt_detach.block_on(win_detach.detach_disk("disk", cell_detach)));
+    });
+    let (msg, _fds) = protocol::recv::<ToVmm>(&vmm_map.stream).unwrap();
+    let ToVmm::Map { id, region, entries } = msg else { panic!("expected detach map: {msg:?}") };
+    assert_eq!(region, 1);
+    assert!(matches!(entries.as_slice(), [Entry::None { .. }]), "unexpected entries: {entries:?}");
+
+    // Step 4: While `Vm::answered()` is waiting for `Mapped { id }`, trigger a UFFD-WP fault on
+    // page 0 so `Vm::answered()` drains it into `Vm::pending_faults`.
+    let faulting = std::sync::Arc::new(AtomicBool::new(false));
+    let faulting_t = faulting.clone();
+    let fault_thread = std::thread::spawn(move || {
+        faulting_t.store(true, Ordering::Release);
+        // SAFETY: Page 0 is currently UFFD-WP mapped and owned by `FakeVmm`.
+        unsafe { std::ptr::write_volatile(base_addr as *mut u8, 0x99) };
+    });
+    while !faulting.load(Ordering::Acquire) {
+        std::thread::yield_now();
+    }
+    // Give `Vm::answered()` time to read the WP fault from uffd into `pending_faults`.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+
+    // Replace the disk window with an unregistered anonymous VMA (identical UFFD state to
+    // Firecracker's `Entry::None` / `PROT_NONE`, without crashing this in-process test thread
+    // with SIGSEGV when `mmap(MAP_FIXED)` wakes `fault_thread`), then reply `Mapped`.
+    // SAFETY: Replaces `FakeVmm`'s own window reservation with unregistered anonymous memory.
+    let mapped = unsafe {
+        libc::mmap(
+            base_addr as *mut libc::c_void,
+            window_len as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(mapped, libc::MAP_FAILED);
+    protocol::send(&vmm_map.stream, &FromVmm::Mapped { id }, &[]).unwrap();
+
+    assert_eq!(detach_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), Ok(()));
+
+    // Keep answering any subsequent maps, then verify the memory backend stayed alive (did not
+    // die trying to `UFFDIO_WRITEPROTECT` the stale pending fault on the unregistered VMA).
+    let _persisted = vmm.serve_maps();
+    assert_eq!(
+        runtime.block_on(window.disk("disk", disk_cell.clone())),
+        Ok(disk_size),
+        "Vm::detach_disk left a stale WP fault in pending_faults and killed the memory backend"
+    );
+
+    fault_thread.join().unwrap();
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    assert_eq!(
+        joined_within(serving, std::time::Duration::from_secs(30)),
+        Ok(()),
+        "memory backend exited with error after detach_disk with in-flight WP fault"
+    );
+}

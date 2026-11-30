@@ -1253,4 +1253,80 @@ mod tests {
         stage.unmap(0, 2 * unit, Private::End);
         assert_eq!((stage.private_pages(), stage.installed(), resident(&stage)), (0, 0, 0));
     }
+
+    #[test]
+    #[ignore = "board 15290: HvfSecondStage::snapshot_dirty_disk clears Unit::Private before temp-file write/flush succeeds"]
+    fn snapshot_dirty_disk_preserves_dirty_units_on_write_error() {
+        const CHILD_ENV: &str = "CLADEFS_HVF_SNAPSHOT_FSIZE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let exe = std::env::current_exe().expect("current test executable");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "dax::hvf::tests::snapshot_dirty_disk_preserves_dirty_units_on_write_error",
+                    "--include-ignored",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .expect("spawn isolated RLIMIT_FSIZE child");
+            assert!(
+                out.status.success(),
+                "isolated child failed ({}):\nstdout:\n{}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr),
+            );
+            return;
+        }
+
+        let (stage, _guest) = stage();
+        stage.copy_on_write(4).unwrap();
+        let _serving = stage.serve(Arc::new(Mapped)).unwrap();
+        let unit = map_unit();
+        stage.map(0, at(0), 2 * unit);
+        stage.fault(0, Access::Write).unwrap();
+        stage.fault(unit, Access::Write).unwrap();
+        {
+            let (memory, _) = stage.private.get().unwrap();
+            // SAFETY: Within the stage's private memory.
+            unsafe {
+                *memory.base.as_ptr() = 0xAA;
+                *memory.base.as_ptr().add(unit as usize) = 0xBB;
+            }
+        }
+
+        // Ignore SIGXFSZ and cap RLIMIT_FSIZE below one record so `writer.write_all` /
+        // `writer.into_inner()` fails with EFBIG -> Err(Errno::EIO).
+        let mut orig = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: Valid pointer to `rlimit` struct.
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &raw mut orig) }, 0);
+        // SAFETY: Setting SIGXFSZ disposition to SIG_IGN in this isolated child process.
+        unsafe {
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        }
+        let low = libc::rlimit { rlim_cur: 1024, rlim_max: orig.rlim_max };
+        // SAFETY: Valid `rlimit` lowering only the soft limit.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const low) }, 0);
+
+        let failed = stage.snapshot_dirty_disk();
+
+        // Restore RLIMIT_FSIZE before asserting or retrying.
+        // SAFETY: Restoring previously queried soft/hard limits.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const orig) }, 0);
+        assert_eq!(
+            failed.map(|(n, _)| n),
+            Err(Errno::EIO),
+            "expected EIO when RLIMIT_FSIZE rejects temp-file writes"
+        );
+
+        // Retry after the transient temp-file write error: both dirty units must still be dirty
+        // and returned instead of silently dropped as `Unit::CleanPrivate`.
+        let (count, fd) = stage.snapshot_dirty_disk().expect("retry snapshot_dirty_disk");
+        assert_eq!(
+            count, 2,
+            "snapshot_dirty_disk silently lost dirty units on EIO (converted Unit::Private to CleanPrivate before write/flush succeeded)"
+        );
+        assert!(fd.is_some());
+    }
 }

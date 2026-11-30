@@ -522,3 +522,79 @@ pub(crate) mod tests {
         );
     }
 }
+
+#[cfg(all(test, not(target_os = "linux")))]
+mod macos_tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    #[derive(Default)]
+    struct FakeHvfVm;
+
+    impl WindowVm for FakeHvfVm {
+        fn reserve(&self, _len: u64, at: Option<u64>) -> Result<u64, BoxError> {
+            Ok(at.unwrap_or(0x8_0000_0000))
+        }
+
+        fn release(&self, _start: u64, _len: u64) {}
+
+        unsafe fn map(&self, _guest_addr: u64, _host: NonNull<u8>, _len: u64, _write: bool) {}
+
+        fn unmap(&self, _guest_addr: u64, _len: u64) {}
+    }
+
+    #[test]
+    #[ignore = "board 15293: WindowMemory::create appends behind dead Weak entry in STAGES, permanently bricking window_fault on reopen_cell"]
+    fn window_fault_uses_new_stage_after_reopen_cell() {
+        // SAFETY: Nextest / isolated test run sets test daemon env before spawning `serve`.
+        unsafe {
+            std::env::set_var("CLADEFSD_BUCKET", "memory:///cells");
+            std::env::set_var("CLADEFSD_TOKEN", "1");
+        }
+        let dir = std::path::PathBuf::from(format!("/tmp/ve-reopen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("d.sock");
+        let cell_path = dir.join("cell");
+        let listener = UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            let _ = cladefs::cladefsd::serve(listener);
+        });
+
+        let open_cell = || {
+            let conn = cladefs::DaemonConnection::connect(&socket).unwrap();
+            conn.open(&cell_path, 4 << 20).unwrap()
+        };
+
+        let vm = Arc::new(FakeHvfVm);
+        let window_addr = 0x8_0000_0000;
+        let window_len = 2 << 20;
+        let window = WindowMemory::new(vm, window_len, Some(window_addr)).unwrap();
+
+        // First attach (initial boot), then release (`Device::release_cell` drops `CellClient`
+        // while keeping `WindowMemory` alive).
+        {
+            let cell1 = open_cell();
+            window.create(&cell1, 4).unwrap();
+        }
+
+        // Reopen (`Device::reopen_cell`) attaches a fresh `HvfSecondStage` at the same guest range.
+        let cell2 = open_cell();
+        window.create(&cell2, 4).unwrap();
+        cell2
+            .map_many(&[cladefs::WindowMapping {
+                window_offset: 0,
+                len: cladefs_core::dax::map_unit(),
+                contents: cladefs::MappingContents::Zeros,
+            }])
+            .unwrap();
+
+        let faulted = window_fault(window_addr, false);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            faulted,
+            Some(Ok(())),
+            "window_fault hit dead Weak from released cell in STAGES instead of live reopened stage"
+        );
+    }
+}

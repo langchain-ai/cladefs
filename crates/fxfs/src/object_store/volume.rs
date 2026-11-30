@@ -475,4 +475,87 @@ mod tests {
         }
         fs.close().await.unwrap();
     }
+
+    #[ignore = "board 15291: RootVolume::acquire_transaction_for_remove_volume omits locks on layers created by a concurrent flush"]
+    #[fuchsia_async::run_singlethreaded(test)]
+    async fn test_acquire_transaction_for_remove_volume_locks_layers_from_concurrent_flush() {
+        use std::pin::pin;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 512));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root = root_volume(fs.clone()).await.expect("root_volume failed");
+        let vol = root
+            .new_volume("vol", NewChildStoreOptions::default())
+            .await
+            .expect("new_volume failed");
+        let root_store = fs.root_store();
+
+        // Write a file in `vol` without flushing yet so `parent_objects()` is initially empty.
+        {
+            let mut txn = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(
+                        vol.store_object_id(),
+                        vol.root_directory_object_id()
+                    )],
+                    Options::default(),
+                )
+                .await
+                .expect("create txn");
+            let root_dir =
+                Directory::open(&vol, vol.root_directory_object_id()).await.expect("open dir");
+            let handle = root_dir.create_child_file(&mut txn, "f").await.expect("create file");
+            txn.commit().await.expect("commit");
+            let mut buf = handle.allocate_buffer(4096).await;
+            buf.fill(0xAB);
+            handle.write_or_append(Some(0), buf.as_ref()).await.expect("write");
+        }
+        assert!(vol.parent_objects().is_empty(), "volume should have no persistent layers yet");
+
+        // Hold the volume directory lock so `acquire_transaction_for_remove_volume` reads empty
+        // `parent_objects()` on iteration 1 and parks waiting for `new_transaction`.
+        let blocker = root_store
+            .new_transaction(
+                lock_keys![LockKey::object(
+                    root.volume_directory().store().store_object_id(),
+                    root.volume_directory().object_id(),
+                )],
+                Options::default(),
+            )
+            .await
+            .expect("blocker txn");
+
+        let mut acquire_fut = pin!(root.acquire_transaction_for_remove_volume("vol", [], false));
+        assert!(
+            futures::poll!(acquire_fut.as_mut()).is_pending(),
+            "acquire_transaction_for_remove_volume must park waiting on volume_dir lock"
+        );
+
+        // While `acquire_transaction_for_remove_volume` is parked, flush `vol` to create a new
+        // persistent layer and share it (refs = 2, as a volume snapshot does).
+        vol.flush().await.expect("concurrent flush");
+        let new_layers = vol.parent_objects();
+        assert!(!new_layers.is_empty(), "flush must create at least one persistent layer");
+        for &layer in &new_layers {
+            let mut ref_txn = root_store
+                .new_transaction(
+                    lock_keys![LockKey::object(root_store.store_object_id(), layer)],
+                    Options::default(),
+                )
+                .await
+                .expect("ref txn");
+            root_store.adjust_refs(&mut ref_txn, layer, 1).await.expect("bump layer refs");
+            ref_txn.commit().await.expect("commit ref bump");
+        }
+
+        // Release `blocker`; `acquire_transaction_for_remove_volume` wakes up, checks only
+        // `id == object_id`, and returns a transaction that does NOT lock `new_layers`.
+        drop(blocker);
+        let (_, txn) = acquire_fut.await.expect("acquire_transaction_for_remove_volume");
+
+        // `delete_volume` decrements `new_layers` refs (2 -> 1), mutating each layer object in
+        // `root_store` without holding `LockKey::object(root_store, layer)`.
+        root.delete_volume("vol", txn, || {}).await.expect("delete_volume");
+        fs.close().await.expect("close");
+    }
 }
