@@ -293,11 +293,11 @@ impl WindowMemory {
     ) -> Result<(), cladefs::Error> {
         let guest = Arc::new(GuestAt { vm: self.vm.clone(), start: self.guest.start });
         let stage = cell.create_dax_window_in_guest(self.len(), guest, private_max)?;
-        STAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((
-            self.guest.start,
-            self.guest.len,
-            Arc::downgrade(&stage),
-        ));
+        let mut stages = STAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Replace any prior (e.g. released/dead) stage for this guest range so `window_fault`
+        // finds the newly reopened stage instead of a dead `Weak` entry (board 15293).
+        stages.retain(|(start, _, _)| *start != self.guest.start);
+        stages.push((self.guest.start, self.guest.len, Arc::downgrade(&stage)));
         Ok(())
     }
 }
@@ -544,7 +544,6 @@ mod macos_tests {
     }
 
     #[test]
-    #[ignore = "board 15293: WindowMemory::create appends behind dead Weak entry in STAGES, permanently bricking window_fault on reopen_cell"]
     fn window_fault_uses_new_stage_after_reopen_cell() {
         // SAFETY: Nextest / isolated test run sets test daemon env before spawning `serve`.
         unsafe {
