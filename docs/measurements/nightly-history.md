@@ -2,10 +2,11 @@
 
 Each night on the nightly host (scripts/nightly-host.sh, TASK-441), main's head measured against the commit the night before measured, in interleaved rounds of the same night, with the control case and exact counts (scripts/ab-rounds.py). A night main did not move ran nothing and is not here. A metric that moved is a task on the board, labelled tag.nightly. Written by scripts/nightly.py; do not edit.
 
-**The last 11 nights measured nothing** (a task is filed).
+**The last 12 nights measured nothing** (a task is filed).
 
 | Night (UTC) | Base | Head | Outcome | Moved | Tasks | Results |
 |---|---|---|---|---|---|---|
+| 2026-11-30 07:00 | b8b99760 | 68830c87 | could not run: no round ran (the A/B ended 2; see remote.log and driver.log) | - | board 11029 (noted) | [ubu1-nightly-2026-11-30T070003Z-68830c87](ubu1-nightly-2026-11-30T070003Z-68830c87/nightly.md) |
 | 2026-11-29 07:00 | b8b99760 | 9eaa1c68 | could not run: no round ran (the A/B ended 2; see remote.log and driver.log) | - | board 11029 (noted) | [ubu1-nightly-2026-11-29T070002Z-9eaa1c68](ubu1-nightly-2026-11-29T070002Z-9eaa1c68/nightly.md) |
 | 2026-11-28 07:00 | b8b99760 | 67c46f32 | could not run: no round ran (the A/B ended 2; see remote.log and driver.log) | - | board 11029 (noted) | [ubu1-nightly-2026-11-28T070002Z-67c46f32](ubu1-nightly-2026-11-28T070002Z-67c46f32/nightly.md) |
 | 2026-11-27 07:03 | b8b99760 | 6b31d45e | could not run: no round ran (the A/B ended 1; see remote.log and driver.log) | - | board 11029 (noted) | [ubu1-nightly-2026-11-27T070003Z-6b31d45e](ubu1-nightly-2026-11-27T070003Z-6b31d45e/nightly.md) |
