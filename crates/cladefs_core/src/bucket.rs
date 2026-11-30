@@ -211,6 +211,7 @@ pub fn errno(failure: &Failure) -> Option<crate::Errno> {
         Failure::Bucket(Error::Fenced | Error::Deleted) => Some(Errno::EROFS),
         Failure::Bucket(Error::Stale | Error::Diverged) => Some(Errno::ESTALE),
         Failure::Bucket(Error::NoCell) | Failure::VersionDropped => Some(Errno::ENOENT),
+        Failure::Cancelled => Some(Errno::ECONNABORTED),
         Failure::Bucket(Error::IdTaken(_) | Error::OtherKind(_)) => Some(Errno::EEXIST),
         Failure::Bucket(Error::NotShared(_)) => Some(Errno::EACCES),
         // cladefs: an ephemeral fork of a host decommissioned, its incarnation's references

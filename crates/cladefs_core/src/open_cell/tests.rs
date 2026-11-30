@@ -56,6 +56,7 @@ fn each_uploader_failure_has_its_errno() {
         (Failure::Bucket(Error::Diverged), Errno::ESTALE),
         (Failure::Bucket(Error::NoCell), Errno::ENOENT),
         (Failure::VersionDropped, Errno::ENOENT),
+        (Failure::Cancelled, Errno::ECONNABORTED),
         (Failure::Bucket(Error::IdTaken(bucket_cell::layout::test_cell(3))), Errno::EEXIST),
         (
             Failure::Bucket(Error::Format { cell: bucket_cell::layout::test_cell(3), format: 99 }),

@@ -499,6 +499,7 @@ pub(crate) fn saying(errno: Errno, message: String) -> Status {
         // most the API sends (board 8581).
         Errno::ENOSPC | Errno::ENOMEM | Errno::EMSGSIZE => Code::ResourceExhausted,
         Errno::ETIMEDOUT => Code::DeadlineExceeded,
+        Errno::ECONNABORTED => Code::Cancelled,
         Errno::EBUSY | Errno::ESTALE | Errno::ENOTSUP | Errno::EROFS => Code::FailedPrecondition,
         _ => Code::Internal,
     };
@@ -1233,8 +1234,10 @@ impl Cladefsd for Control {
             }
             let bucket = storage::daemon_bucket_on(&self.daemon)?;
             let what = format!("decommissioning host {said}");
-            let buckets =
-                bucket.ephemeral_buckets().await.map_err(|err| bucket_errno(&what, err))?;
+            let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
+                .await
+                .ok_or(Errno::ECONNABORTED)?
+                .map_err(|err| bucket_errno(&what, err))?;
             let decommissioning =
                 bucket_cell::lifecycle::decommission(&*bucket, &buckets, incarnation, most);
             let done = decommissioning.await.map_err(|err| bucket_errno(&what, err))?;
@@ -1266,9 +1269,15 @@ impl Cladefsd for Control {
         let listed = async {
             let bucket = storage::daemon_bucket_on(&self.daemon)?;
             let what = "listing the ephemeral cells' hosts";
-            let buckets =
-                bucket.ephemeral_buckets().await.map_err(|err| bucket_errno(what, err))?;
-            let hosts = bucket_cell::lifecycle::ephemeral_hosts(&*bucket, &buckets).await;
+            let buckets = cladefs_core::caller::until_gone(bucket.ephemeral_buckets())
+                .await
+                .ok_or(Errno::ECONNABORTED)?
+                .map_err(|err| bucket_errno(what, err))?;
+            let hosts = cladefs_core::caller::until_gone(bucket_cell::lifecycle::ephemeral_hosts(
+                &*bucket, &buckets,
+            ))
+            .await
+            .ok_or(Errno::ECONNABORTED)?;
             let hosts = hosts.map_err(|refused| bucket_errno(what, refused.into()))?;
             let hosts = hosts.into_iter().map(|(incarnation, host)| EphemeralHost {
                 incarnation,
@@ -1659,20 +1668,31 @@ impl Cladefsd for Control {
         // cladefs: thin v1 gRPC shim over global `events` (board 11711): publish `PeersUpdated`
         // so all daemons sharing the bucket converge without fan-out, then apply locally.
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let published = async {
-            let number = bucket_cell::events::bucket_number(&bucket).await?;
-            let auth = bucket_cell::events::authority(&bucket).await?;
-            let log = bucket_cell::events::publish(
+        let number = cladefs_core::caller::until_gone(bucket_cell::events::bucket_number(&bucket))
+            .await
+            .ok_or_else(|| status(Errno::ECONNABORTED))?;
+        let auth = match number {
+            Ok(number) => {
+                let auth =
+                    cladefs_core::caller::until_gone(bucket_cell::events::authority(&bucket))
+                        .await
+                        .ok_or_else(|| status(Errno::ECONNABORTED))?;
+                auth.map(|auth| (number, auth))
+            }
+            Err(err) => Err(err),
+        };
+        let published = match auth {
+            Ok((number, auth)) => bucket_cell::events::publish(
                 &*auth,
                 bucket_cell::events::Publish::PeersUpdated {
                     bucket: number,
                     addresses: addresses.clone(),
                 },
             )
-            .await?;
-            Ok::<_, bucket_cell::Error>((number, log))
-        }
-        .await;
+            .await
+            .map(|log| (number, log)),
+            Err(err) => Err(err),
+        };
         let (number, log) = match published {
             Ok(published) => published,
             Err(err) => {

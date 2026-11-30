@@ -623,9 +623,24 @@ const MAX_PENDING_MADE: usize = 1024;
 /// - `Done`: unwrapped for `taking`, held only weakly so the KEK is zeroized as soon as all
 ///   [`CellKeys`] for that taking drop (TASK-571, board 2538, board 2704).
 enum TakingEntry {
-    Pending { secret: Arc<Secret>, seq: u64 },
-    InFlight { taking: (u64, u64), unwrap: Unwrap, asked: Option<Epoch> },
-    Done { taking: (u64, u64), secret: Weak<Secret>, asked: Option<Epoch> },
+    Pending {
+        secret: Arc<Secret>,
+        seq: u64,
+    },
+    InFlight {
+        taking: (u64, u64),
+        flight: u64,
+        unwrap: Unwrap,
+        asked: Option<Epoch>,
+        asked_seq: u64,
+        waiters: usize,
+        revocation_applied: Arc<std::sync::atomic::AtomicBool>,
+    },
+    Done {
+        taking: (u64, u64),
+        secret: Weak<Secret>,
+        asked: Option<Epoch>,
+    },
 }
 
 impl TakingEntry {
@@ -642,6 +657,7 @@ impl TakingEntry {
 struct Takings {
     entries: HashMap<(CellId, u32), TakingEntry>,
     pending_seq: u64,
+    next_flight: u64,
 }
 
 impl Takings {
@@ -849,6 +865,10 @@ struct Refused {
     /// How many times the control API revoked each tenant, and each KMS did ([`Epoch`]).
     told_epochs: HashMap<u64, u64>,
     by_epochs: HashMap<Tenancy, u64>,
+    /// Monotonic count of successful KMS answers per `(kms, tenant)` so a displaced/late revoking
+    /// flight still records revocation when no newer answer arrived, without clobbering a later
+    /// recovery (review 267 #1467).
+    answered_seq: HashMap<Tenancy, u64>,
 }
 
 impl Refused {
@@ -856,6 +876,10 @@ impl Refused {
     fn epoch(&self, key: &KmsKey, tenant: u64) -> Epoch {
         let told = self.told_epochs.get(&tenant).copied().unwrap_or(0);
         (told, self.by_epochs.get(&(key.clone(), tenant)).copied().unwrap_or(0))
+    }
+
+    fn answered_at(&self, key: &KmsKey, tenant: u64) -> u64 {
+        self.answered_seq.get(&(key.clone(), tenant)).copied().unwrap_or(0)
     }
 
     /// Whether `tenant` is refused by any KMS, or as the control API said.
@@ -1067,6 +1091,7 @@ impl CachingKms {
         if refused.epoch(key, tenant) != asked {
             return;
         }
+        *refused.answered_seq.entry((key.clone(), tenant)).or_default() += 1;
         refused.by.remove(&(key.clone(), tenant));
         if let Some((_, answered)) = refused.told.get_mut(&tenant) {
             answered.insert(key.clone());
@@ -1081,10 +1106,28 @@ impl CachingKms {
     /// cells ([`inheriting`]), until the KMS answers a call for it again. What other KMSes
     /// answered for the tenant, for other buckets, stands (TASK-633.6).
     fn revoked_at(&self, (key, kms): (&KmsKey, &kms::Shared), tenant: u64, why: String) {
+        self.revoked_at_if_unanswered((key, kms), tenant, why, None);
+    }
+
+    /// Like [`CachingKms::revoked_at`], skipping the refusal if `asked_seq` is given and a newer
+    /// KMS answer for `(key, tenant)` was already recorded since that flight started (review 267
+    /// #1467).
+    fn revoked_at_if_unanswered(
+        &self,
+        (key, kms): (&KmsKey, &kms::Shared),
+        tenant: u64,
+        why: String,
+        asked_seq: Option<u64>,
+    ) {
         // Refused, its epoch moved and its pool dropped in one step ([`Ledger`]); then its takings
         // dropped, what a made cell's keeping checks under their lock first (TASK-633.6's review).
         {
             let mut ledger = self.ledger.lock().unwrap();
+            if let Some(asked_seq) = asked_seq
+                && ledger.refused.answered_at(key, tenant) != asked_seq
+            {
+                return;
+            }
             ledger.refused.by.insert((key.clone(), tenant), why.clone());
             *ledger.refused.by_epochs.entry((key.clone(), tenant)).or_default() += 1;
             let tenancy = (key.clone(), tenant);
@@ -1429,14 +1472,32 @@ impl CachingKms {
             // Under the takings' lock, then the ledger's, as by [`CachingKms::made`]: a revocation
             // moves the epoch, then drops its takings, so the entry made here either carries the
             // epoch after it or goes with them.
-            let now = self.ledger.lock().unwrap().refused.epoch(&key, cell.tenant);
-            let existing = match takings.entries.get(&(cell, generation)) {
+            let (now, now_seq) = {
+                let ledger = self.ledger.lock().unwrap();
+                (
+                    ledger.refused.epoch(&key, cell.tenant),
+                    ledger.refused.answered_at(&key, cell.tenant),
+                )
+            };
+            let existing = match takings.entries.get_mut(&(cell, generation)) {
                 Some(TakingEntry::Done { taking: at, secret, asked }) if *at == taking => {
                     secret.upgrade().map(|secret| (Ok(secret), *asked))
                 }
                 Some(TakingEntry::Pending { secret, .. }) => Some((Ok(secret.clone()), None)),
-                Some(TakingEntry::InFlight { taking: at, unwrap, asked }) if *at == taking => {
-                    Some((Err(unwrap.clone()), *asked))
+                Some(TakingEntry::InFlight {
+                    taking: at,
+                    flight,
+                    unwrap,
+                    asked,
+                    asked_seq,
+                    waiters,
+                    revocation_applied,
+                }) if *at == taking => {
+                    *waiters += 1;
+                    Some((
+                        Err((*flight, unwrap.clone(), *asked_seq, Arc::clone(revocation_applied))),
+                        *asked,
+                    ))
                 }
                 _ => None,
             };
@@ -1458,7 +1519,9 @@ impl CachingKms {
                     }
                     Ok((secret, asked))
                 }
-                Some((Err(unwrap), asked)) => Err((unwrap, asked)),
+                Some((Err((flight, unwrap, asked_seq, revocation_applied)), asked)) => {
+                    Err((flight, unwrap, asked, asked_seq, revocation_applied))
+                }
                 None => {
                     takings.prune_dead();
                     let wrapped = (keks.iter())
@@ -1472,6 +1535,7 @@ impl CachingKms {
                         .clone();
                     let kms = kms.clone();
                     let asked = now;
+                    let asked_seq = now_seq;
                     let unwrap: Unwrap = async move {
                         match kms.unwrap_dyn(cell.tenant, &wrapped).await {
                             Ok(kek) => Ok(Arc::new(kek)),
@@ -1483,34 +1547,76 @@ impl CachingKms {
                     }
                     .boxed()
                     .shared();
+                    takings.next_flight += 1;
+                    let flight = takings.next_flight;
+                    let revocation_applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
                     takings.entries.insert(
                         (cell, generation),
                         TakingEntry::InFlight {
                             taking,
+                            flight,
                             unwrap: unwrap.clone(),
                             asked: Some(asked),
+                            asked_seq,
+                            waiters: 1,
+                            revocation_applied: Arc::clone(&revocation_applied),
                         },
                     );
-                    Err((unwrap, Some(asked)))
+                    Err((flight, unwrap, Some(asked), asked_seq, revocation_applied))
                 }
             }
         };
-        let (unwrap, asked) = match pending {
+        let (flight, unwrap, asked, asked_seq, revocation_applied) = match pending {
             Ok((secret, asked)) => {
                 if let Some(asked) = asked {
                     self.answered(&key, cell.tenant, asked);
                 }
                 return Ok(secret);
             }
-            Err(pair) => pair,
+            Err(quint) => quint,
         };
-        match unwrap.await {
+        // Remove the InFlight entry if every waiter awaiting this exact flight is cancelled
+        // before it finishes, so cancelled opens cannot retain parked futures on the host or
+        // evict a replacement flight for the same taking (review 261 #1432, review 264 #1445).
+        struct InFlightGuard<'a> {
+            takings: &'a Mutex<Takings>,
+            key: (CellId, u32),
+            flight: u64,
+            completed: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.completed {
+                    return;
+                }
+                let mut takings =
+                    self.takings.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(TakingEntry::InFlight { flight: at, waiters, .. }) =
+                    takings.entries.get_mut(&self.key)
+                    && *at == self.flight
+                {
+                    *waiters = waiters.saturating_sub(1);
+                    if *waiters == 0 {
+                        takings.entries.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let mut inflight_guard = InFlightGuard {
+            takings: &self.takings,
+            key: (cell, generation),
+            flight,
+            completed: false,
+        };
+        let result = unwrap.await;
+        inflight_guard.completed = true;
+        match result {
             Ok(kek) => {
                 {
                     let mut takings = self.takings.lock().unwrap();
                     if matches!(
                         takings.entries.get(&(cell, generation)),
-                        Some(TakingEntry::InFlight { taking: at, .. }) if *at == taking
+                        Some(TakingEntry::InFlight { flight: at, .. }) if *at == flight
                     ) {
                         takings.entries.insert(
                             (cell, generation),
@@ -1526,17 +1632,29 @@ impl CachingKms {
                 Ok(kek)
             }
             Err((error, revokes)) => {
-                // Asked anew the next time: a tenant's KEK revoked may be given back.
+                // Asked anew the next time: a tenant's KEK revoked may be given back. Apply any
+                // revoking side effects at most once per shared flight (independent of whether a
+                // different taking displaced this slot in `takings`), guarded against a newer KMS
+                // success via `asked_seq`, and BEFORE clearing this flight from `takings` (review
+                // 266 #1452, review 267 #1467).
+                if revokes
+                    && revocation_applied
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    self.revoked_at_if_unanswered(
+                        (&key, &kms),
+                        cell.tenant,
+                        error.to_string(),
+                        Some(asked_seq),
+                    );
+                }
                 let mut takings = self.takings.lock().unwrap();
                 if matches!(
                     takings.entries.get(&(cell, generation)),
-                    Some(TakingEntry::InFlight { taking: at, .. }) if *at == taking
+                    Some(TakingEntry::InFlight { flight: at, .. }) if *at == flight
                 ) {
                     takings.entries.remove(&(cell, generation));
-                }
-                drop(takings);
-                if revokes {
-                    self.revoked_at((&key, &kms), cell.tenant, error.to_string());
                 }
                 Err(error)
             }
@@ -1746,17 +1864,60 @@ pub async fn taking(
     bucket: &impl Bucket,
     kms: &Arc<CachingKms>,
     cell: CellId,
-    mut read: head::Read,
+    read: head::Read,
     taking: head::Taking,
 ) -> Result<(head::Held, CellKeys), Error> {
+    Ok(taking_cancellable(bucket, kms, cell, read, taking, None)
+        .await?
+        .expect("uncancellable taking never cancels"))
+}
+
+/// Like [`taking`], allowing cancellation during pre-write KMS/key preparation (`take_cell_kek`,
+/// `giving`) and `Error::Raced` head reads while never cancelling once `head::take`'s conditional
+/// head PUT starts (board 5599, board 14867, hotbed review 261 #1430, review 267 #1469). Returns
+/// `Ok(None)` if `cancel` resolves before `head::take` begins.
+pub async fn taking_cancellable(
+    bucket: &impl Bucket,
+    kms: &Arc<CachingKms>,
+    cell: CellId,
+    mut read: head::Read,
+    taking: head::Taking,
+    mut cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<Option<(head::Held, CellKeys)>, Error> {
+    async fn race<T>(
+        cancel: &mut Option<BoxFuture<'static, ()>>,
+        fut: impl std::future::Future<Output = T>,
+    ) -> Option<T> {
+        let Some(signal) = cancel.as_mut() else {
+            return Some(fut.await);
+        };
+        let mut fut = std::pin::pin!(fut);
+        match futures::future::select(signal.as_mut(), fut.as_mut()).await {
+            futures::future::Either::Left(((), _)) => None,
+            futures::future::Either::Right((value, _)) => Some(value),
+        }
+    }
+
     loop {
         let basis = read.head()?.ok_or(Error::NoCell)?;
         let kek = match basis.keks.is_empty() {
-            true => Some(take_cell_kek(kms, cell).await?),
+            true => match race(&mut cancel, take_cell_kek(kms, cell)).await {
+                Some(res) => Some(res?),
+                None => return Ok(None),
+            },
             false => None,
         };
         let kek_pair = kek.as_ref().map(|(secret, kek, _, _)| (secret.clone(), kek.clone()));
-        let (given, held_kek) = giving(bucket, kms, cell, &basis, &taking, kek_pair).await?;
+        let (given, held_kek) =
+            match race(&mut cancel, giving(bucket, kms, cell, &basis, &taking, kek_pair)).await {
+                Some(res) => res?,
+                None => return Ok(None),
+            };
+        if let Some(signal) = cancel.as_mut()
+            && signal.as_mut().now_or_never().is_some()
+        {
+            return Ok(None);
+        }
         let taking = head::Taking { keys: given, ..taking.clone() };
         match head::take(bucket, cell, read, &taking).await {
             Ok(held) => {
@@ -1764,10 +1925,13 @@ pub async fn taking(
                 if let Some(secret) = held_kek {
                     keys.hold(secret);
                 }
-                return Ok((held.clone(), keys));
+                return Ok(Some((held.clone(), keys)));
             }
             Err(Error::Raced) => {
-                read = head::read(bucket, cell).await?;
+                read = match race(&mut cancel, head::read(bucket, cell)).await {
+                    Some(res) => res?,
+                    None => return Ok(None),
+                };
             }
             Err(err) => return Err(err),
         }
@@ -3489,6 +3653,333 @@ mod tests {
             "expected existing ring revoked with DEKs cleared and in-flight open refused; \
              observed existing_revoked={existing_revoked}, \
              existing_dek_cleared={existing_dek_cleared}, opened={opened_summary:?}"
+        );
+    }
+
+    /// Review 261 finding 1432: dropping the last future awaiting an in-flight KMS unwrap removes
+    /// its `TakingEntry::InFlight` from `CachingKms.takings` instead of retaining it on the host.
+    #[test]
+    fn cancelled_kms_unwrap_removes_inflight_taking_entry() {
+        use futures::future::FutureExt as _;
+
+        struct PendingKms {
+            inner: kms::Shared,
+            entered: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        }
+
+        impl kms::Kms for PendingKms {
+            async fn wrap(&self, tenant: u64, key: &Secret) -> Result<Wrapped, kms::Error> {
+                self.inner.wrap_dyn(tenant, key).await
+            }
+
+            async fn unwrap(&self, _tenant: u64, _wrapped: &Wrapped) -> Result<Secret, kms::Error> {
+                if let Some(tx) = self.entered.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let local_shared: kms::Shared = Arc::new(local);
+        let bucket = Direct(SimBucket::new());
+        block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
+        taken(&bucket, &CachingKms::new(local_shared.clone()), TEST_CELL, 5, None);
+        let head = block_on(head::get(&bucket, TEST_CELL)).unwrap().unwrap();
+
+        let (entered_tx, entered_rx) = futures::channel::oneshot::channel();
+        let kms = CachingKms::new(Arc::new(PendingKms {
+            inner: local_shared,
+            entered: Mutex::new(Some(entered_tx)),
+        }));
+        let keys = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let mut fut = ring(&bucket, &keys, TEST_CELL, &head, true).boxed();
+        let entered = block_on(async {
+            let poll = futures::future::select(&mut fut, entered_rx).await;
+            matches!(poll, futures::future::Either::Right((Ok(()), _)))
+        });
+        assert!(entered, "unwrap must have entered InFlight");
+        assert_eq!(kms.takings.lock().unwrap().entries.len(), 1);
+        drop(fut);
+        assert!(
+            kms.takings.lock().unwrap().entries.is_empty(),
+            "dropping the last waiter must remove TakingEntry::InFlight"
+        );
+    }
+
+    /// Review 264 finding 1445: when two waiters share a flight that fails transiently, one
+    /// observes the error and removes it, and a replacement flight starts for the exact same
+    /// taking before the second waiter drops, dropping the second waiter must not evict or
+    /// decrement the replacement flight.
+    #[test]
+    fn cancelled_kms_waiter_does_not_evict_replacement_flight() {
+        use futures::future::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailThenParkKms {
+            inner: kms::Shared,
+            calls: AtomicUsize,
+            release_first: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+            second_entered: Mutex<Option<futures::channel::oneshot::Sender<()>>>,
+        }
+
+        impl kms::Kms for FailThenParkKms {
+            async fn wrap(&self, tenant: u64, key: &Secret) -> Result<Wrapped, kms::Error> {
+                self.inner.wrap_dyn(tenant, key).await
+            }
+
+            async fn unwrap(&self, tenant: u64, _wrapped: &Wrapped) -> Result<Secret, kms::Error> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let rx = self.release_first.lock().unwrap().take().unwrap();
+                    rx.await.unwrap();
+                    return Err(kms::Error::Io {
+                        tenant,
+                        source: std::io::Error::other("transient kms failure"),
+                    });
+                }
+                if let Some(tx) = self.second_entered.lock().unwrap().take() {
+                    tx.send(()).unwrap();
+                }
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let local_shared: kms::Shared = Arc::new(local);
+        let bucket = Direct(SimBucket::new());
+        block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
+        taken(&bucket, &CachingKms::new(local_shared.clone()), TEST_CELL, 5, None);
+        let head = block_on(head::get(&bucket, TEST_CELL)).unwrap().unwrap();
+
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        let (second_tx, second_rx) = futures::channel::oneshot::channel();
+        let kms = CachingKms::new(Arc::new(FailThenParkKms {
+            inner: local_shared,
+            calls: AtomicUsize::new(0),
+            release_first: Mutex::new(Some(release_rx)),
+            second_entered: Mutex::new(Some(second_tx)),
+        }));
+
+        let keys1 = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let keys2 = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let keys3 = CellKeys::of(TEST_CELL, &head, kms.clone());
+
+        let mut waiter1 = ring(&bucket, &keys1, TEST_CELL, &head, true).boxed();
+        let mut waiter2 = ring(&bucket, &keys2, TEST_CELL, &head, true).boxed();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // Poll both waiters so both join flight #1 (`waiters == 2`).
+        assert!(waiter1.as_mut().poll(&mut cx).is_pending());
+        assert!(waiter2.as_mut().poll(&mut cx).is_pending());
+        {
+            let takings = kms.takings.lock().unwrap();
+            assert!(matches!(
+                takings.entries.values().next(),
+                Some(TakingEntry::InFlight { flight: 1, waiters: 2, .. })
+            ));
+        }
+
+        // Release flight #1 so waiter1 observes the transient failure and removes flight #1.
+        release_tx.send(()).unwrap();
+        assert!(block_on(waiter1).is_err());
+        assert!(kms.takings.lock().unwrap().entries.is_empty());
+
+        // Start a replacement flight #2 for the exact same taking.
+        let mut retry = ring(&bucket, &keys3, TEST_CELL, &head, true).boxed();
+        let entered_second = block_on(async {
+            let poll = futures::future::select(&mut retry, second_rx).await;
+            matches!(poll, futures::future::Either::Right((Ok(()), _)))
+        });
+        assert!(entered_second, "replacement flight #2 must be in flight");
+
+        // Drop waiter2 (still holding flight #1's InFlightGuard): must NOT touch flight #2!
+        drop(waiter2);
+        {
+            let takings = kms.takings.lock().unwrap();
+            assert!(
+                matches!(
+                    takings.entries.values().next(),
+                    Some(TakingEntry::InFlight { flight: 2, waiters: 1, .. })
+                ),
+                "dropping old flight #1 waiter must leave replacement flight #2 intact"
+            );
+        }
+        drop(retry);
+        assert!(kms.takings.lock().unwrap().entries.is_empty());
+    }
+
+    /// Review 266 finding 1452: when two waiters share a revoking KMS failure, the first applies
+    /// the refusal and then KMS recovers and a replacement unwrap succeeds; polling the second old
+    /// waiter afterward must NOT replay `revoked_at`, invoke `on_revoked` again, or evict the
+    /// replacement `Done` entry.
+    #[test]
+    fn late_kms_waiter_does_not_replay_revocation_after_recovery() {
+        use futures::future::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        struct RevokeThenRecoverKms {
+            inner: kms::Shared,
+            calls: AtomicUsize,
+            release_first: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        }
+
+        impl kms::Kms for RevokeThenRecoverKms {
+            async fn wrap(&self, tenant: u64, key: &Secret) -> Result<Wrapped, kms::Error> {
+                self.inner.wrap_dyn(tenant, key).await
+            }
+
+            async fn unwrap(&self, tenant: u64, wrapped: &Wrapped) -> Result<Secret, kms::Error> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let rx = self.release_first.lock().unwrap().take().unwrap();
+                    rx.await.unwrap();
+                    return Err(kms::Error::Revoked { tenant });
+                }
+                self.inner.unwrap_dyn(tenant, wrapped).await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let local_shared: kms::Shared = Arc::new(local);
+        let bucket = Direct(SimBucket::new());
+        block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
+        taken(&bucket, &CachingKms::new(local_shared.clone()), TEST_CELL, 5, None);
+        let head = block_on(head::get(&bucket, TEST_CELL)).unwrap().unwrap();
+
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        let kms = CachingKms::new(Arc::new(RevokeThenRecoverKms {
+            inner: local_shared,
+            calls: AtomicUsize::new(0),
+            release_first: Mutex::new(Some(release_rx)),
+        }));
+        let revocations = Arc::new(AtomicUsize::new(0));
+        let revocations_cb = Arc::clone(&revocations);
+        kms.set_on_revoked(Arc::new(move |_, _, _| {
+            revocations_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let keys1 = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let keys2 = CellKeys::of(TEST_CELL, &head, kms.clone());
+        let keys3 = CellKeys::of(TEST_CELL, &head, kms.clone());
+
+        let mut waiter1 = ring(&bucket, &keys1, TEST_CELL, &head, true).boxed();
+        let mut waiter2 = ring(&bucket, &keys2, TEST_CELL, &head, true).boxed();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        assert!(waiter1.as_mut().poll(&mut cx).is_pending());
+        assert!(waiter2.as_mut().poll(&mut cx).is_pending());
+
+        // Release flight #1 so waiter1 handles the revocation once.
+        release_tx.send(()).unwrap();
+        assert!(block_on(waiter1).is_err());
+        assert_eq!(revocations.load(Ordering::SeqCst), 1);
+        assert!(kms.refuses(TEST_CELL).is_some());
+
+        // KMS recovers and a replacement unwrap succeeds, clearing the refusal and caching Done.
+        let recovered = block_on(ring(&bucket, &keys3, TEST_CELL, &head, true)).unwrap();
+        assert!(kms.refuses(TEST_CELL).is_none());
+        assert!(matches!(
+            kms.takings.lock().unwrap().entries.values().next(),
+            Some(TakingEntry::Done { .. })
+        ));
+
+        // Now poll the late waiter2 to completion: it receives its error, must NOT replay
+        // revocation, must NOT bump revocations past 1, and must leave Done intact.
+        assert!(block_on(waiter2).is_err());
+        assert_eq!(revocations.load(Ordering::SeqCst), 1, "late waiter must not replay revocation");
+        assert!(
+            kms.refuses(TEST_CELL).is_none(),
+            "late waiter must not re-refuse recovered tenant"
+        );
+        assert!(
+            matches!(
+                kms.takings.lock().unwrap().entries.values().next(),
+                Some(TakingEntry::Done { .. })
+            ),
+            "late waiter must not evict replacement Done entry"
+        );
+        drop(recovered);
+    }
+
+    /// Review 267 finding 1467: when two different takings request the same KEK generation and
+    /// taking #2 displaces taking #1's slot in `takings` (remaining pending or cancelled), taking
+    /// #1 returning `Revoked` must still record the tenant refusal and invoke `on_revoked`.
+    #[test]
+    fn displaced_kms_unwrap_still_records_revocation() {
+        use futures::future::FutureExt as _;
+        use std::sync::atomic::AtomicUsize;
+
+        struct RevokeFirstParkSecond {
+            inner: kms::Shared,
+            calls: AtomicUsize,
+            release_first: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+        }
+
+        impl kms::Kms for RevokeFirstParkSecond {
+            async fn wrap(&self, tenant: u64, key: &Secret) -> Result<Wrapped, kms::Error> {
+                self.inner.wrap_dyn(tenant, key).await
+            }
+
+            async fn unwrap(&self, tenant: u64, _wrapped: &Wrapped) -> Result<Secret, kms::Error> {
+                if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let rx = self.release_first.lock().unwrap().take().unwrap();
+                    rx.await.unwrap();
+                    return Err(kms::Error::Revoked { tenant });
+                }
+                std::future::pending().await
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = LocalKms::open(dir.path().join("kms")).unwrap();
+        local.create(TEST_CELL.tenant).unwrap();
+        let local_shared: kms::Shared = Arc::new(local);
+        let bucket = Direct(SimBucket::new());
+        block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
+        taken(&bucket, &CachingKms::new(local_shared.clone()), TEST_CELL, 5, None);
+        let head1 = block_on(head::get(&bucket, TEST_CELL)).unwrap().unwrap();
+        let mut head2 = head1.clone();
+        head2.epoch += 1;
+        head2.holder += 1;
+
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        let kms = CachingKms::new(Arc::new(RevokeFirstParkSecond {
+            inner: local_shared,
+            calls: AtomicUsize::new(0),
+            release_first: Mutex::new(Some(release_rx)),
+        }));
+        let revocations = Arc::new(AtomicUsize::new(0));
+        let revocations_cb = Arc::clone(&revocations);
+        kms.set_on_revoked(Arc::new(move |_, _, _| {
+            revocations_cb.fetch_add(1, Ordering::SeqCst);
+        }));
+
+        let keys1 = CellKeys::of(TEST_CELL, &head1, kms.clone());
+        let keys2 = CellKeys::of(TEST_CELL, &head2, kms.clone());
+        let mut taking1 = ring(&bucket, &keys1, TEST_CELL, &head1, true).boxed();
+        let mut taking2 = ring(&bucket, &keys2, TEST_CELL, &head2, true).boxed();
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+
+        // Start taking #1, then displace its slot with taking #2 (different taking).
+        assert!(taking1.as_mut().poll(&mut cx).is_pending());
+        assert!(taking2.as_mut().poll(&mut cx).is_pending());
+        drop(taking2);
+
+        // Now taking #1 fails with Revoked: must still record refusal and invoke on_revoked!
+        release_tx.send(()).unwrap();
+        assert!(block_on(taking1).is_err());
+        assert_eq!(revocations.load(Ordering::SeqCst), 1, "displaced revocation must run callback");
+        assert!(
+            kms.refuses(TEST_CELL).is_some(),
+            "displaced revocation must record tenant refusal on host"
         );
     }
 }

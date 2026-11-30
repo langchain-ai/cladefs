@@ -56,6 +56,16 @@ impl Error {
                     || crate::open_cell::full_disk(&self.0))
                 .then_some(Errno::ENOSPC)
             })
+            .or_else(|| {
+                self.0
+                    .chain()
+                    .any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|err| err.kind() == std::io::ErrorKind::AlreadyExists)
+                    })
+                    .then_some(Errno::EEXIST)
+            })
     }
 
     /// Whether what failed waited for something busy and gave up: another process's lock of a

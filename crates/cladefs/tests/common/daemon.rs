@@ -45,6 +45,14 @@ impl Daemon {
         Self::start_inner(inner, dir, &[dir.join("disk0")])
     }
 
+    /// Starts an isolated daemon instance in `dir` backed by a brand-new [`cladefs::Host::new`]
+    /// (empty decoded-checkpoint cache, empty KMS cache, separate `ObjectBucket` instance).
+    pub fn cold(dir: &Path) -> Self {
+        super::host();
+        let inner = cladefs::cladefsd::Daemon::with_host(cladefs::Host::new());
+        Self::start_inner(inner, dir, &[dir.join("disk0")])
+    }
+
     fn start_inner(inner: Arc<cladefs::cladefsd::Daemon>, dir: &Path, disks: &[PathBuf]) -> Self {
         inner.configure_disks(disks).unwrap();
         // Its disks governed, as a host's daemon's are, leaving a test's headroom (doc-22).

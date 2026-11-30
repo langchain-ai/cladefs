@@ -162,6 +162,47 @@ impl Given {
     }
 }
 
+/// Checks whether `head` of `cell` may be taken by a placement with fencing `token` and `kind`
+/// (`for_promotion` for ephemeral-to-bucket cutover) and returns the cell's resolved kind, without
+/// writing to the bucket (board 14867): callers run this before creating local disk state or
+/// recovering checkpoints and segments from object storage so stale, deleted, shredded, promoting,
+/// or wrong-kind cells fail immediately after the single head read.
+pub fn check_takeable(
+    cell: CellId,
+    head: &Head,
+    token: u64,
+    kind: Option<Kind>,
+    for_promotion: bool,
+) -> Result<Option<Kind>, Error> {
+    head.writable()?;
+    if head.shredded {
+        return Err(crate::keys::shredded(cell));
+    }
+    // cladefs: an unpromoted ephemeral-promotion head carries `promoting: Some(incarnation)`
+    // (v36, board 15005) so no remote placement can take or write to it before cutover,
+    // without overloading `token == u64::MAX` (review 236 finding 1220).
+    if head.promoting.is_some() && !for_promotion {
+        return Err(Error::Stale);
+    }
+    if for_promotion && head.promoting.is_none() {
+        return Err(Error::Stale);
+    }
+    if rules().tokens && head.token > token {
+        return Err(Error::Stale);
+    }
+    if head.replication.is_some() {
+        return Err(Error::Corrupt(format!(
+            "{cell}: cell head names peer replication (doc-21), which has been removed; \
+             refusing to open as a Standard cell because acknowledged commits may sit on \
+             peers alone"
+        )));
+    }
+    match (head.kind, kind) {
+        (Some(had), Some(kind)) if had != kind => Err(Error::OtherKind(had.name())),
+        (had, given) => Ok(had.or(given)),
+    }
+}
+
 /// Takes `cell`'s head as [`Taking`] says, of the epoch after its last, starting from `read`,
 /// what a read of it before found ([`read`]): its write is conditional on what `read` found, so
 /// that another's taking since, which changed it, is read and gone on from. What it named, the
@@ -180,33 +221,7 @@ pub async fn take(
     let mut found = found;
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
-        head.writable()?;
-        if head.shredded {
-            return Err(crate::keys::shredded(cell));
-        }
-        // cladefs: an unpromoted ephemeral-promotion head carries `promoting: Some(incarnation)`
-        // (v36, board 15005) so no remote placement can take or write to it before cutover,
-        // without overloading `token == u64::MAX` (review 236 finding 1220).
-        if head.promoting.is_some() && !taking.for_promotion {
-            return Err(Error::Stale);
-        }
-        if taking.for_promotion && head.promoting.is_none() {
-            return Err(Error::Stale);
-        }
-        if rules().tokens && head.token > token {
-            return Err(Error::Stale);
-        }
-        if head.replication.is_some() {
-            return Err(Error::Corrupt(format!(
-                "{cell}: cell head names peer replication (doc-21), which has been removed; \
-                 refusing to open as a Standard cell because acknowledged commits may sit on \
-                 peers alone"
-            )));
-        }
-        let kind = match (head.kind, taking.kind) {
-            (Some(had), Some(kind)) if had != kind => return Err(Error::OtherKind(had.name())),
-            (had, given) => had.or(given),
-        };
+        let kind = check_takeable(cell, &head, token, taking.kind, taking.for_promotion)?;
         let mut next = Head { epoch: head.epoch + 1, holder, token, kind, ..head.clone() };
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,
         // TASK-476); without the rule, as a test shows it needed, none.
@@ -481,5 +496,47 @@ mod tests {
         let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
         let taken = bucket.served(take(&*bucket, CELL, found, &taking(1))).0;
         assert_eq!(taken.map(drop), Err(refused));
+    }
+
+    /// board 14867: `check_takeable` rejects stale, deleted, shredded, promoting, forking, and
+    /// wrong-kind heads before callers allocate local disk state or recover from object storage.
+    #[test]
+    fn check_takeable_rejects_unwritable_and_stale_heads() {
+        let mut head = Head::of(crate::record::Made::Root, 1);
+        head.token = 5;
+        head.kind = Some(Kind::Fxfs);
+        assert_eq!(check_takeable(CELL, &head, 5, Some(Kind::Fxfs), false), Ok(Some(Kind::Fxfs)));
+        assert_eq!(check_takeable(CELL, &head, 4, Some(Kind::Fxfs), false), Err(Error::Stale));
+        assert_eq!(
+            check_takeable(CELL, &head, 5, Some(Kind::Sqlite), false),
+            Err(Error::OtherKind(Kind::Fxfs.name()))
+        );
+        let deleted = Head { epoch: Head::FINAL, ..head.clone() };
+        assert_eq!(
+            check_takeable(CELL, &deleted, 10, Some(Kind::Fxfs), false),
+            Err(Error::Deleted)
+        );
+        let shredded = Head { shredded: true, ..head.clone() };
+        assert!(matches!(
+            check_takeable(CELL, &shredded, 10, Some(Kind::Fxfs), false),
+            Err(Error::Kms(_))
+        ));
+        let promoting = Head { promoting: Some(7), ..head.clone() };
+        assert_eq!(
+            check_takeable(CELL, &promoting, 10, Some(Kind::Fxfs), false),
+            Err(Error::Stale)
+        );
+        assert_eq!(
+            check_takeable(CELL, &promoting, 10, Some(Kind::Fxfs), true),
+            Ok(Some(Kind::Fxfs))
+        );
+        let forking = Head::of(
+            crate::record::Made::Forking {
+                origin: crate::layout::Origin { parent: CELL, at: 1, epoch: 1 },
+                version: 1,
+            },
+            1,
+        );
+        assert_eq!(check_takeable(CELL, &forking, 10, Some(Kind::Fxfs), false), Err(Error::NoCell));
     }
 }

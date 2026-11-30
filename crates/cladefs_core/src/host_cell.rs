@@ -350,7 +350,22 @@ fn bucket_named(host: Option<String>, path: &Path) -> anyhow::Result<String> {
     if let Some(url) = host {
         return Ok(url);
     }
-    let path = upload::blocking(|| host_fs::canonicalize(&path))?;
+    let path = upload::blocking(|| -> std::io::Result<PathBuf> {
+        match host_fs::canonicalize(path) {
+            Ok(path) => Ok(path),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                match (path.parent(), path.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        let parent =
+                            if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+                        Ok(host_fs::canonicalize(parent)?.join(name))
+                    }
+                    _ => Err(err),
+                }
+            }
+            Err(err) => Err(err),
+        }
+    })?;
     let name = path.file_name().ok_or_else(|| anyhow::anyhow!("{} has no name", path.display()))?;
     let own = path.with_file_name(format!("{}{OWN_BUCKET}", name.to_string_lossy()));
     let url = url::Url::from_directory_path(&own)
@@ -485,9 +500,35 @@ pub async fn create_unmade_on(
     bucket: Option<&str>,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    upload::blocking(|| host_fs::create_dir(path))
-        .map_err(|err| Failure::local(err, format!("creating {}", path.display())))?;
+    let mut created_dir = false;
+    let create_dir = || {
+        upload::blocking(|| host_fs::create_dir(path))
+            .map_err(|err| Failure::local(err, format!("creating {}", path.display())))
+    };
     let made = async {
+        match of {
+            CellOf::New(_) => {
+                create_dir()?;
+                created_dir = true;
+            }
+            CellOf::Named(_) | CellOf::Taken(_) => {
+                // Check the directory entry itself with `symlink_metadata` (not `exists`, which
+                // follows symlinks) so dangling symlinks still fail `AlreadyExists` immediately
+                // before consulting the bucket (board 14867, hotbed review 261).
+                match upload::blocking(|| host_fs::symlink_metadata(path)) {
+                    Ok(_) => {
+                        return Err(Failure::local(
+                            std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                            format!("creating {}", path.display()),
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err(Failure::local(err, format!("a stat of {}", path.display())));
+                    }
+                }
+            }
+        }
         let url = bucket.map_or_else(|| bucket_for(path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_on(host, &url)?;
         let (cell, initial_head) = match of {
@@ -497,14 +538,46 @@ pub async fn create_unmade_on(
                 (cell, None)
             }
             CellOf::Named(cell) => match learn_taken(&bucket, cell).await? {
-                Some(read) => (cell, Some(read)),
+                Some(read) => {
+                    // Validate head preconditions before creating any directory on disk (board
+                    // 14867) so stale, deleted, shredded, promoting, or wrong-kind cells fail
+                    // immediately with zero local disk I/O or R2 recovery.
+                    if let Some(head) = read.head()? {
+                        bucket_cell::head::check_takeable(
+                            cell,
+                            &head,
+                            keeping.token,
+                            Some(kind),
+                            false,
+                        )?;
+                    }
+                    create_dir()?;
+                    created_dir = true;
+                    (cell, Some(read))
+                }
                 None => {
+                    create_dir()?;
+                    created_dir = true;
                     make_keys_on(host, &bucket, cell).await?;
                     (cell, None)
                 }
             },
             CellOf::Taken(cell) => match learn_taken(&bucket, cell).await? {
-                Some(read) => (cell, Some(read)),
+                Some(read) => {
+                    let Some(head) = read.head()? else {
+                        return Err(bucket_cell::Error::NoCell.into());
+                    };
+                    bucket_cell::head::check_takeable(
+                        cell,
+                        &head,
+                        keeping.token,
+                        Some(kind),
+                        false,
+                    )?;
+                    create_dir()?;
+                    created_dir = true;
+                    (cell, Some(read))
+                }
                 None => return Err(bucket_cell::Error::NoCell.into()),
             },
         };
@@ -517,11 +590,18 @@ pub async fn create_unmade_on(
             synced.map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
             Ok(LocalCell::recover_unmade(host_dir_on(host, path)?)?)
         })?;
-        opened_with_head_on(host, recovering, keeping, initial_head).await
+        // Taking an existing cell (`initial_head.is_some()`) remains cancellable until the cell
+        // opens; a newly created cell (`initial_head.is_none()`) has already allocated its bucket
+        // head/keys and runs to completion (board 5599, board 14867).
+        if initial_head.is_some() {
+            opened_with_head_on(host, recovering, keeping, initial_head).await
+        } else {
+            crate::caller::finish_to_end(opened_with_head_on(host, recovering, keeping, None)).await
+        }
     };
     // Leave nothing half made behind.
     let made = made.await;
-    if made.is_err() {
+    if made.is_err() && created_dir {
         upload::blocking(|| discard_on(host, path));
     }
     made
@@ -551,12 +631,15 @@ async fn make_keys_on(
 }
 
 /// Reads `cell`'s head to check whether the bucket holds it, returning the [`head::Read`] so the
-/// opening immediately after reuses it instead of issuing a second head GET (board 6017).
+/// opening immediately after reuses it instead of issuing a second head GET (board 6017). Stops
+/// waiting with [`Failure::Cancelled`] if its control call's caller gave up (board 14867).
 async fn learn_taken(
     bucket: &RoutedBucket,
     cell: CellId,
 ) -> Result<Option<bucket_cell::head::Read>, Failure> {
-    let read = bucket_cell::head::read(bucket, cell).await?;
+    let read = crate::caller::until_gone(bucket_cell::head::read(bucket, cell))
+        .await
+        .ok_or(Failure::Cancelled)??;
     Ok(read.head()?.is_some().then_some(read))
 }
 
@@ -585,21 +668,26 @@ pub async fn open_on(
             });
             if let Ok((cell, Some(url))) = peeked
                 && let Ok(bucket) = bucket_on(host, &url)
-                && let Ok(read) = bucket_cell::head::read(&*bucket, cell).await
-                && matches!(
-                    read.head(),
-                    Ok(Some(h)) if h.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_some()
-                )
             {
-                log::warn!(
-                    "cladefs: local cache WAL of active fast-WAL cell {cell} at {} is damaged \
-                     ({recover_err}); dropping local cache and recovering from remote buckets",
-                    path.display()
-                );
-                let recovering = upload::blocking(|| -> Result<_, Failure> {
-                    Ok(LocalCell::recover_dropping_wal(host_dir_on(host, path)?)?)
-                })?;
-                return opened_with_head_on(host, recovering, keeping, Some(read)).await;
+                let read = crate::caller::until_gone(bucket_cell::head::read(&*bucket, cell))
+                    .await
+                    .ok_or(Failure::Cancelled)?;
+                if let Ok(read) = read
+                    && matches!(
+                        read.head(),
+                        Ok(Some(h)) if h.fast_wal.as_ref().and_then(|fw| fw.active.as_ref()).is_some()
+                    )
+                {
+                    log::warn!(
+                        "cladefs: local cache WAL of active fast-WAL cell {cell} at {} is damaged \
+                         ({recover_err}); dropping local cache and recovering from remote buckets",
+                        path.display()
+                    );
+                    let recovering = upload::blocking(|| -> Result<_, Failure> {
+                        Ok(LocalCell::recover_dropping_wal(host_dir_on(host, path)?)?)
+                    })?;
+                    return opened_with_head_on(host, recovering, keeping, Some(read)).await;
+                }
             }
             Err(recover_err)
         }
@@ -611,9 +699,12 @@ pub async fn open(path: &Path, keeping: upload::Options) -> Result<Opened, Failu
     open_on(crate::Host::process(), path, keeping).await
 }
 
-/// cladefs: returns once no cell of the directory at `path` is closing on `host`.
+/// cladefs: returns once no cell of the directory at `path` is closing on `host`, stopping early
+/// with [`Failure::Cancelled`] if its control call's caller gave up (board 14867).
 async fn closed_on(host: &crate::Host, path: &Path) -> Result<(), Failure> {
-    let waited = local_cell::closed_on(host.local(), path).await;
+    let waited = crate::caller::until_gone(local_cell::closed_on(host.local(), path))
+        .await
+        .ok_or(Failure::Cancelled)?;
     waited.map_err(|err| Failure::local(err, format!("{}", path.display())))
 }
 
@@ -669,13 +760,14 @@ async fn opened_with_head_on(
     let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let holding = (rand::random(), keeping);
-    let opening = upload::open_with_head(
+    let opening = upload::open_with_head_cancellable(
         recovering,
         options(),
         bucket.clone(),
         holding,
         &runtime,
         initial_head,
+        crate::caller::cancelled(),
     );
     let (local, uploader) = opening.await?;
     Ok(Opened { local, bucket, uploader })
@@ -1049,7 +1141,14 @@ pub async fn open_ephemeral_on(
     let bucket = bucket_on(host, &url).with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let held = (keeping.cache.clone(), keeping.held.clone());
-    let opened = upload::open_ephemeral(recovering, options(), bucket.clone(), &runtime, held);
+    let opened = upload::open_ephemeral_cancellable(
+        recovering,
+        options(),
+        bucket.clone(),
+        &runtime,
+        held,
+        crate::caller::cancelled(),
+    );
     let (local, keys, forked) = opened.await?;
     Ok((local, bucket, keys, forked))
 }
@@ -1550,6 +1649,75 @@ mod tests {
             "head written via host_cell::bucket_on into storage-1 bucket was encoded as \
              v{head_ver} instead of v{FORMAT_STORAGE_V1} (opened.ratchet().storage()={})",
             opened.ratchet().storage()
+        );
+    }
+
+    /// Board 14867 (hotbed review 261): a stale `TakeCell` fails with `Stale` before ever calling
+    /// `create_dir` (even when the parent directory does not exist), and a dangling symlink at the
+    /// destination fails `AlreadyExists` before consulting the bucket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stale_take_skips_create_dir_and_dangling_symlink_fails_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("memory:///stale-precheck-{}", std::process::id());
+        let seed_path = dir.path().join("seed");
+        let opts_high = upload::Options { token: 5, ..keeping().unwrap() };
+        let opened = create_unmade(&seed_path, MIB, new(), cell::Kind::Fxfs, Some(&url), opts_high)
+            .await
+            .unwrap();
+        let cell = opened.local.description().cell;
+        let bucket = opened.bucket.clone();
+        opened.uploader.close().await;
+        opened.local.close().await.unwrap();
+
+        // Nonexistent parent directory: if `create_unmade_on` called `create_dir` before checking
+        // the bucket head, it would fail with `Local(NotFound)` instead of `Bucket(Stale)`.
+        let missing_parent_target = dir.path().join("no-such-parent").join("cell");
+        let opts_stale = upload::Options { token: 1, ..keeping().unwrap() };
+        let stale = create_unmade(
+            &missing_parent_target,
+            MIB,
+            CellOf::Taken(cell),
+            cell::Kind::Fxfs,
+            Some(&url),
+            opts_stale.clone(),
+        )
+        .await;
+        assert!(
+            matches!(stale, Err(Failure::Bucket(bucket_cell::Error::Stale))),
+            "stale take must fail Stale before calling create_dir, got {:?}",
+            stale.err()
+        );
+
+        // Dangling symlink at destination: must fail AlreadyExists without touching the bucket.
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("nowhere"), &dangling).unwrap();
+        let gets_before = bucket.stats().requests(bucket_cell::object_bucket::Request::Get);
+        let occupied = create_unmade(
+            &dangling,
+            MIB,
+            CellOf::Taken(cell),
+            cell::Kind::Fxfs,
+            Some(&url),
+            opts_stale,
+        )
+        .await;
+        match occupied {
+            Err(failure @ Failure::Local(_)) => {
+                let core_err = crate::Error::from(failure);
+                assert_eq!(
+                    core_err.errno(),
+                    Some(Errno::EEXIST),
+                    "dangling symlink Failure::Local must map to Errno::EEXIST through Error::errno"
+                );
+            }
+            other => {
+                panic!("dangling symlink must fail Local(AlreadyExists), got {:?}", other.err())
+            }
+        }
+        assert_eq!(
+            bucket.stats().requests(bucket_cell::object_bucket::Request::Get),
+            gets_before,
+            "dangling symlink AlreadyExists check must not consult the bucket"
         );
     }
 }

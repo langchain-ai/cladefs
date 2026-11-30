@@ -52,6 +52,10 @@ pub struct Daemon {
     pub(super) connections_work: drain::Work,
     /// Active control API calls counted for drain.
     pub(super) calls_work: drain::Work,
+    /// Detached cell teardown/discard/sync tasks handed off when an RPC caller disconnects or a
+    /// kept cell is evicted, awaited during drain before reporting shutdown complete (board 14867,
+    /// hotbed review 264 #1447).
+    pub(super) cleanup_work: drain::Work,
     /// cladefs: cells open in the daemon's process (`embedded`), counted for drain as connections
     /// are: a drain waits for their holders to let them go, and refuses more (board 13909).
     pub(super) embedded_work: drain::Work,
@@ -155,6 +159,7 @@ impl Daemon {
             draining: watch::channel(false).0,
             connections_work: drain::Work::new(),
             calls_work: drain::Work::new(),
+            cleanup_work: drain::Work::new(),
             embedded_work: drain::Work::new(),
             #[cfg(not(madsim))]
             runtime: OnceLock::new(),

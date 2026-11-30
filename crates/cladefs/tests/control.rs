@@ -1835,3 +1835,197 @@ fn fork_cell_persistent_and_deprecated_ephemeral() {
         .version;
     assert_ne!(ver_after, 0, "promoted cell must support MakeVersion");
 }
+
+/// Board 14867 (hotbed reviews 261 & 264): on a cold daemon sharing a `file://` bucket, looping
+/// `DropCell` + `CreateCell(cell != 0, capacity = 0)` against a stale, deleted, or missing cell
+/// answers every time (`ESTALE`/`EROFS`/`ENOENT`) after the single head GET without downloading
+/// checkpoints/segments or leaving directories on disk, while a dangling symlink at the
+/// destination returns `ALREADY_EXISTS`/`EEXIST` with zero bucket requests, and a cold successful
+/// `TakeCell` demonstrably triggers multi-GET recovery + head update.
+#[test]
+fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket");
+    let seed_dir = dir.path().join("seed");
+    let cold_dir = dir.path().join("cold");
+    std::fs::create_dir(&bucket_dir).unwrap();
+    std::fs::create_dir(&seed_dir).unwrap();
+    std::fs::create_dir(&cold_dir).unwrap();
+    let bucket_url = format!("file://{}/", bucket_dir.display());
+    let master_key: String = (0..32u8).map(|b| format!("{b:02x}")).collect();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master_key);
+        std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+
+    // Seed the cell with committed, uploaded data and advance its placement token to 5 on a
+    // separate `seed` daemon so `cold` starts with an empty decoded-checkpoint and KMS cache.
+    let cell = {
+        let mut seed = Daemon::cold(&seed_dir);
+        let cell = seed.create(NEW, None).unwrap();
+        let vm = seed.open(cell);
+        write(&vm, &pattern(1), b"stale-loop-data");
+        drop(vm);
+        seed.wait_closed(cell);
+        seed.sync(cell).unwrap();
+        seed.drop_cell(cell).unwrap();
+        // Advance the cell's placement token to 5 and append one more commit (below
+        // `CHECKPOINT_MIN_ON_CLOSE` once the initial checkpoint exists) so the bucket holds an
+        // uncheckpointed segment whose recovery requires a recovery-specific `get-range`.
+        assert_eq!(seed.create(cell, Some(5)).unwrap(), cell);
+        let vm2 = seed.open(cell);
+        let data2 = pattern(2);
+        vm2.write(
+            cladefs::ExtentId { cell: vm2.cell(), sequence: 2 },
+            0,
+            &[cladefs::VolatileSlice::from(data2.as_slice())],
+        )
+        .unwrap();
+        vm2.commit(Some(b"uncheckpointed-segment")).unwrap();
+        drop(vm2);
+        seed.wait_closed(cell);
+        seed.sync(cell).unwrap();
+        seed.drop_cell(cell).unwrap();
+        cell
+    };
+
+    let mut daemon = Daemon::cold(&cold_dir);
+    let tenant0_dir = cold_dir.join("disk0/cells").join(base32_id::Padded(0).to_string());
+    let cell_dir = tenant0_dir.join(base32_id::Padded(cell.id).to_string());
+    assert!(!cell_dir.exists());
+
+    let object_counts = |client: &mut control::proto::cladefsd_client::CladefsdClient<
+        tonic::transport::Channel,
+    >,
+                         rt: &tokio::runtime::Runtime| {
+        let counters =
+            rt.block_on(client.get_counters(GetCountersRequest {})).unwrap().into_inner();
+        let storage = counters.object_storage.expect("object_storage counters must be present");
+        let count = |name: &str| {
+            *storage.requests.get(name).unwrap_or_else(|| panic!("missing {name} counter"))
+        };
+        (count("get"), count("get-range"), count("create"), count("update"), count("list"))
+    };
+    let delta = |after: (u64, u64, u64, u64, u64), before: (u64, u64, u64, u64, u64)| {
+        (
+            after.0 - before.0,
+            after.1 - before.1,
+            after.2 - before.2,
+            after.3 - before.3,
+            after.4 - before.4,
+        )
+    };
+
+    // Warm one-time bucket-level routing/identity metadata with an unrelated missing cell in the
+    // same bucket number as `cell` so the target cell stays 100% cold in `ObjectBucket::decoded`
+    // and `CachingKms`, while exact GET counts below reflect only per-call work.
+    let missing = CellId { tenant: cell.tenant, id: (cell.id & !0xffff_ffffu64) | 0xdead_beef };
+    let warmup = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: 0,
+        token: None,
+        tenant: missing.tenant,
+        cell: missing.id,
+        kind: CellKind::Fxfs as i32,
+        ..Default::default()
+    }));
+    assert_eq!(failure(warmup), (Code::NotFound, Errno::ENOENT));
+
+    // On a 100% cold daemon, 20 stale TakeCell calls must issue exactly 20 head GETs and zero
+    // checkpoint, KMS, segment, write, or list requests.
+    let before_stale = object_counts(&mut daemon.client, &daemon.runtime);
+    for _ in 0..20 {
+        assert_eq!(failure(daemon.drop_cell(cell)), (Code::NotFound, Errno::ENOENT));
+        let taken = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+            capacity: 0,
+            token: None,
+            tenant: cell.tenant,
+            cell: cell.id,
+            kind: CellKind::Fxfs as i32,
+            ..Default::default()
+        }));
+        assert_eq!(failure(taken), (Code::FailedPrecondition, Errno::ESTALE));
+        assert!(!cell_dir.exists(), "stale TakeCell must not create a local directory");
+    }
+    let stale_delta = delta(object_counts(&mut daemon.client, &daemon.runtime), before_stale);
+    assert_eq!(
+        stale_delta,
+        (20, 0, 0, 0, 0),
+        "20 stale TakeCell calls must issue exactly 20 head GETs and zero checkpoint/segment/write/list requests"
+    );
+
+    // Dangling symlink at the destination path must fail ALREADY_EXISTS / EEXIST through gRPC
+    // without touching the bucket (hotbed review 264 #1448).
+    std::fs::create_dir_all(&tenant0_dir).unwrap();
+    std::os::unix::fs::symlink(cold_dir.join("nowhere"), &cell_dir).unwrap();
+    let before_dangling = object_counts(&mut daemon.client, &daemon.runtime);
+    let dangling = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: 0,
+        token: None,
+        tenant: cell.tenant,
+        cell: cell.id,
+        kind: CellKind::Fxfs as i32,
+        ..Default::default()
+    }));
+    assert_eq!(failure(dangling), (Code::AlreadyExists, Errno::EEXIST));
+    assert_eq!(
+        delta(object_counts(&mut daemon.client, &daemon.runtime), before_dangling),
+        (0, 0, 0, 0, 0),
+        "dangling destination symlink must fail EEXIST without issuing bucket requests"
+    );
+    std::fs::remove_file(&cell_dir).unwrap();
+
+    // Positive control on the cold daemon: the seeded cell has 1 uncheckpointed segment (below
+    // `CHECKPOINT_MIN_ON_CLOSE`), so a cold successful TakeCell(token = 5) must issue at least 1
+    // recovery-specific `get-range` (segment footer read, never issued by head GET or mirror
+    // discovery) and at least 1 head `update` (hotbed review 264 #1449, review 266 #1455).
+    let before_ok = object_counts(&mut daemon.client, &daemon.runtime);
+    assert_eq!(daemon.create(cell, Some(5)).unwrap(), cell);
+    let ok_delta = delta(object_counts(&mut daemon.client, &daemon.runtime), before_ok);
+    assert!(
+        ok_delta.1 >= 1 && ok_delta.3 >= 1,
+        "cold successful TakeCell must perform segment recovery (get-range >= 1) and head update (>= 1): {ok_delta:?}"
+    );
+
+    // Delete the cell at the higher placement token (5), then loop DropCell + TakeCell(capacity 0).
+    daemon.delete(cell).unwrap();
+    let before_deleted = object_counts(&mut daemon.client, &daemon.runtime);
+    for _ in 0..10 {
+        assert_eq!(failure(daemon.drop_cell(cell)), (Code::NotFound, Errno::ENOENT));
+        let taken = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+            capacity: 0,
+            token: None,
+            tenant: cell.tenant,
+            cell: cell.id,
+            kind: CellKind::Fxfs as i32,
+            ..Default::default()
+        }));
+        assert_eq!(failure(taken), (Code::FailedPrecondition, Errno::EROFS));
+        assert!(!cell_dir.exists(), "deleted TakeCell must not create a local directory");
+    }
+    let deleted_delta = delta(object_counts(&mut daemon.client, &daemon.runtime), before_deleted);
+    assert_eq!(
+        deleted_delta,
+        (10, 0, 0, 0, 0),
+        "10 deleted TakeCell calls must issue exactly 10 head GETs and zero recovery/write requests"
+    );
+
+    // Nonexistent cell ID -> ENOENT with exactly 1 head GET and zero other requests.
+    let missing = CellId { tenant: 0, id: 0xdead_beef };
+    let before_missing = object_counts(&mut daemon.client, &daemon.runtime);
+    let taken = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
+        capacity: 0,
+        token: None,
+        tenant: missing.tenant,
+        cell: missing.id,
+        kind: CellKind::Fxfs as i32,
+        ..Default::default()
+    }));
+    assert_eq!(failure(taken), (Code::NotFound, Errno::ENOENT));
+    assert_eq!(
+        delta(object_counts(&mut daemon.client, &daemon.runtime), before_missing),
+        (1, 0, 0, 0, 0)
+    );
+}

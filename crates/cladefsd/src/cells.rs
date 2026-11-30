@@ -127,8 +127,7 @@ async fn hold_within(
     wait: std::time::Duration,
 ) -> Result<Hold, Errno> {
     let hold = daemon.table.hold_async(&cell_dir_key(path), wait).await?;
-    close_kept(daemon, hold.take_kept()).await;
-    Ok(hold)
+    close_kept_for_caller(daemon, hold).await
 }
 
 /// cladefs: holds the cell at `path` for `daemon`, as [`hold`] does, but for the cell kept open
@@ -152,13 +151,16 @@ async fn hold_to_fork_within(
 /// files on disk (TASK-698.4, board 11530).
 pub(super) async fn hold_cell_alone(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
     let hold = hold_alone(daemon, path).await?;
-    local_cell::unclaimed_on(daemon.host.local(), path).await.map_err(|err| match err.kind() {
-        std::io::ErrorKind::WouldBlock => Errno::EBUSY,
-        _ => {
-            log::warn!("cladefsd: waiting for {} to close: {err}", path.display());
-            Errno::EIO
-        }
-    })?;
+    cladefs_core::caller::until_gone(local_cell::unclaimed_on(daemon.host.local(), path))
+        .await
+        .ok_or(Errno::ECONNABORTED)?
+        .map_err(|err| match err.kind() {
+            std::io::ErrorKind::WouldBlock => Errno::EBUSY,
+            _ => {
+                log::warn!("cladefsd: waiting for {} to close: {err}", path.display());
+                Errno::EIO
+            }
+        })?;
     Ok(hold)
 }
 
@@ -270,7 +272,9 @@ async fn release_held(held: Arc<HeldCell>) {
 fn release_held_behind(daemon: &Daemon, held: Arc<HeldCell>) -> tokio::task::JoinHandle<()> {
     if let Some(HeldCell { open_cell, _then }) = Arc::into_inner(held) {
         let closing = Arc::into_inner(open_cell).inspect(|cell| cell.mark_closing());
+        let cleanup = daemon.cleanup_work.track();
         return daemon.spawn(async move {
+            let _cleanup = cleanup;
             if let Some(cell) = closing {
                 cell.close().await;
             }
@@ -289,13 +293,22 @@ impl Drop for Here {
 }
 
 impl Here {
-    /// Closes this handle's cell on `daemon`'s runtime and awaits completion before returning.
-    async fn close(mut self) {
+    /// Closes this handle's cell on `daemon`'s runtime and awaits completion, returning `EIO` if
+    /// the close task failed or panicked (board 14867, hotbed review 267 #1468).
+    async fn close_checked(mut self) -> Result<(), Errno> {
         if let Some(open_cell) = self.held.take()
             && let Err(err) = release_held_behind(&self.daemon, open_cell).await
         {
             log::error!("cladefsd: closing a cell: {err}");
+            return Err(Errno::EIO);
         }
+        Ok(())
+    }
+
+    /// Closes this handle's cell on `daemon`'s runtime and awaits completion before returning.
+    async fn close(self) {
+        // Callers with a `-> ()` signature (e.g. `CellTable::resize_cell`); failure logged above.
+        let _ = self.close_checked().await;
     }
 }
 
@@ -389,6 +402,82 @@ async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
     let _ = closed.await;
     if let Some(dir) = version_dir {
         discard_version(daemon, dir).await;
+    }
+}
+
+/// cladefs: closes any kept cell held by `hold` on behalf of a control RPC: awaits teardown while
+/// the caller is connected, or hands teardown (preserving `hold` and any version-directory
+/// cleanup until `closed` resolves) to a background daemon task and returns `ECONNABORTED` if the
+/// caller disconnected (board 14867, hotbed review 261).
+async fn close_kept_for_caller(daemon: &Arc<Daemon>, hold: Hold) -> Result<Hold, Errno> {
+    let Some(Kept { version_dir, held, mut closed, .. }) = hold.take_kept() else {
+        return Ok(hold);
+    };
+    drop(release_held_behind(daemon, held));
+    match cladefs_core::caller::until_gone(&mut closed).await {
+        Some(_) => {
+            if let Some(dir) = version_dir {
+                discard_version(daemon, dir).await;
+            }
+            Ok(hold)
+        }
+        None => {
+            let daemon_bg = Arc::clone(daemon);
+            let cleanup = daemon.cleanup_work.track();
+            drop(daemon.spawn(async move {
+                let _cleanup = cleanup;
+                // Its sender dropped: closed, as said. Keep `hold` alive until teardown and
+                // version-dir cleanup finish so no concurrent opener races with the closing cell.
+                let _ = closed.await;
+                if let Some(dir) = version_dir {
+                    discard_version(&daemon_bg, dir).await;
+                }
+                drop(hold);
+            }));
+            Err(Errno::ECONNABORTED)
+        }
+    }
+}
+
+/// Lets `open_cell` go: if this was the last reference, marks it closing synchronously and awaits
+/// graceful close (including uploading durable local commits) while the RPC caller is connected,
+/// or detaches the background close task if the caller disconnected (board 14867, hotbed review
+/// 261).
+async fn release_or_behind(daemon: &Daemon, open_cell: Arc<OpenCell>) -> Result<(), Errno> {
+    let Some(cell) = Arc::into_inner(open_cell) else { return Ok(()) };
+    cell.mark_closing();
+    let cleanup = daemon.cleanup_work.track();
+    let closing = daemon.spawn(async move {
+        let _cleanup = cleanup;
+        cell.close().await;
+    });
+    match cladefs_core::caller::until_gone(closing).await {
+        Some(Ok(())) => Ok(()),
+        Some(Err(err)) => {
+            log::error!("cladefsd: closing a cell: {err}");
+            Err(Errno::EIO)
+        }
+        // Detaching `closing` leaves graceful close to finish on the daemon runtime without
+        // holding `calls_work`.
+        None => Err(Errno::ECONNABORTED),
+    }
+}
+
+/// Finishes `here` after an operation: awaits close while the caller is connected, or hands
+/// graceful close (and its path `Hold`, preserving remote durability per `cladefsd.proto`) to
+/// `Here::drop`'s background task if the caller disconnected (board 14867, hotbed review 261).
+async fn finish_here<T>(here: Here, done: Result<T, Errno>) -> Result<T, Errno> {
+    if done.as_ref().is_err_and(|err| *err == Errno::ECONNABORTED) {
+        drop(here);
+        return done;
+    }
+    match cladefs_core::caller::until_gone(here.close_checked()).await {
+        Some(Ok(())) => done,
+        Some(Err(close_err)) => match done {
+            Ok(_) => Err(close_err),
+            Err(err) => Err(err),
+        },
+        None => Err(Errno::ECONNABORTED),
     }
 }
 
@@ -490,6 +579,10 @@ async fn let_go_when_idle(daemon: Weak<Daemon>, key: PathBuf, kept: Weak<HeldCel
             None => {
                 let Ok(hold) = hold_to_fork(&daemon, &key).await else { return };
                 if forked(&daemon, &key, &kept).is_some_and(|last| last.elapsed() >= LINGER) {
+                    // Register cleanup before removing the kept entry so `drain_daemon` cannot
+                    // return while `close_kept` is still discarding the version directory (board
+                    // 14867, hotbed review 266 #1453).
+                    let _cleanup = daemon.cleanup_work.track();
                     return close_kept(&daemon, hold.take_kept()).await;
                 }
             }
@@ -504,6 +597,7 @@ async fn let_go_failed(daemon: &Daemon, key: &Path, kept: Weak<HeldCell>) {
     }
     let Ok(hold) = hold_to_fork(daemon, key).await else { return };
     if forked(daemon, key, &kept).is_some() {
+        let _cleanup = daemon.cleanup_work.track();
         close_kept(daemon, hold.take_kept()).await;
     }
 }
@@ -527,12 +621,6 @@ where
 struct Forked {
     here: Here,
     live: bool,
-}
-
-impl Forked {
-    async fn close(self) {
-        self.here.close().await;
-    }
 }
 
 /// Returns once every commit of `open_cell` ordered so far is uploaded: its flush, then the wait
@@ -839,21 +927,26 @@ pub(super) async fn import(
         Ok(())
     })
     .await?;
-    // cladefs: awaited, its walk of a layer's entries async (board 5614).
+    // cladefs: awaited, its walk of a layer's entries async (board 5614). Once under way, an
+    // import runs to completion even if its caller gives up (board 5599).
     let imported = (image.as_path(), reference.as_deref());
-    cladefs_fs::import::make_base_keeping_on(
-        &daemon.host,
-        &path,
-        (capacity, tenant),
-        imported,
-        keeping(daemon)?,
-    )
+    let keeping = keeping(daemon)?;
+    cladefs_core::caller::finish_to_end(async {
+        cladefs_fs::import::make_base_keeping_on(
+            &daemon.host,
+            &path,
+            (capacity, tenant),
+            imported,
+            keeping,
+        )
+        .await
+        .map_err(|err| errno_of(format_args!("importing {}", image.display()), err))?;
+        let open_cell = open_here(daemon, &path).await?;
+        let cell = open_cell.cell();
+        open_cell.close().await;
+        Ok(cell)
+    })
     .await
-    .map_err(|err| errno_of(format_args!("importing {}", image.display()), err))?;
-    let open_cell = open_here(daemon, &path).await?;
-    let cell = open_cell.cell();
-    open_cell.close().await;
-    Ok(cell)
 }
 
 /// Makes a memory cell at `path` on `daemon`, which must not exist (`EEXIST`), holding the
@@ -881,7 +974,7 @@ pub(super) async fn import_memory(
     })
     .await?;
     let keeping = keeping(daemon)?;
-    cladefs_fs::import::import_memory_keeping_on(
+    cladefs_core::caller::finish_to_end(cladefs_fs::import::import_memory_keeping_on(
         &daemon.host,
         &path,
         &file,
@@ -889,7 +982,7 @@ pub(super) async fn import_memory(
         make_version,
         ephemeral,
         keeping,
-    )
+    ))
     .await
     .map_err(|err| errno_of(format_args!("importing memory {}", file.display()), err))
 }
@@ -1029,7 +1122,7 @@ async fn opened_version(
     })? {
         return Ok(dir);
     }
-    close_kept(daemon, held.take_kept()).await;
+    let held = close_kept_for_caller(daemon, held).await?;
     // Their paths alone: a reference to a cell kept across its sync would keep it from closing
     // (TASK-648).
     let writers: Vec<PathBuf> = (daemon.table.instances().into_iter())
@@ -1054,13 +1147,18 @@ async fn opened_version(
     // uploading its last commits, the version's among them: its close waited for, if the version
     // was made here, before the bucket is read for it (TASK-644).
     if let Some(of) = cladefs_core::host_cell::version_made_of_on(&daemon.host, cell, version) {
-        local_cell::closed_on(daemon.host.local(), &of).await.map_err(|err| {
-            log::warn!("cladefsd: waiting for {} to close: {err}", of.display());
-            Errno::EBUSY
-        })?;
+        cladefs_core::caller::until_gone(local_cell::closed_on(daemon.host.local(), &of))
+            .await
+            .ok_or(Errno::ECONNABORTED)?
+            .map_err(|err| {
+                log::warn!("cladefsd: waiting for {} to close: {err}", of.display());
+                Errno::EBUSY
+            })?;
     }
     let bucket = daemon_bucket_on(daemon)?;
-    let found = bucket_cell::head::get(&*bucket, cell).await;
+    let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
+        .await
+        .ok_or(Errno::ECONNABORTED)?;
     let object = found.map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
     let named = object.version(version).ok_or(Errno::ENOENT)?;
     if tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant)) && !named.shared {
@@ -1268,7 +1366,9 @@ where
     // The snapshotted cell itself: its commits uploaded first, the version's among them, as a
     // version is local as it is made and uploaded behind.
     if (**open_cell).borrow().cell() == cell {
-        uploaded(open_cell).await?;
+        cladefs_core::caller::until_gone(uploaded(open_cell))
+            .await
+            .ok_or(Errno::ECONNABORTED)??;
     }
     let (_, kept, _) = kept_version(daemon, (cell, version), capacity, None).await?;
     let holds = (**open_cell).borrow().holds_what(&kept.open_cell);
@@ -1309,7 +1409,7 @@ async fn fork_kept(
 
 /// cladefs: whether a fork that failed with `errno` may have failed by the cell it forks.
 fn cell_at_fault(errno: Errno) -> bool {
-    !matches!(errno, Errno::EEXIST | Errno::EACCES)
+    !matches!(errno, Errno::EEXIST | Errno::EACCES | Errno::ECONNABORTED)
 }
 
 /// cladefs: when a restore's kept cell was opened ([`kept_or_open`]).
@@ -1431,7 +1531,7 @@ async fn fork_held(
     let weak = Arc::downgrade(&held);
     let to = to.to_owned();
     let forked = async {
-        uploaded(&held).await?;
+        cladefs_core::caller::until_gone(uploaded(&held)).await.ok_or(Errno::ECONNABORTED)??;
         fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO));
         let forked = match live {
             true => held.open_cell.fork_quiescent(&to, tenant).await,
@@ -1444,8 +1544,11 @@ async fn fork_held(
         Ok(cell)
     }
     .await;
-    release_held(held).await;
-    forking.close().await;
+    // `forking.here` still holds a clone of `Arc<HeldCell>`, so dropping `held` never closes it;
+    // `finish_here` then awaits close while connected or hands last-reference graceful close to a
+    // tracked daemon task if the caller disconnected (board 14867, hotbed review 264 #1446).
+    drop(held);
+    let forked = finish_here(forking.here, forked).await;
     if forked.as_ref().is_err_and(|errno| cell_at_fault(*errno)) {
         let_go_failed(daemon, key, weak).await;
     }
@@ -1460,7 +1563,9 @@ async fn with_cell<T>(
 ) -> Result<T, Errno> {
     if let Some(open_cell) = open_by_connection(daemon, path) {
         let done = work(&open_cell).await;
-        release(open_cell).await;
+        if let Err(aborted) = release_or_behind(daemon, open_cell).await {
+            return Err(aborted);
+        }
         return done;
     }
     let held = hold(daemon, path).await?;
@@ -1468,15 +1573,13 @@ async fn with_cell<T>(
     // blocking thread: worked on as it is, under the hold, never opened a second time beside it,
     // as sync does (board 2730, board 2922).
     if let Some(open_cell) = held.instance() {
-        let done = work(&open_cell).await;
-        // Closed here, if this was its last reference, holding no thread.
-        release(open_cell).await;
-        return done;
+        let here = Here::of(daemon, open_cell, Some(held));
+        let done = work(&here.held().open_cell).await;
+        return finish_here(here, done).await;
     }
     let here = Here::open(daemon, path, held).await?;
     let done = work(&here.held().open_cell).await;
-    here.close().await;
-    done
+    finish_here(here, done).await
 }
 
 /// cladefs: makes a version of the cell at `path` on `daemon` ([`OpenCell::make_version`]).
@@ -1497,7 +1600,10 @@ pub(super) async fn versions(
     daemon: &Arc<Daemon>,
     path: PathBuf,
 ) -> Result<Vec<cladefs_core::VersionInfo>, Errno> {
-    with_cell(daemon, &path, async |open_cell| Ok(open_cell.versions().await)).await
+    with_cell(daemon, &path, async |open_cell| {
+        cladefs_core::caller::until_gone(open_cell.versions()).await.ok_or(Errno::ECONNABORTED)
+    })
+    .await
 }
 
 /// cladefs: drops the versions `ids` of the cell at `path` on `daemon`.
@@ -1533,23 +1639,47 @@ pub(super) async fn share_version(
 /// Waits until every commit of the cell at `path` on `daemon` is in the daemon's bucket.
 pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
     if let Some(open_cell) = open_by_connection(daemon, &path) {
-        let synced = uploaded(&open_cell).await;
-        release(open_cell).await;
+        let synced = cladefs_core::caller::until_gone(uploaded(&open_cell))
+            .await
+            .unwrap_or(Err(Errno::ECONNABORTED));
+        if let Err(err) = release_or_behind(daemon, open_cell).await {
+            return Err(err);
+        }
         return synced;
     }
-    let held = hold(daemon, &path).await?;
-    // A cell its connection let go of may live on a while, its last reference dropped on a
-    // blocking thread: synced as it is, under the hold, never opened a second time beside it,
-    // which this process's claim on its directory refuses (TASK-648).
-    if let Some(open_cell) = held.instance() {
-        let synced = uploaded(&open_cell).await;
-        release(open_cell).await;
-        return synced;
+    // `cladefsd.proto` lines 50–52 promises that an abandoned `SyncCell` continues uploading
+    // durable local commits to object storage. Move path-hold acquisition, held-instance sync, and
+    // closed-cell open+upload+close into one drain-tracked daemon task under `finish_to_end`, while
+    // the RPC awaits `until_gone(syncing)` so disconnecting at any stage (including while waiting
+    // on `hold`) frees `calls_work` without abandoning the WAL (board 14867, hotbed review 264
+    // #1444/#1447, review 266 #1451).
+    let daemon_bg = Arc::clone(daemon);
+    let cleanup = daemon.cleanup_work.track();
+    let syncing = daemon.spawn(cladefs_core::caller::finish_to_end(async move {
+        let _cleanup = cleanup;
+        let held = hold(&daemon_bg, &path).await?;
+        // A cell its connection let go of may live on a while, its last reference dropped on a
+        // blocking thread: synced as it is, under the hold, never opened a second time beside it,
+        // which this process's claim on its directory refuses (TASK-648).
+        if let Some(open_cell) = held.instance() {
+            let here = Here::of(&daemon_bg, open_cell, Some(held));
+            let synced = uploaded(here.held()).await;
+            let closed = here.close_checked().await;
+            return synced.and(closed);
+        }
+        let here = Here::open(&daemon_bg, &path, held).await?;
+        let synced = uploaded(here.held()).await;
+        let closed = here.close_checked().await;
+        synced.and(closed)
+    }));
+    match cladefs_core::caller::until_gone(syncing).await {
+        Some(Ok(synced)) => synced,
+        Some(Err(err)) => {
+            log::error!("cladefsd: syncing a cell: {err}");
+            Err(Errno::EIO)
+        }
+        None => Err(Errno::ECONNABORTED),
     }
-    let here = Here::open(daemon, &path, held).await?;
-    let synced = uploaded(here.held()).await;
-    here.close().await;
-    synced
 }
 
 /// Deletes the cell at `path` on `daemon`, or the fork whose handle it is, and its branch in its
@@ -1631,14 +1761,14 @@ pub(super) async fn resize(
             &key,
             new_capacity,
             |writer, cap| async move { writer.resize(cap).await },
-            |hold| {
+            |mut hold| {
                 let key = key.clone();
                 async move {
                     let open_cell = match daemon.table.instance(&key) {
                         Some(open_cell) => open_cell,
                         None => {
-                            if let Some(hold) = &hold {
-                                close_kept(daemon, hold.take_kept()).await;
+                            if let Some(held) = hold.take() {
+                                hold = Some(close_kept_for_caller(daemon, held).await?);
                             }
                             if !local_cell::upload::blocking(|| exists(&key))? {
                                 return Err(Errno::ENOENT);
@@ -1777,7 +1907,11 @@ pub(super) fn inspect<T>(
     let result = read(&cell);
     if let Some(cell) = Arc::into_inner(cell) {
         cell.mark_closing();
-        drop(daemon.spawn(cell.close()));
+        let cleanup = daemon.cleanup_work.track();
+        drop(daemon.spawn(async move {
+            let _cleanup = cleanup;
+            cell.close().await;
+        }));
     }
     result
 }

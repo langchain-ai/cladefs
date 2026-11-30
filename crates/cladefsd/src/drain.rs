@@ -84,6 +84,8 @@ pub struct Left {
     pub embedded: usize,
     /// The control API's calls in flight.
     pub calls: usize,
+    /// Detached cell teardown, version-directory discard, or closed-cell sync tasks still running.
+    pub cleanup: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
     /// Whether the FUSE mount of cells was left: not closed, as a file open in it holds it, or
@@ -93,12 +95,15 @@ pub struct Left {
 
 impl std::fmt::Display for Left {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { health, connections, embedded, calls, uploaders, mount } = self;
+        let Self { health, connections, embedded, calls, cleanup, uploaders, mount } = self;
         write!(
             f,
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
              calls and {uploaders} cells' uploaders left"
         )?;
+        if *cleanup > 0 {
+            write!(f, ", and {cleanup} detached cell cleanups")?;
+        }
         if *mount {
             write!(f, ", and the FUSE mount of cells")?;
         }
@@ -136,6 +141,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
                 log::error!("cladefsd: draining: {err:#}");
             }
             crate::cells::close_all_kept(daemon).await;
+            daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
             mount.is_ok() && uploaded
@@ -149,6 +155,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),
+            cleanup: daemon.cleanup_work.count(),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
             mount: crate::mount::left_on(daemon),
         }),
@@ -178,6 +185,13 @@ impl Work {
         self.0.send_modify(|count| *count += 1);
         let doing = Doing(Arc::clone(&self.0));
         (!draining(daemon)).then_some(doing)
+    }
+
+    /// Tracks background teardown/cleanup work that must still be awaited by drain even if
+    /// initiated after draining has begun (board 14867, hotbed review 264 #1447).
+    pub fn track(&self) -> Doing {
+        self.0.send_modify(|count| *count += 1);
+        Doing(Arc::clone(&self.0))
     }
 
     /// How much of it is under way.

@@ -776,3 +776,213 @@ fn a_bucket_at_an_address_is_reached_while_the_daemons_blocking_threads_are_held
 fn a_bucket_by_name_is_reached_while_the_daemons_blocking_threads_are_held() {
     bucket_reached_while_the_daemons_blocking_threads_are_held(Bucket::host_by_name);
 }
+
+/// Board 14867: when object storage stalls and `TakeCell` (`CreateCell(cell != 0, capacity = 0)`)
+/// clients time out and disconnect, the detached server-side control calls cancel at their
+/// pre-mutation waits (`caller::until_gone`) instead of piling up in `calls_work` and wedging
+/// `drain_daemon`.
+#[test]
+fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let control_sock = dir.path().join("control.sock");
+    let grants_dir = dir.path().join("grants");
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[disk_root]).unwrap();
+    let listener = UnixListener::bind(&control_sock).unwrap();
+    let daemon_serve = Arc::clone(daemon);
+    let grants_serve = grants_dir.clone();
+    std::thread::spawn(move || {
+        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut client = runtime.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(c) = crate::control::connect(&control_sock).await {
+                return c;
+            }
+            assert!(Instant::now() < deadline, "control socket never ready");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    // Create a cell, drop it locally, then stall the S3 proxy so TakeCell waits on object storage.
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Fxfs as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    runtime
+        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .unwrap();
+
+    bucket.proxy.set_mode(Mode::Stall);
+
+    // Fire several TakeCell(capacity = 0) calls, waiting on every round until the server has
+    // entered the handler (`calls_work == 1`) AND the stalled head GET has reached the S3 proxy
+    // before aborting the client stream. Verify each call cancels promptly and releases both
+    // `calls_work` and its `DiskPool` reservation before the next round.
+    for round in 0..5 {
+        let before_requests = bucket.proxy.counts().requests;
+        let mut rpc_client = client.clone();
+        let req = CreateCellRequest {
+            capacity: 0,
+            tenant: created.tenant,
+            cell: created.cell,
+            kind: CellKind::Fxfs as i32,
+            ..Default::default()
+        };
+        let call = runtime.spawn(async move { rpc_client.create_cell(req).await });
+        let dispatched = Instant::now() + Duration::from_secs(5);
+        while (daemon.calls_work.count() != 1 || bucket.proxy.counts().requests <= before_requests)
+            && Instant::now() < dispatched
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            daemon.calls_work.count(),
+            1,
+            "round {round}: TakeCell must be active on the server before client disconnect"
+        );
+        assert!(
+            bucket.proxy.counts().requests > before_requests,
+            "round {round}: TakeCell must reach the stalled head GET before client disconnect"
+        );
+        call.abort();
+        // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
+        let _ = runtime.block_on(call);
+        let cleared = Instant::now() + Duration::from_secs(5);
+        while daemon.calls_work.count() > 0 && Instant::now() < cleared {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(
+            daemon.calls_work.count(),
+            0,
+            "round {round}: abandoned TakeCell must cancel and release calls_work"
+        );
+    }
+
+    // Daemon drain must succeed cleanly even while the bucket is still stalled.
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
+    assert_eq!(drained, Ok(()), "drain must not wedge on abandoned TakeCell calls");
+    bucket.proxy.set_mode(Mode::Serve);
+}
+
+/// Board 14867 (hotbed review 266 #1451, review 264 #1447): when a closed-cell `SyncCell` client
+/// disconnects while waiting on a path hold, `calls_work` drops to 0 immediately while the
+/// drain-tracked background sync (`cleanup_work`) stays alive, acquires the hold once released,
+/// opens and syncs the cell, and lets `drain_daemon` complete cleanly.
+#[test]
+fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
+    use crate::control::proto::{CellKind, CreateCellRequest, SyncCellRequest};
+    let _bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let control_sock = dir.path().join("control.sock");
+    let grants_dir = dir.path().join("grants");
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[disk_root]).unwrap();
+    let listener = UnixListener::bind(&control_sock).unwrap();
+    let daemon_serve = Arc::clone(daemon);
+    let grants_serve = grants_dir.clone();
+    std::thread::spawn(move || {
+        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut client = runtime.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(c) = crate::control::connect(&control_sock).await {
+                return c;
+            }
+            assert!(Instant::now() < deadline, "control socket never ready");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Fxfs as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    let cell_id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    let cell_dir = daemon.cell_path(cell_id).expect("created cell must be registered in DiskPool");
+    let objects = crate::cells::daemon_bucket().unwrap();
+    let epoch_before = daemon
+        .block_on(bucket_cell::head::get(&*objects, cell_id))
+        .unwrap()
+        .expect("head exists")
+        .epoch;
+
+    // Hold the cell's path in `daemon.table` (simulating e.g. a concurrent `PlaceCell`).
+    let path_hold = daemon
+        .block_on(
+            daemon.table.hold_async(&crate::cells::cell_dir_key(&cell_dir), Duration::from_secs(5)),
+        )
+        .unwrap();
+
+    // Issue `SyncCell` and wait until both `calls_work` and `cleanup_work` are active.
+    let mut rpc_client = client.clone();
+    let call = runtime.spawn(async move {
+        rpc_client.sync_cell(SyncCellRequest { tenant: created.tenant, cell: created.cell }).await
+    });
+    let active = Instant::now() + Duration::from_secs(5);
+    while (daemon.calls_work.count() != 1 || daemon.cleanup_work.count() != 1)
+        && Instant::now() < active
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon.calls_work.count(), 1, "SyncCell RPC must be active");
+    assert_eq!(daemon.cleanup_work.count(), 1, "SyncCell must register cleanup_work before hold");
+
+    // Disconnect the client while the sync is still blocked on `path_hold`.
+    call.abort();
+    // Aborted JoinHandle returns `Err(JoinError::is_cancelled)`; ignore the expected abort.
+    let _ = runtime.block_on(call);
+    let rpc_freed = Instant::now() + Duration::from_secs(5);
+    while daemon.calls_work.count() > 0 && Instant::now() < rpc_freed {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon.calls_work.count(), 0, "abandoned SyncCell must free calls_work immediately");
+    assert_eq!(
+        daemon.cleanup_work.count(),
+        1,
+        "detached closed-cell SyncCell must keep running in cleanup_work while path is held"
+    );
+
+    // Release the path hold: the detached sync must acquire it, open/sync/close the cell
+    // (advancing the head epoch in the bucket), and drop `cleanup_work` to 0.
+    drop(path_hold);
+    let finished = Instant::now() + Duration::from_secs(5);
+    while daemon.cleanup_work.count() > 0 && Instant::now() < finished {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(daemon.cleanup_work.count(), 0, "detached SyncCell must complete once hold drops");
+    let epoch_after = daemon
+        .block_on(bucket_cell::head::get(&*objects, cell_id))
+        .unwrap()
+        .expect("head exists")
+        .epoch;
+    assert!(
+        epoch_after > epoch_before,
+        "detached closed-cell SyncCell must have opened and synced the cell ({epoch_before} -> {epoch_after})"
+    );
+
+    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
+    assert_eq!(drained, Ok(()), "drain must succeed after detached SyncCell finishes");
+}

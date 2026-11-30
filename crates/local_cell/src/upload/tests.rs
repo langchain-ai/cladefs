@@ -2040,3 +2040,303 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
     assert!(checked_segments > 0, "expected at least one uploaded segment in member bucket");
     assert!(checked_own > 0, "expected at least one uploaded own-extent in member bucket");
 }
+
+/// Board 14867: cancelling `open_with_head_cancellable` before the cell opens returns
+/// `Failure::Cancelled`, decrements `host.uploaders` back to 0, and releases the `HostDir` claim
+/// so an immediate subsequent open of the same directory succeeds.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_with_head_cancellable_releases_claim_and_uploader_count() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_host = crate::Host::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let dir = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///cancel-open"), None).unwrap();
+        dir
+    });
+
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let memory = object_store::memory::InMemory::new();
+    let bucket = Arc::new(ObjectBucket::new(Arc::new(memory), "").unrouted());
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
+    let options = Options { token: 5, relocate: false, ..Options::default() };
+
+    let cancelled = open_with_head_cancellable(
+        recovering,
+        crate::Options::default(),
+        bucket.clone(),
+        (1, options.clone()),
+        &host,
+        None,
+        Some(futures::future::ready(()).boxed()),
+    )
+    .await;
+    assert_eq!(cancelled.err(), Some(Failure::Cancelled));
+    assert_eq!(*local_host.uploaders().borrow(), 0, "cancelled open must release uploader count");
+
+    // The HostDir claim must already be released so opening the same directory succeeds right away.
+    let recovering = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::recover_unmade(dir).unwrap()
+    });
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket, (2, options), &host).await.unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    assert_eq!(*local_host.uploaders().borrow(), 0);
+}
+
+/// Board 14867 (hotbed review 261): if the bucket runtime shuts down before the spawned uploader
+/// task runs to completion, `open_with_head_cancellable` does not strand on `stopped.stopped()`,
+/// decrements `host.uploaders`, and releases the `HostDir` claim.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_with_head_cancellable_runtime_shutdown_does_not_strand_opener() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_host = crate::Host::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let dir = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///shutdown-open"), None).unwrap();
+        dir
+    });
+
+    let dead_rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let dead_host = Runtime {
+        handle: dead_rt.handle().clone(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    tokio::task::spawn_blocking(move || dead_rt.shutdown_timeout(Duration::from_millis(10)))
+        .await
+        .unwrap();
+
+    let memory = object_store::memory::InMemory::new();
+    let bucket = Arc::new(ObjectBucket::new(Arc::new(memory), "").unrouted());
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
+    let options = Options { token: 5, relocate: false, ..Options::default() };
+
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        open_with_head_cancellable(
+            recovering,
+            crate::Options::default(),
+            bucket.clone(),
+            (1, options.clone()),
+            &dead_host,
+            None,
+            None,
+        ),
+    )
+    .await
+    .expect("open_with_head_cancellable must not strand when uploader runtime is shut down");
+    assert!(res.is_err(), "opening on a shut-down runtime must fail");
+    assert_eq!(
+        *local_host.uploaders().borrow(),
+        0,
+        "failed open on shut-down runtime must release uploader count"
+    );
+
+    // The HostDir claim must already be released so opening on a live runtime succeeds at once.
+    let live_host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let recovering = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::recover_unmade(dir).unwrap()
+    });
+    let (cell, uploader) =
+        open(recovering, crate::Options::default(), bucket, (2, options), &live_host)
+            .await
+            .unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+    assert_eq!(*local_host.uploaders().borrow(), 0);
+}
+
+/// Board 14867 (hotbed review 264 #1450): if the bucket runtime shuts down *after* the uploader
+/// has started while `uploader.uploaded(epoch)` is pending, abnormal task destruction publishes a
+/// terminal failure to progress waiters (`Shared.changed`) so waiters wake up instead of hanging.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_with_head_cancellable_runtime_shutdown_after_start_wakes_upload_waiters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let local_host = crate::Host::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let dir = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///shutdown-mid-upload"), None).unwrap();
+        dir
+    });
+
+    let upload_rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let upload_host = Runtime {
+        handle: upload_rt.handle().clone(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let gated = Arc::new(GatedSegments::new());
+    let bucket = Arc::new(ObjectBucket::new(gated.clone(), "").unrouted());
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
+    let options = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        relocate: true,
+        ..Options::default()
+    };
+
+    let (cell, uploader) = open_with_head_cancellable(
+        recovering,
+        crate::Options::default(),
+        bucket,
+        (1, options),
+        &upload_host,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    blocking(|| cell.made().unwrap());
+
+    let _gate = gated.gate();
+    let extent = ExtentId::new(CELL.id, 1);
+    cell.write(extent, 0, &[0xABu8; BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    let epoch = cell.last_commit().unwrap();
+
+    // Start `uploaded(epoch)` and wait until the segment PUT is actively parked at `gated`.
+    let mut waiting = Box::pin(uploader.uploaded(epoch));
+    let mut parked = Box::pin(gated.held());
+    let reached_gate = futures::future::select(&mut waiting, &mut parked).await;
+    assert!(
+        matches!(reached_gate, futures::future::Either::Right(_)),
+        "segment PUT must park at gate while uploaded(epoch) is pending"
+    );
+
+    // Shut down the bucket runtime while the uploader task is live and `waiting` is pending.
+    std::thread::spawn(move || upload_rt.shutdown_timeout(Duration::from_millis(10)))
+        .join()
+        .unwrap();
+
+    let waited = tokio::time::timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("uploaded(epoch) must wake up on abnormal uploader shutdown, not hang");
+    assert!(waited.is_err(), "abnormally destroyed uploader must fail pending progress waiters");
+    tokio::time::timeout(Duration::from_secs(5), uploader.close())
+        .await
+        .expect("uploader.close() must return promptly after abnormal shutdown");
+    cell.close().await.unwrap();
+    assert_eq!(*local_host.uploaders().borrow(), 0);
+}
+
+/// Board 14867 (hotbed review 266 #1456, review 267 #1470): if the bucket runtime shuts down
+/// while a real production relocation worker is executing, `host.uploaders` stays non-zero and
+/// `uploader.close()` waits until that relocation worker releases its `ChildGuard` and `LocalCell`.
+#[tokio::test(flavor = "multi_thread")]
+async fn open_with_head_cancellable_runtime_shutdown_waits_for_real_relocation_worker() {
+    let _scenario = fail::FailScenario::setup();
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let entered_tx = std::sync::Mutex::new(Some(entered_tx));
+    let release_rx = std::sync::Mutex::new(Some(release_rx));
+    fail::cfg_callback("upload::relocating", move || {
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+            // Receiver may have timed out if the test aborted early.
+            let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+            // Sender drops if the test unwinds; unblock the relocation worker either way.
+            let _ = rx.recv();
+        }
+    })
+    .unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let local_host = crate::Host::new();
+    let description = Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: CELL };
+    let dir = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///shutdown-relocate"), None).unwrap();
+        dir
+    });
+
+    let upload_rt =
+        tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let upload_host = Runtime {
+        handle: upload_rt.handle().clone(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let memory = object_store::memory::InMemory::new();
+    let bucket = Arc::new(ObjectBucket::new(Arc::new(memory), "").unrouted());
+    lifecycle::create(&*bucket, CELL, 1).await.unwrap();
+    let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
+    let options = Options {
+        token: 5,
+        interval: Duration::from_millis(20),
+        checkpoint_every: 1,
+        ack_coalesce: Duration::ZERO,
+        relocate: true,
+        ..Options::default()
+    };
+
+    let (cell, uploader) = open_with_head_cancellable(
+        recovering,
+        crate::Options::default(),
+        bucket,
+        (1, options),
+        &upload_host,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    blocking(|| cell.made().unwrap());
+
+    // Commit a segment so the first checkpoint triggers a real relocation worker.
+    for seq in 1..=4u64 {
+        cell.write(ExtentId::new(CELL.id, seq), 0, &[seq as u8; BLOCK]).await.unwrap();
+    }
+    cell.commit(None).await.unwrap();
+    uploader.uploaded(cell.last_commit().unwrap()).await.unwrap();
+
+    // Wait until the real production relocation worker enters `upload::relocating`.
+    tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(10)))
+        .await
+        .unwrap()
+        .expect("real relocation worker must enter upload::relocating");
+
+    // Shut down the bucket runtime while the real relocation worker is still blocked inside it.
+    std::thread::spawn(move || upload_rt.shutdown_timeout(Duration::from_millis(50)))
+        .join()
+        .unwrap();
+
+    // Without the test holding any token of its own, `host.uploaders` must stay 1 and
+    // `uploader.close()` must wait until the real relocation worker drops its `ChildGuard`.
+    assert_eq!(
+        *local_host.uploaders().borrow(),
+        1,
+        "uploader count must stay 1 while the real relocation worker is still alive"
+    );
+    let mut closing = Box::pin(uploader.close());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut closing).await.is_err(),
+        "uploader.close() must not return while the real relocation worker holds the cell"
+    );
+
+    // Release the relocation worker and verify teardown finishes cleanly.
+    release_tx.send(()).unwrap();
+    fail::remove("upload::relocating");
+    tokio::time::timeout(Duration::from_secs(5), closing)
+        .await
+        .expect("uploader.close() must complete once the real relocation worker finishes");
+    cell.close().await.unwrap();
+    assert_eq!(*local_host.uploaders().borrow(), 0);
+}

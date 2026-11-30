@@ -305,6 +305,9 @@ pub enum Failure {
     /// The version a cell is of was deleted: it forks no more, and its forks live on.
     #[error("the version was dropped")]
     VersionDropped,
+    /// The caller gave up before the cell finished opening (board 14867).
+    #[error("the caller gave up")]
+    Cancelled,
     /// This host's own: its files, a runtime, the uploader gone, as the error says.
     #[error("{0:#}")]
     Local(Arc<anyhow::Error>),
@@ -331,10 +334,11 @@ impl PartialEq for Failure {
         match (self, other) {
             (Self::Bucket(error), Self::Bucket(other)) => error == other,
             (Self::VersionDropped, Self::VersionDropped) => true,
+            (Self::Cancelled, Self::Cancelled) => true,
             (Self::Local(error), Self::Local(other)) => {
                 format!("{error:#}") == format!("{other:#}")
             }
-            (Self::Bucket(_) | Self::VersionDropped | Self::Local(_), _) => false,
+            (Self::Bucket(_) | Self::VersionDropped | Self::Cancelled | Self::Local(_), _) => false,
         }
     }
 }
@@ -476,6 +480,57 @@ pub async fn open<D: Dir>(
     open_with_head(recovering, cell_options, bucket, (holder, options), runtime, None).await
 }
 
+/// Optional caller-cancellation signal threaded into pre-open network steps so an abandoned
+/// control call stops retrying unreachable object storage without leaking the uploader task or
+/// local directory claim (board 14867).
+struct Cancel(Option<BoxFuture<'static, ()>>);
+
+impl Cancel {
+    #[cfg(test)]
+    fn none() -> Self {
+        Self(None)
+    }
+
+    fn new(cancel: Option<BoxFuture<'static, ()>>) -> Self {
+        Self(cancel)
+    }
+
+    fn check(&mut self) -> Result<(), Failure> {
+        let Some(cancel) = self.0.as_mut() else {
+            return Ok(());
+        };
+        if cancel.as_mut().now_or_never().is_some() {
+            self.0 = None;
+            return Err(Failure::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn take(&mut self) -> Option<BoxFuture<'static, ()>> {
+        self.0.take()
+    }
+
+    async fn run<T, E>(
+        &mut self,
+        future: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, Failure>
+    where
+        E: Into<Failure>,
+    {
+        let Some(cancel) = self.0.as_mut() else {
+            return future.await.map_err(Into::into);
+        };
+        let future = std::pin::pin!(future);
+        match futures::future::select(future, cancel).await {
+            futures::future::Either::Left((result, _)) => result.map_err(Into::into),
+            futures::future::Either::Right(((), _)) => {
+                self.0 = None;
+                Err(Failure::Cancelled)
+            }
+        }
+    }
+}
+
 /// Like [`open`], reusing an already-fetched [`head::Read`] from the caller (e.g. a pre-open
 /// existence check) so taking a cell costs one head GET instead of two (board 6017).
 pub async fn open_with_head<D: Dir>(
@@ -485,6 +540,30 @@ pub async fn open_with_head<D: Dir>(
     (holder, options): (u64, Options),
     runtime: &Runtime,
     initial_head: Option<head::Read>,
+) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
+    open_with_head_cancellable(
+        recovering,
+        cell_options,
+        bucket,
+        (holder, options),
+        runtime,
+        initial_head,
+        None,
+    )
+    .await
+}
+
+/// Like [`open_with_head`], stopping pre-open object-storage waits with [`Failure::Cancelled`] if
+/// `cancel` resolves before the cell opens, and awaiting full uploader teardown (releasing the
+/// directory claim and uploader count) before returning (board 14867).
+pub async fn open_with_head_cancellable<D: Dir>(
+    recovering: Recovering<D>,
+    cell_options: crate::Options,
+    bucket: Arc<RoutedBucket>,
+    (holder, options): (u64, Options),
+    runtime: &Runtime,
+    initial_head: Option<head::Read>,
+    cancel: Option<BoxFuture<'static, ()>>,
 ) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
     let sleep: Clock = Arc::new(|interval| tokio::time::sleep(interval).boxed());
     let handle = runtime.handle.clone();
@@ -507,20 +586,23 @@ pub async fn open_with_head<D: Dir>(
     let stop = stopped.clone();
     let (uploader, uploads) = (shared.clone(), bucket.clone());
     let cell = recovering.cell();
-    if let Some(host) = &host {
-        host.uploaders.send_modify(|running| *running += 1);
-    }
-    // A task, not a thread of its own (TASK-34).
-    runtime.handle.spawn(async move {
+    let running = Arc::new(RunningUploader::new(host, stop));
+    assert!(shared.stop_token.set(Arc::downgrade(&running)).is_ok(), "an uploader starts once");
+    let task = async move {
         let ran = std::panic::AssertUnwindSafe(async {
+            let mut cancel = Cancel::new(cancel);
             // Its conditional writes checked before any is relied on (doc-7, The head).
-            match uploads.probed(holder).await {
+            match cancel.run(async { uploads.probed(holder).await.map_err(Failure::msg) }).await {
                 Ok(()) => {
                     let (options, head) = (cell_options, initial_head);
-                    uploader.run(recovering, options, uploads, holder, started, head).await
+                    uploader
+                        .run_cancellable(
+                            recovering, options, uploads, holder, started, head, cancel,
+                        )
+                        .await
                 }
                 // Its opener gone or not, it says why it stopped to whoever listens.
-                Err(err) => drop(started.send(Err(Failure::msg(err)))),
+                Err(err) => drop(started.send(Err(err))),
             }
         })
         .catch_unwind()
@@ -536,11 +618,13 @@ pub async fn open_with_head<D: Dir>(
         // at once (`Dir::claim` refusing a second opening), as cladefsd does a cell an image it
         // imported made (TASK-165.6).
         drop(uploader);
-        if let Some(host) = &host {
-            host.uploaders.send_modify(|running| *running -= 1);
-        }
-        stop.say();
-        fail::fail_point!("upload::stopped");
+    };
+    // A task, not a thread of its own (TASK-34).
+    runtime.handle.spawn(Guarded {
+        future: Some(task.boxed()),
+        shared: Arc::downgrade(&shared),
+        completed: false,
+        _running: running,
     });
     let opened = match start.await {
         Ok(Ok(open_cell)) => open_cell,
@@ -548,7 +632,12 @@ pub async fn open_with_head<D: Dir>(
             stopped.stopped().await;
             return Err(err);
         }
-        Err(_) => return Err(Failure::msg("the uploader stopped")),
+        // Its sender dropped without sending (uploader task panicked or aborted): await full
+        // teardown so the directory claim and uploader count are released before returning.
+        Err(_) => {
+            stopped.stopped().await;
+            return Err(Failure::msg("the uploader stopped"));
+        }
     };
     let dir = opened.hold_dir()?;
     mirror_for(&bucket, cell, &runtime.handle);
@@ -645,6 +734,20 @@ pub async fn open_ephemeral<D: Dir>(
     runtime: &Runtime,
     (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
 ) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
+    open_ephemeral_cancellable(recovering, cell_options, bucket, runtime, (cache, held), None).await
+}
+
+/// Like [`open_ephemeral`], stopping pre-open KMS/bucket waits with [`Failure::Cancelled`] if
+/// `cancel` resolves before opening the local cell (board 14867).
+pub async fn open_ephemeral_cancellable<D: Dir>(
+    recovering: Recovering<D>,
+    cell_options: crate::Options,
+    bucket: Arc<RoutedBucket>,
+    runtime: &Runtime,
+    (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
+    cancel: Option<BoxFuture<'static, ()>>,
+) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
+    let mut cancel = Cancel::new(cancel);
     let checkpoint = blocking(|| recovering.local_checkpoint())?;
     let (parent, cell) = (checkpoint.parent(), recovering.cell());
     let EphemeralKeys { owner, kek, deks, inherited } =
@@ -668,17 +771,18 @@ pub async fn open_ephemeral<D: Dir>(
     // destroyed unwraps through the KMS instead of reusing a cached `(0, 0)` taking (board 5410,
     // board 2704).
     let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
-    let ring = keys::ring(&*bucket, &cell_keys, cell, &head, true).await?;
+    let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &head, true)).await?;
     let (parent_state, forked) = match (parent, origin) {
         (Some(parent), Some(origin)) => {
             let recovering_parent =
                 bucket_cell::recovery::recover_version(&*bucket, parent.cell, parent.at, &ring);
-            let recovered = recovering_parent.await?;
+            let recovered = cancel.run(recovering_parent).await?;
             let state = recovered.layer.unwrap_or_else(|| Arc::new(recovered.state));
             (Some(state), Some(Forked { origin, ring: ring.clone() }))
         }
         _ => (None, None),
     };
+    cancel.check()?;
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
     let open_cell = blocking(|| recovering.open_ephemeral(cell_options, opening))?;
@@ -852,6 +956,90 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = RoutedBucket> {
     fast_wal_sink: std::sync::OnceLock<Arc<crate::fast_wal::FastWalSink>>,
     /// cladefs: completion signal for the background Fast WAL writer task, awaited in `wind_up`.
     fast_wal_done: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
+    /// Shared teardown token held by the main uploader task and any independent child tasks
+    /// (relocation worker, Fast WAL writer) so `host.uploaders` and `Stopped` only fire once every
+    /// task holding the cell has dropped (board 14867, hotbed review 266 #1456).
+    stop_token: std::sync::OnceLock<std::sync::Weak<RunningUploader>>,
+}
+
+/// Refcounted teardown guard for an uploader and its child tasks: decrements `host.uploaders` and
+/// signals `Stopped` only when the last `Arc<RunningUploader>` drops, after the main task and all
+/// relocation / fast-WAL child tasks have released `LocalCell` (board 14867, review 266 #1456).
+struct RunningUploader {
+    host: Option<Arc<crate::Host>>,
+    stop: Arc<Stopped>,
+}
+
+impl RunningUploader {
+    fn new(host: Option<Arc<crate::Host>>, stop: Arc<Stopped>) -> Self {
+        if let Some(host) = &host {
+            host.uploaders.send_modify(|running| *running += 1);
+        }
+        Self { host, stop }
+    }
+}
+
+impl Drop for RunningUploader {
+    fn drop(&mut self) {
+        if let Some(host) = &self.host {
+            host.uploaders.send_modify(|running| *running -= 1);
+        }
+        self.stop.say();
+        fail::fail_point!("upload::stopped");
+    }
+}
+
+/// Wraps the main uploader task so `future` drops before abnormal-exit notification (`aborted`) and
+/// before `_running` drops its `Arc<RunningUploader>` (board 14867, reviews 261/264/266).
+struct Guarded<D: Dir> {
+    future: Option<BoxFuture<'static, ()>>,
+    shared: std::sync::Weak<Shared<D, RoutedBucket>>,
+    completed: bool,
+    _running: Arc<RunningUploader>,
+}
+
+impl<D: Dir> std::future::Future for Guarded<D> {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        let ready = self.future.as_mut().expect("polled after drop").as_mut().poll(cx);
+        if ready.is_ready() {
+            self.completed = true;
+        }
+        ready
+    }
+}
+
+impl<D: Dir> Drop for Guarded<D> {
+    fn drop(&mut self) {
+        // Drop the task future (owning `recovering`, `started`, `uploader`) first, then publish
+        // terminal failure & abort child tasks if destroyed abnormally before normal exit.
+        drop(self.future.take());
+        if !self.completed
+            && let Some(shared) = self.shared.upgrade()
+        {
+            shared.aborted();
+        }
+    }
+}
+
+/// Wraps an independent child task (relocation round or Fast WAL writer) so its future (holding
+/// `Arc<LocalCell>`) always drops before its `Arc<RunningUploader>` token (review 266 #1456).
+struct ChildGuard {
+    future: BoxFuture<'static, ()>,
+    _running: Option<Arc<RunningUploader>>,
+}
+
+impl std::future::Future for ChildGuard {
+    type Output = ();
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        self.future.as_mut().poll(cx)
+    }
 }
 
 /// The holders an uploader's takings of its cell's head after the first take, and the owners of
@@ -1574,6 +1762,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             relocation: Mutex::default(),
             fast_wal_sink: std::sync::OnceLock::new(),
             fast_wal_done: Mutex::default(),
+            stop_token: std::sync::OnceLock::new(),
         })
     }
 
@@ -1768,6 +1957,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// Runs the uploader of the cell `recovering` recovered, opening it first: returns once it
     /// stopped, its keeper too, if it has one, so that nothing of it holds the cell open
     /// (TASK-701).
+    #[cfg(test)]
     pub(crate) async fn run(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -1777,7 +1967,29 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
         initial_head: Option<head::Read>,
     ) {
-        self.upload(recovering, options, bucket, holder, started, initial_head).await;
+        self.run_cancellable(
+            recovering,
+            options,
+            bucket,
+            holder,
+            started,
+            initial_head,
+            Cancel::none(),
+        )
+        .await;
+    }
+
+    async fn run_cancellable(
+        self: &Arc<Self>,
+        recovering: Recovering<D>,
+        options: crate::Options,
+        bucket: Arc<B>,
+        holder: u64,
+        started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
+        initial_head: Option<head::Read>,
+        cancel: Cancel,
+    ) {
+        self.upload(recovering, options, bucket, holder, started, initial_head, cancel).await;
         self.wind_up().await;
     }
 
@@ -1827,6 +2039,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.wake.notify_one();
     }
 
+    /// Publishes a terminal failure to progress waiters and aborts any child tasks if the uploader
+    /// task is destroyed abnormally (runtime shutdown or abort) before reaching normal exit (board
+    /// 14867, hotbed review 264 #1450, review 266 #1456).
+    fn aborted(&self) {
+        if let Some(sink) = self.fast_wal_sink.get() {
+            sink.stop();
+        }
+        if let Some((abort, _)) =
+            &*self.relocation.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            abort.abort();
+        }
+        let failure = Failure::msg("the uploader stopped");
+        let mut progress = self.progress_or(|| failure.clone());
+        progress.failed.get_or_insert(failure);
+        drop(progress);
+        self.changed.notify(usize::MAX);
+        self.wake.notify_one();
+    }
+
     /// Runs the uploader, as [`Shared::run`] does, but for waiting for its keeper.
     async fn upload(
         self: &Arc<Self>,
@@ -1836,26 +2068,28 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         holder: u64,
         started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
         initial_head: Option<head::Read>,
+        cancel: Cancel,
     ) {
         let interval = self.options.interval;
         self.holders.lock().unwrap().0 = holder;
-        let writer = match self.start(recovering, options, &bucket, holder, initial_head).await {
-            Ok(writer) => {
-                // cladefs: urged by its disk as it comes under pressure (doc-22, TASK-539.9).
-                if let Some(disk) = crate::dir::Dir::disk(self.cell().dir()) {
-                    let urged: std::sync::Weak<dyn bucket_cell::host_disk::Urge> =
-                        Arc::downgrade(self) as _;
-                    disk.on_pressure(urged);
+        let writer =
+            match self.start(recovering, options, &bucket, holder, initial_head, cancel).await {
+                Ok(writer) => {
+                    // cladefs: urged by its disk as it comes under pressure (doc-22, TASK-539.9).
+                    if let Some(disk) = crate::dir::Dir::disk(self.cell().dir()) {
+                        let urged: std::sync::Weak<dyn bucket_cell::host_disk::Urge> =
+                            Arc::downgrade(self) as _;
+                        disk.on_pressure(urged);
+                    }
+                    // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
+                    // cell: it stops, as it would were it dropped (TASK-685.3).
+                    if started.send(Ok(self.cell().clone())).is_err() {
+                        return;
+                    }
+                    writer
                 }
-                // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
-                // cell: it stops, as it would were it dropped (TASK-685.3).
-                if started.send(Ok(self.cell().clone())).is_err() {
-                    return;
-                }
-                writer
-            }
-            Err(err) => return drop(started.send(Err(err))),
-        };
+                Err(err) => return drop(started.send(Err(err))),
+            };
         // A version's cell has nothing to upload.
         let Some(writer) = writer else {
             while !self.progress().stop {
@@ -2285,14 +2519,19 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             relocations::round(&cell, &writer, (&bucket, budgets), &pins, allowance).await
         };
         let ending = futures::future::Abortable::new(ending, registration);
+        let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
         (self.spawn)(
-            async move {
-                let stopped = |_| Err(anyhow::anyhow!("the uploader stopped"));
-                // Aborted is the uploader stopping, sent as the round's failure; the send fails
-                // only once no one waits for the round.
-                drop(ended.send(ending.await.unwrap_or_else(stopped)));
-                // Said once the round, and the cell it held, went.
-                drop(done);
+            ChildGuard {
+                future: async move {
+                    let stopped = |_| Err(anyhow::anyhow!("the uploader stopped"));
+                    // Aborted is the uploader stopping, sent as the round's failure; the send fails
+                    // only once no one waits for the round.
+                    drop(ended.send(ending.await.unwrap_or_else(stopped)));
+                    // Said once the round, and the cell it held, went.
+                    drop(done);
+                }
+                .boxed(),
+                _running: child_token,
             }
             .boxed(),
         );
@@ -2336,12 +2575,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         bucket: &Arc<B>,
         holder: u64,
         initial_head: Option<head::Read>,
+        mut cancel: Cancel,
     ) -> Result<Option<Arc<Writer<B>>>, Failure> {
         let cell = recovering.cell();
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
         let placement = recovering.token().unwrap_or(self.options.token);
         let kms = &self.keys.kms;
-        let read = first_read(&**bucket, cell, initial_head).await?;
+        let read = cancel.run(first_read(&**bucket, cell, initial_head)).await?;
         // A cell with no head is none: its maker makes it before its cell first opens.
         let Some(found) = read.head()? else {
             return Err(match recovering.version() {
@@ -2351,7 +2591,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         if let Some(id) = recovering.version() {
             let (Recovered { state, layer, .. }, keys) =
-                self.version(bucket, cell, found, id).await?;
+                cancel.run(self.version(bucket, cell, found, id)).await?;
+            cancel.check()?;
             let opening =
                 Opening { state, layer, taken: None, cache, keys: keys.clone(), held: parts };
             let open_cell = blocking(|| recovering.open(options, opening))?;
@@ -2361,10 +2602,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             progress.uploaded_through(u64::MAX);
             return Ok(None);
         }
-        // cladefs: a cell deleted takes no writer.
-        if found.deleted() {
-            return Err(bucket_cell::Error::Deleted.into());
-        }
+        // cladefs: refuse deleted, forking, shredded, promoting, stale (`head.token > placement`),
+        // legacy-replicated, or wrong-kind cells immediately after the head read, before unwrapping
+        // keys or downloading checkpoints/segments from object storage (board 14867).
+        head::check_takeable(cell, &found, placement, recovering.kind(), false)?;
         // cladefs: fail hard before taking the head if this cell will run in Fast WAL mode or has
         // an active Fast WAL to fence and recover, and this host cannot satisfy it (doc-29):
         // - no configured Fast WAL bucket,
@@ -2401,15 +2642,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let (before, _pre_ring) = match found.deks.is_empty() {
             false => {
                 let keys = CellKeys::to_take(cell, &found, kms.clone(), holder);
-                let ring = keys::ring(&**bucket, &keys, cell, &found, true).await?;
-                let recovered = bucket_cell::recovery::recover_under_from(
-                    &**bucket,
-                    cell,
-                    found.origin(),
-                    Some(found.clone()),
-                    &ring,
-                )
-                .await?;
+                let ring = cancel.run(keys::ring(&**bucket, &keys, cell, &found, true)).await?;
+                let recovered = cancel
+                    .run(bucket_cell::recovery::recover_under_from(
+                        &**bucket,
+                        cell,
+                        found.origin(),
+                        Some(found.clone()),
+                        &ring,
+                    ))
+                    .await?;
                 // Where the writer's chain would go: the log's restamping, not looked at here.
                 // Cells with an active fast WAL treat local disk WAL as cache-only and drop it
                 // after fencing & recovering the fast WAL.
@@ -2450,7 +2692,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             fast_wal_allowed,
             for_promotion: false,
         };
-        let (held, cell_keys) = keys::taking(&**bucket, kms, cell, read, taking).await?;
+        // Keep pre-write KMS/key preparation inside `keys::taking_cancellable` cancellable up to
+        // the moment `head::take`'s conditional head PUT starts; once the head takeover begins, do
+        // not cancel and discard the replacement directory after fencing the prior writer (board
+        // 5599, review 261 #1430, review 267 #1469).
+        cancel.check()?;
+        let Some((held, cell_keys)) =
+            keys::taking_cancellable(&**bucket, kms, cell, read, taking, cancel.take()).await?
+        else {
+            return Err(Failure::Cancelled);
+        };
         // cladefs: the host serves a cell of the tenant's: its pool of new cell KEKs, which forks
         // of its cells into new cells take, filled off this path (TASK-411.4).
         kms.refill(cell);
@@ -2591,10 +2842,15 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             );
             let (done_tx, done_rx) = futures::channel::oneshot::channel();
             *self.fast_wal_done.lock().unwrap() = Some(done_rx);
+            let child_token = self.stop_token.get().and_then(std::sync::Weak::upgrade);
             (self.spawn)(
-                async move {
-                    fw_writer.run().await;
-                    drop(done_tx);
+                ChildGuard {
+                    future: async move {
+                        fw_writer.run().await;
+                        drop(done_tx);
+                    }
+                    .boxed(),
+                    _running: child_token,
                 }
                 .boxed(),
             );

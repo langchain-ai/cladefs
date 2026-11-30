@@ -17,8 +17,10 @@ use futures::future::Shared;
 use std::future::Future;
 
 tokio::task_local! {
-    /// Of the call the task runs: completes once its caller gives up on its answer.
-    static GONE: Shared<oneshot::Receiver<()>>;
+    /// Of the call the task runs: `Some` completes once its caller gives up on its answer; `None`
+    /// inside [`finish_to_end`] so a committed mutation runs to completion (board 5599, board
+    /// 14867).
+    static GONE: Option<Shared<oneshot::Receiver<()>>>;
 }
 
 /// Runs `work`, a call's, to its end, in a task of its own, its caller's giving up, which drops
@@ -32,7 +34,7 @@ where
 {
     // Held by what awaits the answer: dropped with it, which `gone` hears.
     let (waits, gone) = oneshot::channel::<()>();
-    let task = tokio::spawn(GONE.scope(gone.shared(), work));
+    let task = tokio::spawn(GONE.scope(Some(gone.shared()), work));
     async move {
         let answered = task.await;
         drop(waits);
@@ -45,19 +47,56 @@ where
     }
 }
 
+/// Runs `work` without cancelling on [`gone`] / [`until_gone`] / [`cancelled`]: used once a
+/// control call has committed to a mutation (such as importing an image or finishing a newly
+/// allocated cell) that must run to completion even if its caller gives up (board 5599, board
+/// 14867).
+pub async fn finish_to_end<F: Future>(work: F) -> F::Output {
+    GONE.scope(None, work).await
+}
+
 /// A call's task that ended without its work's answer ([`detached`]).
 #[derive(Debug, thiserror::Error)]
 #[error("the call's task ended unfinished: {0}")]
 pub struct Unfinished(String);
 
 /// Completes once the caller of the call this runs in gives up on its answer ([`detached`]); run
-/// in no call's task, as a VM process's requests, never.
+/// in no call's task, as a VM process's requests, or inside [`finish_to_end`], never.
 pub async fn gone() {
-    match GONE.try_with(Shared::clone) {
+    match GONE.try_with(Clone::clone).ok().flatten() {
         // Its sender dropped, never sent on: what the answer's awaiter held.
-        Ok(gone) => drop(gone.await),
-        // Outside an answer's task: never gone, as no awaiter's drop can say.
-        Err(_) => std::future::pending().await,
+        Some(gone) => {
+            let _ = gone.await;
+        }
+        // Outside an answer's task or inside `finish_to_end`: never gone.
+        None => std::future::pending().await,
+    }
+}
+
+/// Returns a `'static` future that resolves once the current control call's caller gives up
+/// ([`detached`]), or `None` outside a control call or inside [`finish_to_end`]. Suitable for
+/// forwarding to tasks spawned on another runtime (such as the bucket uploader runtime, board
+/// 14867).
+pub fn cancelled() -> Option<futures::future::BoxFuture<'static, ()>> {
+    GONE.try_with(Clone::clone).ok().flatten().map(|gone| {
+        async move {
+            // Its sender dropped, never sent on: what the answer's awaiter held.
+            let _ = gone.await;
+        }
+        .boxed()
+    })
+}
+
+/// Awaits `work`, returning `None` if the current control call's caller gives up first. Outside
+/// [`detached`], awaits `work` directly with no cancellation overhead (board 14867).
+pub async fn until_gone<F: Future>(work: F) -> Option<F::Output> {
+    let Some(cancel) = cancelled() else {
+        return Some(work.await);
+    };
+    let work = std::pin::pin!(work);
+    match futures::future::select(work, cancel).await {
+        futures::future::Either::Left((output, _)) => Some(output),
+        futures::future::Either::Right(((), _)) => None,
     }
 }
 
@@ -86,6 +125,22 @@ mod tests {
         });
         open.send(()).unwrap();
         assert_eq!(call.await.unwrap(), "answered");
+    }
+
+    /// `until_gone` aborts a pending wait once its caller drops, and returns `Some` when the work
+    /// finishes first or runs outside `detached`.
+    #[tokio::test]
+    async fn until_gone_cancels_when_caller_drops() {
+        assert_eq!(until_gone(async { 7u32 }).await, Some(7));
+        assert!(cancelled().is_none());
+
+        let (ended, end) = oneshot::channel();
+        let call = detached(async move {
+            let outcome = until_gone(std::future::pending::<()>()).await;
+            ended.send(outcome).unwrap();
+        });
+        drop(call);
+        assert_eq!(end.await, Ok(None));
     }
 
     /// Outside a call, nothing gives up.

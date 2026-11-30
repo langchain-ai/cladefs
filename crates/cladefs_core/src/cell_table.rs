@@ -819,8 +819,9 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         }
     }
 
-    /// Claims the cell `key` names, waiting at most `wait` (`EBUSY` then), holding no thread
-    /// meanwhile.
+    /// Claims the cell `key` names, waiting at most `wait` (`EBUSY` then) or until its control
+    /// call's caller gives up (`ECONNABORTED`, [`crate::caller::until_gone`], board 14867),
+    /// holding no thread meanwhile.
     async fn claim_async(
         &self,
         key: &Path,
@@ -834,9 +835,14 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
                 Err(released) => released,
             };
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-            match left {
-                None => released.await,
-                Some(left) => within(left, released).await.ok_or(Errno::EBUSY)?,
+            let waited = match left {
+                None => crate::caller::until_gone(released).await.map(|()| Some(())),
+                Some(left) => crate::caller::until_gone(within(left, released)).await,
+            };
+            match waited {
+                None => return Err(Errno::ECONNABORTED),
+                Some(None) => return Err(Errno::EBUSY),
+                Some(Some(())) => {}
             }
         }
     }
@@ -2326,5 +2332,30 @@ mod tests {
         ));
         assert_eq!(resized, Err(Errno::ETIMEDOUT));
         assert_eq!(*told.lock().unwrap(), [(6, true), (8, false)]);
+    }
+
+    /// board 14867: a control call waiting in `hold_async` (including unbounded `VERSION_WAIT`)
+    /// stops waiting with `ECONNABORTED` as soon as its caller gives up instead of parking forever.
+    #[test]
+    fn hold_async_cancels_when_caller_gives_up() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let table = Table::new();
+        let key = Path::new("cell");
+        let _held = table.hold(key, None).unwrap();
+        let (done_tx, done_rx) = futures::channel::oneshot::channel();
+        runtime.block_on(async {
+            let waiting = table.clone();
+            let call = crate::caller::detached(async move {
+                let res = waiting.hold_async(key, Duration::MAX).await.map(|_| ());
+                let _ = done_tx.send(res);
+            });
+            tokio::task::yield_now().await;
+            drop(call);
+            let outcome = tokio::time::timeout(Duration::from_secs(2), done_rx)
+                .await
+                .expect("hold_async did not cancel after caller dropped")
+                .unwrap();
+            assert_eq!(outcome, Err(Errno::ECONNABORTED));
+        });
     }
 }
