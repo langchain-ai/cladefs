@@ -118,17 +118,31 @@ pub fn decode(bytes: &[u8]) -> Result<State, Error> {
 /// (TASK-411.3). Rejects exhausted `through == Some(u64::MAX)` at decode (board 15303).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<State, Error> {
-    let table::Decoded { footer, entries, appendix } = table::decode(bytes, keys, layout::FORMAT)?;
+    decode_under_with_key(bytes, keys).map(|(state, _)| state)
+}
+
+/// Like [`decode_under`], also returning the signing [`extent_frame::KeyId`] recorded in the
+/// checkpoint frame header (review 272 #1520).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decode_under_with_key(
+    bytes: &[u8],
+    keys: &dyn extent_frame::Keys,
+) -> Result<(State, extent_frame::KeyId), Error> {
+    let (table::Decoded { footer, entries, appendix }, auth_key) =
+        table::decode_with_key(bytes, keys, layout::FORMAT)?;
     let mut state: State = layout::decode_versioned(&footer.rest)?;
     if state.through == Some(u64::MAX) {
-        return Err(Error::Corrupt(format!("{}: checkpoint through segment exhausted", state.cell)));
+        return Err(Error::Corrupt(format!(
+            "{}: checkpoint through segment exhausted",
+            state.cell
+        )));
     }
     state.extents.extend(entries.into_iter().map(located));
     let numbered = decode_appendix(&appendix)?;
     state.lengths = (numbered.into_iter())
         .map(|(segment, epoch, len)| (layout::segment(state.cell, segment, epoch), len))
         .collect();
-    Ok(state)
+    Ok((state, auth_key))
 }
 
 /// A checkpoint's table, as its footer says: where in its data each block of its entries is, and

@@ -1136,8 +1136,10 @@ struct AtVersion {
     /// starts from (doc-25, TASK-698.3).
     state: Arc<bucket_cell::State>,
     /// The ring its forks' checkpoints at the version are sealed under, its cell's newest DEK,
-    /// which the forks inherit.
-    sealing: Arc<Ring>,
+    /// which the forks inherit. Stored behind a mutex so a kept version whose ring was zeroized
+    /// during a transient KMS refusal can refresh it from the head once the KMS recovers (review
+    /// 272 #1522).
+    sealing: std::sync::Mutex<Arc<Ring>>,
 }
 
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
@@ -1406,7 +1408,8 @@ impl<D: Dir> Uploader<D> {
     ) -> Result<(), Failure> {
         failing!("upload::forked");
         let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
-        let keys = keys::Parents::Held(&at.sealing);
+        let sealing = at.sealing.lock().unwrap().clone();
+        let keys = keys::Parents::Held(&sealing);
         let forking = lifecycle::fork_version_keyed(
             &*self.bucket,
             child.cell,
@@ -1479,12 +1482,13 @@ impl<D: Dir> Uploader<D> {
         // What it gives, before anything of the fork is made: refused, it makes nothing (board
         // 14744).
         let given = inheriting.spend()?;
+        let sealing = at.sealing.lock().unwrap().clone();
         let forking = lifecycle::fork_ephemeral(
             &*self.bucket,
             child.cell,
             at.version,
             at.origin,
-            (incarnation, keys::Parents::Held(&at.sealing)),
+            (incarnation, keys::Parents::Held(&sealing)),
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
@@ -1522,6 +1526,16 @@ impl<D: Dir> Uploader<D> {
     /// Refused if the host's KMS last heard a tenant of theirs revoked or destroyed, or as the KMS
     /// refuses a KEK (`keys::inheriting`). No KMS call is made with the pool not empty.
     pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
+        if let Some(at) = self.shared.at_version.get() {
+            let source = at.sealing.lock().unwrap().clone();
+            let (inherited, fresh) =
+                keys::inheriting_from_bucket(&*self.bucket, &self.shared.keys.kms, &source, child)
+                    .await?;
+            if !Arc::ptr_eq(&source, &fresh) {
+                *at.sealing.lock().unwrap() = fresh;
+            }
+            return Ok(inherited);
+        }
         let source = self.cell().keys();
         Ok(keys::inheriting(&self.shared.keys.kms, source, child).await?)
     }
@@ -2911,7 +2925,8 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let sealing = keys.clone();
         let keys = keys.for_version(cell);
         let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
-        let at_version = AtVersion { origin, version: id, sealing, state };
+        let at_version =
+            AtVersion { origin, version: id, sealing: std::sync::Mutex::new(sealing), state };
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }

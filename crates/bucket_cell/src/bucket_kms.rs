@@ -411,6 +411,31 @@ pub async fn shred_buckets(
     shred_buckets_inner(home, None, vars, tenant, wait).await
 }
 
+/// Selects the named external KMS URL for a bucket given its optional registry `entry` and scoped
+/// `vars`, returning `Ok(Some((url, recorded_in_registry)))` for an external KMS, `Ok(None)` for a
+/// bucket-local `BucketKms`, or `Err(why)` on conflicting registry metadata (board 15296, review
+/// 272 #1519). Shared between wrapping (`ByBucket::other`) and shredding (`shred_buckets_inner`)
+/// so both always choose the same backend.
+fn select_named_kms<'a>(
+    entry: Option<&'a identity::Entry>,
+    vars: &'a Vars,
+) -> Result<Option<(&'a str, bool)>, String> {
+    if let Some(entry) = entry {
+        match (entry.details.kms.as_deref(), entry.details.master_key_id.as_deref()) {
+            (Some(url), Some(master)) => {
+                return Err(format!(
+                    "bucket {} registry entry sets both kms ({url}) and master_key_id ({master})",
+                    entry.number
+                ));
+            }
+            (Some(url), None) => return Ok(Some((url, true))),
+            (None, Some(_)) => return Ok(None),
+            (None, None) => {}
+        }
+    }
+    Ok(vars.get(KMS_VAR).map(|url| (url, false)))
+}
+
 /// Shared keyless multi-bucket shredding core used by both [`shred_buckets`] and
 /// [`ByBucket::shred`]. When `own_override` is `Some`, it overrides the home bucket's KMS kind
 /// (used by [`ByBucket::shred`] so its constructed `HostKms` matches tests without env vars).
@@ -448,21 +473,20 @@ async fn shred_buckets_inner(
         registries.iter().rev().flatten().find_map(|reg| reg.bucket(number).cloned())
     };
 
-    // Determine whether the home bucket is under a named external KMS or a bucket KMS.
-    // A registry entry with `details.kms == None` and `details.master_key_id == Some(_)` explicitly
-    // designates `BucketKms` and must never inherit host `CLADEFS_KMS` (board 15296).
+    // Determine whether the home bucket is under a named external KMS or a bucket KMS using the
+    // same selector as wrapping (`ByBucket::other`) (board 15296, review 272 #1519).
     let own_num = own.unwrap_or(NAMED);
-    let own_named: Option<String> = match own_override {
-        Some(named) => named.map(str::to_owned),
-        None => match own.and_then(&entry_of) {
-            Some(e) if e.details.kms.is_some() => e.details.kms,
-            Some(e) if e.details.master_key_id.is_some() => None,
-            _ => vars.get(KMS_VAR).map(str::to_owned),
-        },
+    let own_entry = own.and_then(&entry_of);
+    let own_selected = match own_override {
+        Some(named) => Ok(named.map(str::to_owned)),
+        None => {
+            select_named_kms(own_entry.as_ref(), vars).map(|opt| opt.map(|(u, _)| u.to_owned()))
+        }
     };
-    match own_named {
-        Some(url) => shredded.named.push((own_num, url)),
-        None => shredded.destroying(own_num, destroy(&*home.own(), tenant).await),
+    match own_selected {
+        Err(why) => shredded.failed.push((own_num, why)),
+        Ok(Some(url)) => shredded.named.push((own_num, url)),
+        Ok(None) => shredded.destroying(own_num, destroy(&*home.own(), tenant).await),
     }
 
     let mut numbers = BTreeSet::new();
@@ -474,12 +498,11 @@ async fn shred_buckets_inner(
         let entry = entry_of(number);
         async move {
             let bucket_vars = vars.numbered(number);
-            let recorded_kms = match entry.as_ref() {
-                Some(e) if e.details.kms.is_some() => e.details.kms.as_deref(),
-                Some(e) if e.details.master_key_id.is_some() => None,
-                _ => bucket_vars.get(KMS_VAR),
+            let selected = match select_named_kms(entry.as_ref(), &bucket_vars) {
+                Ok(selected) => selected,
+                Err(why) => return (number, Err(why)),
             };
-            if let Some(url) = recorded_kms {
+            if let Some((url, _)) = selected {
                 return (number, Ok(Shred::Named(url.to_owned())));
             }
             let work = async {
@@ -1202,9 +1225,10 @@ impl ByBucket {
             }
         })?;
         let vars = self.vars.numbered(number);
-        let recorded = entry.details.kms.as_deref();
-        if let Some(url) = recorded.or_else(|| vars.get(KMS_VAR)) {
-            let trust = recorded.map(|_| Trust::of(&vars)).transpose()?;
+        if let Some((url, recorded)) =
+            select_named_kms(Some(&entry), &vars).map_err(Unfound::Refused)?
+        {
+            let trust = recorded.then(|| Trust::of(&vars)).transpose()?;
             return Ok((self.named(number, &vars, url, trust.as_ref()).await?, None));
         }
         // The bucket is opened only when it keeps its tenants' KEKs (board 5528).
@@ -2819,11 +2843,28 @@ mod tests {
             .await
             .unwrap();
 
-            // Create tenant 7's KEK object in bucket 2 (BucketKms).
+            // Wrap tenant 7's KEK through normal `ByBucket` routing with host `CLADEFS_KMS` set
+            // and bucket 2's master key configured: `ByBucket::of(2)` must choose `BucketKms`
+            // (matching `shred_buckets`), not inherit host `CLADEFS_KMS` (review 272 #1519).
             let member_arc = Arc::new(member);
-            let member_kms = BucketKms::new(member_arc.clone(), master_keys);
+            let home_routed = Arc::new(home.routed(Arc::new(Registered::new(Vec::new()))));
+            let wrap_vars = vars_of(&[
+                (KMS_VAR.to_owned(), kms_url.clone()),
+                (format!("CLADEFSD_BUCKET_2_{MASTER_KEY_VAR}"), master_hex.clone()),
+            ]);
+            let own_kms: kms::Shared = Arc::new(extent_keys::testing::MemoryKms::new());
+            let by_bucket = ByBucket::new(
+                home_routed.clone(),
+                HostKms::Named(kms_url.clone(), own_kms),
+                wrap_vars,
+            );
+            let (chosen_key, chosen_kms) = by_bucket.of(2).await.unwrap();
+            assert!(
+                chosen_key.0.contains("bucket KMS"),
+                "ByBucket::of(2) must select BucketKms when master_key_id is recorded, got {chosen_key:?}"
+            );
             let secret = Secret::random();
-            let wrapped = member_kms.wrap(7, &secret).await.unwrap();
+            let wrapped = chosen_kms.wrap_dyn(7, &secret).await.unwrap();
             assert!(
                 matches!(
                     KekObject::decode(7, &object(&*member_arc, 7).unwrap()).unwrap(),
@@ -2834,7 +2875,6 @@ mod tests {
 
             // Keyless `shred_buckets` runs with the host's `CLADEFS_KMS` set for bucket 1 and NO
             // `CLADEFSD_BUCKET_2_CLADEFS_MASTER_KEY` (because shredding needs no master key).
-            let home_routed = Arc::new(home.routed(Arc::new(Registered::new(Vec::new()))));
             let vars = vars_of(&[(KMS_VAR.to_owned(), kms_url)]);
             let shredded = shred_buckets(&home_routed, &vars, 7, Duration::from_secs(5)).await;
 
@@ -2848,9 +2888,12 @@ mod tests {
                 KekObject::Tombstone { tenant: 7 },
                 "bucket 2's KEK object must be replaced with a tombstone"
             );
-            member_kms.forget(7);
+            chosen_kms.forget_dyn(7);
             assert!(
-                matches!(member_kms.unwrap(7, &wrapped).await, Err(Error::Destroyed { tenant: 7 })),
+                matches!(
+                    chosen_kms.unwrap_dyn(7, &wrapped).await,
+                    Err(Error::Destroyed { tenant: 7 })
+                ),
                 "bucket 2 must refuse unwrapping tenant 7 after shred"
             );
         });

@@ -302,7 +302,31 @@ impl TableFooter {
 /// reader holding `keys`, checking its footer version against `format` (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode(bytes: &[u8], keys: &dyn Keys, format: formats::Format) -> Result<Decoded, Error> {
-    let footer = TableFooter::decode(crate::footer(bytes, keys)?, format)?;
+    decode_with_key(bytes, keys, format).map(|(decoded, _)| decoded)
+}
+
+/// Like [`decode`], also returning the signing [`crate::KeyId`] recorded in the object's frame
+/// header so callers caching decoded tables can bind authenticated cache reuse to the exact key
+/// that verified the object (review 272 #1520).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn decode_with_key(
+    bytes: &[u8],
+    keys: &dyn Keys,
+    format: formats::Format,
+) -> Result<(Decoded, crate::KeyId), Error> {
+    let parts = crate::Parts::of(bytes, keys)?;
+    let auth_key = match parts.frame.encryption {
+        crate::Encryption::Encrypted { key, .. }
+        | crate::Encryption::Authenticated { key, .. }
+        | crate::Encryption::Sectors { key, .. } => key,
+    };
+    let footer_range = parts.frame.footer();
+    let footer_slice = usize::try_from(footer_range.start)
+        .ok()
+        .zip(usize::try_from(footer_range.end).ok())
+        .and_then(|(s, e)| bytes.get(s..e))
+        .ok_or_else(|| corrupt("footer's place"))?;
+    let footer = TableFooter::decode(parts.check_footer(footer_slice)?, format)?;
     let data = crate::data(bytes, keys)?;
     let mut entries = Vec::new();
     for index in &footer.blocks {
@@ -322,7 +346,7 @@ pub fn decode(bytes: &[u8], keys: &dyn Keys, format: formats::Format) -> Result<
         return Err(corrupt("appendix").into());
     }
     let appendix = appendix.to_vec();
-    Ok(Decoded { footer, entries, appendix })
+    Ok((Decoded { footer, entries, appendix }, auth_key))
 }
 
 #[cfg(all(test, feature = "crypto"))]

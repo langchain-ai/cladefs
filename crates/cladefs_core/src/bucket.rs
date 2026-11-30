@@ -506,7 +506,9 @@ fn on_kms_revoked_on(
     buckets: &std::collections::BTreeSet<u16>,
     why: &str,
 ) {
-    let all_buckets = buckets.is_empty() || buckets.contains(&bucket_cell::identity::NAMED);
+    // Only treat an empty bucket set as host-wide; `NAMED` (0) is the home alias, not a wildcard
+    // across numbered member buckets with independent healthy KMSes (review 272 #1524).
+    let all_buckets = buckets.is_empty();
     let buckets = buckets.clone();
     let matches = move |cell: crate::CellId| {
         cell.tenant == tenant

@@ -186,6 +186,19 @@ pub fn unwrap_inherited(
     })
 }
 
+/// Revocation state of a [`Ring`] (TASK-637, board 15096, review 272 #1522).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Revocation {
+    #[default]
+    Active,
+    /// Revoked in place because a KMS call reported the tenant's KEK revoked/missing
+    /// (`revoked_at`): all DEKs/KEKs are zeroized immediately, while a kept-version caller with
+    /// bucket access may reacquire fresh keys from the head once the KMS answers again.
+    Kms,
+    /// Permanently revoked by an explicit control-API `forget` (tenant revoke or cell shred).
+    Permanent,
+}
+
 /// Mutable key state inside a [`Ring`], cleared in place by [`Ring::revoke`] so forgotten DEKs
 /// are dropped and zeroized immediately even while an open cell handle still exists (TASK-637,
 /// board 2704).
@@ -205,8 +218,8 @@ struct RingState {
     /// taking (e.g. opening a version of an open cell) hit [`CachingKms`]'s weak cache, and
     /// dropping or revoking the ring zeroizes them immediately (TASK-571, TASK-637).
     keks: Vec<Arc<Secret>>,
-    /// Whether this ring was revoked by `forget` (TASK-637, board 2704).
-    revoked: bool,
+    /// Whether this ring was revoked in place, and whether via KMS refusal or permanent `forget`.
+    revocation: Revocation,
 }
 
 /// What a reader of a cell's objects holds: the DEKs of its cell and its ancestors, by which
@@ -242,15 +255,30 @@ impl Ring {
     /// `encrypted` set so subsequent reads fail authentication instead of reading plaintext
     /// (TASK-637, board 2704).
     pub fn revoke(&self) {
-        let mut state = self.state.write().unwrap();
-        let encrypted = state.encrypted.clone();
-        let places = state.places.clone();
-        *state = Arc::new(RingState { encrypted, places, revoked: true, ..RingState::default() });
+        self.revoke_with(Revocation::Permanent);
     }
 
-    /// Whether this ring has been revoked in place by `forget`.
+    fn revoke_with(&self, kind: Revocation) {
+        let mut state = self.state.write().unwrap();
+        let revocation = match (state.revocation, kind) {
+            (Revocation::Permanent, _) | (_, Revocation::Permanent) => Revocation::Permanent,
+            (_, Revocation::Kms) => Revocation::Kms,
+            (existing, Revocation::Active) => existing,
+        };
+        let encrypted = state.encrypted.clone();
+        let places = state.places.clone();
+        *state = Arc::new(RingState { encrypted, places, revocation, ..RingState::default() });
+    }
+
+    /// Whether this ring has been revoked in place (by `forget` or a KMS refusal).
     pub fn is_revoked(&self) -> bool {
-        self.state.read().unwrap().revoked
+        self.state.read().unwrap().revocation != Revocation::Active
+    }
+
+    /// Whether this ring was revoked specifically by a transient KMS refusal (`revoked_at`) rather
+    /// than a permanent control-API `forget` or cell shred (review 272 #1522).
+    pub fn is_kms_revoked(&self) -> bool {
+        self.state.read().unwrap().revocation == Revocation::Kms
     }
 
     /// Its keys as a reader of the objects of `cell` holds them: that cell's DEKs alone, so
@@ -263,7 +291,7 @@ impl Ring {
     /// cleanly if this ring was revoked by `forget` (TASK-637, board 2704).
     pub fn try_encrypting(&self) -> Result<(Arc<Secret>, KeyId), Error> {
         let state = self.state.read().unwrap();
-        if state.revoked {
+        if state.revocation != Revocation::Active {
             return Err(Error::Kms("key ring revoked".to_owned()));
         }
         let id = state
@@ -296,7 +324,7 @@ impl Ring {
     /// under, which every fork of the version holds (`crate::evidence`, TASK-702.2).
     pub fn encrypting_as(&self, cell: u64) -> Option<(Arc<Secret>, KeyId)> {
         let state = self.state.read().unwrap();
-        if state.revoked {
+        if state.revocation != Revocation::Active {
             return None;
         }
         let generation =
@@ -346,10 +374,21 @@ impl Ring {
     /// cell's is, under a DEK drawn for it alone, of generation 0, which no record keeps, never
     /// written out.
     pub fn for_version(&self, cell: CellId) -> Arc<Self> {
+        // When backed by a `CachingKms`, copy `self.state` and register the derived ring under
+        // `kms.rings` lock so a concurrent `revoke_rings` cannot finish between copy and
+        // registration and leave the derived ring unrevoked (review 272 #1521).
+        if let Some(kms) = self.kms.as_ref().and_then(Weak::upgrade) {
+            return kms.derive_version_ring(self, cell);
+        }
+        Self::derived_state(self, cell)
+    }
+
+    fn derived_state(&self, cell: CellId) -> Arc<Self> {
         let id = KeyId { cell: cell.id, generation: 0 };
         let derived = {
             let state = self.state.read().unwrap();
-            let unwritten = (!state.revoked).then(|| Arc::new(Secret::random()));
+            let unwritten =
+                (state.revocation == Revocation::Active).then(|| Arc::new(Secret::random()));
             RingState {
                 deks: state.deks.clone(),
                 places: state.places.clone(),
@@ -357,18 +396,14 @@ impl Ring {
                 encrypting: Some(id),
                 unwritten,
                 keks: state.keks.clone(),
-                revoked: state.revoked,
+                revocation: state.revocation,
             }
         };
-        let ring = Arc::new(Self {
+        Arc::new(Self {
             state: RwLock::new(Arc::new(derived)),
             owner: self.owner,
             kms: self.kms.clone(),
-        });
-        if let Some(kms) = self.kms.as_ref().and_then(Weak::upgrade) {
-            kms.register_ring(&ring);
-        }
-        ring
+        })
     }
 
     /// A writer's ring for tests that hold no KMS: of `cell`'s DEK of `generation`, `dek`, which
@@ -461,7 +496,7 @@ pub struct RingView {
 
 impl Keys for RingView {
     fn dek(&self, id: KeyId) -> Option<&Secret> {
-        (!self.state.revoked && id.cell == self.cell)
+        (self.state.revocation == Revocation::Active && id.cell == self.cell)
             .then(|| self.state.deks.get(&id).map(|dek| &**dek))
             .flatten()
     }
@@ -513,7 +548,7 @@ impl Held {
         let mut union = RingState::default();
         for ring in self.rings.values() {
             let state = ring.state.read().unwrap();
-            if state.revoked {
+            if state.revocation != Revocation::Active {
                 continue;
             }
             union.deks.extend(state.deks.iter().map(|(id, dek)| (*id, dek.clone())));
@@ -950,26 +985,40 @@ impl CachingKms {
         *self.on_revoked.lock().unwrap() = Some(callback);
     }
 
-    /// Registers `ring` so `forget` / `revoked` can revoke and zeroize its DEKs in place
-    /// (TASK-637, board 2704).
+    /// Atomically derives a version ring from `source` and registers it under `self.rings` lock
+    /// so `revoke_rings_with` cannot race between copying keys and registration (review 272
+    /// #1521).
+    fn derive_version_ring(&self, source: &Ring, cell: CellId) -> Arc<Ring> {
+        let mut rings = self.rings.lock().unwrap();
+        rings.retain(|weak| weak.strong_count() > 0);
+        let ring = source.derived_state(cell);
+        rings.push(Arc::downgrade(&ring));
+        ring
+    }
+
+    /// Registers `ring` under `self.rings` lock so `forget` / `revoked_at` revoke and zeroize its
+    /// DEKs in place (TASK-637, board 2704).
     fn register_ring(&self, ring: &Arc<Ring>) {
         let mut rings = self.rings.lock().unwrap();
         rings.retain(|weak| weak.strong_count() > 0);
         rings.push(Arc::downgrade(ring));
     }
 
-    /// Revokes in place every live [`Ring`] registered with this KMS whose owner satisfies `scope`.
-    fn revoke_rings(&self, scope: impl Fn(CellId) -> bool) {
-        let live: Vec<Arc<Ring>> = {
-            let mut rings = self.rings.lock().unwrap();
-            rings.retain(|weak| weak.strong_count() > 0);
-            rings.iter().filter_map(Weak::upgrade).collect()
-        };
-        for ring in live {
+    /// Revokes in place every live [`Ring`] registered with this KMS whose owner satisfies
+    /// `scope`, holding `self.rings` across revocation so derived rings cannot observe a
+    /// pre-revocation key copy and register after the sweep finishes (review 272 #1521).
+    /// Lock order: `kms.rings` -> `ring.state` (strict DAG; `ring.revoke_with` never locks `kms`).
+    fn revoke_rings_with(&self, kind: Revocation, scope: impl Fn(CellId) -> bool) {
+        let mut rings = self.rings.lock().unwrap();
+        rings.retain(|weak| {
+            let Some(ring) = weak.upgrade() else {
+                return false;
+            };
             if ring.owner.is_some_and(&scope) {
-                ring.revoke();
+                ring.revoke_with(kind);
             }
-        }
+            true
+        });
     }
 
     /// How many cell KEKs are currently live in this host's taking cache (TASK-571, board 2538).
@@ -1166,20 +1215,38 @@ impl CachingKms {
         }
         // What the KMS itself keeps of the tenant's KEK: the bucket KMS's (TASK-411.27).
         kms.forget_dyn(tenant);
-        let buckets: BTreeSet<u16> = (self.resolved.lock().unwrap().iter())
-            .filter(|(_, (of, _))| of == key)
-            .map(|(bucket, _)| *bucket)
-            .collect();
-        let all_buckets = buckets.is_empty() || buckets.contains(&crate::identity::NAMED);
+        // Match ONLY buckets resolved to this refusing `KmsKey` (never treating `identity::NAMED`
+        // as a wildcard across buckets that resolve to independent healthy KMSes, review 272
+        // #1524). If `buckets` is empty (no resolved bucket mapped to `key` yet), exclude buckets
+        // explicitly resolved to other KMSes.
+        let (buckets, other_buckets): (BTreeSet<u16>, BTreeSet<u16>) = {
+            let resolved = self.resolved.lock().unwrap();
+            let mut matched = BTreeSet::new();
+            let mut other = BTreeSet::new();
+            for (&bucket, (of, _)) in resolved.iter() {
+                if of == key {
+                    matched.insert(bucket);
+                } else {
+                    other.insert(bucket);
+                }
+            }
+            (matched, other)
+        };
+        let bucket_affected = |bucket: u16| -> bool {
+            if buckets.is_empty() {
+                !other_buckets.contains(&bucket)
+            } else {
+                buckets.contains(&bucket)
+            }
+        };
         self.takings.lock().unwrap().entries.retain(|(cell, _), _| {
-            cell.tenant != tenant
-                || (!all_buckets && !buckets.contains(&crate::objectid::bucket_of(cell.id)))
+            cell.tenant != tenant || !bucket_affected(crate::objectid::bucket_of(cell.id))
         });
         // Revoke and zeroize every registered live Ring for this tenant in the affected buckets
-        // (board 15096), matching `CachingKms::forget`.
-        self.revoke_rings(|cell| {
-            cell.tenant == tenant
-                && (all_buckets || buckets.contains(&crate::objectid::bucket_of(cell.id)))
+        // (board 15096), using `Revocation::Kms` so kept-version callers with bucket access can
+        // reacquire fresh keys from the head once the KMS recovers (review 272 #1522).
+        self.revoke_rings_with(Revocation::Kms, |cell| {
+            cell.tenant == tenant && bucket_affected(crate::objectid::bucket_of(cell.id))
         });
         let callback = self.on_revoked.lock().unwrap().clone();
         if let Some(callback) = callback {
@@ -1224,12 +1291,12 @@ impl CachingKms {
         match scope {
             Scope::Tenant(tenant) => {
                 self.revoked(tenant, why);
-                self.revoke_rings(|cell| cell.tenant == tenant);
+                self.revoke_rings_with(Revocation::Permanent, |cell| cell.tenant == tenant);
             }
             Scope::Cell(cell) => {
                 self.shredded.lock().unwrap().insert(cell);
                 self.takings.lock().unwrap().entries.retain(|(of, _), _| *of != cell);
-                self.revoke_rings(|of| of == cell);
+                self.revoke_rings_with(Revocation::Permanent, |of| of == cell);
             }
         }
     }
@@ -2276,7 +2343,7 @@ impl Inheriting {
         // Its revocation and its keys read under one read of the ring: a revocation between would
         // leave it inheriting nothing (Codex's review, hotbed review 212).
         let state = self.source.state.read().unwrap();
-        if state.revoked {
+        if state.revocation != Revocation::Active {
             return Err(Error::Kms("key ring revoked".to_owned()));
         }
         let inherited = inherit_of(&state, self.child, (secret, kek.generation));
@@ -2319,7 +2386,7 @@ pub async fn inheriting(
     let (outside, revoked): (BTreeSet<CellId>, bool) = {
         let state = source.state.read().unwrap();
         let outside = state.places.values().filter(|&&of| of != child).copied().collect();
-        (outside, state.revoked)
+        (outside, state.revocation != Revocation::Active)
     };
     for &cell in &outside {
         if let Some(refused) = kms.refuses_resolving(cell).await {
@@ -2358,6 +2425,45 @@ pub async fn inheriting(
         issued: (tenancy, epoch),
         taken: false,
     })
+}
+
+/// Like [`inheriting`], for a kept-version caller holding a [`Bucket`] handle: if `source` was
+/// revoked and zeroized by a transient KMS refusal (`revoked_at`, board 15096) rather than an
+/// explicit control-API `forget` or cell shred, reacquires fresh keys from the owner's `Head` in
+/// `bucket` (checking `head.shredded` and calling the KMS to verify reauthorization) so a same-
+/// tenant kept version can fork again once its KMS recovers without bypassing immediate zeroization
+/// while revoked (TASK-606 / board 2608, review 272 #1522). Returns the [`Inheriting`] handle and
+/// the active source [`Ring`] (reacquired if refreshed).
+pub async fn inheriting_from_bucket(
+    bucket: &impl Bucket,
+    kms: &Arc<CachingKms>,
+    source: &Arc<Ring>,
+    child: layout::Child,
+) -> Result<(Inheriting, Arc<Ring>), Error> {
+    if !source.is_revoked() {
+        return Ok((inheriting(kms, source, child).await?, source.clone()));
+    }
+    if source.is_kms_revoked()
+        && let Some(owner) = source.owner
+    {
+        if kms.is_shredded(owner) {
+            return Err(shredded(owner));
+        }
+        if let Some(refused) = kms.refuses_resolving(owner).await
+            && !kms.refused_by_kms_only(owner)
+        {
+            return Err(refused);
+        }
+        let head = head::get(bucket, owner).await?.ok_or_else(|| shredded(owner))?;
+        if head.shredded {
+            return Err(shredded(owner));
+        }
+        let cell_keys = CellKeys::of(owner, &head, kms.clone());
+        let fresh = ring(bucket, &cell_keys, owner, &head, true).await?;
+        let inherited = inheriting(kms, &fresh, child).await?;
+        return Ok((inherited, fresh));
+    }
+    Err(shredded(source.owner.unwrap_or(child.cell)))
 }
 
 /// What a host gives its cells to encrypt and read under (TASK-411.3): its KMS, which every host
@@ -3401,22 +3507,33 @@ mod tests {
             block_on(ring(&bucket, &cross_keys, cross_cell, &cross_head, true)).unwrap();
 
         // Simulate a transient KMS refusal for tenant 1 (key temporarily revoked, heard by a KMS
-        // call via `revoked_at`, then restored): tenant 1's own ring is revoked immediately
-        // (board 15096), while probing in `inheriting` from tenant 2's ring clears the transient
-        // refusal once tenant 1 is unrevoked (TASK-606 / board 2608).
+        // call via `revoked_at`, then restored): tenant 1's own ring is revoked and zeroized
+        // immediately (board 15096), while after unrevoke BOTH a same-tenant kept-version caller
+        // (`inheriting_from_bucket`, review 272 #1522) AND a cross-tenant ring (`inheriting`,
+        // TASK-606 / board 2608) recover cleanly.
         counted.inner().revoke(TEST_CELL.tenant).unwrap();
         assert!(block_on(kms.new_kek(TEST_CELL)).is_err());
         assert!(kms.refuses(TEST_CELL).is_some());
         assert!(source.is_revoked(), "revoked_at must revoke tenant 1's own ring (board 15096)");
+        assert!(source.is_kms_revoked(), "transient KMS refusal must mark Revocation::Kms");
         assert!(!cross_source.is_revoked(), "tenant 2's ring is not owned by tenant 1");
+        // While still revoked, reacquiring from the bucket must also fail.
+        let same_child =
+            crate::layout::Child { cell: CellId { tenant: TEST_CELL.tenant, id: 88 }, owner: 1 };
+        assert!(
+            block_on(inheriting_from_bucket(&bucket, &kms, &source, same_child)).is_err(),
+            "kept-version fork must stay refused while KMS is revoked"
+        );
         counted.inner().unrevoke(TEST_CELL.tenant).unwrap();
+        // Same-tenant kept-version recovery reacquires fresh keys from `TEST_CELL`'s head.
+        let (_, source) = block_on(inheriting_from_bucket(&bucket, &kms, &source, same_child))
+            .expect("same-tenant kept-version fork must recover after KMS is restored");
+        assert!(!source.is_revoked());
+        assert_eq!(kms.refuses(TEST_CELL), None);
+        // Cross-tenant fork also succeeds after recovery.
         let child = crate::layout::Child { cell: CellId { tenant: tenant2, id: 90 }, owner: 2 };
         let forked = block_on(inheriting(&kms, &cross_source, child)).map(drop);
-        assert!(forked.is_ok(), "transient refusal must recover via KMS probe: {forked:?}");
-        assert_eq!(kms.refuses(TEST_CELL), None);
-
-        // Reopen tenant 1's ring after unrevoke to test shred refusal locally and remotely.
-        let source = block_on(ring(&bucket, &keys, TEST_CELL, &held.head, true)).unwrap();
+        assert!(forked.is_ok(), "cross-tenant fork must succeed after recovery: {forked:?}");
 
         // Shred the cell in the bucket: a remote host whose ring was not forgotten yet still gets
         // refused by `lifecycle::fork_version_keyed` checking `head.shredded` (TASK-545 / board

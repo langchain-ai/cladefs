@@ -707,22 +707,24 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
                     let owned = key.to_owned();
                     let flight = async move {
                         let key = owned;
-                        // Keyless reads never satisfy authenticated readers from the host-shared
-                        // `Decoded` cache, and a revoked ring never bypasses MAC verification via
-                        // cached state (board 15054).
-                        let authenticated = !keys.is_empty();
+                        // Keyless reads never satisfy encrypted readers from the host-shared
+                        // `Decoded` cache, revoked rings bypass the cache, and encrypted cache hits
+                        // require proof that this cell's `RingView` holds the exact DEK that
+                        // authenticated the checkpoint (board 15054, review 272 #1520).
+                        let reader = keys.of(cell.id);
                         let decoded = (!keys.is_revoked()).then(|| bucket.decoded()).flatten();
                         if let Some(state) =
-                            decoded.and_then(|decoded| decoded.get(&key, authenticated))
+                            decoded.and_then(|decoded| decoded.get(&key, cell, &reader))
                         {
                             return Ok(Some(state));
                         }
                         let Some(object) = bucket::get(bucket, &key).await? else {
                             return Ok(None);
                         };
-                        let state = checkpoint(&key, &object.bytes, cell, keys)?;
+                        let (state, auth_key) = checkpoint(&key, &object.bytes, cell, keys)?;
+                        let auth = CachedAuth::from_decode(cell, &reader, auth_key);
                         Ok(Some(match decoded {
-                            Some(decoded) => decoded.keep(&key, state, authenticated),
+                            Some(decoded) => decoded.keep(&key, state, cell, &reader, auth),
                             None => Arc::new(state),
                         }))
                     };
@@ -838,6 +840,65 @@ impl States {
     }
 }
 
+/// Authentication state recorded for a cached checkpoint in [`Decoded`] (board 15054, review 272
+/// #1520).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CachedAuth {
+    /// Decoded unauthenticated (keyless reader); cannot satisfy an encrypted reader.
+    Unauthenticated,
+    /// MAC-verified under `key_id` whose DEK matches `dek_tag` via SHA-256.
+    #[cfg(feature = "full")]
+    Keyed { key_id: extent_frame::KeyId, dek_tag: [u8; 32] },
+}
+
+#[cfg(feature = "full")]
+fn dek_tag(dek: &extent_keys::Secret, cell: CellId, key_id: extent_frame::KeyId) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"cladefs-checkpoint-cache-v1");
+    h.update(cell.tenant.to_le_bytes());
+    h.update(cell.id.to_le_bytes());
+    h.update(key_id.cell.to_le_bytes());
+    h.update(key_id.generation.to_le_bytes());
+    h.update(dek.expose());
+    h.finalize().into()
+}
+
+impl CachedAuth {
+    #[cfg(feature = "full")]
+    fn from_decode(
+        cell: CellId,
+        reader: &dyn extent_frame::Keys,
+        key_id: extent_frame::KeyId,
+    ) -> Self {
+        match reader.dek(key_id) {
+            Some(dek) => Self::Keyed { key_id, dek_tag: dek_tag(dek, cell, key_id) },
+            None => Self::Unauthenticated,
+        }
+    }
+
+    #[cfg(not(feature = "full"))]
+    fn from_decode(
+        _cell: CellId,
+        _reader: &dyn extent_frame::Keys,
+        _key_id: extent_frame::KeyId,
+    ) -> Self {
+        Self::Unauthenticated
+    }
+
+    fn matches(self, cell: CellId, reader: &dyn extent_frame::Keys) -> bool {
+        if !reader.encrypted() {
+            return true;
+        }
+        #[cfg(feature = "full")]
+        if let Self::Keyed { key_id, dek_tag: cached } = self {
+            return reader.dek(key_id).is_some_and(|dek| dek_tag(dek, cell, key_id) == cached);
+        }
+        let _ = cell;
+        false
+    }
+}
+
 /// A state decoded, which others may hold still ([`Decoded`]): how many of its extents each cell
 /// has, by its ID, which its likeness to another's is reckoned by; and, if it was made of another
 /// ([`rebased`]), that one and what it changed of it.
@@ -845,10 +906,7 @@ struct Live {
     state: Weak<State>,
     cells: BTreeMap<u64, usize>,
     made_of: Option<(Weak<State>, Changes)>,
-    /// Whether this cached `State` was MAC-authenticated under the cell's keys (`!keys.is_empty()`).
-    /// Keyless reads may reuse either entry, while authenticated reads only reuse authenticated
-    /// entries and replace unauthenticated ones once verified (board 15054).
-    authenticated: bool,
+    auth: CachedAuth,
 }
 
 /// What the states a [`Decoded`] keeps, or others hold still, hold ([`Decoded::held`]).
@@ -962,11 +1020,11 @@ impl Decoded {
         before.saturating_sub(after)
     }
 
-    /// The state the checkpoint at `key` holds, if it kept it, or another holds it still. When
-    /// `authenticated` is true, only MAC-verified entries are returned (board 15054).
-    fn get(&self, key: &str, authenticated: bool) -> Option<Arc<State>> {
+    /// The state the checkpoint at `key` holds, if it kept it, or another holds it still, and its
+    /// cached authentication satisfies `reader` for `cell` (board 15054, review 272 #1520).
+    fn get(&self, key: &str, cell: CellId, reader: &dyn extent_frame::Keys) -> Option<Arc<State>> {
         let kept = self.kept.lock().unwrap();
-        if authenticated && !kept.live.get(key).is_some_and(|live| live.authenticated) {
+        if !kept.live.get(key).is_some_and(|live| live.auth.matches(cell, reader)) {
             return None;
         }
         let held = || kept.live.get(key).and_then(|live| live.state.upgrade());
@@ -977,7 +1035,14 @@ impl Decoded {
     /// most alike of the states others hold still, if one is alike ([`rebased`]). Returns it, or
     /// the one at `key` another decoded meanwhile, if one did. Made holding no lock: one walk of
     /// both.
-    fn keep(&self, key: &str, mut state: State, authenticated: bool) -> Arc<State> {
+    fn keep(
+        &self,
+        key: &str,
+        mut state: State,
+        cell: CellId,
+        reader: &dyn extent_frame::Keys,
+        auth: CachedAuth,
+    ) -> Arc<State> {
         let cells = cells_of(&state.extents);
         let alike = {
             let kept = self.kept.lock().unwrap();
@@ -988,8 +1053,11 @@ impl Decoded {
                     .filter_map(|(cell, held)| cells.get(cell).map(|holds| (*holds).min(*held)));
                 common.sum()
             };
-            (kept.live.values())
-                .filter_map(|live| Some((likeness(live), live.state.upgrade()?)))
+            // Never rebase onto the entry at `key` itself, which this insert may replace and
+            // remove from `kept.live` (review 272 #1523).
+            (kept.live.iter())
+                .filter(|(other_key, _)| other_key.as_str() != key)
+                .filter_map(|(_, live)| Some((likeness(live), live.state.upgrade()?)))
                 .filter(|(likeness, _)| *likeness > 0)
                 .max_by_key(|(likeness, held)| (*likeness, held.through))
                 .map(|(_, held)| held)
@@ -1005,13 +1073,13 @@ impl Decoded {
             let mut kept = self.kept.lock().unwrap();
             if let Some(live) = kept.live.get(key)
                 && let Some(held) = live.state.upgrade()
-                && (!authenticated || live.authenticated)
+                && live.auth.matches(cell, reader)
             {
                 return held;
             }
             let state = Arc::new(state);
             kept.live.retain(|_, live| live.state.strong_count() > 0);
-            let live = Live { state: Arc::downgrade(&state), cells, made_of, authenticated };
+            let live = Live { state: Arc::downgrade(&state), cells, made_of, auth };
             kept.live.insert(key.to_owned(), live);
             let replaced = kept.states.insert(key.to_owned(), state.clone());
             if replaced.is_none() {
@@ -1034,13 +1102,23 @@ impl Decoded {
     pub fn held(&self) -> Held {
         let mut kept = self.kept.lock().unwrap();
         kept.live.retain(|_, live| live.state.strong_count() > 0);
+        // Only discount a `made_of` base if that base is itself accounted for in `kept.live`
+        // (so replacing a keyless entry never hides live extent memory, review 272 #1523).
+        let live_states: Vec<(Arc<State>, Option<(Weak<State>, Changes)>)> = kept
+            .live
+            .values()
+            .filter_map(|live| Some((live.state.upgrade()?, live.made_of.clone())))
+            .collect();
+        let live_ptrs: std::collections::HashSet<*const State> =
+            live_states.iter().map(|(s, _)| Arc::as_ptr(s)).collect();
         // Each map, with the most of what its states hold of their own: one made of none, or of
         // one held no more, all of it.
         let mut maps: Vec<(Arc<State>, Changes)> = Vec::new();
-        for live in kept.live.values() {
-            let Some(state) = live.state.upgrade() else { continue };
+        for (state, made_of) in live_states {
             let len = state.extents.len();
-            let made_of = live.made_of.as_ref().filter(|(made_of, _)| made_of.strong_count() > 0);
+            let made_of = made_of
+                .as_ref()
+                .filter(|(base, _)| base.strong_count() > 0 && live_ptrs.contains(&base.as_ptr()));
             let own = made_of.map_or(Changes::all(len), |(_, changes)| changes.within(len));
             match maps.iter_mut().find(|(other, _)| other.extents.ptr_eq(&state.extents)) {
                 Some((_, most)) if own.bytes() > most.bytes() => *most = own,
@@ -1278,13 +1356,28 @@ fn placed(
 }
 
 /// The state checkpoint `key` of `cell`, whose object holds `bytes`, holds: cladefs: read holding
-/// `keys` (TASK-411.3).
-fn checkpoint(key: &str, bytes: &[u8], cell: CellId, keys: &Ring) -> Result<State, Error> {
-    let state = crate::checkpoint::decode_under(bytes, &keys.of(cell.id))?;
+/// `keys` (TASK-411.3), returning also the signing key ID (if encrypted) and verifying placement
+/// (`state.cell == cell` and `state.through == Some(segment)`) (review 272 #1520, #1525).
+fn checkpoint(
+    key: &str,
+    bytes: &[u8],
+    cell: CellId,
+    keys: &Ring,
+) -> Result<(State, extent_frame::KeyId), Error> {
+    let (state, auth_key) = crate::checkpoint::decode_under_with_key(bytes, &keys.of(cell.id))?;
     if state.cell != cell {
         return Err(Error::Corrupt(format!("{key} holds a checkpoint of {}", state.cell)));
     }
-    Ok(state)
+    if let layout::Kind::Checkpoint { segment, .. } = layout::kind(key)
+        && state.through != Some(segment)
+    {
+        return Err(Error::Corrupt(format!(
+            "{key} holds a checkpoint through {:?}, not segment {}",
+            state.through,
+            base32_id::Short(segment)
+        )));
+    }
+    Ok((state, auth_key))
 }
 
 /// The newest of `cell`'s checkpoints `listed` as of its segment `at` or before that is valid for
@@ -1594,7 +1687,8 @@ fn own_origin(cell: CellId) -> Attempt {
 }
 
 /// Reads only a checkpoint's tail (`object::tail`) and decodes its `TableFooter` and extent-less
-/// `State`, verifying `state.cell == cell`.
+/// `State`, verifying `state.cell == cell` and `state.through == Some(segment)` (review 272
+/// #1525).
 async fn checkpoint_tail(
     bucket: &impl Bucket,
     key: &str,
@@ -1604,6 +1698,15 @@ async fn checkpoint_tail(
     let (footer, state) = crate::checkpoint::Table::decode(tail.footer())?.into_parts();
     if state.cell != cell {
         return Err(Error::Corrupt(format!("{key} holds a checkpoint of {}", state.cell)));
+    }
+    if let layout::Kind::Checkpoint { segment, .. } = layout::kind(key)
+        && state.through != Some(segment)
+    {
+        return Err(Error::Corrupt(format!(
+            "{key} holds a checkpoint through {:?}, not segment {}",
+            state.through,
+            base32_id::Short(segment)
+        )));
     }
     Ok(Some((tail, footer, state)))
 }
@@ -1753,7 +1856,9 @@ async fn attempt_keys<B: Bucket>(
                 return Err(Attempt::Failed(Error::Corrupt(key)));
             };
             from = through.checked_add(1).ok_or_else(|| {
-                Attempt::Failed(Error::Corrupt(format!("{key}: checkpoint through segment overflow")))
+                Attempt::Failed(Error::Corrupt(format!(
+                    "{key}: checkpoint through segment overflow"
+                )))
             })?;
             replay_state = State {
                 begun: cp_state.begun,
@@ -2486,42 +2591,63 @@ mod tests {
         };
         // Budget fits 4 extents (4 * ENTRY_BYTES), so two 3-extent states exceed it.
         let decoded = Decoded::with_max_bytes(4 * ENTRY_BYTES);
-        let first = decoded.keep("cp/1", make(1, 3), true);
+        let no_keys = extent_frame::NoKeys;
+        let first =
+            decoded.keep("cp/1", make(1, 3), test_cell(1), &no_keys, CachedAuth::Unauthenticated);
         assert_eq!(decoded.kept_bytes(), 3 * ENTRY_BYTES);
-        let second = decoded.keep("cp/2", make(2, 3), true);
+        let second =
+            decoded.keep("cp/2", make(2, 3), test_cell(2), &no_keys, CachedAuth::Unauthenticated);
         // `cp/1` evicted from strong cache to stay within 4 * ENTRY_BYTES, but still shared while
         // `first` is held.
         assert_eq!(decoded.kept_bytes(), 3 * ENTRY_BYTES);
-        assert!(Arc::ptr_eq(&decoded.get("cp/1", true).unwrap(), &first));
-        assert!(Arc::ptr_eq(&decoded.get("cp/2", true).unwrap(), &second));
+        assert!(Arc::ptr_eq(&decoded.get("cp/1", test_cell(1), &no_keys).unwrap(), &first));
+        assert!(Arc::ptr_eq(&decoded.get("cp/2", test_cell(2), &no_keys).unwrap(), &second));
         drop(first);
-        assert!(decoded.get("cp/1", true).is_none());
+        assert!(decoded.get("cp/1", test_cell(1), &no_keys).is_none());
         // Oversized state (6 extents > 4-extent budget) is shared while held, then gone on drop.
         // A small fork rebased onto it while it is live must not stay pinned in `states` either,
         // or its persistent map would retain the oversized base after both close.
-        let huge = decoded.keep("cp/huge", make(3, 6), true);
+        let huge = decoded.keep(
+            "cp/huge",
+            make(3, 6),
+            test_cell(3),
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
         assert_eq!(decoded.kept_bytes(), 0);
-        assert!(Arc::ptr_eq(&decoded.get("cp/huge", true).unwrap(), &huge));
+        assert!(Arc::ptr_eq(&decoded.get("cp/huge", test_cell(3), &no_keys).unwrap(), &huge));
         let mut fork_state = make(3, 6);
         fork_state.extents.insert(
             ExtentId::new(30, 1),
             Location { key: "seg/30/1".into(), offset: 0, len: 4096 },
         );
-        let fork = decoded.keep("cp/huge-fork", fork_state, true);
+        let fork = decoded.keep(
+            "cp/huge-fork",
+            fork_state,
+            test_cell(3),
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
         assert_eq!(decoded.kept_bytes(), 0);
-        assert!(Arc::ptr_eq(&decoded.get("cp/huge-fork", true).unwrap(), &fork));
+        assert!(Arc::ptr_eq(&decoded.get("cp/huge-fork", test_cell(3), &no_keys).unwrap(), &fork));
         drop(huge);
         drop(fork);
-        assert!(decoded.get("cp/huge", true).is_none());
-        assert!(decoded.get("cp/huge-fork", true).is_none());
+        assert!(decoded.get("cp/huge", test_cell(3), &no_keys).is_none());
+        assert!(decoded.get("cp/huge-fork", test_cell(3), &no_keys).is_none());
         // Governor eviction drops remaining strong idle entries down to target.
         drop(second);
-        let _warm = decoded.keep("cp/warm", make(4, 2), true);
+        let _warm = decoded.keep(
+            "cp/warm",
+            make(4, 2),
+            test_cell(4),
+            &no_keys,
+            CachedAuth::Unauthenticated,
+        );
         drop(_warm);
         assert_eq!(decoded.kept_bytes(), 2 * ENTRY_BYTES);
         assert_eq!(decoded.evict_to(0), 2 * ENTRY_BYTES);
         assert_eq!(decoded.kept_bytes(), 0);
-        assert!(decoded.get("cp/warm", true).is_none());
+        assert!(decoded.get("cp/warm", test_cell(4), &no_keys).is_none());
     }
 
     /// Reproducer: `Writer::acknowledge_with_checkpoint` writes `checkpoints/<through>.<epoch>`
