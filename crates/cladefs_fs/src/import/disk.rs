@@ -817,8 +817,10 @@ impl DiskImporter {
         archive: &mut TarReader<impl Read>,
         size: u64,
     ) -> anyhow::Result<FileData> {
-        let next_logical =
-            self.logical_bytes.checked_add(size).ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+        let next_logical = self
+            .logical_bytes
+            .checked_add(size)
+            .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
         if next_logical > self.max_spill_bytes {
             return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
                 "image logical file data ({next_logical} bytes) exceeds disk import limit \
@@ -1624,8 +1626,9 @@ impl DiskImporter {
                         .with_context(|| format!("sizing {}", image_path.display()))?;
                     drop(img);
 
+                    let m_opt = xfs_mkfs_m_flag(&mkfs_xfs);
                     let output = Command::new(&mkfs_xfs)
-                        .args(["-q", "-b", "size=4096", "-m", "reflink=0"])
+                        .args(["-q", "-b", "size=4096", "-m", m_opt])
                         .arg(image_path)
                         .output()
                         .with_context(|| format!("running {}", mkfs_xfs.display()))?;
@@ -2025,8 +2028,9 @@ impl DiskImporter {
         img.set_len(self.disk_size).with_context(|| format!("sizing {}", image_path.display()))?;
         drop(img);
 
+        let m_opt = xfs_mkfs_m_flag(&mkfs_xfs);
         let output = Command::new(&mkfs_xfs)
-            .args(["-q", "-b", "size=4096", "-m", "reflink=0", "-p"])
+            .args(["-q", "-b", "size=4096", "-m", m_opt, "-p"])
             .arg(&proto_path)
             .arg(image_path)
             .output()
@@ -2918,6 +2922,36 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
     }
     Err(anyhow::Error::new(Errno::ENOENT)
         .context(format!("required host tool `{name}` not found in PATH or /usr/sbin:/sbin")))
+}
+
+/// Returns the `-m` option argument for `mkfs.xfs`: `"reflink=0,metadir=0"` when `mkfs.xfs`
+/// supports `metadir=0` (preventing newer xfsprogs from enabling the experimental metadata
+/// directory tree feature), otherwise `"reflink=0"`.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, &'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) =
+        cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(mkfs_xfs)
+    {
+        return cached;
+    }
+    let supported = std::process::Command::new(mkfs_xfs)
+        .args(["-m", "reflink=0,metadir=0"])
+        .output()
+        .is_ok_and(|out| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            !stderr.contains("unknown option")
+                && (stderr.contains("metadir=0|1") || stderr.contains("No device name specified"))
+        });
+    let flag = if supported { "reflink=0,metadir=0" } else { "reflink=0" };
+    cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(mkfs_xfs.to_path_buf(), flag);
+    flag
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -3972,5 +4006,53 @@ mod tests {
                 .join()
                 .unwrap();
         });
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn xfs_import_disables_metadir_when_supported() {
+        let mkfs_xfs = find_tool("mkfs.xfs").expect("mkfs.xfs must be installed on Linux");
+        let xfs_db = find_tool("xfs_db").expect("xfs_db must be installed on Linux");
+        let probe = std::process::Command::new(&mkfs_xfs)
+            .args(["-m", "reflink=0,metadir=0"])
+            .output()
+            .unwrap();
+        let probe_stderr = String::from_utf8_lossy(&probe.stderr);
+        let supports_metadir = !probe_stderr.contains("unknown option")
+            && (probe_stderr.contains("metadir=0|1")
+                || probe_stderr.contains("No device name specified"));
+        let expected_flag = if supports_metadir { "reflink=0,metadir=0" } else { "reflink=0" };
+        assert_eq!(xfs_mkfs_m_flag(&mkfs_xfs), expected_flag);
+
+        let dir = tempfile::tempdir().unwrap();
+        let host_root = dir.path().join("root");
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::write(host_root.join("hello"), b"world\n").unwrap();
+        let mut imp = DiskImporter::new(300 << 20, DiskFs::Xfs).unwrap();
+        imp.apply_host_dir(&host_root).unwrap();
+        let img_path = dir.path().join("out.xfs");
+        imp.materialize_xfs(&img_path).unwrap();
+
+        let out = std::process::Command::new(&xfs_db)
+            .args(["-r", "-c", "sb 0", "-c", "print features_incompat"])
+            .arg(&img_path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "xfs_db failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        // `features_incompat = 0x...`; `XFS_SB_FEAT_INCOMPAT_METADIR` is bit `1 << 8` (`0x100`).
+        let hex = stdout
+            .split("0x")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .unwrap_or_else(|| panic!("unexpected xfs_db output: {stdout:?}"));
+        let incompat = u32::from_str_radix(hex, 16)
+            .unwrap_or_else(|e| panic!("parsing features_incompat {hex:?}: {e}"));
+        const XFS_SB_FEAT_INCOMPAT_METADIR: u32 = 1 << 8;
+        assert_eq!(
+            incompat & XFS_SB_FEAT_INCOMPAT_METADIR,
+            0,
+            "XFS image enabled experimental metadir feature (features_incompat = 0x{incompat:x})"
+        );
     }
 }

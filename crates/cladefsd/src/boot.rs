@@ -369,7 +369,19 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        Ok(None) => Ok(()),
+        Ok(None) => {
+            let gates = daemon.host.bucket_host().ratchet().snapshot();
+            if gates.storage < formats::gates::CURRENT_STORAGE {
+                log::warn!(
+                    "cladefsd: home bucket has no `formats` object; pinning format gates to \
+                     pre-ratchet defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` \
+                     once all nodes are upgraded",
+                    gates.storage,
+                    gates.fxfs
+                );
+            }
+            Ok(())
+        }
         Err(err) => anyhow::bail!("loading home bucket format gates: {err}"),
     }
 }

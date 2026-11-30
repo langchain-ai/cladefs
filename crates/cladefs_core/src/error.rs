@@ -74,6 +74,17 @@ impl Error {
             })
     }
 
+    /// If this error was caused by a bucket format ratchet gate refusal, returns
+    /// `(family, needed, gated)`.
+    pub fn format_gated(&self) -> Option<(&'static str, u32, u32)> {
+        self.0.chain().find_map(|cause| match cause.downcast_ref::<bucket_cell::Error>() {
+            Some(bucket_cell::Error::FormatGated { family, needed, gated }) => {
+                Some((*family, *needed, *gated))
+            }
+            _ => None,
+        })
+    }
+
     /// Whether what failed waited for something busy and gave up: another process's lock of a
     /// cell (`local_cell`'s, which an extent daemon serving it holds).
     pub fn is_busy(&self) -> bool {

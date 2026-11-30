@@ -608,12 +608,60 @@ pub(super) fn capacity(open_cell: &OpenCell) -> Result<(u64, u64), Errno> {
     Ok((info.capacity, info.capacity - info.available))
 }
 
-/// Sets `open_cell`'s capacity to `capacity` bytes.
-async fn set_capacity<S>(open_cell: &Arc<S>, capacity: u64) -> Result<(), Errno>
-where
-    S: Borrow<OpenCell> + Send + Sync + 'static,
-{
-    (**open_cell).borrow().set_capacity(capacity).await
+/// Sets `open_cell`'s capacity to `capacity` bytes. For a closed `Kind::Disk` cell whose
+/// `BlockDevice` image is already initialized (`size > 0`), also grows and flushes the
+/// `BlockDevice` root so the next VM (or fork/version) sees the grown disk size.
+async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> {
+    let open_cell = &held.open_cell;
+    if open_cell.kind() == Some(Kind::Disk) {
+        let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
+        if capacity == 0 || !capacity.is_multiple_of(align) {
+            return Err(Errno::EINVAL);
+        }
+        let cell = Arc::clone(open_cell);
+        let (blocks, current) = blocking(move || {
+            let device = cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
+                log::error!("cladefsd: opening disk cell {} for resize: {err:#}", cell.cell());
+                Errno::EIO
+            })?;
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(device),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .map_err(|err| {
+                log::error!(
+                    "cladefsd: opening disk cell {}'s image for resize: {err:#}",
+                    cell.cell()
+                );
+                Errno::EIO
+            })?;
+            let current = blocks.size().map_err(|err| {
+                log::error!("cladefsd: reading disk cell {}'s size: {err:#}", cell.cell());
+                Errno::EIO
+            })?;
+            if current > capacity {
+                return Err(Errno::ENOTSUP);
+            }
+            Ok((blocks, current))
+        })
+        .await?;
+        open_cell.set_capacity(capacity).await?;
+        if current > 0 && current < capacity {
+            let cell_id = open_cell.cell();
+            blocking(move || {
+                blocks.resize(capacity).and_then(|()| blocks.flush()).map_err(|err| {
+                    log::error!(
+                        "cladefsd: resizing closed disk cell {cell_id} from {current} to \
+                         {capacity}: {err:#}"
+                    );
+                    Errno::EIO
+                })
+            })
+            .await?;
+        }
+        return Ok(());
+    }
+    open_cell.set_capacity(capacity).await
 }
 
 /// The cell a fork forks ([`Here`]), and whether it is open elsewhere: its writer's, live, or
@@ -813,6 +861,10 @@ pub(super) fn errno_of(what: std::fmt::Arguments<'_>, err: cladefs_core::Error) 
     if err.is_busy() {
         log::debug!("cladefsd: {what}: {err:#}");
         return Errno::EBUSY;
+    }
+    if err.format_gated().is_some() {
+        log::warn!("cladefsd: {what}: {err:#}");
+        return Errno::ENOTSUP;
     }
     err.errno().unwrap_or_else(|| {
         log::warn!("cladefsd: {what}: {err:#}");

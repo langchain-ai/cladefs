@@ -1078,7 +1078,7 @@ fn cladefsctl_makes_cells_of_images() {
 #[test]
 fn cladefsctl_and_daemon_import_disk_cells() {
     use cladefs::cladefsd::control::proto::{
-        ForkCellRequest, ImportFilesystem, ImportImageRequest,
+        ForkCellRequest, ImportFilesystem, ImportImageRequest, ResizeCellRequest,
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -1113,17 +1113,28 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .into_inner();
     assert_ne!(forked.cell, base.id);
     let forked_id = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
-    // Opening a `Kind::Disk` cell as Fxfs (`open`) is refused with EINVAL, while `open_disk` works.
+    // 2a. Growing the closed forked disk cell via `ResizeCell` succeeds and updates its capacity.
+    daemon
+        .runtime
+        .block_on(daemon.client.resize_cell(ResizeCellRequest {
+            tenant: forked_id.tenant,
+            cell: forked_id.id,
+            capacity: 32 << 20,
+        }))
+        .unwrap();
+    // Opening a `Kind::Disk` cell as Fxfs (`open`) is refused with EINVAL, while `open_disk` works
+    // and sees the resized 32 MiB capacity.
     let wrong_kind = cladefs::DaemonConnection::connect(&daemon.vms)
         .unwrap()
-        .open(forked_id.to_string(), 16 << 20)
+        .open(forked_id.to_string(), 32 << 20)
         .err()
         .expect("opening Kind::Disk cell as Fxfs must fail");
     assert_eq!(wrong_kind.errno(), Some(Errno::EINVAL), "{wrong_kind}");
     let disk_client = cladefs::DaemonConnection::connect(&daemon.vms)
         .unwrap()
-        .open_disk(forked_id.to_string(), 16 << 20)
+        .open_disk(forked_id.to_string(), 32 << 20)
         .unwrap();
+    assert_eq!(disk_client.info().unwrap().capacity, 32 << 20);
     drop(disk_client);
 
     // 2b. `cladefsctl create --kind disk` creates a `Kind::Disk` cell, and opening an Fxfs cell

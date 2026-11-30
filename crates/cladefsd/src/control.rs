@@ -862,6 +862,26 @@ async fn import_image(
     Ok(made)
 }
 
+/// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
+/// bucket's storage format gate is below `STORAGE_DISK_KIND` (3), pointing the operator at
+/// `cladefsctl ratchet <URL>`.
+fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
+    let gated = daemon.host.bucket_host().ratchet().storage();
+    let needed = bucket_cell::layout::STORAGE_DISK_KIND;
+    if gated < needed {
+        let url = cladefs_core::host_cell::host_bucket_url()
+            .filter(|u| !u.contains('@') && !u.contains('?'))
+            .unwrap_or_else(|| "URL".to_owned());
+        let message = format!(
+            "bucket storage format gate is {gated}, disk cells require storage version {needed}; \
+             run `cladefsctl ratchet {url}` to raise it"
+        );
+        log::warn!("cladefsd: {what}: {message}");
+        return Err(saying(Errno::ENOTSUP, message));
+    }
+    Ok(())
+}
+
 /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
 /// `block_device::BlockDevice` cell formatted as ext4 or XFS.
 async fn import_disk(
@@ -875,6 +895,7 @@ async fn import_disk(
     if options.ephemeral && options.make_version {
         return Err(status(Errno::EINVAL));
     }
+    check_disk_storage_gate(daemon, "importing disk cell")?;
     room_for_a_cell(daemon)?;
     let (disk, staging) = stage_for(daemon, tenant).await?;
     let (made, version) = match cells::import_disk(
@@ -984,7 +1005,10 @@ impl Cladefsd for Control {
             Ok(CellKind::Fxfs) => Kind::Fxfs,
             Ok(CellKind::Sqlite) => Kind::Sqlite,
             Ok(CellKind::Memory) => Kind::Memory,
-            Ok(CellKind::Disk) => Kind::Disk,
+            Ok(CellKind::Disk) => {
+                check_disk_storage_gate(&self.daemon, "creating disk cell")?;
+                Kind::Disk
+            }
             Err(_) => return Err(status(Errno::EINVAL)),
         };
         let pool = Arc::clone(self.disk_pool()?);
@@ -2130,6 +2154,66 @@ mod tests {
         assert_eq!(refused.code(), Code::ResourceExhausted);
         assert_eq!(errno(&refused), Some(Errno::ENOMEM));
         assert_eq!(refused.message(), "the host's memory is full: the daemon makes no cell more");
+    }
+
+    /// Storage-format-gated refusals for `Kind::Disk` (`ImportImage` and `CreateCell`) return a
+    /// `FAILED_PRECONDITION` (`ENOTSUP`) status naming the bucket's current storage gate, the
+    /// required version (3), and `cladefsctl ratchet`.
+    #[tokio::test]
+    async fn disk_storage_gate_refusal_mentions_ratchet() {
+        let daemon = Daemon::new();
+        daemon
+            .host
+            .bucket_host()
+            .ratchet()
+            .load(formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS })
+            .unwrap();
+        let grants = Arc::new(Grants::new(Arc::clone(&daemon), PathBuf::new()));
+        let control = Control { daemon, grants };
+
+        let import_err = Cladefsd::import_image(
+            &control,
+            Request::new(ImportImageRequest {
+                capacity: 16 << 20,
+                image: "/nonexistent/raw.img".into(),
+                reference: String::new(),
+                tenant: 0,
+                filesystem: ImportFilesystem::Raw.into(),
+                make_version: false,
+                ephemeral: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(import_err.code(), Code::FailedPrecondition);
+        assert_eq!(errno(&import_err), Some(Errno::ENOTSUP));
+        let msg = import_err.message();
+        assert!(msg.contains("storage format gate is 1"), "{msg}");
+        assert!(msg.contains("require storage version 3"), "{msg}");
+        assert!(msg.contains("cladefsctl ratchet"), "{msg}");
+
+        let create_err = Cladefsd::create_cell(
+            &control,
+            Request::new(CreateCellRequest {
+                capacity: 16 << 20,
+                token: None,
+                tenant: 0,
+                cell: 0,
+                kind: CellKind::Disk as i32,
+                fsync: FsyncLevel::Ordered as i32,
+                upload_interval_ms: None,
+                fast_wal: None,
+                ephemeral: false,
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(create_err.code(), Code::FailedPrecondition);
+        assert_eq!(errno(&create_err), Some(Errno::ENOTSUP));
+        let msg = create_err.message();
+        assert!(msg.contains("storage format gate is 1"), "{msg}");
+        assert!(msg.contains("require storage version 3"), "{msg}");
+        assert!(msg.contains("cladefsctl ratchet"), "{msg}");
     }
 
     /// A call of the API whose caller gives up, dropping what awaits its answer, runs to its end,

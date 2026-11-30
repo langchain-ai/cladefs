@@ -10006,3 +10006,137 @@ fn flush_behind_must_survive_transient_flush_error() {
          (still_pending={still_pending}, turns_after_emfile={turns_after_emfile}, turns_after_recovery={turns_after_recovery})"
     );
 }
+
+/// Growing a closed `Kind::Disk` cell (including a fork of a version whose initial cell
+/// capacity starts at `OpenCell::BLOCK_SIZE`) must also grow and flush its `BlockDevice` size so
+/// the next VM sees the grown disk size, while refusing shrinks below `BlockDevice::size()` and
+/// unaligned sizes, and leaving uninitialized (`size == 0`) disk cells at `0`.
+#[cfg(not(madsim))]
+#[test]
+fn closed_disk_cell_resize_grows_block_device() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let base = dir.path().join("base");
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+
+    let initial: u64 = 16 << 20;
+    let grown: u64 = 32 << 20;
+    control(async {
+        let id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &base,
+            (initial, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &base,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let seed_cell = Arc::clone(&cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(seed_cell, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(initial).unwrap();
+            blocks.write(0, &vec![0x5a; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let ver = cell.make_version(None).await.unwrap();
+        cladefs_core::open_cell::release(cell).await;
+
+        // Fork that version (its OpenCell capacity starts at `OpenCell::BLOCK_SIZE`, while the
+        // `BlockDevice` root holds `initial` = 16 MiB).
+        let fork = dir.path().join("fork");
+        crate::cells::fork_of_version(daemon, id, ver, fork.clone(), None).await.unwrap();
+
+        // Shrinking a closed disk cell below its current capacity is refused with EBUSY.
+        assert_eq!(crate::cells::resize(daemon, fork.clone(), 8 << 20).await, Err(Errno::EBUSY));
+        // Unaligned capacity is refused with EINVAL.
+        assert_eq!(
+            crate::cells::resize(daemon, fork.clone(), grown + 123).await,
+            Err(Errno::EINVAL)
+        );
+
+        // Growing the closed fork to 32 MiB updates both `OpenCell` capacity and `BlockDevice`
+        // size while preserving existing data and zero-filling the grown tail.
+        crate::cells::resize(daemon, fork.clone(), grown).await.unwrap();
+        let reopened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &fork,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(reopened.info().unwrap().capacity, grown);
+        let check_cell = Arc::clone(&reopened);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(check_cell, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            assert_eq!(blocks.size().unwrap(), grown);
+            let mut head = vec![0u8; 4096];
+            blocks.read(0, &mut head).unwrap();
+            assert_eq!(head, vec![0x5a; 4096]);
+            let mut tail = vec![0xffu8; 4096];
+            blocks.read(grown - 4096, &mut tail).unwrap();
+            assert_eq!(tail, vec![0u8; 4096]);
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(reopened).await;
+
+        // An uninitialized (`size == 0`) closed `Kind::Disk` cell updates `OpenCell` capacity
+        // while leaving `BlockDevice::size() == 0` until its first VM attach.
+        let empty = dir.path().join("empty");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &empty,
+            (initial, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        crate::cells::resize(daemon, empty.clone(), grown).await.unwrap();
+        let reopened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &empty,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(reopened.info().unwrap().capacity, grown);
+        let check_empty = Arc::clone(&reopened);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(check_empty, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            assert_eq!(blocks.size().unwrap(), 0);
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(reopened).await;
+    });
+}

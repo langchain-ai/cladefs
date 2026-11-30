@@ -325,8 +325,8 @@ pub enum Error {
     /// cladefs: a requested feature requires a newer storage format version than this bucket's
     /// active ratchet gate allows (doc-28): ratchet the bucket to enable it.
     #[error(
-        "{family} feature requires version {needed}, but this bucket is gated at version {gated}; \
-         ratchet the bucket with `cladefsctl ratchet` once all nodes are upgraded"
+        "bucket {family} format gate is {gated}, but this operation requires version {needed}; \
+         run `cladefsctl ratchet URL` once all nodes are upgraded"
     )]
     FormatGated { family: &'static str, needed: u32, gated: u32 },
     /// cladefs: the bucket's `formats` ratchet object is corrupt, incompatible with this build, or
