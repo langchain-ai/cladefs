@@ -12,14 +12,14 @@ use crate::errors::FxfsError;
 use crate::lsm_tree::Query;
 use crate::lsm_tree::types::{ItemRef, LayerIterator};
 use crate::object_handle::{ObjectHandle, ReadObjectHandle};
-use crate::object_store::allocator::Reservation;
+use crate::object_store::allocator::{Reservation, max_extent_size_for_block_size};
 use crate::object_store::extent_record::ExtentValue;
 use crate::object_store::journal::{checksums_record_bytes, mutation_record_bytes};
 use crate::object_store::object_record::{
     AttributeKey, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
 };
 use crate::object_store::store_object_handle::MAX_DATA_CHECKSUMS_PER_RECORD;
-use crate::object_store::transaction::{self, Mutation, Options, Transaction};
+use crate::object_store::transaction::{self, AllocatorMutation, Mutation, Options, Transaction};
 use crate::object_store::{Extent, HandleOwner};
 use anyhow::{Error, anyhow, bail, ensure};
 use std::cmp::{max, min};
@@ -326,34 +326,53 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             if journaled { checksums_record_bytes(&max_blocks, &[], true) } else { 0 };
         let chunk_blocks = MAX_DATA_CHECKSUMS_PER_RECORD as u64;
 
-        let run_cost = {
+        // Each allocated destination extent emits both an `AllocatorMutation::Allocate` record
+        // and an object-extent mapping mutation. Budget for the device's `max_extent` cap so a
+        // small `max_extent` cannot overflow `TRANSACTION_MAX_JOURNAL_USAGE` even when writing
+        // into a hole with barriers enabled (review 275 #1540).
+        let max_extent_bytes = max_extent_size_for_block_size(self.block_size())
+            .min(self.block_size().align_down(store.device().max_extent()))
+            .max(bs);
+        let max_extent_blocks = (max_extent_bytes / bs).max(1);
+        let per_dest_extent_cost = {
             let key =
                 ObjectKey::extent(self.object_id(), self.attribute_id(), write.blocks.clone());
             let no_sums = Checksums::fletcher(Vec::new());
             let value =
                 ExtentValue::with_checksum(max_blocks.extent, max_blocks.range.start, no_sums);
-            let mutation = Mutation::merge_object(key, ObjectValue::Extent(value));
-            mutation_record_bytes(store.store_object_id(), &mutation)
+            let map_mutation = Mutation::merge_object(key, ObjectValue::Extent(value));
+            let map_cost = mutation_record_bytes(store.store_object_id(), &map_mutation);
+            let alloc_mutation = Mutation::Allocator(AllocatorMutation::Allocate {
+                device_range: max_blocks.clone(),
+                owner_object_id: store.store_object_id(),
+            });
+            let alloc_cost = mutation_record_bytes(store.allocator().object_id(), &alloc_mutation);
+            map_cost.saturating_add(alloc_cost)
         };
 
-        let checksum_cost = |blocks: u64| -> u64 {
-            if !journaled || blocks == 0 {
+        let write_cost = |blocks: u64| -> u64 {
+            if blocks == 0 {
+                return 0;
+            }
+            let dest_extents = blocks.div_ceil(max_extent_blocks);
+            let dest_cost = dest_extents.saturating_mul(per_dest_extent_cost);
+            let checksum_cost = if !journaled {
                 0
             } else {
-                blocks * sum_size + blocks.div_ceil(chunk_blocks) * journal_header
-            }
+                blocks
+                    .saturating_mul(sum_size)
+                    .saturating_add(blocks.div_ceil(chunk_blocks).saturating_mul(journal_header))
+            };
+            dest_cost.saturating_add(checksum_cost)
         };
 
-        // Largest `k` in `1..=max_k` such that `base_cost + checksum_cost(k) <= room` (at least 1).
+        // Largest `k` in `1..=max_k` such that `base_cost + write_cost(k) <= room` (at least 1).
         let max_blocks_in = |base_cost: u64, max_k: u64| -> u64 {
-            if !journaled {
-                return max_k.max(1);
-            }
             let mut lo = 1u64;
             let mut hi = max_k.max(1);
             while lo < hi {
                 let mid = lo + (hi - lo).div_ceil(2);
-                if base_cost.saturating_add(checksum_cost(mid)) <= room {
+                if base_cost.saturating_add(write_cost(mid)) <= room {
                     lo = mid;
                 } else {
                     hi = mid - 1;
@@ -407,23 +426,16 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             {
                 let part = max(key.start, start)..min(key.end, end);
                 let blocks_before = (part.start - start) / bs;
-                if blocks_before > 0
-                    && run_cost
-                        .saturating_add(freed_cost)
-                        .saturating_add(checksum_cost(blocks_before))
-                        > room
+                if blocks_before > 0 && freed_cost.saturating_add(write_cost(blocks_before)) > room
                 {
-                    let k = max_blocks_in(run_cost.saturating_add(freed_cost), blocks_before);
+                    let k = max_blocks_in(freed_cost, blocks_before);
                     return Ok(Some(split_at_block(start + k * bs)));
                 }
                 let at = extent_offset + (part.start - key.start);
                 let part_blocks = ExtentRange::new(*extent, at..at + (part.end - part.start));
                 let ext_cost = self.cost_of_freeing(part_blocks);
                 let blocks_after = (part.end - start) / bs;
-                if run_cost
-                    .saturating_add(freed_cost)
-                    .saturating_add(ext_cost)
-                    .saturating_add(checksum_cost(blocks_after))
+                if freed_cost.saturating_add(ext_cost).saturating_add(write_cost(blocks_after))
                     > room
                 {
                     if blocks_before > 0 {
@@ -431,7 +443,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                     }
                     // This first extent starts at `start`; we must include at least 1 block of it.
                     let k = max_blocks_in(
-                        run_cost.saturating_add(freed_cost).saturating_add(ext_cost),
+                        freed_cost.saturating_add(ext_cost),
                         blocks_after.min(total_blocks - 1),
                     );
                     if k < total_blocks {
@@ -444,8 +456,8 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             iter.advance().await?;
         }
 
-        if run_cost.saturating_add(freed_cost).saturating_add(checksum_cost(total_blocks)) > room {
-            let k = max_blocks_in(run_cost.saturating_add(freed_cost), total_blocks - 1);
+        if freed_cost.saturating_add(write_cost(total_blocks)) > room {
+            let k = max_blocks_in(freed_cost, total_blocks - 1);
             return Ok(Some(split_at_block(start + k * bs)));
         }
 
@@ -1210,14 +1222,32 @@ mod tests {
         }
 
         journal.take();
-        let overwrite = vec![2u8; BLOCKS * bs];
-        file.write_many(&[(AT, &overwrite)])
+        // Write distinguishable per-block bytes with misaligned endpoints so read-back verifies
+        // both the full split write and untouched neighboring bytes (review 275 #1547).
+        let mut overwrite = vec![0u8; BLOCKS * bs - 200];
+        for (idx, chunk) in overwrite.chunks_mut(bs).enumerate() {
+            chunk.fill(((idx % 250) + 3) as u8);
+        }
+        let write_at = AT + 100;
+        file.write_many(&[(write_at, &overwrite)])
             .await
             .expect("single contiguous overwrite over fragmented extents must split into bounded transactions");
         let usages = journal.take();
         assert!(
             usages.iter().all(|usage| *usage <= TRANSACTION_MAX_JOURNAL_USAGE),
             "single contiguous write exceeded TRANSACTION_MAX_JOURNAL_USAGE: {usages:?}"
+        );
+        let got = file.read_bytes(AT..AT + (BLOCKS * bs) as u64).await.expect("read back");
+        assert_eq!(got.len(), BLOCKS * bs);
+        assert!(got[..100].iter().all(|&b| b == 1), "leading untouched bytes must remain 1");
+        assert_eq!(
+            &got[100..100 + overwrite.len()],
+            overwrite.as_slice(),
+            "written range mismatch"
+        );
+        assert!(
+            got[100 + overwrite.len()..].iter().all(|&b| b == 1),
+            "trailing untouched bytes must remain 1"
         );
         fsck(fs.clone()).await.expect("fsck failed");
         fs.close().await.expect("close failed");
@@ -1280,6 +1310,16 @@ mod tests {
         assert_eq!(&contents[..bs], payload.as_slice(), "first transaction bytes committed");
 
         let props = file.get_properties().await.expect("get_properties");
+        assert_eq!(
+            props.modification_time,
+            Timestamp::from_nanos(123_456),
+            "mtime must be updated on first modifying transaction"
+        );
+        assert_eq!(
+            props.change_time,
+            Timestamp::from_nanos(123_456),
+            "ctime must be updated on first modifying transaction"
+        );
         let mode = props.posix_attributes.expect("posix_attributes").mode;
         assert_eq!(
             mode & 0o6000,

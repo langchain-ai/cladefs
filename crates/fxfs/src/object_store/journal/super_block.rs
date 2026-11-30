@@ -477,6 +477,13 @@ struct RootState {
     /// Block-aligned journal offset up to which superseded journal blocks have had
     /// `device.free_extents()` complete, waiting for the next barrier to seal their frees.
     unsealed_journal_freed_to: u64,
+    /// Candidate super-block extents from prior failed/uncertain `save()` calls that still need
+    /// reconciliation against `Root::read` and/or retry of `device.free_extents()` before removing
+    /// their accounting from `KnownSystem.in_flight` (review 275 #1542, #1543).
+    reconcile_extents: Vec<ExtentId>,
+    /// Set when both `commit_root` and the follow-up `Root::read` failed so the next `save()`
+    /// refreshes `state.root` from the device before updating or freeing candidate extents.
+    needs_root_reconcile: bool,
 }
 
 /// Sync snapshot of live/unfreed system extents for leak and byte-counting oracles.
@@ -677,6 +684,55 @@ impl SuperBlockManager {
     ) -> Result<(), Error> {
         let device = filesystem.device();
         let cell = device.cell();
+        // Reconcile any candidate super-block extents whose prior `commit_root` had an uncertain
+        // outcome + failed readback or whose cleanup `free_extents` failed (review 275 #1542,
+        // #1543).
+        let to_free_reconcile: Vec<ExtentId> = {
+            let mut state = self.state.lock().await;
+            if state.needs_root_reconcile {
+                let durable = Root::read(device.as_ref())
+                    .await
+                    .context("Failed to reconcile durable root")?;
+                if let Some(old) = state.root.super_block.clone()
+                    && durable.retired_super_block.contains(&old.extent)
+                {
+                    state.retired_sizes.insert(old.extent, old.len());
+                }
+                state.retired_sizes.retain(|e, _| durable.retired_super_block.contains(e));
+                state.root = durable;
+                state.unsealed_super_blocks.clear();
+                state.unsealed_journal_freed_to =
+                    state.unsealed_journal_freed_to.max(state.root.journal_freed_to);
+                state.needs_root_reconcile = false;
+                self.sync_known(&state);
+            }
+            if state.reconcile_extents.is_empty() {
+                Vec::new()
+            } else {
+                let RootState { root, reconcile_extents, .. } = &mut *state;
+                let active = root.super_block.as_ref().map(|sb| sb.extent);
+                let retired = &root.retired_super_block;
+                reconcile_extents.retain(|e| {
+                    let accounted = Some(*e) == active || retired.contains(e);
+                    if accounted {
+                        self.known.lock().in_flight.retain(|(in_e, _)| in_e != e);
+                    }
+                    !accounted
+                });
+                reconcile_extents.clone()
+            }
+        };
+        if !to_free_reconcile.is_empty() {
+            let results = device.free_extents(&to_free_reconcile).await;
+            let mut state = self.state.lock().await;
+            let mut known = self.known.lock();
+            for (&extent, res) in to_free_reconcile.iter().zip(results) {
+                if res.is_ok() {
+                    state.reconcile_extents.retain(|e| *e != extent);
+                    known.in_flight.retain(|(e, _)| *e != extent);
+                }
+            }
+        }
         // If prior `free_extents` failures left `retired_super_block` full, retry freeing them
         // before adding another retired super-block so `commit_root` never exceeds
         // `MAX_ROOT_RETIRED`.
@@ -747,37 +803,76 @@ impl SuperBlockManager {
             // Never free `new_extent.extent` without first verifying via `device.root()` that the
             // durable `Root` does not reference it (board 15278): `commit_root` may have persisted
             // the new `Root` before returning an uncertain/lost-reply transport error.
-            let mut state = self.state.lock().await;
-            match Root::read(device.as_ref()).await {
-                Ok(durable)
-                    if durable.super_block.as_ref().map(|sb| sb.extent)
-                        != Some(new_extent.extent)
-                        && !durable.retired_super_block.contains(&new_extent.extent) =>
-                {
-                    drop(state);
-                    let _ = device.free_extents(&[new_extent.extent]).await;
-                    self.known.lock().in_flight.retain(|(e, _)| *e != new_extent.extent);
-                }
-                Ok(durable) => {
-                    if let Some(old) = state.root.super_block.clone()
-                        && durable.retired_super_block.contains(&old.extent)
+            let confirmed_published = {
+                let mut state = self.state.lock().await;
+                match Root::read(device.as_ref()).await {
+                    Ok(durable)
+                        if durable.super_block.as_ref().map(|sb| sb.extent)
+                            == Some(new_extent.extent) =>
                     {
-                        state.retired_sizes.insert(old.extent, old.len());
+                        // Publication succeeded durably despite the lost-reply transport error:
+                        // sync `RootState` and continue through the normal post-commit reclaim
+                        // path so background compaction does not terminate the journal (review
+                        // 275 #1541).
+                        if let Some(old) = state.root.super_block.clone()
+                            && durable.retired_super_block.contains(&old.extent)
+                        {
+                            state.retired_sizes.insert(old.extent, old.len());
+                        }
+                        state.retired_sizes.retain(|e, _| durable.retired_super_block.contains(e));
+                        state.root = durable;
+                        state.unsealed_super_blocks.clear();
+                        state.unsealed_journal_freed_to =
+                            state.unsealed_journal_freed_to.max(state.root.journal_freed_to);
+                        self.sync_known(&state);
+                        true
                     }
-                    state.retired_sizes.retain(|e, _| durable.retired_super_block.contains(e));
-                    state.root = durable;
-                    state.unsealed_super_blocks.clear();
-                    state.unsealed_journal_freed_to =
-                        state.unsealed_journal_freed_to.max(state.root.journal_freed_to);
-                    self.sync_known(&state);
+                    Ok(durable) if durable.retired_super_block.contains(&new_extent.extent) => {
+                        if let Some(old) = state.root.super_block.clone()
+                            && durable.retired_super_block.contains(&old.extent)
+                        {
+                            state.retired_sizes.insert(old.extent, old.len());
+                        }
+                        state.retired_sizes.retain(|e, _| durable.retired_super_block.contains(e));
+                        state.root = durable;
+                        state.unsealed_super_blocks.clear();
+                        state.unsealed_journal_freed_to =
+                            state.unsealed_journal_freed_to.max(state.root.journal_freed_to);
+                        self.known.lock().in_flight.retain(|(e, _)| *e != new_extent.extent);
+                        self.sync_known(&state);
+                        false
+                    }
+                    Ok(_) => {
+                        drop(state);
+                        let results = device.free_extents(&[new_extent.extent]).await;
+                        if results.first().is_some_and(Result::is_ok) {
+                            self.known.lock().in_flight.retain(|(e, _)| *e != new_extent.extent);
+                        } else {
+                            // Retain `in_flight` accounting and queue for retry on the next `save`
+                            // if freeing the unpublished candidate failed (review 275 #1543).
+                            let mut state = self.state.lock().await;
+                            if !state.reconcile_extents.contains(&new_extent.extent) {
+                                state.reconcile_extents.push(new_extent.extent);
+                            }
+                        }
+                        false
+                    }
+                    Err(_) => {
+                        // Cannot determine whether `commit_root` persisted `new_extent`: leave it
+                        // intact in `known.in_flight` and record it for reconciliation on the next
+                        // `save()` rather than risking freeing an active super-block or leaking
+                        // its accounting indefinitely (board 15278, review 275 #1542).
+                        state.needs_root_reconcile = true;
+                        if !state.reconcile_extents.contains(&new_extent.extent) {
+                            state.reconcile_extents.push(new_extent.extent);
+                        }
+                        false
+                    }
                 }
-                Err(_) => {
-                    // Cannot determine whether `commit_root` persisted `new_extent`: leave it
-                    // intact and keep it in `known.in_flight` rather than risking freeing an active
-                    // super-block extent.
-                }
+            };
+            if !confirmed_published {
+                return Err(err);
             }
-            return Err(err);
         }
 
         // Now that `commit_root` has atomically switched to `new_extent`, free the superseded
@@ -1893,17 +1988,21 @@ mod tests {
 
         // Trigger a super-block compaction whose `SuperBlockManager::save` `commit_root` persists
         // the new `Root` (pointing to `new_extent`) and then fails with a lost-reply error.
+        // Because readback confirms `new_extent` is active, compaction must succeed cleanly and
+        // keep the journal alive for subsequent writes (board 15278, review 275 #1541).
         *fail_on_super_block_change.lock() = Some(old_sb);
-        let err =
-            fs.journal().force_compact().await.expect_err("expected uncertain commit_root failure");
-        assert!(format!("{err:#}").contains("uncertain lost commit_root reply"), "{err:#}");
+        fs.journal()
+            .force_compact()
+            .await
+            .expect("confirmed super-block publication must succeed despite lost reply");
 
-        // Seal the `free_extents(&[new_extent.extent])` issued by `SuperBlockManager::save` (as
-        // the next journal write/barrier or flush on the device does), then snapshot and remount.
+        // Verify the journal stays healthy and accepts further compactions before remounting.
+        fs.journal().force_compact().await.expect("follow-up compaction must succeed");
+
         fs.device().flush().await.expect("flush failed");
         let snapped = fs.device().snapshot().expect("snapshot failed");
         snapped.reopen(false);
-        let _ = fs.close().await;
+        fs.close().await.expect("close failed");
 
         // The active super-block extent named by the committed `Root` must still exist so the
         // filesystem can mount cleanly after an uncertain `commit_root` error.

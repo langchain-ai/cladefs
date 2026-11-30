@@ -2952,7 +2952,9 @@ fn debugfs_quote_token(token: &str) -> anyhow::Result<String> {
     {
         return Err(refused(format!("invalid xattr name {token:?}")));
     }
-    Ok(token.to_owned())
+    // Wrap in double quotes so `debugfs`'s libss parser never splits commands on `;` or `#`
+    // inside a valid Linux xattr name (board 15306).
+    Ok(format!("\"{token}\""))
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -3590,6 +3592,7 @@ mod tests {
             ("user.leaked", flag.as_bytes()),
             ("user.empty", b""),
             ("user.bin", b"\x00\xff-r"),
+            ("user.semi;quit", b"after-semi"),
         ])])
         .unwrap();
         let img_val = dir.path().join("ext4-val.img");

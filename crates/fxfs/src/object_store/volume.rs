@@ -527,28 +527,27 @@ mod tests {
         }
         assert!(vol.parent_objects().is_empty(), "volume should have no persistent layers yet");
 
-        // Hold the volume directory lock so `acquire_transaction_for_remove_volume` reads empty
-        // `parent_objects()` on iteration 1 and parks waiting for `new_transaction`.
-        let blocker = root_store
-            .new_transaction(
-                lock_keys![LockKey::object(
-                    root.volume_directory().store().store_object_id(),
-                    root.volume_directory().object_id(),
-                )],
-                Options::default(),
-            )
-            .await
-            .expect("blocker txn");
+        // Hold `LockKey::flush(vol)` so `acquire_transaction_for_remove_volume` reads empty
+        // `parent_objects()` on iteration 1 and parks deterministically on the flush lock
+        // (without deadlocking against `vol.flush()`, which also requires `LockKey::flush`,
+        // review 275 #1539).
+        let flush_guard =
+            fs.lock_manager().write_lock(lock_keys![LockKey::flush(vol.store_object_id())]).await;
 
         let mut acquire_fut = pin!(root.acquire_transaction_for_remove_volume("vol", [], false));
         assert!(
             futures::poll!(acquire_fut.as_mut()).is_pending(),
-            "acquire_transaction_for_remove_volume must park waiting on volume_dir lock"
+            "acquire_transaction_for_remove_volume must park waiting on volume flush lock"
         );
 
-        // While `acquire_transaction_for_remove_volume` is parked, flush `vol` to create a new
-        // persistent layer and share it (refs = 2, as a volume snapshot does).
-        vol.flush().await.expect("concurrent flush");
+        // While `acquire_transaction_for_remove_volume` is parked, flush `vol` under our held
+        // flush guard to create a new persistent layer and share it (refs = 2, as a snapshot
+        // does).
+        vol.flush_guarded_with_reason(crate::filesystem::FlushReason::Journal(
+            crate::filesystem::ForceMajor::False,
+        ))
+        .await
+        .expect("concurrent flush");
         let new_layers = vol.parent_objects();
         assert!(!new_layers.is_empty(), "flush must create at least one persistent layer");
         for &layer in &new_layers {
@@ -563,13 +562,27 @@ mod tests {
             ref_txn.commit().await.expect("commit ref bump");
         }
 
-        // Release `blocker`; `acquire_transaction_for_remove_volume` wakes up, checks only
-        // `id == object_id`, and returns a transaction that does NOT lock `new_layers`.
-        drop(blocker);
+        // Release `flush_guard`; `acquire_transaction_for_remove_volume` wakes up, detects that
+        // `parent_objects()` grew, drops and reacquires the transaction with every new layer
+        // locked.
+        drop(flush_guard);
         let (_, txn) = acquire_fut.await.expect("acquire_transaction_for_remove_volume");
 
+        // Verify a competing transaction locking each newly flushed layer is blocked while `txn`
+        // is held, proving `txn` actually holds `LockKey::object(root_store, layer)`.
+        for &layer in &new_layers {
+            let mut competing = pin!(root_store.new_transaction(
+                lock_keys![LockKey::object(root_store.store_object_id(), layer)],
+                Options::default(),
+            ));
+            assert!(
+                futures::poll!(competing.as_mut()).is_pending(),
+                "newly flushed layer {layer} must be locked by the remove-volume transaction"
+            );
+        }
+
         // `delete_volume` decrements `new_layers` refs (2 -> 1), mutating each layer object in
-        // `root_store` without holding `LockKey::object(root_store, layer)`.
+        // `root_store` under its held lock.
         root.delete_volume("vol", txn, || {}).await.expect("delete_volume");
         fs.close().await.expect("close");
     }
