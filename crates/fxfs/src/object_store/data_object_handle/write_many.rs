@@ -9,21 +9,27 @@
 use super::DataObjectHandle;
 use crate::checksum::{Checksum, Checksums};
 use crate::errors::FxfsError;
+use crate::lsm_tree::Query;
+use crate::lsm_tree::types::{ItemRef, LayerIterator};
 use crate::object_handle::{ObjectHandle, ReadObjectHandle};
-use crate::object_store::HandleOwner;
 use crate::object_store::allocator::Reservation;
 use crate::object_store::extent_record::ExtentValue;
 use crate::object_store::journal::{checksums_record_bytes, mutation_record_bytes};
-use crate::object_store::object_record::{ObjectKey, ObjectValue, Timestamp};
+use crate::object_store::object_record::{
+    AttributeKey, ObjectKey, ObjectKeyData, ObjectValue, Timestamp,
+};
 use crate::object_store::store_object_handle::MAX_DATA_CHECKSUMS_PER_RECORD;
 use crate::object_store::transaction::{self, Mutation, Options, Transaction};
+use crate::object_store::{Extent, HandleOwner};
 use anyhow::{Error, anyhow, bail, ensure};
+use std::cmp::{max, min};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use storage_device::{ExtentId, ExtentRange, SealedExtent};
 
-/// cladefs: optional metadata updates committed atomically in the last transaction of
-/// [`DataObjectHandle::write_many_with_attrs`], avoiding a second transaction per write.
+/// cladefs: optional metadata updates committed atomically in each modifying transaction of
+/// [`DataObjectHandle::write_many_with_attrs`], avoiding a second transaction per write and
+/// ensuring partial failures never leave modified bytes privileged (board 15298).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct WriteAttrs {
     /// Update both `modification_time` and `change_time` to this timestamp.
@@ -95,18 +101,24 @@ impl<S: HandleOwner> DataObjectHandle<S> {
     /// transaction refused is dropped and tried again once, unpacked: in an extent of its own,
     /// minted for it, which no other write reaches before it, and no barrier seals therefore. A
     /// device that refuses that too fails the writes with its error.
-    async fn write_many_paid(
+    async fn write_many_paid<'d>(
         &self,
-        writes: &[(u64, &[u8])],
+        writes: &[(u64, &'d [u8])],
         reserved: Option<&Reservation>,
         attrs: WriteAttrs,
     ) -> Result<bool, Error> {
-        let writes = self.blocks_of(writes)?;
-        let mut rest = &writes[..];
+        enum NextStep<'d> {
+            Advance(usize),
+            ReplaceHead(BlocksWrite<'d>),
+        }
+
+        let mut writes = self.blocks_of(writes)?;
+        let mut start = 0;
         let mut mode_changed = false;
-        while !rest.is_empty() {
+        while start < writes.len() {
             let mut packed = true;
-            let (mut transaction, after) = loop {
+            let (transaction, txn_mode_changed, next_step) = loop {
+                let rest = &writes[start..];
                 let mut transaction = match reserved {
                     None => self.new_transaction().await?,
                     Some(reserved) => {
@@ -122,9 +134,32 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                         self.new_transaction_with_options(options).await?
                     }
                 };
-                let (writes, after) = rest.split_at(self.writes_in_room(&transaction, rest));
-                match self.txn_write_blocks(&mut transaction, writes, packed).await {
-                    Ok(()) => break (transaction, after),
+                // Apply privilege clearing (`S_ISUID`/`S_ISGID`, `security.capability`) and
+                // timestamps in every modifying transaction starting with the first so partial
+                // failures never leave attacker-modified bytes privileged (board 15298), and do so
+                // before `writes_in_room` so `transaction.room()` accounts for the attr mutations.
+                let txn_mode_changed = self.txn_apply_write_attrs(&mut transaction, attrs).await?;
+                let count = self.writes_in_room(&transaction, rest);
+                let (res, next_step) = if count > 0 {
+                    (
+                        self.txn_write_blocks(&mut transaction, &rest[..count], packed).await,
+                        NextStep::Advance(count),
+                    )
+                } else if let Some((left, right)) =
+                    self.fit_first_write(&rest[0], transaction.room()).await?
+                {
+                    (
+                        self.txn_write_blocks(&mut transaction, &[left], packed).await,
+                        NextStep::ReplaceHead(right),
+                    )
+                } else {
+                    (
+                        self.txn_write_blocks(&mut transaction, &rest[..1], packed).await,
+                        NextStep::Advance(1),
+                    )
+                };
+                match res {
+                    Ok(()) => break (transaction, txn_mode_changed, next_step),
                     Err(error)
                         if packed && error.chain().any(|cause| cause.is::<SealedExtent>()) =>
                     {
@@ -133,9 +168,6 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                     Err(error) => return Err(error),
                 }
             };
-            if after.is_empty() {
-                mode_changed = self.txn_apply_write_attrs(&mut transaction, attrs).await?;
-            }
             // cladefs: fault injection, a crash between the bytes and the commit (`FAIL_COMMITS`).
             let injected = FAIL_COMMITS
                 .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1))
@@ -144,7 +176,11 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 return Err(anyhow!(FxfsError::Internal).context("write_many: an injected failure"));
             }
             transaction.commit().await?;
-            rest = after;
+            mode_changed |= txn_mode_changed;
+            match next_step {
+                NextStep::Advance(count) => start += count,
+                NextStep::ReplaceHead(right) => writes[start] = right,
+            }
         }
         Ok(mode_changed)
     }
@@ -253,7 +289,7 @@ impl<S: HandleOwner> DataObjectHandle<S> {
                 (run(write), covered, covered.div_ceil(chunk_blocks))
             };
             let cost = covered * per_block + run_cost + header_chunks * journal_header;
-            if held > 0 && cost > room {
+            if cost > room {
                 break;
             }
             room = room.saturating_sub(cost);
@@ -262,6 +298,158 @@ impl<S: HandleOwner> DataObjectHandle<S> {
             held += 1;
         }
         held
+    }
+
+    /// cladefs: when a single contiguous `BlocksWrite` has conservative worst-case cost exceeding
+    /// `room`, inspects the file's actual extents in `write.blocks` and splits `write` at a
+    /// block-aligned boundary if needed so the first piece fits within `room` (board 15297).
+    /// Returns `None` if the entire `write` already fits (e.g. an unfragmented/empty large write).
+    async fn fit_first_write<'d>(
+        &self,
+        write: &BlocksWrite<'d>,
+        room: u64,
+    ) -> Result<Option<(BlocksWrite<'d>, BlocksWrite<'d>)>, Error> {
+        let store = self.store();
+        let bs = self.block_size().get();
+        let start = write.blocks.start;
+        let end = write.blocks.end;
+        let total_blocks = (end - start) / bs;
+        if total_blocks <= 1 {
+            return Ok(None);
+        }
+
+        let journaled = !store.filesystem().options().barriers_enabled;
+        let extent = ExtentId::new(u64::MAX, u64::MAX);
+        let max_blocks = ExtentRange::new(extent, u32::MAX as u64..u32::MAX as u64);
+        let sum_size = (journaled as u64) * size_of::<Checksum>() as u64;
+        let journal_header =
+            if journaled { checksums_record_bytes(&max_blocks, &[], true) } else { 0 };
+        let chunk_blocks = MAX_DATA_CHECKSUMS_PER_RECORD as u64;
+
+        let run_cost = {
+            let key =
+                ObjectKey::extent(self.object_id(), self.attribute_id(), write.blocks.clone());
+            let no_sums = Checksums::fletcher(Vec::new());
+            let value =
+                ExtentValue::with_checksum(max_blocks.extent, max_blocks.range.start, no_sums);
+            let mutation = Mutation::merge_object(key, ObjectValue::Extent(value));
+            mutation_record_bytes(store.store_object_id(), &mutation)
+        };
+
+        let checksum_cost = |blocks: u64| -> u64 {
+            if !journaled || blocks == 0 {
+                0
+            } else {
+                blocks * sum_size + blocks.div_ceil(chunk_blocks) * journal_header
+            }
+        };
+
+        // Largest `k` in `1..=max_k` such that `base_cost + checksum_cost(k) <= room` (at least 1).
+        let max_blocks_in = |base_cost: u64, max_k: u64| -> u64 {
+            if !journaled {
+                return max_k.max(1);
+            }
+            let mut lo = 1u64;
+            let mut hi = max_k.max(1);
+            while lo < hi {
+                let mid = lo + (hi - lo).div_ceil(2);
+                if base_cost.saturating_add(checksum_cost(mid)) <= room {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            lo
+        };
+
+        let split_at_block = |split_at: u64| -> (BlocksWrite<'d>, BlocksWrite<'d>) {
+            debug_assert!(split_at > start && split_at < end && (split_at - start) % bs == 0);
+            let offset = (split_at - write.range.start) as usize;
+            let left = BlocksWrite {
+                range: write.range.start..split_at,
+                blocks: start..split_at,
+                data: &write.data[..offset],
+            };
+            let right = BlocksWrite {
+                range: split_at..write.range.end,
+                blocks: split_at..end,
+                data: &write.data[offset..],
+            };
+            (left, right)
+        };
+
+        let layer_set = store.tree().layer_set();
+        let mut merger = layer_set.merger();
+        let mut iter = merger
+            .query(Query::FullRange(&ObjectKey::attribute(
+                self.object_id(),
+                self.attribute_id(),
+                AttributeKey::Extent(Extent(start..end).search_key()),
+            )))
+            .await?;
+
+        let mut freed_cost = 0u64;
+        while let Some(ItemRef {
+            key:
+                ObjectKey {
+                    object_id,
+                    data: ObjectKeyData::Attribute(attribute_id, AttributeKey::Extent(key)),
+                },
+            value: ObjectValue::Extent(value),
+            ..
+        }) = iter.get()
+            && *object_id == self.object_id()
+            && *attribute_id == self.attribute_id()
+            && key.start < end
+        {
+            if let ExtentValue::Some { extent, extent_offset, .. } = value
+                && key.end > start
+            {
+                let part = max(key.start, start)..min(key.end, end);
+                let blocks_before = (part.start - start) / bs;
+                if blocks_before > 0
+                    && run_cost
+                        .saturating_add(freed_cost)
+                        .saturating_add(checksum_cost(blocks_before))
+                        > room
+                {
+                    let k = max_blocks_in(run_cost.saturating_add(freed_cost), blocks_before);
+                    return Ok(Some(split_at_block(start + k * bs)));
+                }
+                let at = extent_offset + (part.start - key.start);
+                let part_blocks = ExtentRange::new(*extent, at..at + (part.end - part.start));
+                let ext_cost = self.cost_of_freeing(part_blocks);
+                let blocks_after = (part.end - start) / bs;
+                if run_cost
+                    .saturating_add(freed_cost)
+                    .saturating_add(ext_cost)
+                    .saturating_add(checksum_cost(blocks_after))
+                    > room
+                {
+                    if blocks_before > 0 {
+                        return Ok(Some(split_at_block(part.start)));
+                    }
+                    // This first extent starts at `start`; we must include at least 1 block of it.
+                    let k = max_blocks_in(
+                        run_cost.saturating_add(freed_cost).saturating_add(ext_cost),
+                        blocks_after.min(total_blocks - 1),
+                    );
+                    if k < total_blocks {
+                        return Ok(Some(split_at_block(start + k * bs)));
+                    }
+                    return Ok(None);
+                }
+                freed_cost = freed_cost.saturating_add(ext_cost);
+            }
+            iter.advance().await?;
+        }
+
+        if run_cost.saturating_add(freed_cost).saturating_add(checksum_cost(total_blocks)) > room {
+            let k = max_blocks_in(run_cost.saturating_add(freed_cost), total_blocks - 1);
+            return Ok(Some(split_at_block(start + k * bs)));
+        }
+
+        Ok(None)
     }
 
     /// cladefs: the options of a transaction of `write_many_reserved` of writes that have yet to
@@ -1004,7 +1192,6 @@ mod tests {
     /// `ObjectManager::did_commit_transaction` in debug builds and bypassing transaction size caps
     /// in release builds.
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15297: write_many does not split a single large write over fragmented extents, panicking in did_commit_transaction"]
     async fn test_single_contiguous_write_over_fragmented_extents_fits_journal() {
         use crate::object_store::transaction::TRANSACTION_MAX_JOURNAL_USAGE;
 
@@ -1041,7 +1228,6 @@ mod tests {
     /// transaction fails (e.g. `ENOSPC`), transaction 1's attacker-controlled bytes remain
     /// permanently committed while `S_ISUID`, `S_ISGID`, and `security.capability` stay intact.
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15298: write_many_with_attrs only clears S_ISUID/S_ISGID/security.capability on the last transaction"]
     async fn test_write_many_with_attrs_clears_privileges_on_first_transaction() {
         use super::WriteAttrs;
         use crate::object_store::MutableNodeAttributes;

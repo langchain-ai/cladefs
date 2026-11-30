@@ -436,10 +436,6 @@ impl Mounted {
 struct HeldNode {
     file_type: FileType,
     unlinked: bool,
-    /// Generation counter for `security.capability` presence: 0 means definitely absent; nonzero
-    /// means the inode may have a `security.capability` xattr (incremented on setxattr, cleared to
-    /// 0 only if unchanged after confirming/removing absence).
-    security_cap_gen: u64,
     parent: Option<u64>,
     holds: u64,
     children: u64,
@@ -584,14 +580,12 @@ impl Inner {
         object_id: u64,
         file_type: FileType,
         parent: Option<u64>,
-        fresh: bool,
     ) -> Result<Hold> {
         let mut state = self.state.lock().unwrap();
         let mounted = state.open()?;
         let held = mounted.nodes.entry(object_id).or_insert_with(|| HeldNode {
             file_type,
             unlinked: false,
-            security_cap_gen: if fresh { 0 } else { 1 },
             parent: None,
             holds: 0,
             children: 0,
@@ -610,32 +604,6 @@ impl Inner {
     fn with_held<T>(&self, hold: &Hold, f: impl FnOnce(&HeldNode) -> T) -> Result<T> {
         let mut state = self.state.lock().unwrap();
         Ok(f(state.mounted()?.held(hold.object_id)))
-    }
-
-    /// Marks `hold`'s node as possibly having a `security.capability` xattr, bumping its
-    /// generation counter so a racing privilege-clear cannot clear this update.
-    fn mark_security_cap(&self, hold: &Hold) {
-        let mut state = self.state.lock().unwrap();
-        if let Ok(mounted) = state.open()
-            && let Some(held) = mounted.nodes.get_mut(&hold.object_id)
-        {
-            held.security_cap_gen = held.security_cap_gen.wrapping_add(1).max(1);
-        }
-    }
-
-    /// Clears `hold`'s `security.capability` presence bit if its generation still matches
-    /// `expected_gen`.
-    fn clear_security_cap_if(&self, hold: &Hold, expected_gen: u64) {
-        if expected_gen == 0 {
-            return;
-        }
-        let mut state = self.state.lock().unwrap();
-        if let Ok(mounted) = state.open()
-            && let Some(held) = mounted.nodes.get_mut(&hold.object_id)
-            && held.security_cap_gen == expected_gen
-        {
-            held.security_cap_gen = 0;
-        }
     }
 
     fn is_unlinked(&self, hold: &Hold) -> Result<bool> {
@@ -897,7 +865,6 @@ impl Filesystem {
         let root_held = HeldNode {
             file_type: FileType::Directory,
             unlinked: false,
-            security_cap_gen: 1,
             parent: None,
             holds: 1,
             children: 0,
@@ -1114,15 +1081,9 @@ impl Node {
         self.inner()
     }
 
-    fn file_type_and_cap(&self) -> Result<(FileType, u64, Arc<Inner>)> {
-        let inner = self.inner()?;
-        let (file_type, cap_gen) =
-            inner.with_held(&self.0, |held| (held.file_type, held.security_cap_gen))?;
-        Ok((file_type, cap_gen, inner))
-    }
-
     fn file_type(&self) -> Result<(FileType, Arc<Inner>)> {
-        let (file_type, _, inner) = self.file_type_and_cap()?;
+        let inner = self.inner()?;
+        let file_type = inner.with_held(&self.0, |held| held.file_type)?;
         Ok((file_type, inner))
     }
 
@@ -1133,16 +1094,12 @@ impl Node {
         }
     }
 
-    fn file_and_cap(&self) -> Result<(Arc<Inner>, u64)> {
-        match self.file_type_and_cap()? {
-            (FileType::Directory, _, _) => Err(Errno::EISDIR),
-            (FileType::Symlink, _, _) => Err(Errno::EINVAL),
-            (_, cap_gen, inner) => Ok((inner, cap_gen)),
-        }
-    }
-
     fn file(&self) -> Result<Arc<Inner>> {
-        self.file_and_cap().map(|(inner, _)| inner)
+        match self.file_type()? {
+            (FileType::Directory, _) => Err(Errno::EISDIR),
+            (FileType::Symlink, _) => Err(Errno::EINVAL),
+            (_, inner) => Ok(inner),
+        }
     }
 
     fn exists(inner: &Inner, dir: &Node) -> Result<()> {
@@ -1172,7 +1129,7 @@ impl Node {
                 // Held before the name can go (`Inner::namespace`).
                 let _names = held.namespace.read().await;
                 let found = find(&fxfs, dir, &name).await?.ok_or(Errno::ENOENT)?;
-                handle(&held, &found, dir, false)
+                handle(&held, &found, dir)
             })
             .await
     }
@@ -1217,7 +1174,7 @@ impl Node {
         explicit_ctime: Option<std::time::SystemTime>,
         kill_security_cap: bool,
     ) -> Result<Attr> {
-        let (file_type, cap_gen, inner) = self.file_type_and_cap()?;
+        let (file_type, inner) = self.file_type()?;
         let now = now()?;
         let ctime_ns = match explicit_ctime {
             Some(ctime) => nanos_from_time(ctime)?,
@@ -1252,8 +1209,7 @@ impl Node {
             change.valid |= fxfs_posix::SET_MTIME;
             change.mtime_ns = nanos_from_time(mtime.resolve())?;
         }
-        let kill_cap = kill_security_cap && file_type != FileType::Directory && cap_gen != 0;
-        if kill_cap {
+        if kill_security_cap && file_type != FileType::Directory {
             change.valid |= fxfs_posix::SET_KILL_SECURITY_CAP;
         }
         let (perm, kill_suid_sgid) = (set.perm, set.kill_suid_sgid);
@@ -1285,9 +1241,6 @@ impl Node {
                 attr(block_size, &fxfs.attr(ino).await.map_err(errno)?)
             })
             .await?;
-        if kill_cap {
-            inner.clear_security_cap_if(&self.0, cap_gen);
-        }
         self.linked(&inner, attr)
     }
 
@@ -1322,7 +1275,7 @@ impl Node {
                     return Err(Errno::EEXIST);
                 }
                 let made = make(fxfs, dir, name).await.map_err(errno)?;
-                handle(&held, &made, dir, true)
+                handle(&held, &made, dir)
             })
             .await
     }
@@ -1623,11 +1576,11 @@ impl Node {
     /// Writes `data` directly to this file at `offset` without an intermediate bounce copy
     /// (board 11691), extending it if past its end, and returning how many bytes were written.
     pub async fn write(&self, offset: u64, data: &[u8]) -> Result<usize> {
-        let (inner, _) = self.file_and_cap()?;
+        let inner = self.file()?;
         if data.is_empty() {
             return Ok(0);
         }
-        let (written, _) = self.write_slice(inner, 0, offset, data, true, false).await?;
+        let (written, _) = self.write_slice(inner, offset, data, true, false).await?;
         Ok(written)
     }
 
@@ -1641,17 +1594,17 @@ impl Node {
         update_times: bool,
         kill_priv: bool,
     ) -> Result<(usize, bool)> {
-        let (inner, cap_gen) = self.file_and_cap()?;
+        let inner = self.file()?;
         if data.is_empty() {
             return Ok((0, false));
         }
-        self.write_slice(inner, cap_gen, offset, data, update_times, kill_priv).await
+        self.write_slice(inner, offset, data, update_times, kill_priv).await
     }
 
     /// Writes `bufs` in turn to this file at `offset`, memory that may change meanwhile, and
     /// returns how much was written, changing the file's modification time.
     pub async fn write_vectored(&self, offset: u64, bufs: &[VolatileSlice<'_>]) -> Result<usize> {
-        let (inner, _) = self.file_and_cap()?;
+        let inner = self.file()?;
         let len: usize = bufs.iter().map(VolatileSlice::len).sum();
         if len == 0 {
             return Ok(0);
@@ -1661,14 +1614,13 @@ impl Node {
         for buf in bufs {
             at += buf.copy_to(&mut data[at..]);
         }
-        let (written, _) = self.write_slice(inner, 0, offset, &data, true, false).await?;
+        let (written, _) = self.write_slice(inner, offset, &data, true, false).await?;
         Ok(written)
     }
 
     async fn write_slice(
         &self,
         inner: Arc<Inner>,
-        cap_gen: u64,
         offset: u64,
         data: &[u8],
         update_times: bool,
@@ -1676,33 +1628,22 @@ impl Node {
     ) -> Result<(usize, bool)> {
         offset.checked_add(data.len() as u64).ok_or(Errno::EFBIG)?;
         let (ino, now) = (self.ino(), if update_times { Some(now()?) } else { None });
-        let kill_cap = kill_priv && cap_gen != 0;
+        // Clear S_ISUID/S_ISGID and security.capability atomically inside Fxfs's object lock on
+        // every modifying chunk starting with chunk 0 so neither a partial multi-chunk failure
+        // (board 15162) nor a concurrent setxattr("security.capability") (board 15277) can leave
+        // modified file contents privileged.
         let (written, mode_changed) = inner
             .run(|fxfs| async move {
-                let chunks = data.len().div_ceil(WRITE_CHUNK);
                 let mut mode_changed = false;
-                for (index, (chunk, written)) in
-                    data.chunks(WRITE_CHUNK).zip((0..).step_by(WRITE_CHUNK)).enumerate()
-                {
-                    let is_last = index + 1 == chunks;
+                for (chunk, written) in data.chunks(WRITE_CHUNK).zip((0..).step_by(WRITE_CHUNK)) {
                     mode_changed |= fxfs
-                        .write_at(
-                            ino,
-                            offset + written as u64,
-                            chunk,
-                            if is_last { now } else { None },
-                            is_last && kill_priv,
-                            is_last && kill_cap,
-                        )
+                        .write_at(ino, offset + written as u64, chunk, now, kill_priv, kill_priv)
                         .await
                         .map_err(errno)?;
                 }
                 Ok((data.len(), mode_changed))
             })
             .await?;
-        if kill_cap {
-            inner.clear_security_cap_if(&self.0, cap_gen);
-        }
         Ok((written, mode_changed))
     }
 
@@ -1725,20 +1666,16 @@ impl Node {
         kill_suid_sgid: bool,
         kill_security_cap: bool,
     ) -> Result<bool> {
-        let (inner, cap_gen) = self.file_and_cap()?;
+        let inner = self.file()?;
         let end = offset.checked_add(len).filter(|_| len > 0).ok_or(Errno::EINVAL)?;
         let (ino, now) = (self.ino(), now()?);
-        let kill_cap = kill_security_cap && cap_gen != 0;
         let mode_changed = inner
             .run(|fxfs| async move {
-                fxfs.allocate_at(ino, offset..end, now, kill_suid_sgid, kill_cap)
+                fxfs.allocate_at(ino, offset..end, now, kill_suid_sgid, kill_security_cap)
                     .await
                     .map_err(errno)
             })
             .await?;
-        if kill_cap {
-            inner.clear_security_cap_if(&self.0, cap_gen);
-        }
         Ok(mode_changed)
     }
 
@@ -1760,25 +1697,15 @@ impl Node {
     /// The value of the node's extended attribute `name`. Fails with `ENODATA` if it has none of
     /// that name.
     pub async fn getxattr(&self, name: &[u8]) -> Result<Vec<u8>> {
-        let (_, cap_gen, inner) = self.file_type_and_cap()?;
-        let is_cap = name == b"security.capability";
+        let inner = self.inner()?;
         let ino = self.ino();
-        let res = inner
-            .run(|fxfs| async move { fxfs.get_xattr(ino, name).await.map_err(xattr_errno) })
-            .await;
-        if is_cap && res == Err(Errno::ENODATA) {
-            inner.clear_security_cap_if(&self.0, cap_gen);
-        }
-        res
+        inner.run(|fxfs| async move { fxfs.get_xattr(ino, name).await.map_err(xattr_errno) }).await
     }
 
     /// Sets the node's extended attribute `name` to `value`, as `mode` says, changing its status
     /// change time, as Linux's filesystems do (the guest's `cladefs_vfs_xattr_set`).
     pub async fn setxattr(&self, name: &[u8], value: &[u8], mode: XattrMode) -> Result<()> {
         let inner = self.inner()?;
-        if name == b"security.capability" {
-            inner.mark_security_cap(&self.0);
-        }
         let (ino, now) = (self.ino(), now()?);
         let mode = match mode {
             XattrMode::Set => SetExtendedAttributeMode::Set,
@@ -1802,18 +1729,13 @@ impl Node {
     /// Removes the node's extended attribute `name`, changing its status change time. Fails with
     /// `ENODATA` if it has none of that name.
     pub async fn removexattr(&self, name: &[u8]) -> Result<()> {
-        let (_, cap_gen, inner) = self.file_type_and_cap()?;
-        let is_cap = name == b"security.capability";
+        let inner = self.inner()?;
         let (ino, now) = (self.ino(), now()?);
         inner
             .run(|fxfs| async move {
                 fxfs.remove_xattr_at(ino, name, now).await.map_err(xattr_errno)
             })
-            .await?;
-        if is_cap {
-            inner.clear_security_cap_if(&self.0, cap_gen);
-        }
-        Ok(())
+            .await
     }
 }
 
@@ -1823,14 +1745,9 @@ impl std::fmt::Debug for Node {
     }
 }
 
-fn handle(
-    inner: &Arc<Inner>,
-    found: &fxfs_posix::Attr,
-    dir: u64,
-    fresh: bool,
-) -> Result<(Node, Attr)> {
+fn handle(inner: &Arc<Inner>, found: &fxfs_posix::Attr, dir: u64) -> Result<(Node, Attr)> {
     let attr = attr(inner.block_size, found)?;
-    let hold = inner.hold(found.ino, attr.file_type, Some(dir), fresh)?;
+    let hold = inner.hold(found.ino, attr.file_type, Some(dir))?;
     Ok((Node(Arc::new(hold)), attr))
 }
 
@@ -2379,7 +2296,6 @@ mod tests {
     /// chunk 0's attacker-controlled bytes remain persisted in the file while its setuid bit and
     /// `security.capability` xattr remain intact.
     #[test]
-    #[ignore = "board 15162: multi-chunk write_fuse leaves S_ISUID and security.capability intact on partial ENOSPC failure"]
     fn partial_multi_chunk_write_fuse_clears_setuid_and_capabilities() {
         block_on(async {
             let fs = Filesystem::format(Storage::memory(4 << 20)).await.unwrap();
@@ -2491,7 +2407,6 @@ mod tests {
     /// `fxfs.write_at` acquires `LockKey::object`, `write_fuse` overwrites the file while leaving
     /// `security.capability` intact.
     #[test]
-    #[ignore = "board 15277: Node::write_fuse security_cap_gen TOCTOU leaves newly set security.capability intact"]
     fn concurrent_write_fuse_clears_newly_set_security_capability() {
         use fxfs::object_store::{HandleOptions, ObjectStore, SetExtendedAttributeMode};
 
@@ -2500,17 +2415,15 @@ mod tests {
             let (file, _) = fs.root().create(b"capbin", 0o755, OWNER).await.unwrap();
             let ino = file.inode().0;
             let inner = Arc::clone(&fs.inner);
-            let hold = Arc::clone(&file.0);
 
             // Simulate a concurrent `setxattr("security.capability", ...)` acquiring
             // `LockKey::object` before `write_fuse` enters Fxfs, setting `security.capability`,
-            // marking `HeldNode.security_cap_gen`, and committing before `write_fuse` runs.
+            // and committing before `write_fuse` runs.
             let fxfs = inner.fxfs().unwrap();
             let store = fxfs.filesystem().object_manager().store(fxfs.volume_id()).unwrap();
             drop(fxfs);
             let (locked, held) = oneshot::channel();
             let (release, released) = oneshot::channel::<()>();
-            let setter_inner = Arc::clone(&inner);
             let setter = inner.runtime.spawn(async move {
                 let handle =
                     ObjectStore::open_object(&store, ino, HandleOptions::default()).await.unwrap();
@@ -2518,7 +2431,6 @@ mod tests {
                 let mut txn = store.new_transaction(keys, Default::default()).await.unwrap();
                 let _ = locked.send(());
                 let _ = released.await;
-                setter_inner.mark_security_cap(&hold);
                 handle
                     .set_extended_attribute_impl(
                         b"security.capability".to_vec(),
@@ -2532,8 +2444,7 @@ mod tests {
             });
             held.await.unwrap();
 
-            // `write_fuse` reads `security_cap_gen == 0`, latches `kill_cap = false`, and blocks
-            // on `LockKey::object`.
+            // `write_fuse` blocks on `LockKey::object` while `setxattr` holds it.
             let mut write = Box::pin(file.write_fuse(0, b"pwned", true, true));
             assert!(futures::poll!(&mut write).is_pending());
 
