@@ -2774,4 +2774,171 @@ mod tests {
             assert!(head::get(&*bucket, c20).await.unwrap().unwrap().deleted());
         });
     }
+
+    #[test]
+    #[ignore = "board 15250: promote_ephemeral decommission rollback retires parent clone reference even when abandon_promotion did not delete the head, causing GC data loss on live promoted cells"]
+    fn promote_ephemeral_stale_decommission_rollback_must_not_retire_live_promoted_ref() {
+        use crate::Writer;
+        use crate::batch::{Commit, SegmentBuilder};
+        use crate::cell::Kind;
+        use crate::collector::Collector;
+        use crate::keys::testing as test_keys;
+        use crate::testing::Fault;
+        use std::future::Future;
+        use std::sync::Arc;
+        use std::task::Context;
+        use storage_device::ExtentId;
+
+        let sim = SimBucket::new();
+        let direct = Arc::new(Direct(sim.clone()));
+        let kms = test_keys::host_kms();
+
+        block_on(async {
+            let parent = test_cell(90);
+            let child = test_cell(91);
+            let inc1 = 0x101u64;
+            let inc2 = 0x202u64;
+            let owner = 0x91u64;
+            let ver = 1u64;
+
+            // 1. Parent commits a live extent and cuts version 1 at segment 0.
+            create(&*direct, parent, 1).await.unwrap();
+            let pwriter = Writer::open(direct.clone(), parent, 1, 0).await.unwrap();
+            let mut pchain = pwriter.chain();
+            let p_ext = ExtentId::new(parent.id, 1);
+            let p_payload = b"inherited-live-payload";
+            let pseg = SegmentBuilder::from(Commit {
+                tag: pchain.tag(1),
+                extents: vec![(p_ext, p_payload.to_vec())],
+                root: Some(b"proot".to_vec()),
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .cut(layout::NewVersion { id: ver, keep_last: None }, &mut pchain)
+            .frame(pwriter.keys().encrypting());
+            let ps0 = pwriter.add_segment(pseg).unwrap();
+            pwriter.upload(ps0).await.unwrap();
+            pwriter.acknowledge().await.unwrap();
+            pwriter.checkpoint().await.unwrap();
+            let origin = Origin { parent, at: ps0, epoch: pwriter.epoch() };
+
+            // 2. Host 1 (inc1) forks `child` ephemerally from `(parent, ver)`.
+            refer_ephemeral(&*direct, origin, inc1, child).await.unwrap();
+            let (kek_secret, kek) = crate::keys::new_cell_kek(&kms, child).await.unwrap();
+            let dek = crate::keys::wrap_dek(
+                (&kek_secret, kek.generation),
+                child,
+                1,
+                &extent_frame::Secret::random(),
+            );
+            let inherited =
+                crate::keys::inherit(pwriter.keys(), child, (&kek_secret, kek.generation));
+            let pkeys = PromoteKeys { owner, kek: Some(kek), deks: vec![dek], inherited };
+
+            // 3. Host 1 starts `promote_ephemeral` and pauses right after `refer_in_parent` PUTs
+            //    `refs/<at>/<child>`, just as the post-write `check_decommissioned()` HEAD is queued.
+            let ref_key = layout::reference(parent, origin.at, child);
+            let tombstone_key = layout::decommissioned(layout::ephemeral_bucket(child), inc1);
+            let mut stalled = std::pin::pin!(promote_ephemeral(
+                &*sim,
+                child,
+                Kind::Fxfs,
+                Some(origin),
+                inc1,
+                &pkeys,
+            ));
+            let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+            let mut saw_ref_put = false;
+            loop {
+                assert!(
+                    stalled.as_mut().poll(&mut cx).is_pending(),
+                    "stalled promote_ephemeral finished before post-write decommission check"
+                );
+                assert!(sim.waiting() > 0, "stalled promote_ephemeral has no pending bucket op");
+                let desc = sim.describe(0);
+                if saw_ref_put && desc.contains(&tombstone_key) {
+                    break;
+                }
+                if desc.contains(&ref_key) {
+                    saw_ref_put = true;
+                }
+                sim.complete(0, Fault::None);
+            }
+
+            // 4. Meanwhile, `child` is live-migrated to Host 2 (inc2), Host 1 is decommissioned,
+            //    and Host 2 completes promotion cutover and retires its ephemeral reference.
+            refer_ephemeral(&*direct, origin, inc2, child).await.unwrap();
+            transfer_promotion(&*direct, child, inc2).await.unwrap();
+            let buckets = BTreeSet::from([crate::identity::NAMED]);
+            decommission(&*direct, &buckets, inc1, 100).await.unwrap();
+
+            let ready = promote_ephemeral(&*direct, child, Kind::Fxfs, Some(origin), inc2, &pkeys)
+                .await
+                .unwrap();
+            assert!(matches!(ready, Promoted::Ready(_)));
+            let cwriter = Writer::open_for_promotion(direct.clone(), child, 20).await.unwrap();
+            let mut cchain = cwriter.chain();
+            let cseg = SegmentBuilder::from(Commit {
+                tag: cchain.tag(1),
+                root: Some(b"croot".to_vec()),
+                capacity: Some(1 << 20),
+                next_sequence: 2,
+                ..Commit::default()
+            })
+            .close(&mut cchain)
+            .frame(cwriter.keys().encrypting());
+            let cs0 = cwriter.add_segment(cseg).unwrap();
+            cwriter.upload(cs0).await.unwrap();
+            assert_eq!(
+                cwriter
+                    .acknowledge_with_checkpoint(&extent_frame::spent::Spent::default(), 5)
+                    .await
+                    .unwrap(),
+                Some(cs0)
+            );
+            unrefer_ephemeral(&*direct, origin, inc2, child).await.unwrap();
+
+            // Parent drops version `ver` (and is deleted): `child`'s clone reference is now the
+            // sole root keeping `(parent, ps0)` and `p_ext` alive.
+            pwriter.drop_versions(&BTreeSet::from([ver])).await.unwrap();
+            delete(&*direct, parent, 99, u64::MAX).await.unwrap();
+
+            // 5. Host 1's stalled `promote_ephemeral` now resumes its post-write decommission check.
+            //    `abandon_promotion` sees `child` already completed cutover (`end > 0, promoting == None`)
+            //    and leaves `child`'s head alive, so rollback MUST NOT retire `child`'s parent clone ref!
+            let (stalled_res, _) = sim.served(stalled);
+            assert_eq!(stalled_res.err(), Some(Error::Decommissioned(inc1)));
+
+            // 6. Parent GC runs: live promoted `child` must still have its clone reference intact,
+            //    no permanent retirement mark, and its inherited extent `p_ext` must remain in the
+            //    bucket.
+            Collector::new().collect_cell(&*direct, parent, 77).await.unwrap();
+
+            let chead = head::get(&*direct, child).await.unwrap().unwrap();
+            let recovered = crate::recovery::recover_from(
+                &*direct,
+                child,
+                chead.origin(),
+                Some(chead),
+                cwriter.keys(),
+            )
+            .await
+            .unwrap();
+            let loc = recovered
+                .state
+                .extents
+                .get(&p_ext)
+                .expect("live promoted cell must still map inherited extent");
+            let ext_alive = bucket::head(&*direct, &loc.key).await.unwrap().is_some();
+            let mark_key = layout::retired(parent, origin.at, child);
+            let has_mark = bucket::head(&*direct, &mark_key).await.unwrap().is_some();
+            assert!(
+                !has_mark && ext_alive,
+                "stale decommission rollback retired live promoted cell's parent clone ref \
+                 (retirement_mark={has_mark}, inherited_extent_alive={ext_alive}, key={})",
+                loc.key
+            );
+        });
+    }
 }
