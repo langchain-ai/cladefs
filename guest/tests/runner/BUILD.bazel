@@ -16,6 +16,7 @@ cladefs_rust_binary(
         "//guest/tests/test_cases:test_cases_host",
         "@crates//:anyhow",
         "@crates//:serde_json",
+        "@crates//:tempfile",
         "@guest_tests_crates//:clap",
         "@guest_tests_crates//:nix",
         "@guest_tests_crates//:tempdir",

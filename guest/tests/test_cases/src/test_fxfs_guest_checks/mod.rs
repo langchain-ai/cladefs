@@ -261,6 +261,7 @@ macro_rules! checks {
             cow_sync_file_range_writes_back: Known, 3 => test_cow_sync_file_range_writes_back;
             cow_blocks_follow_writes: Known, 3 => test_cow_blocks_follow_writes;
             freeze_deadlocks_on_graveyard_journal_space: Known, 30 => test_freeze_deadlocks_on_graveyard_journal_space;
+            read_only_stats_panics_kernel: Known, 3 => test_read_only_stats;
             cow_created_in_page_cache: Dax, 3 => test_cow_created_in_page_cache;
             cow_created_behind_a_dax_inode: Dax, 3 => test_cow_created_behind_a_dax_inode;
             cow_fork_after_a_split_pmd: Dax, 3 => test_cow_fork_after_a_split_pmd;

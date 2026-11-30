@@ -2086,6 +2086,63 @@ fn eager_vm_slabs_must_be_punched_when_freed_so_reuse_cannot_leak_into_stale_map
     );
 }
 
+/// Reproducer (board 15260): `CachedExtent::revoke()` (invoked by `bucket::forget` on cell shred or
+/// tenant key revocation) drops `parts.homes` and evicts every `PartSlot::Present(slab)` even when
+/// `parts.placements[part] > 0 && parts.pins[part] > 0`, returning the freed sub-slab offset to the
+/// arena free list without unmapping or fencing live `Filling::Eager` VMs (which have no
+/// userfaultfd and never register with `stage_to`). Even for sub-slab (`4 * ps`) parts where
+/// `ArenaState::spares` is unused and `MADV_REMOVE` punches the pages, a subsequent allocation in
+/// the same arena reuses the exact same offset and leaks another cell's plaintext (`0xDD`)
+/// directly into the still-running eager VM's `MAP_PRIVATE` guest RAM.
+#[test]
+#[ignore = "board 15260: CachedExtent::revoke frees pinned sub-slabs while live eager VM still maps them, leaking reused plaintext"]
+fn live_eager_vm_must_not_read_reused_subslab_after_cache_revoke() {
+    use cladefs_core::slabs::Wait;
+    let ps = page_size();
+    // Sub-slab (4 pages = 16 KiB, << 1 MiB SLAB) so ArenaState::spares (board 15086) is never
+    // used and the freed sub-slab is punched via FALLOC_FL_PUNCH_HOLE before returning to the
+    // arena free list.
+    let pages = 4u64;
+    let size = pages * ps;
+    let image = vec![0x11u8; size as usize];
+    let versions = Versions::of(&image, 0..0);
+    let (a, a_serving) = versions.restore_eager("eager-revoke-live");
+    let _persisted = a.serve_maps();
+    // Fault VM A's MAP_PRIVATE mapping onto the arena memfd's sub-slab pages.
+    assert_eq!(a.read(0, ps), vec![0x11u8; ps as usize]);
+
+    let tenant = default_tenant().unwrap();
+    let arena = tenant.memory_arena().id();
+
+    // Keep VM A and its backend connection LIVE while triggering key revocation / shred.
+    let forgotten = cladefs_core::bucket::forget(
+        bucket_cell::keys::Scope::Tenant(versions.version.tenant),
+        "revoke live eager vm",
+    );
+    assert!(
+        forgotten.extents >= 1 && forgotten.bytes >= size,
+        "expected bucket::forget to revoke the live eager VM's cached extent, got {forgotten:?}"
+    );
+
+    // Another allocation in the same arena receives the freed sub-slab offset and writes 0xDD.
+    let reused = cladefs_core::slabs::alloc(arena, pages, Wait::No).unwrap();
+    reused.write(0, &vec![0xDDu8; size as usize]).unwrap();
+
+    // The still-running eager VM reads guest RAM at offset 0: Linux minor-faults from arena_fd at
+    // the reused offset and silently delivers 0xDD into guest RAM.
+    let observed = a.read(0, ps);
+    drop(reused);
+
+    a.stream.shutdown(std::net::Shutdown::Both).unwrap();
+    let _ = joined_within(a_serving, std::time::Duration::from_secs(10));
+
+    assert_ne!(
+        observed[0], 0xDD,
+        "live eager VM silently read another cell's plaintext 0xDD after bucket::forget / \
+         CachedExtent::revoke() freed pinned sub-slab while the VM still mapped it"
+    );
+}
+
 #[test]
 #[ignore = "board 15131: memory_backend::Vm::restore_window exceeds ToVmm::MAX (64 MiB) when restoring multi-part extents"]
 fn restore_window_with_multipart_extents_must_not_exceed_to_vmm_max() {

@@ -339,6 +339,28 @@ pub(super) fn test_read_only_freezes() {
     fs::remove_file(&name).unwrap();
 }
 
+/// Reproducer (board 15262): reading `/proc/fs/cladefs/<tag>` (or handling host `STATS_ASK`) on a
+/// filesystem mounted read-only (`-o ro`) panics the guest Linux kernel.
+///
+/// `Filesystem::open` with `read_only = true` calls `FxFilesystemBuilder::read_only(true)`, so
+/// `ObjectManager::init_metadata_reservation` returns early and leaves
+/// `ObjectManager::metadata_reservation` (`OnceLock<Reservation>`) uninitialized.
+/// `Filesystem::stats()` (`guest/rust/cladefs-linux/src/fs.rs`) unconditionally calls
+/// `objects.metadata_reservation().amount()`, executing `OnceLock::get().unwrap()` on `None` and
+/// panicking the guest kernel.
+pub(super) fn test_read_only_stats() {
+    let _writable = MountedWritable;
+    unmount();
+    mount_with(libc::MS_RDONLY).expect("mounting read-only");
+    let s = stats();
+    assert!(
+        s.contains_key("metadata_reserved_bytes"),
+        "expected metadata_reserved_bytes in read-only mount stats: {s:?}"
+    );
+    unmount();
+    mount();
+}
+
 /// cladefs: unmounting a read-only (or remounted read-only) volume after a failed thaw neither
 /// deadlocks in `close_volume` while commits are held (hotbed review 91, finding 328) nor leaves
 /// the host device frozen across close and reopen (hotbed review 92, finding 327).
