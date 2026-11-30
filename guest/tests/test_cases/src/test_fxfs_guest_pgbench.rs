@@ -83,6 +83,8 @@ pub enum Storage {
     Ext4DaxPmem,
     /// cladefs: ext4 with DAX on a block-device cell's virtio-extent disk (board 14870).
     Ext4DaxDisk,
+    /// cladefs: XFS with DAX on a block-device cell's virtio-extent disk (board 14870).
+    XfsDaxDisk,
     /// cladefs: ext4 on a virtio-blk disk whose flushes the host drops (Firecracker's cache_type
     /// Unsafe), on a copy of a base image: the sandbox team's runtime (TASK-91.8).
     Ext4BlkUnsafe,
@@ -231,7 +233,7 @@ mod host {
 
     const CONTAINERFILE: &str = "\
 FROM alpine:3.22
-RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
+RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
 ";
 
     /// Where a VM's filesystem is.
@@ -240,7 +242,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
         /// `window` bytes if not 0.
         Cell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64 },
         /// `cell` served as a block device over its virtio-extent DAX window (board 14870).
-        DiskCell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64 },
+        DiskCell { cell: cladefs::CellId, cladefsd: &'a Path, window: u64, fstype: &'static str },
         /// The image at `image`, on writable virtio-pmem, which the guest mounts ext4 on, with DAX.
         Pmem(&'a Path),
         /// cladefs: the image at `image`, on a writable virtio-blk disk whose flushes go as `cache`
@@ -282,11 +284,14 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
             Device::Cell { cell, cladefsd, window } => {
                 vm.cell_id_served("extents", cell, CAPACITY, window, cladefsd);
             }
-            Device::DiskCell { cell, cladefsd, window } => {
+            Device::DiskCell { cell, cladefsd, window, fstype } => {
                 vm.memory_backend(cladefsd);
                 vm.cell_id_served("extents", cell, CAPACITY, 0, cladefsd);
                 vm.disk_window(window);
                 vm.env(c"CLADEFS_PGBENCH_PMEM=/dev/vext0");
+                if fstype != "ext4" {
+                    vm.env(&CString::new(format!("CLADEFS_PGBENCH_FSTYPE={fstype}"))?);
+                }
             }
             Device::Pmem(image) => {
                 let device = vm.pmem("pgbench", image)?;
@@ -559,7 +564,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             match self.storage {
-                Storage::Fxfs | Storage::FxfsDax | Storage::Ext4DaxDisk => {
+                Storage::Fxfs | Storage::FxfsDax | Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
                     self.run_cells(test_setup, &root)
                 }
                 Storage::Ext4DaxPmem => Self::run_images(test_setup, &root, Image::Pmem),
@@ -633,10 +638,20 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
             let forked = self.database != Database::Made;
             // cladefs: the base's VM, making the database, as much memory as a VM loading it needs.
             let memory = if forked { load_memory()? } else { 512 };
-            let device = if self.storage == Storage::Ext4DaxDisk {
-                Device::DiskCell { cell: base, cladefsd: &socket, window: PMEM_SIZE }
-            } else {
-                Device::Cell { cell: base, cladefsd: &socket, window: 0 }
+            let device = match self.storage {
+                Storage::Ext4DaxDisk => Device::DiskCell {
+                    cell: base,
+                    cladefsd: &socket,
+                    window: PMEM_SIZE,
+                    fstype: "ext4",
+                },
+                Storage::XfsDaxDisk => Device::DiskCell {
+                    cell: base,
+                    cladefsd: &socket,
+                    window: PMEM_SIZE,
+                    fstype: "xfs",
+                },
+                _ => Device::Cell { cell: base, cladefsd: &socket, window: 0 },
             };
             let mut machine = machine("base", device, memory)?;
             if forked {
@@ -678,7 +693,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
             }
             let window = match self.storage {
                 Storage::FxfsDax => window()?,
-                Storage::Ext4DaxDisk => PMEM_SIZE,
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => PMEM_SIZE,
                 _ => 0,
             };
             let served = Served { test_setup, root, socket, stats, base, window };
@@ -744,10 +759,20 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs
                         .await
                 })
                 .map(|response| cladefs::CellId { tenant: response.tenant, id: response.cell })?;
-            let device = if self.storage == Storage::Ext4DaxDisk {
-                Device::DiskCell { cell: fork, cladefsd: &served.socket, window: served.window }
-            } else {
-                Device::Cell { cell: fork, cladefsd: &served.socket, window: served.window }
+            let device = match self.storage {
+                Storage::Ext4DaxDisk => Device::DiskCell {
+                    cell: fork,
+                    cladefsd: &served.socket,
+                    window: served.window,
+                    fstype: "ext4",
+                },
+                Storage::XfsDaxDisk => Device::DiskCell {
+                    cell: fork,
+                    cladefsd: &served.socket,
+                    window: served.window,
+                    fstype: "xfs",
+                },
+                _ => Device::Cell { cell: fork, cladefsd: &served.socket, window: served.window },
             };
             let mut machine = machine(role, device, memory)?;
             if let Some(requests) = requests {
@@ -879,7 +904,8 @@ mod guest {
     /// CLADEFS_PGBENCH_BLK names, ext4 (TASK-91.8). The base (`role`) makes the ext4.
     fn mount(role: &str) {
         fs::create_dir_all(MNT).unwrap();
-        let ext4 = |device: String, data| {
+        let fs = std::env::var("CLADEFS_PGBENCH_FSTYPE").unwrap_or_else(|_| "ext4".to_owned());
+        let block_fs = |device: String, data| {
             if device == "/dev/vext0" {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
                 while !std::path::Path::new("/sys/block/vext0").exists() {
@@ -888,17 +914,25 @@ mod guest {
                 }
             }
             if role == "base" {
-                let status =
-                    Command::new("mkfs.ext4").args(["-q", "-F", "-b", "4096", &device]).status();
-                assert!(status.expect("mkfs.ext4").success(), "mkfs.ext4 {device}");
+                if fs == "xfs" {
+                    let status = Command::new("mkfs.xfs")
+                        .args(["-q", "-f", "-b", "size=4096", "-m", "reflink=0", &device])
+                        .status();
+                    assert!(status.expect("mkfs.xfs").success(), "mkfs.xfs {device}");
+                } else {
+                    let status = Command::new("mkfs.ext4")
+                        .args(["-q", "-F", "-b", "4096", &device])
+                        .status();
+                    assert!(status.expect("mkfs.ext4").success(), "mkfs.ext4 {device}");
+                }
             }
-            (device, "ext4", data)
+            (device, fs.clone(), data)
         };
         let (source, fstype, data) =
             match (std::env::var("CLADEFS_PGBENCH_PMEM"), std::env::var("CLADEFS_PGBENCH_BLK")) {
-                (Ok(device), _) => ext4(device, "dax=always"),
-                (_, Ok(device)) => ext4(device, ""),
-                _ => ("extents".to_owned(), "cladefs", ""),
+                (Ok(device), _) => block_fs(device, "dax=always"),
+                (_, Ok(device)) => block_fs(device, ""),
+                _ => ("extents".to_owned(), "cladefs".to_owned(), ""),
             };
         let (source, target, fstype, options) = (
             CString::new(source).unwrap(),

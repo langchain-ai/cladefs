@@ -483,6 +483,11 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
         ),
         TestCase::new(
+            "pgbench-xfs-dax-disk",
+            &[Tag::Manual],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)),
+        ),
+        TestCase::new(
             "pgbench-ext4-blk-unsafe",
             &[Tag::PerfSingle],
             Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4BlkUnsafe)),
