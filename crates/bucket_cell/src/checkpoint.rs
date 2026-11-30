@@ -88,6 +88,7 @@ pub(crate) fn encode_appendix_as(numbered: &[(u64, u64, u64)], format: u32) -> V
 
 /// Decodes a checkpoint's versioned appendix, checking its version against [`layout::FORMAT`] and
 /// refusing trailing bytes (doc-28, board 10038).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_appendix(bytes: &[u8]) -> Result<Vec<(u64, u64, u64)>, Error> {
     let (version, rest) = layout::check_version(bytes)?;
     match version {

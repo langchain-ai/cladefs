@@ -99,6 +99,7 @@ impl Footer {
 
     /// Decodes a version-prefixed footer, checking its version against `format` and refusing
     /// trailing bytes (doc-28, board 10038).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8], format: formats::Format) -> Result<Self, Error> {
         let (version, rest) =
             bytes.split_first_chunk::<4>().ok_or_else(|| Corrupt("a footer: no version".into()))?;

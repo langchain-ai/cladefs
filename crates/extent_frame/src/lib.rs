@@ -1516,6 +1516,7 @@ impl Frame {
     }
 
     /// The frame of a whole object.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn of(bytes: &[u8]) -> Result<Self, Corrupt> {
         let frame = Self::of_trailer(bytes)?;
         if frame.size() != bytes.len() as u64 {
@@ -1692,11 +1693,13 @@ impl Parts {
     /// The parts of the object whose last bytes are `suffix`, which must hold its table, read by a
     /// reader holding `keys`: its table checked against its CRC, and against its MAC if it is
     /// encrypted under a key `keys` holds (TASK-411.2).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn of_suffix(suffix: &[u8], keys: &dyn Keys) -> Result<Self, Error> {
         Self::in_suffix(Frame::of_trailer(suffix)?, suffix, keys)
     }
 
     /// The parts of a whole object, read by a reader holding `keys`, as [`Parts::of_suffix`].
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn of(bytes: &[u8], keys: &dyn Keys) -> Result<Self, Error> {
         Self::in_suffix(Frame::of(bytes)?, bytes, keys)
     }
@@ -1735,19 +1738,23 @@ impl Parts {
     }
 
     /// Part `part`, as its reader reads it.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn part(&self, part: u64) -> Result<Part, Corrupt> {
-        let stored = self.stored.get(part as usize).ok_or_else(|| corrupt("part, past its end"))?;
+        let index = usize::try_from(part).map_err(|_| corrupt("part, past its end"))?;
+        let stored = self.stored.get(index).ok_or_else(|| corrupt("part, past its end"))?;
+        let tag = *self.tags.get(index).ok_or_else(|| corrupt("part, past its end"))?;
         Ok(Part {
             index: part,
             place: self.frame.part(part),
             stored: *stored,
-            tag: self.tags[part as usize],
+            tag,
             opening: self.opening.clone(),
         })
     }
 
     /// The bytes `range` of the data, reading only the stored bytes of the parts it touches, by
     /// `read`, which gives the bytes of a range of the object.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn read<E: From<Error>>(
         &self,
         range: Range<u64>,
@@ -1756,13 +1763,31 @@ impl Parts {
         if range.start > range.end || range.end > self.frame.data_len {
             return Err(Error::from(corrupt("data, read past its end")).into());
         }
-        let mut bytes = Vec::with_capacity((range.end - range.start) as usize);
+        let total = range
+            .end
+            .checked_sub(range.start)
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| Error::from(corrupt("data, read range overflows")))?;
+        let mut bytes = Vec::with_capacity(total);
         for part in self.frame.parts_of(range.clone()) {
             let part = self.part(part).map_err(Error::from)?;
             let unpacked = part.unpack(&read(part.stored.range())?)?;
-            let from = range.start.max(part.place.start) - part.place.start;
-            let to = range.end.min(part.place.end) - part.place.start;
-            bytes.extend_from_slice(&unpacked[from as usize..to as usize]);
+            let from = range
+                .start
+                .max(part.place.start)
+                .checked_sub(part.place.start)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::from(corrupt("part, offset out of range")))?;
+            let to = range
+                .end
+                .min(part.place.end)
+                .checked_sub(part.place.start)
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| Error::from(corrupt("part, length out of range")))?;
+            let slice = unpacked
+                .get(from..to)
+                .ok_or_else(|| Error::from(corrupt("part, unpacked short")))?;
+            bytes.extend_from_slice(slice);
         }
         Ok(bytes)
     }
@@ -3221,5 +3246,42 @@ mod tests {
             "extent_frame::footer must reject a Sectors frame with unheld KeyId when \
              keys.encrypted() is true, got {sectors_footer_res:?}"
         );
+    }
+
+    #[test]
+    fn adversarial_frame_trailer_boundaries_and_tamper_rejection() {
+        use formats::golden::Family as _;
+
+        let keys = holding(dek());
+        for (name, bytes) in Frames::write() {
+            formats::adversarial::assert_tamper_rejected(name, &bytes, |b| {
+                Parts::of(b, &keys)?;
+                super::footer(b, &keys)?;
+                super::data(b, &keys)?;
+                check(b).map_err(Error::from)
+            });
+        }
+
+        // Sweep boundary u64 values (0, 1, limit ± 1, multi-GiB/TiB, u64::MAX) across every
+        // length field in the trailer (data_len, stored_len, footer_len).
+        let base = Frames::write().into_iter().next().unwrap().1;
+        let trailer_start = base.len() - TRAILER as usize;
+        let base_trailer = &base[trailer_start..];
+        for field_offset in [at::DATA_LEN, at::STORED_LEN, at::FOOTER_LEN] {
+            for val in formats::adversarial::boundary_u64s(MAX_TAIL_LEN) {
+                let mut trailer = base_trailer.to_vec();
+                trailer[field_offset..field_offset + 8].copy_from_slice(&val.to_le_bytes());
+                let res = Frame::of_trailer(&trailer);
+                if field_offset == at::FOOTER_LEN && val > MAX_FOOTER_LEN {
+                    assert!(res.is_err(), "footer_len={val} must be rejected");
+                }
+                if let Ok(frame) = res {
+                    assert!(
+                        frame.tail().end - frame.tail().start <= MAX_TAIL_LEN,
+                        "accepted frame tail exceeded MAX_TAIL_LEN for field {field_offset}={val}"
+                    );
+                }
+            }
+        }
     }
 }

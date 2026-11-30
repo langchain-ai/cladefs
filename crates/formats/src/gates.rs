@@ -436,4 +436,28 @@ mod tests {
         let oversized = vec![b'a'; MAX_BYTES + 1];
         assert!(matches!(Gates::decode(&oversized), Err(GateError::TooLarge { .. })));
     }
+
+    #[test]
+    fn adversarial_boundaries_and_tamper_resistance() {
+        let valid = Gates::current().encode();
+        crate::adversarial::assert_decoder_survives("format-gates", &valid, Gates::decode);
+        for storage in crate::adversarial::boundary_u32s(CURRENT_STORAGE) {
+            let text = format!("cladefs format 1\nstorage {storage}\nfxfs {CURRENT_FXFS}\n");
+            let res = Gates::decode(text.as_bytes()).and_then(|g| g.validate().map(|()| g));
+            if (OLDEST_STORAGE..=CURRENT_STORAGE).contains(&storage) {
+                assert_eq!(res.unwrap().storage, storage);
+            } else {
+                assert!(res.is_err(), "storage={storage} must be refused");
+            }
+        }
+        for fxfs in crate::adversarial::boundary_u32s(CURRENT_FXFS) {
+            let text = format!("cladefs format 1\nstorage {CURRENT_STORAGE}\nfxfs {fxfs}\n");
+            let res = Gates::decode(text.as_bytes()).and_then(|g| g.validate().map(|()| g));
+            if (OLDEST_FXFS..=CURRENT_FXFS).contains(&fxfs) {
+                assert_eq!(res.unwrap().fxfs, fxfs);
+            } else {
+                assert!(res.is_err(), "fxfs={fxfs} must be refused");
+            }
+        }
+    }
 }

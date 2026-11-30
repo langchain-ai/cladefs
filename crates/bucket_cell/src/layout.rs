@@ -1684,6 +1684,7 @@ impl Reference {
 
     /// Decodes a reference object, checking its format version against [`FORMAT`] (doc-28, board
     /// 10038).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
@@ -1746,6 +1747,7 @@ impl Mirror {
 
     /// Decodes a mirror object, checking its format version against [`FORMAT`] (doc-28,
     /// board 10038, board 9498).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
@@ -1777,6 +1779,7 @@ impl Retired {
 
     /// Decodes a retired-reference mark, checking its format version against [`FORMAT`] (doc-28,
     /// board 10038).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(bytes: &[u8]) -> Result<Self, crate::Error> {
         let format: u32 = decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| crate::Error::BucketFormat(format))?;
@@ -1792,6 +1795,7 @@ pub fn encode<T: Serialize>(value: &T) -> Vec<u8> {
 }
 
 /// Decodes a bincode-encoded bucket object, refusing trailing bytes (doc-28, board 10038).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
     let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
     options.deserialize(bytes).map_err(|error| crate::Error::Corrupt(error.to_string()))
@@ -1812,6 +1816,7 @@ pub fn encode_versioned_as<T: Serialize>(value: &T, format: u32) -> Vec<u8> {
 }
 
 /// Splits and checks a leading [`FORMAT`] version prefix on `bytes`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn check_version(bytes: &[u8]) -> Result<(u32, &[u8]), crate::Error> {
     let (version, rest) =
         bytes.split_first_chunk::<4>().ok_or_else(|| crate::Error::Corrupt("no version".into()))?;
@@ -1822,6 +1827,7 @@ pub(crate) fn check_version(bytes: &[u8]) -> Result<(u32, &[u8]), crate::Error> 
 
 /// Decodes a version-prefixed value written by [`encode_versioned`], checking its version against
 /// [`FORMAT`] and refusing trailing bytes (doc-28, board 10038).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_versioned<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, crate::Error> {
     let (version, rest) = check_version(bytes)?;
     match version {
@@ -1887,6 +1893,7 @@ pub fn encode_segment_footer_as(footer: &Footer, format: u32) -> Vec<u8> {
 
 /// cladefs: decodes a versioned segment footer, checking its version against [`FORMAT`] (doc-28,
 /// board 10038).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_segment_footer(bytes: &[u8]) -> Result<Footer, crate::Error> {
     Ok(Footer::decode(bytes, FORMAT)?)
 }
@@ -1905,6 +1912,7 @@ pub fn own_extent_footer_as(extent: ExtentId, format: u32) -> Vec<u8> {
 
 /// cladefs: decodes the versioned footer of an extent stored on its own, checking its version
 /// against [`FORMAT`] (doc-28, board 10038).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_own_extent_footer(bytes: &[u8]) -> Result<ExtentId, crate::Error> {
     decode_versioned(bytes)
 }

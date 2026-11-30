@@ -765,4 +765,26 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn adversarial_identity_and_registry_boundaries() {
+        for number in formats::adversarial::boundary_u16s() {
+            let crafted = Identity { format: layout::FORMAT.current, number, id: 7 };
+            let res = parse(&layout::encode(&crafted));
+            if number == NAMED || number == NONE {
+                assert!(matches!(res, Err(Error::Corrupt(_))), "reserved number {number}");
+            } else {
+                assert_eq!(res.unwrap().number, number);
+            }
+        }
+        for version in formats::adversarial::boundary_u64s(u64::MAX) {
+            let reg = Registry { format: layout::FORMAT.current, version, buckets: Vec::new() };
+            let res = parse_registry(&layout::encode(&reg));
+            if version == u64::MAX {
+                assert!(matches!(res, Err(Error::Corrupt(_))), "registry version=u64::MAX");
+            } else {
+                assert_eq!(res.unwrap().version, version);
+            }
+        }
+    }
 }

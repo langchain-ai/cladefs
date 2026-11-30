@@ -766,4 +766,46 @@ mod tests {
             assert!(matches!(decode(&encode(&bad)), Err(crate::Error::Corrupt(_))));
         }
     }
+
+    #[test]
+    fn adversarial_event_log_boundaries_and_unsorted_vectors() {
+        let valid = encode(&sample_populated());
+        formats::adversarial::assert_decoder_survives("bucket-events", &valid, decode);
+
+        for seq in formats::adversarial::boundary_u64s(u64::MAX) {
+            let log = EventLog {
+                latest_seq: seq,
+                oldest_seq: seq,
+                events: Vec::new(),
+                shredded_tenants: Vec::new(),
+                decommissioned_hosts: Vec::new(),
+                bucket_peers: Vec::new(),
+            };
+            let res = decode(&encode(&log));
+            if seq == u64::MAX {
+                assert!(matches!(res, Err(crate::Error::Corrupt(_))), "latest_seq=u64::MAX");
+            } else {
+                assert!(res.is_ok(), "seq={seq} should decode cleanly: {res:?}");
+            }
+        }
+
+        for bad_tenants in formats::adversarial::unsorted_vecs(2u64, 9u64) {
+            let log = EventLog { shredded_tenants: bad_tenants, ..EventLog::default() };
+            assert!(matches!(decode(&encode(&log)), Err(crate::Error::Corrupt(_))));
+        }
+        for bad_hosts in formats::adversarial::unsorted_vecs(10u64, 20u64) {
+            let log = EventLog { decommissioned_hosts: bad_hosts, ..EventLog::default() };
+            assert!(matches!(decode(&encode(&log)), Err(crate::Error::Corrupt(_))));
+        }
+        for bad_peers in formats::adversarial::unsorted_vecs(1u32, 4u32) {
+            let log = EventLog {
+                bucket_peers: bad_peers
+                    .into_iter()
+                    .map(|bucket| BucketPeers { bucket, generation: 1, addresses: Vec::new() })
+                    .collect(),
+                ..EventLog::default()
+            };
+            assert!(matches!(decode(&encode(&log)), Err(crate::Error::Corrupt(_))));
+        }
+    }
 }

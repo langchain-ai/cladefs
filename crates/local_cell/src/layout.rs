@@ -84,6 +84,7 @@ pub struct Format {
 }
 
 /// The version a description's first line, `found`, says, if this build reads it.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn version_of(found: &str) -> Result<u32, Format> {
     let refused = || Format { found: found.to_owned() };
     let version = found.strip_prefix(DESCRIPTION_HEADER).ok_or_else(refused)?;
@@ -175,6 +176,7 @@ fn number(fields: &HashMap<String, String>, key: &str) -> Result<u64, Error> {
 }
 
 impl CellFile {
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn parse(text: &str) -> Result<Self, Error> {
         let mut lines = text.lines();
         let format = version_of(lines.next().unwrap_or_default())?;
@@ -626,23 +628,29 @@ pub(crate) fn decode<R: serde::de::DeserializeOwned>(bytes: &[u8]) -> (Vec<R>, u
 /// cladefs: the records at the start of `bytes` that are whole and intact, their hashes salted with
 /// `salt` ([`encode_salted`]), each payload's as `parse` reads it, given where in `bytes` its
 /// record starts, and how many bytes they take.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_with<R>(
     bytes: &[u8],
     salt: u64,
     parse: impl Fn(usize, &[u8]) -> Option<R>,
 ) -> (Vec<R>, usize) {
     let mut records = Vec::new();
-    let mut at = 0;
-    while let Some(header) = bytes.get(at..at + HEADER) {
-        let len = u32::from_le_bytes(header[..4].try_into().unwrap()) as usize;
-        let expected = u64::from_le_bytes(header[4..].try_into().unwrap());
-        let Some(payload) = bytes.get(at + HEADER..at + HEADER + len) else { break };
+    let mut at = 0usize;
+    while let Some(header_end) = at.checked_add(HEADER)
+        && let Some(header) = bytes.get(at..header_end)
+    {
+        let Some((len_bytes, rest)) = header.split_first_chunk::<4>() else { break };
+        let Some((expected_bytes, _)) = rest.split_first_chunk::<8>() else { break };
+        let len = u32::from_le_bytes(*len_bytes) as usize;
+        let expected = u64::from_le_bytes(*expected_bytes);
+        let Some(payload_end) = header_end.checked_add(len) else { break };
+        let Some(payload) = bytes.get(header_end..payload_end) else { break };
         if len == 0 || hash(payload) ^ salt != expected {
             break;
         }
         let Some(record) = parse(at, payload) else { break };
         records.push(record);
-        at += HEADER + len;
+        at = payload_end;
     }
     (records, at)
 }

@@ -130,10 +130,8 @@ pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
     if blocks == 0 || blocks > MAX_EXTENT_BLOCKS || block_size == 0 {
         return None;
     }
-    let payload = usize::try_from(blocks)
-        .ok()?
-        .checked_mul(OWNER_BYTES)?
-        .checked_add(OWNERS_HEADER)?;
+    let payload =
+        usize::try_from(blocks).ok()?.checked_mul(OWNER_BYTES)?.checked_add(OWNERS_HEADER)?;
     let bytes = payload.div_ceil(block_size).checked_mul(block_size)?;
     (bytes <= MAX_OWNERS_BYTES).then_some(bytes)
 }
@@ -172,7 +170,7 @@ pub(crate) struct Ref {
 
 /// The refs a node of `block_size` bytes holds.
 pub(crate) fn fanout(block_size: usize) -> usize {
-    (block_size - TRAILER_BYTES) / REF_BYTES
+    block_size.saturating_sub(TRAILER_BYTES) / REF_BYTES
 }
 
 /// Fails unless blocks of `block_size` bytes hold nodes of two refs at least.
@@ -643,6 +641,41 @@ mod tests {
                 "owners" => said(decode_owners(bytes, CORPUS_LISTED)),
                 "dying-list" => said(decode_list(bytes, CORPUS_LISTED as u64)),
                 _ => Err(format!("no object {case}")),
+            }
+        }
+    }
+
+    #[test]
+    fn adversarial_root_minted_and_blocks_boundaries() {
+        let base = Root {
+            minted: 1,
+            dying: Vec::new(),
+            dying_list: None,
+            tree: TreeRoot { size: 4096, height: 0, top: None, sparse: Vec::new() },
+        };
+        for minted in formats::adversarial::boundary_u64s(u64::MAX) {
+            let root = Root { minted, ..base.clone() };
+            let res = Root::decode(&root.encode());
+            if minted == u64::MAX {
+                assert!(res.is_err(), "minted=u64::MAX must be refused");
+            } else {
+                assert_eq!(res.unwrap().unwrap().minted, minted);
+            }
+        }
+        for blocks in formats::adversarial::boundary_u32s(MAX_EXTENT_BLOCKS) {
+            let mut root = base.clone();
+            root.tree.sparse = vec![(ExtentId::new(1, 1), blocks)];
+            let res = Root::decode(&root.encode());
+            if blocks == 0 || blocks > MAX_EXTENT_BLOCKS {
+                assert!(res.is_err(), "sparse blocks={blocks} must be refused");
+            } else {
+                assert!(res.is_ok(), "sparse blocks={blocks} should decode: {res:?}");
+            }
+            let ob = owner_bytes(blocks, 4096);
+            if blocks == 0 || blocks > MAX_EXTENT_BLOCKS {
+                assert!(ob.is_none(), "owner_bytes(blocks={blocks}) must return None");
+            } else {
+                assert!(ob.is_some());
             }
         }
     }

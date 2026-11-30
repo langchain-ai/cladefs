@@ -24,6 +24,7 @@
 
 use std::ops::RangeInclusive;
 
+pub mod adversarial;
 pub mod gates;
 pub mod golden;
 

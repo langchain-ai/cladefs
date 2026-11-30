@@ -326,6 +326,7 @@ impl LocalCheckpoint {
         )
     }
 
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
         let extent_frame::table::Decoded { footer, entries, .. } =
             extent_frame::table::decode(bytes, keys, bucket_cell::layout::FORMAT)
@@ -366,6 +367,7 @@ impl LocalCheckpoint {
 
     /// Decodes a local checkpoint from `bytes`, checking its table CRCs and frozen formats without
     /// requiring the cell's encryption keys (board 15174).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode_unauthenticated(bytes: &[u8]) -> Result<Self, Error> {
         Self::decode(bytes, &extent_frame::NoKeys)
     }

@@ -120,13 +120,14 @@ pub fn problems<F: Family>(root: &Path, write: bool) -> Vec<String> {
             ));
         }
     }
-    for (name, bytes) in written {
-        current.keep(&format!("{name}.bin"), &bytes, name, &mut problems);
-        match F::written(format.current, name, &bytes) {
+    for (name, bytes) in &written {
+        current.keep(&format!("{name}.bin"), bytes, name, &mut problems);
+        match F::written(format.current, name, bytes) {
             Ok(text) => current.keep(&format!("{name}.txt"), text.as_bytes(), name, &mut problems),
             Err(error) => problems.push(format!("{name}: this build's doesn't decode: {error}")),
         }
     }
+    crate::adversarial::check_family::<F>(&written, &mut problems);
     if let Some(fingerprint) = F::fingerprint(format.current) {
         current.keep("fingerprint", fingerprint.as_bytes(), "its types", &mut problems);
     }
