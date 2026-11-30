@@ -100,7 +100,6 @@ fn listen_port_any_is_refused_and_never_acts_as_wildcard() {
 /// connections from `State::conns` instead of permanently leaking them until `MAX_CONNECTIONS`
 /// wedges every future host or guest vsock connection (and leaking up to 256 MiB of rx buffers).
 #[test]
-#[ignore = "board 15288: State::reset_all leaks unaccepted backlog connections in State::conns, wedging vsock"]
 fn driver_reset_with_unaccepted_backlog_does_not_leak_conns_or_wedge_vsock() {
     use super::state::{MAX_BACKLOG, MAX_CONNECTIONS};
 

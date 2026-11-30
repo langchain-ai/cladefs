@@ -388,15 +388,34 @@ impl State {
         }
     }
 
+    /// Evicts the oldest host-released connection via `Op::Rst`, reclaiming its slot and any
+    /// buffered `tx` bytes so an unresponsive guest can never exhaust `MAX_CONNECTIONS`
+    /// (board 15295).
+    fn evict_oldest_released(&mut self) -> bool {
+        let Some(&victim) = self.conns.iter().find(|(_, c)| c.released).map(|(id, _)| id) else {
+            return false;
+        };
+        self.close(victim, None, true);
+        true
+    }
+
     /// Resets every connection, as when the guest's driver resets the
     /// device, a transport reset event goes out, or the machine goes.
     fn reset_all(&mut self, err: io::ErrorKind) {
+        // Unaccepted connections sitting in listener backlogs have no host handle that will ever
+        // call `release(id)`; mark them released and drop their `rx` buffers before closing so
+        // `close()` removes them from `self.conns` (board 15288).
+        for backlog in self.listeners.values_mut() {
+            for id in backlog.drain(..) {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.released = true;
+                    conn.rx.clear();
+                }
+            }
+        }
         let ids: Vec<u64> = self.conns.keys().copied().collect();
         for id in ids {
             self.close(id, Some(err), false);
-        }
-        for backlog in self.listeners.values_mut() {
-            backlog.clear();
         }
         self.resets.clear();
     }
@@ -576,7 +595,10 @@ impl State {
     /// A guest's REQUEST to host port `key.host_port`: accepted if a
     /// listener there has room in its backlog.
     fn accept_request(&mut self, key: Key, hdr: &Header) -> bool {
-        if self.conns.len() >= MAX_CONNECTIONS || self.resetting {
+        if self.conns.len() >= MAX_CONNECTIONS && !self.evict_oldest_released() {
+            return false;
+        }
+        if self.resetting {
             return false;
         }
         // The port's own listener, or the listener of every port none holds.
@@ -675,7 +697,7 @@ impl State {
                 "the guest is still taking a transport reset",
             ));
         }
-        if self.conns.len() >= MAX_CONNECTIONS {
+        if self.conns.len() >= MAX_CONNECTIONS && !self.evict_oldest_released() {
             return Err(io::Error::other("too many vsock connections"));
         }
         let key = loop {
@@ -830,11 +852,24 @@ impl State {
             Phase::Connected if conn.peer_done_receiving && conn.peer_done_sending => {
                 self.close(id, None, true)
             }
+            // Guest has already stalled with 0 credit while host has buffered tx: abort
+            // immediately with `Op::Rst` and drop `tx` rather than pinning up to TX_CAPACITY RAM
+            // and suppressing close signalling forever (board 15295).
+            Phase::Connected if !conn.tx.is_empty() && conn.credit() == 0 => {
+                conn.discard_rx();
+                self.close(id, None, true);
+            }
             Phase::Connected => {
                 conn.discard_rx();
                 conn.shutdown_wanted = SHUTDOWN_BOTH;
                 if conn.next_op(1).is_some() {
                     self.wake = true;
+                }
+                // Cap zombie half-closed connections so an unresponsive guest cannot hoard slots
+                // or buffered tx memory (board 15295).
+                let released = self.conns.values().filter(|c| c.released).count();
+                if released > MAX_CONNECTIONS / 2 {
+                    self.evict_oldest_released();
                 }
             }
         }
@@ -1484,14 +1519,13 @@ mod tests {
     }
 
     /// 1) `State::release` on a connected stream with unread `tx` and zero guest credit neither
-    /// drops `tx` nor emits `Op::Shutdown` (because `next_op` requires `tx.is_empty() ||
-    /// peer_done_receiving`), deadlocking close and pinning `TX_CAPACITY` of host RAM.
+    ///    drops `tx` nor emits `Op::Shutdown` (because `next_op` requires `tx.is_empty() ||
+    ///    peer_done_receiving`), deadlocking close and pinning `TX_CAPACITY` of host RAM.
     /// 2) Even when `tx` is empty and `Op::Shutdown(SHUTDOWN_BOTH)` is sent, `State` never evicts
-    /// or resets `released` connections ignored by an untrusted guest, so 1,024 released
-    /// connections permanently fill `MAX_CONNECTIONS` and reject all subsequent `State::connect()`
-    /// calls (bricking the host's guest agent).
+    ///    or resets `released` connections ignored by an untrusted guest, so 1,024 released
+    ///    connections permanently fill `MAX_CONNECTIONS` and reject all subsequent `State::connect()`
+    ///    calls (bricking the host's guest agent).
     #[test]
-    #[ignore = "board 15295: State::release with stalled/unresponsive guest never sends Shutdown with buffered tx and permanently exhausts MAX_CONNECTIONS"]
     fn released_connections_with_stalled_or_unresponsive_guest_must_not_exhaust_slots() {
         // Part 1: host writes until guest credit is 0 with buffered `tx` remaining, then releases.
         let mut s = ready();

@@ -19,10 +19,12 @@
 
 use std::io::{self, Read, Write};
 use std::net::Shutdown;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::{Vsock, VsockListener, VsockStream};
@@ -51,6 +53,34 @@ pub enum GuestPorts {
 pub struct Server {
     path: PathBuf,
     stopped: Arc<AtomicBool>,
+    /// Closing the write end wakes the `"vsock-accept"` `poll(2)` loop immediately on drop
+    /// (board 15313).
+    stop_write: Option<OwnedFd>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+/// Creates a non-blocking, close-on-exec wakeup pipe `(read_end, write_end)`.
+fn wakeup_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1i32; 2];
+    // SAFETY: `fds` is a valid 2-element array of `c_int` for `pipe(2)`.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `pipe(2)` succeeded and returned two freshly opened, owned file descriptors.
+    let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+    // SAFETY: `pipe(2)` succeeded and returned two freshly opened, owned file descriptors.
+    let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+    for fd in [read_fd.as_raw_fd(), write_fd.as_raw_fd()] {
+        // SAFETY: `fd` is an open pipe descriptor owned by `read_fd`/`write_fd`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is an open pipe descriptor owned by `read_fd`/`write_fd`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((read_fd, write_fd))
 }
 
 impl Server {
@@ -62,46 +92,108 @@ impl Server {
         vsock: &Vsock,
         ports: GuestPorts,
     ) -> io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        let (stop_read, stop_write) = wakeup_pipe()?;
         let stopped = Arc::new(AtomicBool::new(false));
-        for listener in listen(vsock, &ports)? {
-            let (base, stopped) = (path.clone(), stopped.clone());
-            spawn("vsock-listen", move || pass_guest_connections(&listener, &base, &stopped))?;
-        }
-        let vsock = vsock.clone();
-        let accepting = stopped.clone();
-        spawn("vsock-accept", move || {
-            for stream in listener.incoming() {
-                if accepting.load(Ordering::SeqCst) {
-                    return;
-                }
-                let stream = match stream {
-                    Ok(stream) => stream,
-                    Err(e) => {
-                        log_debug(&format!("a vsock socket's accept failed: {e}"));
-                        // No spin while descriptors are short.
-                        std::thread::sleep(Duration::from_millis(100));
-                        continue;
-                    }
-                };
-                let vsock = vsock.clone();
-                let started = spawn("vsock-conn", move || {
-                    if let Err(e) = connect_host_to_guest(stream, &vsock) {
-                        log_debug(&format!("a vsock connection to the guest: {e}"));
-                    }
-                });
-                if let Err(e) = started {
-                    log_debug(&format!("a vsock connection to the guest: {e}"));
-                }
+        let mut threads = Vec::new();
+        let start_result: io::Result<()> = (|| {
+            for guest_listener in listen(vsock, &ports)? {
+                let (base, stopped) = (path.clone(), stopped.clone());
+                threads.push(spawn_joined("vsock-listen", move || {
+                    pass_guest_connections(&guest_listener, &base, &stopped);
+                })?);
             }
-        })?;
-        Ok(Self { path, stopped })
+            let vsock = vsock.clone();
+            let accepting = stopped.clone();
+            threads.push(spawn_joined("vsock-accept", move || {
+                accept_host_connections(listener, stop_read, vsock, accepting);
+            })?);
+            Ok(())
+        })();
+        let server = Self { path, stopped, stop_write: Some(stop_write), threads };
+        if let Err(e) = start_result {
+            drop(server);
+            return Err(e);
+        }
+        Ok(server)
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
         self.stopped.store(true, Ordering::SeqCst);
+        // Close the write end of the wakeup pipe to unblock `poll(2)` in `vsock-accept`.
+        drop(self.stop_write.take());
         let _ = std::fs::remove_file(&self.path);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Accepts host connections from non-blocking `listener` using `poll(2)` alongside `stop_read` so
+/// dropping [`Server`] wakes and joins this thread immediately without leaking the listener FD or
+/// `Vsock` handle (board 15313).
+fn accept_host_connections(
+    listener: UnixListener,
+    stop_read: OwnedFd,
+    vsock: Vsock,
+    stopped: Arc<AtomicBool>,
+) {
+    let mut fds = [
+        libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+        libc::pollfd { fd: stop_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+    ];
+    while !stopped.load(Ordering::SeqCst) {
+        fds[0].revents = 0;
+        fds[1].revents = 0;
+        // SAFETY: `fds` points to 2 valid `pollfd` entries for open FDs owned by this function.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if ready < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            log_debug(&format!("a vsock socket's poll failed: {err}"));
+            return;
+        }
+        if stopped.load(Ordering::SeqCst) || fds[1].revents != 0 {
+            return;
+        }
+        if fds[0].revents == 0 {
+            continue;
+        }
+        loop {
+            if stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            let stream = match listener.accept() {
+                Ok((stream, _)) => stream,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    log_debug(&format!("a vsock socket's accept failed: {e}"));
+                    // No spin while descriptors are short.
+                    std::thread::sleep(Duration::from_millis(100));
+                    break;
+                }
+            };
+            // Accepted sockets inherit `O_NONBLOCK` from the listening socket on macOS; restore
+            // blocking mode before handing the stream to `connect_host_to_guest`.
+            if let Err(e) = stream.set_nonblocking(false) {
+                log_debug(&format!("a vsock connection's blocking mode failed: {e}"));
+                continue;
+            }
+            let vsock = vsock.clone();
+            let started = spawn("vsock-conn", move || {
+                if let Err(e) = connect_host_to_guest(stream, &vsock) {
+                    log_debug(&format!("a vsock connection to the guest: {e}"));
+                }
+            });
+            if let Err(e) = started {
+                log_debug(&format!("a vsock connection to the guest: {e}"));
+            }
+        }
     }
 }
 
@@ -114,8 +206,12 @@ pub fn listen(vsock: &Vsock, ports: &GuestPorts) -> io::Result<Vec<VsockListener
     }
 }
 
+fn spawn_joined(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<JoinHandle<()>> {
+    std::thread::Builder::new().name(name.into()).stack_size(THREAD_STACK).spawn(f)
+}
+
 fn spawn(name: &str, f: impl FnOnce() + Send + 'static) -> io::Result<()> {
-    std::thread::Builder::new().name(name.into()).stack_size(THREAD_STACK).spawn(f).map(drop)
+    spawn_joined(name, f).map(drop)
 }
 
 /// What goes wrong in a connection of the guest's or a caller's: theirs, said at debug alone.
@@ -248,7 +344,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15313: vsock_unix::Server::drop leaks vsock-accept thread, listener FD, and Vsock state"]
     fn dropping_server_stops_accept_thread_and_releases_listener() {
         use crate::devices::virtio::vsock::{GUEST_CID, VsockDevice};
         use std::time::Instant;
