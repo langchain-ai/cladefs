@@ -1267,6 +1267,9 @@ impl Vm {
         let Some(disk) = &self.regions[index].disk else {
             return Ok(Err(Errno::EINVAL));
         };
+        if disk.failed {
+            return Ok(Err(Errno::EIO));
+        }
         let end = at.checked_add(len).filter(|&end| end <= size);
         let Some(end) = end.filter(|_| len > 0 && at.is_multiple_of(ps) && len.is_multiple_of(ps))
         else {
@@ -1451,10 +1454,13 @@ impl Vm {
     /// zeros; then installs its pages ahead of the guest's touches. What the node's mapping
     /// placed before, it unplaces. Returns where it maps, in the VM process.
     ///
-    /// Within its guest memory's budget (board 14703): a node whose runs would pass it is written
-    /// again first, whole, its bytes one run of new extents' (zeros too), which maps as a few file
-    /// entries, one a part, rather than refused, or the VM ended. One that passes it still is
-    /// mapped all the same, said once: the host's `vm.max_map_count` is too small for the VM.
+    /// Within its guest memory's budget (board 14703): a guest-memory node whose runs would pass
+    /// it is written again first, whole, its bytes one run of new extents' (zeros too), which maps
+    /// as a few file entries, one a part, rather than refused, or the VM ended. A disk node
+    /// (`region.disk.is_some()`) is never rewritten on a read fault because `disk.blocks` may hold
+    /// uncommitted `discard_disk` calls or in-flight/failed `commit_disk` state that only an
+    /// explicit `commit_disk` may commit (board 15227). One that passes it still is mapped all the
+    /// same, said once: the host's `vm.max_map_count` is too small for the VM.
     fn map_node(&mut self, index: usize, node: u64) -> Result<Range<u64>, String> {
         let described = self.regions[index].described.clone();
         let (_, blocks, image_start) = self.image_of(index);
@@ -1469,13 +1475,15 @@ impl Vm {
         self.list_image(&mut listing, index, from..to, None)?;
         let mut steps = self.lay_out(index, &listing.entries);
         if self.mappings(windows) > budget {
-            self.regions[index].layout.undo(steps);
-            // What it placed, unplaced, before the node's runs change.
-            drop(listing);
-            rewrite(&blocks, start..end)?;
-            listing = Listing::default();
-            self.list_image(&mut listing, index, from..to, None)?;
-            steps = self.lay_out(index, &listing.entries);
+            if self.regions[index].disk.is_none() {
+                self.regions[index].layout.undo(steps);
+                // What it placed, unplaced, before the node's runs change.
+                drop(listing);
+                rewrite(&blocks, start..end)?;
+                listing = Listing::default();
+                self.list_image(&mut listing, index, from..to, None)?;
+                steps = self.lay_out(index, &listing.entries);
+            }
             if self.mappings(windows) > budget && !std::mem::replace(&mut self.over_budget, true) {
                 log::error!(
                     "cladefsd: a VM's {} maps {} runs, past its budget of {budget} \
@@ -2211,9 +2219,9 @@ fn keep_private_pages(
 const MAX_DIFF_FILES: usize = 64;
 
 /// Window size for streaming `apply_diff_files` overlays: bounds both the per-window span map and
-/// `BlockDevice`'s uncommitted dirty block heap to ~16 MiB before flushing (hotbed review 254
-/// finding 1376).
-const DIFF_WINDOW: u64 = 16 << 20;
+/// `BlockDevice`'s uncommitted dirty block heap to ~16 MiB before staging (hotbed review 254
+/// finding 1376, board 15220).
+pub(super) const DIFF_WINDOW: u64 = 16 << 20;
 
 /// Validated sparse memory diff files opened in `ServeMemory` and applied inside `Vm::connect`
 /// only after the VM's handshake guest RAM layout matches `len` (hotbed review 259 finding 1411).
@@ -2290,10 +2298,26 @@ pub fn open_diff_files(
             return Err(Errno::EINVAL);
         }
         diff_len = Some(len);
-        // Probe `SEEK_DATA` upfront so a filesystem without sparse seek support fails before we
-        // mutate the cell (hotbed review 254 finding 1375).
+        // Verify the underlying filesystem has reliable per-page `SEEK_DATA`/`SEEK_HOLE` support
+        // (board 15219) and probe both `SEEK_DATA` and `SEEK_HOLE` upfront so unsupported mounts
+        // (such as FUSE lacking `FUSE_LSEEK`, vfat, ramfs, or >page-size block filesystems) fail
+        // with `ENOTSUP` before we mutate the cell (hotbed review 254 finding 1375).
+        verify_sparse_filesystem(&file, ps)?;
         match sparse_seek(&file, 0, libc::SEEK_DATA) {
-            Ok(_) => {}
+            Ok(data_start) => match sparse_seek(&file, data_start, libc::SEEK_HOLE) {
+                Ok(_) => {}
+                Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
+                    log::warn!(
+                        "cladefsd: diff file {} filesystem does not support SEEK_HOLE: {err}",
+                        path.display()
+                    );
+                    return Err(Errno::ENOTSUP);
+                }
+                Err(err) => {
+                    log::warn!("cladefsd: probing SEEK_HOLE on {}: {err}", path.display());
+                    return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+                }
+            },
             Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {}
             Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
                 log::warn!(
@@ -2312,14 +2336,157 @@ pub fn open_diff_files(
     Ok(Some(DiffOverlay { files, len: diff_len.expect("non-empty diff_files") }))
 }
 
+#[cfg(target_os = "linux")]
+pub(super) const TMPFS_MAGIC: u64 = 0x0102_1994;
+#[cfg(target_os = "linux")]
+pub(super) const EXT4_SUPER_MAGIC: u64 = 0xef53;
+#[cfg(target_os = "linux")]
+pub(super) const XFS_SUPER_MAGIC: u64 = 0x5846_5342;
+#[cfg(target_os = "linux")]
+pub(super) const BTRFS_SUPER_MAGIC: u64 = 0x9123_683e;
+#[cfg(target_os = "linux")]
+pub(super) const F2FS_SUPER_MAGIC: u64 = 0xf2f5_2010;
+#[cfg(target_os = "linux")]
+pub(super) const BCACHEFS_SUPER_MAGIC: u64 = 0xca45_1a4e;
+#[cfg(target_os = "linux")]
+pub(super) const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+#[cfg(target_os = "linux")]
+pub(super) const CLADEFS_MAGIC: u64 = 0x4678_4673;
+#[cfg(target_os = "linux")]
+pub(super) const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
+#[cfg(all(target_os = "linux", test))]
+pub(super) const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+
+/// Pure decision rule for [`verify_sparse_filesystem`] on Linux (board 15219): accepts only
+/// filesystems whose allocation unit is at most `ps` and whose kernel driver implements exact
+/// `SEEK_DATA`/`SEEK_HOLE` rather than the POSIX fallback that reports the whole file as data.
+#[cfg(target_os = "linux")]
+pub(super) fn sparse_fs_supported(
+    fs_type: u64,
+    bsize: u64,
+    frsize: u64,
+    ps: u64,
+    fiemap_ok: impl FnOnce() -> bool,
+) -> bool {
+    let gran = bsize.max(frsize);
+    if gran == 0 || gran > ps {
+        return false;
+    }
+    if matches!(
+        fs_type,
+        TMPFS_MAGIC
+            | EXT4_SUPER_MAGIC
+            | XFS_SUPER_MAGIC
+            | BTRFS_SUPER_MAGIC
+            | F2FS_SUPER_MAGIC
+            | BCACHEFS_SUPER_MAGIC
+            | ZFS_SUPER_MAGIC
+            | CLADEFS_MAGIC
+    ) {
+        return true;
+    }
+    fs_type == OVERLAYFS_SUPER_MAGIC && fiemap_ok()
+}
+
+/// Probes whether `file`'s filesystem implements `FS_IOC_FIEMAP` (used to verify that an
+/// overlayfs mount sits atop an extent-tracking filesystem rather than FUSE/ramfs/vfat).
+#[cfg(target_os = "linux")]
+fn supports_fiemap(file: &File) -> bool {
+    #[repr(C)]
+    struct Fiemap {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+    }
+    // `_IOWR('f', 11, struct fiemap)` from `linux/fiemap.h`.
+    const FS_IOC_FIEMAP: u64 = 0xC020_660B;
+    let mut arg = Fiemap {
+        fm_start: 0,
+        fm_length: u64::MAX,
+        fm_flags: 0,
+        fm_mapped_extents: 0,
+        fm_extent_count: 0,
+        fm_reserved: 0,
+    };
+    // SAFETY: Valid `FS_IOC_FIEMAP` query with `fm_extent_count = 0` on an open descriptor.
+    unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &raw mut arg) == 0 }
+}
+
+/// Verifies that `file`'s filesystem provides reliable per-page `SEEK_DATA`/`SEEK_HOLE` hole
+/// reporting before treating allocated zero bytes as explicit clears (board 15219).
+#[cfg(target_os = "linux")]
+fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno> {
+    // SAFETY: Zeroed `statfs` filled by `fstatfs` on an open descriptor owned by `file`.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns the open descriptor and `stat` is valid for writes.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) } != 0 {
+        let err = std::io::Error::last_os_error();
+        log::warn!("cladefsd: fstatfs on diff file failed: {err}");
+        return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+    }
+    let fs_type = stat.f_type as u64;
+    let bsize = if stat.f_bsize > 0 { stat.f_bsize as u64 } else { 0 };
+    let frsize = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { 0 };
+    if !sparse_fs_supported(fs_type, bsize, frsize, ps, || supports_fiemap(file)) {
+        log::warn!(
+            "cladefsd: diff file on filesystem {fs_type:#x} (bsize={bsize}, frsize={frsize}, \
+             ps={ps}) lacks verified per-page SEEK_DATA/SEEK_HOLE support"
+        );
+        return Err(Errno::ENOTSUP);
+    }
+    Ok(())
+}
+
+/// Verifies that `file`'s filesystem on macOS is APFS with allocation unit `<= ps`, where
+/// `F_PUNCHHOLE` and `SEEK_DATA`/`SEEK_HOLE` track sparse diff holes (board 15219).
+#[cfg(target_os = "macos")]
+fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno> {
+    // SAFETY: Zeroed `statfs` filled by `fstatfs` on an open descriptor owned by `file`.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` owns the open descriptor and `stat` is valid for writes.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &raw mut stat) } != 0 {
+        let err = std::io::Error::last_os_error();
+        log::warn!("cladefsd: fstatfs on diff file failed: {err}");
+        return Err(err.raw_os_error().map_or(Errno::EIO, Errno::from_raw));
+    }
+    let bsize = u64::from(stat.f_bsize);
+    // SAFETY: `f_fstypename` is a NUL-terminated fixed-size array populated by `fstatfs`.
+    let fstype = unsafe { std::ffi::CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_string_lossy();
+    if bsize == 0 || bsize > ps || fstype != "apfs" {
+        log::warn!(
+            "cladefsd: diff file on filesystem {fstype:?} (bsize={bsize}, ps={ps}) lacks \
+             verified per-page SEEK_DATA/SEEK_HOLE support"
+        );
+        return Err(Errno::ENOTSUP);
+    }
+    Ok(())
+}
+
 /// Overlays a validated [`DiffOverlay`] onto `[0, overlay.len)` of `blocks` in bounded
-/// `DIFF_WINDOW` slices after handshake RAM-length validation.
+/// `DIFF_WINDOW` slices after handshake RAM-length validation, staging intermediate windows
+/// without committing the root and publishing the entire overlay through a single atomic
+/// `blocks.flush()` (board 15220). On any error, staged extents are aborted so the base cell's
+/// committed root remains untouched.
 fn apply_diff_overlay(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(), Errno> {
+    let result = apply_diff_overlay_staged(blocks, overlay);
+    if result.is_err()
+        && let Err(err) = blocks.abort_staged()
+    {
+        log::error!("cladefsd: aborting staged diff_files overlay: {err:#}");
+    }
+    result
+}
+
+fn apply_diff_overlay_staged(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(), Errno> {
     use std::os::unix::fs::FileExt as _;
     let ps = page_size();
     let diff_len = overlay.len;
     // Stream in `DIFF_WINDOW` slices so both `spans` and `BlockDevice`'s uncommitted dirty map
-    // stay bounded regardless of guest RAM size (hotbed review 254 finding 1376).
+    // stay bounded regardless of guest RAM size (hotbed review 254 finding 1376), while staging
+    // intermediate windows without committing a root until all windows succeed (board 15220).
     let mut buf = vec![0u8; PERSIST_CHUNK];
     let mut win_start = 0u64;
     while win_start < diff_len {
@@ -2354,13 +2521,19 @@ fn apply_diff_overlay(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(),
                     at += chunk.len() as u64;
                 }
             }
-            blocks.flush().map_err(|err| {
-                log::error!("cladefsd: flushing diff_files window at {win_start:#x}: {err:#}");
-                Errno::EIO
-            })?;
+            if win_end < diff_len {
+                blocks.stage().map_err(|err| {
+                    log::error!("cladefsd: staging diff_files window at {win_start:#x}: {err:#}");
+                    Errno::EIO
+                })?;
+            }
         }
         win_start = win_end;
     }
+    blocks.flush().map_err(|err| {
+        log::error!("cladefsd: committing diff_files overlay: {err:#}");
+        Errno::EIO
+    })?;
     Ok(())
 }
 

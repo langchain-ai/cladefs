@@ -38,11 +38,12 @@
 //! SQLite's calls do: a block device is not to be called from a thread whose executor the extent
 //! device needs.
 
-use crate::format::{self, DYING_KEPT, MAX_LISTED, MAX_ROOT_BYTES, Root};
+use crate::format::{self, DYING_KEPT, MAX_LISTED, MAX_ROOT_BYTES, Root, TreeRoot};
 use crate::pages::{Failure, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
-use anyhow::{Context as _, Error, bail};
+use anyhow::{Context as _, Error, bail, ensure};
 use futures::executor::block_on;
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -77,6 +78,19 @@ impl Default for Options {
     }
 }
 
+/// Changes written to extents on the extent device without committing a new root yet
+/// ([`BlockDevice::stage`]), published together by the next [`BlockDevice::flush`] or rolled back
+/// by [`BlockDevice::abort_staged`] (board 15220).
+struct Staged {
+    /// The durable tree root before the first `stage()` in this batch.
+    base_root: TreeRoot,
+    /// Extents minted and written during this staged batch (never referenced by `base_root`).
+    extents: BTreeSet<ExtentId>,
+    /// Extents from `base_root` (or staged extents whose immediate free failed) left unreferenced
+    /// by staged writes, freed only after the final root commit.
+    dead: Vec<ExtentId>,
+}
+
 /// What a block device holds, under its lock.
 struct Inner {
     pages: Pages,
@@ -88,6 +102,8 @@ struct Inner {
     /// the next opening reads: dying once a root that names it not is durable, as the next
     /// flush's (TASK-540).
     list: Option<ExtentId>,
+    /// Multi-chunk changes written to extents ahead of a single atomic root commit.
+    staged: Option<Staged>,
     failed: Option<String>,
     /// How many pages are held, fetched ([`BlockDevice::fetch`]).
     fetches: u32,
@@ -192,6 +208,7 @@ impl BlockDevice {
             mint: next.max(floor),
             dying: Vec::new(),
             list: None,
+            staged: None,
             failed: None,
             fetches: 0,
         };
@@ -228,8 +245,14 @@ impl BlockDevice {
     /// What was written since the last flush is lost.
     pub fn close(&self) -> Result<(), Error> {
         let mut inner = self.lock()?;
-        if inner.pages.changed() {
+        if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
+        }
+        if let Some(staged) = inner.staged.take() {
+            let extents: Vec<_> = staged.extents.into_iter().collect();
+            if !extents.is_empty() {
+                let _ = block_on(free(&**self.device, &extents));
+            }
         }
         // What waits to be freed, which the last root names, so that a crash before the extent
         // device's closing seals the frees frees them again; not the list it names, which the
@@ -463,8 +486,16 @@ impl BlockDevice {
         Ok(self.lock()?.pages.size())
     }
 
-    /// Commits what changed since the last flush, durably: nothing if nothing did.
-    pub fn flush(&self) -> Result<(), Error> {
+    /// Writes uncommitted changes to extents on the extent device without committing a new root,
+    /// bounding dirty in-memory state across multi-chunk operations while keeping a single atomic
+    /// commit boundary at the next [`BlockDevice::flush`] (board 15220).
+    ///
+    /// Call [`BlockDevice::abort_staged`] on error before [`BlockDevice::flush`] to free staged
+    /// extents and restore the in-memory view to the last committed root; on a crash before
+    /// `flush()`, reopening leaves the previously committed root intact and frees staged extents as
+    /// orphans.
+    pub fn stage(&self) -> Result<(), Error> {
+        ensure!(self.window.is_none(), "cannot stage changes on a mapped block device");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         if !inner.pages.changed() {
@@ -480,8 +511,104 @@ impl BlockDevice {
         // What it minted is spent, whatever came of it.
         inner.mint = next;
         let plan = plan?;
-        self.commit_root(inner, &plan).context("flushing the block device")?;
+        if let Err(error) = block_on(plan.write(device, None)) {
+            let error = match error {
+                Failure::Writing(err) | Failure::Committing(err) => err,
+            };
+            let wrote: Vec<_> = plan.extents().collect();
+            let failed = block_on(free(device, &wrote));
+            if let Some(staged) = &mut inner.staged {
+                staged.extents.extend(failed.iter().copied());
+            }
+            inner.dying.extend(failed);
+            return Err(error.context("staging the block device"));
+        }
+        let staged = inner.staged.get_or_insert_with(|| Staged {
+            base_root: inner.pages.root(),
+            extents: BTreeSet::new(),
+            dead: Vec::new(),
+        });
+        staged.extents.extend(plan.extents());
+        // Extents minted during this staged batch were never referenced by the durable `base_root`
+        // and can be freed as soon as a later stage replaces them; extents from `base_root` stay
+        // live until `flush()` commits the new root.
+        let mut free_now = Vec::new();
+        for extent in &plan.dead {
+            if staged.extents.remove(extent) {
+                free_now.push(*extent);
+            } else {
+                staged.dead.push(*extent);
+            }
+        }
+        if !free_now.is_empty() {
+            let failed = block_on(free(device, &free_now));
+            staged.extents.extend(failed.iter().copied());
+            staged.dead.extend(failed);
+        }
         inner.pages.apply(plan);
+        Ok(())
+    }
+
+    /// Discards uncommitted writes and staged batches ([`BlockDevice::stage`]), freeing extents
+    /// written by staged batches and restoring the in-memory view to the last committed root
+    /// (board 15220). Refused if a root commit already failed with uncertain durability.
+    pub fn abort_staged(&self) -> Result<(), Error> {
+        ensure!(self.window.is_none(), "cannot abort staged changes on a mapped block device");
+        let mut inner = self.lock()?;
+        let inner = &mut *inner;
+        let device = &**self.device;
+        let block_size = device.block_size() as usize;
+        if let Some(staged) = inner.staged.take() {
+            let extents: Vec<_> = staged.extents.into_iter().collect();
+            if !extents.is_empty() {
+                let failed = block_on(free(device, &extents));
+                inner.dying.extend(failed);
+                let _ = block_on(device.flush());
+            }
+            inner.pages = Pages::open(block_size, &staged.base_root)
+                .context("restoring the committed tree after aborting staged changes")?;
+        } else if inner.pages.changed() {
+            let base_root = inner.pages.root();
+            inner.pages = Pages::open(block_size, &base_root)
+                .context("restoring the committed tree after aborting uncommitted changes")?;
+        }
+        Ok(())
+    }
+
+    /// Commits what changed since the last flush (including any batches written via
+    /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
+    pub fn flush(&self) -> Result<(), Error> {
+        let mut inner = self.lock()?;
+        let inner = &mut *inner;
+        let changed = inner.pages.changed();
+        if !changed && inner.staged.is_none() {
+            return Ok(());
+        }
+        let device = &**self.device;
+        let mut plan = if changed {
+            let (cell, mut next) = (device.cell(), inner.mint);
+            let mint = || {
+                next += 1;
+                ExtentId::new(cell, next - 1)
+            };
+            let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks));
+            // What it minted is spent, whatever came of it.
+            inner.mint = next;
+            plan?
+        } else {
+            inner.pages.empty_plan()
+        };
+        let staged = inner.staged.take();
+        if let Some(staged) = &staged {
+            plan.dead.extend(staged.dead.iter().copied());
+        }
+        if let Err(err) = self.commit_root(inner, &plan).context("flushing the block device") {
+            inner.staged = staged;
+            return Err(err);
+        }
+        if changed {
+            inner.pages.apply(plan);
+        }
         // Mapped again a batch at a time: read from memory or the extent device meanwhile.
         if inner.pages.stale_chunks() >= REMAP_BATCH {
             self.refresh(inner);
@@ -846,6 +973,88 @@ mod tests {
         assert!(
             still_present,
             "extent {fetched_extent:?} was freed on the extent device while still mapped and held by fetch()"
+        );
+    }
+
+    /// board 15220: `stage()` writes bounded chunks to extents without committing a new root;
+    /// `abort_staged()` (or a crash/reopen before `flush()`) leaves the prior committed root
+    /// intact with no leaked extents, while a final `flush()` publishes all staged batches
+    /// atomically under a single root commit and frees replaced extents.
+    #[test]
+    fn staged_batches_publish_atomically_on_flush_and_rollback_on_abort_or_reopen() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks =
+            BlockDevice::open(DeviceHolder::new(device), Options { max_extent_blocks: 4 }).unwrap();
+        let b = BLOCK as u64;
+
+        // Commit base contents across 8 blocks.
+        let base: Vec<u8> = (0..8u8).flat_map(|i| vec![0x10 + i; BLOCK]).collect();
+        blocks.write(0, &base).unwrap();
+        blocks.flush().unwrap();
+        let base_root = block_on(blocks.device().root()).unwrap();
+        let base_extents = blocks.device().extents();
+
+        // Stage two separate batches (updating blocks 0..2, discarding block 3, updating blocks 4..6).
+        blocks.write(0, &vec![0xA1; 2 * BLOCK]).unwrap();
+        blocks.discard(3 * b, b).unwrap();
+        blocks.stage().unwrap();
+
+        blocks.write(4 * b, &vec![0xB2; 2 * BLOCK]).unwrap();
+        blocks.stage().unwrap();
+
+        // Durable root on the extent device MUST NOT have changed during `stage()`.
+        assert_eq!(
+            block_on(blocks.device().root()).unwrap(),
+            base_root,
+            "stage() must not commit a new root"
+        );
+        // Replaced base extents must still exist on the device until `flush()`.
+        for ext in &base_extents {
+            assert!(
+                blocks.device().extents().contains(ext),
+                "base extent {ext:?} was freed before flush()"
+            );
+        }
+
+        // Aborting staged changes restores exact base contents and frees all staged extents.
+        blocks.abort_staged().unwrap();
+        let mut after_abort = vec![0u8; base.len()];
+        assert_eq!(blocks.read(0, &mut after_abort).unwrap(), base.len());
+        assert_eq!(after_abort, base);
+        assert_eq!(blocks.device().extents(), base_extents, "abort_staged leaked staged extents");
+
+        // Now stage two batches and commit them atomically in a single `flush()`.
+        blocks.write(0, &vec![0xC3; 2 * BLOCK]).unwrap();
+        blocks.discard(3 * b, b).unwrap();
+        blocks.stage().unwrap();
+        blocks.write(4 * b, &vec![0xD4; 2 * BLOCK]).unwrap();
+        blocks.stage().unwrap();
+        // Flush with no new dirty writes since the last `stage()` still commits the staged root.
+        blocks.flush().unwrap();
+
+        assert_ne!(block_on(blocks.device().root()).unwrap(), base_root);
+        let mut expected = base.clone();
+        expected[0..2 * BLOCK].fill(0xC3);
+        expected[3 * BLOCK..4 * BLOCK].fill(0);
+        expected[4 * BLOCK..6 * BLOCK].fill(0xD4);
+        let mut read_back = vec![0u8; expected.len()];
+        assert_eq!(blocks.read(0, &mut read_back).unwrap(), expected.len());
+        assert_eq!(read_back, expected);
+
+        // Stage a new batch and simulate a crash/reopen without calling `flush()` or `abort_staged()`:
+        // reopening must see `expected` (not the uncommitted staged write) and free both staged
+        // orphan extents and any deferred dying extents from the last commit.
+        blocks.write(0, &vec![0xEE; BLOCK]).unwrap();
+        blocks.stage().unwrap();
+        let snap = blocks.device().snapshot().unwrap();
+        let recovered = BlockDevice::open(snap, Options::default()).unwrap();
+        let mut after_crash = vec![0u8; expected.len()];
+        assert_eq!(recovered.read(0, &mut after_crash).unwrap(), expected.len());
+        assert_eq!(after_crash, expected);
+        assert_eq!(
+            recovered.device().extents(),
+            recovered.extents().unwrap(),
+            "reopen after uncommitted stage() must reclaim staged orphan extents"
         );
     }
 }

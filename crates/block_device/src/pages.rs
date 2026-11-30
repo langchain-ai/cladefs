@@ -493,9 +493,24 @@ impl Pages {
     }
 
     /// The contents as the last commit left them.
-    #[cfg(test)]
     pub fn root(&self) -> TreeRoot {
         self.committed.clone()
+    }
+
+    /// A plan writing no new extents that commits the current tree root as-is: used by
+    /// `BlockDevice::flush` when all changes were already written via `BlockDevice::stage`.
+    pub fn empty_plan(&self) -> Plan {
+        Plan {
+            data: Vec::new(),
+            owners: Vec::new(),
+            extents: Vec::new(),
+            max_blocks: 1,
+            changed: Vec::new(),
+            nodes: Vec::new(),
+            counts: self.tree.counts.clone(),
+            root: self.committed.clone(),
+            dead: Vec::new(),
+        }
     }
 
     /// How many of its tree's nodes it holds in memory: those read or written.

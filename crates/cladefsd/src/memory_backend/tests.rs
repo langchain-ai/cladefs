@@ -2530,14 +2530,11 @@ fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
     );
 }
 
-/// Reproducer: `Vm::discard_disk` stages an uncommitted `disk.blocks.discard(at, len)` ("Not
-/// committed: the next commit is"), while `Vm::map_node` calls `rewrite(&blocks, start..end)`
-/// whenever a disk node's mappings exceed `self.budget.windows`, and `rewrite` calls
-/// `blocks.flush()` on the SAME `disk.blocks`. A read-only page fault on a fragmented node of the
-/// disk therefore silently commits earlier uncommitted `discard_disk` calls (and partial writes
-/// left behind by a failed `commit_disk`), violating the disk's commit/flush durability boundary.
+/// board 15227: `Vm::discard_disk` stages an uncommitted `disk.blocks.discard(at, len)`, while a
+/// read-only page fault on a fragmented `F_DISK` node must never call `rewrite()` / `blocks.flush()`
+/// on `disk.blocks`, ensuring uncommitted discards (or partial/failed commits) are never silently
+/// committed.
 #[test]
-#[ignore = "board 15227: Vm::map_node rewrite() calls blocks.flush() on disk.blocks, silently committing uncommitted discard_disk"]
 fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
     use std::os::fd::AsFd;
 
@@ -2624,4 +2621,144 @@ fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
         &committed_page0[..8],
         &page0_data[..8]
     );
+}
+
+/// board 15220: a multi-window (`> DIFF_WINDOW`) diff overlay that fails while reading or staging
+/// a later window must not leave earlier windows committed to the memory cell.
+#[test]
+fn failed_multi_window_diff_overlay_leaves_base_cell_untouched() {
+    use std::os::unix::fs::FileExt as _;
+
+    let ps = page_size();
+    let window = super::handler::DIFF_WINDOW;
+    let size = window + 2 * ps;
+
+    // Build a base cell spanning two `DIFF_WINDOW`s with distinct bytes at offset 0 and `window`.
+    let versions = Versions::of(&pattern(1, (4 * ps) as usize), 0..0);
+    let base_path = versions.dir.path().join("multi-win-base");
+    let page0_base = pattern(0x11, ps as usize);
+    let win1_base = pattern(0x22, ps as usize);
+    {
+        let cell = MemoryCell::open(&versions.socket, &base_path, size).unwrap();
+        cell.write(0, &page0_base).unwrap();
+        cell.write(window, &win1_base).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+    }
+
+    // Create a sparse diff spanning both windows, then truncate it inside window 1 AFTER
+    // `open_diff_files` succeeds so window 0 stages cleanly and window 1 fails with UnexpectedEof.
+    let dir = tempfile::tempdir().unwrap();
+    let diff_path = dir.path().join("multi-win.diff");
+    {
+        let f = File::create(&diff_path).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(&pattern(0xAA, ps as usize), 0).unwrap();
+        f.write_all_at(&pattern(0xBB, ps as usize), window).unwrap();
+    }
+
+    let tenant = default_tenant().unwrap();
+    let embedded = tenant
+        .daemon()
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &base_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let diffs = super::open_diff_files(&embedded, &[diff_path.clone()]).unwrap();
+    assert!(diffs.is_some());
+
+    // Truncate mid-page in window 1 so `sparse_data_ranges_in` sees `[window, window + 1)` which
+    // rounds up to `window + ps`, causing `read_exact_at` to fail after window 0 was staged.
+    std::fs::OpenOptions::new().write(true).open(&diff_path).unwrap().set_len(window + 1).unwrap();
+
+    let sock_path = dir.path().join("serve.sock");
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let serving = super::serve_with_diffs(
+        super::Listening { listener, socket: sock_path.clone() },
+        tenant,
+        embedded.clone(),
+        super::Limits::default(),
+        diffs,
+    );
+    let stream = UnixStream::connect(&sock_path).unwrap();
+    let handshake = FromVmm::Handshake {
+        regions: vec![GuestRegion {
+            base_host_virt_addr: ps,
+            size: size as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        }],
+    };
+    protocol::send(&stream, &handshake, &[]).unwrap();
+    drop(stream);
+    let outcome = serving.join().unwrap();
+    assert!(outcome.is_err(), "truncated window 1 diff overlay must fail, got {outcome:?}");
+
+    // Reopen a fresh BlockDevice view over the cell: page 0 MUST still hold `page0_base` (0x11),
+    // NOT 0xAA from the staged window 0.
+    let fresh = super::handler::open_blocks(&embedded).unwrap();
+    let mut got0 = vec![0u8; ps as usize];
+    assert_eq!(fresh.read(0, &mut got0).unwrap(), ps as usize);
+    assert_eq!(
+        got0,
+        page0_base,
+        "failed multi-window diff overlay left window 0 committed (first 8 bytes: {:?})",
+        &got0[..8]
+    );
+    let mut got1 = vec![0u8; ps as usize];
+    assert_eq!(fresh.read(window, &mut got1).unwrap(), ps as usize);
+    assert_eq!(got1, win1_base);
+}
+
+/// board 15219: `sparse_fs_supported` rejects filesystems that conservatively report holes as
+/// data (FUSE without verified kernel hole tracking, vfat, ramfs, overlayfs over non-FIEMAP) and
+/// filesystems whose allocation unit exceeds host page size (e.g. ZFS 128 KiB recordsize, ext4
+/// bigalloc), while accepting verified exact-sparse filesystems with block size <= host page size.
+#[test]
+fn sparse_fs_verification_rejects_conservative_and_oversized_mounts() {
+    use super::handler::{
+        BCACHEFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC, CLADEFS_MAGIC, EXT4_SUPER_MAGIC, F2FS_SUPER_MAGIC,
+        FUSE_SUPER_MAGIC, OVERLAYFS_SUPER_MAGIC, TMPFS_MAGIC, XFS_SUPER_MAGIC, ZFS_SUPER_MAGIC,
+        sparse_fs_supported,
+    };
+
+    const PS: u64 = 4096;
+    // Verified sparse filesystems with allocation unit <= page size are accepted.
+    for magic in [
+        TMPFS_MAGIC,
+        EXT4_SUPER_MAGIC,
+        XFS_SUPER_MAGIC,
+        BTRFS_SUPER_MAGIC,
+        F2FS_SUPER_MAGIC,
+        BCACHEFS_SUPER_MAGIC,
+        ZFS_SUPER_MAGIC,
+        CLADEFS_MAGIC,
+    ] {
+        assert!(sparse_fs_supported(magic, 4096, 4096, PS, || false), "magic {magic:#x}");
+    }
+    // FUSE, vfat (0x4d44), ramfs (0x858458f6), hugetlbfs (0x958458f6), NFS (0x6969) are rejected.
+    for magic in [FUSE_SUPER_MAGIC, 0x4d44, 0x8584_58f6, 0x9584_58f6, 0x6969] {
+        assert!(
+            !sparse_fs_supported(magic, 4096, 4096, PS, || true),
+            "unsupported magic {magic:#x} must be rejected"
+        );
+    }
+    // Oversized allocation block sizes (e.g. ZFS 128 KiB recordsize, ext4 64 KiB bigalloc) are
+    // rejected because writing one page allocates neighboring pages as zeros.
+    assert!(!sparse_fs_supported(ZFS_SUPER_MAGIC, 128 << 10, 4096, PS, || true));
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 64 << 10, 4096, PS, || true));
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 4096, 64 << 10, PS, || true));
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 0, 0, PS, || true));
+    // OverlayFS is accepted only when the underlying mount supports FIEMAP.
+    assert!(sparse_fs_supported(OVERLAYFS_SUPER_MAGIC, 4096, 4096, PS, || true));
+    assert!(!sparse_fs_supported(OVERLAYFS_SUPER_MAGIC, 4096, 4096, PS, || false));
+    // 16 KiB host pages accept 4 KiB and 16 KiB block sizes, reject 64 KiB.
+    assert!(sparse_fs_supported(EXT4_SUPER_MAGIC, 4096, 4096, 16384, || false));
+    assert!(sparse_fs_supported(TMPFS_MAGIC, 16384, 16384, 16384, || false));
+    assert!(!sparse_fs_supported(ZFS_SUPER_MAGIC, 65536, 4096, 16384, || false));
 }
