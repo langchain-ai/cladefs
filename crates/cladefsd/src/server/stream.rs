@@ -164,13 +164,16 @@ impl Drop for Admitted {
     }
 }
 
-/// A connection's guest's stream: none yet; accepted on the VM process's listener, and the streams
-/// it accepted, which a stop shuts down; or stopped as the connection ends, after which none
-/// starts.
+/// A connection's guest's stream: none yet; preparing window/disk setup before publishing;
+/// accepted on the VM process's listener, and the streams it accepted, which a stop shuts down; or
+/// stopped as the connection ends, after which none starts (board 15314).
 #[derive(Default)]
 pub(super) enum GuestStream {
     #[default]
     Unstarted,
+    /// `serve_guest_stream` is running fallible window/disk setup before publishing the listener
+    /// and spawning the accept thread.
+    Starting,
     Listening {
         listener: Arc<OwnedFd>,
         /// Write end of the wakeup pipe polled alongside `listener`; dropping it wakes
@@ -600,19 +603,38 @@ impl GuestNotices for Connection {
 }
 
 impl Connection {
-    /// Serves a [`crate::wire::GUEST_STREAM`], `started`: accepts its guest's streams on
-    /// `listener`, once its cell is open, serving the requests of those that begin with its token
-    /// with it; its window's too, if it names one, through the VM's memory backend (board 14804).
+    /// Serves a [`crate::wire::GUEST_STREAM`], `started`: prepares its window/disk setup first,
+    /// and only once that succeeds publishes its stream state and spawns the accept thread on
+    /// `listener` (board 15314). On any setup error or cancellation, `StartingGuard` rolls
+    /// `guest_stream` back from `Starting` to `Unstarted` without leaking a listener thread or
+    /// poisoning `stream_window` / `stream_disk` / `frozen`.
     pub(super) async fn serve_guest_stream(
         self: &Arc<Self>,
         started: Started<'_>,
         listener: OwnedFd,
         answer: super::Answer,
     ) {
+        /// RAII guard restoring `GuestStream::Starting` to `GuestStream::Unstarted` unless
+        /// disarmed after publishing `GuestStream::Listening`.
+        struct StartingGuard<'a> {
+            conn: &'a Connection,
+            armed: bool,
+        }
+        impl Drop for StartingGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut state =
+                        self.conn.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                    if matches!(*state, GuestStream::Starting) {
+                        *state = GuestStream::Unstarted;
+                    }
+                }
+            }
+        }
+
         let Started { ordered_only, frozen, token, window, disk } = started;
-        let named = window.is_some();
         let reply = answer.reply_header();
-        let started = self.serving().and_then(|open_cell| {
+        let prepared = self.serving().and_then(|open_cell| {
             if let Some(kind) = open_cell.kind() {
                 if disk && kind != bucket_cell::cell::Kind::Disk {
                     log::warn!(
@@ -631,78 +653,129 @@ impl Connection {
                 }
             }
             let listener = Arc::new(check_listener(listener)?);
-            // cladefs: started under the lock its stop takes, so that none starts once the
-            // connection stopped it, which no stop would then reach: its accepting would hold the
-            // connection, and its cell, for good.
-            let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
-            match *state {
-                GuestStream::Unstarted => {}
-                GuestStream::Listening { .. } => return Err(Errno::EEXIST),
-                GuestStream::Stopped => return Err(Errno::EBADF),
-            }
-            self.frozen.store(frozen, Ordering::Release);
             #[cfg(target_os = "linux")]
-            if disk && !named {
+            if disk && window.is_none() {
                 return Err(Errno::EINVAL);
-            }
-            if let Some(window) = window {
-                // Unstarted until now, so never named before.
-                let _ = self.stream_window.set(window.into());
-            }
-            if disk {
-                self.stream_disk.store(true, Ordering::Release);
             }
             let (stop_read, stop_write) = make_stop_pipe().map_err(|err| {
                 log::error!("cladefsd: creating guest stream stop pipe: {err}");
                 Errno::EMFILE
             })?;
-            let streams = Arc::new(Mutex::new(Vec::new()));
-            let (connection, accepting, accepted) =
-                (self.clone(), listener.clone(), streams.clone());
-            // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
-            std::thread::Builder::new()
-                .name("cladefsd stream accept".into())
-                .spawn(move || {
-                    connection.accept_streams(
-                        &accepting,
-                        &stop_read,
-                        &accepted,
-                        ordered_only,
-                        token,
-                    )
-                })
-                .map_err(|err| {
-                    log::error!("cladefsd: accepting a guest's streams: {err}");
-                    Errno::EAGAIN
-                })?;
-            *state = GuestStream::Listening { listener, _stop: stop_write, streams };
-            Ok(())
+            // cladefs: claim `Starting` under the lock `stop_guest_stream` takes so two
+            // concurrent `GUEST_STREAM` requests serialize (`EEXIST`) and a stopped connection
+            // refuses (`EBADF`) before any setup runs (board 15314).
+            let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+            match *state {
+                GuestStream::Unstarted => *state = GuestStream::Starting,
+                GuestStream::Starting | GuestStream::Listening { .. } => {
+                    return Err(Errno::EEXIST);
+                }
+                GuestStream::Stopped => return Err(Errno::EBADF),
+            }
+            Ok((listener, stop_read, stop_write))
         });
-        // Its window, restored, maps what it did before the guest runs (board 14696); a disk's
-        // is its cell's image, from then on (board 14870). For a DAX-window disk (`F_DAX` +
-        // `F_DISK`, macOS), the window may already exist or arrive next in `Request::Window`.
-        let started = match started {
-            Ok(()) if named && disk => self.attach_disk().await,
-            Ok(()) if named => self.restore_window().await,
-            #[cfg(target_os = "macos")]
-            Ok(()) if disk => self.attach_dax_disk_if_windowed().await,
-            started => started,
+
+        let outcome = match prepared {
+            Err(errno) => Err(errno),
+            Ok((listener, stop_read, stop_write)) => {
+                let mut guard = StartingGuard { conn: self, armed: true };
+                // Its window, restored, maps what it did before the guest runs (board 14696); a
+                // disk's is its cell's image, from then on (board 14870). For a DAX-window disk
+                // (`F_DAX` + `F_DISK`, macOS), the window may already exist or arrive next in
+                // `Request::Window`. All fallible setup completes BEFORE publishing stream state
+                // or spawning the accept thread (board 15314).
+                let attached_size = match (window, disk) {
+                    (Some(device), true) => self.attach_disk_on(device).await.map(Some),
+                    (Some(device), false) => self.restore_window_on(device).await.map(|()| None),
+                    #[cfg(target_os = "macos")]
+                    (None, true) => self.attach_dax_disk_if_windowed().await.map(|()| None),
+                    #[cfg(not(target_os = "macos"))]
+                    (None, true) => Err(Errno::EINVAL),
+                    (None, false) => Ok(None),
+                };
+                match attached_size {
+                    Err(errno) => Err(errno),
+                    Ok(disk_size) => {
+                        let published = {
+                            let mut state =
+                                self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                            match *state {
+                                GuestStream::Starting => {
+                                    let streams = Arc::new(Mutex::new(Vec::new()));
+                                    let (connection, accepting, accepted) =
+                                        (self.clone(), listener.clone(), streams.clone());
+                                    // cladefs: outside the simulation: the VM socket, which madsim
+                                    // never builds (doc-24).
+                                    match std::thread::Builder::new()
+                                        .name("cladefsd stream accept".into())
+                                        .spawn(move || {
+                                            connection.accept_streams(
+                                                &accepting,
+                                                &stop_read,
+                                                &accepted,
+                                                ordered_only,
+                                                token,
+                                            )
+                                        }) {
+                                        Ok(_) => {
+                                            self.frozen.store(frozen, Ordering::Release);
+                                            if let Some(window) = window {
+                                                let _ = self.stream_window.set(window.into());
+                                            }
+                                            if disk {
+                                                self.stream_disk.store(true, Ordering::Release);
+                                            }
+                                            if let Some(size) = disk_size {
+                                                self.stream_disk_size
+                                                    .store(size, Ordering::Release);
+                                            }
+                                            *state = GuestStream::Listening {
+                                                listener,
+                                                _stop: stop_write,
+                                                streams,
+                                            };
+                                            guard.armed = false;
+                                            Ok(())
+                                        }
+                                        Err(err) => {
+                                            log::error!(
+                                                "cladefsd: accepting a guest's streams: {err}"
+                                            );
+                                            Err(Errno::EAGAIN)
+                                        }
+                                    }
+                                }
+                                GuestStream::Stopped => Err(Errno::EBADF),
+                                GuestStream::Unstarted | GuestStream::Listening { .. } => {
+                                    Err(Errno::EEXIST)
+                                }
+                            }
+                        };
+                        if published.is_err()
+                            && disk_size.is_some()
+                            && let Some(device) = window
+                        {
+                            self.detach_disk_on(device).await;
+                        }
+                        published
+                    }
+                }
+            }
         };
-        answer.send(started, reply, Vec::new(), Vec::new());
+        answer.send(outcome, reply, Vec::new(), Vec::new());
     }
 
     /// Maps what its guest's window, restored, maps of its cell's extents, as the persist its VM
     /// was restored from recorded them ([`crate::memory_backend::Window::restore`]): nothing if
     /// its VM has no window of its memory backend's (`ENOSYS`), which no request of its then maps.
     #[cfg(target_os = "linux")]
-    async fn restore_window(&self) -> Result<(), Errno> {
+    async fn restore_window_on(&self, device: &str) -> Result<(), Errno> {
         let open_cell = self.serving()?.clone();
-        let window = match self.window() {
+        let window = match self.window_for(device) {
             Ok((window, _)) => window,
             Err(Errno::ENOSYS) => return Ok(()),
             Err(errno) => return Err(errno),
         };
-        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
         window.restore(device, open_cell).await.inspect_err(|errno| {
             log::error!("cladefsd: restoring the window of extent device {device}: {errno:?}");
         })
@@ -710,7 +783,7 @@ impl Connection {
 
     /// macOS's VMs have no memory backend, so no pmem window to restore.
     #[cfg(not(target_os = "linux"))]
-    async fn restore_window(&self) -> Result<(), Errno> {
+    async fn restore_window_on(&self, _device: &str) -> Result<(), Errno> {
         Ok(())
     }
 
@@ -1152,6 +1225,11 @@ impl Connection {
     #[cfg(target_os = "linux")]
     fn window(&self) -> Result<(&crate::memory_backend::Window, u64), Errno> {
         let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        self.window_for(device)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn window_for(&self, device: &str) -> Result<(&crate::memory_backend::Window, u64), Errno> {
         let window = match self.stream_windows.get() {
             Some(window) => window,
             None => {
@@ -1639,17 +1717,16 @@ impl Connection {
     }
 
     /// cladefs board 14870: serves its guest's window as its cell's block device, through its VM's
-    /// memory backend, before the guest runs ([`crate::memory_backend::Window::disk`]).
+    /// memory backend, before the guest runs ([`crate::memory_backend::Window::disk`]). Returns
+    /// the attached disk size without mutating connection stream state so `serve_guest_stream`
+    /// publishes atomically (board 15314).
     #[cfg(target_os = "linux")]
-    async fn attach_disk(&self) -> Result<(), Errno> {
+    async fn attach_disk_on(&self, device: &str) -> Result<u64, Errno> {
         let open_cell = self.serving()?.clone();
-        let (window, _) = self.window()?;
-        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
-        let size = window.disk(device, open_cell).await.inspect_err(|errno| {
+        let (window, _) = self.window_for(device)?;
+        window.disk(device, open_cell).await.inspect_err(|errno| {
             log::error!("cladefsd: extent device {device}'s window as its cell's disk: {errno:?}");
-        })?;
-        self.stream_disk_size.store(size, Ordering::Release);
-        Ok(())
+        })
     }
 
     /// Grows an attached DAX disk (`F_DISK`) online up to its DAX window length: validates bounds,
@@ -1701,10 +1778,17 @@ impl Connection {
     /// teardown so no `OpenCell` reference lingers on `release_cell` or close.
     #[cfg(target_os = "linux")]
     pub(super) async fn detach_disk(&self) {
-        let (Some(open_cell), Some(device)) = (self.cell(), self.stream_window.get()) else {
+        if let Some(device) = self.stream_window.get() {
+            self.detach_disk_on(device).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn detach_disk_on(&self, device: &str) {
+        let Some(open_cell) = self.cell() else {
             return;
         };
-        let Ok((window, _)) = self.window() else {
+        let Ok((window, _)) = self.window_for(device) else {
             return;
         };
         if let Err(errno) = window.detach_disk(device, open_cell.clone()).await
@@ -1727,9 +1811,12 @@ impl Connection {
 
     /// macOS's VMs have no memory backend, so no pmem-window disk.
     #[cfg(not(target_os = "linux"))]
-    async fn attach_disk(&self) -> Result<(), Errno> {
+    async fn attach_disk_on(&self, _device: &str) -> Result<u64, Errno> {
         Err(Errno::ENOSYS)
     }
+
+    #[cfg(not(target_os = "linux"))]
+    async fn detach_disk_on(&self, _device: &str) {}
 
     /// Attaches a DAX-window disk (`F_DAX` + `F_DISK`, macOS HVF) if the window already exists.
     #[cfg(target_os = "macos")]

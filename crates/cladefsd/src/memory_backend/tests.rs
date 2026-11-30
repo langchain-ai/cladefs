@@ -3992,7 +3992,6 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     );
 }
 
-#[ignore = "board 15316: Vm::map_window and disk ops omit disk/cell ownership checks, allowing another cell to clobber an attached F_DISK window"]
 #[test]
 fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
     use std::os::fd::AsFd;
@@ -4008,7 +4007,12 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
     let cell1_path = versions.dir.path().join("f-disk-owner");
     drop(
         runtime
-            .block_on(cladefs_core::open_cell::OpenCell::create(&cell1_path, disk_size))
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+                &cell1_path,
+                disk_size,
+                cladefs_core::host_cell::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT),
+                bucket_cell::cell::Kind::Disk,
+            ))
             .unwrap(),
     );
     let embedded1 = runtime
@@ -4023,7 +4027,12 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
     let cell2_path = versions.dir.path().join("f-disk-foreign");
     drop(
         runtime
-            .block_on(cladefs_core::open_cell::OpenCell::create(&cell2_path, disk_size))
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+                &cell2_path,
+                disk_size,
+                cladefs_core::host_cell::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT),
+                bucket_cell::cell::Kind::Disk,
+            ))
             .unwrap(),
     );
     let embedded2 = runtime
@@ -4062,9 +4071,11 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
         vec![WindowEntry::Zeros { at: 0, len: ps }],
     ));
 
-    // 2. Foreign-cell `discard` on cell1's attached disk must be refused (`EBUSY`), not discard
-    //    cell1's data.
+    // 2. Foreign-cell `discard`, `commit`, and `resize_disk` on cell1's attached disk must be
+    //    refused (`EBUSY`), not mutate cell1's disk.
     let discard_res = runtime.block_on(window.discard("disk", cell2.clone(), 0, ps));
+    let commit_res = runtime.block_on(window.commit("disk", cell2.clone()));
+    let resize_res = runtime.block_on(window.resize_disk("disk", cell2.clone(), disk_size + ps));
 
     let page0_after = vmm.read_window(0, 0, ps);
 
@@ -4080,6 +4091,16 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
         discard_res,
         Err(cladefs_core::Errno::EBUSY),
         "discard_disk accepted a foreign cell and discarded the attached disk's blocks"
+    );
+    assert_eq!(
+        commit_res,
+        Err(cladefs_core::Errno::EBUSY),
+        "commit_disk accepted a foreign cell on an attached F_DISK window"
+    );
+    assert_eq!(
+        resize_res,
+        Err(cladefs_core::Errno::EBUSY),
+        "resize_disk accepted a foreign cell on an attached F_DISK window"
     );
     assert_eq!(page0_after, vec![0x5Au8; ps as usize], "page 0 of cell1's disk was clobbered");
 }

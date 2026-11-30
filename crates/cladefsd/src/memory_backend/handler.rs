@@ -348,22 +348,39 @@ impl Drop for Placed {
 /// A region of the VM's memory, as served.
 struct Region {
     described: GuestRegion,
-    /// The image's nodes mapped, by index, and the parts each placed (guest memory's regions
-    /// alone).
-    nodes: HashMap<u64, Placed>,
     /// The pieces file entries map, by their offsets in the region.
     pieces: BTreeMap<u64, Piece>,
-    /// Of a window's, what each of its ranges maps: what a persist records ([`record`]).
-    mapped: Ranges,
-    /// Of a window restored, the ranges its record maps extents in, which wait for its stream's
-    /// cell to be mapped ([`Vm::restore_window`]): nothing until then.
-    pending: Ranges,
     /// The mappings its entries make, which the budget counts.
     layout: Layout,
     /// Where its bytes are in the memory cell's image ([`image_layout`]).
     image_at: u64,
-    /// Of a window that is its cell's block device, the disk (board 14870).
-    disk: Option<Disk>,
+    /// Role-specific state: guest RAM, extent window, or attached `F_DISK` block device
+    /// (board 15316). Making the three mutually exclusive in the type prevents a live disk window
+    /// from ever carrying dual disk+extent-mapped state.
+    kind: RegionKind,
+}
+
+/// Role-specific state for a [`Region`] (board 15316).
+enum RegionKind {
+    /// Guest RAM backed by the VM's memory cell at [`Region::image_at`].
+    GuestRam {
+        /// The image's nodes mapped, by index, and the parts each placed.
+        nodes: HashMap<u64, Placed>,
+    },
+    /// A pmem extent window serving mapped extents, zeros, or restored private image pages.
+    Window(WindowRegion),
+    /// A pmem window attached as its cell's `F_DISK` block device (board 14870).
+    Disk(Disk),
+}
+
+/// State of a pmem window when it is serving extent mappings rather than an attached disk.
+#[derive(Default)]
+struct WindowRegion {
+    /// What each of its ranges maps: what a persist records ([`record`]).
+    mapped: Ranges,
+    /// Of a window restored, the ranges its record maps extents in, which wait for its stream's
+    /// cell to be mapped ([`Vm::restore_window`]): nothing until then.
+    pending: Ranges,
 }
 
 /// A window that is its cell's block device, byte for byte (doc-4's `F_DISK`, board 14870): served
@@ -376,6 +393,8 @@ struct Region {
 struct Disk {
     cell: Arc<OpenCell>,
     blocks: Arc<BlockDevice>,
+    /// The disk image's nodes mapped, by index, and the parts each placed.
+    nodes: HashMap<u64, Placed>,
     /// Current logical size of the disk in bytes (whole host pages, `<= region.described.size`).
     size: u64,
     /// Window byte offsets (page-aligned) of pages dirtied since the last commit.
@@ -504,16 +523,12 @@ impl Drop for Disk {
 
 impl Region {
     fn new(described: GuestRegion, image_at: u64) -> Self {
-        Self {
-            described,
-            image_at,
-            nodes: HashMap::new(),
-            pieces: BTreeMap::new(),
-            mapped: Ranges::new(),
-            pending: Ranges::new(),
-            layout: Layout::default(),
-            disk: None,
-        }
+        let kind = if described.pmem_id.is_some() {
+            RegionKind::Window(WindowRegion::default())
+        } else {
+            RegionKind::GuestRam { nodes: HashMap::new() }
+        };
+        Self { described, image_at, pieces: BTreeMap::new(), layout: Layout::default(), kind }
     }
 
     fn is_window(&self) -> bool {
@@ -522,7 +537,37 @@ impl Region {
 
     /// Whether its pages are an image's, served a node at a time: guest memory's, or a disk's.
     fn of_an_image(&self) -> bool {
-        !self.is_window() || self.disk.is_some()
+        matches!(self.kind, RegionKind::GuestRam { .. } | RegionKind::Disk(_))
+    }
+
+    fn disk(&self) -> Option<&Disk> {
+        match &self.kind {
+            RegionKind::Disk(disk) => Some(disk),
+            RegionKind::GuestRam { .. } | RegionKind::Window(_) => None,
+        }
+    }
+
+    fn disk_mut(&mut self) -> Option<&mut Disk> {
+        match &mut self.kind {
+            RegionKind::Disk(disk) => Some(disk),
+            RegionKind::GuestRam { .. } | RegionKind::Window(_) => None,
+        }
+    }
+
+    fn nodes(&self) -> Option<&HashMap<u64, Placed>> {
+        match &self.kind {
+            RegionKind::GuestRam { nodes } => Some(nodes),
+            RegionKind::Disk(disk) => Some(&disk.nodes),
+            RegionKind::Window(_) => None,
+        }
+    }
+
+    fn nodes_mut(&mut self) -> Option<&mut HashMap<u64, Placed>> {
+        match &mut self.kind {
+            RegionKind::GuestRam { nodes } => Some(nodes),
+            RegionKind::Disk(disk) => Some(&mut disk.nodes),
+            RegionKind::Window(_) => None,
+        }
     }
 
     /// Where it ends in the memory cell's image.
@@ -1017,8 +1062,7 @@ impl Vm {
         let start = from + range.start;
         let runs =
             (blocks.runs(start, range.end - range.start)).map_err(|err| format!("{err:#}"))?;
-        let pending_discards =
-            self.regions[index].disk.as_ref().map_or(&[][..], |d| &d.pending_discards);
+        let pending_discards = self.regions[index].disk().map_or(&[][..], |d| &d.pending_discards);
         for (raw_run, raw_contents) in runs {
             for (run, contents) in overlay_discards(raw_run, raw_contents, pending_discards) {
                 let offset = run.start - from;
@@ -1055,9 +1099,11 @@ impl Vm {
     /// place in its layout.
     fn image_of(&self, index: usize) -> (Arc<OpenCell>, Arc<BlockDevice>, u64) {
         let region = &self.regions[index];
-        match &region.disk {
-            Some(disk) => (disk.cell.clone(), disk.blocks.clone(), 0),
-            None => (self.cell.clone(), self.blocks.clone(), region.image_at),
+        match &region.kind {
+            RegionKind::Disk(disk) => (disk.cell.clone(), disk.blocks.clone(), 0),
+            RegionKind::GuestRam { .. } | RegionKind::Window(_) => {
+                (self.cell.clone(), self.blocks.clone(), region.image_at)
+            }
         }
     }
 
@@ -1109,9 +1155,15 @@ impl Vm {
                 self.send_map(index, entries, &fds)?;
                 self.regions[index].pieces.extend(pieces);
             }
-            let region = &mut self.regions[index];
-            region.mapped = ranges;
-            region.pending = pending;
+            match &mut self.regions[index].kind {
+                RegionKind::Window(window) => {
+                    window.mapped = ranges;
+                    window.pending = pending;
+                }
+                RegionKind::Disk(_) | RegionKind::GuestRam { .. } => {
+                    return Err(format!("its windows' record names {id}, not a window"));
+                }
+            }
         }
         Ok(())
     }
@@ -1128,7 +1180,11 @@ impl Vm {
         let Some(index) = self.window_of(device) else {
             return Ok(Err(Errno::ENOENT));
         };
-        let pending = std::mem::take(&mut self.regions[index].pending);
+        let pending = match &mut self.regions[index].kind {
+            RegionKind::Window(window) => std::mem::take(&mut window.pending),
+            RegionKind::Disk(_) => return Ok(Err(Errno::EBUSY)),
+            RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
+        };
         let entries: Vec<WindowEntry> = (pending.iter())
             .filter_map(|(&at, &(len, mapped))| match mapped {
                 Mapped::Extent { extent, offset } => {
@@ -1144,7 +1200,9 @@ impl Vm {
             if mapped.is_err() {
                 // Left waiting, those not mapped yet, for a stream that can map them.
                 let first = chunk.first().map_or(0, |entry| entry.range().0);
-                self.regions[index].pending = pending.split_off(&first);
+                if let RegionKind::Window(window) = &mut self.regions[index].kind {
+                    window.pending = pending.split_off(&first);
+                }
                 return Ok(mapped);
             }
         }
@@ -1174,6 +1232,26 @@ impl Vm {
     /// again, returns the attached size. `EBUSY` if the window is another cell's disk already, or
     /// maps extents; `EINVAL` if the image is past the window or not whole pages; `EIO` if the
     /// image can't be opened or made.
+    /// Resolves `device` to its region index and verifies it holds an attached `F_DISK` owned by
+    /// `cell` (board 15316). Missing window -> `ENOENT`; non-disk window -> `EINVAL`; foreign
+    /// cell -> `EBUSY`.
+    fn disk_mut(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+    ) -> Result<(usize, &mut Disk), Errno> {
+        let index = self.window_of(device).ok_or(Errno::ENOENT)?;
+        match &mut self.regions[index].kind {
+            RegionKind::Disk(disk) => {
+                if !Arc::ptr_eq(&disk.cell, cell) {
+                    return Err(Errno::EBUSY);
+                }
+                Ok((index, disk))
+            }
+            RegionKind::Window(_) | RegionKind::GuestRam { .. } => Err(Errno::EINVAL),
+        }
+    }
+
     fn attach_disk(
         &mut self,
         device: &str,
@@ -1186,15 +1264,20 @@ impl Vm {
             return Ok(Err(Errno::ENOENT));
         };
         let region = &self.regions[index];
-        if let Some(disk) = &region.disk {
-            return Ok(if Arc::ptr_eq(&disk.cell, cell) {
-                Ok(disk.size)
-            } else {
-                Err(Errno::EBUSY)
-            });
-        }
-        if !region.mapped.is_empty() || !region.pending.is_empty() {
-            return Ok(Err(Errno::EBUSY));
+        match &region.kind {
+            RegionKind::Disk(disk) => {
+                return Ok(if Arc::ptr_eq(&disk.cell, cell) {
+                    Ok(disk.size)
+                } else {
+                    Err(Errno::EBUSY)
+                });
+            }
+            RegionKind::Window(window) => {
+                if !window.mapped.is_empty() || !window.pending.is_empty() {
+                    return Ok(Err(Errno::EBUSY));
+                }
+            }
+            RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
         }
         if let Some(kind) = cell.kind()
             && kind != bucket_cell::cell::Kind::Disk
@@ -1256,6 +1339,7 @@ impl Vm {
         let disk = Disk {
             cell: cell.clone(),
             blocks,
+            nodes: HashMap::new(),
             size,
             dirty: BTreeSet::new(),
             private_nodes: HashMap::new(),
@@ -1266,7 +1350,7 @@ impl Vm {
             failed: false,
             stats: DiskStats::default(),
         };
-        self.regions[index].disk = Some(disk);
+        self.regions[index].kind = RegionKind::Disk(disk);
         let entries = vec![Entry::Lazy { offset: 0, len: size }];
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
@@ -1276,28 +1360,32 @@ impl Vm {
     /// Grows extent device `device`'s attached disk to `new_size` bytes (whole host pages,
     /// `<= window_len`): commits the resized [`BlockDevice`] root and exposes `old_size..new_size`
     /// in the VM's window without disturbing any already-mapped or dirty pages below `old_size`.
-    fn resize_disk(&mut self, device: &str, new_size: u64) -> Result<Result<(), Errno>, String> {
+    fn resize_disk(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+        new_size: u64,
+    ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        let window_len = self.regions[index].described.size as u64;
-        if new_size == 0 || new_size > window_len || !new_size.is_multiple_of(ps) {
-            return Ok(Err(Errno::EINVAL));
-        }
-        let Some(disk) = self.regions[index].disk.as_mut() else {
-            return Ok(Err(Errno::EINVAL));
+        let (index, disk) = match self.disk_mut(device, cell) {
+            Ok(found) => found,
+            Err(errno) => return Ok(Err(errno)),
         };
         if disk.failed {
             return Ok(Err(Errno::EIO));
         }
         let old_size = disk.size;
+        let window_len = self.regions[index].described.size as u64;
+        if new_size == 0 || new_size > window_len || !new_size.is_multiple_of(ps) {
+            return Ok(Err(Errno::EINVAL));
+        }
         if new_size < old_size {
             return Ok(Err(Errno::ENOTSUP));
         }
         if new_size == old_size {
             return Ok(Ok(()));
         }
+        let disk = self.regions[index].disk_mut().expect("disk verified above");
         // Never flush `disk.blocks` while uncommitted discards are staged in it: flushing would
         // durably commit those discards ahead of uncommitted guest writes in `disk.dirty`
         // (board 15269). When discards are pending, grow `disk.blocks` in memory only so the next
@@ -1314,8 +1402,9 @@ impl Vm {
         }
         let nb = node_bytes(&disk.blocks);
         let tail_node = old_size / nb;
+        let tail_mapped = disk.nodes.contains_key(&tail_node);
         let mut entries = Vec::with_capacity(2);
-        if !old_size.is_multiple_of(nb) && self.regions[index].nodes.contains_key(&tail_node) {
+        if !old_size.is_multiple_of(nb) && tail_mapped {
             // `tail_node` was already faulted in up to `old_size` and may hold dirty guest pages
             // below `old_size`: expose the newly grown tail of that node as UFFD-WP zeros without
             // remapping anything below `old_size`.
@@ -1329,7 +1418,7 @@ impl Vm {
         }
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
-        self.regions[index].disk.as_mut().expect("disk checked above").size = new_size;
+        self.regions[index].disk_mut().expect("disk checked above").size = new_size;
         Ok(Ok(()))
     }
 
@@ -1338,27 +1427,33 @@ impl Vm {
     /// protection before reading so any subsequent store faults into the next commit, written into
     /// its image, and the image committed. Its vCPUs run meanwhile: the reads and image commit run
     /// on the VM's persistent commit worker thread, this one serving faults (including WP faults on
-    /// re-armed pages). `EINVAL` if the window is no disk, `EIO` if the image fails to be written,
-    /// which fails the disk.
+    /// re-armed pages). `EINVAL` if the window is no disk, `EBUSY` if `cell` does not own it,
+    /// `EIO` if the image fails to be written, which fails the disk.
     #[cfg(not(target_os = "linux"))]
-    fn commit_disk(&mut self, _device: &str) -> Result<Result<(), Errno>, String> {
+    fn commit_disk(
+        &mut self,
+        _device: &str,
+        _cell: &Arc<OpenCell>,
+    ) -> Result<Result<(), Errno>, String> {
         Ok(Err(Errno::ENOTSUP))
     }
 
     #[cfg(target_os = "linux")]
-    fn commit_disk(&mut self, device: &str) -> Result<Result<(), Errno>, String> {
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        let described = self.regions[index].described.clone();
-        let Some(disk) = self.regions[index].disk.as_mut() else {
-            return Ok(Err(Errno::EINVAL));
+    fn commit_disk(
+        &mut self,
+        device: &str,
+        cell: &Arc<OpenCell>,
+    ) -> Result<Result<(), Errno>, String> {
+        let (index, disk) = match self.disk_mut(device, cell) {
+            Ok(found) => found,
+            Err(errno) => return Ok(Err(errno)),
         };
         if disk.failed {
             return Ok(Err(Errno::EIO));
         }
         let blocks = disk.blocks.clone();
         let dirty = std::mem::take(&mut disk.dirty);
+        let described = self.regions[index].described.clone();
         if self.committer.is_none() {
             self.committer = Some(CommitWorker::spawn(&self.peer)?);
         }
@@ -1425,7 +1520,7 @@ impl Vm {
         }
         served?;
         let committed = committed.expect("commit result when fault loop succeeded");
-        let Some(disk) = self.regions[index].disk.as_mut() else {
+        let Some(disk) = self.regions[index].disk_mut() else {
             return Err("a disk gone as it committed".into());
         };
         let should_reclaim = match committed {
@@ -1454,7 +1549,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     fn reclaim_disk_private(&mut self, index: usize) -> Result<(), String> {
         let t0 = Instant::now();
-        let Some(disk) = &self.regions[index].disk else {
+        let Some(disk) = self.regions[index].disk() else {
             return Ok(());
         };
         let nb = node_bytes(&disk.blocks);
@@ -1464,7 +1559,7 @@ impl Vm {
             .private_nodes
             .iter()
             .filter_map(|(&node, (pages, last_gen))| {
-                if !self.regions[index].nodes.contains_key(&node) {
+                if !disk.nodes.contains_key(&node) {
                     return None;
                 }
                 let start = node * nb;
@@ -1515,15 +1610,15 @@ impl Vm {
         let region = &mut self.regions[index];
         let mut reclaimed_pages = 0u64;
         for &(node, start, end, page_count) in &chosen {
-            drop(region.nodes.remove(&node));
             cut(&mut region.pieces, start, end);
-            if let Some(disk) = &mut region.disk {
+            if let Some(disk) = region.disk_mut() {
+                drop(disk.nodes.remove(&node));
                 disk.private_nodes.remove(&node);
                 disk.private_pages = disk.private_pages.saturating_sub(page_count);
             }
             reclaimed_pages += page_count;
         }
-        if let Some(disk) = &mut region.disk {
+        if let Some(disk) = region.disk_mut() {
             disk.stats.reclaimed_nodes += chosen.len() as u64;
             disk.stats.reclaimed_pages += reclaimed_pages;
             disk.stats.reclaim_ns += t0.elapsed().as_nanos() as u64;
@@ -1556,15 +1651,14 @@ impl Vm {
     fn discard_disk(
         &mut self,
         device: &str,
+        cell: &Arc<OpenCell>,
         at: u64,
         len: u64,
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        let Some(disk) = &self.regions[index].disk else {
-            return Ok(Err(Errno::EINVAL));
+        let (index, disk) = match self.disk_mut(device, cell) {
+            Ok(found) => found,
+            Err(errno) => return Ok(Err(errno)),
         };
         let size = disk.size;
         if disk.failed {
@@ -1580,11 +1674,10 @@ impl Vm {
             return Ok(Err(Errno::EIO));
         }
         let node_bytes = node_bytes(&disk.blocks);
-        let region = &self.regions[index];
         let mut entries: Vec<Entry> = Vec::new();
         let mut affected_nodes: Vec<u64> = Vec::new();
         for node in at / node_bytes..end.div_ceil(node_bytes) {
-            if !region.nodes.contains_key(&node) {
+            if !disk.nodes.contains_key(&node) {
                 continue;
             }
             affected_nodes.push(node);
@@ -1620,11 +1713,11 @@ impl Vm {
         let region = &mut self.regions[index];
         if !collapsed {
             cut(&mut region.pieces, at, end);
-            if let Some(disk) = &mut region.disk {
+            if let Some(disk) = region.disk_mut() {
                 disk.clear_private_range(at..end, node_bytes);
             }
         }
-        if let Some(disk) = &mut region.disk {
+        if let Some(disk) = region.disk_mut() {
             disk.dirty.retain(|&page| !(at..end).contains(&page));
             add_range(&mut disk.pending_discards, at..end);
         }
@@ -1649,8 +1742,7 @@ impl Vm {
     ) -> Result<(), String> {
         let ps = page_size();
         let base = self.regions[index].described.base_host_virt_addr;
-        let blocks =
-            self.regions[index].disk.as_ref().expect("disk checked by caller").blocks.clone();
+        let blocks = self.regions[index].disk().expect("disk checked by caller").blocks.clone();
 
         struct DirtyNode {
             node: u64,
@@ -1682,8 +1774,7 @@ impl Vm {
                 }
             }
             let surviving_dirty: std::collections::BTreeSet<u64> = self.regions[index]
-                .disk
-                .as_ref()
+                .disk()
                 .expect("disk checked by caller")
                 .dirty
                 .range(start..end)
@@ -1727,12 +1818,12 @@ impl Vm {
 
         for &(node, start, end) in &clean_nodes {
             let region = &mut self.regions[index];
-            drop(region.nodes.remove(&node));
             cut(&mut region.pieces, start, end);
-            if let Some(disk) = &mut region.disk
-                && let Some((pages, _)) = disk.private_nodes.remove(&node)
-            {
-                disk.private_pages = disk.private_pages.saturating_sub(pages.len() as u64);
+            if let Some(disk) = region.disk_mut() {
+                drop(disk.nodes.remove(&node));
+                if let Some((pages, _)) = disk.private_nodes.remove(&node) {
+                    disk.private_pages = disk.private_pages.saturating_sub(pages.len() as u64);
+                }
             }
         }
 
@@ -1750,8 +1841,8 @@ impl Vm {
             }
             let region = &mut self.regions[index];
             cut(&mut region.pieces, dirty.start, dirty.end);
-            drop(region.nodes.insert(dirty.node, Placed::default()));
-            if let Some(disk) = &mut region.disk {
+            if let Some(disk) = region.disk_mut() {
+                drop(disk.nodes.insert(dirty.node, Placed::default()));
                 disk.note_private_range(dirty.node, dirty.start..dirty.end, ps);
             }
         }
@@ -1777,29 +1868,25 @@ impl Vm {
 
     /// Detaches extent device `device`'s attached disk (for `release_cell` live migration or
     /// connection teardown): verifies `cell` matches the attached disk, remaps the disk pmem
-    /// region to `Entry::None`, and drops `region.disk`, `region.nodes`, and `region.pieces` so no
-    /// `OpenCell` or `Placed` reference remains held by the memory backend. Idempotent if no disk
-    /// is attached.
+    /// region to `Entry::None`, and transitions `region.kind` back to an empty `Window` (dropping
+    /// `Disk`, its `nodes`, and `region.pieces`) so no `OpenCell` or `Placed` reference remains
+    /// held by the memory backend. Idempotent if no disk is attached.
     fn detach_disk(
         &mut self,
         device: &str,
         cell: &Arc<OpenCell>,
     ) -> Result<Result<(), Errno>, String> {
-        let Some(index) = self.window_of(device) else {
-            return Ok(Ok(()));
+        let index = match self.disk_mut(device, cell) {
+            Ok((index, _)) => index,
+            Err(Errno::ENOENT | Errno::EINVAL) => return Ok(Ok(())),
+            Err(errno) => return Ok(Err(errno)),
         };
-        match &self.regions[index].disk {
-            None => return Ok(Ok(())),
-            Some(disk) if !Arc::ptr_eq(&disk.cell, cell) => return Ok(Err(Errno::EBUSY)),
-            Some(_) => {}
-        }
         let window_len = self.regions[index].described.size as u64;
         let entries = vec![Entry::None { offset: 0, len: window_len }];
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
         let region = &mut self.regions[index];
-        region.disk = None;
-        region.nodes.clear();
+        region.kind = RegionKind::Window(WindowRegion::default());
         region.pieces.clear();
         // Prune any faults drained into `pending_faults` while `send_map` waited for `Mapped` and
         // wake any thread still sleeping in `handle_userfault` on the detached window: the region
@@ -1934,8 +2021,7 @@ impl Vm {
         // `Entry::None` (unregistered from userfaultfd) has no VMA left to unprotect; wake any
         // thread parked in `handle_userfault` and drop the fault rather than failing with `ENOENT`
         // and killing the VM memory backend (board 15292).
-        if self.regions[index].is_window()
-            && self.regions[index].disk.is_none()
+        if matches!(self.regions[index].kind, RegionKind::Window(_))
             && self.regions[index].layout.0.is_empty()
         {
             let _ = self.uffd().wake(address, ps);
@@ -1944,9 +2030,9 @@ impl Vm {
         if fault.wp {
             let stale_reclaimed = {
                 let region = &mut self.regions[index];
-                if let Some(disk) = &mut region.disk {
+                if let Some(disk) = region.disk_mut() {
                     let node = offset / node_bytes(&disk.blocks);
-                    if !region.nodes.contains_key(&node) {
+                    if !disk.nodes.contains_key(&node) {
                         true
                     } else {
                         disk.dirty.insert(offset);
@@ -1979,7 +2065,7 @@ impl Vm {
             return self.uffd().wake(address, ps).map_err(|err| format!("waking a fault: {err}"));
         }
         let node = self.node_of(index, offset);
-        let woken = if self.regions[index].nodes.contains_key(&node) {
+        let woken = if self.regions[index].nodes().is_some_and(|nodes| nodes.contains_key(&node)) {
             self.install(index, offset, ps)?;
             address..address + ps
         } else {
@@ -2005,7 +2091,7 @@ impl Vm {
     /// Within its guest memory's budget (board 14703): a guest-memory node whose runs would pass
     /// it is written again first, whole, its bytes one run of new extents' (zeros too), which maps
     /// as a few file entries, one a part, rather than refused, or the VM ended. A disk node
-    /// (`region.disk.is_some()`) is never rewritten on a read fault because `disk.blocks` may hold
+    /// (`RegionKind::Disk`) is never rewritten on a read fault because `disk.blocks` may hold
     /// uncommitted `discard_disk` calls or in-flight/failed `commit_disk` state that only an
     /// explicit `commit_disk` may commit (board 15227). One that passes it still is mapped all the
     /// same, said once: the host's `vm.max_map_count` is too small for the VM.
@@ -2016,7 +2102,7 @@ impl Vm {
         let windows = self.regions[index].is_window();
         let budget = if windows { self.budget.windows } else { self.budget.memory };
         let node_bytes = node_bytes(&blocks);
-        let region_end = match &self.regions[index].disk {
+        let region_end = match self.regions[index].disk() {
             Some(disk) => image_start + disk.size,
             None => image_start + described.size as u64,
         };
@@ -2028,7 +2114,7 @@ impl Vm {
         let mut steps = self.lay_out(index, &listing.entries);
         if self.mappings(windows) > budget {
             #[cfg(target_os = "linux")]
-            if self.regions[index].disk.is_some() {
+            if self.regions[index].disk().is_some() {
                 // Keep disk mappings within `budget.windows` without ever calling `rewrite()` /
                 // `blocks.flush()` on `disk.blocks` (board 15227, review 265 finding 1463): undo
                 // the layout split and materialize the node's pages directly into the existing
@@ -2040,7 +2126,7 @@ impl Vm {
                 let host = |at: u64| described.base_host_virt_addr + (at - image_start);
                 return Ok(host(start)..host(end));
             }
-            if self.regions[index].disk.is_none() {
+            if self.regions[index].disk().is_none() {
                 self.regions[index].layout.undo(steps);
                 // What it placed, unplaced, before the node's runs change.
                 drop(listing);
@@ -2072,7 +2158,9 @@ impl Vm {
             pieces.iter().map(|(offset, piece)| (*offset, piece.len)).collect();
         region.pieces.extend(pieces);
         // What it mapped before, mapped no more.
-        drop(region.nodes.insert(node, placed));
+        if let Some(nodes) = region.nodes_mut() {
+            drop(nodes.insert(node, placed));
+        }
         // Ahead of the guest's touches: each piece's pages in, installed.
         for (offset, len) in installs {
             self.install(index, offset, len)?;
@@ -2113,8 +2201,8 @@ impl Vm {
         }
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from, from + len as u64);
-        drop(region.nodes.insert(node, Placed::default()));
-        if let Some(disk) = &mut region.disk {
+        if let Some(disk) = region.disk_mut() {
+            drop(disk.nodes.insert(node, Placed::default()));
             disk.note_private_range(node, from..from + len as u64, ps);
         }
         Ok(())
@@ -2220,9 +2308,11 @@ impl Vm {
             window::Change::Restore => unit(self.restore_window(&device, &cell)),
             window::Change::Prefault { at, len } => unit(Ok(self.prefault(&device, at, len))),
             window::Change::Disk => self.attach_disk(&device, &cell),
-            window::Change::ResizeDisk { new_size } => unit(self.resize_disk(&device, new_size)),
-            window::Change::Commit => unit(self.commit_disk(&device)),
-            window::Change::Discard { at, len } => unit(self.discard_disk(&device, at, len)),
+            window::Change::ResizeDisk { new_size } => {
+                unit(self.resize_disk(&device, &cell, new_size))
+            }
+            window::Change::Commit => unit(self.commit_disk(&device, &cell)),
+            window::Change::Discard { at, len } => unit(self.discard_disk(&device, &cell, at, len)),
             window::Change::DetachDisk => unit(self.detach_disk(&device, &cell)),
         };
         let (answered, ended) = match changed {
@@ -2253,6 +2343,11 @@ impl Vm {
         let Some(index) = self.window_of(device) else {
             return Ok(Err(Errno::ENOENT));
         };
+        match &self.regions[index].kind {
+            RegionKind::Window(_) => {}
+            RegionKind::Disk(_) => return Ok(Err(Errno::EBUSY)),
+            RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
+        }
         let size = self.regions[index].described.size as u64;
         let whole = |entry: &WindowEntry| {
             let (at, len) = entry.range();
@@ -2320,6 +2415,9 @@ impl Vm {
         self.send_map(index, map, &fds)?;
         // As the VM process applied them: in order, a later entry over an earlier.
         let region = &mut self.regions[index];
+        let RegionKind::Window(window) = &mut region.kind else {
+            unreachable!("RegionKind::Window checked above");
+        };
         let mut pieces = pieces.into_iter();
         let mut taken = 0;
         for ((entry, end), zeroed) in entries.iter().zip(ends).zip(freed) {
@@ -2327,8 +2425,8 @@ impl Vm {
             cut(&mut region.pieces, at, at + len);
             region.pieces.extend(pieces.by_ref().take(end - taken));
             taken = end;
-            cut(&mut region.mapped, at, at + len);
-            cut(&mut region.pending, at, at + len);
+            cut(&mut window.mapped, at, at + len);
+            cut(&mut window.pending, at, at + len);
             let mapped = match *entry {
                 _ if zeroed => Some(Mapped::Zeros),
                 WindowEntry::Extent { extent, offset, .. } => {
@@ -2338,7 +2436,7 @@ impl Vm {
                 WindowEntry::Unmap { .. } => None,
             };
             if let Some(mapped) = mapped {
-                region.mapped.insert(at, (len, mapped));
+                window.mapped.insert(at, (len, mapped));
             }
         }
         Ok(Ok(()))
@@ -2537,14 +2635,19 @@ impl Vm {
     /// has windows; and commits its image.
     fn commit_image(&mut self, kept: &[(usize, Range<u64>)]) -> Result<(), String> {
         for (index, range) in kept {
-            let mapped = &mut self.regions[*index].mapped;
-            cut(mapped, range.start, range.end);
-            mapped.insert(range.start, (range.end - range.start, Mapped::Image));
+            if let RegionKind::Window(window) = &mut self.regions[*index].kind {
+                cut(&mut window.mapped, range.start, range.end);
+                window.mapped.insert(range.start, (range.end - range.start, Mapped::Image));
+            }
         }
         if self.regions.iter().any(Region::is_window) {
             let windows = (self.regions.iter())
-                .filter(|r| r.disk.is_none())
-                .filter_map(|r| Some((r.described.pmem_id.clone()?, r.mapped.clone())))
+                .filter_map(|r| match &r.kind {
+                    RegionKind::Window(window) => {
+                        Some((r.described.pmem_id.clone()?, window.mapped.clone()))
+                    }
+                    RegionKind::GuestRam { .. } | RegionKind::Disk(_) => None,
+                })
                 .collect();
             let bytes = Record { windows }.encode(page_size() as usize)?;
             let at = self.record_at();
@@ -2649,7 +2752,7 @@ impl Vm {
         let ps = page_size();
         let region = &self.regions[index];
         let base = region.described.base_host_virt_addr;
-        let disk = region.disk.is_some();
+        let disk = region.disk().is_some();
         let mut at = offset;
         while at < offset + len {
             let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
@@ -2792,7 +2895,7 @@ fn keep_private_pages(
     let mut buf = vec![0u8; PERSIST_CHUNK];
     for (index, region) in regions.iter().enumerate() {
         // A disk's are its cell's, which its own commits write (board 14870).
-        if region.disk.is_some() {
+        if region.disk().is_some() {
             continue;
         }
         let described = &region.described;

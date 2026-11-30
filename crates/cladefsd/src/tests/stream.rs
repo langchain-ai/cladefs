@@ -992,17 +992,23 @@ fn slow_drip_guest_stream_cannot_starve_other_tenants() {
 
 #[cfg(target_os = "linux")]
 #[test]
-#[ignore = "board 15314: Connection::serve_guest_stream leaks live accept thread and wedges GUEST_STREAM on attach_disk failure"]
 fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
+    use crate::client::Opening;
+    use crate::server::{default_tenant, serve_connection};
+    use bucket_cell::cell::Kind;
     use std::time::Duration;
 
     host();
     let dir = tempfile::tempdir().unwrap();
-    let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
+    let (stream, server) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+    let cell =
+        CellClient::over(stream, &dir.path().join("store"), Opening::Create(64 << 20, Kind::Disk))
+            .unwrap();
 
     // Request a disk guest stream naming a pmem window when this process has no memory backend:
-    // `attach_disk` fails with `ENOSYS` AFTER `serve_guest_stream` already spawned the accept
-    // thread and installed `GuestStream::Listening` + `stream_disk = true`.
+    // `attach_disk_on` fails with `ENOSYS`. Before board 15314, `serve_guest_stream` had already
+    // spawned the accept thread and installed `GuestStream::Listening` + `stream_disk = true`.
     let failed_path = dir.path().join("failed.sock");
     let failed_listener = UnixListener::bind(&failed_path).unwrap();
     let err = cell
@@ -1024,11 +1030,13 @@ fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
         stream.read_exact(head.as_mut_bytes()).is_ok()
     });
 
-    // 2. Retrying a valid `GUEST_STREAM` on the same connection must succeed instead of failing
-    //    permanently with `EEXIST`.
+    // 2. Retrying `GUEST_STREAM` on the same connection must re-enter setup (failing with
+    //    `ENOSYS` again rather than failing permanently with `EEXIST` from a wedged
+    //    `GuestStream::Listening` state).
     let retry_path = dir.path().join("retry.sock");
     let retry_listener = UnixListener::bind(&retry_path).unwrap();
-    let retry_res = cell.guest_stream(false, false, TOKEN, None, false, retry_listener.as_fd());
+    let retry_res =
+        cell.guest_stream(false, false, TOKEN, Some("disk0"), true, retry_listener.as_fd());
     drop(retry_listener);
 
     drop(cell);
@@ -1040,7 +1048,7 @@ fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
     );
     assert_eq!(
         retry_res,
-        Ok(()),
+        Err(Errno::ENOSYS),
         "failed GUEST_STREAM left GuestStream::Listening installed, permanently wedging retries"
     );
 }
