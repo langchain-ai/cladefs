@@ -880,3 +880,112 @@ fn guest_stream_stall_timeout_allows_progress_and_clean_reconnect() {
     drop(reconnected);
     rig.finish();
 }
+
+/// review 265 finding 1464: a slow-drip guest stream reading tiny slices faster than `STALL` to
+/// reset the idle timer must still be torn down once its reply reservation age exceeds `4 * STALL`,
+/// releasing global `total_in_flight` so other tenants are not starved.
+#[test]
+fn slow_drip_guest_stream_cannot_starve_other_tenants() {
+    use crate::client::Opening;
+    use crate::server::{Tenant, serve_connection};
+    use bucket_cell::cell::Kind;
+    use cladefs_core::{ExtentId, VolatileSlice};
+    use std::io::Read as _;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    crate::server::STALL_GIVEN.set(Duration::from_millis(200)).unwrap();
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let mallory_dir = dir.path().join("mallory");
+    let alice_dir = dir.path().join("alice");
+    std::fs::create_dir_all(&mallory_dir).unwrap();
+    std::fs::create_dir_all(&alice_dir).unwrap();
+
+    let mallory_tenant = Tenant::new(12, &mallory_dir).unwrap();
+    let alice_tenant = Tenant::new(13, &alice_dir).unwrap();
+    crate::memory::set_total_in_flight(Some(crate::wire::MAX_PAYLOAD)).unwrap();
+
+    let (mallory_sock, mallory_srv) = UnixStream::pair().unwrap();
+    let mallory_served = std::thread::spawn(move || serve_connection(mallory_srv, mallory_tenant));
+    let mallory_cell = CellClient::over(
+        mallory_sock,
+        &mallory_dir.join("store"),
+        Opening::Create(64 << 20, Kind::Fxfs),
+    )
+    .unwrap();
+    let listener = mallory_dir.join("vsock.sock_5001");
+    let bound = UnixListener::bind(&listener).unwrap();
+    mallory_cell.guest_stream(false, false, TOKEN, None, false, bound.as_fd()).unwrap();
+    drop(bound);
+
+    let (alice_sock, alice_srv) = UnixStream::pair().unwrap();
+    let alice_served = std::thread::spawn(move || serve_connection(alice_srv, alice_tenant));
+    let alice_cell = CellClient::over(
+        alice_sock,
+        &alice_dir.join("store"),
+        Opening::Create(64 << 20, Kind::Fxfs),
+    )
+    .unwrap();
+
+    let mut mallory_stream = UnixStream::connect(&listener).unwrap();
+    mallory_stream.write_all(&TOKEN).unwrap();
+    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
+    let writable = (doc4::MAX_TRANSFER as usize) - 64;
+    for tag in 1..=8u64 {
+        send(&mut mallory_stream, tag, &info, writable);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while crate::memory::in_flight_held_on(crate::Daemon::process())
+        < crate::wire::MAX_PAYLOAD - 4096
+    {
+        assert!(Instant::now() < deadline, "slow-drip stream did not saturate in-flight budget");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    // Mallory drips 1 KiB every 40ms (well under 200ms STALL) to try to keep the stream alive.
+    let stop_drip = Arc::new(AtomicBool::new(false));
+    let stop_flag = stop_drip.clone();
+    let dripper = std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        while !stop_flag.load(Ordering::Relaxed) {
+            match mallory_stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => std::thread::sleep(Duration::from_millis(40)),
+            }
+        }
+        mallory_stream
+    });
+
+    const WRITE_LEN: usize = 512 << 10;
+    let (alice_done_tx, alice_done_rx) = mpsc::channel();
+    let alice_thread = std::thread::spawn(move || {
+        let data = vec![0xcdu8; WRITE_LEN];
+        let res = alice_cell.write(
+            ExtentId { cell: alice_cell.cell(), sequence: 1 },
+            0,
+            &[VolatileSlice::from(&data[..])],
+        );
+        let _ = alice_done_tx.send(res);
+        alice_cell
+    });
+
+    // `4 * STALL = 800ms`, so Mallory must be torn down well within 3s.
+    let alice_outcome = alice_done_rx.recv_timeout(Duration::from_secs(3));
+    stop_drip.store(true, Ordering::Relaxed);
+    let mallory_stream = dripper.join().unwrap();
+    drop(mallory_stream);
+    drop(mallory_cell);
+    mallory_served.join().unwrap();
+    let alice_cell = alice_thread.join().unwrap();
+    drop(alice_cell);
+    alice_served.join().unwrap();
+
+    assert_eq!(
+        alice_outcome.expect("slow-drip guest stream starved other tenant past 4*STALL"),
+        Ok(())
+    );
+}

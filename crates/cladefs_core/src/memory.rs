@@ -238,11 +238,14 @@ mod tests {
 /// The bytes `import_memory` reads of a memory file at once.
 pub const MEMORY_IMPORT_BYTES: usize = 16 << 20;
 
-/// The cell capacity a memory of `size` bytes takes at most: its pages, the tree naming them (a
-/// node of 170 refs a page) and their owners (8 bytes a page), and room for a commit's worth of
-/// pages written again besides its compactions.
+/// The cell capacity a memory of `size` bytes takes at most: two full copies of its pages, the
+/// tree naming them (a node of 170 refs a page) and their owners (8 bytes a page), plus 64 MiB
+/// for compactions and trailing window records so an atomic copy-on-write commit or dense diff
+/// overlay replacing the entire image fits before replaced extents are freed (review 265
+/// finding 1457).
 pub fn memory_capacity(size: u64) -> u64 {
-    size + size / 128 + size / 512 + (64 << 20)
+    let image = size.saturating_add(size / 128).saturating_add(size / 512);
+    image.saturating_mul(2).saturating_add(64 << 20)
 }
 
 /// A run of pages of a buffer: all zeros, so many bytes of them, or not, these bytes.

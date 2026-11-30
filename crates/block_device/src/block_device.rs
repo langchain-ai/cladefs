@@ -53,6 +53,11 @@ use storage_device::{Device, DeviceHolder, ExtentId, MAX_ROOT};
 /// (Fxfs's `MAX_ORPHANS_SOUGHT`).
 const MAX_ORPHANS_SOUGHT: u64 = 1 << 16;
 
+/// Maximum sequence-number span a single uncommitted staged batch may advance past the durable
+/// root's `minted` watermark so every staged extent remains within [`orphans`]'s recovery scan
+/// (review 265 finding 1460).
+const MAX_STAGED_SPAN: u64 = MAX_ORPHANS_SOUGHT * 2;
+
 /// The most extents freed in one request.
 const FREES_AT_ONCE: usize = 4096;
 
@@ -84,6 +89,10 @@ impl Default for Options {
 struct Staged {
     /// The durable tree root before the first `stage()` in this batch.
     base_root: TreeRoot,
+    /// The `mint` watermark of the durable root before the first `stage()` in this batch, used to
+    /// cap staged sequence advancement within `MAX_STAGED_SPAN` so crash recovery never skips
+    /// staged orphans (review 265 finding 1460).
+    base_minted: u64,
     /// Extents minted and written during this staged batch (never referenced by `base_root`).
     extents: BTreeSet<ExtentId>,
     /// Extents from `base_root` (or staged extents whose immediate free failed) left unreferenced
@@ -248,10 +257,16 @@ impl BlockDevice {
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
-        if let Some(staged) = inner.staged.take() {
-            let extents: Vec<_> = staged.extents.into_iter().collect();
+        if let Some(mut staged) = inner.staged.take() {
+            let extents: Vec<_> = staged.extents.iter().copied().collect();
             if !extents.is_empty() {
-                let _ = block_on(free(&**self.device, &extents));
+                let failed = block_on(free(&**self.device, &extents));
+                if !failed.is_empty() {
+                    staged.extents = failed.into_iter().collect();
+                    let count = staged.extents.len();
+                    inner.staged = Some(staged);
+                    bail!("closing block device with {count} staged extents that failed to free");
+                }
             }
         }
         // What waits to be freed, which the last root names, so that a crash before the extent
@@ -502,15 +517,19 @@ impl BlockDevice {
             return Ok(());
         }
         let device = &**self.device;
+        let base_minted = inner.staged.as_ref().map_or(inner.mint, |staged| staged.base_minted);
         let (cell, mut next) = (device.cell(), inner.mint);
         let mint = || {
             next += 1;
             ExtentId::new(cell, next - 1)
         };
-        let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks));
+        let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks))?;
+        ensure!(
+            next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
+            "staged batch exceeds orphan-recovery span of {MAX_STAGED_SPAN} extents"
+        );
         // What it minted is spent, whatever came of it.
         inner.mint = next;
-        let plan = plan?;
         if let Err(error) = block_on(plan.write(device, None)) {
             let error = match error {
                 Failure::Writing(err) | Failure::Committing(err) => err,
@@ -525,6 +544,7 @@ impl BlockDevice {
         }
         let staged = inner.staged.get_or_insert_with(|| Staged {
             base_root: inner.pages.root(),
+            base_minted,
             extents: BTreeSet::new(),
             dead: Vec::new(),
         });

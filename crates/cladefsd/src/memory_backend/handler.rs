@@ -368,6 +368,10 @@ struct Disk {
     blocks: Arc<BlockDevice>,
     /// Window byte offsets (page-aligned) of pages dirtied since the last commit.
     dirty: BTreeSet<u64>,
+    /// Sorted, disjoint byte ranges discarded via `discard_disk` since the last commit so lazy
+    /// faults on unmaterialized nodes see zeros without flushing `blocks` (review 265 finding
+    /// 1462).
+    pending_discards: Vec<Range<u64>>,
     /// Whether a commit failed: what it re-armed is no longer marked dirty, so each later commit is
     /// refused (`EIO`) rather than lose it unsaid.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
@@ -926,31 +930,35 @@ impl Vm {
         let start = from + range.start;
         let runs =
             (blocks.runs(start, range.end - range.start)).map_err(|err| format!("{err:#}"))?;
-        for (run, contents) in runs {
-            let offset = run.start - from;
-            let len = run.end - run.start;
-            if !offset.is_multiple_of(ps) || !len.is_multiple_of(ps) {
-                return Err(format!(
-                    "image run {offset:#x}..{:#x} is not whole {ps}-byte host pages (board 14855)",
-                    offset + len
-                ));
-            }
-            let (extent, at) = match contents {
-                None | Some(Contents::Zeros) => {
-                    listing.entries.push(Entry::Zeros { offset, len });
-                    continue;
+        let pending_discards =
+            self.regions[index].disk.as_ref().map_or(&[][..], |d| &d.pending_discards);
+        for (raw_run, raw_contents) in runs {
+            for (run, contents) in overlay_discards(raw_run, raw_contents, pending_discards) {
+                let offset = run.start - from;
+                let len = run.end - run.start;
+                if !offset.is_multiple_of(ps) || !len.is_multiple_of(ps) {
+                    return Err(format!(
+                        "image run {offset:#x}..{:#x} is not whole {ps}-byte host pages (board 14855)",
+                        offset + len
+                    ));
                 }
-                Some(Contents::Extent { extent, offset: at }) => {
-                    if !at.is_multiple_of(ps) {
-                        return Err(format!(
-                            "extent {extent:?} offset {at:#x} is not a multiple of {ps}-byte host pages (board 14855)"
-                        ));
+                let (extent, at) = match contents {
+                    None | Some(Contents::Zeros) => {
+                        listing.entries.push(Entry::Zeros { offset, len });
+                        continue;
                     }
-                    (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
-                }
-            };
-            (self.list_extent(listing, &cell, extent, at, len, offset, placed))
-                .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
+                    Some(Contents::Extent { extent, offset: at }) => {
+                        if !at.is_multiple_of(ps) {
+                            return Err(format!(
+                                "extent {extent:?} offset {at:#x} is not a multiple of {ps}-byte host pages (board 14855)"
+                            ));
+                        }
+                        (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
+                    }
+                };
+                (self.list_extent(listing, &cell, extent, at, len, offset, placed))
+                    .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
+            }
         }
         Ok(())
     }
@@ -1131,6 +1139,7 @@ impl Vm {
             cell: cell.clone(),
             blocks,
             dirty: BTreeSet::new(),
+            pending_discards: Vec::new(),
             failed: false,
             stats: DiskStats::default(),
         };
@@ -1238,6 +1247,7 @@ impl Vm {
         };
         Ok(match committed {
             Ok(stats) => {
+                disk.pending_discards.clear();
                 disk.stats.add(&stats);
                 Ok(())
             }
@@ -1300,6 +1310,7 @@ impl Vm {
         cut(&mut region.pieces, at, end);
         if let Some(disk) = &mut region.disk {
             disk.dirty.retain(|&page| !(at..end).contains(&page));
+            add_range(&mut disk.pending_discards, at..end);
         }
         Ok(Ok(()))
     }
@@ -1475,6 +1486,19 @@ impl Vm {
         self.list_image(&mut listing, index, from..to, None)?;
         let mut steps = self.lay_out(index, &listing.entries);
         if self.mappings(windows) > budget {
+            #[cfg(target_os = "linux")]
+            if self.regions[index].disk.is_some() {
+                // Keep disk mappings within `budget.windows` without ever calling `rewrite()` /
+                // `blocks.flush()` on `disk.blocks` (board 15227, review 265 finding 1463): undo
+                // the layout split and materialize the node's pages directly into the existing
+                // `Entry::Lazy` anonymous VMA via `uffd.copy(..., true)` (0 new VMAs, full
+                // UFFD-WP dirty tracking, and sees uncommitted `discard_disk` holes).
+                self.regions[index].layout.undo(steps);
+                drop(listing);
+                self.materialize_disk_node(index, node, start..end, from)?;
+                let host = |at: u64| described.base_host_virt_addr + (at - image_start);
+                return Ok(host(start)..host(end));
+            }
             if self.regions[index].disk.is_none() {
                 self.regions[index].layout.undo(steps);
                 // What it placed, unplaced, before the node's runs change.
@@ -1514,6 +1538,42 @@ impl Vm {
         }
         let host = |at: u64| described.base_host_virt_addr + (at - image_start);
         Ok(host(start)..host(end))
+    }
+
+    /// Materializes an over-budget fragmented `F_DISK` node directly into its existing
+    /// `Entry::Lazy` anonymous VMA via `uffd.copy(..., true)` without adding VMAs or flushing
+    /// `disk.blocks` (board 15227, review 265 findings 1462 & 1463).
+    #[cfg(target_os = "linux")]
+    fn materialize_disk_node(
+        &mut self,
+        index: usize,
+        node: u64,
+        range: Range<u64>,
+        from: u64,
+    ) -> Result<(), String> {
+        let ps = page_size();
+        let (_, blocks, _) = self.image_of(index);
+        let len = (range.end - range.start) as usize;
+        let mut bytes = vec![0u8; len];
+        let read = blocks
+            .read(range.start, &mut bytes)
+            .map_err(|err| format!("reading disk node at {:#x}: {err:#}", range.start))?;
+        if read != len {
+            return Err(format!("{read} bytes of disk node at {:#x}, of {len}", range.start));
+        }
+        let base = self.regions[index].described.base_host_virt_addr;
+        for off in (0..len).step_by(ps as usize) {
+            let address = base + from + off as u64;
+            match self.uffd().copy(address, &bytes[off..off + ps as usize], true) {
+                Ok(()) => {}
+                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+                Err(err) => return Err(format!("installing disk page {address:#x}: {err}")),
+            }
+        }
+        let region = &mut self.regions[index];
+        cut(&mut region.pieces, from, from + len as u64);
+        drop(region.nodes.insert(node, Placed::default()));
+        Ok(())
     }
 
     /// Lists `len` bytes of extent `extent` of `cell`'s, from its byte `at`, mapped at `offset` in
@@ -2349,30 +2409,25 @@ pub(super) const F2FS_SUPER_MAGIC: u64 = 0xf2f5_2010;
 #[cfg(target_os = "linux")]
 pub(super) const BCACHEFS_SUPER_MAGIC: u64 = 0xca45_1a4e;
 #[cfg(target_os = "linux")]
-pub(super) const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
-#[cfg(target_os = "linux")]
 pub(super) const CLADEFS_MAGIC: u64 = 0x4678_4673;
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", test))]
+pub(super) const ZFS_SUPER_MAGIC: u64 = 0x2fc1_2fc1;
+#[cfg(all(target_os = "linux", test))]
 pub(super) const OVERLAYFS_SUPER_MAGIC: u64 = 0x794c_7630;
 #[cfg(all(target_os = "linux", test))]
 pub(super) const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 
-/// Pure decision rule for [`verify_sparse_filesystem`] on Linux (board 15219): accepts only
-/// filesystems whose allocation unit is at most `ps` and whose kernel driver implements exact
-/// `SEEK_DATA`/`SEEK_HOLE` rather than the POSIX fallback that reports the whole file as data.
+/// Pure decision rule for [`verify_sparse_filesystem`] on Linux (board 15219, review 265 findings
+/// 1458 & 1459): accepts only filesystems whose allocation unit is at most `ps` and whose kernel
+/// driver implements exact `SEEK_DATA`/`SEEK_HOLE` without converting explicit all-zero writes
+/// into holes (rejecting FUSE, OverlayFS, ZFS, vfat, ramfs, hugetlbfs, NFS, etc.).
 #[cfg(target_os = "linux")]
-pub(super) fn sparse_fs_supported(
-    fs_type: u64,
-    bsize: u64,
-    frsize: u64,
-    ps: u64,
-    fiemap_ok: impl FnOnce() -> bool,
-) -> bool {
+pub(super) fn sparse_fs_supported(fs_type: u64, bsize: u64, frsize: u64, ps: u64) -> bool {
     let gran = bsize.max(frsize);
     if gran == 0 || gran > ps {
         return false;
     }
-    if matches!(
+    matches!(
         fs_type,
         TMPFS_MAGIC
             | EXT4_SUPER_MAGIC
@@ -2380,39 +2435,8 @@ pub(super) fn sparse_fs_supported(
             | BTRFS_SUPER_MAGIC
             | F2FS_SUPER_MAGIC
             | BCACHEFS_SUPER_MAGIC
-            | ZFS_SUPER_MAGIC
             | CLADEFS_MAGIC
-    ) {
-        return true;
-    }
-    fs_type == OVERLAYFS_SUPER_MAGIC && fiemap_ok()
-}
-
-/// Probes whether `file`'s filesystem implements `FS_IOC_FIEMAP` (used to verify that an
-/// overlayfs mount sits atop an extent-tracking filesystem rather than FUSE/ramfs/vfat).
-#[cfg(target_os = "linux")]
-fn supports_fiemap(file: &File) -> bool {
-    #[repr(C)]
-    struct Fiemap {
-        fm_start: u64,
-        fm_length: u64,
-        fm_flags: u32,
-        fm_mapped_extents: u32,
-        fm_extent_count: u32,
-        fm_reserved: u32,
-    }
-    // `_IOWR('f', 11, struct fiemap)` from `linux/fiemap.h`.
-    const FS_IOC_FIEMAP: u64 = 0xC020_660B;
-    let mut arg = Fiemap {
-        fm_start: 0,
-        fm_length: u64::MAX,
-        fm_flags: 0,
-        fm_mapped_extents: 0,
-        fm_extent_count: 0,
-        fm_reserved: 0,
-    };
-    // SAFETY: Valid `FS_IOC_FIEMAP` query with `fm_extent_count = 0` on an open descriptor.
-    unsafe { libc::ioctl(file.as_raw_fd(), FS_IOC_FIEMAP as _, &raw mut arg) == 0 }
+    )
 }
 
 /// Verifies that `file`'s filesystem provides reliable per-page `SEEK_DATA`/`SEEK_HOLE` hole
@@ -2430,7 +2454,7 @@ fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno> {
     let fs_type = stat.f_type as u64;
     let bsize = if stat.f_bsize > 0 { stat.f_bsize as u64 } else { 0 };
     let frsize = if stat.f_frsize > 0 { stat.f_frsize as u64 } else { 0 };
-    if !sparse_fs_supported(fs_type, bsize, frsize, ps, || supports_fiemap(file)) {
+    if !sparse_fs_supported(fs_type, bsize, frsize, ps) {
         log::warn!(
             "cladefsd: diff file on filesystem {fs_type:#x} (bsize={bsize}, frsize={frsize}, \
              ps={ps}) lacks verified per-page SEEK_DATA/SEEK_HOLE support"
@@ -2468,16 +2492,39 @@ fn verify_sparse_filesystem(file: &File, ps: u64) -> Result<(), Errno> {
 /// Overlays a validated [`DiffOverlay`] onto `[0, overlay.len)` of `blocks` in bounded
 /// `DIFF_WINDOW` slices after handshake RAM-length validation, staging intermediate windows
 /// without committing the root and publishing the entire overlay through a single atomic
-/// `blocks.flush()` (board 15220). On any error, staged extents are aborted so the base cell's
-/// committed root remains untouched.
+/// `blocks.flush()` (board 15220).
+///
+/// Any pre-commit error rolls back cleanly via `blocks.abort_staged()` so the base cell's
+/// committed root remains untouched. A durability error at the final `commit_root` leaves the
+/// outcome uncertain between the untouched base root and the complete overlay (never a partial
+/// window-by-window overlay; review 265 finding 1461).
 fn apply_diff_overlay(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(), Errno> {
     let result = apply_diff_overlay_staged(blocks, overlay);
-    if result.is_err()
-        && let Err(err) = blocks.abort_staged()
-    {
-        log::error!("cladefsd: aborting staged diff_files overlay: {err:#}");
+    if result.is_err() {
+        if blocks.check().is_err() {
+            log::error!(
+                "cladefsd: diff_files final root commit failed with uncertain outcome; \
+                 cell holds either the untouched base root or the complete overlay"
+            );
+        } else if let Err(err) = blocks.abort_staged() {
+            log::error!("cladefsd: aborting staged diff_files overlay: {err:#}");
+        }
     }
     result
+}
+
+/// Checks that `file` still has its validated length `expected_len` so a concurrent or post-open
+/// page-aligned truncation is never misread as trailing sparse holes (review 265 finding 1466).
+fn check_diff_len(file: &std::fs::File, expected_len: u64) -> Result<(), Errno> {
+    let len = file
+        .metadata()
+        .map_err(|err| err.raw_os_error().map_or(Errno::EIO, Errno::from_raw))?
+        .len();
+    if len != expected_len {
+        log::error!("cladefsd: diff file length changed from {expected_len} to {len}");
+        return Err(Errno::EIO);
+    }
+    Ok(())
 }
 
 fn apply_diff_overlay_staged(blocks: &BlockDevice, overlay: &DiffOverlay) -> Result<(), Errno> {
@@ -2493,7 +2540,7 @@ fn apply_diff_overlay_staged(blocks: &BlockDevice, overlay: &DiffOverlay) -> Res
         let win_end = win_start.saturating_add(DIFF_WINDOW).min(diff_len);
         let mut spans: BTreeMap<u64, (u64, usize)> = BTreeMap::new();
         for (idx, file) in overlay.files.iter().enumerate() {
-            for range in sparse_data_ranges_in(file, win_start, win_end)? {
+            for range in sparse_data_ranges_in(file, win_start, win_end, diff_len)? {
                 let start = ((range.start / ps) * ps).max(win_start);
                 let end = range.end.next_multiple_of(ps).min(win_end);
                 if start >= end {
@@ -2530,6 +2577,11 @@ fn apply_diff_overlay_staged(blocks: &BlockDevice, overlay: &DiffOverlay) -> Res
         }
         win_start = win_end;
     }
+    // Revalidate every diff file's length right before committing so page-aligned truncation is
+    // refused rather than published with stale base bytes in the missing tail (review 265 #1466).
+    for file in &overlay.files {
+        check_diff_len(file, diff_len)?;
+    }
     blocks.flush().map_err(|err| {
         log::error!("cladefsd: committing diff_files overlay: {err:#}");
         Errno::EIO
@@ -2548,11 +2600,13 @@ fn sparse_seek(file: &std::fs::File, at: u64, whence: libc::c_int) -> std::io::R
 }
 
 /// Allocated data ranges of `file` intersecting `[start, end)`, using `SEEK_DATA`/`SEEK_HOLE`
-/// without falling back to `start..end` on `EINVAL`/`EOPNOTSUPP`.
+/// without falling back to `start..end` on `EINVAL`/`EOPNOTSUPP`, and checking `expected_len`
+/// whenever `SEEK_DATA` returns `ENXIO` so page-aligned truncation is rejected.
 fn sparse_data_ranges_in(
     file: &std::fs::File,
     start: u64,
     end: u64,
+    expected_len: u64,
 ) -> Result<Vec<Range<u64>>, Errno> {
     let mut ranges = Vec::new();
     let mut at = start;
@@ -2560,7 +2614,10 @@ fn sparse_data_ranges_in(
         let data_start = match sparse_seek(file, at, libc::SEEK_DATA) {
             Ok(pos) if pos >= end => break,
             Ok(pos) => pos,
-            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => break,
+            Err(err) if err.raw_os_error() == Some(libc::ENXIO) => {
+                check_diff_len(file, expected_len)?;
+                break;
+            }
             Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EOPNOTSUPP)) => {
                 return Err(Errno::ENOTSUP);
             }
@@ -2580,6 +2637,69 @@ fn sparse_data_ranges_in(
         at = data_end;
     }
     Ok(ranges)
+}
+
+/// Inserts `add` into sorted, disjoint `ranges`, merging overlapping or adjacent ranges.
+fn add_range(ranges: &mut Vec<Range<u64>>, add: Range<u64>) {
+    if add.is_empty() {
+        return;
+    }
+    ranges.push(add);
+    ranges.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for r in ranges.drain(..) {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    *ranges = merged;
+}
+
+/// Overlays sorted, disjoint uncommitted discard ranges `discards` onto `(run, contents)`,
+/// replacing discarded subranges of an extent with `Some(Contents::Zeros)` so lazy disk faults
+/// see uncommitted `discard_disk` calls without flushing `disk.blocks` (review 265 finding 1462).
+fn overlay_discards(
+    run: Range<u64>,
+    contents: Option<Contents>,
+    discards: &[Range<u64>],
+) -> Vec<(Range<u64>, Option<Contents>)> {
+    let Some(Contents::Extent { extent, offset }) = contents else {
+        return vec![(run, contents)];
+    };
+    if discards.is_empty() {
+        return vec![(run, contents)];
+    }
+    let mut out = Vec::new();
+    let mut at = run.start;
+    let first = discards.partition_point(|d| d.end <= run.start);
+    for d in &discards[first..] {
+        if d.start >= run.end {
+            break;
+        }
+        if d.start > at {
+            out.push((
+                at..d.start,
+                Some(Contents::Extent { extent, offset: offset + (at - run.start) }),
+            ));
+        }
+        let hole_start = d.start.max(at);
+        let hole_end = d.end.min(run.end);
+        if hole_end > hole_start {
+            out.push((hole_start..hole_end, Some(Contents::Zeros)));
+        }
+        at = hole_end;
+        if at >= run.end {
+            break;
+        }
+    }
+    if at < run.end {
+        out.push((
+            at..run.end,
+            Some(Contents::Extent { extent, offset: offset + (at - run.start) }),
+        ));
+    }
+    out
 }
 
 /// Removes `start..end` from `spans`, splitting any overlapping span around it.

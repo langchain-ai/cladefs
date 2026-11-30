@@ -180,14 +180,16 @@ struct Owed {
     held: Option<InFlight>,
 }
 
-/// A reply to write: its head, the bytes the device wrote, the credit its request held, and how
-/// much of it, head and bytes, is written already; and its tenant's bytes in flight, held until it
-/// is written, as its bytes are.
+/// A reply to write: its head, the bytes the device wrote, the credit its request held, how much
+/// of it (head and bytes) is written already, when it was created (to bound total reservation hold
+/// age against slow-drip readers, review 265 finding 1464), and its tenant's bytes in flight, held
+/// until it is written, as its bytes are.
 struct Reply {
     head: StreamReply,
     written: Vec<u8>,
     bytes: u64,
     skip: usize,
+    enqueued: std::time::Instant,
     _held: Option<InFlight>,
 }
 
@@ -196,13 +198,15 @@ impl Reply {
         size_of::<StreamReply>() + self.written.len()
     }
 
-    /// Writes what is left of it to `stream`, waiting for room up to `stall` without progress
-    /// before failing with `TimedOut` (board 15124): a guest that stops reading replies must not
-    /// pin global `in_flight` budget indefinitely.
+    /// Writes what is left of it to `stream`, failing with `TimedOut` if the guest accepts no
+    /// reply bytes for `stall` (board 15124) or if the reply's total reservation age exceeds
+    /// `4 * stall` (review 265 finding 1464, preventing slow-drip starvation of shared
+    /// `total_in_flight`).
     fn write_rest(&self, stream: &UnixStream, stall: std::time::Duration) -> std::io::Result<()> {
         let mut skip = self.skip;
         let total = self.len();
         let mut moved = std::time::Instant::now();
+        let max_hold = stall.saturating_mul(4);
         while skip < total {
             let wrote = self.write_from(stream, skip)?;
             if wrote > 0 {
@@ -210,15 +214,23 @@ impl Reply {
                 moved = std::time::Instant::now();
                 continue;
             }
-            let left = stall.saturating_sub(moved.elapsed());
+            let stall_left = stall.saturating_sub(moved.elapsed());
+            let hold_left = max_hold.saturating_sub(self.enqueued.elapsed());
+            let left = stall_left.min(hold_left);
             if left.is_zero() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("guest stream took no reply bytes for {stall:?}"),
-                ));
+                let reason = if stall_left.is_zero() {
+                    format!("guest stream took no reply bytes for {stall:?}")
+                } else {
+                    format!("guest stream held reply reservation past {max_hold:?}")
+                };
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, reason));
             }
+            // Cap each `poll(POLLOUT)` wait so Linux Unix stream sockets (whose `POLLOUT`
+            // watermark is ~1/4 of `sk_sndbuf` while `sendmsg` succeeds whenever room exists below
+            // `sk_sndbuf`) retry nonblocking sends before timing out (review 265 finding 1465).
+            let step = left.min(std::time::Duration::from_millis(50));
             let wait_ms =
-                i32::try_from(left.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX).max(1);
+                i32::try_from(step.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX).max(1);
             let mut pfd =
                 libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
             // SAFETY: Polls a socket descriptor this holds.
@@ -229,12 +241,6 @@ impl Reply {
                     continue;
                 }
                 return Err(err);
-            }
-            if ready == 0 && moved.elapsed() >= stall {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("guest stream took no reply bytes for {stall:?}"),
-                ));
             }
         }
         Ok(())
@@ -345,7 +351,14 @@ impl Owed {
         // At most MAX_WRITABLE, a u32's.
         let len = written.len() as u32;
         let head = StreamReply { tag: tag.to_le(), written: len.to_le(), reserved: 0 };
-        let reply = Reply { head, written, bytes, skip: 0, _held: held };
+        let reply = Reply {
+            head,
+            written,
+            bytes,
+            skip: 0,
+            enqueued: std::time::Instant::now(),
+            _held: held,
+        };
         let writer = &replies.writer;
         if let Ok(mut writing) = writer.writing.try_lock() {
             if writing.failed {

@@ -2598,10 +2598,45 @@ fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
 
     // Issue an UNCOMMITTED discard of page 0 (`window.commit` is never called).
     assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, ps)), Ok(()));
+    // Also discard page 1 of fragmented node 1 (unmaterialized) to verify both over-budget
+    // materialization and lazy discard overlay return zeros without committing (review 265 #1462).
+    assert_eq!(
+        runtime.block_on(window.discard("disk", disk_cell.clone(), node1_at + ps, ps)),
+        Ok(())
+    );
 
-    // Perform a READ-ONLY access on fragmented node 1, triggering `map_node` -> `rewrite()` ->
-    // `blocks.flush()` on `disk.blocks`.
-    let _ = vmm.read_window(0, node1_at, node1_at + ps);
+    // Perform a READ-ONLY access on fragmented node 1 (exceeds `budget.windows = 16`): must
+    // materialize directly into the existing `Entry::Lazy` VMA without flushing `disk.blocks` or
+    // exceeding `budget.windows` mappings (board 15227, review 265 #1463).
+    let node1_page0 = vmm.read_window(0, node1_at, node1_at + ps);
+    assert_eq!(node1_page0, vec![0u8; ps as usize], "discarded page 0 of node 1 must read zeros");
+    let node1_page1 = vmm.read_window(0, node1_at + ps, node1_at + 2 * ps);
+    assert_eq!(
+        node1_page1,
+        vec![0u8; ps as usize],
+        "uncommitted discard on lazy over-budget disk node must read as zeros"
+    );
+    let node1_page3 = vmm.read_window(0, node1_at + 3 * ps, node1_at + 4 * ps);
+    assert_eq!(
+        node1_page3,
+        vec![(((node1_at / ps + 3) % 250) as u8) + 1; ps as usize],
+        "non-discarded page on materialized over-budget disk node must return committed bytes"
+    );
+    let disk_vmas = mappings_in(vmm.window_addr(0, 0), disk_size);
+    assert!(
+        disk_vmas <= budget.windows,
+        "fragmented over-budget disk node created {disk_vmas} VMAs (past budget {})",
+        budget.windows
+    );
+
+    // Also read page 0 of lazy under-budget node 0: must observe the uncommitted discard as zeros
+    // without committing it (review 265 #1462).
+    let guest_page0 = vmm.read_window(0, 0, ps);
+    assert_eq!(
+        guest_page0,
+        vec![0u8; ps as usize],
+        "uncommitted discard on lazy under-budget disk node must read as zeros"
+    );
 
     // Shut down the VM without ever calling `window.commit(...)` (simulating crash/reboot).
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
@@ -2679,7 +2714,7 @@ fn failed_multi_window_diff_overlay_leaves_base_cell_untouched() {
     let listener = UnixListener::bind(&sock_path).unwrap();
     let serving = super::serve_with_diffs(
         super::Listening { listener, socket: sock_path.clone() },
-        tenant,
+        tenant.clone(),
         embedded.clone(),
         super::Limits::default(),
         diffs,
@@ -2713,12 +2748,45 @@ fn failed_multi_window_diff_overlay_leaves_base_cell_untouched() {
     let mut got1 = vec![0u8; ps as usize];
     assert_eq!(fresh.read(window, &mut got1).unwrap(), ps as usize);
     assert_eq!(got1, win1_base);
+
+    // Also verify page/window-aligned truncation after `open_diff_files` (review 265 finding 1466):
+    // truncating right at `window` must be rejected rather than accepted as trailing holes.
+    let diff_aligned = dir.path().join("multi-win-aligned.diff");
+    {
+        let f = File::create(&diff_aligned).unwrap();
+        f.set_len(size).unwrap();
+        f.write_all_at(&pattern(0xCC, ps as usize), 0).unwrap();
+        f.write_all_at(&pattern(0xDD, ps as usize), window).unwrap();
+    }
+    let diffs_aligned = super::open_diff_files(&embedded, &[diff_aligned.clone()]).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&diff_aligned).unwrap().set_len(window).unwrap();
+    let sock_aligned = dir.path().join("serve-aligned.sock");
+    let listener_aligned = UnixListener::bind(&sock_aligned).unwrap();
+    let serving_aligned = super::serve_with_diffs(
+        super::Listening { listener: listener_aligned, socket: sock_aligned.clone() },
+        tenant,
+        embedded.clone(),
+        super::Limits::default(),
+        diffs_aligned,
+    );
+    let stream_aligned = UnixStream::connect(&sock_aligned).unwrap();
+    protocol::send(&stream_aligned, &handshake, &[]).unwrap();
+    drop(stream_aligned);
+    let outcome_aligned = serving_aligned.join().unwrap();
+    assert!(
+        outcome_aligned.is_err(),
+        "page/window-aligned diff truncation must fail, got {outcome_aligned:?}"
+    );
+    let fresh2 = super::handler::open_blocks(&embedded).unwrap();
+    assert_eq!(fresh2.read(0, &mut got0).unwrap(), ps as usize);
+    assert_eq!(got0, page0_base, "aligned-truncation failure left window 0 committed");
 }
 
-/// board 15219: `sparse_fs_supported` rejects filesystems that conservatively report holes as
-/// data (FUSE without verified kernel hole tracking, vfat, ramfs, overlayfs over non-FIEMAP) and
-/// filesystems whose allocation unit exceeds host page size (e.g. ZFS 128 KiB recordsize, ext4
-/// bigalloc), while accepting verified exact-sparse filesystems with block size <= host page size.
+/// board 15219, review 265 findings 1458 & 1459: `sparse_fs_supported` rejects filesystems that
+/// conservatively report holes as data (FUSE, OverlayFS, vfat, ramfs, hugetlbfs, NFS), ZFS (where
+/// compression can convert explicit all-zero writes into holes), and filesystems whose allocation
+/// unit exceeds host page size, while accepting verified exact-sparse filesystems with block size
+/// <= host page size.
 #[test]
 fn sparse_fs_verification_rejects_conservative_and_oversized_mounts() {
     use super::handler::{
@@ -2736,29 +2804,32 @@ fn sparse_fs_verification_rejects_conservative_and_oversized_mounts() {
         BTRFS_SUPER_MAGIC,
         F2FS_SUPER_MAGIC,
         BCACHEFS_SUPER_MAGIC,
-        ZFS_SUPER_MAGIC,
         CLADEFS_MAGIC,
     ] {
-        assert!(sparse_fs_supported(magic, 4096, 4096, PS, || false), "magic {magic:#x}");
+        assert!(sparse_fs_supported(magic, 4096, 4096, PS), "magic {magic:#x}");
     }
-    // FUSE, vfat (0x4d44), ramfs (0x858458f6), hugetlbfs (0x958458f6), NFS (0x6969) are rejected.
-    for magic in [FUSE_SUPER_MAGIC, 0x4d44, 0x8584_58f6, 0x9584_58f6, 0x6969] {
+    // FUSE, OverlayFS, ZFS, vfat (0x4d44), ramfs (0x858458f6), hugetlbfs (0x958458f6), and NFS
+    // (0x6969) are rejected.
+    for magic in [
+        FUSE_SUPER_MAGIC,
+        OVERLAYFS_SUPER_MAGIC,
+        ZFS_SUPER_MAGIC,
+        0x4d44,
+        0x8584_58f6,
+        0x9584_58f6,
+        0x6969,
+    ] {
         assert!(
-            !sparse_fs_supported(magic, 4096, 4096, PS, || true),
+            !sparse_fs_supported(magic, 4096, 4096, PS),
             "unsupported magic {magic:#x} must be rejected"
         );
     }
-    // Oversized allocation block sizes (e.g. ZFS 128 KiB recordsize, ext4 64 KiB bigalloc) are
-    // rejected because writing one page allocates neighboring pages as zeros.
-    assert!(!sparse_fs_supported(ZFS_SUPER_MAGIC, 128 << 10, 4096, PS, || true));
-    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 64 << 10, 4096, PS, || true));
-    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 4096, 64 << 10, PS, || true));
-    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 0, 0, PS, || true));
-    // OverlayFS is accepted only when the underlying mount supports FIEMAP.
-    assert!(sparse_fs_supported(OVERLAYFS_SUPER_MAGIC, 4096, 4096, PS, || true));
-    assert!(!sparse_fs_supported(OVERLAYFS_SUPER_MAGIC, 4096, 4096, PS, || false));
+    // Oversized allocation block sizes (e.g. ext4 64 KiB bigalloc) and zero sizes are rejected.
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 64 << 10, 4096, PS));
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 4096, 64 << 10, PS));
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 0, 0, PS));
     // 16 KiB host pages accept 4 KiB and 16 KiB block sizes, reject 64 KiB.
-    assert!(sparse_fs_supported(EXT4_SUPER_MAGIC, 4096, 4096, 16384, || false));
-    assert!(sparse_fs_supported(TMPFS_MAGIC, 16384, 16384, 16384, || false));
-    assert!(!sparse_fs_supported(ZFS_SUPER_MAGIC, 65536, 4096, 16384, || false));
+    assert!(sparse_fs_supported(EXT4_SUPER_MAGIC, 4096, 4096, 16384));
+    assert!(sparse_fs_supported(TMPFS_MAGIC, 16384, 16384, 16384));
+    assert!(!sparse_fs_supported(EXT4_SUPER_MAGIC, 65536, 4096, 16384));
 }
