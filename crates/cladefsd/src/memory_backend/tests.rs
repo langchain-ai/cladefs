@@ -103,11 +103,14 @@ fn read_arena_page_of(addr: usize) -> u8 {
 }
 
 /// A userfaultfd made as Firecracker makes one: through `/dev/userfaultfd`, kernel faults
-/// included, no events but faults.
-fn userfaultfd() -> File {
+/// included, no events but faults. When `wp` is true, requests shmem + unpopulated write-protect
+/// features as Firecracker does for VMs with windows (board 14870).
+fn userfaultfd_with(wp: bool) -> File {
     const fn ioc(dir: u64, nr: u64, size: usize) -> u64 {
         (dir << 30) | ((size as u64) << 16) | (0xaa << 8) | nr
     }
+    const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
+    const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
     #[repr(C)]
     struct Api {
         api: u64,
@@ -123,11 +126,17 @@ fn userfaultfd() -> File {
     assert!(fd >= 0, "a userfaultfd: {}", std::io::Error::last_os_error());
     // SAFETY: The descriptor the kernel just made.
     let uffd = unsafe { File::from_raw_fd(fd) };
-    let mut api = Api { api: 0xaa, features: 0, ioctls: 0 };
+    let features =
+        if wp { UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED } else { 0 };
+    let mut api = Api { api: 0xaa, features, ioctls: 0 };
     // SAFETY: UFFDIO_API, with the structure it takes.
     let done = unsafe { libc::ioctl(fd, ioc(3, 0x3f, size_of::<Api>()) as _, &mut api) };
     assert_eq!(done, 0, "UFFDIO_API: {}", std::io::Error::last_os_error());
     uffd
+}
+
+fn userfaultfd() -> File {
+    userfaultfd_with(false)
 }
 
 /// A VM process of the test's: its guest memory, one region, its DAX windows, a pmem region each,
@@ -140,6 +149,8 @@ struct FakeVmm {
     /// Its userfaultfd, handed to the backend; none of a VM process filled eagerly, as
     /// libmachine-firecracker is on macOS (board 15017).
     uffd: Option<File>,
+    /// Whether window regions register uffd-wp and pre-arm `Entry::Zeros` (board 14870).
+    wp: bool,
     stream: UnixStream,
 }
 
@@ -174,18 +185,29 @@ impl FakeVmm {
     /// Guest memory of `size` bytes and `windows`, each a pmem device's region of its ID and size,
     /// handed to the backend at `socket`, mapped as it lists them.
     fn start_with(socket: &Path, size: u64, windows: &[(&str, u64)]) -> Self {
-        Self::connect(socket, size, windows, Some(userfaultfd()))
+        Self::connect(socket, size, windows, Some(userfaultfd()), false)
+    }
+
+    /// Like [`FakeVmm::start_with`], enabling uffd-wp on window regions (board 14870).
+    fn start_with_wp(socket: &Path, size: u64, windows: &[(&str, u64)]) -> Self {
+        Self::connect(socket, size, windows, Some(userfaultfd_with(true)), true)
     }
 
     /// Guest memory of `size` bytes, handed to the backend at `socket` with no userfaultfd, as
     /// libmachine-firecracker hands it on macOS: mapped as it lists it, every page, before it
     /// may start.
     fn start_eager(socket: &Path, size: u64) -> Self {
-        Self::connect(socket, size, &[], None)
+        Self::connect(socket, size, &[], None, false)
     }
 
     /// [`FakeVmm::start_with`], its userfaultfd `uffd` if any.
-    fn connect(socket: &Path, size: u64, windows: &[(&str, u64)], uffd: Option<File>) -> Self {
+    fn connect(
+        socket: &Path,
+        size: u64,
+        windows: &[(&str, u64)],
+        uffd: Option<File>,
+        wp: bool,
+    ) -> Self {
         let base = reserve(size);
         let windows: Vec<(NonNull<u8>, u64, &str)> =
             windows.iter().map(|&(id, len)| (reserve(len), len, id)).collect();
@@ -213,7 +235,7 @@ impl FakeVmm {
         let fds: Vec<_> = uffd.iter().map(File::as_raw_fd).collect();
         protocol::send(&stream, &handshake, &fds).unwrap();
         let windows = windows.into_iter().map(|(at, len, _)| (at, len)).collect();
-        let vmm = Self { base, size, windows, uffd, stream };
+        let vmm = Self { base, size, windows, uffd, wp, stream };
         // Its maps until it is ready.
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
@@ -238,17 +260,26 @@ impl FakeVmm {
     /// and answers map `id`.
     fn apply(&self, id: u64, region: usize, entries: &[Entry], fds: &[File]) {
         let (base, size) = self.region(region);
-        // UFFDIO_REGISTER_MODE_MISSING, and MINOR.
+        // UFFDIO_REGISTER_MODE_MISSING, WP, and MINOR.
         const MISSING: u64 = 1;
+        const WP: u64 = 2;
         const MINOR: u64 = 4;
+        let tracked = if self.wp && region > 0 { WP } else { 0 };
         for entry in entries {
             let (offset, len, fd, file_offset, mode, open) = match *entry {
-                Entry::File { fd, file_offset, offset, len } => {
-                    (offset, len, fds[fd].as_raw_fd(), file_offset, Some(MISSING | MINOR), true)
+                Entry::File { fd, file_offset, offset, len } => (
+                    offset,
+                    len,
+                    fds[fd].as_raw_fd(),
+                    file_offset,
+                    Some(MISSING | MINOR | tracked),
+                    true,
+                ),
+                Entry::Zeros { offset, len } => {
+                    (offset, len, -1, 0, (tracked != 0).then_some(tracked), true)
                 }
-                Entry::Zeros { offset, len } => (offset, len, -1, 0, None, true),
                 Entry::None { offset, len } => (offset, len, -1, 0, None, false),
-                Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING), true),
+                Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING | tracked), true),
             };
             let mode = mode.filter(|_| {
                 assert!(
@@ -286,6 +317,21 @@ impl FakeVmm {
                 let done =
                     unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut register) };
                 assert_eq!(done, 0, "registering {entry:?}: {}", std::io::Error::last_os_error());
+            }
+            if tracked != 0 && matches!(entry, Entry::Zeros { .. }) {
+                #[repr(C)]
+                struct WriteProtect {
+                    start: u64,
+                    len: u64,
+                    mode: u64,
+                }
+                let mut wp_arg = WriteProtect { start: addr, len, mode: 1 };
+                let request =
+                    (3u64 << 30) | ((size_of::<WriteProtect>() as u64) << 16) | (0xaa << 8) | 0x06;
+                // SAFETY: UFFDIO_WRITEPROTECT on the range just registered for WP while PROT_NONE.
+                let done =
+                    unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut wp_arg) };
+                assert_eq!(done, 0, "wp {entry:?}: {}", std::io::Error::last_os_error());
             }
             if open {
                 let prot = libc::PROT_READ | libc::PROT_WRITE;
@@ -2217,5 +2263,101 @@ fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
         Ok(()),
         "drain_daemon wedged because Vm::answered ignores drain::draining and resets ANSWER \
          timeout on Event::Persist"
+    );
+}
+
+/// Reproducer: `Vm::discard_disk` stages an uncommitted `disk.blocks.discard(at, len)` ("Not
+/// committed: the next commit is"), while `Vm::map_node` calls `rewrite(&blocks, start..end)`
+/// whenever a disk node's mappings exceed `self.budget.windows`, and `rewrite` calls
+/// `blocks.flush()` on the SAME `disk.blocks`. A read-only page fault on a fragmented node of the
+/// disk therefore silently commits earlier uncommitted `discard_disk` calls (and partial writes
+/// left behind by a failed `commit_disk`), violating the disk's commit/flush durability boundary.
+#[test]
+#[ignore = "board 15227: Vm::map_node rewrite() calls blocks.flush() on disk.blocks, silently committing uncommitted discard_disk"]
+fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+
+    // Build a 2-node F_DISK cell: page 0 (in node 0) holds non-zero data `0xAB`, while node 1 is
+    // fragmented with alternating non-zero pages and discarded holes so mapping node 1 exceeds
+    // `budget.windows = 16` and triggers `Vm::map_node` -> `rewrite()`.
+    let disk_path = versions.dir.path().join("f-disk-cell");
+    // 2 MiB safely spans >= 2 block-device tree nodes on both 4 KiB (~680 KiB/node) and 16 KiB
+    // (~704 KiB/node) hosts.
+    let disk_size: u64 = 2 << 20;
+    let page0_data = vec![0xABu8; ps as usize];
+    let node1_at: u64 = {
+        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
+        let full: Vec<u8> =
+            (0..disk_size / ps).flat_map(|p| vec![((p % 250) as u8) + 1; ps as usize]).collect();
+        cell.write(0, &full).unwrap();
+        cell.write(0, &page0_data).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+
+        let tenant = default_tenant().unwrap();
+        let embed =
+            crate::embedded::embed_at(tenant.daemon(), &disk_path, tenant.memory_arena().clone());
+        let embedded = tenant.daemon().runtime().handle().block_on(embed).unwrap();
+        let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        let nb = blocks.node_bytes().next_multiple_of(ps);
+        assert!(nb * 2 <= disk_size, "disk_size {disk_size} must hold >= 2 nodes of {nb}");
+        // Fragment node 1 with alternating 1-page holes so it has > 16 runs.
+        for page in (0..40u64).step_by(2) {
+            blocks.discard(nb + page * ps, ps).unwrap();
+        }
+        blocks.flush().unwrap();
+        drop(blocks);
+        drop(embedded);
+        nb
+    };
+
+    let tenant = default_tenant().unwrap();
+    let embed =
+        crate::embedded::embed_at(tenant.daemon(), &disk_path, tenant.memory_arena().clone());
+    let disk_embedded = tenant.daemon().runtime().handle().block_on(embed).unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let budget = super::Budget { memory: 1024, windows: 16 };
+    let limits =
+        super::Limits { persist: PERSIST_DEADLINE, mappings: budget, ..super::Limits::default() };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "disk-rewrite-vm", limits, versions.size);
+    let windows = [("disk", disk_size)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(()));
+
+    // Issue an UNCOMMITTED discard of page 0 (`window.commit` is never called).
+    assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, ps)), Ok(()));
+
+    // Perform a READ-ONLY access on fragmented node 1, triggering `map_node` -> `rewrite()` ->
+    // `blocks.flush()` on `disk.blocks`.
+    let _ = vmm.read_window(0, node1_at, node1_at + ps);
+
+    // Shut down the VM without ever calling `window.commit(...)` (simulating crash/reboot).
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    // Reopen a fresh `BlockDevice` view over the disk cell and inspect committed page 0:
+    // because `window.commit` was never called, page 0 must still hold `0xAB`, NOT zeros.
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    let mut committed_page0 = vec![0u8; ps as usize];
+    assert_eq!(fresh_blocks.read(0, &mut committed_page0).unwrap(), ps as usize);
+    assert_eq!(
+        committed_page0,
+        page0_data,
+        "read-only page fault triggering Vm::map_node -> rewrite() -> blocks.flush() silently \
+         committed an uncommitted discard_disk on page 0 (first 8 bytes: {:?}, expected: {:?})",
+        &committed_page0[..8],
+        &page0_data[..8]
     );
 }

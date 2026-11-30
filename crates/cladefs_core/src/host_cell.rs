@@ -1508,4 +1508,48 @@ mod tests {
         delete(&path, None, token).await.unwrap();
         assert!(!host_fs::may_block(|| host_fs::exists(&path).unwrap()));
     }
+
+    /// Reproducer: `host_cell::bucket_opened_in` attaches `state.ratchet.clone()` (the host's
+    /// home ratchet, defaulting to `CURRENT_STORAGE` = 2) to every bucket opened by URL without
+    /// loading that bucket's own `formats` gate object. Opening a storage-1 bucket URL on a
+    /// storage-2 host (or fresh `Host::new()`) therefore exposes `ratchet().storage() == 2` and
+    /// `storage_for(cell) == 2`, causing all writes (heads, checkpoints, segments) into that
+    /// storage-1 bucket to emit v36 objects instead of v35.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 15226: host_cell::bucket_opened_in stamps home ratchet onto every opened bucket URL without loading its formats gate"]
+    async fn bucket_on_must_load_target_bucket_formats_instead_of_stamping_home_ratchet() {
+        use bucket_cell::Bucket as _;
+        use bucket_cell::layout::{self, FORMAT_STORAGE_V1};
+
+        let dir = tempfile::tempdir().unwrap();
+        let bucket_dir = dir.path().join("v1-bucket");
+        host_fs::may_block(|| host_fs::create_dir(&bucket_dir).unwrap());
+        let url = format!("file://{}/", bucket_dir.display());
+
+        // Seed a storage-1 bucket with a `formats` gate pinning storage = 1 (v35).
+        let seed = bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap();
+        let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+        seed.put(layout::FORMATS, v1_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
+            .await
+            .unwrap();
+
+        // A host whose home ratchet is storage 2 (e.g. a ratcheted daemon or fresh CLI Host)
+        // opens the storage-1 bucket via `host_cell::bucket_on`.
+        let host = crate::Host::new();
+        assert_eq!(host.bucket_host().ratchet().storage(), 2);
+        let opened = bucket_on(&host, &url).unwrap();
+
+        let cell = CellId { tenant: 7, id: 42 };
+        bucket_cell::lifecycle::create(&*opened, cell, 0).await.unwrap();
+
+        let head_obj = seed.get(&layout::head(cell)).await.unwrap();
+        let head_ver: u32 = layout::decode(&head_obj.bytes[..4]).unwrap();
+        assert_eq!(
+            head_ver,
+            FORMAT_STORAGE_V1,
+            "head written via host_cell::bucket_on into storage-1 bucket was encoded as \
+             v{head_ver} instead of v{FORMAT_STORAGE_V1} (opened.ratchet().storage()={})",
+            opened.ratchet().storage()
+        );
+    }
 }

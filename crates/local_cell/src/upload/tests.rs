@@ -1905,3 +1905,138 @@ async fn uploader_with_upload_closed_false_wakes_when_background_framing_complet
         .expect("uploader close must not hang with upload_closed=false");
     cell.close().await.unwrap();
 }
+
+/// Reproducer: `local_cell`'s `bucket_layout_format` (`cell.rs:1653`, `wal.rs:686`) reads
+/// `h.bucket().ratchet().storage()` (the host's home bucket ratchet) instead of the cell's own
+/// member bucket gate (`bucket.storage_for(cell)`). When the home bucket is at storage 2 (v36)
+/// while a member bucket is gated at storage 1 (v35), `LocalCell` + `Uploader` frame and upload
+/// v36 segment footers and v36 own-extent footers directly into the storage-1 member bucket,
+/// violating doc-28's storage ratchet contract.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15225: local_cell frames segment and own-extent footers using home host ratchet instead of member bucket storage gate"]
+async fn routed_member_cell_upload_must_respect_member_storage_gate() {
+    use bucket_cell::bucket::Bucket as _;
+    use bucket_cell::layout::{self, FORMAT_STORAGE_V1};
+    use bucket_cell::object_bucket::{Resolve, RoutedBucket};
+    use std::collections::BTreeMap;
+
+    struct Members(BTreeMap<u16, Arc<ObjectBucket>>);
+    impl Resolve<ObjectBucket> for Members {
+        fn open<'a>(
+            &'a self,
+            _home: &'a ObjectBucket,
+            number: u16,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, bucket_cell::Error>> {
+            let found = self.0.get(&number).cloned().ok_or(bucket_cell::Error::NoBucket(number));
+            Box::pin(async move { found })
+        }
+    }
+
+    const MEMBER_CELL: CellId = CellId { tenant: 7, id: (2u64 << 48) | 5 };
+
+    // Home bucket (bucket 1) is on storage 2 (current); member bucket (bucket 2) is gated at
+    // storage 1 (v35).
+    let home = Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
+    bucket_cell::identity::format(&*home, &Default::default()).await.unwrap();
+    let member = Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
+    let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+    member
+        .put(layout::FORMATS, v1_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
+        .await
+        .unwrap();
+    bucket_cell::gates::load_for_host(&*member, member.ratchet()).await.unwrap();
+    lifecycle::create(&*member, MEMBER_CELL, 0).await.unwrap();
+
+    let routed = Arc::new(RoutedBucket::new(
+        home.clone(),
+        Arc::new(Members(BTreeMap::from([(2, member.clone())]))),
+    ));
+    assert_eq!(routed.ratchet().storage(), 2, "home bucket must be on storage 2");
+    assert_eq!(
+        routed.storage_for(MEMBER_CELL).await.unwrap(),
+        1,
+        "member bucket 2 must be gated at storage 1"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let local_host = crate::Host::new();
+    assert_eq!(local_host.bucket().ratchet().storage(), 2);
+    let description =
+        Description { block_size: BLOCK as u32, capacity: 1 << 30, cell: MEMBER_CELL };
+    let dir = blocking(|| {
+        let dir = crate::HostDir::new_on(&local_host, tmp.path()).unwrap();
+        LocalCell::make(&dir, description, Some("memory:///member-ratchet"), None).unwrap();
+        dir
+    });
+
+    let host = Runtime {
+        handle: tokio::runtime::Handle::current(),
+        uploads: Budget::new(Limits::UNBOUNDED),
+        keys: bucket_cell::keys::testing::host(),
+    };
+    let recovering = blocking(|| LocalCell::recover_unmade(dir).unwrap());
+    let cell_opts = crate::Options { large_extent: 2 * BLOCK as u64, ..crate::Options::default() };
+    let upload_opts = Options {
+        token: 5,
+        interval: Duration::from_secs(3600),
+        ack_coalesce: Duration::ZERO,
+        relocate: false,
+        ..Options::default()
+    };
+    let (cell, uploader) =
+        open(recovering, cell_opts, routed.clone(), (1, upload_opts), &host).await.unwrap();
+    blocking(|| cell.made().unwrap());
+
+    // Write both a small extent (stored in a segment object) and a large extent (stored in an
+    // own-extent object), commit, and upload both to the storage-1 member bucket.
+    let small = ExtentId::new(MEMBER_CELL.id, 1);
+    let large = ExtentId::new(MEMBER_CELL.id, 2);
+    cell.write(small, 0, &[0x11u8; BLOCK]).await.unwrap();
+    cell.write(large, 0, &[0x22u8; 3 * BLOCK]).await.unwrap();
+    cell.commit(None).await.unwrap();
+    let epoch = cell.last_commit().unwrap();
+    uploader.uploaded(epoch).await.unwrap();
+    uploader.close().await;
+    cell.close().await.unwrap();
+
+    // Every segment footer and own-extent footer uploaded into the storage-1 member bucket must be
+    // encoded at v35 (`FORMAT_STORAGE_V1`), not v36.
+    let all = member.list(&MEMBER_CELL.prefix()).await.unwrap();
+    let mut checked_segments = 0usize;
+    let mut checked_own = 0usize;
+    for meta in &all {
+        match layout::kind(&meta.key) {
+            layout::Kind::Segment { .. } => {
+                let obj = member.get(&meta.key).await.unwrap();
+                let frame = extent_frame::Frame::of(&obj.bytes).unwrap();
+                let range = frame.footer();
+                let footer = &obj.bytes[range.start as usize..range.end as usize];
+                let version: u32 = layout::decode(&footer[..4]).unwrap();
+                assert_eq!(
+                    version, FORMAT_STORAGE_V1,
+                    "segment {} uploaded into storage-1 member bucket has footer v{version} \
+                     instead of v{FORMAT_STORAGE_V1}",
+                    meta.key
+                );
+                checked_segments += 1;
+            }
+            layout::Kind::Extent { .. } => {
+                let obj = member.get(&meta.key).await.unwrap();
+                let frame = extent_frame::Frame::of(&obj.bytes).unwrap();
+                let range = frame.footer();
+                let footer = &obj.bytes[range.start as usize..range.end as usize];
+                let version: u32 = layout::decode(&footer[..4]).unwrap();
+                assert_eq!(
+                    version, FORMAT_STORAGE_V1,
+                    "own-extent {} uploaded into storage-1 member bucket has footer v{version} \
+                     instead of v{FORMAT_STORAGE_V1}",
+                    meta.key
+                );
+                checked_own += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(checked_segments > 0, "expected at least one uploaded segment in member bucket");
+    assert!(checked_own > 0, "expected at least one uploaded own-extent in member bucket");
+}
