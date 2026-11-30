@@ -1073,6 +1073,143 @@ fn apply_diff_files_overlays_sparse_diffs_before_serving() {
     assert_eq!(p5, pattern(6, ps as usize));
 }
 
+/// Board 15224: fresh boots (`image == 0`) list guest RAM as a single contiguous `Entry::Zeros`
+/// (avoiding per-680 KiB `Entry::Lazy` UFFD faults on first touch while `persist` still captures
+/// dirty pages), sparse restores list empty top-level radix slots as `Entry::Zeros` and populated
+/// slots as `Entry::Lazy` on `node_bytes` boundaries, and partially populated single-node images
+/// keep the entire node `Entry::Lazy` so a write to a hole page cannot be clobbered by a later
+/// `map_node` fault.
+#[test]
+fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
+    let ps = page_size();
+    // 2 MiB (> 680 KiB leaf node, so height == 2 with 680 KiB top-level slots).
+    let size = 2 << 20;
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 1..4);
+    let tenant = default_tenant().unwrap();
+    let arena = tenant.memory_arena().clone();
+
+    // 1. Fresh empty memory cell (`image == 0` via raw DaemonConnection::open_memory).
+    let fresh_dir = versions.dir.path().join("fresh");
+    drop(
+        cladefs_wire::DaemonConnection::connect(&versions.socket)
+            .unwrap()
+            .open_memory(&fresh_dir, size)
+            .unwrap(),
+    );
+    let embedded = tenant
+        .daemon()
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(tenant.daemon(), &fresh_dir, arena))
+        .unwrap();
+    let sock = versions.dir.path().join("fresh.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    let serving = super::serve(
+        super::Listening { listener, socket: sock.clone() },
+        tenant.clone(),
+        embedded.clone(),
+        super::Limits::default(),
+    );
+
+    // Connect with a real userfaultfd and inspect the exact handshake map entries.
+    let base = reserve(size);
+    let uffd = userfaultfd();
+    let stream = UnixStream::connect(&sock).unwrap();
+    let handshake = FromVmm::Handshake {
+        regions: vec![GuestRegion {
+            base_host_virt_addr: base.as_ptr() as u64,
+            size: size as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        }],
+    };
+    protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
+    let vmm = FakeVmm { base, size, windows: Vec::new(), uffd: Some(uffd), stream };
+    let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    match msg {
+        ToVmm::Map { id, region: 0, entries } => {
+            assert_eq!(
+                entries,
+                vec![Entry::Zeros { offset: 0, len: size }],
+                "fresh boot must list empty RAM as contiguous Entry::Zeros"
+            );
+            vmm.apply(id, 0, &entries, &fds);
+        }
+        other => panic!("expected initial Map, got {other:?}"),
+    }
+    assert!(matches!(protocol::recv::<ToVmm>(&vmm.stream).unwrap().0, ToVmm::Ready));
+
+    // Write a single page at offset 0 (zero UFFD faults) and persist; verify the dirty page was
+    // saved into the cell and remapped shared.
+    let vmm = std::sync::Arc::new(vmm);
+    let persisted = vmm.serve_maps();
+    let page0 = pattern(0x77, ps as usize);
+    vmm.store(0, &page0);
+    let result = vmm.persist(&persisted);
+    assert!(result.get("error").is_none(), "persist failed: {result}");
+    assert_eq!(vmm.read(0, ps), page0);
+    assert!(maps_file_page(vmm.addr(0)), "persisted page 0 should be remapped shared");
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm);
+    assert_eq!(serving.join().unwrap(), Ok(()));
+    // SAFETY: `base` was reserved by `reserve(size)` above and the backend has exited.
+    unsafe { libc::munmap(base.as_ptr().cast(), size as usize) };
+
+    // 2. Reopen the persisted sparse cell (only page 0 of 2 MiB is populated): initial map must
+    // list the populated first node as Entry::Lazy and the trailing empty nodes as Entry::Zeros.
+    let sock2 = versions.dir.path().join("sparse.sock");
+    let listener2 = UnixListener::bind(&sock2).unwrap();
+    let serving2 = super::serve(
+        super::Listening { listener: listener2, socket: sock2.clone() },
+        tenant,
+        embedded,
+        super::Limits::default(),
+    );
+    let base2 = reserve(size);
+    let uffd2 = userfaultfd();
+    let stream2 = UnixStream::connect(&sock2).unwrap();
+    let handshake2 = FromVmm::Handshake {
+        regions: vec![GuestRegion {
+            base_host_virt_addr: base2.as_ptr() as u64,
+            size: size as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        }],
+    };
+    protocol::send(&stream2, &handshake2, &[uffd2.as_raw_fd()]).unwrap();
+    let (msg2, _) = protocol::recv::<ToVmm>(&stream2).unwrap();
+    match msg2 {
+        ToVmm::Map { id, region: 0, entries } => {
+            assert_eq!(entries.len(), 2, "expected [Lazy, Zeros], got {entries:?}");
+            assert!(matches!(entries[0], Entry::Lazy { offset: 0, len } if len < size));
+            assert!(matches!(entries[1], Entry::Zeros { offset, len } if offset + len == size));
+            protocol::send(&stream2, &FromVmm::Mapped { id }, &[]).unwrap();
+        }
+        other => panic!("expected sparse Map, got {other:?}"),
+    }
+    assert!(matches!(protocol::recv::<ToVmm>(&stream2).unwrap().0, ToVmm::Ready));
+    let _ = stream2.shutdown(std::net::Shutdown::Both);
+    drop(stream2);
+    drop(uffd2);
+    // SAFETY: `base2` was reserved by `reserve(size)` above.
+    unsafe { libc::munmap(base2.as_ptr().cast(), size as usize) };
+    assert_eq!(serving2.join().unwrap(), Ok(()));
+
+    // 3. Single-node image with internal holes (16 pages, holes at 1..4): writing to hole page 2
+    // before touching populated page 0 must not be clobbered when node 0 is mapped.
+    let (vmm3, serving3) = versions.restore("hole-write-preserved");
+    let _maps3 = vmm3.serve_maps();
+    let dirty = pattern(0xCC, ps as usize);
+    vmm3.store(2 * ps, &dirty);
+    assert_eq!(vmm3.read(0, ps), pattern(1, ps as usize));
+    assert_eq!(vmm3.read(2 * ps, 3 * ps), dirty, "write to hole page was clobbered by map_node");
+    let _ = vmm3.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm3);
+    assert_eq!(serving3.join().unwrap(), Ok(()));
+}
+
 /// This process's pidfd, as a stream's server takes its VM process's (`SO_PEERPIDFD`).
 fn own_pidfd() -> std::os::fd::OwnedFd {
     // SAFETY: pidfd_open of this process, whose descriptor this process owns at once.

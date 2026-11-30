@@ -741,6 +741,67 @@ impl Pages {
         Ok(runs)
     }
 
+    /// Coarse populated/hole summary of `chunks`, inspecting at most the tree's single top node
+    /// (zero reads for an empty tree; at most one node read for a non-empty tree).
+    ///
+    /// Every `(range, false)` entry is guaranteed to contain only holes in committed state (and
+    /// nothing uncommitted). Adjacent entries with the same flag are coalesced. When uncommitted
+    /// mutations are staged (`self.changed()`), conservatively reports the whole range as
+    /// populated so callers never treat staged writes as holes (board 15224).
+    pub async fn populated_ranges(
+        &mut self,
+        device: &dyn Device,
+        chunks: Range<u64>,
+    ) -> Result<Vec<(Range<u64>, bool)>, Error> {
+        if chunks.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.changed() {
+            return Ok(vec![(chunks, true)]);
+        }
+        let committed = self.tree.counts[0];
+        if self.tree.top.is_none() || committed == 0 {
+            return Ok(vec![(chunks, false)]);
+        }
+        let height = self.tree.height();
+        let child_level = height - 1;
+        let Some(stride) = self.tree.fanout.checked_pow(child_level) else {
+            return Ok(vec![(chunks, true)]);
+        };
+        self.tree.load(device, [(height, 0)]).await?;
+        let mut ranges: Vec<(Range<u64>, bool)> = Vec::new();
+        let mut push = |range: Range<u64>, has_data: bool| {
+            if range.is_empty() {
+                return;
+            }
+            if let Some((last, last_has)) = ranges.last_mut()
+                && *last_has == has_data
+                && last.end == range.start
+            {
+                last.end = range.end;
+                return;
+            }
+            ranges.push((range, has_data));
+        };
+        let known_end = chunks.end.min(committed);
+        if chunks.start < known_end {
+            let first_slot = chunks.start / stride;
+            let last_slot = (known_end - 1) / stride;
+            let child_count = self.tree.counts[child_level as usize];
+            for slot in first_slot..=last_slot {
+                let start = slot.saturating_mul(stride).max(chunks.start);
+                let end = slot.saturating_add(1).saturating_mul(stride).min(known_end);
+                let has_data = slot < child_count && self.tree.at((child_level, slot)).is_some();
+                push(start..end, has_data);
+            }
+        }
+        if known_end < chunks.end {
+            push(known_end.max(chunks.start)..chunks.end, false);
+        }
+        self.tree.trim();
+        Ok(ranges)
+    }
+
     /// Reads into `buf` from `offset`, as far as the contents go: how many bytes it read.
     pub async fn read(
         &mut self,

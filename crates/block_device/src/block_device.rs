@@ -414,6 +414,31 @@ impl BlockDevice {
         Ok(runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect())
     }
 
+    /// Coarse populated/hole summary of `offset..offset + len` (whole blocks), reading at most
+    /// the radix tree's single top node (zero reads for an empty image; board 15224).
+    ///
+    /// Every `(range, false)` entry is guaranteed to be all holes.
+    pub fn populated_ranges(
+        &self,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<(Range<u64>, bool)>, Error> {
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!(
+                "the populated ranges of {len} bytes at {offset}, not whole blocks of {block_size}"
+            );
+        }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the populated ranges of {len} bytes at {offset}, past u64::MAX");
+        };
+        let mut inner = self.lock()?;
+        let chunks = offset / block_size..end / block_size;
+        let ranges = block_on(inner.pages.populated_ranges(&**self.device, chunks))?;
+        let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        Ok(ranges.into_iter().map(|(chunks, has_data)| (bytes(chunks), has_data)).collect())
+    }
+
     /// Discards the `len` bytes at `offset`, whole blocks: they read as zeros, and the next flush
     /// stores nothing for them (TASK-456.2).
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), Error> {

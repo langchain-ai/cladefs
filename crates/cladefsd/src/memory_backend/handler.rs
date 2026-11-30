@@ -769,19 +769,22 @@ impl Vm {
             runtime,
         };
         // Its regions listed before anything reads its socket but this thread: guest memory's
-        // lazy, the window's (a pmem device's) nothing yet. Filled eagerly, they are listed
+        // all-hole top-level spans as contiguous `Entry::Zeros` (avoiding per-node UFFD faults and
+        // VMA fragmentation on fresh boots and unused restored RAM; board 15224) and populated
+        // spans as `Entry::Lazy`; windows as `Entry::None`. Filled eagerly, they are listed
         // resolved once the reader passes on its answers, below.
         let lazy = !matches!(vm.filling, Filling::Eager);
         for index in (0..vm.regions.len()).filter(|_| lazy) {
-            let described = &vm.regions[index].described;
-            let len = described.size as u64;
-            let entry = match described.pmem_id {
-                None => Entry::Lazy { offset: 0, len },
-                Some(_) => Entry::None { offset: 0, len },
+            let entries = match vm.regions[index].described.pmem_id {
+                None => vm.initial_ram_entries(index)?,
+                Some(_) => {
+                    let len = vm.regions[index].described.size as u64;
+                    vec![Entry::None { offset: 0, len }]
+                }
             };
-            vm.lay_out(index, std::slice::from_ref(&entry));
+            vm.lay_out(index, &entries);
             let id = vm.next_id();
-            protocol::send(&stream, &ToVmm::Map { id, region: index, entries: vec![entry] }, &[])
+            protocol::send(&stream, &ToVmm::Map { id, region: index, entries }, &[])
                 .map_err(|err| err.to_string())?;
             match protocol::recv::<FromVmm>(&stream).map_err(|err| err.to_string())?.0 {
                 FromVmm::Mapped { id: answered } if answered == id => {}
@@ -811,6 +814,66 @@ impl Vm {
         protocol::send(&vm.writer.lock().unwrap(), &ToVmm::Ready, &[])
             .map_err(|err| err.to_string())?;
         Ok(vm)
+    }
+
+    /// Lists guest RAM region `index` at handshake: contiguous `Entry::Zeros` for all-hole
+    /// top-level spans (so fresh boots and untouched restored RAM take zero UFFD faults and avoid
+    /// per-node VMA fragmentation; board 15224), and `Entry::Lazy` for populated spans.
+    ///
+    /// Every populated span is rounded outward to whole `node_bytes(&self.blocks)` boundaries
+    /// (clamped to the region), which are also whole host pages. That guarantees every
+    /// `Vm::map_node` unit is either 100% `Entry::Lazy` or 100% `Entry::Zeros` at handshake, so a
+    /// later fault inside a populated node can never `MAP_FIXED`-overwrite a guest write that
+    /// landed in an `Entry::Zeros` part of the same node.
+    fn initial_ram_entries(&self, index: usize) -> Result<Vec<Entry>, String> {
+        let region = &self.regions[index];
+        let image_at = region.image_at;
+        let len = region.described.size as u64;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let region_end = image_at + len;
+        let nb = node_bytes(&self.blocks);
+        let ranges = self
+            .blocks
+            .populated_ranges(image_at, len)
+            .map_err(|err| format!("its image's populated ranges: {err:#}"))?;
+        let mut lazy_spans: Vec<Range<u64>> = Vec::new();
+        for (range, has_data) in ranges {
+            if !has_data || range.is_empty() {
+                continue;
+            }
+            let first_node = range.start / nb;
+            let last_node = (range.end - 1) / nb;
+            let start = first_node.saturating_mul(nb).max(image_at) - image_at;
+            let end = last_node.saturating_add(1).saturating_mul(nb).min(region_end) - image_at;
+            if start >= end {
+                continue;
+            }
+            if let Some(last) = lazy_spans.last_mut()
+                && start <= last.end
+            {
+                last.end = last.end.max(end);
+            } else {
+                lazy_spans.push(start..end);
+            }
+        }
+        let mut entries = Vec::with_capacity(lazy_spans.len() * 2 + 1);
+        let mut cursor = 0u64;
+        for span in lazy_spans {
+            if cursor < span.start {
+                entries.push(Entry::Zeros { offset: cursor, len: span.start - cursor });
+            }
+            entries.push(Entry::Lazy { offset: span.start, len: span.end - span.start });
+            cursor = span.end;
+        }
+        if cursor < len {
+            entries.push(Entry::Zeros { offset: cursor, len: len - cursor });
+        }
+        if entries.len() > self.budget.memory {
+            return Ok(vec![Entry::Lazy { offset: 0, len }]);
+        }
+        Ok(entries)
     }
 
     /// Lays out `entries` over region `index`, as Firecracker will map them: what it did, to undo.

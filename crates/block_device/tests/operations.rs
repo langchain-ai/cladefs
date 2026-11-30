@@ -143,3 +143,51 @@ fn a_flush_waits_for_fetched_pages_to_remap() {
     assert_eq!(unsafe { std::slice::from_raw_parts(fetched, PAGE) }, [2; PAGE]);
     blocks.unfetch();
 }
+
+/// Board 15224: `populated_ranges` performs zero device reads on an all-hole image, at most one
+/// top-node read on a reopened sparse image, coalesces adjacent populated/hole top-level slots,
+/// and conservatively reports the whole range populated while uncommitted writes are staged.
+#[test]
+fn populated_ranges_inspects_at_most_top_node() {
+    let trips = Arc::new(RoundTrips::default());
+    let device = FakeDevice::new(1 << 16, PAGE as u32).with_round_trips(trips.clone());
+    let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+    let node = blocks.node_bytes();
+    let total = 4 * node;
+
+    // Resized all-hole image (`top == None`): 0 device reads, single all-hole range.
+    blocks.resize(total).unwrap();
+    blocks.flush().unwrap();
+    let before = trips.reads.count();
+    assert_eq!(blocks.populated_ranges(0, total).unwrap(), vec![(0..total, false)]);
+    assert_eq!(trips.reads.count() - before, 0, "all-hole image must require zero reads");
+
+    // Uncommitted write stages dirty data: must conservatively report populated.
+    blocks.write(0, &[0xAB; PAGE]).unwrap();
+    assert_eq!(blocks.populated_ranges(0, total).unwrap(), vec![(0..total, true)]);
+
+    // Write into slot 0 and slot 2 (leaving slots 1 and 3 empty), flush, and reopen cold.
+    blocks.write(2 * node, &[0xCD; PAGE]).unwrap();
+    blocks.flush().unwrap();
+    let taken = blocks.device().take_when_dropped();
+    drop(blocks);
+    let reopened = BlockDevice::open(block_on(taken), Options::default()).unwrap();
+    let before = trips.reads.count();
+    assert_eq!(
+        reopened.populated_ranges(0, total).unwrap(),
+        vec![
+            (0..node, true),
+            (node..2 * node, false),
+            (2 * node..3 * node, true),
+            (3 * node..total, false),
+        ],
+    );
+    assert_eq!(trips.reads.count() - before, 1, "cold sparse image reads only its top node");
+
+    // Partial sub-range query and tail past committed size.
+    assert_eq!(
+        reopened.populated_ranges(node, 2 * node).unwrap(),
+        vec![(node..2 * node, false), (2 * node..3 * node, true)],
+    );
+    assert_eq!(reopened.populated_ranges(total, node).unwrap(), vec![(total..total + node, false)]);
+}
