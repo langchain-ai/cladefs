@@ -85,33 +85,61 @@ const MAX_PENDING: usize = 8;
 /// How long a stream has to send its token once accepted, after which it is closed.
 const TOKEN_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Active stream generation and total requests in flight across a connection's streams
+/// ([`Streaming`]).
+#[derive(Default)]
+struct StreamingState {
+    in_flight: usize,
+    generation: u64,
+}
+
 /// A connection's streams' requests in flight, from their reading to their replies' writing, every
 /// stream's together: what a stream superseding others waits on to be none before it reads
-/// ([`Connection::read_requests`]).
+/// ([`Connection::read_requests`]), together with the active stream generation that fences older
+/// streams out of [`Credit::take`] and [`Connection::admit`] even if bytes remain buffered in
+/// `sk_receive_queue` after `shutdown(Both)` (board 15315).
 #[derive(Default)]
 pub(super) struct Streaming {
-    in_flight: Mutex<usize>,
+    state: Mutex<StreamingState>,
     idle: Condvar,
 }
 
 impl Streaming {
-    fn add(&self) {
-        *self.in_flight.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+    /// Advances the active stream generation, fencing every older stream, and returns the new
+    /// generation.
+    fn supersede(&self) -> u64 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.generation = state.generation.wrapping_add(1);
+        state.generation
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner).generation == generation
+    }
+
+    /// Counts one more request in flight if and only if `generation` is still the active stream.
+    fn try_add(&self, generation: u64) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.generation != generation {
+            return false;
+        }
+        state.in_flight += 1;
+        true
     }
 
     fn sub(&self) {
-        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-        *in_flight -= 1;
-        if *in_flight == 0 {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.in_flight -= 1;
+        if state.in_flight == 0 {
             self.idle.notify_all();
         }
     }
 
     /// Waits for none to be in flight.
     fn wait_idle(&self) {
-        let mut in_flight = self.in_flight.lock().unwrap_or_else(PoisonError::into_inner);
-        while *in_flight > 0 {
-            in_flight = self.idle.wait(in_flight).unwrap_or_else(PoisonError::into_inner);
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while state.in_flight > 0 {
+            state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -429,15 +457,22 @@ impl Credit {
         Self { held: Mutex::new((0, 0)), done: Condvar::new(), connection }
     }
 
-    /// Waits for room for a request more, of `bytes`, and counts it: room for one whatever its
-    /// size, with none held.
-    fn take(&self, bytes: u64) {
+    /// Waits for room for a request more, of `bytes`, and counts it if `generation` is still the
+    /// active stream: room for one whatever its size, with none held. Returns `false` if a newer
+    /// stream superseded `generation` (board 15315).
+    fn take(&self, bytes: u64, generation: u64) -> bool {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         while held.0 >= STREAM_REQUESTS || (held.0 > 0 && held.1 + bytes > STREAM_BYTES) {
+            if !self.connection.is_current(generation) {
+                return false;
+            }
             held = self.done.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
+        if !self.connection.try_add(generation) {
+            return false;
+        }
         *held = (held.0 + 1, held.1 + bytes);
-        self.connection.add();
+        true
     }
 
     /// A request of `bytes` is done.
@@ -813,7 +848,7 @@ impl Connection {
         reading: &mut Reading,
         replies: &Replies,
         token: &[u8; STREAM_TOKEN_LEN],
-    ) -> bool {
+    ) -> Option<u64> {
         let mut said = [0u8; STREAM_TOKEN_LEN];
         let stream = &*reading.stream;
         let heard = stream
@@ -824,31 +859,36 @@ impl Connection {
         drop(reading.pending.take());
         if let Err(err) = heard {
             log::info!("cladefsd: a guest's stream ended, or waited, before its token: {err}");
-            return false;
+            return None;
         }
         // Compared whole, in as long whatever its bytes.
         if said.iter().zip(token).fold(0u8, |differ, (a, b)| differ | (a ^ b)) != 0 {
             log::warn!("cladefsd: a guest's stream of another token, not its kernel's: closed");
-            return false;
+            return None;
         }
-        {
+        let generation = {
             let mut open = reading.streams.lock().unwrap_or_else(PoisonError::into_inner);
             // Recorded under the lock the stop takes, or shut down here, the stop past.
             if !matches!(
                 *self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner),
                 GuestStream::Listening { .. }
             ) {
-                return false;
+                return None;
             }
+            // Advance stream generation before shutting down older streams so no older reader
+            // waking from `credit.take()` can drain buffered bytes in `sk_receive_queue` and
+            // admit a stale request past `wait_idle()` (board 15315).
+            let generation = self.streaming.supersede();
             for older in open.iter() {
                 let _ = older.shutdown(std::net::Shutdown::Both);
             }
             open.push(reading.stream.clone());
-        }
+            generation
+        };
         let slot = Slot { stream: reading.stream.clone(), streams: reading.streams.clone() };
         let _ = replies.slot.set(slot);
         self.streaming.wait_idle();
-        true
+        self.streaming.is_current(generation).then_some(generation)
     }
 
     /// Reads the requests of the stream `reading` holds, admitting each in the connection's turns,
@@ -861,9 +901,9 @@ impl Connection {
         token: [u8; STREAM_TOKEN_LEN],
     ) {
         let mut reading = reading;
-        if !self.begins(&mut reading, replies, &token) {
+        let Some(generation) = self.begins(&mut reading, replies, &token) else {
             return;
-        }
+        };
         let stream = &*reading.stream;
         let mut reading = stream;
         loop {
@@ -893,12 +933,19 @@ impl Connection {
             }
             // Its room had before its bytes are read, which it holds until its reply is written;
             // given back, no reply owed, if the stream ends within it, which its guest sends
-            // again whole.
+            // again whole. Refused immediately if a newer stream has superseded `generation`
+            // (board 15315).
             let held = (readable + writable) as u64;
-            replies.credit.take(held);
+            if !replies.credit.take(held, generation) {
+                return;
+            }
             let mut bytes = vec![0u8; readable];
             if let Err(err) = reading.read_exact(&mut bytes) {
                 log::info!("cladefsd: a guest's stream ended within a request: {err}");
+                replies.credit.give(held);
+                return;
+            }
+            if !self.streaming.is_current(generation) {
                 replies.credit.give(held);
                 return;
             }
@@ -932,6 +979,7 @@ impl Connection {
             let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
             std::mem::replace(&mut *state, GuestStream::Stopped)
         };
+        let _ = self.streaming.supersede();
         if let GuestStream::Listening { listener, _stop, streams } = stopped {
             // Drop `_stop` first so `accept_streams` wakes immediately on both Linux and macOS.
             drop(_stop);

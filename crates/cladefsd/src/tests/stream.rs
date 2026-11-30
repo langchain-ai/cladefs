@@ -1046,7 +1046,6 @@ fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
 }
 
 #[test]
-#[ignore = "board 15315: superseded guest stream executes already-buffered COMMIT past shutdown and wait_idle, rolling back root"]
 fn superseded_stream_must_not_execute_buffered_commit_after_takeover() {
     use std::time::{Duration, Instant};
 
