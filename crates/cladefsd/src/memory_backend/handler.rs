@@ -774,9 +774,18 @@ impl Vm {
         // spans as `Entry::Lazy`; windows as `Entry::None`. Filled eagerly, they are listed
         // resolved once the reader passes on its answers, below.
         let lazy = !matches!(vm.filling, Filling::Eager);
+        let mut remaining_ram =
+            vm.regions.iter().filter(|r| !r.is_window() && r.described.size > 0).count();
         for index in (0..vm.regions.len()).filter(|_| lazy) {
             let entries = match vm.regions[index].described.pmem_id {
-                None => vm.initial_ram_entries(index)?,
+                None => {
+                    if vm.regions[index].described.size > 0 {
+                        remaining_ram -= 1;
+                    }
+                    let available =
+                        vm.budget.memory.saturating_sub(vm.mappings(false) + remaining_ram);
+                    vm.initial_ram_entries(index, available)?
+                }
                 Some(_) => {
                     let len = vm.regions[index].described.size as u64;
                     vec![Entry::None { offset: 0, len }]
@@ -825,7 +834,7 @@ impl Vm {
     /// `Vm::map_node` unit is either 100% `Entry::Lazy` or 100% `Entry::Zeros` at handshake, so a
     /// later fault inside a populated node can never `MAP_FIXED`-overwrite a guest write that
     /// landed in an `Entry::Zeros` part of the same node.
-    fn initial_ram_entries(&self, index: usize) -> Result<Vec<Entry>, String> {
+    fn initial_ram_entries(&self, index: usize, max_entries: usize) -> Result<Vec<Entry>, String> {
         let region = &self.regions[index];
         let image_at = region.image_at;
         let len = region.described.size as u64;
@@ -870,7 +879,7 @@ impl Vm {
         if cursor < len {
             entries.push(Entry::Zeros { offset: cursor, len: len - cursor });
         }
-        if entries.len() > self.budget.memory {
+        if entries.len() > 1 && entries.len() > max_entries {
             return Ok(vec![Entry::Lazy { offset: 0, len }]);
         }
         Ok(entries)

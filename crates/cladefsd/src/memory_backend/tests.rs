@@ -1157,12 +1157,18 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
     unsafe { libc::munmap(base.as_ptr().cast(), size as usize) };
 
     // 2. Reopen the persisted sparse cell (only page 0 of 2 MiB is populated): initial map must
-    // list the populated first node as Entry::Lazy and the trailing empty nodes as Entry::Zeros.
+    // list the populated first node (`node_bytes` rounded up to whole host pages) as Entry::Lazy
+    // and the trailing empty nodes as Entry::Zeros. Apply the map, write immediately on the Zeros
+    // side before faulting on the Lazy side, and verify both pages stay intact (review 263 finding
+    // 1443).
+    let expected_split =
+        super::handler::open_blocks(&embedded).unwrap().node_bytes().next_multiple_of(ps);
+    assert!(expected_split < size && expected_split.is_multiple_of(ps));
     let sock2 = versions.dir.path().join("sparse.sock");
     let listener2 = UnixListener::bind(&sock2).unwrap();
     let serving2 = super::serve(
         super::Listening { listener: listener2, socket: sock2.clone() },
-        tenant,
+        tenant.clone(),
         embedded,
         super::Limits::default(),
     );
@@ -1179,25 +1185,140 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         }],
     };
     protocol::send(&stream2, &handshake2, &[uffd2.as_raw_fd()]).unwrap();
-    let (msg2, _) = protocol::recv::<ToVmm>(&stream2).unwrap();
+    let vmm2 =
+        FakeVmm { base: base2, size, windows: Vec::new(), uffd: Some(uffd2), stream: stream2 };
+    let (msg2, fds2) = protocol::recv::<ToVmm>(&vmm2.stream).unwrap();
     match msg2 {
         ToVmm::Map { id, region: 0, entries } => {
-            assert_eq!(entries.len(), 2, "expected [Lazy, Zeros], got {entries:?}");
-            assert!(matches!(entries[0], Entry::Lazy { offset: 0, len } if len < size));
-            assert!(matches!(entries[1], Entry::Zeros { offset, len } if offset + len == size));
-            protocol::send(&stream2, &FromVmm::Mapped { id }, &[]).unwrap();
+            assert_eq!(
+                entries,
+                vec![
+                    Entry::Lazy { offset: 0, len: expected_split },
+                    Entry::Zeros { offset: expected_split, len: size - expected_split },
+                ],
+                "sparse restore must split on the exact host-page-aligned map_node boundary"
+            );
+            vmm2.apply(id, 0, &entries, &fds2);
         }
         other => panic!("expected sparse Map, got {other:?}"),
     }
-    assert!(matches!(protocol::recv::<ToVmm>(&stream2).unwrap().0, ToVmm::Ready));
-    let _ = stream2.shutdown(std::net::Shutdown::Both);
-    drop(stream2);
-    drop(uffd2);
-    // SAFETY: `base2` was reserved by `reserve(size)` above.
-    unsafe { libc::munmap(base2.as_ptr().cast(), size as usize) };
+    assert!(matches!(protocol::recv::<ToVmm>(&vmm2.stream).unwrap().0, ToVmm::Ready));
+    let vmm2 = std::sync::Arc::new(vmm2);
+    let _maps2 = vmm2.serve_maps();
+    // Write on the Zeros side first, then fault node 0 on the Lazy side.
+    let zeros_side_dirty = pattern(0x99, ps as usize);
+    vmm2.store(expected_split, &zeros_side_dirty);
+    assert_eq!(vmm2.read(0, ps), page0);
+    assert_eq!(
+        vmm2.read(expected_split, expected_split + ps),
+        zeros_side_dirty,
+        "write on Zeros side of sparse boundary was clobbered by map_node on Lazy side"
+    );
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm2);
     assert_eq!(serving2.join().unwrap(), Ok(()));
+    // SAFETY: `base2` was reserved by `reserve(size)` above and the backend has exited.
+    unsafe { libc::munmap(base2.as_ptr().cast(), size as usize) };
 
-    // 3. Single-node image with internal holes (16 pages, holes at 1..4): writing to hole page 2
+    // 3. Multi-region aggregate RAM budget enforcement (review 263 finding 1442): two 3-node RAM
+    // regions each populated only in their middle node would each produce [Zeros, Lazy, Zeros]
+    // (6 entries total), exceeding budget=5; the second region must collapse to a single Lazy so
+    // total handshake mappings stay within budget.
+    let region_len = (3 * expected_split).next_multiple_of(ps);
+    let total_len = 2 * region_len;
+    let multi_dir = versions.dir.path().join("multi-budget");
+    drop(
+        cladefs_wire::DaemonConnection::connect(&versions.socket)
+            .unwrap()
+            .open_memory(&multi_dir, total_len)
+            .unwrap(),
+    );
+    let multi_embedded = tenant
+        .daemon()
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &multi_dir,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    {
+        let blocks = super::handler::open_blocks(&multi_embedded).unwrap();
+        blocks.resize(total_len).unwrap();
+        blocks.write(expected_split, &pattern(0x51, ps as usize)).unwrap();
+        blocks.write(region_len + expected_split, &pattern(0x52, ps as usize)).unwrap();
+        blocks.flush().unwrap();
+    }
+    let multi_sock = versions.dir.path().join("multi-budget.sock");
+    let multi_listener = UnixListener::bind(&multi_sock).unwrap();
+    let multi_limits = super::Limits {
+        mappings: super::Budget { memory: 5, windows: 32 },
+        ..super::Limits::default()
+    };
+    let multi_serving = super::serve(
+        super::Listening { listener: multi_listener, socket: multi_sock.clone() },
+        tenant,
+        multi_embedded,
+        multi_limits,
+    );
+    let base_a = reserve(region_len);
+    let base_b = reserve(region_len);
+    let uffd_m = userfaultfd();
+    let stream_m = UnixStream::connect(&multi_sock).unwrap();
+    let multi_handshake = FromVmm::Handshake {
+        regions: vec![
+            GuestRegion {
+                base_host_virt_addr: base_a.as_ptr() as u64,
+                size: region_len as usize,
+                offset: 0,
+                page_size: ps as usize,
+                pmem_id: None,
+            },
+            GuestRegion {
+                base_host_virt_addr: base_b.as_ptr() as u64,
+                size: region_len as usize,
+                offset: region_len,
+                page_size: ps as usize,
+                pmem_id: None,
+            },
+        ],
+    };
+    protocol::send(&stream_m, &multi_handshake, &[uffd_m.as_raw_fd()]).unwrap();
+    let mut total_entries = 0usize;
+    for expected_region in 0..2 {
+        match protocol::recv::<ToVmm>(&stream_m).unwrap().0 {
+            ToVmm::Map { id, region, entries } => {
+                assert_eq!(region, expected_region);
+                total_entries += entries.len();
+                if expected_region == 1 {
+                    assert_eq!(
+                        entries,
+                        vec![Entry::Lazy { offset: 0, len: region_len }],
+                        "second RAM region must collapse to stay within aggregate RAM budget"
+                    );
+                }
+                protocol::send(&stream_m, &FromVmm::Mapped { id }, &[]).unwrap();
+            }
+            other => panic!("expected Map for region {expected_region}, got {other:?}"),
+        }
+    }
+    assert!(
+        total_entries <= 5,
+        "aggregate handshake RAM entries {total_entries} exceeded budget 5"
+    );
+    assert!(matches!(protocol::recv::<ToVmm>(&stream_m).unwrap().0, ToVmm::Ready));
+    let _ = stream_m.shutdown(std::net::Shutdown::Both);
+    drop(stream_m);
+    drop(uffd_m);
+    assert_eq!(multi_serving.join().unwrap(), Ok(()));
+    // SAFETY: `base_a` and `base_b` were reserved above and the backend has exited.
+    unsafe {
+        libc::munmap(base_a.as_ptr().cast(), region_len as usize);
+        libc::munmap(base_b.as_ptr().cast(), region_len as usize);
+    }
+
+    // 4. Single-node image with internal holes (16 pages, holes at 1..4): writing to hole page 2
     // before touching populated page 0 must not be clobbered when node 0 is mapped.
     let (vmm3, serving3) = versions.restore("hole-write-preserved");
     let _maps3 = vmm3.serve_maps();
