@@ -43,15 +43,24 @@ use std::time::Instant;
 /// How long a map waits for Firecracker's answer before the VM is taken for gone.
 const ANSWER: Duration = Duration::from_secs(30);
 
-/// How long a VM's memory backend waits for its VM process, how long a persist may take, and how
-/// many mappings it lists: past the first, the backend lets its memory cell go; past the second,
-/// the VM process is killed, its snapshot failing, rather than held paused for ever; the third,
-/// its [`Budget`].
+/// Default high-water cap on clean private anonymous pages retained in a VM process's `F_DISK`
+/// DAX window before cold committed nodes are reclaimed back to `Entry::Lazy` (and re-faulted as
+/// shared arena mappings on later reads).
+const DEFAULT_DISK_PRIVATE_BYTES: u64 = 256 << 20;
+
+/// How long a VM's memory backend waits for its VM process, how long a persist may take, how many
+/// mappings it lists, and how many private disk window bytes it retains before reclaiming clean
+/// committed nodes: past the first, the backend lets its memory cell go; past the second, the VM
+/// process is killed, its snapshot failing, rather than held paused for ever; the third, its
+/// [`Budget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub connect: Duration,
     pub persist: Duration,
     pub mappings: Budget,
+    /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window before cold clean
+    /// nodes are reclaimed back to `Entry::Lazy` after a commit.
+    pub disk_private_bytes: u64,
 }
 
 impl Default for Limits {
@@ -60,6 +69,7 @@ impl Default for Limits {
             connect: Duration::from_secs(60),
             persist: Duration::from_secs(120),
             mappings: Budget::host(),
+            disk_private_bytes: DEFAULT_DISK_PRIVATE_BYTES,
         }
     }
 }
@@ -370,6 +380,18 @@ struct Disk {
     size: u64,
     /// Window byte offsets (page-aligned) of pages dirtied since the last commit.
     dirty: BTreeSet<u64>,
+    /// Private anonymous pages currently resident in the VMM's window, grouped by image node
+    /// (`node -> (page offsets, last commit_gen touched)`), so cold clean nodes can be reclaimed
+    /// back to `Entry::Lazy` once `private_pages > private_budget_pages`.
+    private_nodes: HashMap<u64, (std::collections::HashSet<u64>, u64)>,
+    /// Total count of private pages tracked across `private_nodes`.
+    private_pages: u64,
+    /// High-water page budget before clean private nodes are reclaimed after a commit.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
+    private_budget_pages: u64,
+    /// Monotonic commit generation for LRU ordering of `private_nodes`.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
+    commit_gen: u64,
     /// Sorted, disjoint byte ranges discarded via `discard_disk` since the last commit so lazy
     /// faults on unmaterialized nodes see zeros without flushing `blocks` (review 265 finding
     /// 1462).
@@ -382,6 +404,43 @@ struct Disk {
     stats: DiskStats,
 }
 
+impl Disk {
+    #[cfg(target_os = "linux")]
+    fn note_private_page(&mut self, node: u64, offset: u64) {
+        let generation = self.commit_gen.saturating_add(1);
+        let (pages, last_gen) = self.private_nodes.entry(node).or_default();
+        if pages.insert(offset) {
+            self.private_pages += 1;
+        }
+        *last_gen = generation;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_private_range(&mut self, node: u64, range: Range<u64>, ps: u64) {
+        let generation = self.commit_gen;
+        let (pages, last_gen) = self.private_nodes.entry(node).or_default();
+        for off in (range.start..range.end).step_by(ps as usize) {
+            if pages.insert(off) {
+                self.private_pages += 1;
+            }
+        }
+        *last_gen = (*last_gen).max(generation);
+    }
+
+    fn clear_private_range(&mut self, range: Range<u64>, nb: u64) {
+        for node in range.start / nb..range.end.div_ceil(nb) {
+            if let Some((pages, _)) = self.private_nodes.get_mut(&node) {
+                let before = pages.len();
+                pages.retain(|&off| !range.contains(&off));
+                self.private_pages -= (before - pages.len()) as u64;
+                if pages.is_empty() {
+                    self.private_nodes.remove(&node);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct DiskStats {
     commits: u64,
@@ -391,6 +450,9 @@ struct DiskStats {
     read_ns: u64,
     write_ns: u64,
     flush_ns: u64,
+    reclaimed_nodes: u64,
+    reclaimed_pages: u64,
+    reclaim_ns: u64,
 }
 
 impl DiskStats {
@@ -403,6 +465,9 @@ impl DiskStats {
         self.read_ns += other.read_ns;
         self.write_ns += other.write_ns;
         self.flush_ns += other.flush_ns;
+        self.reclaimed_nodes += other.reclaimed_nodes;
+        self.reclaimed_pages += other.reclaimed_pages;
+        self.reclaim_ns += other.reclaim_ns;
     }
 }
 
@@ -412,11 +477,15 @@ impl Drop for Disk {
         if s.commits > 0 {
             let f = self.blocks.flush_stats();
             log::info!(
-                "cladefsd: disk {} commits, {} pages ({} wp faults): wp {:.1}ms, read {:.1}ms, write {:.1}ms, flush {:.1}ms \
+                "cladefsd: disk {} commits, {} pages ({} wp faults, reclaimed {} nodes / {} pages in {:.1}ms): \
+                 wp {:.1}ms, read {:.1}ms, write {:.1}ms, flush {:.1}ms \
                  (flushes={}, sparse_chunks={}, plan_sparse={:.1}ms, plan_rest={:.1}ms, write_commit={:.1}ms, free={:.1}ms, apply={:.1}ms)",
                 s.commits,
                 s.pages,
                 s.wp_faults,
+                s.reclaimed_nodes,
+                s.reclaimed_pages,
+                s.reclaim_ns as f64 / 1e6,
                 s.wp_ns as f64 / 1e6,
                 s.read_ns as f64 / 1e6,
                 s.write_ns as f64 / 1e6,
@@ -648,6 +717,8 @@ struct Vm {
     persist_deadline: Duration,
     /// The mappings it lists at most.
     budget: Budget,
+    /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
+    disk_private_bytes: u64,
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
     runtime: tokio::runtime::Handle,
@@ -781,6 +852,7 @@ impl Vm {
             peer,
             persist_deadline: limits.persist,
             budget: limits.mappings,
+            disk_private_bytes: limits.disk_private_bytes,
             over_budget: false,
             runtime,
             #[cfg(target_os = "linux")]
@@ -1176,6 +1248,10 @@ impl Vm {
             blocks,
             size,
             dirty: BTreeSet::new(),
+            private_nodes: HashMap::new(),
+            private_pages: 0,
+            private_budget_pages: self.disk_private_bytes / ps,
+            commit_gen: 0,
             pending_discards: Vec::new(),
             failed: false,
             stats: DiskStats::default(),
@@ -1334,18 +1410,118 @@ impl Vm {
         let Some(disk) = self.regions[index].disk.as_mut() else {
             return Err("a disk gone as it committed".into());
         };
-        Ok(match committed {
+        let should_reclaim = match committed {
             Ok(stats) => {
+                disk.commit_gen = disk.commit_gen.saturating_add(1);
                 disk.pending_discards.clear();
                 disk.stats.add(&stats);
-                Ok(())
+                disk.private_pages > disk.private_budget_pages
             }
             Err(err) => {
                 log::error!("cladefsd: committing a disk, which fails from now on: {err}");
                 disk.failed = true;
-                Err(Errno::EIO)
+                return Ok(Err(Errno::EIO));
             }
-        })
+        };
+        if should_reclaim {
+            self.reclaim_disk_private(index)?;
+        }
+        Ok(Ok(()))
+    }
+
+    /// Reclaims the coldest clean private nodes of disk region `index` back to `Entry::Lazy`
+    /// atomically once `disk.private_pages > disk.private_budget_pages`, dropping Firecracker's
+    /// private anonymous RSS and unplacing stale extent references; later reads re-fault the
+    /// committed bytes as shared arena mappings via `map_node`.
+    #[cfg(target_os = "linux")]
+    fn reclaim_disk_private(&mut self, index: usize) -> Result<(), String> {
+        let t0 = Instant::now();
+        let Some(disk) = &self.regions[index].disk else {
+            return Ok(());
+        };
+        let nb = node_bytes(&disk.blocks);
+        let disk_size = disk.size;
+        let target = disk.private_budget_pages - disk.private_budget_pages / 4;
+        let mut candidates: Vec<(u64, u64, u64)> = disk
+            .private_nodes
+            .iter()
+            .filter_map(|(&node, (pages, last_gen))| {
+                if !self.regions[index].nodes.contains_key(&node) {
+                    return None;
+                }
+                let start = node * nb;
+                let end = ((node + 1) * nb).min(disk_size);
+                if start >= end || disk.dirty.range(start..end).next().is_some() {
+                    return None;
+                }
+                Some((*last_gen, node, pages.len() as u64))
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        // Coldest (least-recently-dirtied) nodes first; tie-break by node index.
+        candidates.sort_unstable_by_key(|&(last_gen, node, _)| (last_gen, node));
+        let mut remaining = disk.private_pages;
+        let mut chosen: Vec<(u64, u64, u64, u64)> = Vec::new();
+        for (_, node, page_count) in candidates {
+            if remaining <= target {
+                break;
+            }
+            let start = node * nb;
+            let end = ((node + 1) * nb).min(disk_size);
+            chosen.push((node, start, end, page_count));
+            remaining = remaining.saturating_sub(page_count);
+        }
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut ranges: Vec<Range<u64>> = Vec::new();
+        for &(_, start, end, _) in &chosen {
+            match entries.last_mut() {
+                Some(Entry::Lazy { offset, len }) if *offset + *len == start => {
+                    *len += end - start;
+                    ranges.last_mut().expect("ranges mirrors entries").end = end;
+                }
+                _ => {
+                    entries.push(Entry::Lazy { offset: start, len: end - start });
+                    ranges.push(start..end);
+                }
+            }
+        }
+        drop(self.lay_out(index, &entries));
+        self.send_map(index, entries, &[])?;
+        let base = self.regions[index].described.base_host_virt_addr;
+        let region = &mut self.regions[index];
+        let mut reclaimed_pages = 0u64;
+        for &(node, start, end, page_count) in &chosen {
+            drop(region.nodes.remove(&node));
+            cut(&mut region.pieces, start, end);
+            if let Some(disk) = &mut region.disk {
+                disk.private_nodes.remove(&node);
+                disk.private_pages = disk.private_pages.saturating_sub(page_count);
+            }
+            reclaimed_pages += page_count;
+        }
+        if let Some(disk) = &mut region.disk {
+            disk.stats.reclaimed_nodes += chosen.len() as u64;
+            disk.stats.reclaimed_pages += reclaimed_pages;
+            disk.stats.reclaim_ns += t0.elapsed().as_nanos() as u64;
+        }
+        // Any WP fault queued while `send_map` ran for a reclaimed range is stale: the atomic
+        // `mremap` already woke the faulting vCPU to retry on the new `Entry::Lazy` VMA.
+        self.pending_faults.retain(|fault| {
+            if !fault.wp {
+                return true;
+            }
+            let Some(off) = fault.address.checked_sub(base) else {
+                return true;
+            };
+            !ranges.iter().any(|r| r.contains(&off))
+        });
+        Ok(())
     }
 
     /// Discards `len` bytes at `at` of extent device `device`'s disk (board 14870), whole pages:
@@ -1399,6 +1575,7 @@ impl Vm {
         cut(&mut region.pieces, at, end);
         if let Some(disk) = &mut region.disk {
             disk.dirty.retain(|&page| !(at..end).contains(&page));
+            disk.clear_private_range(at..end, node_bytes);
             add_range(&mut disk.pending_discards, at..end);
         }
         Ok(Ok(()))
@@ -1515,8 +1692,17 @@ impl Vm {
             .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
         if fault.wp {
-            if let Some(disk) = &mut self.regions[index].disk {
+            let region = &mut self.regions[index];
+            if let Some(disk) = &mut region.disk {
+                let node = offset / node_bytes(&disk.blocks);
+                if !region.nodes.contains_key(&node) {
+                    // Stale WP fault queued before an atomic reclaim replaced this node with
+                    // `Entry::Lazy`; `mremap` already woke the faulting vCPU to retry on the new
+                    // `Entry::Lazy` VMA (`UFFD_MISSING`).
+                    return Ok(());
+                }
                 disk.dirty.insert(offset);
+                disk.note_private_page(node, offset);
                 disk.stats.wp_faults += 1;
             }
             return self
@@ -1666,6 +1852,9 @@ impl Vm {
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from, from + len as u64);
         drop(region.nodes.insert(node, Placed::default()));
+        if let Some(disk) = &mut region.disk {
+            disk.note_private_range(node, from..from + len as u64, ps);
+        }
         Ok(())
     }
 
@@ -3022,7 +3211,16 @@ fn commit_runs(
     let t = Instant::now();
     blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
     let flush_ns = t.elapsed().as_nanos() as u64;
-    Ok(DiskStats { commits: 1, pages, wp_faults: 0, wp_ns, read_ns, write_ns, flush_ns })
+    Ok(DiskStats {
+        commits: 1,
+        pages,
+        wp_faults: 0,
+        wp_ns,
+        read_ns,
+        write_ns,
+        flush_ns,
+        ..DiskStats::default()
+    })
 }
 
 /// The record of what a VM's windows map, which a persist kept in its memory cell's image,
@@ -3163,6 +3361,7 @@ mod commit_worker_tests {
                 read_ns: 0,
                 write_ns: 0,
                 flush_ns: 0,
+                ..DiskStats::default()
             })
         })
         .unwrap();

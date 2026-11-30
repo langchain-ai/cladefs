@@ -109,6 +109,7 @@ fn userfaultfd_with(wp: bool) -> File {
     const fn ioc(dir: u64, nr: u64, size: usize) -> u64 {
         (dir << 30) | ((size as u64) << 16) | (0xaa << 8) | nr
     }
+    const UFFD_FEATURE_EVENT_REMAP: u64 = 1 << 2;
     const UFFD_FEATURE_WP_HUGETLBFS_SHMEM: u64 = 1 << 12;
     const UFFD_FEATURE_WP_UNPOPULATED: u64 = 1 << 13;
     #[repr(C)]
@@ -126,8 +127,11 @@ fn userfaultfd_with(wp: bool) -> File {
     assert!(fd >= 0, "a userfaultfd: {}", std::io::Error::last_os_error());
     // SAFETY: The descriptor the kernel just made.
     let uffd = unsafe { File::from_raw_fd(fd) };
-    let features =
-        if wp { UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED } else { 0 };
+    let features = if wp {
+        UFFD_FEATURE_EVENT_REMAP | UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED
+    } else {
+        0
+    };
     let mut api = Api { api: 0xaa, features, ioctls: 0 };
     // SAFETY: UFFDIO_API, with the structure it takes.
     let done = unsafe { libc::ioctl(fd, ioc(3, 0x3f, size_of::<Api>()) as _, &mut api) };
@@ -291,6 +295,73 @@ impl FakeVmm {
             assert!(offset + len <= size);
             let addr = base.as_ptr() as u64 + offset;
             let anonymous = if fd < 0 { libc::MAP_ANONYMOUS } else { 0 };
+            if tracked != 0
+                && open
+                && let Some(mode) = mode
+            {
+                // Match Firecracker's `apply_atomic_uffd`: stage, register, arm WP (for Zeros),
+                // and swap over `addr` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` with no
+                // `PROT_NONE` window.
+                // SAFETY: Maps a private staging range unreachable by any other thread.
+                let tmp = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len as usize,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_PRIVATE | libc::MAP_NORESERVE | anonymous,
+                        fd,
+                        file_offset as libc::off_t,
+                    )
+                };
+                assert_ne!(tmp, libc::MAP_FAILED, "staging {entry:?}");
+                #[repr(C)]
+                struct Register {
+                    start: u64,
+                    len: u64,
+                    mode: u64,
+                    ioctls: u64,
+                }
+                let mut register = Register { start: tmp as u64, len, mode, ioctls: 0 };
+                let request = (3u64 << 30) | ((size_of::<Register>() as u64) << 16) | (0xaa << 8);
+                // SAFETY: UFFDIO_REGISTER on the staging range just mapped.
+                let done =
+                    unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut register) };
+                assert_eq!(done, 0, "registering {entry:?}: {}", std::io::Error::last_os_error());
+                if matches!(entry, Entry::Zeros { .. }) {
+                    #[repr(C)]
+                    struct WriteProtect {
+                        start: u64,
+                        len: u64,
+                        mode: u64,
+                    }
+                    let mut wp_arg = WriteProtect { start: tmp as u64, len, mode: 1 };
+                    let request = (3u64 << 30)
+                        | ((size_of::<WriteProtect>() as u64) << 16)
+                        | (0xaa << 8)
+                        | 0x06;
+                    // SAFETY: UFFDIO_WRITEPROTECT on the unreachable staging range.
+                    let done =
+                        unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut wp_arg) };
+                    assert_eq!(done, 0, "wp {entry:?}: {}", std::io::Error::last_os_error());
+                }
+                // SAFETY: Atomically replaces `[addr, addr + len)` inside the test's reservation.
+                let moved = unsafe {
+                    libc::mremap(
+                        tmp,
+                        len as usize,
+                        len as usize,
+                        libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                        addr as *mut libc::c_void,
+                    )
+                };
+                assert_ne!(
+                    moved,
+                    libc::MAP_FAILED,
+                    "mremap {entry:?}: {}",
+                    std::io::Error::last_os_error()
+                );
+                continue;
+            }
             // SAFETY: Replaces the test's own reservation.
             let mapped = unsafe {
                 libc::mmap(
@@ -3303,4 +3374,223 @@ fn disk_resize_must_not_commit_uncommitted_discard() {
          0xBC nor dirty 0xCD)",
         got1[0]
     );
+}
+
+/// Clean private anonymous pages written to an `F_DISK` window are reclaimed back to `Entry::Lazy`
+/// once `disk_private_bytes` is exceeded after `commit_disk`: their anonymous PTEs are unmapped
+/// immediately, later reads re-fault the committed bytes as shared file-backed arena pages, and
+/// subsequent writes still trap UFFD-WP and commit cleanly.
+#[test]
+fn disk_reclaims_clean_private_pages_after_commit_and_reads_back_shared() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let disk_size: u64 = 3 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_path = versions.dir.path().join("f-disk-reclaim");
+    let created =
+        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, disk_size * 4));
+    drop(created.unwrap());
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    // `disk_private_bytes = 0` reclaims every clean private node right after each commit.
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 0,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "disk-reclaim-vm", limits, versions.size);
+    let windows = [("disk", disk_size)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
+
+    let nb = {
+        let dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.node_bytes().next_multiple_of(ps)
+    };
+    let offsets = [0u64, nb, 2 * nb];
+    let base = vmm.window_addr(0, 0) as *mut u8;
+
+    // Write distinct non-zero patterns into 3 different nodes -> private anonymous pages.
+    for (i, &off) in offsets.iter().enumerate() {
+        let byte = 0x20u8 + i as u8;
+        // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+        unsafe {
+            std::ptr::write_bytes(base.add(off as usize), byte, ps as usize);
+        }
+        let addr = vmm.window_addr(0, off);
+        assert!(installed(addr), "written page at {off:#x} must be resident");
+        assert!(!maps_file_page(addr), "written page at {off:#x} must be private anonymous");
+    }
+
+    // Commit -> all 3 clean private nodes are reclaimed back to `Entry::Lazy` (not resident).
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+    for &off in &offsets {
+        let addr = vmm.window_addr(0, off);
+        assert!(
+            !installed(addr),
+            "clean private page at {off:#x} should be reclaimed (unmapped) after commit"
+        );
+    }
+
+    // Subsequent reads re-fault through `map_node` as shared file-backed arena pages with exact
+    // committed bytes.
+    for (i, &off) in offsets.iter().enumerate() {
+        let byte = 0x20u8 + i as u8;
+        assert_eq!(vmm.read_window(0, off, off + ps), vec![byte; ps as usize]);
+        let addr = vmm.window_addr(0, off);
+        assert!(
+            maps_file_page(addr),
+            "re-faulted page at {off:#x} should be shared file-backed arena memory"
+        );
+    }
+
+    // Subsequent write to a shared re-faulted page must still trap UFFD-WP and commit cleanly.
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(offsets[1] as usize), 0xEE, ps as usize);
+    }
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+    assert!(!installed(vmm.window_addr(0, offsets[1])), "second commit must reclaim again");
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    for (off, expected) in [(offsets[0], 0x20u8), (offsets[1], 0xEEu8), (offsets[2], 0x22u8)] {
+        let mut buf = vec![0u8; ps as usize];
+        assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
+        assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
+    }
+}
+
+/// Concurrent reader and writer threads hammering an `F_DISK` window while `commit_disk`
+/// aggressively reclaims clean private nodes via atomic `mremap` must never fault with SIGSEGV or
+/// lose any committed write.
+#[test]
+fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
+    use std::os::fd::AsFd;
+    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let disk_size: u64 = 3 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_path = versions.dir.path().join("f-disk-reclaim-race");
+    let created =
+        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, disk_size * 4));
+    drop(created.unwrap());
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 0,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "disk-reclaim-race", limits, versions.size);
+    let windows = [("disk", disk_size)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
+
+    let nb = {
+        let dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.node_bytes().next_multiple_of(ps)
+    };
+    // Seed node 1 with a known constant byte and commit it so the concurrent reader can verify
+    // it never observes zeros or corruption while node 1 is repeatedly reclaimed and re-faulted.
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(nb as usize), 0x5A, ps as usize);
+    }
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let last_written = std::sync::Arc::new(AtomicU8::new(1));
+
+    let reader = {
+        let stop = stop.clone();
+        let vmm = vmm.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::Acquire) {
+                // Read node 1 (constantly reclaimed/re-faulted) and verify every byte stays 0x5A.
+                let got = vmm.read_window(0, nb, nb + ps);
+                assert_eq!(got, vec![0x5Au8; ps as usize], "reader saw corrupted bytes");
+            }
+        })
+    };
+
+    let writer = {
+        let stop = stop.clone();
+        let last_written = last_written.clone();
+        let vmm = vmm.clone();
+        std::thread::spawn(move || {
+            let mut val: u8 = 1;
+            let ptr0 = vmm.window_addr(0, 0) as *mut u8;
+            let ptr2 = vmm.window_addr(0, 2 * nb) as *mut u8;
+            while !stop.load(Ordering::Acquire) {
+                val = val.wrapping_add(1).max(1);
+                // SAFETY: `FakeVmm` keeps the window mapped until `vmm` is dropped.
+                unsafe {
+                    std::ptr::write_bytes(ptr0, val, ps as usize);
+                    std::ptr::write_bytes(ptr2, val, ps as usize);
+                }
+                last_written.store(val, Ordering::Release);
+            }
+        })
+    };
+
+    for _ in 0..25 {
+        assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    stop.store(true, Ordering::Release);
+    reader.join().unwrap();
+    writer.join().unwrap();
+
+    // Final commit after writer stops must capture the final written value cleanly.
+    let final_val = last_written.load(Ordering::Acquire);
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    for (off, expected) in [(0u64, final_val), (nb, 0x5Au8), (2 * nb, final_val)] {
+        let mut buf = vec![0u8; ps as usize];
+        assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
+        assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
+    }
 }
