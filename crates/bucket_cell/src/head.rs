@@ -211,6 +211,7 @@ pub fn check_takeable(
 /// made, or removed, too; for a deleted cell's ([`Error::Deleted`]), a shredded one's, a fork's not
 /// made ([`Error::NoCell`]), one a later placement took, whose token is higher ([`Error::Stale`]),
 /// and one whose keys changed from those [`Taking::keys`] were made for ([`Error::Raced`]).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn take(
     bucket: &impl Bucket,
     cell: CellId,
@@ -222,7 +223,12 @@ pub async fn take(
     loop {
         let Some(head) = found.head()? else { return Err(Error::NoCell) };
         let kind = check_takeable(cell, &head, token, taking.kind, taking.for_promotion)?;
-        let mut next = Head { epoch: head.epoch + 1, holder, token, kind, ..head.clone() };
+        let epoch = head
+            .epoch
+            .checked_add(1)
+            .filter(|&next_epoch| next_epoch < Head::FINAL)
+            .ok_or_else(|| Error::Corrupt(format!("{cell}: head epoch exhausted")))?;
+        let mut next = Head { epoch, holder, token, kind, ..head.clone() };
         // cladefs: naming what it named, its versions among them (rule `versions_carried`,
         // TASK-476); without the rule, as a test shows it needed, none.
         if !rules().versions_carried {
@@ -304,6 +310,7 @@ impl From<bucket::Refused> for Unwritten {
 /// Writes `next`, the head after the one `found` holds, conditional on it being still what
 /// `found` saw (rule `head_swap`; without it, as a test shows it needed, whatever is there). A
 /// write that landed though its answer was lost, its bytes read back, is its own.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn write(
     bucket: &impl Bucket,
     cell: CellId,
@@ -311,7 +318,13 @@ async fn write(
     next: Head,
 ) -> Result<Held, Unwritten> {
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
-    let swaps = found.head.as_ref().ok().and_then(Option::as_ref).map_or(0, |head| head.swaps + 1);
+    let swaps = match found.head.as_ref().ok().and_then(Option::as_ref) {
+        None => 0,
+        Some(head) => head
+            .swaps
+            .checked_add(1)
+            .ok_or_else(|| Unwritten::FormatGated(Error::Corrupt(format!("{cell}: head swaps exhausted"))))?,
+    };
     let mut next = Head { swaps, ..next };
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;
     let (format, bytes) = next.encode_for_storage(storage).map_err(Unwritten::FormatGated)?;
@@ -547,7 +560,6 @@ mod tests {
     /// permanently deleted (`head.deleted() == true`) in both debug and release builds so every
     /// subsequent open returns `Error::Deleted` and `cladefs-gc` destroys all of its data.
     #[test]
-    #[ignore = "board 15302: head::take at epoch == Head::FINAL - 1 silently marks live cell deleted and head::write panics on swaps == u64::MAX"]
     fn take_must_not_transition_live_cell_at_final_minus_one_to_deleted() {
         let bucket = SimBucket::new();
         let crafted =
@@ -574,7 +586,6 @@ mod tests {
     /// (permanently blocking even crypto-shredding of the cell) or wraps `swaps` to `0` in release
     /// builds.
     #[test]
-    #[ignore = "board 15302: head::take at epoch == Head::FINAL - 1 silently marks live cell deleted and head::write panics on swaps == u64::MAX"]
     fn write_must_not_panic_when_untrusted_head_swaps_is_u64_max() {
         let bucket = SimBucket::new();
         let crafted = Head { epoch: 1, swaps: u64::MAX, ..Head::of(crate::record::Made::Root, 7) };

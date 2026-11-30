@@ -69,6 +69,15 @@ pub(crate) const DYING_KEPT: usize = 64;
 /// discarded 4 TiB.
 pub(crate) const MAX_LISTED: u64 = (16 << 20) / 16;
 
+/// The most blocks a single extent may hold in decoded refs and sparse lists: 1 Mi blocks (64 MiB
+/// even at minimum 64-byte blocks; owners list at most 8 MiB, well within transfer limits),
+/// stopping untrusted roots/nodes from requesting multi-GiB owner allocations (board 15079).
+pub(crate) const MAX_EXTENT_BLOCKS: u32 = 1 << 20;
+
+/// Maximum byte length of an extent's owners list accepted when reading untrusted metadata
+/// (16 MiB, matching [`MAX_LISTED`]; board 15079).
+pub(crate) const MAX_OWNERS_BYTES: usize = 16 << 20;
+
 /// The bytes of the largest root: [`DYING_KEPT`] dying extents and [`SPARSE_KEPT`] to compact.
 pub(crate) const MAX_ROOT_BYTES: usize = ROOT_MAGIC.len()
     + 4
@@ -112,6 +121,21 @@ impl Owner {
 /// The blocks after an extent's `blocks` that list their owners, in blocks of `block_size`.
 pub(crate) fn owner_blocks(blocks: u32, block_size: usize) -> u32 {
     (OWNERS_HEADER + blocks as usize * OWNER_BYTES).div_ceil(block_size) as u32
+}
+
+/// Checked byte length of the owners list for `blocks` blocks, bounded by [`MAX_EXTENT_BLOCKS`]
+/// and [`MAX_OWNERS_BYTES`] (board 15079).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn owner_bytes(blocks: u32, block_size: usize) -> Option<usize> {
+    if blocks == 0 || blocks > MAX_EXTENT_BLOCKS || block_size == 0 {
+        return None;
+    }
+    let payload = usize::try_from(blocks)
+        .ok()?
+        .checked_mul(OWNER_BYTES)?
+        .checked_add(OWNERS_HEADER)?;
+    let bytes = payload.div_ceil(block_size).checked_mul(block_size)?;
+    (bytes <= MAX_OWNERS_BYTES).then_some(bytes)
 }
 
 /// `owners`' list, padded to whole blocks of `block_size`.
@@ -175,21 +199,24 @@ pub(crate) fn encode_node(block: &mut [u8], level: u32, index: u64, refs: &[Opti
 }
 
 /// The first `count` refs of node `index` of `level`, read as `block`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn decode_node(
     block: &[u8],
     level: u32,
     index: u64,
     count: usize,
 ) -> Result<Vec<Option<Ref>>, Error> {
+    ensure!(block.len() >= TRAILER_BYTES, "node block of {} bytes too short", block.len());
     ensure!(count <= fanout(block.len()), "{count} refs in a node");
-    let trailer = &block[block.len() - TRAILER_BYTES..];
-    let magic = u32::from_le_bytes(trailer[0..4].try_into().unwrap());
-    let found = Owner(u64::from_le_bytes(trailer[8..16].try_into().unwrap()));
+    let trailer_at = block.len().checked_sub(TRAILER_BYTES).context("node trailer underflow")?;
+    let trailer = block.get(trailer_at..).context("node trailer missing")?;
+    let magic = u32::from_le_bytes(trailer.get(0..4).context("node magic")?.try_into()?);
+    let version = u32::from_le_bytes(trailer.get(4..8).context("node version")?.try_into()?);
+    let found = Owner(u64::from_le_bytes(trailer.get(8..16).context("node owner")?.try_into()?));
     ensure!(
         magic == NODE_MAGIC,
         "node {index} of level {level} reads as no node (magic {magic:#x})"
     );
-    let version = u32::from_le_bytes(trailer[4..8].try_into().unwrap());
     FORMAT.check(version).with_context(|| format!("node {index} of level {level}"))?;
     ensure!(
         found == Owner::new(level, index),
@@ -210,14 +237,25 @@ fn encode_ref(slot: &mut [u8; REF_BYTES], at: Option<Ref>) {
 }
 
 /// The ref `slot`, a ref's bytes, holds: none if its extent holds no blocks.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn decode_ref(slot: &[u8; REF_BYTES]) -> Result<Option<Ref>, Error> {
-    let u64_at = |at: usize| u64::from_le_bytes(slot[at..at + 8].try_into().unwrap());
-    let u32_at = |at: usize| u32::from_le_bytes(slot[at..at + 4].try_into().unwrap());
-    let (block, blocks) = (u32_at(16), u32_at(20));
+    let u64_at = |at: usize| -> Result<u64, Error> {
+        let end = at.checked_add(8).context("ref u64 offset")?;
+        Ok(u64::from_le_bytes(slot.get(at..end).context("ref u64")?.try_into()?))
+    };
+    let u32_at = |at: usize| -> Result<u32, Error> {
+        let end = at.checked_add(4).context("ref u32 offset")?;
+        Ok(u32::from_le_bytes(slot.get(at..end).context("ref u32")?.try_into()?))
+    };
+    let (block, blocks) = (u32_at(16)?, u32_at(20)?);
     if blocks == 0 {
         return Ok(None);
     }
-    let extent = ExtentId::new(u64_at(0), u64_at(8));
+    let extent = ExtentId::new(u64_at(0)?, u64_at(8)?);
+    ensure!(
+        blocks <= MAX_EXTENT_BLOCKS,
+        "{extent:?} claims {blocks} blocks, past {MAX_EXTENT_BLOCKS}"
+    );
     ensure!(block < blocks, "{extent:?} names block {block} of {blocks}");
     Ok(Some(Ref { extent, block, blocks }))
 }
@@ -318,6 +356,9 @@ impl Root {
         );
         FORMAT.check(reader.u32()?)?;
         let minted = reader.u64()?;
+        // Refuse an exhausted sequence counter at decode so flush/stage cannot panic or wrap to
+        // extent sequence 0 (board 15311).
+        ensure!(minted < u64::MAX, "a root with exhausted minted sequence {minted}");
         let count = reader.u64()?;
         ensure!(count <= DYING_KEPT as u64, "a root naming {count} dying extents");
         let dying = (0..count).map(|_| reader.extent()).collect::<Result<_, Error>>()?;
@@ -332,7 +373,15 @@ impl Root {
         let count = reader.u64()?;
         ensure!(count <= SPARSE_KEPT as u64, "a root naming {count} extents to compact");
         let sparse = (0..count)
-            .map(|_| Ok((reader.extent()?, reader.u32()?)))
+            .map(|_| {
+                let extent = reader.extent()?;
+                let blocks = reader.u32()?;
+                ensure!(
+                    blocks > 0 && blocks <= MAX_EXTENT_BLOCKS,
+                    "a root naming sparse {extent:?} with invalid {blocks} blocks"
+                );
+                Ok((extent, blocks))
+            })
             .collect::<Result<_, Error>>()?;
         ensure!(reader.0.is_empty(), "{} bytes past the root", reader.0.len());
         let tree = TreeRoot { size, height, top, sparse };

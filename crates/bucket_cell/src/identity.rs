@@ -139,6 +139,7 @@ pub fn number_for(registry: Option<&Registry>, url: &str) -> Result<u16, Error> 
 
 /// Decodes an identity or a registry, checking its version against [`layout::FORMAT`] and refusing
 /// trailing bytes (doc-28, board 10038).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
     let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
@@ -148,14 +149,30 @@ fn decode<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, Error> {
     }
 }
 
-/// The identity an identity object's `bytes` hold, refused if of an unsupported format.
+/// The identity an identity object's `bytes` hold, refused if of an unsupported format or naming a
+/// reserved bucket number (`NAMED` / `NONE`; Wave 8 watch-list).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn parse(bytes: &[u8]) -> Result<Identity, Error> {
-    decode(bytes)
+    let identity: Identity = decode(bytes)?;
+    if !given(identity.number) {
+        return Err(Error::Corrupt(format!(
+            "{}: invalid bucket number {}",
+            layout::IDENTITY,
+            identity.number
+        )));
+    }
+    Ok(identity)
 }
 
-/// The registry a buckets object's `bytes` hold, refused if of an unsupported format.
+/// The registry a buckets object's `bytes` hold, refused if of an unsupported format or with an
+/// exhausted version counter (board 15310).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn parse_registry(bytes: &[u8]) -> Result<Registry, Error> {
-    decode(bytes)
+    let registry: Registry = decode(bytes)?;
+    if registry.version == u64::MAX {
+        return Err(Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS)));
+    }
+    Ok(registry)
 }
 
 /// Whether `number` may be a bucket's: neither [`NAMED`] nor [`NONE`].
@@ -166,7 +183,7 @@ pub fn given(number: u16) -> bool {
 /// The bucket's identity, if it was formatted or added.
 pub async fn get(bucket: &impl Bucket) -> Result<Option<Identity>, Error> {
     let found = bucket::get(bucket, layout::IDENTITY).await?;
-    found.map(|object| decode(&object.bytes)).transpose()
+    found.map(|object| parse(&object.bytes)).transpose()
 }
 
 /// The registry in `bucket`'s root: the root bucket's own, or a copy, if it has one.
@@ -179,13 +196,13 @@ pub async fn registry(bucket: &impl Bucket) -> Result<Option<Registry>, Error> {
 /// ([`crate::object_bucket::Registered`]), whose request goes on without them, or tries again.
 pub async fn get_once(bucket: &impl Bucket) -> Result<Option<Identity>, Error> {
     let found = once(bucket, layout::IDENTITY).await?;
-    found.map(|object| decode(&object.bytes)).transpose()
+    found.map(|object| parse(&object.bytes)).transpose()
 }
 
 /// cladefs: [`registry`], asking once, as [`get_once`] asks (board 5528).
 pub async fn registry_once(bucket: &impl Bucket) -> Result<Option<Registry>, Error> {
     let found = once(bucket, layout::BUCKETS).await?;
-    found.map(|object| decode(&object.bytes)).transpose()
+    found.map(|object| parse_registry(&object.bytes)).transpose()
 }
 
 /// cladefs: whether `err` is a read of a bucket's identity or its registry of buckets failing,
@@ -214,7 +231,7 @@ async fn registry_versioned(
     bucket: &impl Bucket,
 ) -> Result<Option<(Registry, bucket::Version)>, Error> {
     match bucket::get(bucket, layout::BUCKETS).await? {
-        Some(object) => Ok(Some((decode(&object.bytes)?, object.meta.version))),
+        Some(object) => Ok(Some((parse_registry(&object.bytes)?, object.meta.version))),
         None => Ok(None),
     }
 }
@@ -236,7 +253,7 @@ pub async fn format(bucket: &impl Bucket, details: &Details) -> Result<Identity,
             match bucket::create(bucket, layout::IDENTITY, layout::encode(&made)).await? {
                 Created::Created(_) => made,
                 // Another formatting's, or addition's, first.
-                Created::Exists(object) => decode(&object.bytes)?,
+                Created::Exists(object) => parse(&object.bytes)?,
             }
         }
     };
@@ -320,7 +337,9 @@ pub async fn add(
         let entry = Entry { number, id: root.random_u64(), details: details.clone() };
         let mut changed = registry.clone();
         changed.format = layout::format_for_storage(root_gates.storage);
-        changed.version += 1;
+        changed.version = changed.version.checked_add(1).ok_or_else(|| {
+            Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
+        })?;
         for root_entry in changed.buckets.iter_mut().filter(|entry| entry.number == ROOT) {
             root_entry.details = std::mem::take(&mut root_entry.details).or(root_details);
         }
@@ -341,7 +360,7 @@ pub async fn add(
     };
     match bucket::create(new, layout::IDENTITY, layout::encode(&identity)).await? {
         Created::Created(_) => Ok((identity, registry)),
-        Created::Exists(object) => match decode::<Identity>(&object.bytes)? {
+        Created::Exists(object) => match parse(&object.bytes)? {
             found if (found.number, found.id) == (identity.number, identity.id) => {
                 Ok((found, registry))
             }
@@ -390,7 +409,9 @@ pub async fn record_master_key(
         }
         let mut changed = registry.clone();
         changed.format = write_format;
-        changed.version += 1;
+        changed.version = changed.version.checked_add(1).ok_or_else(|| {
+            Error::Corrupt(format!("{}: registry version exhausted", layout::BUCKETS))
+        })?;
         for entry in changed.buckets.iter_mut().filter(|entry| entry.number == number) {
             entry.details.master_key_id = Some(master_key_id.to_owned());
         }
@@ -709,7 +730,6 @@ mod tests {
     /// builds and wrapping to `version = 0` in release builds, after which `spread` (`copy.version
     /// >= registry.version`) permanently refuses to replicate the updated registry to any bucket.
     #[test]
-    #[ignore = "board 15310: identity::add overflows registry version == u64::MAX, panicking in debug or permanently splitting bucket registry in release"]
     fn registry_version_u64_max_must_not_panic_or_split_cluster() {
         futures::executor::block_on(async {
             let (root, replica, new_bucket) = (memory(), memory(), memory());
@@ -732,5 +752,17 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn parse_rejects_reserved_bucket_numbers() {
+        for reserved in [NAMED, NONE] {
+            let crafted = Identity { format: layout::FORMAT.current, number: reserved, id: 7 };
+            let res = parse(&layout::encode(&crafted));
+            assert!(
+                matches!(res, Err(Error::Corrupt(_))),
+                "identity::parse must reject reserved bucket number {reserved}, got {res:?}"
+            );
+        }
     }
 }

@@ -1188,7 +1188,12 @@ async fn attempt<B: Bucket>(
             }
         },
     };
-    let from = state.through.map_or(0, |segment| segment + 1);
+    let from = match state.through {
+        None => 0,
+        Some(segment) => segment.checked_add(1).ok_or_else(|| {
+            Attempt::Failed(Error::Corrupt(format!("{cell}: checkpoint through segment overflow")))
+        })?,
+    };
     let mut recovered = Recovered { state, head, touched, layer };
     follow((bucket, checkpoints.keys), &mut recovered, from).await?;
     Ok(recovered)
@@ -1406,7 +1411,12 @@ async fn walk<B: Bucket>(
             }
         }
     };
-    let from = state.through.map_or(0, |segment| segment + 1);
+    let from = match state.through {
+        None => 0,
+        Some(segment) => segment.checked_add(1).ok_or_else(|| {
+            Attempt::Failed(Error::Corrupt(format!("{cell}: checkpoint through segment overflow")))
+        })?,
+    };
     let mut footers =
         futures::stream::iter(head.segments(from).take_while(|&(segment, _)| segment <= at))
             .map(|(segment, epoch)| async move {
@@ -1742,7 +1752,9 @@ async fn attempt_keys<B: Bucket>(
             let Some(through) = cp_state.through else {
                 return Err(Attempt::Failed(Error::Corrupt(key)));
             };
-            from = through + 1;
+            from = through.checked_add(1).ok_or_else(|| {
+                Attempt::Failed(Error::Corrupt(format!("{key}: checkpoint through segment overflow")))
+            })?;
             replay_state = State {
                 begun: cp_state.begun,
                 through: Some(through),
@@ -1923,14 +1935,27 @@ async fn walk_keys<B: Bucket>(
                 if ats_iter.peek().is_none() {
                     return Ok(());
                 }
-                from = first + 1;
+                from = first.checked_add(1).ok_or_else(|| {
+                    Attempt::Failed(Error::Corrupt(format!(
+                        "{}: checkpoint through segment overflow",
+                        meta.key
+                    )))
+                })?;
                 replay_state = State {
                     begun: cp_state.begun,
                     through: Some(first),
                     ..State::of(cell, KeyReplay::new(false))
                 };
             } else {
-                from = cp_state.through.map_or(0, |s| s + 1);
+                from = match cp_state.through {
+                    None => 0,
+                    Some(s) => s.checked_add(1).ok_or_else(|| {
+                        Attempt::Failed(Error::Corrupt(format!(
+                            "{}: checkpoint through segment overflow",
+                            meta.key
+                        )))
+                    })?,
+                };
                 replay_state = State {
                     begun: cp_state.begun,
                     through: cp_state.through,
@@ -2833,7 +2858,6 @@ mod tests {
     /// (permanently DoS'ing GC sweeps) or wraps `from` to `0` in release builds (replaying
     /// segments from 0 on top of the checkpoint).
     #[test]
-    #[ignore = "board 15303: recovery::attempt_keys panics or wraps from to 0 on untrusted checkpoint with through == Some(u64::MAX)"]
     fn recover_keys_must_not_overflow_on_checkpoint_through_u64_max() {
         futures::executor::block_on(async {
             let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");

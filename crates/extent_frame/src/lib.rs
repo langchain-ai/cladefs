@@ -131,6 +131,19 @@ mod at {
 /// and [`MAGIC`].
 pub const TRAILER: u64 = (at::MAGIC + MAGIC.len()) as u64;
 
+/// The largest footer [`Frame::of_trailer`] accepts before CRC/MAC verification: large enough
+/// for any segment footer or multi-GiB checkpoint table index while preventing pre-MAC OOMs across
+/// local-disk and bucket-object readers (boards 14728, 15312).
+pub const MAX_FOOTER_LEN: u64 = 64 << 20;
+
+/// The most [`PART`]-sized parts [`Frame::of_trailer`] accepts before CRC/MAC verification
+/// (256 GiB of object data; part table at most ~8.25 MiB).
+pub const MAX_PARTS: u64 = 256 << 10;
+
+/// The largest tail (footer + part table + trailer) [`Frame::of_trailer`] accepts before CRC/MAC
+/// verification.
+pub const MAX_TAIL_LEN: u64 = MAX_FOOTER_LEN + MAX_PARTS * ENTRY + TRAILER;
+
 /// cladefs: the trailer of a frame's `bytes`, if they end as a frame does ([`MAGIC`]): what tells
 /// this framing of an object from every other, its salt drawn at random for it, the MACs of its
 /// footer and table and the lengths and CRCs beside them, as a bucket's create tells its own write
@@ -1409,9 +1422,18 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// The frame an object's last bytes, its [`TRAILER`] at their end, give.
+    /// The frame an object's last bytes, its [`TRAILER`] at their end, give, bounded by
+    /// [`MAX_FOOTER_LEN`], [`MAX_PARTS`], and [`MAX_TAIL_LEN`].
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn of_trailer(bytes: &[u8]) -> Result<Self, Corrupt> {
+        Self::of_trailer_bounded(bytes, MAX_TAIL_LEN)
+    }
+
+    /// The frame an object's last bytes give, refusing trailers whose footer exceeds
+    /// [`MAX_FOOTER_LEN`], whose part count exceeds [`MAX_PARTS`], or whose tail (footer + table +
+    /// trailer) exceeds `max_tail` (boards 14728, 15312).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn of_trailer_bounded(bytes: &[u8], max_tail: u64) -> Result<Self, Corrupt> {
         // Its version first: a frame of another version, its trailer perhaps of another length,
         // is named.
         if let Some(refused) = refused(bytes) {
@@ -1440,11 +1462,26 @@ impl Frame {
             mac: mac(at::MAC)?,
             table_crc: u32_at_checked(trailer, at::TABLE_CRC, "trailer")?,
         };
-        // Lengths so large that the object's would overflow are corrupt.
-        (frame.data_len.checked_add(PART))
-            .and_then(|_| frame.stored_len.checked_add(frame.footer_len))
-            .and_then(|end| end.checked_add(frame.parts().checked_mul(ENTRY)?))
+        // Reject unbounded footer/table/tail lengths before any caller allocates or issues a
+        // ranged read (boards 14728, 15312), and refuse lengths whose sum would overflow u64.
+        let parts = frame.parts();
+        if frame.footer_len > MAX_FOOTER_LEN || parts > MAX_PARTS {
+            return Err(corrupt("trailer, past its bounds"));
+        }
+        let table_len =
+            parts.checked_mul(ENTRY).ok_or_else(|| corrupt("trailer, by its lengths"))?;
+        let tail_len = frame
+            .footer_len
+            .checked_add(table_len)
             .and_then(|end| end.checked_add(TRAILER))
+            .ok_or_else(|| corrupt("trailer, by its lengths"))?;
+        if tail_len > max_tail {
+            return Err(corrupt("trailer, past its bounds"));
+        }
+        frame
+            .data_len
+            .checked_add(PART)
+            .and_then(|_| frame.stored_len.checked_add(tail_len))
             .ok_or_else(|| corrupt("trailer, by its lengths"))?;
         Ok(frame)
     }
@@ -2929,13 +2966,17 @@ mod tests {
         let (stored, tags, at) = frame.stored_in(&valid_crc).expect("empty table at u64::MAX");
         assert!(stored.is_empty() && tags.is_empty() && at == 10);
 
-        // Overflowing length combinations must be refused by `of_trailer`.
+        // Overflowing length combinations and values past MAX_FOOTER_LEN / MAX_PARTS must be
+        // refused by `of_trailer` before any caller allocates or reads the tail (boards 14728, 15312).
         for (data_len, stored_len, footer_len) in [
             (0, u64::MAX, 0),
             (0, u64::MAX - TRAILER, 1),
             (u64::MAX, 0, 0),
             (u64::MAX - PART + 1, 0, 0),
             (PART, u64::MAX - TRAILER - ENTRY + 1, 0),
+            (0, 0, MAX_FOOTER_LEN + 1),
+            (0, 0, 2 << 30),
+            (MAX_PARTS * PART + 1, 0, 0),
         ] {
             let suffix = make_suffix(data_len, stored_len, footer_len, 0, false);
             assert!(
@@ -2943,6 +2984,10 @@ mod tests {
                 "expected refusal for data_len={data_len}, stored_len={stored_len}, footer_len={footer_len}"
             );
         }
+        // Exact ceilings are accepted by `of_trailer` and capped by `of_trailer_bounded`.
+        let at_limit = make_suffix(MAX_PARTS * PART, 0, MAX_FOOTER_LEN, 0, false);
+        assert!(Frame::of_trailer(&at_limit).is_ok());
+        assert!(Frame::of_trailer_bounded(&at_limit, MAX_TAIL_LEN - 1).is_err());
 
         // Part entry with `offset = u64::MAX - ALIGN + 1` (or aligned near `u64::MAX`) must not
         // overflow `offset + len` in `stored_in`.

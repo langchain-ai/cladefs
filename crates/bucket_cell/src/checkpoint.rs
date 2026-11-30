@@ -115,10 +115,14 @@ pub fn decode(bytes: &[u8]) -> Result<State, Error> {
 
 /// cladefs: the state a checkpoint holds, read by a reader holding `keys`: checked against its tags
 /// and MACs if they hold its key, and refused if they hold its cell encrypted and not its key
-/// (TASK-411.3).
+/// (TASK-411.3). Rejects exhausted `through == Some(u64::MAX)` at decode (board 15303).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_under(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<State, Error> {
     let table::Decoded { footer, entries, appendix } = table::decode(bytes, keys, layout::FORMAT)?;
     let mut state: State = layout::decode_versioned(&footer.rest)?;
+    if state.through == Some(u64::MAX) {
+        return Err(Error::Corrupt(format!("{}: checkpoint through segment exhausted", state.cell)));
+    }
     state.extents.extend(entries.into_iter().map(located));
     let numbered = decode_appendix(&appendix)?;
     state.lengths = (numbered.into_iter())
@@ -138,10 +142,18 @@ pub struct Table {
 }
 
 impl Table {
-    /// The table a checkpoint's footer, `footer`, says.
+    /// The table a checkpoint's footer, `footer`, says. Rejects exhausted `through == Some(u64::MAX)`
+    /// at decode (board 15303).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub(crate) fn decode(footer: &[u8]) -> Result<Self, Error> {
         let footer = TableFooter::decode(footer, layout::FORMAT)?;
-        let state = layout::decode_versioned(&footer.rest)?;
+        let state: State = layout::decode_versioned(&footer.rest)?;
+        if state.through == Some(u64::MAX) {
+            return Err(Error::Corrupt(format!(
+                "{}: checkpoint through segment exhausted",
+                state.cell
+            )));
+        }
         Ok(Self { footer, state })
     }
 

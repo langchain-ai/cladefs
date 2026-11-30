@@ -87,12 +87,16 @@ struct Slot {
 
 /// The whole slots of `bytes`, the start file's. A slot whole, of a version this build doesn't
 /// read, is refused, never taken for one torn, which would leave the other's start (doc-28).
+/// Rejects an exhausted `serial == u64::MAX` at the untrusted decode boundary (board 15309).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn slots(bytes: &[u8]) -> Result<Vec<Slot>, Error> {
     let mut slots = Vec::new();
     for slot in bytes.chunks(SLOT as usize) {
         let (whole, _) = decode_with(slot, 0, |_, payload| Some(payload.to_vec()));
         if let Some(payload) = whole.first() {
-            slots.push(read_versioned::<Slot>(payload)?);
+            let slot = read_versioned::<Slot>(payload)?;
+            ensure!(slot.serial < u64::MAX, "WAL start slot serial exhausted");
+            slots.push(slot);
         }
     }
     Ok(slots)
@@ -125,6 +129,7 @@ impl StartFile {
 
     /// Writes `start`, durably, in `dir`: the file made, and its entry made durable, first if it
     /// isn't there.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn write<D: Dir>(&mut self, dir: &D, start: Option<u64>) -> Result<(), Error> {
         let file = match self.made {
             true => dir.open(START, false).context("opening the WAL's start")?,
@@ -142,10 +147,11 @@ impl StartFile {
             Err(Error::new(std::io::Error::from_raw_os_error(errno))
                 .context("writing the WAL's start"))
         });
-        let serial = self.serial + 1;
+        let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
         let record = frame_salted(&versioned(&Slot { serial, start }), 0);
         assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
-        file.write_at(&record, (serial % 2) * SLOT).context("writing the WAL's start")?;
+        let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
+        file.write_at(&record, offset).context("writing the WAL's start")?;
         crate::written::wrote(crate::written::Kind::Log, record.len());
         file.sync().context("syncing the WAL's start")?;
         self.serial = serial;
@@ -304,12 +310,18 @@ impl LogRecord {
 
     /// Makes `raw`, its segment's raw data, hold the runs it names, as its commit wrote them:
     /// those it holds, written into it; whether it does, those it checks, or those synced.
+    /// Rejects any run whose end exceeds [`crate::MAX_RAW_SEGMENT_BYTES`] before resizing `raw`
+    /// (board 15098).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn restore(&self, raw: &mut Vec<u8>) -> bool {
         let Some(runs) = self
             .contents
             .runs()
             .map(|&(_, offset, len)| {
                 let end = offset.checked_add(len)?;
+                if end > crate::MAX_RAW_SEGMENT_BYTES {
+                    return None;
+                }
                 Some(usize::try_from(offset).ok()?..usize::try_from(end).ok()?)
             })
             .collect::<Option<Vec<_>>>()
@@ -332,7 +344,8 @@ impl LogRecord {
                     if raw.len() < run.end {
                         raw.resize(run.end, 0);
                     }
-                    raw[run.clone()].copy_from_slice(held);
+                    let Some(dst) = raw.get_mut(run) else { return false };
+                    dst.copy_from_slice(held);
                     at = next_at;
                 }
                 at == bytes.len()
@@ -2226,7 +2239,6 @@ mod tests {
     /// with `offset = u64::MAX - 4096, len = 4096` panics with `capacity overflow` (or OOMs the
     /// daemon with a smaller huge offset).
     #[test]
-    #[ignore = "board 15098: LogRecord::restore resizes raw Vec to untrusted Runs::Held offset before MAC verification"]
     fn adv_wal_recover_held_run_huge_offset_must_not_panic() {
         let dir = MemDir::new();
         create_cell_dirs(&dir, CELL.id).unwrap();
@@ -2253,7 +2265,6 @@ mod tests {
     /// release builds, where `max_by_key(|slot| slot.serial)` on recovery silently rolls the WAL
     /// start back to the old `u64::MAX` slot.
     #[test]
-    #[ignore = "board 15309: StartFile::write overflows serial == u64::MAX, panicking in debug or rolling WAL start back in release"]
     fn adv_start_file_serial_u64_max_must_not_panic_or_roll_back() {
         let dir = MemDir::new();
         let file = dir.create(START, false).unwrap();

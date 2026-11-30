@@ -61,13 +61,19 @@ pub struct CollectorLease {
 
 impl CollectorLease {
     /// The lease of `cell` `bytes` encode: [`Error::Format`] if it is of an unsupported format.
+    /// Rejects an exhausted `epoch == u64::MAX` at the untrusted decode boundary (board 15300).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn decode(cell: CellId, bytes: &[u8]) -> Result<Self, Error> {
         let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
         let format = FORMAT.check(format).map_err(|_| Error::Format { cell, format })?;
-        match format {
-            31.. => layout::decode(bytes),
+        let lease: Self = match format {
+            31.. => layout::decode(bytes)?,
             _ => unreachable!("FORMAT.check enforces oldest..=current"),
+        };
+        if lease.epoch == u64::MAX {
+            return Err(Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted")));
         }
+        Ok(lease)
     }
 
     /// Whether a pass of `holder`, holding its cell as `holding` says, leaves the cell to another,
@@ -283,6 +289,7 @@ pub(crate) async fn found(
 /// records to the next taking. Unless another holds it, unexpired ([`Left::Held`]), or a pass
 /// that went through ended since the taker's sweep began ([`Left::Swept`]): then it leaves the
 /// cell to that pass, writing nothing ([`Error::Left`]).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) async fn take(
     bucket: &impl Bucket,
     cell: CellId,
@@ -301,7 +308,12 @@ pub(crate) async fn take(
             None => (1, 0, None),
             Some(lease) => match lease.leaves(holder, holding, now) {
                 Some(left) => return Err(Error::Left(left)),
-                None => (lease.epoch + 1, lease.ended, lease.passed),
+                None => {
+                    let next_epoch = lease.epoch.checked_add(1).ok_or_else(|| {
+                        Error::Corrupt(format!("{cell}'s collector lease: epoch exhausted"))
+                    })?;
+                    (next_epoch, lease.ended, lease.passed)
+                }
             },
         };
         // Holding for no time, it holds nothing: a pass racing it, whose time was read before it
@@ -516,7 +528,6 @@ mod tests {
     /// expired `until` panics `cladefs-gc` on every sweep in debug builds (permanent GC DoS) or
     /// wraps `epoch` to `0` in release builds (breaking monotonic epoch fencing).
     #[test]
-    #[ignore = "board 15300: passed::take panics or wraps epoch to 0 when untrusted gc/lease has epoch == u64::MAX"]
     fn take_does_not_panic_or_wrap_on_max_epoch_lease() {
         use crate::bucket::{Bucket as _, PutMode};
         use crate::testing::{Direct, SimBucket};

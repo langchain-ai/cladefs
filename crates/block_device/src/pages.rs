@@ -107,14 +107,20 @@ async fn read_block(
 }
 
 /// The owners of `blocks` blocks of `extent`, which follow them (`format`).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn read_owners(
     device: &dyn Device,
     extent: ExtentId,
     blocks: u32,
     block_size: usize,
 ) -> Result<Vec<Owner>, Error> {
-    let len = format::owner_blocks(blocks, block_size) as usize * block_size;
-    let bytes = read_bytes(device, extent, blocks as u64 * block_size as u64, len).await?;
+    let len = format::owner_bytes(blocks, block_size).with_context(|| {
+        format!("unbounded owners list for {extent:?}: {blocks} blocks of {block_size} bytes")
+    })?;
+    let offset = u64::from(blocks)
+        .checked_mul(block_size as u64)
+        .with_context(|| format!("owners offset overflow for {extent:?}"))?;
+    let bytes = read_bytes(device, extent, offset, len).await?;
     format::decode_owners(&bytes, blocks).with_context(|| format!("the owners of {extent:?}"))
 }
 
@@ -513,6 +519,20 @@ impl Pages {
 
     /// The contents `root` names, on a device of blocks of `block_size`: nothing read yet.
     pub fn open(block_size: usize, root: &TreeRoot) -> Result<Self, Error> {
+        for &(extent, blocks) in &root.sparse {
+            ensure!(
+                format::owner_bytes(blocks, block_size).is_some(),
+                "sparse {extent:?} claims invalid {blocks} blocks for block size {block_size}"
+            );
+        }
+        if let Some(top) = root.top {
+            ensure!(
+                format::owner_bytes(top.blocks, block_size).is_some(),
+                "top {:?} claims invalid {} blocks for block size {block_size}",
+                top.extent,
+                top.blocks
+            );
+        }
         let fanout = format::fanout(block_size) as u64;
         let counts = level_counts(chunks(root.size, block_size), fanout);
         let height = counts.len() as u32 - 1;
@@ -1106,7 +1126,7 @@ impl Pages {
     pub async fn plan(
         &mut self,
         device: &dyn Device,
-        mut mint: impl FnMut() -> ExtentId,
+        mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
     ) -> Result<Plan, Error> {
         let (block_size, fanout) = (self.block_size(), self.tree.fanout);
@@ -1279,9 +1299,13 @@ impl Pages {
         let mut uncached: Vec<(ExtentId, u32)> = Vec::new();
         for (&extent, &blocks) in &touched {
             if let Some(&prev_live) = self.live_counts.get(&extent) {
-                let remaining = prev_live
-                    .checked_sub(released_counts[&extent])
-                    .expect("released blocks cannot exceed live blocks");
+                let released_n = released_counts.get(&extent).copied().unwrap_or(0);
+                let remaining = prev_live.checked_sub(released_n).with_context(|| {
+                    format!(
+                        "corrupt tree metadata for {extent:?}: released {released_n} blocks \
+                         exceeds {prev_live} live blocks"
+                    )
+                })?;
                 live.insert(extent, remaining);
             } else {
                 uncached.push((extent, blocks));
@@ -1331,7 +1355,7 @@ impl Pages {
         let mut extents: Vec<(ExtentId, u32)> =
             Vec::with_capacity(chunk_extents + rebuilt.len().div_ceil(max_blocks));
         for extent in 0..chunk_extents {
-            extents.push((mint(), (chunks_written - extent * max_blocks).min(max_blocks) as u32));
+            extents.push((mint()?, (chunks_written - extent * max_blocks).min(max_blocks) as u32));
         }
         let mut data = Vec::with_capacity((chunks_written + rebuilt.len()) * block_size);
         let mut owners = Vec::with_capacity(chunks_written + rebuilt.len());
@@ -1421,7 +1445,7 @@ impl Pages {
         let nodes_written = held_nodes.len();
         let node_extents = nodes_written.div_ceil(max_blocks);
         for extent in 0..node_extents {
-            extents.push((mint(), (nodes_written - extent * max_blocks).min(max_blocks) as u32));
+            extents.push((mint()?, (nodes_written - extent * max_blocks).min(max_blocks) as u32));
         }
         let node_ref = |pos: usize| {
             let (extent, blocks) = extents[chunk_extents + pos / max_blocks];
@@ -1717,7 +1741,7 @@ mod tests {
             let next = &mut self.next;
             let mint = || {
                 *next += 1;
-                ExtentId::new(storage_device::fake_device::DEFAULT_CELL, *next)
+                Ok(ExtentId::new(storage_device::fake_device::DEFAULT_CELL, *next))
             };
             let plan = block_on(self.pages.plan(&self.device, mint, self.max_blocks)).unwrap();
             block_on(plan.write(&self.device, None)).unwrap();
@@ -2096,7 +2120,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15287: Pages::plan panics on corrupt/crafted leaf with duplicate block refs"]
     fn corrupt_leaf_with_duplicate_block_refs_must_not_panic_in_plan() {
         let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
         let data_ext = ExtentId::new(storage_device::fake_device::DEFAULT_CELL, 1);
@@ -2131,7 +2154,7 @@ mod tests {
         let mut next = 10u64;
         let mut mint = || {
             next += 1;
-            ExtentId::new(storage_device::fake_device::DEFAULT_CELL, next)
+            Ok(ExtentId::new(storage_device::fake_device::DEFAULT_CELL, next))
         };
 
         // Commit 1 overwrites chunk 0: owner scan counts only (0, 1) live and caches live_counts[data_ext] = 1.

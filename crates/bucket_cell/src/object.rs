@@ -31,14 +31,24 @@ pub struct Tail {
 impl Tail {
     /// The tail of the object at `key` that `bytes` are, its bytes from where its footer begins
     /// to its end: its footer and table checked against their CRCs.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn of(key: &str, bytes: Vec<u8>) -> Result<Self, Error> {
         let frame = Frame::of_trailer(&bytes)?;
         let tail = frame.tail();
-        if tail.end - tail.start != bytes.len() as u64 {
+        let expected_len = tail
+            .end
+            .checked_sub(tail.start)
+            .ok_or_else(|| Error::Corrupt(format!("{key}, by its trailer")))?;
+        if expected_len != bytes.len() as u64 {
             return Err(Error::Corrupt(format!("{key}, by its trailer")));
         }
         let parts = Parts::of_suffix(&bytes, &NoKeys)?;
-        parts.check_footer(&bytes[..frame.footer_len as usize])?;
+        let footer_len = usize::try_from(frame.footer_len)
+            .map_err(|_| Error::Corrupt(format!("{key}, by its trailer")))?;
+        let footer = bytes
+            .get(..footer_len)
+            .ok_or_else(|| Error::Corrupt(format!("{key}, by its trailer")))?;
+        parts.check_footer(footer)?;
         Ok(Self { bytes, parts })
     }
 
@@ -58,7 +68,9 @@ impl Tail {
 }
 
 /// The tail of the object at `key`, if there is one: a ranged read of its last [`TAIL`] bytes,
-/// and a second, of its footer and table, if they are longer.
+/// and a second, of its footer and table, if they are longer. Bounded by [`Frame::of_trailer`]
+/// before issuing any second ranged read (board 15312).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn tail(bucket: &impl Bucket, key: &str) -> Result<Option<Tail>, Error> {
     let Some(mut suffix) = bucket::get_range(bucket, key, ByteRange::Suffix(TAIL)).await? else {
         return Ok(None);
@@ -69,7 +81,11 @@ pub async fn tail(bucket: &impl Bucket, key: &str) -> Result<Option<Tail>, Error
         return Err(Error::Corrupt(format!("{key}, by its trailer")));
     }
     let tail = frame.tail();
-    let len = (tail.end - tail.start) as usize;
+    let len = tail
+        .end
+        .checked_sub(tail.start)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| Error::Corrupt(format!("{key}, by its trailer")))?;
     if len > suffix.len() {
         let Some(longer) = bucket::get_range(bucket, key, ByteRange::Bounded(tail)).await? else {
             return Ok(None);
@@ -216,7 +232,6 @@ mod tests {
     /// and issues a second unbounded `get_range(0..(2 GiB + TRAILER))` before any CRC or MAC check,
     /// allowing a tampered bucket object to OOM `cladefsd`.
     #[test]
-    #[ignore = "board 15312: object::tail issues unbounded second get_range on untrusted trailer footer_len before CRC/MAC check"]
     fn tail_rejects_unbounded_footer_len_before_second_get_range() {
         let mut bytes = vec![0u8; TAIL as usize];
         bytes.extend_from_slice(&layout::with_footer(

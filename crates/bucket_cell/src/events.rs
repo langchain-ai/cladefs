@@ -175,14 +175,20 @@ impl EventLog {
         self.bucket_peers.iter().find(|p| p.bucket == bucket)
     }
 
-    /// Applies `change` at `now_ms`, returning `true` if the log changed and must be written.
-    fn apply(&mut self, change: &Publish, now_ms: u64) -> bool {
+    /// Applies `change` at `now_ms`, returning `Ok(true)` if the log changed and must be written.
+    /// Fails with [`crate::Error::Corrupt`] if the event sequence or bucket peer generation is
+    /// exhausted so `publish` can never serialize an undecodable `EventLog` (board 15307).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn apply(&mut self, change: &Publish, now_ms: u64) -> Result<bool, crate::Error> {
+        let next_seq = self.latest_seq.checked_add(1).ok_or_else(|| {
+            crate::Error::Corrupt(format!("{}: event sequence counter exhausted", layout::EVENTS))
+        })?;
         let kind = match change {
             Publish::TenantShredded(tenant) => {
                 if let Err(pos) = self.shredded_tenants.binary_search(tenant) {
                     self.shredded_tenants.insert(pos, *tenant);
                 } else {
-                    return false;
+                    return Ok(false);
                 }
                 EventKind::TenantShredded(TenantShredded { tenant: *tenant })
             }
@@ -193,7 +199,7 @@ impl EventLog {
                 if let Err(pos) = self.decommissioned_hosts.binary_search(incarnation) {
                     self.decommissioned_hosts.insert(pos, *incarnation);
                 } else {
-                    return false;
+                    return Ok(false);
                 }
                 EventKind::HostDecommissioned(HostDecommissioned { incarnation: *incarnation })
             }
@@ -201,12 +207,24 @@ impl EventLog {
                 let generation =
                     match self.bucket_peers.binary_search_by_key(bucket, |entry| entry.bucket) {
                         Ok(idx) => {
-                            if self.bucket_peers[idx].addresses == *addresses {
-                                return false;
+                            let Some(entry) = self.bucket_peers.get_mut(idx) else {
+                                return Err(crate::Error::Corrupt(format!(
+                                    "{}: missing bucket_peers index {idx}",
+                                    layout::EVENTS
+                                )));
+                            };
+                            if entry.addresses == *addresses {
+                                return Ok(false);
                             }
-                            let next = self.bucket_peers[idx].generation.saturating_add(1);
-                            self.bucket_peers[idx].generation = next;
-                            self.bucket_peers[idx].addresses = addresses.clone();
+                            let next = entry.generation.checked_add(1).ok_or_else(|| {
+                                crate::Error::Corrupt(format!(
+                                    "{}: bucket {} peer generation exhausted",
+                                    layout::EVENTS,
+                                    bucket
+                                ))
+                            })?;
+                            entry.generation = next;
+                            entry.addresses = addresses.clone();
                             next
                         }
                         Err(idx) => {
@@ -229,11 +247,10 @@ impl EventLog {
             }
         };
 
-        let next_seq = self.latest_seq.saturating_add(1);
         self.latest_seq = next_seq;
         self.events.push(Event { seq: next_seq, unix_ms: now_ms, kind: Some(kind) });
         self.trim(now_ms);
-        true
+        Ok(true)
     }
 
     /// Trims old events past [`RETAIN_MS`] or [`MAX_EVENTS`], updating `oldest_seq`.
@@ -296,6 +313,13 @@ pub fn decode(bytes: &[u8]) -> Result<EventLog, crate::Error> {
         crate::Error::Corrupt(format!("{}: protobuf decode: {err}", layout::EVENTS))
     })?;
 
+    if log.latest_seq == u64::MAX {
+        return Err(crate::Error::Corrupt(format!(
+            "{}: latest_seq {} exhausted",
+            layout::EVENTS,
+            log.latest_seq
+        )));
+    }
     if log.oldest_seq > log.latest_seq {
         return Err(crate::Error::Corrupt(format!(
             "{}: oldest_seq {} > latest_seq {}",
@@ -322,6 +346,31 @@ pub fn decode(bytes: &[u8]) -> Result<EventLog, crate::Error> {
             )));
         }
         prev_seq = ev.seq;
+    }
+    // Durable sets are queried with `binary_search`; require strict ascending order (board 15307).
+    if !log.shredded_tenants.windows(2).all(|pair| matches!(pair, [a, b] if a < b)) {
+        return Err(crate::Error::Corrupt(format!(
+            "{}: shredded_tenants must be strictly sorted",
+            layout::EVENTS
+        )));
+    }
+    if !log.decommissioned_hosts.windows(2).all(|pair| matches!(pair, [a, b] if a < b)) {
+        return Err(crate::Error::Corrupt(format!(
+            "{}: decommissioned_hosts must be strictly sorted",
+            layout::EVENTS
+        )));
+    }
+    if !log.bucket_peers.windows(2).all(|pair| matches!(pair, [a, b] if a.bucket < b.bucket)) {
+        return Err(crate::Error::Corrupt(format!(
+            "{}: bucket_peers must be strictly sorted by bucket",
+            layout::EVENTS
+        )));
+    }
+    if log.bucket_peers.iter().any(|entry| entry.generation == u64::MAX) {
+        return Err(crate::Error::Corrupt(format!(
+            "{}: bucket_peers generation exhausted",
+            layout::EVENTS
+        )));
     }
     Ok(log)
 }
@@ -377,7 +426,7 @@ pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, 
         match bucket::get(bucket, layout::EVENTS).await? {
             None => {
                 let mut log = EventLog::default();
-                if !log.apply(&change, now) {
+                if !log.apply(&change, now)? {
                     return Ok(log);
                 }
                 let bytes = encode(&log);
@@ -388,7 +437,7 @@ pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, 
             }
             Some(object) => {
                 let mut log = decode(&object.bytes)?;
-                if !log.apply(&change, now) {
+                if !log.apply(&change, now)? {
                     return Ok(log);
                 }
                 let bytes = encode(&log);
@@ -634,7 +683,6 @@ mod tests {
         });
     }
 
-    #[ignore = "board 15307: events::decode accepts latest_seq == u64::MAX so events::publish poisons layout::EVENTS cluster-wide"]
     #[test]
     fn publish_must_not_poison_events_when_untrusted_latest_seq_is_u64_max() {
         let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
@@ -668,5 +716,54 @@ mod tests {
                 assert!(log.shredded_tenants.contains(&42));
             }
         });
+    }
+
+    #[test]
+    fn decode_rejects_unsorted_or_duplicate_durable_sets() {
+        let base = EventLog {
+            latest_seq: 1,
+            oldest_seq: 1,
+            events: vec![Event {
+                seq: 1,
+                unix_ms: 100,
+                kind: Some(EventKind::TenantShredded(TenantShredded { tenant: 2 })),
+            }],
+            shredded_tenants: vec![2],
+            decommissioned_hosts: vec![10],
+            bucket_peers: vec![BucketPeers { bucket: 1, generation: 1, addresses: vec![] }],
+        };
+        assert!(decode(&encode(&base)).is_ok());
+
+        for mut bad in [
+            EventLog { shredded_tenants: vec![5, 2], ..base.clone() },
+            EventLog { shredded_tenants: vec![2, 2], ..base.clone() },
+            EventLog { decommissioned_hosts: vec![10, 5], ..base.clone() },
+            EventLog { decommissioned_hosts: vec![10, 10], ..base.clone() },
+            EventLog {
+                bucket_peers: vec![
+                    BucketPeers { bucket: 2, generation: 1, addresses: vec![] },
+                    BucketPeers { bucket: 1, generation: 1, addresses: vec![] },
+                ],
+                ..base.clone()
+            },
+            EventLog {
+                bucket_peers: vec![
+                    BucketPeers { bucket: 1, generation: 1, addresses: vec![] },
+                    BucketPeers { bucket: 1, generation: 2, addresses: vec![] },
+                ],
+                ..base.clone()
+            },
+            EventLog {
+                bucket_peers: vec![BucketPeers {
+                    bucket: 1,
+                    generation: u64::MAX,
+                    addresses: vec![],
+                }],
+                ..base.clone()
+            },
+        ] {
+            bad.latest_seq = 1;
+            assert!(matches!(decode(&encode(&bad)), Err(crate::Error::Corrupt(_))));
+        }
     }
 }

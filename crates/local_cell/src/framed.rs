@@ -19,6 +19,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The alignment of I/O that bypasses the host's page cache: the largest block size a cell has.
 pub(crate) const ALIGNMENT: usize = 4096;
 
+/// The largest framed local file (segment or own extent) read whole or by tail before checking
+/// CRCs/MACs: a raw segment's ceiling plus the largest valid `extent_frame` tail (board 14728).
+pub(crate) const MAX_FRAMED_BYTES: u64 = crate::MAX_RAW_SEGMENT_BYTES + extent_frame::MAX_TAIL_LEN;
+
 /// A buffer aligned for I/O that bypasses the host's page cache: what reads of extents' files
 /// read into, and what holds the parts of framed files unpacked lately.
 pub struct Aligned {
@@ -73,18 +77,44 @@ impl AsRef<[u8]> for Aligned {
 /// `len` bytes at `at` in `file`, read in whole aligned blocks, as reads of extents' files that
 /// bypass the host's page cache must be (`O_DIRECT` on Linux), and left in them: a part's stored
 /// bytes are read on each page-in that unpacks it (TASK-92.19).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn read_aligned<F: File>(file: &F, at: u64, len: usize) -> io::Result<Aligned> {
     let align = ALIGNMENT as u64;
-    let start = at / align * align;
-    let end = (at + len as u64).div_ceil(align) * align;
-    let mut buf = Aligned::new((end - start) as usize);
+    let start = at.checked_div(align).and_then(|q| q.checked_mul(align)).ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "aligned read start overflow")
+    })?;
+    let end = at
+        .checked_add(len as u64)
+        .map(|n| n.div_ceil(align))
+        .and_then(|q| q.checked_mul(align))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned read end overflow"))?;
+    let span = end
+        .checked_sub(start)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned read span overflow"))?;
+    let skip = at
+        .checked_sub(start)
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "aligned read skip overflow"))?;
+    let mut buf = Aligned::new(span);
     file.read_at(buf.as_mut_slice(), start)?;
-    Ok(buf.within((at - start) as usize, len))
+    Ok(buf.within(skip, len))
 }
 
-/// The whole of `file`, read in aligned blocks.
+/// The whole of `file`, read in aligned blocks, bounded by [`MAX_FRAMED_BYTES`] before allocating
+/// (board 14728).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn read_whole<F: File>(file: &F) -> io::Result<Vec<u8>> {
-    Ok(read_aligned(file, 0, file.size()? as usize)?.as_slice().to_vec())
+    let size = file.size()?;
+    if size > MAX_FRAMED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("framed file of {size} bytes exceeds limit of {MAX_FRAMED_BYTES}"),
+        ));
+    }
+    let len = usize::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "framed file length overflow"))?;
+    Ok(read_aligned(file, 0, len)?.as_slice().to_vec())
 }
 
 /// cladefs: the whole of the framed file `file`, checked: its frame, and each part's stored bytes
@@ -93,9 +123,19 @@ pub fn read_whole<F: File>(file: &F) -> io::Result<Vec<u8>> {
 /// page cache (`local_cell::pages`), which holds what a framing wrote, its writing back left to
 /// the making durable after (`segments::make_durable`): a read around the cache waited for the
 /// host's disk to write it first, behind a disk VMs share, and read back from the disk what the
-/// cache held (TASK-401).
+/// cache held (TASK-401). Bounded by [`MAX_FRAMED_BYTES`] before allocating (board 14728).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn read_object<F: File>(file: &F) -> io::Result<Vec<u8>> {
-    let mut bytes = vec![0; file.size()? as usize];
+    let size = file.size()?;
+    if size > MAX_FRAMED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("framed object of {size} bytes exceeds limit of {MAX_FRAMED_BYTES}"),
+        ));
+    }
+    let len = usize::try_from(size)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "framed object length overflow"))?;
+    let mut bytes = vec![0; len];
     file.read_at(&mut bytes, 0)?;
     extent_frame::check(&bytes)
         .map_err(|corrupt| io::Error::new(io::ErrorKind::InvalidData, corrupt))?;
@@ -127,24 +167,34 @@ fn not_whole<T>(suffix: &[u8]) -> Result<Option<T>, Error> {
 
 /// The parts of the framed file `file`, and its footer, if it is whole: its trailer, table and
 /// footer pass their checks. Its parts are checked as they are read. cladefs: by a reader holding
-/// `keys`, the cell's (TASK-411.3).
+/// `keys`, the cell's (TASK-411.3). Bounded by [`Frame::of_trailer`] and [`MAX_FRAMED_BYTES`]
+/// before reading the tail (board 14728).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn read_frame<F: File>(
     file: &F,
     keys: &dyn Keys,
 ) -> Result<Option<(Parts, Vec<u8>)>, Error> {
     let size = file.size()?;
     let Some(at) = size.checked_sub(TRAILER) else { return Ok(None) };
-    let trailer = read_aligned(file, at, TRAILER as usize)?;
+    let trailer_len = usize::try_from(TRAILER).map_err(|_| anyhow::anyhow!("trailer length"))?;
+    let trailer = read_aligned(file, at, trailer_len)?;
     let Ok(frame) = Frame::of_trailer(trailer.as_slice()) else {
         return not_whole(trailer.as_slice());
     };
-    if frame.size() != size {
+    if frame.size() != size || size > MAX_FRAMED_BYTES {
         return Ok(None);
     }
-    let tail = read_aligned(file, frame.stored_len, (size - frame.stored_len) as usize)?;
+    let Some(tail_len) =
+        size.checked_sub(frame.stored_len).and_then(|n| usize::try_from(n).ok())
+    else {
+        return Ok(None);
+    };
+    let tail = read_aligned(file, frame.stored_len, tail_len)?;
     let tail = tail.as_slice();
     let Some(parts) = parts_of(tail, keys)? else { return Ok(None) };
-    let Ok(footer) = parts.check_footer(&tail[..frame.footer_len as usize]) else {
+    let Some(footer_len) = usize::try_from(frame.footer_len).ok() else { return Ok(None) };
+    let Some(footer_slice) = tail.get(..footer_len) else { return Ok(None) };
+    let Ok(footer) = parts.check_footer(footer_slice) else {
         return Ok(None);
     };
     let footer = footer.to_vec();
@@ -154,21 +204,34 @@ pub(crate) fn read_frame<F: File>(
 /// cladefs: the parts of the framed file `file`, if its trailer and table pass their checks: read
 /// from the blocks they are in alone, the last, but for a table that begins before them, and not
 /// its footer, which reading its data needs not (TASK-92.2). Its parts are checked as they are
-/// read. cladefs: by a reader holding `keys`, the cell's (TASK-411.3).
+/// read. cladefs: by a reader holding `keys`, the cell's (TASK-411.3). Bounded by
+/// [`Frame::of_trailer`] and [`MAX_FRAMED_BYTES`] before reading the table (board 14728).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub(crate) fn read_parts<F: File>(file: &F, keys: &dyn Keys) -> Result<Option<Parts>, Error> {
     let size = file.size()?;
     let Some(trailer) = size.checked_sub(TRAILER) else { return Ok(None) };
-    let last = trailer / ALIGN * ALIGN;
-    let suffix = read_aligned(file, last, (size - last) as usize)?;
+    let Some(last) = trailer.checked_div(ALIGN).and_then(|q| q.checked_mul(ALIGN)) else {
+        return Ok(None);
+    };
+    let Some(suffix_len) = size.checked_sub(last).and_then(|n| usize::try_from(n).ok()) else {
+        return Ok(None);
+    };
+    let suffix = read_aligned(file, last, suffix_len)?;
     let Ok(frame) = Frame::of_trailer(suffix.as_slice()) else {
         return not_whole(suffix.as_slice());
     };
-    if frame.size() != size {
+    if frame.size() != size || size > MAX_FRAMED_BYTES {
         return Ok(None);
     }
     let table = frame.table().start;
-    let suffix =
-        if table >= last { suffix } else { read_aligned(file, table, (size - table) as usize)? };
+    let suffix = if table >= last {
+        suffix
+    } else {
+        let Some(table_len) = size.checked_sub(table).and_then(|n| usize::try_from(n).ok()) else {
+            return Ok(None);
+        };
+        read_aligned(file, table, table_len)?
+    };
     parts_of(suffix.as_slice(), keys)
 }
 
@@ -729,7 +792,6 @@ mod tests {
     /// aborted. Board 9316 bounded the reads of descriptions, logs and local checkpoints
     /// (`dir::read_file`), not these. The file here refuses any read past a few MiB.
     #[test]
-    #[ignore = "board 14728: read_frame allocates and reads a tail as long as a framed file's trailer says"]
     fn tails_read_back_are_bounded_before_they_are_read() {
         const SIZE: u64 = 2 << 30;
         let real = extent_frame::framed(

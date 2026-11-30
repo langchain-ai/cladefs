@@ -69,6 +69,15 @@ pub struct Unit {
     pub first: u32,
 }
 
+impl Unit {
+    /// Byte offset of this unit within its extent, or `None` if `mib * UNIT` overflows `u64`
+    /// (board 15301).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub const fn byte_offset(&self) -> Option<u64> {
+        self.mib.checked_mul(UNIT)
+    }
+}
+
 /// The version a fork's evidence is of, and the tenant whose forks' it is.
 #[cfg(feature = "full")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -130,15 +139,31 @@ pub fn encode_as(
 }
 
 /// The units of the recording at `key` whose object is `bytes`, by a reader holding `keys`: refused
-/// if of an unsupported format ([`Error::EvidenceFormat`]), written at another key, or under a key
-/// it lacks.
+/// if of an unsupported format ([`Error::EvidenceFormat`]), written at another key, under a key
+/// it lacks, exceeding [`MOST_UNITS`], or containing an overflowing [`Unit::mib`] (board 15301).
 #[cfg(feature = "full")]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode(key: &str, bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Vec<Unit>, Error> {
     let footer = Footer::decode(extent_frame::footer(bytes, keys)?)?;
     if footer.key != key {
         return Err(Error::Corrupt(format!("{key}: read evidence written at {}", footer.key)));
     }
-    layout::decode(&layout::data_under(bytes, keys)?)
+    let units: Vec<Unit> = layout::decode(&layout::data_under(bytes, keys)?)?;
+    if units.len() > MOST_UNITS {
+        return Err(Error::Corrupt(format!(
+            "{key}: {} read evidence units exceeds limit of {MOST_UNITS}",
+            units.len()
+        )));
+    }
+    for unit in &units {
+        if unit.byte_offset().is_none() {
+            return Err(Error::Corrupt(format!(
+                "{key}: read evidence unit mib {} overflows byte offset",
+                unit.mib
+            )));
+        }
+    }
+    Ok(units)
 }
 
 /// Writes a recording of `units`, of `of`, encrypted as `encrypting` says, at a new key: once, by a
@@ -400,5 +425,32 @@ mod tests {
         with_shredded.push(meta(7, 6, 1, 0).key);
         with_shredded.sort();
         assert_eq!(keys(doomed(cell, &listed, None, &shredded, 0)), with_shredded);
+    }
+
+    #[test]
+    fn decode_rejects_overflowing_mib_and_excess_units() {
+        let cell = VERSION.cell();
+        let ring = testing::ring([cell]);
+        let key = layout::evidence(cell, 7, 5, 42);
+        let extent = ExtentId { cell: 3, sequence: 1 };
+
+        // Exact boundary: `u64::MAX / UNIT` succeeds; `+ 1` and `u64::MAX` are rejected.
+        let ok_unit = [Unit { extent, mib: u64::MAX / UNIT, first: 0 }];
+        let bytes = encode(&key, &ok_unit, testing::encrypting(cell));
+        assert_eq!(decode(&key, &bytes, &ring.of(cell.id)).unwrap(), ok_unit);
+
+        for mib in [(u64::MAX / UNIT) + 1, u64::MAX] {
+            let bad = [Unit { extent, mib, first: 0 }];
+            let bytes = encode(&key, &bad, testing::encrypting(cell));
+            assert!(
+                matches!(decode(&key, &bytes, &ring.of(cell.id)), Err(Error::Corrupt(_))),
+                "expected Corrupt for mib={mib}"
+            );
+        }
+
+        // `MOST_UNITS + 1` units rejected at decode.
+        let too_many = vec![Unit { extent, mib: 0, first: 0 }; MOST_UNITS + 1];
+        let bytes = encode(&key, &too_many, testing::encrypting(cell));
+        assert!(matches!(decode(&key, &bytes, &ring.of(cell.id)), Err(Error::Corrupt(_))));
     }
 }

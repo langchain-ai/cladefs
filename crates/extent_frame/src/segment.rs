@@ -283,6 +283,12 @@ impl Chain {
     /// The footer of the next segment, which holds `contents`, stamped with the chain's place,
     /// which names its extents of their own at the writer's keys. The chain goes on after it.
     pub fn close(&mut self, contents: Contents) -> Footer {
+        self.try_close(contents).expect("segment number overflow")
+    }
+
+    /// Fallible [`Self::close`], refusing segment number exhaustion at `u64::MAX` (board 15308).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn try_close(&mut self, contents: Contents) -> Result<Footer, Corrupt> {
         let next_sequence = contents.next_sequence.max(self.next_sequence);
         let footer = Footer {
             cell: self.cell,
@@ -290,12 +296,13 @@ impl Chain {
             epoch: self.epoch,
             contents: Contents { next_sequence, ..contents },
         };
-        self.follow(&footer);
-        footer
+        self.follow(&footer)?;
+        Ok(footer)
     }
 
     /// The chain after `footer`, which another closed for it, if it is the next footer it would
     /// have stamped: of its cell, number and epoch.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn admit(&self, footer: &Footer) -> Result<Self, Corrupt> {
         let wanted = (self.cell, self.next_segment, self.epoch);
         if (footer.cell, footer.segment, footer.epoch) != wanted {
@@ -305,14 +312,19 @@ impl Chain {
             )));
         }
         let mut chain = *self;
-        chain.follow(footer);
+        chain.follow(footer)?;
         Ok(chain)
     }
 
     /// Goes on after `footer`, its next segment's.
-    fn follow(&mut self, footer: &Footer) {
-        self.next_segment = footer.segment + 1;
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn follow(&mut self, footer: &Footer) -> Result<(), Corrupt> {
+        self.next_segment = footer
+            .segment
+            .checked_add(1)
+            .ok_or_else(|| Corrupt(format!("segment number {} overflow", footer.segment)))?;
         self.next_sequence = self.next_sequence.max(footer.contents.next_sequence);
+        Ok(())
     }
 }
 

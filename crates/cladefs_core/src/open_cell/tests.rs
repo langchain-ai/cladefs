@@ -2352,7 +2352,6 @@ async fn forget_revokes_promoted_source_extent_still_in_tenant_arena() {
 /// prefetch task on integer overflow before valid predicted units are prefetched (or wraps to a
 /// bogus offset in release builds).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15301: evidence::ahead panics on integer overflow (unit.mib * UNIT) from decoded read evidence"]
 async fn overflowing_read_evidence_unit_does_not_crash_prefetch() {
     use bucket_cell::evidence::{Of, UNIT, Unit};
 
@@ -2370,14 +2369,16 @@ async fn overflowing_read_evidence_unit_does_not_crash_prefetch() {
     version.fork_to(&first, host_cell::named(5)).await.unwrap();
     version.fork_to(&second, host_cell::named(5)).await.unwrap();
 
-    // Write a recording for this version/tenant containing an overflowing `mib` sorted before a
-    // valid unit (`first: 0 < first: 1`).
+    // Write both a crafted recording containing an overflowing `mib` (rejected at decode) and a
+    // valid recording so prefetch must survive the crafted recording and still prefetch valid data.
     let one = OpenCell::open(&first).await.unwrap();
     let forked = one.forked_from().unwrap();
     let of = Of { origin: forked.origin, tenant: one.cell().tenant };
     let encrypting = forked.ring.encrypting_as(forked.origin.parent.id).unwrap();
-    let units = [Unit { extent, mib: u64::MAX, first: 0 }, Unit { extent, mib: 1, first: 1 }];
-    bucket_cell::evidence::write(&*one.bucket, of, &units, encrypting).await.unwrap();
+    let bad_units = [Unit { extent, mib: u64::MAX, first: 0 }, Unit { extent, mib: 0, first: 1 }];
+    let good_units = [Unit { extent, mib: 1, first: 1 }];
+    bucket_cell::evidence::write(&*one.bucket, of, &bad_units, encrypting.clone()).await.unwrap();
+    bucket_cell::evidence::write(&*one.bucket, of, &good_units, encrypting).await.unwrap();
     one.close().await;
 
     crate::evidence::forget();

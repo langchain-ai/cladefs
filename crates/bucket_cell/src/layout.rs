@@ -1404,6 +1404,26 @@ impl Head {
                 head.promoting, head.end, head.epoch
             )));
         }
+        // Reject exhausted monotonic counters at decode so downstream state machines cannot
+        // silently delete live cells (`FINAL - 1`), wrap `swaps`/`end` to `0`, or overflow
+        // `checkpoint.through + 1` (boards 15302, 15303, 15308).
+        if head.epoch == Self::FINAL.saturating_sub(1) {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}'s head: live epoch {} exhausted (adjacent to FINAL)",
+                head.epoch
+            )));
+        }
+        if head.swaps == u64::MAX {
+            return Err(crate::Error::Corrupt(format!("{cell}'s head: swaps counter exhausted")));
+        }
+        if head.end == u64::MAX {
+            return Err(crate::Error::Corrupt(format!("{cell}'s head: segment end exhausted")));
+        }
+        if head.checkpoint.is_some_and(|(seg, _)| seg == u64::MAX) {
+            return Err(crate::Error::Corrupt(format!(
+                "{cell}'s head: checkpoint segment exhausted"
+            )));
+        }
         Ok(head)
     }
 
@@ -2083,7 +2103,8 @@ mod tests {
                     (froms.iter()).zip(10..).map(|(&f, e)| (f, e)).collect();
                 let head =
                     Head { end, runs: runs.clone(), ..Head::of(crate::record::Made::Own, 7) };
-                let valid = froms.first().is_none_or(|&first| first == 0)
+                let valid = end < u64::MAX
+                    && froms.first().is_none_or(|&first| first == 0)
                     && froms.windows(2).all(|pair| pair[0] < pair[1])
                     && froms.iter().all(|&from| from < end)
                     && (end == 0 || !froms.is_empty());

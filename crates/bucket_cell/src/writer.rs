@@ -616,7 +616,13 @@ impl<B: Bucket> Writer<B> {
                     let kept = cuts.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
                     kept.map(|(seq, cut)| (*seq, cut)).collect()
                 };
-                let mut next = held.head.clone().holding(self.epoch, through + 1).naming(named);
+                let next_end = through.checked_add(1).ok_or_else(|| {
+                    self.stop(Error::Corrupt(format!(
+                        "{}: segment end overflow at {through}",
+                        self.cell
+                    )))
+                })?;
+                let mut next = held.head.clone().holding(self.epoch, next_end).naming(named);
                 if let Some(landed) = self.landed(&held.head) {
                     next.checkpoint = Some((landed, self.epoch));
                 }
@@ -734,7 +740,13 @@ impl<B: Bucket> Writer<B> {
                     let kept = cuts.iter().filter(|(_, cut)| !inner.dropped.contains(&cut.id));
                     kept.map(|(seq, cut)| (*seq, cut)).collect()
                 };
-                let mut next = held.head.clone().holding(self.epoch, through + 1).naming(named);
+                let next_end = through.checked_add(1).ok_or_else(|| {
+                    self.stop(Error::Corrupt(format!(
+                        "{}: segment end overflow at {through}",
+                        self.cell
+                    )))
+                })?;
+                let mut next = held.head.clone().holding(self.epoch, next_end).naming(named);
                 next.checkpoint = Some((through, self.epoch));
                 next.token = final_token;
                 next.promoting = None;
@@ -1536,7 +1548,6 @@ mod tests {
         });
     }
 
-    #[ignore = "board 15308: Head::decode accepts end == u64::MAX causing Chain::follow and Writer::acknowledge to overflow/wrap segment numbers"]
     #[test]
     fn writer_must_not_overflow_on_untrusted_head_end_u64_max() {
         futures::executor::block_on(async {

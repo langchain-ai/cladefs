@@ -241,6 +241,7 @@ impl BlockDevice {
             return Ok(inner);
         };
         inner.mint = inner.mint.max(root.minted);
+        ensure!(inner.mint < u64::MAX, "extent sequence space exhausted");
         inner.pages = Pages::open(block_size, &root.tree).context("opening the tree")?;
         let cell = device.cell();
         let orphans = orphans(root.minted, next).map(|sequence| ExtentId::new(cell, sequence));
@@ -539,8 +540,9 @@ impl BlockDevice {
         let base_minted = inner.staged.as_ref().map_or(inner.mint, |staged| staged.base_minted);
         let (cell, mut next) = (device.cell(), inner.mint);
         let mint = || {
-            next += 1;
-            ExtentId::new(cell, next - 1)
+            let seq = next;
+            next = next.checked_add(1).context("extent sequence space exhausted")?;
+            Ok(ExtentId::new(cell, seq))
         };
         let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks))?;
         ensure!(
@@ -628,8 +630,9 @@ impl BlockDevice {
         let mut plan = if changed {
             let (cell, mut next) = (device.cell(), inner.mint);
             let mint = || {
-                next += 1;
-                ExtentId::new(cell, next - 1)
+                let seq = next;
+                next = next.checked_add(1).context("extent sequence space exhausted")?;
+                Ok(ExtentId::new(cell, seq))
             };
             let plan = block_on(inner.pages.plan(device, mint, self.options.max_extent_blocks));
             // What it minted is spent, whatever came of it.
@@ -683,8 +686,9 @@ impl BlockDevice {
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
         if dying.len() > DYING_KEPT {
+            let next_mint = inner.mint.checked_add(1).context("extent sequence space exhausted")?;
             let extent = ExtentId::new(device.cell(), inner.mint);
-            inner.mint += 1;
+            inner.mint = next_mint;
             (root.dying, root.dying_list) = (Vec::new(), Some((extent, dying.len() as u64)));
             list = Some((extent, format::encode_list(&dying, device.block_size() as usize)));
         }
@@ -1066,7 +1070,6 @@ mod tests {
     /// makes `read_owners` request a 32 GiB buffer allocation (`owner_blocks(u32::MAX, bs) * bs`)
     /// on the first `flush()`.
     #[test]
-    #[ignore = "board 15079: crafted block_device Root with sparse blocks = u32::MAX triggers 32 GiB OOM in read_owners"]
     fn crafted_root_with_huge_sparse_blocks_is_refused_without_oom() {
         let device = FakeDevice::new(1 << 16, 4096).calm();
         let crafted = Root {
@@ -1216,7 +1219,6 @@ mod tests {
     /// with arithmetic overflow in debug builds or wrapping sequence numbers to `0` and overwriting
     /// live earlier extents in release builds.
     #[test]
-    #[ignore = "board 15311: crafted block_device Root with minted == u64::MAX panics or wraps sequence numbers on flush"]
     fn crafted_root_with_minted_u64_max_must_not_panic_or_wrap() {
         let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
         let crafted = Root { minted: u64::MAX, ..Root::default() };

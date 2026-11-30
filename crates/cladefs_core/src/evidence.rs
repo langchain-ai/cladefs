@@ -280,11 +280,15 @@ async fn prefetch(predicted: Predicted, reading: Reading) {
 /// Reads `unit` ahead of the guest as `reading` says, if the fork's cell holds its extent sealed,
 /// its data in the bucket: its parts fetched into the host's cache, then read into memory from
 /// there, as a page-in of the guest's would. How many parts it fetched itself, and read in.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 async fn ahead(reading: &Reading, unit: Unit) -> [u64; 2] {
     let Reading { local, arenas, fetcher } = reading;
     let Ok(Some(Place::Bucket(location))) = local.place(unit.extent) else { return [0, 0] };
     let Ok(Some((len, false))) = local.extent(unit.extent) else { return [0, 0] };
-    let offset = unit.mib * UNIT;
+    let Some(offset) = unit.byte_offset() else {
+        log::debug!("cladefs: skipping overflowing read evidence unit {:?} mib {}", unit.extent, unit.mib);
+        return [0, 0];
+    };
     let fetched = match fetcher.fetch_ahead(unit.extent, &location, offset, UNIT).await {
         Ok(fetched) => fetched,
         Err(err) => {
