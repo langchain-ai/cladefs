@@ -224,7 +224,16 @@ impl Windows {
     /// The windows of the VM process whose pidfd is `pidfd`, if its memory backend serves it.
     #[cfg(target_os = "linux")]
     pub fn of(&self, pidfd: BorrowedFd<'_>) -> std::io::Result<Option<Window>> {
-        let key = match identity(pidfd) {
+        self.of_with(pidfd, identity)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn of_with(
+        &self,
+        pidfd: BorrowedFd<'_>,
+        resolve: impl FnOnce(BorrowedFd<'_>) -> std::io::Result<ProcessIdentity>,
+    ) -> std::io::Result<Option<Window>> {
+        let key = match resolve(pidfd) {
             Ok(key) => key,
             // A reaped process on a pre-6.9 kernel has no live windows (matches `pidfs` returning
             // `Ok(None)` once its memory backend has unregistered).
@@ -256,50 +265,40 @@ impl Windows {
     }
 
     /// Registers `window` as the windows of the VM process `identity` names, until the returned
-    /// registration is dropped: none if that VM process has windows already, connected to a
-    /// second memory backend, which serves none of its.
+    /// registration is dropped: `Ok(None)` if that VM process has windows already (connected to a
+    /// second memory backend, which serves none of its), or `Err` if probing an incumbent
+    /// non-`pidfs` pidfd fails unexpectedly (preserving the existing registration).
     pub(super) fn register(
         self: &Arc<Self>,
         identity: PeerIdentity,
         window: Window,
-    ) -> Option<Registered> {
+    ) -> std::io::Result<Option<Registered>> {
         let mut table = self.0.lock().unwrap();
         let Table { next_token, entries } = &mut *table;
         match entries.entry(identity.key) {
             #[cfg(target_os = "linux")]
             std::collections::hash_map::Entry::Occupied(mut occupied) => {
                 if let Some(existing_pidfd) = occupied.get().pidfd.as_deref() {
-                    match pidfd_live(existing_pidfd.as_fd()) {
-                        // On pre-6.9 kernels (`ProcStart`), the previously registered process has
-                        // already exited and been reaped, so this is a new process that reused
-                        // `(pid, starttime)` before the old backend finished tearing down.
-                        Ok(false) => {
-                            let token = *next_token;
-                            *next_token = next_token.wrapping_add(1);
-                            occupied.insert(RegisteredWindow {
-                                token,
-                                window,
-                                pidfd: identity.pidfd,
-                            });
-                            return Some(Registered {
-                                windows: self.clone(),
-                                key: identity.key,
-                                token,
-                            });
-                        }
-                        Ok(true) => {}
-                        Err(err) => {
-                            log::warn!(
-                                "cladefsd: checking existing VM pidfd during window registration: \
-                                 {err}"
-                            );
-                        }
+                    // On pre-6.9 kernels (`ProcStart`), re-verify the incumbent pidfd: if that
+                    // process has already been reaped (`Ok(false)`), this is a new process that
+                    // reused `(pid, starttime)` before the old backend finished tearing down.
+                    // Unexpected probe errors (e.g. `EPERM`) propagate without disturbing the
+                    // existing registration rather than masquerading as a duplicate backend.
+                    if !pidfd_live(existing_pidfd.as_fd())? {
+                        let token = *next_token;
+                        *next_token = next_token.wrapping_add(1);
+                        occupied.insert(RegisteredWindow { token, window, pidfd: identity.pidfd });
+                        return Ok(Some(Registered {
+                            windows: self.clone(),
+                            key: identity.key,
+                            token,
+                        }));
                     }
                 }
-                None
+                Ok(None)
             }
             #[cfg(not(target_os = "linux"))]
-            std::collections::hash_map::Entry::Occupied(_) => None,
+            std::collections::hash_map::Entry::Occupied(_) => Ok(None),
             std::collections::hash_map::Entry::Vacant(vacant) => {
                 let token = *next_token;
                 *next_token = next_token.wrapping_add(1);
@@ -309,7 +308,7 @@ impl Windows {
                     #[cfg(target_os = "linux")]
                     pidfd: identity.pidfd,
                 });
-                Some(Registered { windows: self.clone(), key: identity.key, token })
+                Ok(Some(Registered { windows: self.clone(), key: identity.key, token }))
             }
         }
     }
@@ -381,30 +380,46 @@ fn parse_fdinfo_pid(fdinfo: &str) -> std::io::Result<libc::pid_t> {
         .map_err(|err| std::io::Error::other(format!("pidfd fdinfo Pid `{raw}`: {err}")))
 }
 
-/// Parses field 22 (`starttime`, in clock ticks since boot) of `/proc/<pid>/stat`, verifying that
-/// field 1 matches `expected_pid`.
+/// Parses field 22 (`starttime`, in clock ticks since boot) of `/proc/<pid>/stat` from raw bytes,
+/// verifying that field 1 matches `expected_pid`.
 ///
-/// Field 2 (`comm`) is enclosed in `(...)` and may contain spaces, newlines, or parentheses,
-/// whereas fields 3..52 never contain `')'`, so splitting at the last `')'` locates field 3
-/// (`state`) unambiguously.
+/// Linux emits field 2 (`comm`) as raw bytes inside `(...)`, which may contain non-UTF-8 bytes,
+/// spaces, newlines, or parentheses. Fields 1 and 3..52 are pure ASCII and never contain `')'`, so
+/// splitting on the last `b')'` skips `comm` without requiring it to be valid UTF-8.
 #[cfg(target_os = "linux")]
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-fn parse_proc_stat_starttime(stat: &str, expected_pid: libc::pid_t) -> std::io::Result<u64> {
-    let (before_comm, after_comm) = stat
-        .rsplit_once(')')
+fn parse_proc_stat_starttime(stat: &[u8], expected_pid: libc::pid_t) -> std::io::Result<u64> {
+    let close = stat
+        .iter()
+        .rposition(|&b| b == b')')
         .ok_or_else(|| std::io::Error::other("/proc/<pid>/stat missing ')' after comm"))?;
-    let (pid_str, _) = before_comm
-        .split_once(" (")
+    let (before_comm, after_close) = stat
+        .split_at_checked(close)
+        .ok_or_else(|| std::io::Error::other("/proc/<pid>/stat split after comm"))?;
+    let (_, after_comm) = after_close
+        .split_first()
+        .ok_or_else(|| std::io::Error::other("/proc/<pid>/stat missing ')' after comm"))?;
+    // Field 1 (`pid`) precedes the first `b" ("` before `comm`.
+    let open = before_comm
+        .windows(2)
+        .position(|pair| pair == b" (")
         .ok_or_else(|| std::io::Error::other("/proc/<pid>/stat missing ' (' before comm"))?;
+    let (pid_bytes, _) = before_comm
+        .split_at_checked(open)
+        .ok_or_else(|| std::io::Error::other("/proc/<pid>/stat split before comm"))?;
+    let pid_str = std::str::from_utf8(pid_bytes)
+        .map_err(|err| std::io::Error::other(format!("/proc/<pid>/stat pid utf-8: {err}")))?
+        .trim();
     let pid = pid_str
-        .trim()
         .parse::<libc::pid_t>()
         .map_err(|err| std::io::Error::other(format!("/proc/<pid>/stat pid `{pid_str}`: {err}")))?;
     if pid != expected_pid {
         return Err(std::io::Error::other(format!("/proc/{expected_pid}/stat reported pid {pid}")));
     }
+    let after_str = std::str::from_utf8(after_comm)
+        .map_err(|err| std::io::Error::other(format!("/proc/<pid>/stat tail utf-8: {err}")))?;
     // Field 3 (`state`) is index 0 after `')'`, so field 22 (`starttime`) is index 19.
-    let raw = after_comm
+    let raw = after_str
         .split_ascii_whitespace()
         .nth(19)
         .ok_or_else(|| std::io::Error::other("/proc/<pid>/stat missing field 22 (starttime)"))?;
@@ -424,11 +439,11 @@ fn pidfs_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
     Ok(ProcessIdentity::Pidfs(stat.st_ino))
 }
 
-/// Identifies a non-`pidfs` pidfd (Linux 6.5–6.8, where pidfds live on `anon_inodefs` and share
-/// one inode): reads its PID from `/proc/self/fdinfo/<pidfd>` and its boot-relative start time
-/// from `/proc/<pid>/stat`, verifying `pidfd` is still live (`pidfd_send_signal(0)`) both before
-/// and after so non-pidfds are rejected (`EBADF`) and `/proc/<pid>/stat` cannot belong to a
-/// different process that recycled the PID.
+/// Identifies a non-`pidfs` pidfd (pre-6.9 kernels with `SO_PEERPIDFD`, where pidfds live on
+/// `anon_inodefs` and share one inode): reads its PID from `/proc/self/fdinfo/<pidfd>` and its
+/// boot-relative start time from `/proc/<pid>/stat`, verifying `pidfd` is still live
+/// (`pidfd_send_signal(0)`) both before and after so non-pidfds are rejected (`EBADF`) and
+/// `/proc/<pid>/stat` cannot belong to a different process that recycled the PID.
 #[cfg(target_os = "linux")]
 fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
     if !pidfd_live(pidfd)? {
@@ -444,7 +459,7 @@ fn legacy_identity(pidfd: BorrowedFd<'_>) -> std::io::Result<ProcessIdentity> {
             "pidfd has non-positive Pid {pid} in fdinfo (outside this PID namespace)"
         )));
     }
-    let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+    let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
         Ok(stat) => stat,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if !pidfd_live(pidfd)? {
@@ -533,23 +548,32 @@ mod tests {
         // Fields 3..22 after `)`: state + 18 fields + starttime (field 22 = index 19).
         let tail = "S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 999";
         let normal = format!("1234 (firecracker) {tail}\n");
-        assert_eq!(parse_proc_stat_starttime(&normal, 1234).unwrap(), 987_654_321);
+        assert_eq!(parse_proc_stat_starttime(normal.as_bytes(), 1234).unwrap(), 987_654_321);
 
         // `comm` containing spaces, nested parens, `" ("`, and a newline.
         let weird_comm = format!("42 (a (weird)\n (proc) ) name) {tail}\n");
-        assert_eq!(parse_proc_stat_starttime(&weird_comm, 42).unwrap(), 987_654_321);
+        assert_eq!(parse_proc_stat_starttime(weird_comm.as_bytes(), 42).unwrap(), 987_654_321);
+
+        // `comm` containing raw non-UTF-8 bytes (legal Linux task name via PR_SET_NAME / argv[0]).
+        let mut non_utf8_comm = b"77 (vm\xff\xfe(a)\n\x80) ".to_vec();
+        non_utf8_comm.extend_from_slice(tail.as_bytes());
+        non_utf8_comm.push(b'\n');
+        assert_eq!(parse_proc_stat_starttime(&non_utf8_comm, 77).unwrap(), 987_654_321);
 
         // Mismatched PID.
-        assert!(parse_proc_stat_starttime(&normal, 1235).is_err());
+        assert!(parse_proc_stat_starttime(normal.as_bytes(), 1235).is_err());
         // Missing `)` or ` (`.
-        assert!(parse_proc_stat_starttime("1234 (unterminated S 1 2", 1234).is_err());
-        assert!(parse_proc_stat_starttime("1234 no-open) S 1 2", 1234).is_err());
+        assert!(parse_proc_stat_starttime(b"1234 (unterminated S 1 2", 1234).is_err());
+        assert!(parse_proc_stat_starttime(b"1234 no-open) S 1 2", 1234).is_err());
         // Too few fields (only 19 fields after `)`, missing index 19 / field 22).
-        let short = "1234 (fc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18";
+        let short = b"1234 (fc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18";
         assert!(parse_proc_stat_starttime(short, 1234).is_err());
         // Non-numeric starttime.
-        let bad_time = "1234 (fc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 oops";
+        let bad_time = b"1234 (fc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 oops";
         assert!(parse_proc_stat_starttime(bad_time, 1234).is_err());
+        // Non-UTF-8 in the numeric tail is still rejected.
+        let bad_tail = b"1234 (fc) S \xff 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987";
+        assert!(parse_proc_stat_starttime(bad_tail, 1234).is_err());
     }
 
     #[test]
@@ -574,12 +598,15 @@ mod tests {
         // Windows registration and lookup via host identity (`pidfs` on 6.9+, `ProcStart` on 6.8).
         let windows = Arc::new(Windows::default());
         let peer_id = peer_identity(&fd1).expect("peer_identity");
-        let reg = windows.register(peer_id, make_window("extents", 4096)).expect("first register");
+        let reg = windows
+            .register(peer_id, make_window("extents", 4096))
+            .unwrap()
+            .expect("first register");
         assert_eq!(windows.of(fd2.as_fd()).unwrap().unwrap().len("extents"), Some(4096));
 
-        // Duplicate registration for the same process is refused.
+        // Duplicate registration for the same process is refused with `Ok(None)`.
         let dup_id = peer_identity(&fd1).expect("dup peer_identity");
-        assert!(windows.register(dup_id, make_window("extents", 8192)).is_none());
+        assert!(windows.register(dup_id, make_window("extents", 8192)).unwrap().is_none());
 
         // Different live process gets None.
         let mut child = Command::new("/bin/sleep")
@@ -634,7 +661,7 @@ mod tests {
         assert!(starttime > 0, "expected non-zero starttime");
 
         // Matches `/proc/self/stat` directly.
-        let self_stat = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let self_stat = std::fs::read("/proc/self/stat").unwrap();
         assert_eq!(parse_proc_stat_starttime(&self_stat, self_pid).unwrap(), starttime);
 
         // Register using the legacy path (explicitly exercising `ProcStart` even on 6.9+ kernels).
@@ -644,19 +671,21 @@ mod tests {
                 PeerIdentity { key: key1, pidfd: Some(self_fd1.clone()) },
                 make_window("extents", 16384),
             )
+            .unwrap()
             .expect("legacy register");
         assert_eq!(
-            windows.of_key(key2, self_fd2.as_fd()).unwrap().unwrap().len("extents"),
+            windows.of_with(self_fd2.as_fd(), legacy_identity).unwrap().unwrap().len("extents"),
             Some(16384)
         );
 
-        // Duplicate registration for the same live process is refused.
+        // Duplicate registration for the same live process is refused with `Ok(None)`.
         assert!(
             windows
                 .register(
                     PeerIdentity { key: key1, pidfd: Some(self_fd1.clone()) },
                     make_window("extents", 32768),
                 )
+                .unwrap()
                 .is_none()
         );
 
@@ -666,7 +695,7 @@ mod tests {
         assert!(windows.of_key(recycled_time, self_fd2.as_fd()).unwrap().is_none());
 
         drop(reg);
-        assert!(windows.of_key(key2, self_fd2.as_fd()).unwrap().is_none());
+        assert!(windows.of_with(self_fd2.as_fd(), legacy_identity).unwrap().is_none());
 
         // PID-reuse case 2: child process exits and is reaped while its legacy registration is
         // still in `Windows`. Even if a new live process somehow had the exact same `(pid,
@@ -688,21 +717,23 @@ mod tests {
                 PeerIdentity { key: child_key, pidfd: Some(child_fd.clone()) },
                 make_window("old", 4096),
             )
+            .unwrap()
             .expect("register child");
+        // Verify the exact legacy resolver (`of_with(..., legacy_identity)`) finds the window
+        // while the child is alive, then maps `ESRCH` to `Ok(None)` once reaped.
         assert_eq!(
-            windows.of_key(child_key, child_fd.as_fd()).unwrap().unwrap().len("old"),
+            windows.of_with(child_fd.as_fd(), legacy_identity).unwrap().unwrap().len("old"),
             Some(4096)
         );
 
         let _ = child.kill();
         let _ = child.wait();
 
-        // After reaping, `legacy_identity` fails with `ESRCH` and `Windows::of` returns `Ok(None)`.
         assert_eq!(
             legacy_identity(child_fd.as_fd()).unwrap_err().raw_os_error(),
             Some(libc::ESRCH)
         );
-        assert!(windows.of(child_fd.as_fd()).unwrap().is_none());
+        assert!(windows.of_with(child_fd.as_fd(), legacy_identity).unwrap().is_none());
 
         // Lookup with a live pidfd against the same `(pid, starttime)` key MUST return `Ok(None)`
         // because the registered pidfd is reaped.
@@ -714,6 +745,7 @@ mod tests {
                 PeerIdentity { key: key1, pidfd: Some(self_fd1.clone()) },
                 make_window("self", 4096),
             )
+            .unwrap()
             .expect("register self");
         assert!(windows.of_key(key1, child_fd.as_fd()).unwrap().is_none());
         drop(live_self);
@@ -725,6 +757,7 @@ mod tests {
                 PeerIdentity { key: child_key, pidfd: Some(self_fd1.clone()) },
                 make_window("new", 8192),
             )
+            .unwrap()
             .expect("replace reaped entry");
         drop(stale_reg);
         assert_eq!(
@@ -734,12 +767,59 @@ mod tests {
         drop(new_reg);
         assert!(windows.of_key(child_key, self_fd2.as_fd()).unwrap().is_none());
 
-        // `legacy_identity` rejects a non-pidfd on `anon_inodefs` (`eventfd` -> `EBADF`).
+        // `legacy_identity` and `of_with` reject a non-pidfd on `anon_inodefs` (`eventfd` ->
+        // `EBADF`).
         // SAFETY: Creates an eventfd; owned below.
         let efd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
         assert!(efd >= 0);
         // SAFETY: Fresh descriptor returned by `eventfd`.
-        let efd = unsafe { OwnedFd::from_raw_fd(efd) };
+        let efd = Arc::new(unsafe { OwnedFd::from_raw_fd(efd) });
         assert_eq!(legacy_identity(efd.as_fd()).unwrap_err().raw_os_error(), Some(libc::EBADF));
+        assert_eq!(
+            windows
+                .of_with(efd.as_fd(), legacy_identity)
+                .err()
+                .expect("eventfd lookup must fail")
+                .raw_os_error(),
+            Some(libc::EBADF)
+        );
+
+        // If probing an incumbent non-pidfs descriptor fails with a non-ESRCH error (e.g. `EPERM`
+        // or `EBADF`), `register` propagates the error rather than reporting a duplicate (`Ok(None)`)
+        // and preserves the existing registration until dropped.
+        let err_key = ProcessIdentity::ProcStart { pid: self_pid, starttime: u64::MAX };
+        let incumbent = windows
+            .register(
+                PeerIdentity { key: err_key, pidfd: Some(efd.clone()) },
+                make_window("incumbent", 4096),
+            )
+            .unwrap()
+            .expect("insert incumbent");
+        let err = windows
+            .register(
+                PeerIdentity { key: err_key, pidfd: Some(self_fd1.clone()) },
+                make_window("challenger", 8192),
+            )
+            .err()
+            .expect("probe error must propagate");
+        assert_eq!(err.raw_os_error(), Some(libc::EBADF));
+        // Incumbent was preserved (still fails with the same incumbent probe error).
+        let err_again = windows
+            .register(
+                PeerIdentity { key: err_key, pidfd: Some(self_fd1.clone()) },
+                make_window("challenger", 8192),
+            )
+            .err()
+            .expect("incumbent must still be present");
+        assert_eq!(err_again.raw_os_error(), Some(libc::EBADF));
+        drop(incumbent);
+        let replaced = windows
+            .register(
+                PeerIdentity { key: err_key, pidfd: Some(self_fd1.clone()) },
+                make_window("after-drop", 8192),
+            )
+            .unwrap()
+            .expect("register after incumbent dropped");
+        drop(replaced);
     }
 }

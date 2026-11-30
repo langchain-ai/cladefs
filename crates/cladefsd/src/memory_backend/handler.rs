@@ -824,7 +824,11 @@ impl Vm {
             let identity = (vm.peer.identity())
                 .map_err(|err| format!("the VM process of its windows: {err}"))?;
             let window = window::Window::new(lens, requests, vm.bell.clone());
-            let registered = vm.tenant.memory_windows().register(identity, window);
+            let registered = vm
+                .tenant
+                .memory_windows()
+                .register(identity, window)
+                .map_err(|err| format!("registering the VM process's windows: {err}"))?;
             vm.registered = Some(registered.ok_or("its VM process has another memory backend")?);
         }
         vm.events = read_on(stream, vm.gone.clone(), vm.bell.clone());
