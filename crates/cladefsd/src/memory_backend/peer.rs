@@ -23,8 +23,9 @@ pub(super) use macos::Peer;
 mod linux {
     use super::getsockopt;
     use std::fs::File;
-    use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
 
     /// `SO_PEERPIDFD` (`include/uapi/asm-generic/socket.h`).
     const SO_PEERPIDFD: libc::c_int = 77;
@@ -32,7 +33,7 @@ mod linux {
     /// A VM process, connected.
     pub(in super::super) struct Peer {
         pid: libc::pid_t,
-        pidfd: OwnedFd,
+        pidfd: Arc<OwnedFd>,
     }
 
     impl Peer {
@@ -43,20 +44,15 @@ mod linux {
             let mut pidfd: libc::c_int = -1;
             getsockopt(stream, libc::SOL_SOCKET, SO_PEERPIDFD, &mut pidfd)?;
             // SAFETY: The descriptor the kernel just made, this process's alone.
-            let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+            let pidfd = Arc::new(unsafe { OwnedFd::from_raw_fd(pidfd) });
             let peer = Self { pid: cred.pid, pidfd };
             peer.check()?;
             Ok(peer)
         }
 
-        /// Its pidfd.
-        pub fn pidfd(&self) -> BorrowedFd<'_> {
-            self.pidfd.as_fd()
-        }
-
-        /// It again: its own pidfd, for another thread.
+        /// It again: shares its pidfd, for another thread.
         pub fn try_clone(&self) -> std::io::Result<Self> {
-            Ok(Self { pid: self.pid, pidfd: self.pidfd.try_clone()? })
+            Ok(Self { pid: self.pid, pidfd: self.pidfd.clone() })
         }
 
         /// Fails if the process is gone (`ESRCH`): what was read of its PID since may be another's.
@@ -112,9 +108,9 @@ mod linux {
             self.check()
         }
 
-        /// What names it among all processes ever: its pidfd's inode (`window::identity`).
-        pub fn identity(&self) -> std::io::Result<u64> {
-            super::super::window::identity(self.pidfd())
+        /// What names it among all processes ever (`window::peer_identity`).
+        pub fn identity(&self) -> std::io::Result<super::super::window::PeerIdentity> {
+            super::super::window::peer_identity(&self.pidfd)
         }
     }
 }
@@ -155,7 +151,7 @@ mod macos {
 
         /// What names it among all processes ever: none on macOS, which serves no windows (board
         /// 15017).
-        pub fn identity(&self) -> std::io::Result<u64> {
+        pub fn identity(&self) -> std::io::Result<super::super::window::PeerIdentity> {
             Err(std::io::ErrorKind::Unsupported.into())
         }
     }

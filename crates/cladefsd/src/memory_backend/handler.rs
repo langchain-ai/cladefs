@@ -529,7 +529,7 @@ pub(super) struct Bell {
 }
 
 impl Bell {
-    fn new() -> std::io::Result<Self> {
+    pub(super) fn new() -> std::io::Result<Self> {
         let mut fds = [-1; 2];
         // SAFETY: Makes a pipe into `fds`, whose two descriptors this process owns at once.
         if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
