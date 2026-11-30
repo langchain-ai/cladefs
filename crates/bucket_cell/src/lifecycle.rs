@@ -385,6 +385,9 @@ mod full_ops {
         let crosses = layout::crosses(cell, child.tenant);
         let refused = match head::get(bucket, cell).await {
             Err(error) => Some(error),
+            // cladefs: a shredded cell's versions can never be forked into new cells, ephemeral or
+            // bucket-backed, even on a host not yet told of the shred (board 14739).
+            Ok(Some(head)) if head.shredded => Some(crate::keys::shredded(cell)),
             Ok(head) => {
                 let named = head.as_ref().and_then(|head| head.version(version));
                 match named.filter(|named| named.at == origin.at && named.epoch == origin.epoch) {
@@ -535,10 +538,18 @@ mod full_ops {
             failpoint!("ephemeral::promote_referred");
         }
         if matches!(promoted, Promoted::Ready(_)) && check_decommissioned().await? {
-            if let Err(err) = abandon_promotion(bucket, child, incarnation).await {
-                log::warn!("cladefs: undoing promoted head for {child}: {err}");
-            }
-            if let Some(origin) = origin {
+            // Only retire the parent clone reference if this rollback actually ended `child`'s
+            // unpromoted head; if another host took over promotion or already promoted `child`,
+            // retiring `refs/` would let GC delete the live promoted cell's inherited extents
+            // (board 15250).
+            let abandoned = match abandon_promotion(bucket, child, incarnation).await {
+                Ok((_, ended_here)) => ended_here,
+                Err(err) => {
+                    log::warn!("cladefs: undoing promoted head for {child}: {err}");
+                    false
+                }
+            };
+            if abandoned && let Some(origin) = origin {
                 let key = layout::reference(origin.parent, origin.at, child);
                 if let Err(err) = retire_one(bucket, &key).await {
                     log::warn!("cladefs: undoing promoted clone ref for {child}: {err}");
@@ -1074,18 +1085,18 @@ pub(crate) async fn abandon_promotion(
     bucket: &impl Bucket,
     child: CellId,
     incarnation: u64,
-) -> Result<Head, Error> {
+) -> Result<(Head, bool), Error> {
     change(bucket, child, Start::Read, |found| match found {
         None => Err(Error::NoCell),
         Some(found)
             if found.deleted() || found.end != 0 || found.promoting != Some(incarnation) =>
         {
-            Ok(Step::Stop(found))
+            Ok(Step::Stop((found, false)))
         }
         Some(found) => {
             let holder = found.holder;
             let abandoned = ended(found, holder);
-            Ok(Step::Write(abandoned.clone(), abandoned))
+            Ok(Step::Write(abandoned.clone(), (abandoned, true)))
         }
     })
     .await
@@ -2776,7 +2787,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15250: promote_ephemeral decommission rollback retires parent clone reference even when abandon_promotion did not delete the head, causing GC data loss on live promoted cells"]
     fn promote_ephemeral_stale_decommission_rollback_must_not_retire_live_promoted_ref() {
         use crate::Writer;
         use crate::batch::{Commit, SegmentBuilder};

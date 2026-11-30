@@ -1505,7 +1505,7 @@ async fn abandon(
             }
         }
         let abandoned = match writes {
-            Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?,
+            Writes::Some => lifecycle::abandon_promotion(bucket, cell, incarnation).await?.0,
             Writes::None => {
                 let made = match head.made {
                     crate::record::Made::Clone(origin) => {
@@ -3072,7 +3072,6 @@ mod tests {
     /// of it, which takes the shredded cell's DEKs, rewrapped under its own KEK, for good: the
     /// host's later `forget(Scope::Cell)` revokes only the shredded cell's own rings.
     #[test]
-    #[ignore = "board 14739: an ephemeral fork of a shredded cell's version is never refused"]
     fn ephemeral_forks_of_a_shredded_cells_versions_are_refused() {
         block_on(async {
             let objects: Arc<InMemory> = Arc::new(InMemory::new());
@@ -3106,6 +3105,12 @@ mod tests {
             let forked =
                 lifecycle::fork_ephemeral(&*bucket, test_cell(8), 0xa, origin, (0x2a, keys));
             assert_eq!(forked.await, Err(crate::keys::shredded(cell)));
+            // And the ephemeral reference written before checking the head was undone.
+            let ref_key = layout::ephemeral_reference(cell, at, 0x2a, test_cell(8));
+            assert!(
+                bucket::get(&*bucket, &ref_key).await.unwrap().is_none(),
+                "ephemeral reference for refused shredded fork must be undone"
+            );
         });
     }
 
@@ -5024,7 +5029,6 @@ mod tests {
     /// (`keys_at` -> `newest_to`) selects aborted `checkpoints/1.1` instead of replaying live
     /// segment `1.2`, permanently deleting live version 1's segment `1.2`!
     #[test]
-    #[ignore = "board 15052: GC deletes live version segment when unacknowledged earlier-epoch checkpoint exists"]
     fn unacknowledged_earlier_epoch_checkpoint_does_not_cause_gc_to_delete_live_version_segment() {
         use crate::cell::Kind as CellKind;
         use crate::keys::testing as test_keys;

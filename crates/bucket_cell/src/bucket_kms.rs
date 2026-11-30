@@ -449,13 +449,16 @@ async fn shred_buckets_inner(
     };
 
     // Determine whether the home bucket is under a named external KMS or a bucket KMS.
+    // A registry entry with `details.kms == None` and `details.master_key_id == Some(_)` explicitly
+    // designates `BucketKms` and must never inherit host `CLADEFS_KMS` (board 15296).
     let own_num = own.unwrap_or(NAMED);
     let own_named: Option<String> = match own_override {
         Some(named) => named.map(str::to_owned),
-        None => own
-            .and_then(&entry_of)
-            .and_then(|e| e.details.kms)
-            .or_else(|| vars.get(KMS_VAR).map(str::to_owned)),
+        None => match own.and_then(&entry_of) {
+            Some(e) if e.details.kms.is_some() => e.details.kms,
+            Some(e) if e.details.master_key_id.is_some() => None,
+            _ => vars.get(KMS_VAR).map(str::to_owned),
+        },
     };
     match own_named {
         Some(url) => shredded.named.push((own_num, url)),
@@ -471,10 +474,11 @@ async fn shred_buckets_inner(
         let entry = entry_of(number);
         async move {
             let bucket_vars = vars.numbered(number);
-            let recorded_kms = entry
-                .as_ref()
-                .and_then(|e| e.details.kms.as_deref())
-                .or_else(|| bucket_vars.get(KMS_VAR));
+            let recorded_kms = match entry.as_ref() {
+                Some(e) if e.details.kms.is_some() => e.details.kms.as_deref(),
+                Some(e) if e.details.master_key_id.is_some() => None,
+                _ => bucket_vars.get(KMS_VAR),
+            };
             if let Some(url) = recorded_kms {
                 return (number, Ok(Shred::Named(url.to_owned())));
             }
@@ -2780,7 +2784,6 @@ mod tests {
     /// skipping tombstoning `tenants/<T>/kek` there and never publishing `TenantShredded` to
     /// `events`.
     #[test]
-    #[ignore = "board 15296: keyless shred_buckets inherits host CLADEFS_KMS into BucketKms member buckets, bypassing shredding"]
     fn keyless_shred_buckets_must_destroy_bucket_kms_member_even_when_host_sets_cladefs_kms() {
         use crate::identity::Details;
 

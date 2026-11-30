@@ -1000,12 +1000,42 @@ impl CachingKms {
         self.shredded.lock().unwrap().contains(&cell)
     }
 
-    /// How many times the control API had the host forget `tenant`'s keys
-    /// ([`CachingKms::revoked`]): what an open, which takes its keys over awaits, compares as it
-    /// ends, a forget meanwhile having revoked the rings registered then, not its own (board
-    /// 14810).
-    fn told_epoch(&self, tenant: u64) -> u64 {
-        self.ledger.lock().unwrap().refused.told_epochs.get(&tenant).copied().unwrap_or(0)
+    /// Snapshots both the control-API revocation epoch (`told_epochs`) and every per-KMS
+    /// revocation epoch (`by_epochs`) for `tenant`: what an open (`keys::ring`), which takes its
+    /// keys over awaits, compares as it ends so neither a control-API `forget` (board 14810) nor a
+    /// KMS-reported `revoked_at` (board 15096) can be raced past by an in-flight unwrap.
+    fn revocation_snapshot(&self, tenant: u64) -> (u64, BTreeMap<KmsKey, u64>) {
+        let ledger = self.ledger.lock().unwrap();
+        let told = ledger.refused.told_epochs.get(&tenant).copied().unwrap_or(0);
+        let by = ledger
+            .refused
+            .by_epochs
+            .iter()
+            .filter(|((_, of), _)| *of == tenant)
+            .map(|((key, _), &epoch)| (key.clone(), epoch))
+            .collect();
+        (told, by)
+    }
+
+    /// Whether `cell`'s tenant was revoked (by control API or by `cell`'s KMS) since `since` was
+    /// taken, or is currently refused.
+    fn revoked_since(&self, cell: CellId, (told, by): &(u64, BTreeMap<KmsKey, u64>)) -> bool {
+        let key = self.key_of(cell);
+        let ledger = self.ledger.lock().unwrap();
+        if ledger.refused.told_epochs.get(&cell.tenant).copied().unwrap_or(0) != *told {
+            return true;
+        }
+        if let Some(key) = key {
+            let now =
+                ledger.refused.by_epochs.get(&(key.clone(), cell.tenant)).copied().unwrap_or(0);
+            let before = by.get(&key).copied().unwrap_or(0);
+            if now != before || ledger.refused.of(Some(&key), cell.tenant).is_some() {
+                return true;
+            }
+        } else if ledger.refused.of(None, cell.tenant).is_some() {
+            return true;
+        }
+        false
     }
 
     /// cladefs: probes the KMS of `cell`'s bucket with a throwaway wrap to see whether a previous
@@ -1144,6 +1174,12 @@ impl CachingKms {
         self.takings.lock().unwrap().entries.retain(|(cell, _), _| {
             cell.tenant != tenant
                 || (!all_buckets && !buckets.contains(&crate::objectid::bucket_of(cell.id)))
+        });
+        // Revoke and zeroize every registered live Ring for this tenant in the affected buckets
+        // (board 15096), matching `CachingKms::forget`.
+        self.revoke_rings(|cell| {
+            cell.tenant == tenant
+                && (all_buckets || buckets.contains(&crate::objectid::bucket_of(cell.id)))
         });
         let callback = self.on_revoked.lock().unwrap().clone();
         if let Some(callback) = callback {
@@ -2112,8 +2148,9 @@ pub async fn ring(
     head: &Head,
     writes: bool,
 ) -> Result<Arc<Ring>, Error> {
-    // Before any KEK is asked for: a forget of its tenant from here on is one it answers to.
-    let told = keys.kms.told_epoch(cell.tenant);
+    // Before any KEK is asked for: a forget or KMS-reported revocation of its tenant from here on
+    // is one it answers to (board 14810, board 15096).
+    let before_revocation = keys.kms.revocation_snapshot(cell.tenant);
     let mut state = RingState::default();
     state.take(keys, cell, head).await?;
     if writes {
@@ -2131,17 +2168,17 @@ pub async fn ring(
             owner: Some(cell),
             kms: Some(Arc::downgrade(&keys.kms)),
         });
-        // Every ring produced through a KMS is registered so `forget` revokes and zeroizes it
-        // in place (TASK-637, board 2704).
+        // Every ring produced through a KMS is registered so `forget` and `revoked_at` revoke and
+        // zeroize it in place (TASK-637, board 2704, board 15096).
         keys.kms.register_ring(&ring);
         if keys.kms.is_shredded(cell) {
             ring.revoke();
         }
-        // Its tenant forgotten since it began, a KEK the KMS answered before then in it: that
-        // forget revoked the rings registered as it ran, not this one, registered after. Refused
-        // as the host refuses the tenant now (board 14810). A forget after this look revokes it,
-        // registered before it.
-        if keys.kms.told_epoch(cell.tenant) != told {
+        // Its tenant forgotten or KMS-revoked since this open began, a KEK the KMS answered before
+        // then in it: that revocation revoked the rings registered as it ran, not this one,
+        // registered after. Refused as the host refuses the tenant now (board 14810, board 15096).
+        // A revocation after this look revokes it, registered before it.
+        if keys.kms.revoked_since(cell, &before_revocation) {
             ring.revoke();
             let forgotten = || Error::Kms(format!("tenant {} forgotten", cell.tenant));
             return Err(keys.kms.refuses(cell).unwrap_or_else(forgotten));
@@ -3323,28 +3360,63 @@ mod tests {
         assert!(version.of(TEST_CELL.id).dek(key_id).is_none());
     }
 
-    /// TASK-606 (board 2608) & TASK-545 (board 2486): `inheriting` probes the KMS on a transient
-    /// refusal so a fork succeeds once the KMS answers again, and refuses to fork a shredded
-    /// cell both locally (`forget`) and remotely (`head.shredded` in `finish_fork`).
+    /// TASK-606 (board 2608), TASK-545 (board 2486) & board 15096: `revoked_at` immediately
+    /// revokes the revoked tenant's own live rings, while `inheriting` from an unrevoked
+    /// cross-tenant ring referencing a transiently refused ancestor probes the KMS so forks
+    /// recover once the KMS answers again; and shredded cells are refused both locally (`forget`)
+    /// and remotely (`head.shredded` in `finish_fork`).
     #[test]
     fn inheriting_recovers_via_kms_probe_and_refuses_shredded_cells() {
         let (_dir, counted, kms) = kms();
         let bucket = Direct(SimBucket::new());
+        let tenant2 = TEST_CELL.tenant + 1;
+        counted.inner().create(tenant2).unwrap();
         block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
         let (held, keys) = taken(&bucket, &kms, TEST_CELL, 5, None);
         let source = block_on(ring(&bucket, &keys, TEST_CELL, &held.head, true)).unwrap();
-        // Simulate a transient KMS refusal (key temporarily revoked, heard by a KMS call via
-        // `revoked_at`, then restored): probing in `inheriting` must clear it and succeed without
-        // reopening the kept store (TASK-606 / board 2608).
+
+        // Cross-tenant cell in tenant 2 that inherits TEST_CELL's keys (e.g. from a shared
+        // version): not owned by tenant 1, so a transient revocation of tenant 1 leaves tenant 2's
+        // ring live while setting `kms.refuses(TEST_CELL)`.
+        let cross_cell = CellId { tenant: tenant2, id: 89 };
+        let cross_child = crate::layout::Child { cell: cross_cell, owner: 2 };
+        let mut cross_inherited = block_on(inheriting(&kms, &source, cross_child)).unwrap();
+        let given = cross_inherited.spend().unwrap();
+        let mut cross_head = Head::of(
+            crate::record::Made::Clone(crate::layout::Origin {
+                parent: TEST_CELL,
+                at: 0,
+                epoch: 1,
+            }),
+            2,
+        );
+        cross_head.keks.extend(given.kek);
+        let (deks, inherited) = given.deks.unwrap();
+        cross_head.deks = deks;
+        cross_head.inherited = inherited;
+        cross_inherited.left(&cross_head.keks);
+        cross_inherited.made();
+        let cross_keys = CellKeys::of(cross_cell, &cross_head, kms.clone());
+        let cross_source =
+            block_on(ring(&bucket, &cross_keys, cross_cell, &cross_head, true)).unwrap();
+
+        // Simulate a transient KMS refusal for tenant 1 (key temporarily revoked, heard by a KMS
+        // call via `revoked_at`, then restored): tenant 1's own ring is revoked immediately
+        // (board 15096), while probing in `inheriting` from tenant 2's ring clears the transient
+        // refusal once tenant 1 is unrevoked (TASK-606 / board 2608).
         counted.inner().revoke(TEST_CELL.tenant).unwrap();
         assert!(block_on(kms.new_kek(TEST_CELL)).is_err());
         assert!(kms.refuses(TEST_CELL).is_some());
+        assert!(source.is_revoked(), "revoked_at must revoke tenant 1's own ring (board 15096)");
+        assert!(!cross_source.is_revoked(), "tenant 2's ring is not owned by tenant 1");
         counted.inner().unrevoke(TEST_CELL.tenant).unwrap();
-        let child =
-            crate::layout::Child { cell: CellId { tenant: TEST_CELL.tenant, id: 90 }, owner: 1 };
-        let forked = block_on(inheriting(&kms, &source, child)).map(drop);
+        let child = crate::layout::Child { cell: CellId { tenant: tenant2, id: 90 }, owner: 2 };
+        let forked = block_on(inheriting(&kms, &cross_source, child)).map(drop);
         assert!(forked.is_ok(), "transient refusal must recover via KMS probe: {forked:?}");
         assert_eq!(kms.refuses(TEST_CELL), None);
+
+        // Reopen tenant 1's ring after unrevoke to test shred refusal locally and remotely.
+        let source = block_on(ring(&bucket, &keys, TEST_CELL, &held.head, true)).unwrap();
 
         // Shred the cell in the bucket: a remote host whose ring was not forgotten yet still gets
         // refused by `lifecycle::fork_version_keyed` checking `head.shredded` (TASK-545 / board
@@ -3593,7 +3665,6 @@ mod tests {
     /// in place nor fails concurrent in-flight `keys::ring()` opens (which only check `told_epoch`,
     /// ignoring `by_epochs`), leaving active DEKs live even when an `on_revoked` callback is wired.
     #[test]
-    #[ignore = "board 15096: CachingKms::revoked_at leaves registered rings and in-flight opens unrevoked"]
     fn kms_reported_revocation_revokes_registered_rings_and_refuses_in_flight_opens() {
         let dir = tempfile::tempdir().unwrap();
         let local = Arc::new(LocalKms::open(dir.path().join("kms")).unwrap());
