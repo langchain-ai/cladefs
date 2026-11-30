@@ -6125,4 +6125,61 @@ mod tests {
         reopened.read(ext_a, 0, &mut got).unwrap();
         assert_eq!(got, data_a);
     }
+
+    /// Freeing an open large `Packing::Own` extent pushes its fixed `open_extent_path(extent)`
+    /// into `state.unreferenced.doomed`. Because the extent was never sealed, it is not marked
+    /// spent, so reopening the same `ExtentId` before that `doomed` entry is flushed calls
+    /// `create_raw` at the exact same path without cancelling the pending unlink. When the prior
+    /// commit's `flush()` runs, `self.remove(pending.doomed)` unlinks the live reopened raw file
+    /// out from under the open extent, causing the subsequent `commit()` (`seal_own` ->
+    /// `link_fresh_own`) to fail with non-transient `ENOENT` and permanently fail the cell.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "board 15270: flush of prior free() unlinks newly recreated open_extent_path(extent) and permanently poisons cell with ENOENT"]
+    async fn flush_of_prior_free_must_not_unlink_reopened_own_extent_raw_file() {
+        let dir = crate::MemDir::new();
+        let description = Description {
+            block_size: 4096,
+            capacity: 16 << 20,
+            cell: bucket_cell::layout::test_cell(1),
+        };
+        let options = Options { large_extent: 4096, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let ext = ExtentId::new(1, 1);
+
+        let random_bytes = |mut state: u64, len: usize| -> Vec<u8> {
+            let mut out = vec![0u8; len];
+            for byte in &mut out {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = state as u8;
+            }
+            out
+        };
+        let data1 = random_bytes(0x1122_3344_5566_7788, 8192);
+        let data2 = random_bytes(0x99aa_bbcc_ddee_ff01, 8192);
+
+        // 1. Open `ext` as a large `Packing::Own` raw file at `open_extent_path(ext)`.
+        cell.write(ext, 0, &data1).await.unwrap();
+        // 2. Free the unsealed extent -> queues `open_extent_path(ext)` in `unreferenced.doomed`.
+        cell.free(ext).unwrap();
+        // 3. Ordered commit moves `doomed` into `self.durability` (not yet flushed).
+        cell.commit_ordered(None).await.unwrap();
+        // 4. Reopen the same `ExtentId` as a large `Packing::Own` raw file -> `create_raw`
+        //    unlinks the old file and creates a brand-new live file at `open_extent_path(ext)`.
+        cell.write(ext, 0, &data2).await.unwrap();
+        // 5. Flushing commit 1 executes `self.remove(pending.doomed)` and unlinks the NEW live
+        //    `open_extent_path(ext)`!
+        cell.flush().await.unwrap();
+        // 6. Committing the reopened extent must succeed (and not poison the cell with ENOENT).
+        cell.commit(None).await.expect(
+            "commit of reopened Packing::Own extent must succeed after flushing prior free",
+        );
+
+        let mut got = vec![0u8; data2.len()];
+        cell.read(ext, 0, &mut got).unwrap();
+        assert_eq!(got, data2);
+        cell.close().await.unwrap();
+    }
 }

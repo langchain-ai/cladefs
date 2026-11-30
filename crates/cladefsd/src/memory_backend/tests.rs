@@ -3211,3 +3211,96 @@ fn disk_discard_must_respect_window_mapping_budget() {
         budget.windows
     );
 }
+
+/// `Vm::resize_disk` calls `disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush())`
+/// without first committing `disk.dirty`, durably committing any uncommitted `discard_disk`
+/// staged in `disk.blocks` while leaving concurrent dirty guest writes in RAM uncommitted.
+/// On crash/reboot before the next `window.commit`, previously committed data on discarded
+/// pages is permanently wiped to zeros (and a discarded-then-rewritten page becomes neither
+/// old nor new data — silently corrupted to zeros).
+#[test]
+#[ignore = "board 15269: Vm::resize_disk flushes disk.blocks without committing disk.dirty, durably committing uncommitted discards"]
+fn disk_resize_must_not_commit_uncommitted_discard() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let initial_size: u64 = 1 << 20;
+    let grown_size: u64 = 2 << 20;
+    let window_len: u64 = 4 << 20;
+
+    let disk_path = versions.dir.path().join("f-disk-resize-discard");
+    {
+        let cell = MemoryCell::open(&versions.socket, &disk_path, initial_size).unwrap();
+        cell.write(0, &vec![0xABu8; ps as usize]).unwrap();
+        cell.write(ps, &vec![0xBCu8; ps as usize]).unwrap();
+        cell.write(initial_size - ps, &vec![0x11u8; ps as usize]).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+    }
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) = versions.serve_fork(
+        versions.version,
+        "disk-resize-discard-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(initial_size));
+
+    // Materialize node 0, then issue an UNCOMMITTED discard of pages 0 and 1 and rewrite page 1
+    // in guest RAM (leaving page 1 dirty in `disk.dirty`, uncommitted).
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0xABu8; ps as usize]);
+    assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, 2 * ps)), Ok(()));
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+    unsafe {
+        std::ptr::write_bytes(base.add(ps as usize), 0xCD, ps as usize);
+    }
+
+    // Grow cell capacity and resize the disk online WITHOUT calling `window.commit`.
+    runtime.block_on(disk_cell.set_capacity(grown_size * 2)).unwrap();
+    assert_eq!(runtime.block_on(window.resize_disk("disk", disk_cell.clone(), grown_size)), Ok(()));
+
+    // Shut down VM without calling `window.commit` (crash before next guest REQ_OP_FLUSH).
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    // Reopen a fresh `BlockDevice`: page 1 must hold either its pre-discard committed bytes
+    // (`0xBC`) if resize did not commit dirty state, or its post-rewrite bytes (`0xCD`) if
+    // resize committed coherently — NEVER all zeros; and uncommitted discard of page 0 must not
+    // have wiped committed `0xAB` without a commit.
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    let mut got0 = vec![0u8; ps as usize];
+    let mut got1 = vec![0u8; ps as usize];
+    assert_eq!(fresh_blocks.read(0, &mut got0).unwrap(), ps as usize);
+    assert_eq!(fresh_blocks.read(ps, &mut got1).unwrap(), ps as usize);
+    assert_eq!(
+        got0,
+        vec![0xABu8; ps as usize],
+        "Vm::resize_disk durably committed an uncommitted discard of page 0 (wiped committed 0xAB \
+         to zeros without window.commit); page 1 became 0x{:02x} (expected 0xBC or 0xCD)",
+        got1[0]
+    );
+    assert!(
+        got1 == vec![0xBCu8; ps as usize] || got1 == vec![0xCDu8; ps as usize],
+        "Vm::resize_disk corrupted discarded-then-rewritten page 1 to 0x{:02x} (neither committed \
+         0xBC nor dirty 0xCD)",
+        got1[0]
+    );
+}
