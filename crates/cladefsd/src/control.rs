@@ -1068,7 +1068,7 @@ impl Cladefsd for Control {
                 if ephemeral {
                     return Err(saying(
                         Errno::ENOTSUP,
-                        "ephemeral import is only supported for EXT4/XFS block-device cells"
+                        "ephemeral import is only supported for EXT4/XFS/RAW block-device cells"
                             .to_owned(),
                     ));
                 }
@@ -1092,10 +1092,11 @@ impl Cladefsd for Control {
                 };
                 (made, version)
             }
-            ImportFilesystem::Ext4 | ImportFilesystem::Xfs => {
+            ImportFilesystem::Ext4 | ImportFilesystem::Xfs | ImportFilesystem::Raw => {
                 let disk_fs = match fs {
                     ImportFilesystem::Ext4 => cladefs_fs::import::DiskFs::Ext4,
                     ImportFilesystem::Xfs => cladefs_fs::import::DiskFs::Xfs,
+                    ImportFilesystem::Raw => cladefs_fs::import::DiskFs::Raw,
                     ImportFilesystem::Fxfs => unreachable!(),
                 };
                 let options =

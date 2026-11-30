@@ -12,7 +12,7 @@
 //! cladefsctl take CAPACITY TENANT/CELL [TOKEN]
 //! cladefsctl place TENANT/CELL TOKEN
 //! cladefsctl sync TENANT/CELL
-//! cladefsctl import [--fs fxfs|ext4|xfs] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF]
+//! cladefsctl import [--fs fxfs|ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF]
 //! cladefsctl import-memory [--version] [--tenant TENANT] FILE
 //! cladefsctl fork [--tenant TENANT] TENANT/CELL
 //! cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION
@@ -495,7 +495,7 @@ mod cli {
          cladefsctl take CAPACITY TENANT/CELL [TOKEN] | \
          cladefsctl place TENANT/CELL TOKEN | \
          cladefsctl sync TENANT/CELL | \
-         cladefsctl import [--fs fxfs|ext4|xfs] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
+         cladefsctl import [--fs fxfs|ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
          cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
          cladefsctl fork [--tenant TENANT] TENANT/CELL | \
          cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
@@ -1027,8 +1027,9 @@ mod cli {
                                     "fxfs" => ImportFilesystem::Fxfs,
                                     "ext4" => ImportFilesystem::Ext4,
                                     "xfs" => ImportFilesystem::Xfs,
+                                    "raw" => ImportFilesystem::Raw,
                                     _ => bail!(
-                                        "unknown --fs {given:?} (expected fxfs, ext4, or xfs)"
+                                        "unknown --fs {given:?} (expected fxfs, ext4, xfs, or raw)"
                                     ),
                                 };
                                 tail

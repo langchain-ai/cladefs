@@ -1132,7 +1132,24 @@ fn cladefsctl_and_daemon_import_disk_cells() {
         .into_inner();
     assert_eq!(eph.version, 0);
 
-    // 4. Combining ephemeral + make_version is refused with INVALID_ARGUMENT (EINVAL).
+    // 4. Raw sparse disk image import via `cladefsctl import --fs raw --version`.
+    let raw_img = dir.path().join("raw.img");
+    let raw_file =
+        std::fs::File::options().write(true).create(true).truncate(true).open(&raw_img).unwrap();
+    raw_file.set_len(8 << 20).unwrap();
+    std::os::unix::fs::FileExt::write_all_at(&raw_file, b"RAWIMAGE", 0).unwrap();
+    drop(raw_file);
+    let (ok, said, stderr) = cladefsctl(
+        &control,
+        &["import", "--fs", "raw", "--version", "16777216", raw_img.to_str().unwrap()],
+    );
+    assert!(ok, "cladefsctl import --fs raw --version failed: {stderr}");
+    let raw_parts: Vec<&str> = said.split_whitespace().collect();
+    assert_eq!(raw_parts.len(), 2, "expected '<cell> <version>', got {said:?}");
+    let raw_ver = u64::from_str_radix(raw_parts[1], 16).unwrap();
+    assert_ne!(raw_ver, 0);
+
+    // 5. Combining ephemeral + make_version is refused with INVALID_ARGUMENT (EINVAL).
     let bad = daemon
         .runtime
         .block_on(daemon.client.import_image(ImportImageRequest {

@@ -6,25 +6,31 @@
 //! `VIRTIO_EXTENT_F_DISK` / `/dev/vextN` DAX disks).
 //!
 //! Imports OCI image layouts (`index.json` + `blobs/sha256/...`), single-layer tar archives
-//! (gzipped or plain, e.g. `docker export`), or plain host directories into a sparse ext4 or XFS
-//! filesystem stored directly inside a `block_device::BlockDevice` cell without requiring root
-//! mount privileges on the host.
+//! (gzipped or plain, e.g. `docker export`), plain host directories, or caller-built raw sparse
+//! disk image files into a sparse ext4, XFS, or raw filesystem stored directly inside a
+//! `block_device::BlockDevice` cell.
 //!
-//! The pipeline has three stages:
+//! For OCI/tar/host-directory imports, the pipeline has three stages:
 //!
 //! 1. **Virtual tree resolution ([`DiskImporter`])**: validates untrusted tar/OCI inputs at the
 //!    boundary, applies layers bottom-up with full OCI whiteout semantics (`.wh.NAME`,
 //!    `.wh..wh..opq`, in any entry order), preserves permissions (`0o7777`), arbitrary `uid`/`gid`,
 //!    `mtime`/`atime`, symlinks, hard links, char/block devices, FIFOs, sparse holes, and extended
 //!    attributes (`SCHILY.xattr.*`), and spills only non-zero file chunks to a private temp file.
-//! 2. **Unprivileged filesystem materialization ([`DiskFs`])**: builds a sparse ext4 (`mke2fs -d -`
-//!    + batched `debugfs`) or XFS (`mkfs.xfs -m reflink=0 -p` + batched `xfs_db`) image sized to
-//!    exact page-aligned `disk_size` bytes (`<= window_len`, compatible with online grow).
+//! 2. **Filesystem materialization ([`DiskFs`])**: builds a sparse ext4 (`mke2fs -d -` + batched
+//!    `debugfs`) or XFS image (`mkfs.xfs -m reflink=0` populated via a private mount-namespace
+//!    loopback mount as root for full POSIX fidelity — hard links, arbitrary bytes/spaces in names
+//!    and symlink targets, and all xattr namespaces — with an unprivileged `mkfs.xfs -p` +
+//!    `xfs_db` fallback) sized to exact page-aligned `disk_size` bytes (`<= window_len`,
+//!    compatible with online grow).
 //! 3. **Sparse `BlockDevice` write**: walks only allocated data regions (`SEEK_DATA`/`SEEK_HOLE`)
 //!    while stripping any zero pages (`runs_of_zeros`), evicting temp-file pages from the host OS
 //!    page cache (`POSIX_FADV_DONTNEED`), and writing into `BlockDevice` with
 //!    `max_extent_blocks: 512` (under `local_cell`'s 4 MiB `large_extent` threshold) in one atomic
 //!    commit.
+//!
+//! For [`DiskFs::Raw`], stage 3 streams the caller-built raw sparse image file directly into
+//! `BlockDevice` without host `mkfs` or mount.
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 use super::Unfinished;
@@ -88,12 +94,16 @@ pub enum DiskFs {
     /// FIFOs, and all xattr namespaces (`security.capability`, `user.*`, `trusted.*`, `system.*`).
     Ext4,
     /// Stock XFS (`-b size=4096`, `-m reflink=0`), mountable with `-o dax=always` and resizable
-    /// online via `xfs_growfs`; minimum capacity 300 MiB. Preserves regular files (sparse),
-    /// directories, permissions (`0o7777`), arbitrary uid/gid, mtime/atime, symlinks, device
-    /// nodes, FIFOs, and `user.*` xattrs on regular files. Features XFS's unprivileged protofile
-    /// cannot represent (hard links, non-`user.*` xattrs, xattrs on non-regular files, or
-    /// whitespace in file names) are refused with `ENOTSUP` rather than silently dropped.
+    /// online via `xfs_growfs`; minimum capacity 300 MiB. When running as root with
+    /// `CAP_SYS_ADMIN` and `/dev/loop-control`, populates the freshly formatted image via a
+    /// private mount-namespace loopback mount with full POSIX fidelity (hard links, arbitrary
+    /// bytes/spaces/control chars in file names and symlink targets, and all xattr namespaces).
+    /// When unprivileged, falls back to `mkfs.xfs -p` + `xfs_db`, refusing features the protofile
+    /// cannot represent with `ENOTSUP` rather than silently dropping them.
     Xfs,
+    /// Caller-built raw sparse disk image file (e.g. XFS or ext4), streamed directly into
+    /// `BlockDevice` via `SEEK_DATA`/`SEEK_HOLE` without running `mkfs` or mounting on the host.
+    Raw,
 }
 
 impl DiskFs {
@@ -102,14 +112,16 @@ impl DiskFs {
         match self {
             Self::Ext4 => MIN_EXT4_BYTES,
             Self::Xfs => MIN_XFS_BYTES,
+            Self::Raw => u64::from(cladefs_core::OpenCell::BLOCK_SIZE),
         }
     }
 
-    /// Lowercase name for diagnostics and CLI parsing (`ext4` or `xfs`).
+    /// Lowercase name for diagnostics and CLI parsing (`ext4`, `xfs`, or `raw`).
     pub fn name(self) -> &'static str {
         match self {
             Self::Ext4 => "ext4",
             Self::Xfs => "xfs",
+            Self::Raw => "raw",
         }
     }
 }
@@ -202,7 +214,11 @@ pub async fn import_disk_keeping_on(
     }
     #[cfg(all(target_os = "linux", not(madsim)))]
     {
-        // Fail fast on missing/unreadable source before allocating a cell directory or ID.
+        // Fail fast on missing/unreadable or invalid source before allocating a cell directory or
+        // ID.
+        if options.fs == DiskFs::Raw {
+            validate_raw_image_source(source, reference, disk_size)?;
+        }
         let source_owned = source.to_owned();
         let ref_owned = reference.map(str::to_owned);
         if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
@@ -241,6 +257,10 @@ pub async fn import_disk_keeping_on(
             crate::storage::Kind::Memory => unreachable!("created on disk"),
         };
         let populate = move || -> Result<(), Error> {
+            if options.fs == DiskFs::Raw {
+                return stream_sparse_image_to_block_device(&source_owned, disk_size, device)
+                    .map_err(Error::new);
+            }
             let mut importer =
                 DiskImporter::new_in(disk_size, options.fs, scratch_parent.as_deref())?;
             importer.apply_path(&source_owned, ref_owned.as_deref())?;
@@ -1089,6 +1109,10 @@ impl DiskImporter {
         match self.fs {
             DiskFs::Ext4 => self.materialize_ext4(image_path),
             DiskFs::Xfs => self.materialize_xfs(image_path),
+            DiskFs::Raw => Err(refused(
+                "DiskFs::Raw streams a prebuilt image directly via import_disk; it does not \
+                 materialize tar/OCI layers",
+            )),
         }
     }
 
@@ -1487,6 +1511,385 @@ impl DiskImporter {
 
     #[cfg(all(target_os = "linux", not(madsim)))]
     fn materialize_xfs(&mut self, image_path: &Path) -> anyhow::Result<()> {
+        // SAFETY: `geteuid` has no preconditions or side effects.
+        let is_root = unsafe { libc::geteuid() == 0 };
+        if is_root {
+            match self.try_materialize_xfs_mounted(image_path)? {
+                MountedXfsOutcome::Done => return Ok(()),
+                MountedXfsOutcome::Unavailable => {}
+            }
+        }
+        self.materialize_xfs_proto(image_path)
+    }
+
+    /// Formats `image_path` with `mkfs.xfs -b size=4096 -m reflink=0` and populates it directly
+    /// through a host loopback XFS mount inside a dedicated one-shot thread's private mount
+    /// namespace (`CLONE_NEWNS` + `MS_PRIVATE`). Supports full POSIX fidelity: hard links,
+    /// arbitrary non-UTF-8/space/control-char filenames and symlink targets, all xattr namespaces,
+    /// device nodes, FIFOs, suid/sgid/sticky modes, arbitrary uid/gid, and nanosecond timestamps.
+    ///
+    /// Returns `Ok(MountedXfsOutcome::Unavailable)` if the current environment lacks mount or
+    /// loop-device privileges (`EPERM`/`EACCES`/`ENOENT`/`ENODEV`) so the caller can fall back to
+    /// the unprivileged protofile path.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn try_materialize_xfs_mounted(&self, image_path: &Path) -> anyhow::Result<MountedXfsOutcome> {
+        use std::ffi::CString;
+        use std::process::Command;
+
+        let mkfs_xfs = find_tool("mkfs.xfs")?;
+        let mnt_path = self.scratch.path().join("xfs-mnt");
+        std::fs::create_dir_all(&mnt_path)
+            .with_context(|| format!("creating {}", mnt_path.display()))?;
+        let mnt_cstr = CString::new(mnt_path.as_os_str().as_bytes())
+            .map_err(|_| refused("mount path contains NUL"))?;
+
+        // Run inside a dedicated one-shot OS thread so `unshare(CLONE_NEWNS)` never pollutes a
+        // reused Tokio blocking worker thread; when this thread exits, the private mount namespace
+        // disappears automatically even on panic.
+        std::thread::scope(|scope| {
+            let handle = std::thread::Builder::new()
+                .name("cladefs-xfs-mount".into())
+                .spawn_scoped(scope, || -> anyhow::Result<MountedXfsOutcome> {
+                    // 1. Enter a private mount namespace before touching mounts or loop devices.
+                    // SAFETY: `CLONE_NEWNS` is safe on a dedicated thread in a multi-threaded
+                    // process; it detaches only this thread's mount namespace.
+                    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
+                            return Ok(MountedXfsOutcome::Unavailable);
+                        }
+                        return Err(err).context("unshare(CLONE_NEWNS) for XFS import");
+                    }
+                    // SAFETY: Making `/` recursively private in our fresh mount namespace ensures
+                    // our temporary XFS mount is invisible to the rest of the host.
+                    let priv_rc = unsafe {
+                        libc::mount(
+                            std::ptr::null(),
+                            c"/".as_ptr(),
+                            std::ptr::null(),
+                            libc::MS_REC | libc::MS_PRIVATE,
+                            std::ptr::null(),
+                        )
+                    };
+                    if priv_rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if matches!(err.raw_os_error(), Some(libc::EPERM | libc::EACCES)) {
+                            return Ok(MountedXfsOutcome::Unavailable);
+                        }
+                        return Err(err).context("making private mount namespace for XFS import");
+                    }
+
+                    // Probe `/dev/loop-control` before paying for `mkfs.xfs`.
+                    let loop_ctl = match open_loop_control() {
+                        Ok(ctl) => ctl,
+                        Err(err)
+                            if matches!(
+                                err.raw_os_error(),
+                                Some(libc::EPERM | libc::EACCES | libc::ENOENT | libc::ENODEV)
+                            ) =>
+                        {
+                            return Ok(MountedXfsOutcome::Unavailable);
+                        }
+                        Err(err) => return Err(err).context("opening /dev/loop-control"),
+                    };
+
+                    // 2. Create and format the fresh sparse XFS image (host kernel never mounts
+                    // untrusted metadata — only this freshly created filesystem).
+                    let img = File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(image_path)
+                        .with_context(|| format!("creating {}", image_path.display()))?;
+                    img.set_len(self.disk_size)
+                        .with_context(|| format!("sizing {}", image_path.display()))?;
+                    drop(img);
+
+                    let output = Command::new(&mkfs_xfs)
+                        .args(["-q", "-b", "size=4096", "-m", "reflink=0"])
+                        .arg(image_path)
+                        .output()
+                        .with_context(|| format!("running {}", mkfs_xfs.display()))?;
+                    if !output.status.success() {
+                        let err_text = String::from_utf8_lossy(&output.stderr);
+                        if is_enospc_message(&err_text) {
+                            return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                                "mkfs.xfs ran out of space: {}",
+                                err_text.trim()
+                            )));
+                        }
+                        bail!("mkfs.xfs failed ({}): {}", output.status, err_text.trim());
+                    }
+
+                    // 3. Attach a free loop device (`LO_FLAGS_AUTOCLEAR`) and mount XFS with
+                    // `MS_NODEV | MS_NOSUID | MS_NOEXEC` and `nouuid`.
+                    let loop_dev = LoopDevice::attach(&loop_ctl, image_path)?;
+                    drop(loop_ctl);
+
+                    // SAFETY: All C strings are NUL-terminated; `loop_dev` and `mnt_cstr` remain
+                    // valid for the call.
+                    let mnt_rc = unsafe {
+                        libc::mount(
+                            loop_dev.path_cstr.as_ptr(),
+                            mnt_cstr.as_ptr(),
+                            c"xfs".as_ptr(),
+                            libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+                            c"nouuid".as_ptr().cast(),
+                        )
+                    };
+                    if mnt_rc != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if matches!(
+                            err.raw_os_error(),
+                            Some(libc::EPERM | libc::EACCES | libc::ENODEV)
+                        ) {
+                            return Ok(MountedXfsOutcome::Unavailable);
+                        }
+                        return Err(err).with_context(|| {
+                            format!(
+                                "mounting XFS loop device {} at {}",
+                                loop_dev.path_cstr.to_string_lossy(),
+                                mnt_path.display()
+                            )
+                        });
+                    }
+                    let guard = MountedXfsGuard { mnt: mnt_cstr.clone(), active: true };
+
+                    // 4. Populate the mounted XFS tree, flush cleanly, and unmount synchronously
+                    // before detaching the loop device.
+                    self.populate_mounted_xfs(&mnt_path)?;
+                    guard.unmount()?;
+                    drop(loop_dev);
+                    Ok(MountedXfsOutcome::Done)
+                })
+                .context("spawning XFS mount helper thread")?;
+            handle.join().unwrap_or_else(|_| Err(anyhow::anyhow!("XFS mount helper panicked")))
+        })
+    }
+
+    /// Populates a freshly mounted XFS root directory at `mnt_path` from `self.inodes`, preserving
+    /// hard links, arbitrary raw byte filenames/symlink targets, arbitrary uid/gid, exact `0o7777`
+    /// modes, all xattr namespaces, device nodes, FIFOs, sparse files, and nanosecond timestamps.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn populate_mounted_xfs(&self, mnt_path: &Path) -> anyhow::Result<()> {
+        use std::ffi::CString;
+        use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+
+        let mnt_cstr = CString::new(mnt_path.as_os_str().as_bytes())
+            .map_err(|_| refused("mount path contains NUL"))?;
+        // SAFETY: `mnt_cstr` is NUL-terminated; opens the fresh mount root directory.
+        let raw_mnt_fd = unsafe {
+            libc::open(
+                mnt_cstr.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if raw_mnt_fd < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("opening XFS mount root {}", mnt_path.display()));
+        }
+        // SAFETY: `raw_mnt_fd` is a newly opened valid file descriptor.
+        let mnt_fd = unsafe { OwnedFd::from_raw_fd(raw_mnt_fd) };
+
+        let entries = self.walk_preorder();
+        let mut created_non_dirs: HashMap<u64, CString> = HashMap::new();
+        let mut dirs_postorder: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut io_buf = vec![0u8; CHUNK];
+
+        for (path, ino) in &entries {
+            let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
+            if path.is_empty() {
+                dirs_postorder.push((Vec::new(), *ino));
+                continue;
+            }
+            let rel_cstr =
+                CString::new(path.as_slice()).map_err(|_| refused("entry path contains NUL"))?;
+            let label = String::from_utf8_lossy(path);
+
+            if let Some(first_rel) = created_non_dirs.get(ino) {
+                // Hard link to an already-created non-directory inode inside the same mount.
+                // SAFETY: `mnt_fd` is a valid directory fd; both relative paths are NUL-terminated
+                // and validated to stay within `mnt_fd` (no leading `/`, no `.` or `..`).
+                if unsafe {
+                    libc::linkat(
+                        mnt_fd.as_raw_fd(),
+                        first_rel.as_ptr(),
+                        mnt_fd.as_raw_fd(),
+                        rel_cstr.as_ptr(),
+                        0,
+                    )
+                } != 0
+                {
+                    return Err(map_xfs_io_err(
+                        std::io::Error::last_os_error(),
+                        format!("linking {label:?}"),
+                    ));
+                }
+                continue;
+            }
+
+            match &inode.kind {
+                InodeKind::Dir(_) => {
+                    // Create with 0o700 so child creation succeeds even if final mode is read-only;
+                    // final owner/mode/xattrs/times are applied bottom-up in postorder below.
+                    // SAFETY: `mnt_fd` is open and `rel_cstr` is a validated relative C string.
+                    if unsafe { libc::mkdirat(mnt_fd.as_raw_fd(), rel_cstr.as_ptr(), 0o700) } != 0 {
+                        return Err(map_xfs_io_err(
+                            std::io::Error::last_os_error(),
+                            format!("creating directory {label:?}"),
+                        ));
+                    }
+                    dirs_postorder.push((path.clone(), *ino));
+                }
+                InodeKind::File(data) => {
+                    // SAFETY: `mnt_fd` is open and `rel_cstr` is a validated relative C string.
+                    let raw_fd = unsafe {
+                        libc::openat(
+                            mnt_fd.as_raw_fd(),
+                            rel_cstr.as_ptr(),
+                            libc::O_WRONLY
+                                | libc::O_CREAT
+                                | libc::O_EXCL
+                                | libc::O_NOFOLLOW
+                                | libc::O_CLOEXEC,
+                            0o600 as libc::c_uint,
+                        )
+                    };
+                    if raw_fd < 0 {
+                        return Err(map_xfs_io_err(
+                            std::io::Error::last_os_error(),
+                            format!("creating file {label:?}"),
+                        ));
+                    }
+                    // SAFETY: `raw_fd` is a newly opened valid file descriptor.
+                    let mut file = unsafe { File::from_raw_fd(raw_fd) };
+                    self.write_sparse_file_data(data, &mut file, &mut io_buf, &label)?;
+                    apply_fd_metadata(file.as_raw_fd(), inode, &label)?;
+                    drop(file);
+                    created_non_dirs.insert(*ino, rel_cstr);
+                }
+                InodeKind::Symlink(target) => {
+                    let target_cstr = CString::new(target.as_slice())
+                        .map_err(|_| refused("symlink target contains NUL"))?;
+                    // SAFETY: `mnt_fd` is open; `target_cstr` and `rel_cstr` are NUL-terminated.
+                    if unsafe {
+                        libc::symlinkat(target_cstr.as_ptr(), mnt_fd.as_raw_fd(), rel_cstr.as_ptr())
+                    } != 0
+                    {
+                        return Err(map_xfs_io_err(
+                            std::io::Error::last_os_error(),
+                            format!("creating symlink {label:?}"),
+                        ));
+                    }
+                    apply_at_metadata(mnt_fd.as_raw_fd(), mnt_path, path, &rel_cstr, inode, false)?;
+                    created_non_dirs.insert(*ino, rel_cstr);
+                }
+                InodeKind::CharDevice { major, minor } => {
+                    let dev = libc::makedev(*major, *minor);
+                    // SAFETY: `mnt_fd` is open and `rel_cstr` is a validated relative C string.
+                    if unsafe {
+                        libc::mknodat(
+                            mnt_fd.as_raw_fd(),
+                            rel_cstr.as_ptr(),
+                            libc::S_IFCHR | 0o600,
+                            dev,
+                        )
+                    } != 0
+                    {
+                        return Err(map_xfs_io_err(
+                            std::io::Error::last_os_error(),
+                            format!("creating char device {label:?}"),
+                        ));
+                    }
+                    apply_at_metadata(mnt_fd.as_raw_fd(), mnt_path, path, &rel_cstr, inode, true)?;
+                    created_non_dirs.insert(*ino, rel_cstr);
+                }
+                InodeKind::BlockDevice { major, minor } => {
+                    let dev = libc::makedev(*major, *minor);
+                    // SAFETY: `mnt_fd` is open and `rel_cstr` is a validated relative C string.
+                    if unsafe {
+                        libc::mknodat(
+                            mnt_fd.as_raw_fd(),
+                            rel_cstr.as_ptr(),
+                            libc::S_IFBLK | 0o600,
+                            dev,
+                        )
+                    } != 0
+                    {
+                        return Err(map_xfs_io_err(
+                            std::io::Error::last_os_error(),
+                            format!("creating block device {label:?}"),
+                        ));
+                    }
+                    apply_at_metadata(mnt_fd.as_raw_fd(), mnt_path, path, &rel_cstr, inode, true)?;
+                    created_non_dirs.insert(*ino, rel_cstr);
+                }
+                InodeKind::Fifo => {
+                    // SAFETY: `mnt_fd` is open and `rel_cstr` is a validated relative C string.
+                    if unsafe {
+                        libc::mknodat(
+                            mnt_fd.as_raw_fd(),
+                            rel_cstr.as_ptr(),
+                            libc::S_IFIFO | 0o600,
+                            0,
+                        )
+                    } != 0
+                    {
+                        return Err(map_xfs_io_err(
+                            std::io::Error::last_os_error(),
+                            format!("creating fifo {label:?}"),
+                        ));
+                    }
+                    apply_at_metadata(mnt_fd.as_raw_fd(), mnt_path, path, &rel_cstr, inode, true)?;
+                    created_non_dirs.insert(*ino, rel_cstr);
+                }
+            }
+        }
+
+        // Apply directory owner, mode, xattrs, and timestamps bottom-up (children before parents,
+        // ending at root `/`) so child creation never clobbers parent `mtime`.
+        for (path, ino) in dirs_postorder.into_iter().rev() {
+            let inode = self.inodes.get(&ino).ok_or_else(|| refused("missing dir inode"))?;
+            if path.is_empty() {
+                apply_fd_metadata(mnt_fd.as_raw_fd(), inode, "/")?;
+            } else {
+                let rel_cstr =
+                    CString::new(path.as_slice()).map_err(|_| refused("dir path contains NUL"))?;
+                let label = String::from_utf8_lossy(&path);
+                // SAFETY: `mnt_fd` is open and `rel_cstr` names a directory created above.
+                let raw_dir_fd = unsafe {
+                    libc::openat(
+                        mnt_fd.as_raw_fd(),
+                        rel_cstr.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if raw_dir_fd < 0 {
+                    return Err(map_xfs_io_err(
+                        std::io::Error::last_os_error(),
+                        format!("opening directory {label:?} for metadata"),
+                    ));
+                }
+                // SAFETY: `raw_dir_fd` is a newly opened valid file descriptor.
+                let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+                apply_fd_metadata(dir_fd.as_raw_fd(), inode, &label)?;
+            }
+        }
+
+        // SAFETY: `mnt_fd` is an open directory fd on the mounted XFS filesystem.
+        if unsafe { libc::syncfs(mnt_fd.as_raw_fd()) } != 0 {
+            return Err(map_xfs_io_err(
+                std::io::Error::last_os_error(),
+                "syncfs on populated XFS mount".to_owned(),
+            ));
+        }
+        drop(mnt_fd);
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn materialize_xfs_proto(&mut self, image_path: &Path) -> anyhow::Result<()> {
         use std::process::{Command, Stdio};
 
         let mkfs_xfs = find_tool("mkfs.xfs")?;
@@ -1499,48 +1902,56 @@ impl DiskImporter {
         for (path, ino) in &entries {
             if !seen.insert(*ino) {
                 return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
-                    "XFS import does not support hard links (at {:?}); use ext4",
+                    "unprivileged XFS protofile import does not support hard links (at {:?}); \
+                     run as root for loopback XFS import, use --fs raw, or use --fs ext4",
                     String::from_utf8_lossy(path)
                 )));
             }
             let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
             if !path.is_empty() {
                 let path_str = std::str::from_utf8(path).map_err(|_| {
-                    anyhow::Error::new(Errno::ENOTSUP)
-                        .context("XFS import requires UTF-8 paths; use ext4")
+                    anyhow::Error::new(Errno::ENOTSUP).context(
+                        "unprivileged XFS protofile import requires UTF-8 paths; run as root, \
+                         use --fs raw, or use --fs ext4",
+                    )
                 })?;
                 if path_str.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
                     return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
-                        "XFS protofile/xfs_db import does not support whitespace or control \
-                         characters in path {path_str:?}; use ext4"
+                        "unprivileged XFS protofile/xfs_db import does not support whitespace or \
+                         control characters in path {path_str:?}; run as root, use --fs raw, or \
+                         use --fs ext4"
                     )));
                 }
             }
             if let InodeKind::Symlink(target) = &inode.kind {
                 let target_str = std::str::from_utf8(target).map_err(|_| {
-                    anyhow::Error::new(Errno::ENOTSUP)
-                        .context("XFS import requires UTF-8 symlink targets; use ext4")
+                    anyhow::Error::new(Errno::ENOTSUP).context(
+                        "unprivileged XFS protofile import requires UTF-8 symlink targets; run as \
+                         root, use --fs raw, or use --fs ext4",
+                    )
                 })?;
                 if target_str.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
                     return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
-                        "XFS protofile import does not support whitespace or control characters \
-                         in symlink target {target_str:?}; use ext4"
+                        "unprivileged XFS protofile import does not support whitespace or control \
+                         characters in symlink target {target_str:?}; run as root, use --fs raw, \
+                         or use --fs ext4"
                     )));
                 }
             }
             if !inode.xattrs.is_empty() {
                 if !matches!(inode.kind, InodeKind::File(_)) {
                     return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
-                        "XFS protofile import only supports extended attributes on regular files \
-                         (found on {:?}); use ext4",
+                        "unprivileged XFS protofile import only supports extended attributes on \
+                         regular files (found on {:?}); run as root, use --fs raw, or use --fs ext4",
                         String::from_utf8_lossy(path)
                     )));
                 }
                 for name in inode.xattrs.keys() {
                     if !name.starts_with(b"user.") {
                         return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
-                            "XFS protofile import only supports user.* extended attributes \
-                             without root (found {:?} on {:?}); use ext4",
+                            "unprivileged XFS protofile import only supports user.* extended \
+                             attributes without root (found {:?} on {:?}); run as root, use \
+                             --fs raw, or use --fs ext4",
                             String::from_utf8_lossy(name),
                             String::from_utf8_lossy(path)
                         )));
@@ -1612,7 +2023,9 @@ impl DiskImporter {
         }
 
         // Patch mtime, atime (XFS v5 bigtime encoding), and sticky bit (0o1000, which mkfs.xfs
-        // protofile's 3-digit octal mode omits) via one batched `xfs_db -x` invocation.
+        // protofile's 3-digit octal mode omits) via one batched `xfs_db -x` invocation reading
+        // commands from a scratch file (avoiding stdin/stdout pipe deadlocks on large trees,
+        // board 15289).
         let mut xfs_cmds = String::new();
         for (path, ino) in &entries {
             let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
@@ -1632,18 +2045,19 @@ impl DiskImporter {
             }
         }
         if !xfs_cmds.is_empty() {
-            let mut child = Command::new(&xfs_db)
+            let cmds_path = self.scratch.path().join("xfs_db.cmds");
+            std::fs::write(&cmds_path, xfs_cmds.as_bytes())
+                .with_context(|| format!("writing {}", cmds_path.display()))?;
+            let cmds_file = File::open(&cmds_path)
+                .with_context(|| format!("opening {}", cmds_path.display()))?;
+            let output = Command::new(&xfs_db)
                 .arg("-x")
                 .arg(image_path)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
+                .stdin(Stdio::from(cmds_file))
+                .stdout(Stdio::null())
                 .stderr(Stdio::piped())
-                .spawn()
-                .with_context(|| format!("spawning {}", xfs_db.display()))?;
-            let mut stdin = child.stdin.take().expect("piped stdin");
-            stdin.write_all(xfs_cmds.as_bytes()).context("writing xfs_db commands")?;
-            drop(stdin);
-            let output = child.wait_with_output().context("waiting for xfs_db")?;
+                .output()
+                .with_context(|| format!("running {}", xfs_db.display()))?;
             let err_text = String::from_utf8_lossy(&output.stderr);
             if !output.status.success() || !err_text.trim().is_empty() {
                 bail!("xfs_db failed ({}): {}", output.status, err_text.trim());
@@ -1747,25 +2161,40 @@ impl DiskImporter {
             .create_new(true)
             .open(dest)
             .with_context(|| format!("creating {}", dest.display()))?;
+        self.write_sparse_file_data(data, &mut out, io_buf, &dest.display().to_string())
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn write_sparse_file_data(
+        &self,
+        data: &FileData,
+        out: &mut File,
+        io_buf: &mut [u8],
+        label: &str,
+    ) -> anyhow::Result<()> {
         match data {
             FileData::Spill { size, chunks } => {
-                out.set_len(*size)?;
+                out.set_len(*size)
+                    .map_err(|err| map_xfs_io_err(err, format!("sizing {label:?}")))?;
                 for chunk in chunks {
                     let spill = self.spill.as_ref().expect("spill file exists for SpillChunk");
-                    out.seek(SeekFrom::Start(chunk.logical_offset))?;
+                    out.seek(SeekFrom::Start(chunk.logical_offset))
+                        .map_err(|err| map_xfs_io_err(err, format!("seeking {label:?}")))?;
                     let mut remaining = chunk.len;
                     let mut spill_off = chunk.spill_offset;
                     while remaining > 0 {
                         let want = (remaining as usize).min(io_buf.len());
                         spill.read_exact_at(&mut io_buf[..want], spill_off)?;
-                        out.write_all(&io_buf[..want])?;
+                        out.write_all(&io_buf[..want])
+                            .map_err(|err| map_xfs_io_err(err, format!("writing {label:?}")))?;
                         spill_off += want as u64;
                         remaining -= want as u64;
                     }
                 }
             }
             FileData::HostFile { path, size } => {
-                out.set_len(*size)?;
+                out.set_len(*size)
+                    .map_err(|err| map_xfs_io_err(err, format!("sizing {label:?}")))?;
                 let mut src = File::options()
                     .read(true)
                     .custom_flags(libc::O_NOFOLLOW)
@@ -1776,8 +2205,10 @@ impl DiskImporter {
                     let want = ((*size - offset) as usize).min(io_buf.len());
                     src.read_exact(&mut io_buf[..want])?;
                     for run in data_runs(&io_buf[..want]) {
-                        out.seek(SeekFrom::Start(offset + run.start as u64))?;
-                        out.write_all(&io_buf[run.start..run.end])?;
+                        out.seek(SeekFrom::Start(offset + run.start as u64))
+                            .map_err(|err| map_xfs_io_err(err, format!("seeking {label:?}")))?;
+                        out.write_all(&io_buf[run.start..run.end])
+                            .map_err(|err| map_xfs_io_err(err, format!("writing {label:?}")))?;
                     }
                     offset += want as u64;
                 }
@@ -1785,6 +2216,333 @@ impl DiskImporter {
         }
         Ok(())
     }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+enum MountedXfsOutcome {
+    Done,
+    Unavailable,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+struct MountedXfsGuard {
+    mnt: std::ffi::CString,
+    active: bool,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl MountedXfsGuard {
+    fn unmount(mut self) -> anyhow::Result<()> {
+        self.active = false;
+        // SAFETY: `self.mnt` is a valid NUL-terminated path of our private XFS mountpoint.
+        if unsafe { libc::umount2(self.mnt.as_ptr(), 0) } != 0 {
+            let err = std::io::Error::last_os_error();
+            // Detach best-effort so the mountpoint never leaks even if synchronous unmount failed.
+            // SAFETY: `self.mnt` is a valid NUL-terminated path.
+            let _ = unsafe { libc::umount2(self.mnt.as_ptr(), libc::MNT_DETACH) };
+            return Err(err).with_context(|| {
+                format!("unmounting XFS image at {}", self.mnt.to_string_lossy())
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl Drop for MountedXfsGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: `self.mnt` is a valid NUL-terminated path; lazy detach cleans up on error or
+            // unwind without blocking.
+            let _ = unsafe { libc::umount2(self.mnt.as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+struct LoopDevice {
+    /// Read-only fd kept open across `mount()` so `LO_FLAGS_AUTOCLEAR` keeps the loop device bound
+    /// until after `umount2()` and drop without holding an `O_RDWR` writer fd (Linux 6.5+
+    /// `BLK_OPEN_RESTRICT_WRITES` returns `EBUSY` if a writable fd is open on the block device
+    /// during `mount()`).
+    _keepalive_ro: File,
+    path_cstr: std::ffi::CString,
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn open_loop_control() -> std::io::Result<File> {
+    File::options().read(true).write(true).open("/dev/loop-control")
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl LoopDevice {
+    fn attach(ctl: &File, image_path: &Path) -> anyhow::Result<Self> {
+        use std::ffi::CString;
+        use std::os::fd::AsRawFd as _;
+
+        const LOOP_CTL_GET_FREE: u64 = 0x4C82;
+        const LOOP_SET_FD: u64 = 0x4C00;
+        const LOOP_CLR_FD: u64 = 0x4C01;
+        const LOOP_SET_STATUS64: u64 = 0x4C04;
+        const LO_FLAGS_AUTOCLEAR: u32 = 4;
+
+        #[repr(C)]
+        struct LoopInfo64 {
+            lo_device: u64,
+            lo_inode: u64,
+            lo_rdev: u64,
+            lo_offset: u64,
+            lo_sizelimit: u64,
+            lo_number: u32,
+            lo_encrypt_type: u32,
+            lo_encrypt_key_size: u32,
+            lo_flags: u32,
+            lo_file_name: [u8; 64],
+            lo_crypt_name: [u8; 64],
+            lo_encrypt_key: [u8; 32],
+            lo_init: [u64; 2],
+        }
+
+        let img = File::options()
+            .read(true)
+            .write(true)
+            .open(image_path)
+            .with_context(|| format!("opening {} for loop attach", image_path.display()))?;
+
+        for _ in 0..32 {
+            // SAFETY: `ctl` is an open `/dev/loop-control` fd; `LOOP_CTL_GET_FREE` takes no args.
+            let num = unsafe { libc::ioctl(ctl.as_raw_fd(), LOOP_CTL_GET_FREE as _) };
+            if num < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .context("LOOP_CTL_GET_FREE on /dev/loop-control");
+            }
+            let dev_path = format!("/dev/loop{num}");
+            let loop_rw = File::options()
+                .read(true)
+                .write(true)
+                .open(&dev_path)
+                .with_context(|| format!("opening {dev_path}"))?;
+            // SAFETY: Both `loop_rw` and `img` are open file descriptors; `LOOP_SET_FD` takes the
+            // backing file descriptor as an integer argument.
+            let set_rc = unsafe {
+                libc::ioctl(loop_rw.as_raw_fd(), LOOP_SET_FD as _, img.as_raw_fd() as libc::c_long)
+            };
+            if set_rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::EBUSY) {
+                    continue;
+                }
+                return Err(err).with_context(|| format!("LOOP_SET_FD on {dev_path}"));
+            }
+            let mut info = LoopInfo64 {
+                lo_device: 0,
+                lo_inode: 0,
+                lo_rdev: 0,
+                lo_offset: 0,
+                lo_sizelimit: 0,
+                lo_number: 0,
+                lo_encrypt_type: 0,
+                lo_encrypt_key_size: 0,
+                lo_flags: LO_FLAGS_AUTOCLEAR,
+                lo_file_name: [0; 64],
+                lo_crypt_name: [0; 64],
+                lo_encrypt_key: [0; 32],
+                lo_init: [0; 2],
+            };
+            let name_bytes = image_path.as_os_str().as_bytes();
+            let copy_len = name_bytes.len().min(info.lo_file_name.len() - 1);
+            info.lo_file_name[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+            // SAFETY: `loop_rw` is attached and `info` has the exact kernel `loop_info64` layout.
+            if unsafe { libc::ioctl(loop_rw.as_raw_fd(), LOOP_SET_STATUS64 as _, &info) } < 0 {
+                let err = std::io::Error::last_os_error();
+                // SAFETY: Detach the loop device before returning the error.
+                let _ = unsafe { libc::ioctl(loop_rw.as_raw_fd(), LOOP_CLR_FD as _, 0) };
+                return Err(err).with_context(|| format!("LOOP_SET_STATUS64 on {dev_path}"));
+            }
+            // Open a read-only keepalive fd BEFORE dropping `loop_rw` so `lo_refcnt` never reaches
+            // 0 (preserving `LO_FLAGS_AUTOCLEAR`) while releasing the writable fd so Linux 6.5+
+            // `mount()` does not reject the block device with `EBUSY`.
+            let keepalive_ro = match File::options().read(true).open(&dev_path) {
+                Ok(fd) => fd,
+                Err(err) => {
+                    // SAFETY: Detach the loop device before returning the error.
+                    let _ = unsafe { libc::ioctl(loop_rw.as_raw_fd(), LOOP_CLR_FD as _, 0) };
+                    return Err(err).with_context(|| format!("reopening {dev_path} read-only"));
+                }
+            };
+            drop(loop_rw);
+            let path_cstr = CString::new(dev_path).expect("loop device path has no NUL");
+            return Ok(Self { _keepalive_ro: keepalive_ro, path_cstr });
+        }
+        bail!("could not acquire a free loop device after 32 EBUSY retries")
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn map_xfs_io_err(err: std::io::Error, ctx: String) -> anyhow::Error {
+    match err.raw_os_error() {
+        Some(libc::ENOSPC) => anyhow::Error::new(Errno::ENOSPC).context(ctx),
+        Some(libc::ENOTSUP) => anyhow::Error::new(Errno::ENOTSUP).context(ctx),
+        _ => anyhow::Error::new(err).context(ctx),
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn system_time_to_timespec(t: SystemTime) -> libc::timespec {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    libc::timespec {
+        tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX) as libc::time_t,
+        tv_nsec: i64::from(d.subsec_nanos()) as _,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn set_fd_xattr(
+    fd: std::os::fd::RawFd,
+    name: &[u8],
+    value: &[u8],
+    label: &str,
+) -> anyhow::Result<()> {
+    use std::ffi::CString;
+
+    let c_name = CString::new(name).map_err(|_| refused("xattr name contains NUL"))?;
+    // SAFETY: `fd` is an open file/dir descriptor, `c_name` is NUL-terminated, and `value` is
+    // readable for `value.len()` bytes.
+    let ret =
+        unsafe { libc::fsetxattr(fd, c_name.as_ptr(), value.as_ptr().cast(), value.len(), 0) };
+    if ret != 0 {
+        return Err(map_xfs_io_err(
+            std::io::Error::last_os_error(),
+            format!("fsetxattr {:?} on {label:?}", String::from_utf8_lossy(name)),
+        ));
+    }
+    Ok(())
+}
+
+/// Applies ownership, exact `0o7777` mode, all xattrs, and nanosecond timestamps to an open
+/// regular file or directory fd. Ordering is critical on Linux: `fchown` first (which strips
+/// suid/sgid and `security.capability`), then `fchmod`, then `fsetxattr`, then `futimens`.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn apply_fd_metadata(fd: std::os::fd::RawFd, inode: &Inode, label: &str) -> anyhow::Result<()> {
+    // SAFETY: `fd` is a valid open file or directory descriptor.
+    if unsafe { libc::fchown(fd, inode.uid, inode.gid) } != 0 {
+        return Err(map_xfs_io_err(std::io::Error::last_os_error(), format!("fchown {label:?}")));
+    }
+    // SAFETY: `fd` is a valid open file or directory descriptor.
+    if unsafe { libc::fchmod(fd, libc::mode_t::from(inode.perm)) } != 0 {
+        return Err(map_xfs_io_err(std::io::Error::last_os_error(), format!("fchmod {label:?}")));
+    }
+    for (name, val) in &inode.xattrs {
+        set_fd_xattr(fd, name, val, label)?;
+    }
+    let times = [system_time_to_timespec(inode.atime), system_time_to_timespec(inode.mtime)];
+    // SAFETY: `fd` is a valid open descriptor and `times` holds `[atime, mtime]`.
+    if unsafe { libc::futimens(fd, times.as_ptr()) } != 0 {
+        return Err(map_xfs_io_err(std::io::Error::last_os_error(), format!("futimens {label:?}")));
+    }
+    Ok(())
+}
+
+/// Applies ownership, optional mode (skipped for symlinks), all xattrs, and nanosecond timestamps
+/// to a non-regular, non-directory entry (symlink, device node, or FIFO) relative to `mnt_fd`.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn apply_at_metadata(
+    mnt_fd: std::os::fd::RawFd,
+    mnt_path: &Path,
+    rel_bytes: &[u8],
+    rel_cstr: &std::ffi::CStr,
+    inode: &Inode,
+    set_mode: bool,
+) -> anyhow::Result<()> {
+    let label = String::from_utf8_lossy(rel_bytes);
+    // SAFETY: `mnt_fd` is open and `rel_cstr` is a validated relative C string; `AT_SYMLINK_NOFOLLOW`
+    // prevents following symlinks.
+    if unsafe {
+        libc::fchownat(mnt_fd, rel_cstr.as_ptr(), inode.uid, inode.gid, libc::AT_SYMLINK_NOFOLLOW)
+    } != 0
+    {
+        return Err(map_xfs_io_err(std::io::Error::last_os_error(), format!("fchownat {label:?}")));
+    }
+    if set_mode {
+        // SAFETY: `mnt_fd` is open and `rel_cstr` names a freshly created device node or FIFO
+        // inside our private mount namespace (never a symlink).
+        if unsafe { libc::fchmodat(mnt_fd, rel_cstr.as_ptr(), libc::mode_t::from(inode.perm), 0) }
+            != 0
+        {
+            return Err(map_xfs_io_err(
+                std::io::Error::last_os_error(),
+                format!("fchmodat {label:?}"),
+            ));
+        }
+    }
+    if !inode.xattrs.is_empty() {
+        let full_path = mnt_path.join(OsStr::from_bytes(rel_bytes));
+        for (name, val) in &inode.xattrs {
+            set_host_xattr(&full_path, name, val).map_err(|err| {
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.raw_os_error() == Some(libc::ENOSPC))
+                {
+                    anyhow::Error::new(Errno::ENOSPC).context(format!("{err:#}"))
+                } else {
+                    err
+                }
+            })?;
+        }
+    }
+    let times = [system_time_to_timespec(inode.atime), system_time_to_timespec(inode.mtime)];
+    // SAFETY: `mnt_fd` is open, `rel_cstr` is NUL-terminated, and `times` holds `[atime, mtime]`.
+    if unsafe {
+        libc::utimensat(mnt_fd, rel_cstr.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+    } != 0
+    {
+        return Err(map_xfs_io_err(
+            std::io::Error::last_os_error(),
+            format!("utimensat {label:?}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a caller-supplied raw disk image source path before creating any cell directory.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn validate_raw_image_source(
+    source: &Path,
+    reference: Option<&str>,
+    disk_size: u64,
+) -> Result<(), Error> {
+    if reference.is_some() {
+        return Err(Error::new(Errno::EINVAL)
+            .context("raw disk image import does not accept an image reference"));
+    }
+    let md = std::fs::metadata(source).map_err(|err| {
+        let errno = match err.kind() {
+            std::io::ErrorKind::NotFound => Errno::ENOENT,
+            std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+            _ => Errno::EIO,
+        };
+        Error::new(errno).context(format!("stat raw disk image {}: {err}", source.display()))
+    })?;
+    if !md.is_file() {
+        return Err(Error::new(Errno::EINVAL)
+            .context(format!("raw disk image {} is not a regular file", source.display())));
+    }
+    let block = u64::from(cladefs_core::OpenCell::BLOCK_SIZE);
+    let align = cladefs_core::pages::page_size().max(block);
+    let file_len = md.len();
+    if file_len == 0 || !file_len.is_multiple_of(align) {
+        return Err(Error::new(Errno::EINVAL).context(format!(
+            "raw disk image {} size {file_len} is not a non-zero multiple of {align} bytes",
+            source.display()
+        )));
+    }
+    if file_len > disk_size {
+        return Err(Error::new(Errno::EINVAL).context(format!(
+            "raw disk image {} size {file_len} exceeds cell disk capacity {disk_size}",
+            source.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Lazily creates and returns the append-only scratch spill file inside `scratch`.
@@ -1808,6 +2566,10 @@ fn open_spill_file<'a>(
 /// Streams only non-zero `block_size` runs of a sparse image file into `BlockDevice` (opened with
 /// [`DISK_MAX_EXTENT_BLOCKS`]), jumping over holes via `SEEK_DATA`/`SEEK_HOLE` and advising
 /// `POSIX_FADV_DONTNEED` after each chunk so the import does not bloat the host OS page cache.
+///
+/// The image file's size (`file_len`) may be smaller than `disk_size` (e.g., importing a 320 MiB
+/// raw XFS image into a 1 GiB disk cell); the trailing `file_len..disk_size` range stays a sparse
+/// zero hole.
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn stream_sparse_image_to_block_device(
     image_path: &Path,
@@ -1817,7 +2579,12 @@ fn stream_sparse_image_to_block_device(
     use std::os::fd::AsRawFd as _;
 
     let file = File::open(image_path)
-        .with_context(|| format!("opening built disk image {}", image_path.display()))?;
+        .with_context(|| format!("opening disk image {}", image_path.display()))?;
+    let md =
+        file.metadata().with_context(|| format!("stat disk image {}", image_path.display()))?;
+    if !md.is_file() {
+        return Err(refused(format!("disk image {} is not a regular file", image_path.display())));
+    }
     let blocks = block_device::BlockDevice::open(
         device,
         block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
@@ -1828,23 +2595,31 @@ fn stream_sparse_image_to_block_device(
         disk_size > 0 && disk_size.is_multiple_of(block_size),
         "disk size {disk_size} is not a non-zero multiple of block size {block_size}"
     );
+    let file_len = md.len();
+    if file_len == 0 || !file_len.is_multiple_of(block_size) || file_len > disk_size {
+        return Err(refused(format!(
+            "disk image {} size {file_len} is invalid for {disk_size}-byte disk (block size \
+             {block_size})",
+            image_path.display()
+        )));
+    }
     blocks.resize(disk_size).context("sizing block device")?;
 
     let fd = file.as_raw_fd();
     let mut buf = vec![0u8; STREAM_CHUNK];
     let mut pos = 0u64;
-    while pos < disk_size {
-        let Some((data_start, data_end)) = next_data_range(fd, pos, disk_size)? else {
+    while pos < file_len {
+        let Some((data_start, data_end)) = next_data_range(fd, pos, file_len)? else {
             break;
         };
         let aligned_start = (data_start / block_size) * block_size;
-        let aligned_end = data_end.div_ceil(block_size).saturating_mul(block_size).min(disk_size);
+        let aligned_end = data_end.div_ceil(block_size).saturating_mul(block_size).min(file_len);
         let mut off = aligned_start;
         while off < aligned_end {
             let len = ((aligned_end - off) as usize).min(buf.len());
             file.read_exact_at(&mut buf[..len], off)
                 .with_context(|| format!("reading disk image at {off}"))?;
-            // Best-effort advisory hint to drop temp-file pages from the host OS page cache;
+            // Best-effort advisory hint to drop image pages from the host OS page cache;
             // failure does not affect correctness.
             // SAFETY: `fd` is an open regular file descriptor; `POSIX_FADV_DONTNEED` is an
             // advisory hint with no memory safety requirements.
@@ -2397,22 +3172,22 @@ mod tests {
     #[test]
     fn xfs_refuses_unsupported_features_explicitly_with_enotsup() {
         let dir = tempfile::tempdir().unwrap();
-        // Hardlink refused with ENOTSUP.
+        // Unprivileged protofile fallback refuses hardlinks with ENOTSUP.
         let hl =
             layer(&[Entry::new("a", Kind::File(b"hello")), Entry::new("b", Kind::HardLink("a"))])
                 .unwrap();
         let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
         imp.apply_layer(hl.as_slice()).unwrap();
-        let err = imp.write_to_image_file(&dir.path().join("hl.img")).unwrap_err();
+        let err = Error::new(imp.materialize_xfs_proto(&dir.path().join("hl.img")).unwrap_err());
         assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{err:#}");
 
-        // security.capability xattr refused with ENOTSUP.
+        // Unprivileged protofile fallback refuses security.capability xattr with ENOTSUP.
         let cap = layer(&[Entry::new("bin/ping", Kind::File(b"p"))
             .xattrs(&[("security.capability", &[1, 0, 0, 2])])])
         .unwrap();
         let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
         imp.apply_layer(cap.as_slice()).unwrap();
-        let err = imp.write_to_image_file(&dir.path().join("cap.img")).unwrap_err();
+        let err = Error::new(imp.materialize_xfs_proto(&dir.path().join("cap.img")).unwrap_err());
         assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{err:#}");
     }
 
@@ -2716,7 +3491,6 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", not(madsim)))]
-    #[ignore = "board 15289: DiskImporter::materialize_xfs deadlocks writing xfs_db stdin while stdout pipe fills"]
     #[test]
     fn xfs_import_with_many_files_must_not_deadlock_on_xfs_db_pipes() {
         use std::sync::mpsc;
@@ -2828,5 +3602,350 @@ mod tests {
             res_name.is_err(),
             "DiskImporter accepted invalid `-f...` xattr name instead of refusing it"
         );
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn raw_disk_image_import_into_sparse_block_device_cell() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+        // 1. Build a caller-supplied sparse XFS image (320 MiB) and import it via DiskFs::Raw
+        // into both an exact-size (320 MiB) and larger (512 MiB) BlockDevice cell.
+        let raw_xfs = dir.path().join("caller.xfs");
+        let raw_size: u64 = 320 << 20;
+        let f = File::options().write(true).create(true).truncate(true).open(&raw_xfs).unwrap();
+        f.set_len(raw_size).unwrap();
+        drop(f);
+        let mkfs_xfs = find_tool("mkfs.xfs").unwrap();
+        let out = Command::new(&mkfs_xfs)
+            .args(["-q", "-b", "size=4096", "-m", "reflink=0"])
+            .arg(&raw_xfs)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "mkfs.xfs failed: {}", String::from_utf8_lossy(&out.stderr));
+
+        let cell_exact = dir.path().join("raw-xfs-exact");
+        let (_, ver) = rt
+            .block_on(import_disk(
+                &cell_exact,
+                raw_size,
+                &raw_xfs,
+                None,
+                DiskImportOptions { fs: DiskFs::Raw, make_version: true, ephemeral: false },
+            ))
+            .unwrap();
+        assert!(ver.is_some());
+
+        let dumped = dir.path().join("dumped-raw.xfs");
+        let (size, held_bytes, _) = dump_block_device_to_file(&rt, &cell_exact, &dumped);
+        assert_eq!(size, raw_size);
+        assert!(
+            held_bytes < 16 << 20,
+            "320 MiB raw XFS image should remain sparse in BlockDevice, held {held_bytes}"
+        );
+        let xfs_repair = find_tool("xfs_repair").unwrap();
+        let out = Command::new(&xfs_repair).args(["-n"]).arg(&dumped).output().unwrap();
+        assert!(
+            out.status.success(),
+            "xfs_repair -n failed on raw-imported XFS: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Larger cell capacity (512 MiB > 320 MiB image) keeps the tail as sparse zero holes.
+        let grown_cap: u64 = 512 << 20;
+        let cell_larger = dir.path().join("raw-xfs-larger");
+        rt.block_on(import_disk(
+            &cell_larger,
+            grown_cap,
+            &raw_xfs,
+            None,
+            DiskImportOptions::new(DiskFs::Raw),
+        ))
+        .unwrap();
+        let cell = rt.block_on(cladefs_core::OpenCell::open(&cell_larger)).unwrap();
+        let device = crate::storage::OpenCellDevice::new(std::sync::Arc::new(cell), None).unwrap();
+        let blocks = block_device::BlockDevice::open(
+            storage_device::DeviceHolder::new(device),
+            block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
+        )
+        .unwrap();
+        assert_eq!(blocks.size().unwrap(), grown_cap);
+        let mut tail = vec![0xAAu8; 4096];
+        assert_eq!(blocks.read(raw_size, &mut tail).unwrap(), 4096);
+        assert_eq!(tail, vec![0u8; 4096]);
+        blocks.close().unwrap();
+
+        // 2. Boundary refusals: reference provided, capacity smaller than image, non-aligned
+        // image, empty image, and directory source all fail cleanly with EINVAL.
+        let err = rt
+            .block_on(import_disk(
+                &dir.path().join("bad-ref"),
+                raw_size,
+                &raw_xfs,
+                Some("ref:1"),
+                DiskImportOptions::new(DiskFs::Raw),
+            ))
+            .unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+
+        let err = rt
+            .block_on(import_disk(
+                &dir.path().join("too-small"),
+                raw_size - 4096,
+                &raw_xfs,
+                None,
+                DiskImportOptions::new(DiskFs::Raw),
+            ))
+            .unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+
+        let unaligned = dir.path().join("unaligned.img");
+        std::fs::write(&unaligned, [1u8; 5000]).unwrap();
+        let err = rt
+            .block_on(import_disk(
+                &dir.path().join("bad-align"),
+                64 << 20,
+                &unaligned,
+                None,
+                DiskImportOptions::new(DiskFs::Raw),
+            ))
+            .unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+
+        let empty = dir.path().join("empty.img");
+        std::fs::write(&empty, b"").unwrap();
+        let err = rt
+            .block_on(import_disk(
+                &dir.path().join("bad-empty"),
+                64 << 20,
+                &empty,
+                None,
+                DiskImportOptions::new(DiskFs::Raw),
+            ))
+            .unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+
+        let err = rt
+            .block_on(import_disk(
+                &dir.path().join("bad-dir"),
+                64 << 20,
+                dir.path(),
+                None,
+                DiskImportOptions::new(DiskFs::Raw),
+            ))
+            .unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn xfs_root_mount_import_preserves_hardlinks_spaces_non_utf8_and_all_xattrs() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+        use std::process::Command;
+
+        // SAFETY: `geteuid` has no preconditions or side effects.
+        if unsafe { libc::geteuid() != 0 } {
+            // Host loopback XFS mount requires root (`CAP_SYS_ADMIN` + `/dev/loop-control`);
+            // unprivileged test sandboxes skip this check while privileged runs execute it in full.
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let capability = [1u8, 0, 0, 2, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let holey = [&b"before"[..], &[0u8; 1 << 20], b"after"].concat();
+
+        // Build a tar with hard links, spaces/tabs in filenames & symlink targets, non-UTF-8 raw
+        // byte paths, security.capability + trusted.* + user.* xattrs (on files and dirs),
+        // suid/sticky modes, devices, FIFOs, and sparse holes.
+        let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+        let tar_bytes = layer(&[
+            Entry::new("usr/share/cmake/Unix Makefiles.rst", Kind::File(b"cmake help\n"))
+                .perm(0o644)
+                .owner(1000, 100)
+                .mtime(MTIME + 5),
+            Entry::new("usr/bin/coreutils", Kind::File(b"multicall"))
+                .perm(0o755)
+                .mtime(MTIME + 1)
+                .xattrs(&[
+                    ("security.capability", &capability),
+                    ("trusted.cladefs", b"verified"),
+                    ("user.origin", b"base"),
+                ]),
+            Entry::new("usr/bin/ls", Kind::HardLink("usr/bin/coreutils")),
+            Entry::new("usr/bin/cat with space", Kind::HardLink("usr/bin/coreutils")),
+            Entry::new("usr/bin/tab\tname", Kind::File(b"tabbed")).perm(0o4755).mtime(MTIME + 2),
+            Entry::new("usr/bin/space-sym", Kind::Symlink("cat with space"))
+                .owner(1000, 100)
+                .mtime(MTIME + 3)
+                .xattrs(&[("trusted.sym", b"ok")]),
+            Entry::new("tmp", Kind::Dir)
+                .perm(0o1777)
+                .mtime(MTIME + 4)
+                .xattrs(&[("user.dirattr", b"yes"), ("trusted.dir", b"root")]),
+            Entry::new("dev/null", Kind::CharDevice(1, 3)).perm(0o666).mtime(MTIME),
+            Entry::new("run/pipe", Kind::Fifo).perm(0o620).mtime(MTIME),
+            Entry::new("data/holey", Kind::File(&holey)).mtime(MTIME),
+        ])
+        .unwrap();
+        imp.apply_layer(tar_bytes.as_slice()).unwrap();
+
+        // Also inject a non-UTF-8 filename directly into the virtual FsTree (mirroring raw POSIX
+        // tar / host-dir entries that aren't valid UTF-8).
+        let raw_dir_ino = imp.find_inode(b"usr/bin").unwrap();
+        let raw_ino = imp.next_ino;
+        imp.next_ino += 1;
+        let raw_file_path = dir.path().join("raw-src.bin");
+        std::fs::write(&raw_file_path, b"non-utf8-bytes").unwrap();
+        imp.inodes.insert(
+            raw_ino,
+            Inode {
+                kind: InodeKind::File(FileData::HostFile { path: raw_file_path, size: 14 }),
+                perm: 0o640,
+                uid: 42,
+                gid: 43,
+                mtime: UNIX_EPOCH + Duration::from_secs(MTIME + 6),
+                atime: UNIX_EPOCH + Duration::from_secs(MTIME + 6),
+                xattrs: BTreeMap::from([(b"user.raw".to_vec(), b"1".to_vec())]),
+                nlink: 1,
+            },
+        );
+        if let Some(Inode { kind: InodeKind::Dir(entries), .. }) = imp.inodes.get_mut(&raw_dir_ino)
+        {
+            entries.insert(b"raw-\xff-name".to_vec(), raw_ino);
+        }
+
+        let img_path = dir.path().join("full-root.xfs");
+        imp.write_to_image_file(&img_path).unwrap();
+
+        let xfs_repair = find_tool("xfs_repair").unwrap();
+        let out = Command::new(&xfs_repair).args(["-n"]).arg(&img_path).output().unwrap();
+        assert!(
+            out.status.success(),
+            "xfs_repair -n failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Mount the built XFS image back inside a private mount namespace to verify every entry!
+        let verify_mnt = dir.path().join("verify-mnt");
+        std::fs::create_dir(&verify_mnt).unwrap();
+        let verify_cstr = CString::new(verify_mnt.as_os_str().as_bytes()).unwrap();
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .name("verify-xfs-mount".into())
+                .spawn_scoped(scope, || {
+                    // SAFETY: Dedicated one-shot verification thread enters a private mount ns.
+                    assert_eq!(unsafe { libc::unshare(libc::CLONE_NEWNS) }, 0);
+                    // SAFETY: Private mount propagation in our new mount namespace.
+                    assert_eq!(
+                        unsafe {
+                            libc::mount(
+                                std::ptr::null(),
+                                c"/".as_ptr(),
+                                std::ptr::null(),
+                                libc::MS_REC | libc::MS_PRIVATE,
+                                std::ptr::null(),
+                            )
+                        },
+                        0
+                    );
+                    let ctl = open_loop_control().unwrap();
+                    let loop_dev = LoopDevice::attach(&ctl, &img_path).unwrap();
+                    // SAFETY: Mounts the freshly verified XFS image read-only in our private ns.
+                    assert_eq!(
+                        unsafe {
+                            libc::mount(
+                                loop_dev.path_cstr.as_ptr(),
+                                verify_cstr.as_ptr(),
+                                c"xfs".as_ptr(),
+                                libc::MS_RDONLY
+                                    | libc::MS_NODEV
+                                    | libc::MS_NOSUID
+                                    | libc::MS_NOEXEC,
+                                c"nouuid".as_ptr().cast(),
+                            )
+                        },
+                        0,
+                        "mount verify failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                    let guard = MountedXfsGuard { mnt: verify_cstr.clone(), active: true };
+
+                    // 1. Hard links share inode number and nlink == 3.
+                    let m_core =
+                        std::fs::symlink_metadata(verify_mnt.join("usr/bin/coreutils")).unwrap();
+                    let m_ls = std::fs::symlink_metadata(verify_mnt.join("usr/bin/ls")).unwrap();
+                    let m_sp = std::fs::symlink_metadata(verify_mnt.join("usr/bin/cat with space"))
+                        .unwrap();
+                    assert_eq!(m_core.ino(), m_ls.ino());
+                    assert_eq!(m_core.ino(), m_sp.ino());
+                    assert_eq!(m_core.nlink(), 3);
+                    assert_eq!(m_core.mtime(), (MTIME + 1) as i64);
+
+                    // 2. All xattr namespaces survived on regular files, dirs, and symlinks.
+                    let core_xattrs: BTreeMap<_, _> =
+                        list_host_xattrs(&verify_mnt.join("usr/bin/coreutils"))
+                            .unwrap()
+                            .into_iter()
+                            .collect();
+                    assert_eq!(
+                        core_xattrs.get(b"security.capability".as_slice()),
+                        Some(&capability.to_vec())
+                    );
+                    assert_eq!(
+                        core_xattrs.get(b"trusted.cladefs".as_slice()),
+                        Some(&b"verified".to_vec())
+                    );
+                    assert_eq!(core_xattrs.get(b"user.origin".as_slice()), Some(&b"base".to_vec()));
+
+                    let tmp_xattrs: BTreeMap<_, _> =
+                        list_host_xattrs(&verify_mnt.join("tmp")).unwrap().into_iter().collect();
+                    assert_eq!(tmp_xattrs.get(b"user.dirattr".as_slice()), Some(&b"yes".to_vec()));
+                    assert_eq!(tmp_xattrs.get(b"trusted.dir".as_slice()), Some(&b"root".to_vec()));
+                    let m_tmp = std::fs::symlink_metadata(verify_mnt.join("tmp")).unwrap();
+                    assert_eq!(m_tmp.mode() & 0o7777, 0o1777);
+                    assert_eq!(m_tmp.mtime(), (MTIME + 4) as i64);
+
+                    let sym_path = verify_mnt.join("usr/bin/space-sym");
+                    assert_eq!(std::fs::read_link(&sym_path).unwrap(), Path::new("cat with space"));
+                    let sym_xattrs: BTreeMap<_, _> =
+                        list_host_xattrs(&sym_path).unwrap().into_iter().collect();
+                    assert_eq!(sym_xattrs.get(b"trusted.sym".as_slice()), Some(&b"ok".to_vec()));
+
+                    // 3. Spaces, tabs, suid, and non-UTF-8 raw bytes all preserved verbatim.
+                    assert_eq!(
+                        std::fs::read(verify_mnt.join("usr/share/cmake/Unix Makefiles.rst"))
+                            .unwrap(),
+                        b"cmake help\n"
+                    );
+                    let m_tab =
+                        std::fs::symlink_metadata(verify_mnt.join("usr/bin/tab\tname")).unwrap();
+                    assert_eq!(m_tab.mode() & 0o7777, 0o4755);
+
+                    let raw_verify_path =
+                        verify_mnt.join("usr/bin").join(OsStr::from_bytes(b"raw-\xff-name"));
+                    assert_eq!(std::fs::read(&raw_verify_path).unwrap(), b"non-utf8-bytes");
+                    let m_raw = std::fs::symlink_metadata(&raw_verify_path).unwrap();
+                    assert_eq!((m_raw.uid(), m_raw.gid(), m_raw.mode() & 0o7777), (42, 43, 0o640));
+
+                    // 4. Device node, FIFO, and sparse file preserved.
+                    let m_null = std::fs::symlink_metadata(verify_mnt.join("dev/null")).unwrap();
+                    assert_eq!(m_null.mode() & libc::S_IFMT, libc::S_IFCHR);
+                    assert_eq!(m_null.rdev(), libc::makedev(1, 3));
+                    let m_fifo = std::fs::symlink_metadata(verify_mnt.join("run/pipe")).unwrap();
+                    assert_eq!(m_fifo.mode() & libc::S_IFMT, libc::S_IFIFO);
+                    assert_eq!(std::fs::read(verify_mnt.join("data/holey")).unwrap(), holey);
+
+                    guard.unmount().unwrap();
+                    drop(loop_dev);
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+        });
     }
 }

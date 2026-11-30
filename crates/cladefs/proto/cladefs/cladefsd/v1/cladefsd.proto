@@ -621,20 +621,26 @@ enum ImportFilesystem {
   // A sparse XFS filesystem (`-m reflink=0`) inside a block-device cell (for `F_DISK` /
   // `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
   IMPORT_FILESYSTEM_XFS = 2;
+  // A caller-built raw sparse disk image file (e.g. XFS or ext4) streamed directly into a
+  // block-device cell via `SEEK_DATA`/`SEEK_HOLE` without host `mkfs` or mount (minimum 1 host
+  // page; `image` must be a regular file whose size is a non-zero page multiple `<= capacity`,
+  // and `reference` must be empty).
+  IMPORT_FILESYSTEM_RAW = 3;
 }
 
-// Makes a cell of a container image or host directory. The daemon chooses the managed JBOD disk
-// automatically.
+// Makes a cell of a container image, host directory, or raw disk image. The daemon chooses the
+// managed JBOD disk automatically.
 message ImportImageRequest {
   reserved 1;
-  // The most bytes it holds (for EXT4/XFS disk cells: the exact page-aligned disk image size).
+  // The most bytes it holds (for EXT4/XFS/RAW disk cells: the exact page-aligned disk image size).
   uint64 capacity = 2;
   // The image, on the daemon's host: an OCI image layout (as `skopeo copy` makes, or
   // `docker save`'s tarball extracted), a tar archive of one layer, gzipped or not (as
-  // `docker export` makes), or (for EXT4/XFS) a plain host directory tree.
+  // `docker export` makes), a plain host directory tree (for EXT4/XFS), or a raw sparse disk
+  // image file (for RAW).
   string image = 3;
   // The image in the layout to import, by its reference; empty for its only image (or for a
-  // single tar layer or host directory).
+  // single tar layer, host directory, or raw disk image).
   string reference = 4;
   // The tenant of the new cell (0 for the default tenant).
   uint64 tenant = 5;
@@ -644,7 +650,7 @@ message ImportImageRequest {
   bool make_version = 7;
   // Whether to import into a standalone host-local ephemeral cell (doc-25): kept on host SSD
   // alone with zero bucket uploads. Cannot be combined with `make_version` (INVALID_ARGUMENT).
-  // Supported for EXT4 and XFS block-device cells.
+  // Supported for EXT4, XFS, and RAW block-device cells.
   bool ephemeral = 8;
 }
 
