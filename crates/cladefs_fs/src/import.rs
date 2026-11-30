@@ -812,6 +812,30 @@ fn refused(what: impl std::fmt::Display + Send + Sync + 'static) -> anyhow::Erro
     anyhow::Error::new(Errno::EINVAL).context(what)
 }
 
+/// Maximum Linux extended attribute name length (`XATTR_NAME_MAX`).
+const XATTR_NAME_MAX: usize = 255;
+
+/// Standard Linux extended attribute namespace prefixes accepted from untrusted archives.
+const VALID_XATTR_NAMESPACES: [&str; 4] = ["user.", "trusted.", "security.", "system."];
+
+/// Validates a Linux extended attribute name from an untrusted archive: requires one of the
+/// standard Linux namespaces (`user.`, `trusted.`, `security.`, `system.`), a non-empty suffix,
+/// no NUL bytes, and length <= `XATTR_NAME_MAX`. Refusing invalid names at ingest blocks both
+/// internal namespace spoofing (e.g. `cladefs.*`) and option-like names (e.g. `-f...`) (board
+/// 15306).
+pub(crate) fn validate_xattr_name(name: &str) -> anyhow::Result<()> {
+    if name.len() > XATTR_NAME_MAX || name.contains('\0') {
+        return Err(refused(format!("invalid xattr name {name:?}")));
+    }
+    let Some(suffix) = VALID_XATTR_NAMESPACES.iter().find_map(|ns| name.strip_prefix(ns)) else {
+        return Err(refused(format!("unsupported or invalid xattr namespace in {name:?}")));
+    };
+    if suffix.is_empty() {
+        return Err(refused(format!("empty xattr attribute name in {name:?}")));
+    }
+    Ok(())
+}
+
 /// What `entry` says of the node it makes: its header, and its PAX records, which take
 /// precedence.
 fn metadata(entry: &TarEntry) -> anyhow::Result<Metadata> {
@@ -826,6 +850,7 @@ fn metadata(entry: &TarEntry) -> anyhow::Result<Metadata> {
     let mut xattrs = BTreeMap::new();
     for (key, value) in &entry.pax {
         if let Some(name) = key.strip_prefix(PAX_XATTR) {
+            validate_xattr_name(name)?;
             xattrs.insert(name.as_bytes().to_vec(), value.clone());
             continue;
         }

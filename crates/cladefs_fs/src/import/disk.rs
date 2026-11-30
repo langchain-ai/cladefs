@@ -1100,6 +1100,8 @@ impl DiskImporter {
         let entries = self.walk_preorder();
         // Pre-validate xattr names and debugfs paths before spawning subprocesses.
         let mut debugfs_cmds: Vec<String> = Vec::new();
+        let mut ea_val_dir: Option<PathBuf> = None;
+        let mut ea_val_index: u64 = 0;
         let mut seen_for_debugfs: BTreeSet<u64> = BTreeSet::new();
         for (path, ino) in &entries {
             if !seen_for_debugfs.insert(*ino) {
@@ -1130,9 +1132,31 @@ impl DiskImporter {
                     let name_str = std::str::from_utf8(name)
                         .map_err(|_| refused("xattr name is not valid UTF-8"))?;
                     let quoted_name = debugfs_quote_token(name_str)?;
-                    let encoded_val = debugfs_encode_value(val);
-                    debugfs_cmds
-                        .push(format!("ea_set {quoted_path} {quoted_name} {encoded_val}\n"));
+                    // Stage each xattr value into an importer-owned scratch file and pass
+                    // `ea_set -f <scratch> -- <path> <name>` so untrusted xattr values (e.g.
+                    // `-f/etc/shadow`) or names can never be parsed as GNU `getopt` options by
+                    // `debugfs`'s `do_set_xattr` (board 15306).
+                    let val_dir = match &ea_val_dir {
+                        Some(dir) => dir,
+                        None => {
+                            let dir = self.scratch.path().join("ea_values");
+                            std::fs::create_dir_all(&dir)
+                                .with_context(|| format!("creating {}", dir.display()))?;
+                            ea_val_dir.insert(dir)
+                        }
+                    };
+                    let val_path = val_dir.join(format!("v{ea_val_index}"));
+                    ea_val_index += 1;
+                    std::fs::write(&val_path, val)
+                        .with_context(|| format!("writing xattr value {}", val_path.display()))?;
+                    let val_path_str = val_path.to_str().ok_or_else(|| {
+                        anyhow::Error::new(Errno::ENOTSUP)
+                            .context("non-UTF-8 scratch path for debugfs xattr value")
+                    })?;
+                    let quoted_val_path = debugfs_quote_path(val_path_str)?;
+                    debugfs_cmds.push(format!(
+                        "ea_set -f {quoted_val_path} -- {quoted_path} {quoted_name}\n"
+                    ));
                 }
                 if atime_secs != 0 {
                     debugfs_cmds
@@ -2127,7 +2151,8 @@ fn debugfs_quote_path(path: &str) -> anyhow::Result<String> {
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn debugfs_quote_token(token: &str) -> anyhow::Result<String> {
-    if token.is_empty()
+    super::validate_xattr_name(token)?;
+    if token.starts_with('-')
         || token
             .bytes()
             .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'"' || b == b'\\')
@@ -2135,21 +2160,6 @@ fn debugfs_quote_token(token: &str) -> anyhow::Result<String> {
         return Err(refused(format!("invalid xattr name {token:?}")));
     }
     Ok(token.to_owned())
-}
-
-#[cfg(all(target_os = "linux", not(madsim)))]
-fn debugfs_encode_value(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() + 2);
-    out.push('"');
-    for &b in bytes {
-        if (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("\\x{b:02x}"));
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -2740,7 +2750,6 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", not(madsim)))]
-    #[ignore = "board 15306: DiskImporter::materialize_ext4 allows arbitrary host file read via debugfs ea_set -f option injection"]
     #[test]
     fn ext4_import_must_not_read_host_files_via_debugfs_ea_set_option_injection() {
         use std::process::Command;
@@ -2754,9 +2763,8 @@ mod tests {
 
         let mut leaks = Vec::new();
 
-        // Vector 1: untrusted PAX xattr name `-f<host_path>` with value `user.leaked` emits
-        // `ea_set "/loot" -f<host_path> "user.leaked"`, causing GNU getopt in debugfs's
-        // `do_set_xattr` to read `<host_path>` from the host into `/loot`'s `user.leaked` xattr.
+        // Vector 1: untrusted PAX xattr name `-f<host_path>` with value `user.leaked` must be
+        // refused at tar ingest / xattr validation.
         let tar_name = layer(&[Entry::new("loot", Kind::File(b"x"))
             .mtime(MTIME)
             .xattrs(&[(&flag, b"user.leaked")])])
@@ -2780,29 +2788,36 @@ mod tests {
         }
 
         // Vector 2: completely legal Linux xattr name `user.leaked` with value `-f<host_path>`
-        // emits `ea_set "/loot" user.leaked "-f<host_path>"`; without `--`, GNU getopt permutes
-        // the trailing `-f<host_path>` option and reads `<host_path>` from the host verbatim.
-        let tar_val = layer(&[Entry::new("loot", Kind::File(b"x"))
-            .mtime(MTIME)
-            .xattrs(&[("user.leaked", flag.as_bytes())])])
+        // plus empty and binary values must be stored verbatim without GNU getopt reading any host
+        // file.
+        let tar_val = layer(&[Entry::new("loot", Kind::File(b"x")).mtime(MTIME).xattrs(&[
+            ("user.leaked", flag.as_bytes()),
+            ("user.empty", b""),
+            ("user.bin", b"\x00\xff-r"),
+        ])])
         .unwrap();
         let img_val = dir.path().join("ext4-val.img");
         let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
-        let res_val = imp.apply_layer(tar_val.as_slice()).and_then(|()| {
-            imp.write_to_image_file(&img_val)?;
-            Ok(())
-        });
-        if res_val.is_ok() {
-            let ea = Command::new(&debugfs)
-                .args(["-R", "ea_get /loot user.leaked"])
-                .arg(&img_val)
-                .output()
-                .unwrap();
-            let stdout = String::from_utf8_lossy(&ea.stdout);
-            if stdout.contains("TOP_SECRET_HOST_KMS_KEY_12345") {
-                leaks.push(format!("vector 2 (xattr value): {stdout}"));
-            }
+        imp.apply_layer(tar_val.as_slice())
+            .and_then(|()| {
+                imp.write_to_image_file(&img_val)?;
+                Ok(())
+            })
+            .expect("legal Linux xattrs with -f/empty/binary values must import cleanly");
+
+        let ea = Command::new(&debugfs)
+            .args(["-R", "ea_get /loot user.leaked"])
+            .arg(&img_val)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&ea.stdout);
+        if stdout.contains("TOP_SECRET_HOST_KMS_KEY_12345") {
+            leaks.push(format!("vector 2 (xattr value): {stdout}"));
         }
+        assert!(
+            stdout.contains(&flag),
+            "expected literal value {flag:?} in user.leaked, got: {stdout}"
+        );
 
         assert!(
             leaks.is_empty(),
