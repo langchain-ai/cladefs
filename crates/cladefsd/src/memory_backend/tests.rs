@@ -2662,6 +2662,42 @@ fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
 /// read-only page fault on a fragmented `F_DISK` node must never call `rewrite()` / `blocks.flush()`
 /// on `disk.blocks`, ensuring uncommitted discards (or partial/failed commits) are never silently
 /// committed.
+/// Creates a `Kind::Disk` cell at `path` with `capacity` bytes (board 15393).
+fn create_disk_cell(runtime: &tokio::runtime::Handle, path: &std::path::Path, capacity: u64) {
+    drop(
+        runtime
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+                path,
+                capacity,
+                cladefs_core::host_cell::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT),
+                bucket_cell::cell::Kind::Disk,
+            ))
+            .unwrap(),
+    );
+}
+
+/// Creates a `Kind::Disk` cell at `path`, resizes its `BlockDevice` to `disk_size`, runs `seed`,
+/// flushes, and closes it so subsequent `embed_at` + `window.disk` attaches see the seeded image.
+fn seed_disk_cell<R>(
+    path: &std::path::Path,
+    disk_size: u64,
+    seed: impl FnOnce(&block_device::BlockDevice) -> R,
+) -> R {
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    create_disk_cell(&runtime, path, cladefs_core::memory::memory_capacity(disk_size));
+    let embed = crate::embedded::embed_at(tenant.daemon(), path, tenant.memory_arena().clone());
+    let embedded = runtime.block_on(embed).unwrap();
+    let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+    let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    blocks.resize(disk_size).unwrap();
+    let out = seed(&blocks);
+    blocks.flush().unwrap();
+    drop(blocks);
+    drop(embedded);
+    out
+}
+
 #[test]
 fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
     use std::os::fd::AsFd;
@@ -2677,32 +2713,20 @@ fn disk_read_fault_rewrite_must_not_commit_uncommitted_discard() {
     // (~704 KiB/node) hosts.
     let disk_size: u64 = 2 << 20;
     let page0_data = vec![0xABu8; ps as usize];
-    let node1_at: u64 = {
-        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
+    let node1_at: u64 = seed_disk_cell(&disk_path, disk_size, |blocks| {
         let full: Vec<u8> =
             (0..disk_size / ps).flat_map(|p| vec![((p % 250) as u8) + 1; ps as usize]).collect();
-        cell.write(0, &full).unwrap();
-        cell.write(0, &page0_data).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-
-        let tenant = default_tenant().unwrap();
-        let embed =
-            crate::embedded::embed_at(tenant.daemon(), &disk_path, tenant.memory_arena().clone());
-        let embedded = tenant.daemon().runtime().handle().block_on(embed).unwrap();
-        let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
-        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.write(0, &full).unwrap();
+        blocks.write(0, &page0_data).unwrap();
+        blocks.flush().unwrap();
         let nb = blocks.node_bytes().next_multiple_of(ps);
         assert!(nb * 2 <= disk_size, "disk_size {disk_size} must hold >= 2 nodes of {nb}");
         // Fragment node 1 with alternating 1-page holes so it has > 16 runs.
         for page in (0..40u64).step_by(2) {
             blocks.discard(nb + page * ps, ps).unwrap();
         }
-        blocks.flush().unwrap();
-        drop(blocks);
-        drop(embedded);
         nb
-    };
+    });
 
     let tenant = default_tenant().unwrap();
     let embed =
@@ -2985,11 +3009,7 @@ fn commit_disk_concurrent_write_must_not_leak_post_commit_bytes_into_commit() {
     // chunks when the concurrent writer triggers a WP fault on the last page.
     let disk_path = versions.dir.path().join("f-disk-commit-race");
     let disk_size: u64 = 8 << 20;
-    {
-        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-    }
+    seed_disk_cell(&disk_path, disk_size, |_| {});
 
     let tenant = default_tenant().unwrap();
     let embed =
@@ -3111,8 +3131,7 @@ fn disk_resize_grows_across_partial_node_without_clobbering_dirty_pages() {
     let runtime = tenant.daemon().runtime().handle().clone();
     let disk_path = versions.dir.path().join("f-disk-resize");
     let cell_cap: u64 = initial_size;
-    let created = runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, cell_cap));
-    drop(created.unwrap());
+    create_disk_cell(&runtime, &disk_path, cell_cap);
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(
             tenant.daemon(),
@@ -3218,14 +3237,11 @@ fn disk_discard_must_respect_window_mapping_budget() {
 
     let disk_path = versions.dir.path().join("f-disk-discard-budget");
     let disk_size: u64 = 2 << 20;
-    {
-        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
         let full: Vec<u8> =
             (0..disk_size / ps).flat_map(|p| vec![((p % 250) as u8) + 1; ps as usize]).collect();
-        cell.write(0, &full).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-    }
+        blocks.write(0, &full).unwrap();
+    });
 
     let tenant = default_tenant().unwrap();
     let embed =
@@ -3295,14 +3311,11 @@ fn disk_discard_over_budget_preserves_dirty_pages_and_uncommitted_semantics() {
 
     let disk_path = versions.dir.path().join("f-disk-discard-budget-dirty");
     let disk_size: u64 = 2 << 20;
-    {
-        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
         let full: Vec<u8> =
             (0..disk_size / ps).flat_map(|p| vec![((p % 250) as u8) + 1; ps as usize]).collect();
-        cell.write(0, &full).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-    }
+        blocks.write(0, &full).unwrap();
+    });
 
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
@@ -3394,14 +3407,11 @@ fn disk_resize_must_not_commit_uncommitted_discard() {
     let window_len: u64 = 4 << 20;
 
     let disk_path = versions.dir.path().join("f-disk-resize-discard");
-    {
-        let cell = MemoryCell::open(&versions.socket, &disk_path, initial_size).unwrap();
-        cell.write(0, &vec![0xABu8; ps as usize]).unwrap();
-        cell.write(ps, &vec![0xBCu8; ps as usize]).unwrap();
-        cell.write(initial_size - ps, &vec![0x11u8; ps as usize]).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-    }
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0xABu8; ps as usize]).unwrap();
+        blocks.write(ps, &vec![0xBCu8; ps as usize]).unwrap();
+        blocks.write(initial_size - ps, &vec![0x11u8; ps as usize]).unwrap();
+    });
 
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
@@ -3483,13 +3493,10 @@ fn disk_resize_with_pending_discard_commits_coherently_on_next_commit() {
     let window_len: u64 = 4 << 20;
 
     let disk_path = versions.dir.path().join("f-disk-resize-discard-commit");
-    {
-        let cell = MemoryCell::open(&versions.socket, &disk_path, initial_size).unwrap();
-        cell.write(0, &vec![0xABu8; ps as usize]).unwrap();
-        cell.write(ps, &vec![0xBCu8; ps as usize]).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-    }
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0xABu8; ps as usize]).unwrap();
+        blocks.write(ps, &vec![0xBCu8; ps as usize]).unwrap();
+    });
 
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
@@ -3564,9 +3571,7 @@ fn disk_reclaims_clean_private_pages_after_commit_and_reads_back_shared() {
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
     let disk_path = versions.dir.path().join("f-disk-reclaim");
-    let created =
-        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, disk_size * 4));
-    drop(created.unwrap());
+    create_disk_cell(&runtime, &disk_path, disk_size * 4);
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(
             tenant.daemon(),
@@ -3668,9 +3673,7 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
     let disk_path = versions.dir.path().join("f-disk-reclaim-race");
-    let created =
-        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, disk_size * 4));
-    drop(created.unwrap());
+    create_disk_cell(&runtime, &disk_path, disk_size * 4);
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(
             tenant.daemon(),
@@ -3804,9 +3807,7 @@ fn disk_detach_releases_open_cell_and_allows_reattach_and_persist() {
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
     let disk_path = versions.dir.path().join("f-disk-detach");
-    let created =
-        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, initial_size));
-    drop(created.unwrap());
+    create_disk_cell(&runtime, &disk_path, initial_size);
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(
             tenant.daemon(),
@@ -3880,9 +3881,7 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
     let disk_path = versions.dir.path().join("f-disk-detach-fault");
-    let created =
-        runtime.block_on(cladefs_core::open_cell::OpenCell::create(&disk_path, disk_size));
-    drop(created.unwrap());
+    create_disk_cell(&runtime, &disk_path, disk_size);
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(
             tenant.daemon(),

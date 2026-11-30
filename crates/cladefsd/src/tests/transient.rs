@@ -150,9 +150,13 @@ impl Rig {
     /// Its guest writes an extent of its own on a stream connected anew and commits it in one
     /// request, as its driver does: told, if acknowledged.
     fn guest_commit(&mut self) -> Result<(), Failure> {
+        self.guest_commit_within(ANSWERED_WITHIN)
+    }
+
+    fn guest_commit_within(&mut self, timeout: Duration) -> Result<(), Failure> {
         let extent = self.extent();
         let data = pattern(0x80 | extent.sequence as u8, BLOCK);
-        let mut stream = self.guest()?;
+        let mut stream = guest_at_within(&self.port, timeout)?;
         let args = io(extent.cell, extent.sequence, 0, data.len());
         let flags = doc4::VIRTIO_EXTENT_WRITE_COMMIT | doc4::VIRTIO_EXTENT_WRITE_UPLOADED;
         let committed = bytes(doc4::VIRTIO_EXTENT_T_WRITE, flags, Some(args), &data);
@@ -163,6 +167,7 @@ impl Rig {
 
     /// A stream of its guest's, connected anew as its driver connects once its stream is lost,
     /// its token sent, and served: its `INFO` answered.
+    #[allow(dead_code)]
     fn guest(&self) -> Result<UnixStream, Failure> {
         guest_at(&self.port)
     }
@@ -170,6 +175,10 @@ impl Rig {
     /// A stream of the other VM process's guest, connected anew and served.
     fn idle_guest(&mut self) -> Result<(), Failure> {
         guest_at(&self.idle.1).map(drop)
+    }
+
+    fn idle_guest_within(&mut self, timeout: Duration) -> Result<(), Failure> {
+        guest_at_within(&self.idle.1, timeout).map(drop)
     }
 
     /// A VM process connects to the daemon, opens a cell of its own anew, writes an extent of it
@@ -245,9 +254,13 @@ fn vm(socket: &std::path::Path, dir: &std::path::Path, name: &str) -> (Arc<CellC
 /// A guest's stream, connected to `port` anew as its driver connects once its stream is lost,
 /// its token sent, and served: its `INFO` answered.
 fn guest_at(port: &std::path::Path) -> Result<UnixStream, Failure> {
+    guest_at_within(port, ANSWERED_WITHIN)
+}
+
+fn guest_at_within(port: &std::path::Path, timeout: Duration) -> Result<UnixStream, Failure> {
     let lost = |what: &str, err: std::io::Error| Failure::Other(format!("{what}: {err}"));
     let mut stream = UnixStream::connect(port).map_err(|err| lost("connecting", err))?;
-    stream.set_read_timeout(Some(ANSWERED_WITHIN)).unwrap();
+    stream.set_read_timeout(Some(timeout)).unwrap();
     stream.write_all(&TOKEN).map_err(|err| lost("its token", err))?;
     let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
     ask(&mut stream, &info, size_of::<doc4::Info>() + RESPONSE)?;
@@ -302,17 +315,18 @@ fn until(
 }
 
 /// Runs `work` on a thread of the test's, exempt, as a VM process's or a guest's: what it
-/// returned, or, if it took longer than [`ANSWERED_WITHIN`], that it hung.
-fn exempt<T: Send + 'static>(
+/// returned, or, if it took longer than `timeout`, that it hung.
+fn exempt_within<T: Send + 'static>(
     injector: &Arc<Injector>,
+    timeout: Duration,
     work: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     let injector = injector.clone();
-    let worked = super::within(ANSWERED_WITHIN, move || {
+    let worked = super::within(timeout, move || {
         injector.exempt();
         work()
     });
-    worked.unwrap_or_else(|_| Err(Failure::Other(format!("no answer within {ANSWERED_WITHIN:?}"))))
+    worked.unwrap_or_else(|_| Err(Failure::Other(format!("no answer within {timeout:?}"))))
 }
 
 /// Board 15000, board 14983: fault windows of descriptors run out, `EMFILE`, `ENFILE`, `ENOBUFS` and
@@ -340,20 +354,24 @@ fn descriptors_run_out_and_free_again(paths: Paths) {
         eprintln!("round {round}: calls {calls:?} failing at odds {odds} for {lasts:?}");
         let window = rig.injector.fault(rule);
         let began = Instant::now();
+        // Bound each probe during the fault window so `accept4` retries at `odds = 1.0` do not
+        // stall the thread that owns `window.end()` for 3 * ANSWERED_WITHIN (60s) per round
+        // (board 15394). `rig.healed` still enforces full `HEALED_WITHIN` / `ANSWERED_WITHIN`.
+        let probe_wait = lasts.max(Duration::from_millis(250));
         // Meanwhile, each path tried, as a host's VM processes and guests go on.
         let mut meanwhile = Vec::new();
         while began.elapsed() < lasts {
             rig.opened += 1;
             let (socket, dir) =
                 (rig.socket.clone(), rig.dir.path().join(format!("m-{}", rig.opened)));
-            let opening = exempt(&rig.injector, move || {
+            let opening = exempt_within(&rig.injector, probe_wait, move || {
                 Ok(CellClient::connect(&socket, &dir, 16 << 20).map(drop)?)
             });
             meanwhile.push(("opening", opening));
             meanwhile.push(("committing", rig.commit()));
             if paths.streams {
-                meanwhile.push(("a guest connecting", rig.idle_guest()));
-                meanwhile.push(("its guest", rig.guest_commit()));
+                meanwhile.push(("a guest connecting", rig.idle_guest_within(probe_wait)));
+                meanwhile.push(("its guest", rig.guest_commit_within(probe_wait)));
             }
         }
         let failed = window.end();

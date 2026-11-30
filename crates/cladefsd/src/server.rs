@@ -1427,6 +1427,9 @@ impl Answer {
         drop(self.charge.take());
         if let Err(err) = self.connection.peer.sender.send(reply, payload, &fds) {
             log::warn!("cladefsd: replying to a VM process: {err}");
+            // Shut the connection down so a VM process whose reply failed to queue (e.g.
+            // `EMFILE` cloning reply fds) observes EOF rather than hanging forever (board 15394).
+            self.connection.peer.sender.shutdown();
         }
     }
 }

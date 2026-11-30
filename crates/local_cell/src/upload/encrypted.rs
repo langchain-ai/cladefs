@@ -1626,7 +1626,7 @@ async fn encrypted_cells_open_through_the_bucket_kms_on_two_hosts() {
         Arc::new(BucketKms::new(world.bucket.clone(), keys))
     };
     let (first_kms, second_kms) = (bucket_kms(), bucket_kms());
-    let (first, second) = (host_over(first_kms.clone(), 5), host_over(second_kms, 6));
+    let (mut first, second) = (host_over(first_kms.clone(), 5), host_over(second_kms, 6));
     let cell = test_cell(7);
     let extent = ExtentId::new(cell.id, 1);
     let dir = made(cell);
@@ -1684,7 +1684,10 @@ async fn encrypted_cells_open_through_the_bucket_kms_on_two_hosts() {
     let destroyed =
         Failure::Bucket(bucket_cell::Error::Kms("tenant 1: its KEK is destroyed".into()));
     second.runtime.keys.forget(keys::Scope::Tenant(TENANT), "tenant 1: its KEK is destroyed");
-    let third = host_over(bucket_kms(), 7);
+    // Advance `first`'s placement token past `second`'s (6) so `head::check_takeable` does not
+    // fail fast with `Stale` before reaching `first_kms` (board 14867, board 15343).
+    first.token = 7;
+    let third = host_over(bucket_kms(), 8);
     for host in [&first, &second, &third] {
         let refused = open_on(&world, host, &dir.crash(0)).await.map(drop);
         assert_eq!(refused, Err(destroyed.clone()), "host {}", host.token);
