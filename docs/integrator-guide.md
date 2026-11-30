@@ -34,8 +34,8 @@ follows from that.
    (TASK-273).
 
 Callers never choose host directories or paths. Every control RPC (`CreateCell`, `ForkCell`,
-`ImportImage`, `ImportMemory`, `StatCell`, `SyncCell`, `ResizeCell`, `DeleteCell`, `DropCell`,
-`PlaceCell`, `MakePublic`, `MakeVersion`, `ListVersions`, `DropVersions`, `ShareVersion`,
+`ServeMemory`, `ImportImage`, `ImportMemory`, `StatCell`, `SyncCell`, `ResizeCell`, `DeleteCell`,
+`DropCell`, `PlaceCell`, `MakePublic`, `MakeVersion`, `ListVersions`, `DropVersions`, `ShareVersion`,
 `MigrateEphemeralCell`, `HandOverEphemeralCell`, `AbortEphemeralMigration`) addresses cells by `(tenant, cell)`
 alone. On the VM socket (`OPEN`), Firecracker passes `"TENANT/CELL"` (in Crockford base 32) to open
 an existing cell, or `"TENANT/0"` / `"0/0"` to let the daemon create or fork a new cell on the best
@@ -88,113 +88,210 @@ In `cladefs_overrides`:
 
 | Field | Value |
 |---|---|
-| `path_on_host` | `"<TENANT>/0"` (or `"0/0"` on a granted tenant's socket) to fork into a new daemon-placed cell, or `"<TENANT>/<CELL>"` to reopen an existing cell |
-| `cladefsd_socket` | The tenant's socket, as the jail sees it |
+| `id` | The extent-store device ID |
+| `path_on_host` | Optional: `"<TENANT>/0"` (or `"0/0"` on a granted tenant's socket) to fork into a new daemon-placed cell, or `"<TENANT>/<CELL>"` to reopen an existing cell; omit to reopen the snapshotted VM's own cell |
+| `cladefsd_socket` | Optional: the tenant's socket, as the jail sees it |
+| `stream` | `{ "port": <u32>, "listener": "<vsock_uds>_<port>" }` for this restored VM's vsock device (`vsock_override.uds_path`); snapshots hold no stream path, as each VM's vsock UDS is its own |
 
 Do this as often as you like, on any host, at the same time. Each restore makes a new cell for the
 VM on a managed disk chosen by the daemon; the daemon opens the version once on a host for all the
 restores of it there.
 
-Without `cladefs_overrides`, `path_on_host` is the snapshotted VM's own `"TENANT/CELL"` ID, which
-resumes that cell in place (failing with `EEXIST` if the cell diverged after the snapshot).
+Without `path_on_host` in `cladefs_overrides`, the device reopens the snapshotted VM's own
+`"TENANT/CELL"` ID in place (failing with `EEXIST` if the cell diverged after the snapshot).
 
-A VM's memory restored from a memory cell names the version in `memory_cell`'s `tenant`, `cell`
-and `version`, as the disk's are named in the snapshot file, with `mem_backend.backend_path = "0/0"`
-(or `"<TENANT>/0"`).
+A VM's memory restored from a memory cell is forked and served by `cladefsd` before
+`PUT /snapshot/load` (`ForkCell` + `ServeMemory`), and passed to Firecracker as
+`mem_backend: { "backend_type": "Mappings", "backend_path": "<memory_socket>" }` (below).
 
-### Memory cells: every VM's memory, snapshotted and restored without local memory files
+## Booting a VM: memory cell, extent-device streams, and DAX pmem windows
 
-Every VM's guest memory is a **memory cell**'s (`CELL_KIND_MEMORY`) window, a freshly booted VM's
-as a restored VM's (board 14415): the extent daemon's pages, shared with every VM restored from the
-same snapshot on the host straight out of its cache, and a private copy of each page the guest
-writes. Its pages are 4 KiB: `machine-config`'s `huge_pages` other than `None` is refused.
+Every VM's guest memory is served by `cladefsd` as a **memory cell** (`CELL_KIND_MEMORY`) through
+Firecracker's generic `Mappings` memory backend (board 14698, board 14631): the daemon's cached
+pages are mapped private and shared across every VM restored from the same snapshot on the host,
+with copy-on-write on first guest store. Pages are 4 KiB (`machine-config`'s `huge_pages` other
+than `None` is refused).
 
-**Booting.** Name the new memory cell before `InstanceStart`, with `PUT /memory-cell` (or
-`memory-cell` in the configuration file); a boot without it is refused:
+### 1. Memory cell (`Mappings` memory backend)
+
+Before `InstanceStart` (or via a config file):
+
+1. Create a new memory cell of the VM's RAM size (`mem_size_mib << 20` bytes):
+   ```
+   CreateCell(tenant, capacity = mem_size_mib << 20, kind = CELL_KIND_MEMORY, ephemeral = false)
+   ```
+   Set `ephemeral = true` for a standalone host-local ephemeral memory cell (below). The memory
+   cell outlives the VM: call `DeleteCell` once the VM is gone and nothing restores from it.
+2. Ask `cladefsd` to listen on a per-VM Unix socket reachable from the jail:
+   ```
+   ServeMemory(tenant, cell, socket = "<vm-mem.sock>", uid = <jail_uid>, gid = <jail_gid>)
+   ```
+   `socket` must not already exist (`EEXIST`); `cladefsd` unlinks it once the VM process connects
+   (or once `connect_deadline_ms` elapses). Non-default tenants must have an active `Grant`.
+3. Configure Firecracker's memory backend via `PUT /memory-backend` (or `"memory-backend"` in the
+   configuration file):
+   ```json
+   { "backend_type": "Mappings", "backend_path": "<vm-mem.sock>" }
+   ```
+
+### 2. Extent devices: vsock `stream` per device
+
+Extent-store devices have no virtio request queues (board 15014): guest data and metadata requests
+go directly from the guest driver to `cladefsd` over a virtio-vsock stream (board 14663). Give the
+VM a `vsock` device (`PUT /vsock`, `{ "guest_cid": 3, "uds_path": "<vm.vsock>" }`), and give each
+`PUT /cladefs/{id}` device its own vsock port and matching host listener path `<uds_path>_<port>`
+(which Firecracker binds and passes to `cladefsd` so the daemon accepts the guest's stream):
 
 ```json
-{ "path_on_host": "0/0", "cladefsd_socket": "<tenant.sock>" }
+{
+  "id": "rootfs",
+  "tag": "rootfs",
+  "path_on_host": "0/0",
+  "capacity": 10737418240,
+  "cladefsd_socket": "<tenant.sock>",
+  "stream": { "port": 1180172288, "listener": "<vm.vsock>_1180172288" }
+}
 ```
 
-`"0/0"` (or `"<TENANT>/0"`) is a new cell the daemon places, whose snapshots make versions; with
-`"ephemeral": true` it is a standalone host-local ephemeral memory cell instead, whose snapshots
-checkpoint it in place (below). The VM's memory cell is new and empty, and outlives the VM: call
-`DeleteCell` on it once the VM is gone and nothing restores from it.
+Use a distinct port per extent device (the guest tests start at `0x4658_0000`). On snapshot
+restore (`PUT /snapshot/load`), set `vsock_override.uds_path` to the restored VM's vsock UDS and
+pass each device's matching `stream` in `cladefs_overrides`.
+
+### 3. DAX windows via backend-served `pmem` (`F_DISK` and `F_PMEM_WINDOW`)
+
+For a block-device cell (`CELL_KIND_DISK`, `VIRTIO_EXTENT_F_DISK`, e.g. an XFS or ext4 disk
+imported with `ImportImage(..., IMPORT_FILESYSTEM_RAW)`), expose the cell as `/dev/vextN` in the
+guest by pairing the extent device with a backend-served `virtio-pmem` device of the **same `id`**:
+
+1. Configure `PUT /cladefs/{id}` with `"disk": true` and **no `dax_window_size`** (alongside
+   `stream` above):
+   ```json
+   {
+     "id": "disk",
+     "tag": "disk",
+     "path_on_host": "<TENANT>/<CELL>",
+     "capacity": 10737418240,
+     "cladefsd_socket": "<tenant.sock>",
+     "disk": true,
+     "stream": { "port": 1180172288, "listener": "<vm.vsock>_1180172288" }
+   }
+   ```
+2. Configure `PUT /pmem/{id}` with the **same `id`**, `"size_mib"` (positive multiple of 2 MiB),
+   and **no `path_on_host`** (`read_only` and `root_device` must be `false` / omitted):
+   ```json
+   { "id": "disk", "size_mib": 1024 }
+   ```
+
+Firecracker allocates the pmem region in guest physical memory and hands it to the VM's `Mappings`
+memory backend (`cladefsd`'s `ServeMemory` session) tagged with `pmem_id = "disk"`, and `cladefsd`
+maps the disk cell's extents into that window directly. An Fxfs extent device (`"disk": false`)
+can likewise use a matching backend-served pmem device (`size_mib`, no `dax_window_size`) in place
+of a PCI-BAR DAX window.
+
+> **Snapshot version note:** snapshots containing a backend-served pmem device (`size_mib`) or an
+> extent device are written in Firecracker snapshot format `13.0.0`, and restoring a snapshot with
+> a backend-served pmem device requires `mem_backend.backend_type` of `"Mappings"` or `"Uffd"`.
+> Snapshots of VMs with only file-backed pmem devices (and no extent devices) are written in format
+> `12.0.0`, and Firecracker loads both `12.x` (`12.0`, `12.1`, ...) and `13.0.0` snapshots.
+
+### 4. Snapshotting and restoring guest memory
 
 There are two ways to create a snapshot's memory cell version:
 
-1. **Directly from Firecracker (`PUT /snapshot/create`, preferred):** pass `"memory_cell": {}` in
-   place of `mem_file_path`, a booted VM as a restored one (`MemBackendType::Cell`): no local
-   memory file is written. Firecracker writes only the window's private pages into the VM's memory
-   cell, commits, reclaims them back to the newly committed extents, and makes a version.
-   - On success, `PUT /snapshot/create` returns `200 OK` with JSON
-     `{"tenant": <u64>, "cell": <u64>, "version": <u64>}`. Call `SyncCell(tenant, cell)` before
-     restoring on another host.
-   - A VM restored from a `File` or `Uffd` memory backend has no memory cell: snapshot it to
-     `mem_file_path`, and import that.
+1. **Directly from Firecracker (`PUT /snapshot/create`, preferred):** pause the VM and omit
+   `mem_file_path` (with `"snapshot_type": "Full"`):
+   ```json
+   {
+     "snapshot_type": "Full",
+     "snapshot_path": "<dir>/vm.state"
+   }
+   ```
+   Firecracker saves device state and asks the `Mappings` backend (`cladefsd`) to persist guest
+   memory (and any backend-served pmem windows' private pages): `cladefsd` writes only private
+   pages into the VM's memory cell, commits, reclaims them back to shared extents, and makes a
+   version (or checkpoints an ephemeral memory cell in place).
+   - On completion, `PUT /snapshot/create` returns `200 OK` with `cladefsd`'s JSON answer:
+     - Persistent memory cell: `{"tenant": <u64>, "cell": <u64>, "version": <u64>, "ephemeral": false}`.
+       Call `SyncCell(tenant, cell)` before restoring on another host.
+     - Ephemeral memory cell: `{"tenant": <u64>, "cell": <u64>, "version": 0, "committed": <u64>, "ephemeral": true}`.
+     - Persist error inside `cladefsd`: `200 OK` with `{"error": "<message>"}`. **Always check for
+       the `"error"` key** before treating the snapshot as persisted.
+   - To take a sparse `Diff` memory file (for example, during live migration pre-copy) from a
+     `Mappings` VM, pass `"snapshot_type": "Diff"` together with `"mem_file_path": "<diff.mem>"`.
 2. **Importing an existing Firecracker memory file (`ImportMemory` / `cladefsctl import-memory`):**
    call `ImportMemory(file, tenant, make_version=true)` over the control API (or
    `cladefsctl import-memory --version FILE`). Zero pages are discarded as holes; call
    `SyncCell(tenant, cell)` before cross-host restore.
 
-To restore with KVM dirty-page tracking (for live migration pre-copy), set `"track_dirty_pages": true`
-in `PUT /snapshot/load` alongside `mem_backend.backend_type = "Cell"`: KVM tracks guest stores
-(including first-time COW into private pages and subsequent writes to private pages), while
-unmodified shared pages remain read-only and clean.
+**Restoring a persistent memory snapshot:**
 
-To restore a live-migrated VM on the destination using the same base memory cell version plus
-sparse Firecracker diff files (`snapshot_type: "Diff"`), pass `"diff_files": ["<diff0>", "<diff1>", ...]`
-(ordered oldest to newest) inside `memory_cell` on `PUT /snapshot/load`: Firecracker forks the base
-memory cell version, overlays only allocated ranges from the diff files (later files win; dirty
-zero pages become holes shadowing base pages; unallocated holes stay shared from the base version),
-commits once, and maps the COW window.
+1. Fork the snapshot's memory cell version on the target host:
+   ```
+   fork = ForkCell(tenant, cell, version)
+   ```
+2. Serve the fork via `ServeMemory(fork.tenant, fork.cell, socket = "<restore-mem.sock>", uid, gid)`.
+   For live migration on top of a base memory version plus sparse Firecracker diff files
+   (`snapshot_type: "Diff"`), pass `diff_files = ["<diff0>", "<diff1>", ...]` (ordered oldest to
+   newest) in `ServeMemoryRequest`: `cladefsd` overlays only allocated ranges from the diff files
+   onto the forked memory cell (later files win; dirty zero pages become holes shadowing base
+   pages; unallocated holes stay shared from the base version) and commits once before listening.
+3. Call `PUT /snapshot/load` with `mem_backend: { "backend_type": "Mappings", "backend_path": "<restore-mem.sock>" }`,
+   `vsock_override`, and `cladefs_overrides` (including each device's `stream`). Pass
+   `"track_dirty_pages": true` to enable KVM dirty-page tracking on the restored VM (unmodified
+   shared pages remain read-only and clean; first-time COW and subsequent writes to private pages
+   are tracked).
 
 ### Host-local suspend/resume of ephemeral VMs (zero bucket uploads)
 
-VMs running on ephemeral Fxfs cells (`ForkCell(..., persistent: false)`, doc-25) can be parked to
+VMs running on ephemeral cells (`ForkCell(..., persistent: false)`, doc-25) can be parked to
 local SSD and resumed on the **same host** using standalone ephemeral memory cells without
 uploading anything to object storage:
 
 1. **Freeze, pause, and suspend (`PUT /snapshot/create`):**
-   - Freeze the guest's Fxfs filesystem and pause the VM (`PATCH /vm` with `{"state": "Paused"}`).
-   - **First suspend:** boot the VM with an ephemeral memory cell, `PUT /memory-cell`
-     `{ "path_on_host": "<dir>/mem-cell", "cladefsd_socket": "<tenant.sock>", "ephemeral": true }`:
-     a standalone host-local ephemeral memory cell (`CELL_KIND_MEMORY`, encrypted under the
-     tenant's KMS key, zero bucket uploads or references). Suspend it with `"memory_cell": {}`:
+   - Freeze the guest's filesystem and pause the VM (`PATCH /vm` with `{"state": "Paused"}`).
+   - **First suspend:** boot the VM with a standalone ephemeral memory cell created via
+     `CreateCell(tenant, capacity = mem_size_mib << 20, kind = CELL_KIND_MEMORY, ephemeral = true)`,
+     served with `ServeMemory`, and configured via `PUT /memory-backend`
+     `{ "backend_type": "Mappings", "backend_path": "<vm-mem.sock>" }` (encrypted under the
+     tenant's KMS key, zero bucket uploads or references). Suspend by omitting `mem_file_path`:
      ```json
      {
        "snapshot_type": "Full",
-       "snapshot_path": "<dir>/vm.state",
-       "memory_cell": {}
+       "snapshot_path": "<dir>/vm.state"
      }
      ```
-     Firecracker writes the window's private pages into it, commits, and checkpoints it locally. For each ephemeral rootfs extent device, `cladefsd`
-     quiesces and checkpoints the ephemeral cell in place instead of creating a bucket version,
-     recording `(tenant, cell, committed)` in the snapshot state (`snapshot-extent-state` v3).
+     `cladefsd` writes the VM's private pages into the ephemeral memory cell, commits, and
+     checkpoints it locally. For each ephemeral extent device, `cladefsd` quiesces and checkpoints
+     the ephemeral cell in place instead of creating a bucket version, recording
+     `(tenant, cell, committed)` in the snapshot state (`snapshot-extent-state` v3).
      `PUT /snapshot/create` returns `200 OK` with
-     `{"tenant": <u64>, "cell": <u64>, "version": 0, "ephemeral": true}`.
-   - **Subsequent re-suspends (VM already resumed from an ephemeral memory cell):** pass
-     `"memory_cell": {}` (or `{"ephemeral": true}`). Firecracker flushes only dirty private pages
-     into the existing ephemeral memory cell, reclaims them back to the cell's extents, and
-     checkpoints (punching freed runs in place).
+     `{"tenant": <u64>, "cell": <u64>, "version": 0, "committed": <u64>, "ephemeral": true}`
+     (or `{"error": "..."}` on failure).
+   - **Subsequent re-suspends (VM already resumed from an ephemeral memory cell):** issue the same
+     `PUT /snapshot/create` omitting `mem_file_path`. `cladefsd` flushes only dirty private pages
+     into the existing ephemeral memory cell, reclaims them back to shared extents, and checkpoints
+     (punching freed runs in place).
    - Stop the Firecracker process to release 100% of host RAM and swap. Do **not** call `SyncCell`
      (ephemeral cells have no uploader and never upload to the bucket).
 2. **Resume on the same host (`PUT /snapshot/load`):**
-   - Pass `mem_backend.backend_type = "Cell"`, `mem_backend.backend_path = "<dir>/mem-cell"`, and
-     `memory_cell` with `"ephemeral": true` (`version` omitted or `0`; `tenant` and `cell` optional
-     to verify identity), plus `cladefs_overrides` pointing at the same ephemeral rootfs cell:
+   - Serve the existing ephemeral memory cell in place with
+     `ServeMemory(tenant, cell, socket = "<resume-mem.sock>", uid, gid)` (retry `EBUSY` briefly
+     while the previous Firecracker process finishes closing).
+   - Call `PUT /snapshot/load` with `mem_backend` pointing at `<resume-mem.sock>`,
+     `vsock_override`, and `cladefs_overrides` naming the same ephemeral rootfs cell and this VM's
+     vsock `stream`:
      ```json
      {
        "snapshot_path": "<dir>/vm.state",
-       "mem_backend": { "backend_type": "Cell", "backend_path": "<dir>/mem-cell" },
-       "memory_cell": {
-         "tenant": <u64>,
-         "cell": <u64>,
-         "cladefsd_socket": "<tenant.sock>",
-         "ephemeral": true
-       },
+       "mem_backend": { "backend_type": "Mappings", "backend_path": "<resume-mem.sock>" },
        "resume_vm": true,
-       "cladefs_overrides": [{ "id": "extents", "path_on_host": "<dir>/rootfs-cell" }]
+       "vsock_override": { "uds_path": "<resume.vsock>" },
+       "cladefs_overrides": [{
+         "id": "extents",
+         "path_on_host": "<TENANT>/<CELL>",
+         "cladefsd_socket": "<tenant.sock>",
+         "stream": { "port": 1180172288, "listener": "<resume.vsock>_1180172288" }
+       }]
      }
      ```
    - `cladefsd` reopens the ephemeral rootfs cell in place only if its `(tenant, cell)` and latest
