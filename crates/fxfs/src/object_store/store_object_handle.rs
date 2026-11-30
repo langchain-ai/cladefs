@@ -36,7 +36,6 @@ use crate::object_store::{
 };
 use crate::range::RangeExt;
 use anyhow::{Context, Error, anyhow, bail, ensure};
-use assert_matches::assert_matches;
 use futures::future::try_join_all;
 use futures::stream::{FuturesOrdered, unfold};
 use futures::{Stream, TryStreamExt, try_join};
@@ -1423,19 +1422,50 @@ impl<S: HandleOwner> StoreObjectHandle<S> {
             Mutation::replace_or_insert_object(object_key, ObjectValue::None),
         );
 
-        // If the attribute wasn't stored inline, we need to deallocate all the extents too. This
-        // would normally need to interact with the graveyard for correctness - if there are too
-        // many extents to delete to fit in a single transaction then we could potentially have
-        // consistency issues. However, the maximum size of an extended attribute is small enough
-        // that it will never come close to that limit even in the worst case, so we just delete
-        // everything in one shot.
+        // If the attribute wasn't stored inline, we need to deallocate all the extents too. Usually
+        // an extended attribute fits in a single transaction, but a heavily fragmented or crafted
+        // attribute can return `TrimResult::Incomplete`: handle it across multiple transactions
+        // (recording a graveyard attribute entry when the store has a graveyard for crash safety)
+        // instead of panicking in release mode (cladefs board 15284).
         if let Some(attribute_id) = attribute_to_delete {
-            let trim_result = store
+            let mut trim_result = store
                 .trim_some(transaction, self.object_id(), attribute_id, TrimMode::FromOffset(0))
                 .await?;
-            // In case you didn't read the comment above - this should not be used to delete
-            // arbitrary attributes!
-            assert_matches!(trim_result, TrimResult::Done(_));
+            let graveyard_id = store.graveyard_directory_object_id();
+            let mut in_graveyard = false;
+            while matches!(trim_result, TrimResult::Incomplete) {
+                if !in_graveyard && graveyard_id != crate::object_store::INVALID_OBJECT_ID {
+                    transaction.add(
+                        store.store_object_id(),
+                        Mutation::replace_or_insert_object(
+                            ObjectKey::graveyard_attribute_entry(
+                                graveyard_id,
+                                self.object_id(),
+                                attribute_id,
+                            ),
+                            ObjectValue::Some,
+                        ),
+                    );
+                    in_graveyard = true;
+                }
+                transaction.commit_and_continue().await?;
+                trim_result = store
+                    .trim_some(transaction, self.object_id(), attribute_id, TrimMode::FromOffset(0))
+                    .await?;
+            }
+            if in_graveyard {
+                transaction.add(
+                    store.store_object_id(),
+                    Mutation::replace_or_insert_object(
+                        ObjectKey::graveyard_attribute_entry(
+                            graveyard_id,
+                            self.object_id(),
+                            attribute_id,
+                        ),
+                        ObjectValue::None,
+                    ),
+                );
+            }
             transaction.add(
                 store.store_object_id(),
                 Mutation::replace_or_insert_object(
@@ -2642,7 +2672,6 @@ mod tests {
         fs.close().await.expect("close failed");
     }
 
-    #[ignore = "board 15284: remove_extended_attribute_in_transaction panics in release mode on TrimResult::Incomplete"]
     #[fuchsia_async::run_singlethreaded(test)]
     async fn test_remove_extended_attribute_with_many_extents_does_not_panic() {
         let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(65536, 4096)))

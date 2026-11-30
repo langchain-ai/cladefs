@@ -1181,12 +1181,24 @@ impl<F: File> Segments<F> {
         self.full.push(number);
         // cladefs: keep at most `FULL_OPEN_LIMIT` full segments' raw handles open between commits
         // so unbounded writes between commits never exhaust `RLIMIT_NOFILE` (board 12887).
+        // Fallibly write back dirty PageCache pages before closing the evicted raw handle; if
+        // write-back fails (e.g. transient ENOSPC/EIO), keep the handle open so `Shared::closed`
+        // cannot silently discard dirty pages before `Syncs::sync_files` (board 15159).
         if self.full.len() > FULL_OPEN_LIMIT {
             let evict = self.full[self.full.len() - FULL_OPEN_LIMIT - 1];
             if let Some(Phase::Full { raw, .. }) =
                 self.tracked.get_mut(&evict).map(|s| &mut s.phase)
+                && let Some(handle) = raw.as_ref()
             {
-                *raw = None;
+                match handle.file().write_back(0, u64::MAX) {
+                    Ok(()) => *raw = None,
+                    Err(err) => {
+                        log::warn!(
+                            "extent store: keeping full segment {evict:?} raw handle open after \
+                             write-back error: {err}"
+                        );
+                    }
+                }
             }
         }
         self.tracked.insert(next, Segment::new_in(phase, self.ephemeral, salt, encryption));
@@ -2040,7 +2052,21 @@ fn frame_segment<D: Dir>(
             fail::fail_point!("segments::framing");
             // cladefs: written, its writing back left to the making durable after, which writes
             // it back a piece at a time before it syncs it ([`make_durable`], TASK-401).
-            write_framed(&file, &packed, 0)?;
+            // When an in-place framing fell back because `Dir::link` is unsupported, `tail` is an
+            // `Encryption::Sectors` tail covering the raw XTS sectors `0..len` (not `packed`), so
+            // copy the raw sectors into the fresh file before writing `tail` (board 14726,
+            // board 15273).
+            if in_place {
+                let mut at = 0u64;
+                while at < len {
+                    let take = (len - at).min(PART) as usize;
+                    let buf = crate::framed::read_aligned(&**raw.file(), at, take)?;
+                    write_framed(&file, buf.as_slice(), at)?;
+                    at += take as u64;
+                }
+            } else {
+                write_framed(&file, &packed, 0)?;
+            }
             write_framed(&file, &tail, end)?;
             Framed::new(Arc::new(file), parts, unpacked)
         }
@@ -3196,7 +3222,6 @@ mod tests {
     /// zeros or mismatched bytes under an `Encryption::Sectors` tail, silently corrupting the
     /// framed segment.
     #[test]
-    #[ignore = "board 15273: frame_segment corrupts non-ephemeral incompressible segment when Dir::link returns Unsupported"]
     fn in_place_fallback_without_hard_links_must_not_corrupt_segment() {
         struct NoLinkDir(MemDir);
 

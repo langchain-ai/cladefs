@@ -2565,7 +2565,6 @@ impl Dir for NoLinks {
 /// and the raw file, the one copy, is removed as the segment closes. The ephemeral branch copies
 /// the raw sectors in that case; this one doesn't.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14726: a segment framed in place where links are unsupported is framed empty"]
 async fn segments_framed_where_links_are_unsupported_read_back() {
     let dir = NoLinks(MemDir::new());
     let cell = create(dir.clone(), 1 << 20);
@@ -4253,7 +4252,6 @@ impl Dir for FailPathWriteDir {
 /// backing file by path, `sync()` succeeds, and `commit()` returns `Ok(())` while framing all
 /// zeros into the committed segment.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15159: Shared::closed swallows write-back error on FULL_OPEN_LIMIT eviction causing silent data corruption"]
 async fn evicted_segment_writeback_failure_does_not_silently_corrupt_committed_extent() {
     let seg0_path = format!("{}/0000000000000", of("open-segments", CELL.id));
     let backing = FailPathWriteDir::new(seg0_path);
@@ -4302,7 +4300,6 @@ async fn evicted_segment_writeback_failure_does_not_silently_corrupt_committed_e
 /// `Shared::closed()` hits a transient write-back error, dirty pages are discarded, `Syncs` syncs
 /// the 0-byte backing file with `Ok(())`, and `commit()` succeeds with a permanently lost extent.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15159: Shared::closed swallows write-back error on OwnFiles LRU eviction causing silent data loss on commit"]
 async fn evicted_own_extent_writeback_failure_does_not_silently_commit_empty_file() {
     let ext1_path = format!("{}/0000000000001", of("extents", CELL.id));
     let backing = FailPathWriteDir::new(ext1_path);
@@ -4430,7 +4427,6 @@ impl Dir for PauseSettleDir {
 /// before releasing the directory claim and returning `Ok(())` — silently losing the acknowledged
 /// commit on reopen (and leaving it pending for `Drop` to flush without holding the claim).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15161: LocalCell::close drops flushing before standing.close, losing concurrent commit_ordered on reopen"]
 async fn close_does_not_lose_concurrent_commit_ordered() {
     let (entered_tx, entered_rx) = std::sync::mpsc::channel();
     let (resume_tx, resume_rx) = std::sync::mpsc::channel();
@@ -4453,16 +4449,20 @@ async fn close_does_not_lose_concurrent_commit_ordered() {
     };
     entered_rx.recv().unwrap();
 
-    // A concurrent write + ordered commit arrives while `close()` is past its flush.
-    cell.write(extent(2), 0, &pattern(2, 0, BLOCK)).await.unwrap();
-    let concurrent = cell.commit_ordered(Some(b"v2")).await;
+    // A concurrent write + ordered commit arrives while `close()` is past its flush; closing must
+    // either reject it with `Closed` or flush it durably before releasing the claim (board 15161).
+    let concurrent = match cell.write(extent(2), 0, &pattern(2, 0, BLOCK)).await {
+        Ok(()) => cell.commit_ordered(Some(b"v2")).await,
+        Err(err) => Err(err),
+    };
 
     resume_tx.send(()).unwrap();
     closer.await.unwrap().unwrap();
 
     // Reopen immediately while the closed `Arc<LocalCell>` is still alive (explicitly allowed by
-    // `LocalCell::close`'s contract).
+    // `LocalCell::close`'s contract), then drop the closed handle while `reopened` owns the dir.
     let reopened = LocalCell::open(mem, OPTIONS).unwrap();
+    drop(cell);
     if concurrent.is_ok() {
         assert_eq!(
             reopened.root().unwrap(),
@@ -4470,9 +4470,11 @@ async fn close_does_not_lose_concurrent_commit_ordered() {
             "concurrent commit_ordered returned Ok(()) and close() returned Ok(()), yet reopened cell lost commit v2"
         );
         assert_eq!(read(&reopened, extent(2), 0, BLOCK), pattern(2, 0, BLOCK));
+    } else {
+        assert_eq!(reopened.root().unwrap(), b"v1");
+        assert_eq!(read(&reopened, extent(1), 0, BLOCK), pattern(1, 0, BLOCK));
     }
     drop(reopened);
-    drop(cell);
 }
 
 /// `Recovering::open_ephemeral` and `Recovering::open_ephemeral_delta` compute `next_sequence`

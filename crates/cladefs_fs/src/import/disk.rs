@@ -435,6 +435,9 @@ pub struct DiskImporter {
     /// Append-only spill file storing non-zero regular file chunks from tar streams.
     spill: Option<File>,
     spill_len: u64,
+    /// Cumulative logical regular-file bytes accepted across tar layers, bounded by
+    /// `max_spill_bytes` so all-zero tar bombs cannot bypass the spill budget (board 15283).
+    logical_bytes: u64,
     max_spill_bytes: u64,
 }
 
@@ -468,6 +471,7 @@ impl DiskImporter {
             chunk: vec![0u8; CHUNK].into_boxed_slice(),
             spill: None,
             spill_len: 0,
+            logical_bytes: 0,
             max_spill_bytes,
         })
     }
@@ -813,6 +817,16 @@ impl DiskImporter {
         archive: &mut TarReader<impl Read>,
         size: u64,
     ) -> anyhow::Result<FileData> {
+        let next_logical =
+            self.logical_bytes.checked_add(size).ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+        if next_logical > self.max_spill_bytes {
+            return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                "image logical file data ({next_logical} bytes) exceeds disk import limit \
+                 ({} bytes)",
+                self.max_spill_bytes
+            )));
+        }
+        self.logical_bytes = next_logical;
         let mut chunks: Vec<SpillChunk> = Vec::new();
         let mut offset = 0u64;
         while offset < size {
@@ -3452,7 +3466,6 @@ mod tests {
         );
     }
 
-    #[ignore = "board 15283: DiskImporter::spill_tar_file allows all-zero tar bomb to bypass max_spill_bytes"]
     #[test]
     fn disk_importer_rejects_oversized_all_zero_tar_file_during_apply_layer() {
         use flate2::Compression;
