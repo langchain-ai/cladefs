@@ -2482,4 +2482,76 @@ mod tests {
             fs.close().await.unwrap().check().await.unwrap();
         });
     }
+
+    /// `Node::write_slice` (and `setattr_with` / `allocate_fuse`) reads `HeldNode.security_cap_gen`
+    /// before entering Fxfs and acquiring `LockKey::object`, latching `kill_cap = kill_priv &&
+    /// cap_gen != 0`. If `cap_gen == 0` (e.g. a freshly created file, or after `getxattr` returned
+    /// `ENODATA` or `removexattr` cleared it) when an unprivileged `write_fuse(..., kill_priv =
+    /// true)` starts and a concurrent `setxattr("security.capability", ...)` commits before
+    /// `fxfs.write_at` acquires `LockKey::object`, `write_fuse` overwrites the file while leaving
+    /// `security.capability` intact.
+    #[test]
+    #[ignore = "board 15277: Node::write_fuse security_cap_gen TOCTOU leaves newly set security.capability intact"]
+    fn concurrent_write_fuse_clears_newly_set_security_capability() {
+        use fxfs::object_store::{HandleOptions, ObjectStore, SetExtendedAttributeMode};
+
+        block_on(async {
+            let fs = Filesystem::format(Storage::memory(8 << 20)).await.unwrap();
+            let (file, _) = fs.root().create(b"capbin", 0o755, OWNER).await.unwrap();
+            let ino = file.inode().0;
+            let inner = Arc::clone(&fs.inner);
+            let hold = Arc::clone(&file.0);
+
+            // Simulate a concurrent `setxattr("security.capability", ...)` acquiring
+            // `LockKey::object` before `write_fuse` enters Fxfs, setting `security.capability`,
+            // marking `HeldNode.security_cap_gen`, and committing before `write_fuse` runs.
+            let fxfs = inner.fxfs().unwrap();
+            let store = fxfs.filesystem().object_manager().store(fxfs.volume_id()).unwrap();
+            drop(fxfs);
+            let (locked, held) = oneshot::channel();
+            let (release, released) = oneshot::channel::<()>();
+            let setter_inner = Arc::clone(&inner);
+            let setter = inner.runtime.spawn(async move {
+                let handle =
+                    ObjectStore::open_object(&store, ino, HandleOptions::default()).await.unwrap();
+                let keys = lock_keys![LockKey::object(store.store_object_id(), ino)];
+                let mut txn = store.new_transaction(keys, Default::default()).await.unwrap();
+                let _ = locked.send(());
+                let _ = released.await;
+                setter_inner.mark_security_cap(&hold);
+                handle
+                    .set_extended_attribute_impl(
+                        b"security.capability".to_vec(),
+                        b"\x01\x00\x00\x02".to_vec(),
+                        SetExtendedAttributeMode::Set,
+                        &mut txn,
+                    )
+                    .await
+                    .unwrap();
+                txn.commit().await.unwrap();
+            });
+            held.await.unwrap();
+
+            // `write_fuse` reads `security_cap_gen == 0`, latches `kill_cap = false`, and blocks
+            // on `LockKey::object`.
+            let mut write = Box::pin(file.write_fuse(0, b"pwned", true, true));
+            assert!(futures::poll!(&mut write).is_pending());
+
+            // Let `setxattr("security.capability", ...)` commit first, then let `write_fuse`
+            // overwrite the file data.
+            release.send(()).unwrap();
+            setter.await.unwrap();
+            write.await.unwrap();
+
+            assert_eq!(file.read_vec(0, 5).await.unwrap(), b"pwned");
+            assert_eq!(
+                file.getxattr(b"security.capability").await,
+                Err(Errno::ENODATA),
+                "concurrent write_fuse(kill_priv=true) overwrote file data while leaving \
+                 security.capability intact"
+            );
+            drop((file, inner));
+            fs.close().await.unwrap().check().await.unwrap();
+        });
+    }
 }

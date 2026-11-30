@@ -1759,4 +1759,128 @@ mod tests {
         assert_eq!(decoded.journal_file_offsets.len(), header.journal_file_offsets.len());
         fs.close().await.expect("close failed");
     }
+
+    /// `SuperBlockManager::save` frees `new_extent.extent` unconditionally whenever
+    /// `device.commit_root` returns `Err`. If `commit_root` persisted the new `Root` (pointing
+    /// `Root::super_block` to `new_extent`) before returning an uncertain transport/lost-reply
+    /// error, `save` deletes the live active super-block extent and permanently bricks remount.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15278: SuperBlockManager::save frees active super-block extent on uncertain commit_root error"]
+    async fn test_save_does_not_free_active_super_block_on_uncertain_commit_root_error() {
+        use anyhow::{Error, anyhow};
+        use async_trait::async_trait;
+        use fuchsia_sync::Mutex;
+        use storage_device::WriteOptions;
+        use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
+
+        struct UncertainCommitRootDevice {
+            inner: FakeDevice,
+            fail_on_super_block_change: Arc<Mutex<Option<Option<ExtentRange>>>>,
+        }
+
+        #[async_trait]
+        impl Device for UncertainCommitRootDevice {
+            fn allocate_buffer(&self, size: usize) -> BufferFuture<'_> {
+                self.inner.allocate_buffer(size)
+            }
+            fn block_size(&self) -> u32 {
+                self.inner.block_size()
+            }
+            fn block_count(&self) -> u64 {
+                self.inner.block_count()
+            }
+            async fn read(
+                &self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: MutableBufferRef<'_>,
+            ) -> Result<(), Error> {
+                self.inner.read(extent, offset, buffer).await
+            }
+            async fn write_with_opts(
+                &self,
+                extent: ExtentId,
+                offset: u64,
+                buffer: BufferRef<'_>,
+                write_opts: WriteOptions<'_>,
+            ) -> Result<(), Error> {
+                self.inner.write_with_opts(extent, offset, buffer, write_opts).await
+            }
+            fn cell(&self) -> u64 {
+                self.inner.cell()
+            }
+            async fn next_sequence(&self) -> Result<u64, Error> {
+                self.inner.next_sequence().await
+            }
+            async fn free(&self, extent: ExtentId) -> Result<(), Error> {
+                self.inner.free(extent).await
+            }
+            fn is_open(&self, extent: ExtentId) -> bool {
+                self.inner.is_open(extent)
+            }
+            fn opened(&self, extent: ExtentId) {
+                self.inner.opened(extent)
+            }
+            async fn root(&self) -> Result<Vec<u8>, Error> {
+                self.inner.root().await
+            }
+            async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
+                self.inner.commit_root(root).await?;
+                let new_sb = Root::read(&self.inner).await.ok().and_then(|r| r.super_block);
+                let mut armed = self.fail_on_super_block_change.lock();
+                if let Some(old_sb) = armed.as_ref()
+                    && *old_sb != new_sb
+                {
+                    *armed = None;
+                    return Err(anyhow!("uncertain lost commit_root reply"));
+                }
+                Ok(())
+            }
+            async fn close(&self) -> Result<(), Error> {
+                self.inner.close().await
+            }
+            async fn flush(&self) -> Result<(), Error> {
+                self.inner.flush().await
+            }
+            fn reopen(&self, read_only: bool) {
+                self.inner.reopen(read_only)
+            }
+            fn is_read_only(&self) -> bool {
+                self.inner.is_read_only()
+            }
+            fn snapshot(&self) -> Result<DeviceHolder, Error> {
+                self.inner.snapshot()
+            }
+        }
+
+        let fail_on_super_block_change = Arc::new(Mutex::new(None));
+        let device = DeviceHolder::new(UncertainCommitRootDevice {
+            inner: FakeDevice::new(TEST_DEVICE_BLOCK_COUNT, 4096),
+            fail_on_super_block_change: fail_on_super_block_change.clone(),
+        });
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let old_sb = Root::read(fs.device().as_ref()).await.expect("read root").super_block;
+
+        // Trigger a super-block compaction whose `SuperBlockManager::save` `commit_root` persists
+        // the new `Root` (pointing to `new_extent`) and then fails with a lost-reply error.
+        *fail_on_super_block_change.lock() = Some(old_sb);
+        let err =
+            fs.journal().force_compact().await.expect_err("expected uncertain commit_root failure");
+        assert!(format!("{err:#}").contains("uncertain lost commit_root reply"), "{err:#}");
+
+        // Seal the `free_extents(&[new_extent.extent])` issued by `SuperBlockManager::save` (as
+        // the next journal write/barrier or flush on the device does), then snapshot and remount.
+        fs.device().flush().await.expect("flush failed");
+        let snapped = fs.device().snapshot().expect("snapshot failed");
+        snapped.reopen(false);
+        let _ = fs.close().await;
+
+        // The active super-block extent named by the committed `Root` must still exist so the
+        // filesystem can mount cleanly after an uncertain `commit_root` error.
+        let reopened = FxFilesystem::open(snapped).await.expect(
+            "FxFilesystem::open must succeed after uncertain commit_root error; \
+             SuperBlockManager::save must not free an extent that Root already points to",
+        );
+        reopened.close().await.expect("close reopened failed");
+    }
 }

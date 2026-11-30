@@ -3839,6 +3839,55 @@ mod tests {
         };
         assert!(FxfsError::Inconsistent.matches(&err), "expected Inconsistent, got {err:?}");
     }
+
+    /// `Journal::validate_mutation` accepts `Mutation::DeleteVolume` for system stores (such as
+    /// `root_parent_store_object_id` and `root_store_object_id`). Replaying a crafted journal with
+    /// a committed `DeleteVolume` on `root_parent_store_object_id` removes `root_parent_store` from
+    /// `ObjectManager.stores` and panics on `Option::unwrap()` in `ObjectManager::root_parent_store`
+    /// (or on any subsequent root-parent mutation).
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15280: committed DeleteVolume on root_parent_store in crafted journal panics mount"]
+    async fn test_committed_delete_volume_on_root_parent_store_is_rejected_without_panicking() {
+        use super::JournalRecord;
+        use crate::errors::FxfsError;
+        use crate::object_store::transaction::Mutation;
+
+        let device = DeviceHolder::new(FakeDevice::new(16384, 4096));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        fs.sync(SyncOptions { flush_device: true, ..Default::default() })
+            .await
+            .expect("sync failed");
+
+        let root_parent_id = fs.object_manager().root_parent_store_object_id();
+        {
+            let mut inner = fs.journal().inner.lock();
+            inner
+                .writer
+                .write_record(&JournalRecord::Mutation {
+                    object_id: root_parent_id,
+                    mutation: Mutation::DeleteVolume,
+                })
+                .expect("write DeleteVolume failed");
+            inner.writer.write_record(&JournalRecord::Commit).expect("write Commit failed");
+        }
+        fs.close().await.expect("close failed");
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        let err = match FxFilesystem::open(device).await {
+            Ok(fs) => {
+                // Even if open returns Ok, `root_parent_store` was removed from `ObjectManager`,
+                // so touching it (e.g. `root_parent_store()` / `close()`) immediately panics.
+                let _ = fs.object_manager().root_parent_store();
+                fs.close().await.expect("close failed");
+                panic!(
+                    "crafted DeleteVolume on root_parent_store must fail mount with Inconsistent"
+                );
+            }
+            Err(err) => err,
+        };
+        assert!(FxfsError::Inconsistent.matches(&err), "expected Inconsistent, got {err:?}");
+    }
 }
 
 // cladefs: plain functions, which the targets of crates/fxfs/fuzz call, in place of Fuchsia's `fuzz`

@@ -1179,4 +1179,38 @@ mod tests {
 
         fs.close().await.expect("close failed");
     }
+
+    /// An untrusted disk image containing an `ObjectValue::Trim` graveyard entry in `root_store`
+    /// (or `root_parent_store`) passes mount and `Graveyard::initial_reap`, then panics the
+    /// graveyard reaper task in `ObjectStore::trim` (`assert!(self.parent_store.as_ref().unwrap()
+    /// .parent_store.is_some())` in release builds too).
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15281: crafted ObjectValue::Trim graveyard entry in root_store panics mount reaper in ObjectStore::trim"]
+    async fn test_crafted_root_store_graveyard_trim_entry_does_not_panic_reaper() {
+        let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let root_store = fs.root_store();
+        let mut transaction = root_store
+            .new_transaction(lock_keys![], Options::default())
+            .await
+            .expect("new_transaction failed");
+        transaction.add(
+            root_store.store_object_id(),
+            Mutation::replace_or_insert_object(
+                ObjectKey::graveyard_entry(root_store.graveyard_directory_object_id(), 9999),
+                ObjectValue::Trim,
+            ),
+        );
+        transaction.commit().await.expect("commit failed");
+        fs.close().await.expect("close failed");
+
+        let device = fs.take_device().await;
+        device.reopen(false);
+        // Mounting and flushing the graveyard reaper must either reject the image with an error or
+        // handle the entry without panicking the reaper task.
+        if let Ok(fs) = FxFilesystem::open(device).await {
+            fs.graveyard().flush().await;
+            fs.close().await.expect("close failed");
+        }
+    }
 }

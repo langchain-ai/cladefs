@@ -206,4 +206,54 @@ mod tests {
             ExtentValue::with_checksum(E, 1024, Checksums::fletcher(Vec::new()))
         );
     }
+
+    /// Untrusted layer/journal extent validation (`ExtentValue::fits` and
+    /// `ObjectValue::is_valid_for`) has three bypasses:
+    /// 1. `ExtentValue::fits` accepts multi-block checksums (`len / sums > block_size`), which
+    ///    corrupt or erase checksums and violate `ExtentValue::fits` on any block-aligned split
+    ///    (`offset_by` / `shrunk`).
+    /// 2. `Checksums::len()` truncates `sums.len() / 8`, so a deserialized 15-byte `Checksums`
+    ///    passes `ExtentValue::fits(4096, 4096)` even though `maybe_as_ref()` fails with
+    ///    `Inconsistent`.
+    /// 3. `ObjectValue::is_valid_for` has a wildcard `_ => true` for `AttributeKey::Extent`,
+    ///    accepting non-`Extent` variants (such as `ObjectValue::Trim`) under extent keys.
+    #[test]
+    #[ignore = "board 15279: ExtentValue::fits and ObjectValue::is_valid_for accept multi-block checksums, misaligned Checksums, and non-Extent values"]
+    fn extent_validation_rejects_multi_block_checksums_misaligned_sums_and_non_extent_values() {
+        use crate::object_store::{AttributeId, ObjectKey, ObjectValue};
+        use bincode::Options as _;
+        use storage_units::BlockSize;
+
+        let block = BlockSize::SIZE_4KIB;
+
+        // 1. Multi-block checksums (16 KiB extent with only 2 checksums on a 4 KiB store) break
+        // `ExtentValue::fits` and silently erase checksums when split on a 4 KiB block boundary.
+        let multi_block = ExtentValue::with_checksum(E, 0, Checksums::fletcher(vec![11, 22]));
+        let tail = multi_block.offset_by(4096, 16384);
+        assert!(
+            !tail.fits(12288, block),
+            "expected splitting a multi-block-checksummed extent at 4 KiB to violate fits"
+        );
+        let head =
+            ExtentValue::with_checksum(E, 0, Checksums::fletcher(vec![11])).shrunk(8192, 4096);
+        assert_eq!(head, ExtentValue::with_checksum(E, 0, Checksums::fletcher(vec![])));
+        let multi_block_accepted = multi_block.fits(16384, block);
+
+        // 2. Deserialized Checksums whose byte buffer is not 8-byte aligned (15 bytes -> len() == 1).
+        let raw_15 = bincode::DefaultOptions::new().serialize(&vec![0xABu8; 15]).unwrap();
+        let misaligned: Checksums = bincode::DefaultOptions::new().deserialize(&raw_15).unwrap();
+        assert!(misaligned.maybe_as_ref().is_err());
+        let misaligned_val = ExtentValue::with_checksum(E, 0, misaligned);
+        let misaligned_accepted = misaligned_val.fits(4096, block);
+
+        // 3. Non-Extent ObjectValue under an AttributeKey::Extent key must be rejected.
+        let ext_key = ObjectKey::extent(10, AttributeId::DATA, 0..4096);
+        let non_extent_accepted = ObjectValue::Trim.is_valid_for(&ext_key, block);
+
+        assert_eq!(
+            (multi_block_accepted, misaligned_accepted, non_extent_accepted),
+            (false, false, false),
+            "expected all three invalid extent records to be rejected (multi_block, misaligned_sums, non_extent_value)"
+        );
+    }
 }
