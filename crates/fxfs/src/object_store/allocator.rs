@@ -5335,4 +5335,40 @@ mod tests {
             "Allocator::open accepted a 32 MiB AllocatorInfo object without enforcing a serialized size bound"
         );
     }
+
+    /// Reproducer: `Journal::validate_mutation` and `AllocatorValue::is_valid_for` accept an
+    /// `AllocatorMutation::Allocate` whose `device_range.extent.sequence == u64::MAX`, and
+    /// `Inner::commit` then computes `range.extent.sequence + 1` unchecked. Replaying such a
+    /// record from an untrusted disk image panics on mount in debug builds or wraps
+    /// `next_sequence` to `0` in release builds.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15305: Allocator Inner::commit overflows u64 on untrusted Allocate with extent.sequence == u64::MAX"]
+    async fn test_replay_allocate_with_u64_max_sequence_does_not_overflow_next_sequence() {
+        use crate::object_store::ApplyContext;
+        use crate::object_store::allocator::{AllocatorMutation, ApplyMode};
+        use crate::object_store::journal::{Journal, JournalCheckpoint};
+        use crate::object_store::transaction::AssocObj;
+
+        let fs = FxFilesystem::new_empty(DeviceHolder::new(FakeDevice::new(4096, 4096)))
+            .await
+            .expect("new_empty failed");
+        let owner = fs.root_store().store_object_id();
+        let mutation = Mutation::Allocator(AllocatorMutation::Allocate {
+            device_range: ExtentRange::new(ExtentId::new(1, u64::MAX), 0..fs.block_size().get()),
+            owner_object_id: owner,
+        });
+        assert!(
+            Journal::validate_mutation(&mutation, fs.block_size()),
+            "precondition: Journal::validate_mutation currently accepts sequence == u64::MAX"
+        );
+        let ctx =
+            ApplyContext { mode: ApplyMode::Replay, checkpoint: JournalCheckpoint::default() };
+        let res = fs.allocator().apply_mutation(mutation, &ctx, AssocObj::None);
+        assert!(
+            res.is_err(),
+            "replaying an Allocate with extent.sequence == u64::MAX must be rejected cleanly \
+             instead of panicking or wrapping next_sequence (got {res:?})"
+        );
+        fs.close().await.expect("close failed");
+    }
 }

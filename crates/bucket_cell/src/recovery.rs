@@ -2800,4 +2800,53 @@ mod tests {
             );
         });
     }
+
+    /// Reproducer: keyless `cladefs-gc` recovery (`recover_keys` -> `attempt_keys`) decodes
+    /// unauthenticated checkpoint tails without rejecting `cp_state.through == Some(u64::MAX)`,
+    /// and then computes `from = through + 1` unchecked (likewise in `walk_keys` and `attempt`).
+    /// On a cell whose head names `checkpoint: Some((u64::MAX, 1))` with a checkpoint claiming
+    /// `through == Some(u64::MAX)`, `recover_keys` panics with integer overflow in debug builds
+    /// (permanently DoS'ing GC sweeps) or wraps `from` to `0` in release builds (replaying
+    /// segments from 0 on top of the checkpoint).
+    #[test]
+    #[ignore = "board 15303: recovery::attempt_keys panics or wraps from to 0 on untrusted checkpoint with through == Some(u64::MAX)"]
+    fn recover_keys_must_not_overflow_on_checkpoint_through_u64_max() {
+        futures::executor::block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            let cell = test_cell(19);
+            let mut state = State::new(cell);
+            state.through = Some(u64::MAX);
+            let cp_bytes = crate::checkpoint::encode(&state, crate::testing::encrypting(cell));
+            let cp_key = layout::checkpoint(cell, u64::MAX, 1);
+            crate::bucket::Bucket::put(
+                &bucket,
+                &cp_key,
+                cp_bytes.into(),
+                crate::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+            let mut head = Head::of(crate::record::Made::Root, 1);
+            head.epoch = 1;
+            head.checkpoint = Some((u64::MAX, 1));
+            crate::bucket::Bucket::put(
+                &bucket,
+                &layout::head(cell),
+                layout::encode(&head).into(),
+                crate::bucket::PutMode::Overwrite,
+            )
+            .await
+            .unwrap();
+
+            let checkpoints = Checkpoints::new(&bucket, 1);
+            let res = recover_keys(&checkpoints, cell, None).await;
+            assert!(
+                matches!(res, Err(Error::Corrupt(_))),
+                "recover_keys must reject an untrusted checkpoint with through == Some(u64::MAX) \
+                 as Corrupt instead of overflowing/wrapping `through + 1` (got {:?})",
+                res.err()
+            );
+        });
+    }
 }

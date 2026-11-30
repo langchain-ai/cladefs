@@ -2593,3 +2593,67 @@ async fn test_a_check_while_compacting_finds_nothing() {
         checked.unwrap_or_else(|error| panic!("round {round}: {error:#}"));
     }
 }
+
+/// Reproducer: `store_scanner::scan_extents_and_directory_children` (`allocated_bytes += size`)
+/// and `ScannedStore::process_extent` (`*allocated_size += len`) sum extent lengths with unchecked
+/// `u64` addition. Even when `ExtentTable` stays untouched / below `u64::MAX`, two crafted
+/// block-aligned `1 << 63`-byte extent records accepted by `Journal::validate_mutation` and
+/// `FxFilesystem::open` cause `fsck` to panic with integer overflow in debug builds (or wrap to 0
+/// in release builds, bypassing `ObjectHasAllocatedSizeMismatch`).
+#[fuchsia_async::run_singlethreaded(test)]
+#[ignore = "board 15304: fsck store_scanner overflows u64 allocated_bytes/observed_allocated_size on large extents"]
+async fn test_fsck_does_not_overflow_on_large_extent_sums() {
+    use crate::object_store::{AttributeId, ObjectKey, ObjectValue};
+    use storage_device::ExtentId;
+
+    const HALF: u64 = 1u64 << 63;
+
+    let device = DeviceHolder::new(FakeDevice::new(4096, 4096));
+    let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+    let store = fs.root_store();
+    let root_dir =
+        Directory::open(&store, store.root_directory_object_id()).await.expect("open root");
+
+    let mut txn = store
+        .new_transaction(
+            lock_keys![LockKey::object(store.store_object_id(), root_dir.object_id())],
+            Options::default(),
+        )
+        .await
+        .expect("new_transaction failed");
+    let f1 = root_dir.create_child_file(&mut txn, "a").await.expect("create a");
+    let f2 = root_dir.create_child_file(&mut txn, "b").await.expect("create b");
+    let ext = ExtentId::new(1, 999);
+    txn.add(
+        store.store_object_id(),
+        Mutation::merge_object(
+            ObjectKey::extent(f1.object_id(), AttributeId::DATA, 0..HALF),
+            ObjectValue::extent(ext, 0),
+        ),
+    );
+    txn.add(
+        store.store_object_id(),
+        Mutation::merge_object(
+            ObjectKey::extent(f2.object_id(), AttributeId::DATA, 0..HALF),
+            ObjectValue::extent(ext, 0),
+        ),
+    );
+    txn.commit().await.expect("commit failed");
+    fs.close().await.expect("close failed");
+
+    // Reopen to confirm the crafted extent mutations pass journal validation and mount cleanly.
+    let device = fs.take_device().await;
+    device.reopen(false);
+    let reopened = FxFilesystem::open(device).await.expect("reopen failed");
+    let checked = fsck_with_options(
+        reopened.clone(),
+        &FsckOptions { on_error: Box::new(|_| {}), ..Default::default() },
+    )
+    .await;
+    assert!(
+        checked.is_err(),
+        "fsck must report an FsckError on crafted 2^64-byte logical extents instead of panicking \
+         or wrapping allocated_bytes"
+    );
+    reopened.close().await.expect("close failed");
+}

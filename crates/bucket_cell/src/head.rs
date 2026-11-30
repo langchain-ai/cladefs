@@ -539,4 +539,58 @@ mod tests {
         );
         assert_eq!(check_takeable(CELL, &forking, 10, Some(Kind::Fxfs), false), Err(Error::NoCell));
     }
+
+    /// Reproducer: `<C>head` is unauthenticated bincode decoded by `Head::decode` without bounding
+    /// `epoch` below `Head::FINAL - 1`. When a live cell's head has `epoch == Head::FINAL - 1`,
+    /// `check_takeable` / `head.writable()` succeeds (`epoch != Head::FINAL`) and `head::take`
+    /// computes `epoch: head.epoch + 1 == Head::FINAL`, silently transitioning a live cell into
+    /// permanently deleted (`head.deleted() == true`) in both debug and release builds so every
+    /// subsequent open returns `Error::Deleted` and `cladefs-gc` destroys all of its data.
+    #[test]
+    #[ignore = "board 15302: head::take at epoch == Head::FINAL - 1 silently marks live cell deleted and head::write panics on swaps == u64::MAX"]
+    fn take_must_not_transition_live_cell_at_final_minus_one_to_deleted() {
+        let bucket = SimBucket::new();
+        let crafted =
+            Head { epoch: Head::FINAL - 1, swaps: 1, ..Head::of(crate::record::Made::Root, 7) };
+        assert!(!crafted.deleted(), "head at FINAL - 1 starts live");
+        bucket
+            .served(bucket::create(&*bucket, &layout::head(CELL), layout::encode(&crafted)))
+            .0
+            .unwrap();
+
+        let found = bucket.served(read(&*bucket, CELL)).0.unwrap();
+        let taken = bucket.served(take(&*bucket, CELL, found, &taking(1))).0;
+        assert!(
+            taken.is_err(),
+            "head::take on a live cell with epoch == Head::FINAL - 1 must refuse instead of \
+             writing epoch == Head::FINAL (deleted={:?})",
+            taken.as_ref().ok().map(|h| h.head.deleted())
+        );
+    }
+
+    /// Reproducer: `head::write` computes `head.swaps + 1` unchecked on unauthenticated `<C>head`.
+    /// When `head.swaps == u64::MAX`, every head mutation (`head::take`, `head::swap`,
+    /// `lifecycle::delete`, and `lifecycle::shred`) panics with integer overflow in debug builds
+    /// (permanently blocking even crypto-shredding of the cell) or wraps `swaps` to `0` in release
+    /// builds.
+    #[test]
+    #[ignore = "board 15302: head::take at epoch == Head::FINAL - 1 silently marks live cell deleted and head::write panics on swaps == u64::MAX"]
+    fn write_must_not_panic_when_untrusted_head_swaps_is_u64_max() {
+        let bucket = SimBucket::new();
+        let crafted = Head { epoch: 1, swaps: u64::MAX, ..Head::of(crate::record::Made::Root, 7) };
+        bucket
+            .served(bucket::create(&*bucket, &layout::head(CELL), layout::encode(&crafted)))
+            .0
+            .unwrap();
+
+        // Even deleting a cell whose unauthenticated head has swaps == u64::MAX panics in
+        // `head::write` (debug) or wraps `swaps` to 0 (release).
+        if bucket.served(crate::lifecycle::delete(&*bucket, CELL, 2, 0)).0.is_ok() {
+            let after = bucket.served(get(&*bucket, CELL)).0.unwrap().unwrap();
+            assert_ne!(
+                after.swaps, 0,
+                "head::write wrapped swaps from u64::MAX to 0 instead of refusing or saturating"
+            );
+        }
+    }
 }
