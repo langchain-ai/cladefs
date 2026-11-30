@@ -707,8 +707,14 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
                     let owned = key.to_owned();
                     let flight = async move {
                         let key = owned;
-                        let decoded = bucket.decoded();
-                        if let Some(state) = decoded.and_then(|decoded| decoded.get(&key)) {
+                        // Keyless reads never satisfy authenticated readers from the host-shared
+                        // `Decoded` cache, and a revoked ring never bypasses MAC verification via
+                        // cached state (board 15054).
+                        let authenticated = !keys.is_empty();
+                        let decoded = (!keys.is_revoked()).then(|| bucket.decoded()).flatten();
+                        if let Some(state) =
+                            decoded.and_then(|decoded| decoded.get(&key, authenticated))
+                        {
                             return Ok(Some(state));
                         }
                         let Some(object) = bucket::get(bucket, &key).await? else {
@@ -716,7 +722,7 @@ impl<'a, B: Bucket> Checkpoints<'a, B> {
                         };
                         let state = checkpoint(&key, &object.bytes, cell, keys)?;
                         Ok(Some(match decoded {
-                            Some(decoded) => decoded.keep(&key, state),
+                            Some(decoded) => decoded.keep(&key, state, authenticated),
                             None => Arc::new(state),
                         }))
                     };
@@ -839,6 +845,10 @@ struct Live {
     state: Weak<State>,
     cells: BTreeMap<u64, usize>,
     made_of: Option<(Weak<State>, Changes)>,
+    /// Whether this cached `State` was MAC-authenticated under the cell's keys (`!keys.is_empty()`).
+    /// Keyless reads may reuse either entry, while authenticated reads only reuse authenticated
+    /// entries and replace unauthenticated ones once verified (board 15054).
+    authenticated: bool,
 }
 
 /// What the states a [`Decoded`] keeps, or others hold still, hold ([`Decoded::held`]).
@@ -952,9 +962,13 @@ impl Decoded {
         before.saturating_sub(after)
     }
 
-    /// The state the checkpoint at `key` holds, if it kept it, or another holds it still.
-    fn get(&self, key: &str) -> Option<Arc<State>> {
+    /// The state the checkpoint at `key` holds, if it kept it, or another holds it still. When
+    /// `authenticated` is true, only MAC-verified entries are returned (board 15054).
+    fn get(&self, key: &str, authenticated: bool) -> Option<Arc<State>> {
         let kept = self.kept.lock().unwrap();
+        if authenticated && !kept.live.get(key).is_some_and(|live| live.authenticated) {
+            return None;
+        }
         let held = || kept.live.get(key).and_then(|live| live.state.upgrade());
         kept.states.get(key).cloned().or_else(held)
     }
@@ -963,7 +977,7 @@ impl Decoded {
     /// most alike of the states others hold still, if one is alike ([`rebased`]). Returns it, or
     /// the one at `key` another decoded meanwhile, if one did. Made holding no lock: one walk of
     /// both.
-    fn keep(&self, key: &str, mut state: State) -> Arc<State> {
+    fn keep(&self, key: &str, mut state: State, authenticated: bool) -> Arc<State> {
         let cells = cells_of(&state.extents);
         let alike = {
             let kept = self.kept.lock().unwrap();
@@ -987,22 +1001,27 @@ impl Decoded {
             state.extents = extents;
             made_of = Some((Arc::downgrade(&alike), changes));
         }
-        let (state, evicted) = {
+        let (state, replaced, evicted) = {
             let mut kept = self.kept.lock().unwrap();
-            if let Some(held) = kept.live.get(key).and_then(|live| live.state.upgrade()) {
+            if let Some(live) = kept.live.get(key)
+                && let Some(held) = live.state.upgrade()
+                && (!authenticated || live.authenticated)
+            {
                 return held;
             }
             let state = Arc::new(state);
             kept.live.retain(|_, live| live.state.strong_count() > 0);
-            let live = Live { state: Arc::downgrade(&state), cells, made_of };
+            let live = Live { state: Arc::downgrade(&state), cells, made_of, authenticated };
             kept.live.insert(key.to_owned(), live);
-            if kept.states.insert(key.to_owned(), state.clone()).is_none() {
+            let replaced = kept.states.insert(key.to_owned(), state.clone());
+            if replaced.is_none() {
                 kept.order.push_back(key.to_owned());
             }
             let max_bytes = kept.max_bytes;
             let evicted = kept.evict_to(max_bytes);
-            (state, evicted)
+            (state, replaced, evicted)
         };
+        drop(replaced);
         drop(evicted);
         state
     }
@@ -1263,13 +1282,16 @@ fn checkpoint(key: &str, bytes: &[u8], cell: CellId, keys: &Ring) -> Result<Stat
     Ok(state)
 }
 
-/// The newest of `cell`'s checkpoints `listed` as of its segment `at` or before: by number, then
-/// by its writer's epoch.
-fn newest_to(listed: &[Meta], at: u64) -> Option<&Meta> {
+/// The newest of `cell`'s checkpoints `listed` as of its segment `at` or before that is valid for
+/// `head`'s acknowledged run covering that segment (`epoch >= head.epoch_of(segment)`, which also
+/// excludes `segment >= head.end`): by number, then by its writer's epoch (board 15052).
+fn newest_to<'a>(listed: &'a [Meta], head: &Head, at: u64) -> Option<&'a Meta> {
     listed
         .iter()
         .filter_map(|meta| match layout::kind(&meta.key) {
-            layout::Kind::Checkpoint { segment, epoch, .. } if segment <= at => {
+            layout::Kind::Checkpoint { segment, epoch, .. }
+                if segment <= at && head.epoch_of(segment).is_some_and(|e| epoch >= e) =>
+            {
                 Some(((segment, epoch), meta))
             }
             _ => None,
@@ -1344,7 +1366,7 @@ fn state_at<'a, B: Bucket>(
             }
         }
         let listed = checkpoints.list(cell, kept.then_some(at)).await?;
-        walk(checkpoints, cell, &head, newest_to(&listed, at), at, touched).await
+        walk(checkpoints, cell, &head, newest_to(&listed, &head, at), at, touched).await
     })
 }
 
@@ -1436,7 +1458,7 @@ pub async fn checkpoint_at(
         return Ok(());
     }
     let keys = keys.ring(bucket, cell).await?;
-    let checkpoints = Checkpoints::new(bucket, 0);
+    let checkpoints = Checkpoints::new(bucket, 0).holding(&keys);
     for _ in 0..RESTARTS {
         match state_at(&checkpoints, cell, at, &mut BTreeSet::new(), false).await {
             Ok(state) => {
@@ -1473,11 +1495,17 @@ async fn unless_checkpointed(
     if !matches!(failed, Attempt::Failed(Error::Lost(_))) {
         return failed;
     }
+    let Some(head) = (match head::get(bucket, cell).await {
+        Ok(head) => head,
+        Err(error) => return Attempt::Failed(error),
+    }) else {
+        return failed;
+    };
     let listed = match bucket::list(bucket, &layout::checkpoints(cell)).await {
         Ok(listed) => listed,
         Err(refused) => return Attempt::Failed(refused.into()),
     };
-    if newest_to(&listed, at).is_some() { Attempt::Restart } else { failed }
+    if newest_to(&listed, &head, at).is_some() { Attempt::Restart } else { failed }
 }
 
 /// cladefs: what the collector needs of a live cell's recovery (doc-7, A pass over a cell): its
@@ -1848,7 +1876,7 @@ async fn attempt_keys_at<B: Bucket>(
     // The states sharing their newest checkpoint up to them, in order: the newest only grows.
     let mut walks: Vec<(Option<&Meta>, Vec<u64>)> = Vec::new();
     for at in unread {
-        let newest = newest_to(&listed, at);
+        let newest = newest_to(&listed, &head, at);
         match walks.last_mut() {
             Some((start, ats)) if start.map(|meta| &meta.key) == newest.map(|meta| &meta.key) => {
                 ats.push(at);
@@ -2433,42 +2461,42 @@ mod tests {
         };
         // Budget fits 4 extents (4 * ENTRY_BYTES), so two 3-extent states exceed it.
         let decoded = Decoded::with_max_bytes(4 * ENTRY_BYTES);
-        let first = decoded.keep("cp/1", make(1, 3));
+        let first = decoded.keep("cp/1", make(1, 3), true);
         assert_eq!(decoded.kept_bytes(), 3 * ENTRY_BYTES);
-        let second = decoded.keep("cp/2", make(2, 3));
+        let second = decoded.keep("cp/2", make(2, 3), true);
         // `cp/1` evicted from strong cache to stay within 4 * ENTRY_BYTES, but still shared while
         // `first` is held.
         assert_eq!(decoded.kept_bytes(), 3 * ENTRY_BYTES);
-        assert!(Arc::ptr_eq(&decoded.get("cp/1").unwrap(), &first));
-        assert!(Arc::ptr_eq(&decoded.get("cp/2").unwrap(), &second));
+        assert!(Arc::ptr_eq(&decoded.get("cp/1", true).unwrap(), &first));
+        assert!(Arc::ptr_eq(&decoded.get("cp/2", true).unwrap(), &second));
         drop(first);
-        assert!(decoded.get("cp/1").is_none());
+        assert!(decoded.get("cp/1", true).is_none());
         // Oversized state (6 extents > 4-extent budget) is shared while held, then gone on drop.
         // A small fork rebased onto it while it is live must not stay pinned in `states` either,
         // or its persistent map would retain the oversized base after both close.
-        let huge = decoded.keep("cp/huge", make(3, 6));
+        let huge = decoded.keep("cp/huge", make(3, 6), true);
         assert_eq!(decoded.kept_bytes(), 0);
-        assert!(Arc::ptr_eq(&decoded.get("cp/huge").unwrap(), &huge));
+        assert!(Arc::ptr_eq(&decoded.get("cp/huge", true).unwrap(), &huge));
         let mut fork_state = make(3, 6);
         fork_state.extents.insert(
             ExtentId::new(30, 1),
             Location { key: "seg/30/1".into(), offset: 0, len: 4096 },
         );
-        let fork = decoded.keep("cp/huge-fork", fork_state);
+        let fork = decoded.keep("cp/huge-fork", fork_state, true);
         assert_eq!(decoded.kept_bytes(), 0);
-        assert!(Arc::ptr_eq(&decoded.get("cp/huge-fork").unwrap(), &fork));
+        assert!(Arc::ptr_eq(&decoded.get("cp/huge-fork", true).unwrap(), &fork));
         drop(huge);
         drop(fork);
-        assert!(decoded.get("cp/huge").is_none());
-        assert!(decoded.get("cp/huge-fork").is_none());
+        assert!(decoded.get("cp/huge", true).is_none());
+        assert!(decoded.get("cp/huge-fork", true).is_none());
         // Governor eviction drops remaining strong idle entries down to target.
         drop(second);
-        let _warm = decoded.keep("cp/warm", make(4, 2));
+        let _warm = decoded.keep("cp/warm", make(4, 2), true);
         drop(_warm);
         assert_eq!(decoded.kept_bytes(), 2 * ENTRY_BYTES);
         assert_eq!(decoded.evict_to(0), 2 * ENTRY_BYTES);
         assert_eq!(decoded.kept_bytes(), 0);
-        assert!(decoded.get("cp/warm").is_none());
+        assert!(decoded.get("cp/warm", true).is_none());
     }
 
     /// Reproducer: `Writer::acknowledge_with_checkpoint` writes `checkpoints/<through>.<epoch>`
@@ -2479,7 +2507,6 @@ mod tests {
     /// aborted `checkpoints/1.1` over live `checkpoints/0.2` because `(1, 1) > (0, 2)`, silently
     /// returning aborted epoch 1's state instead of live epoch 2's state.
     #[test]
-    #[ignore = "board 15052: newest_to trusts unacknowledged earlier-epoch checkpoints, corrupting version recovery"]
     fn unacknowledged_earlier_epoch_checkpoint_does_not_corrupt_version_recovery() {
         use crate::cell::Kind;
         use crate::keys::testing as test_keys;
@@ -2608,7 +2635,6 @@ mod tests {
     /// then `checkpoint_at` re-signs the unauthenticated state under the cell's real DEK —
     /// laundering tampered bucket metadata into a validly authenticated checkpoint.
     #[test]
-    #[ignore = "board 15053: checkpoint_at skips MAC verification and re-signs tampered state under real DEK"]
     fn checkpoint_at_verifies_macs_before_resigning_checkpoint() {
         futures::executor::block_on(async {
             let memory = Arc::new(InMemory::new());
@@ -2676,7 +2702,6 @@ mod tests {
     /// `recover_version` with `.holding(&ring)`) hit that cache entry and silently accept the
     /// tampered checkpoint without ever verifying its MAC.
     #[test]
-    #[ignore = "board 15054: keyless Checkpoints::read_key poisons ObjectBucket::decoded cache for authenticated recovery"]
     fn keyless_checkpoint_read_does_not_poison_decoded_cache_for_authenticated_recovery() {
         futures::executor::block_on(async {
             let memory = Arc::new(InMemory::new());
@@ -2746,7 +2771,6 @@ mod tests {
     /// under an unheld `KeyId` and an attacker DEK, and authenticated `recover_from` silently
     /// accepts the forged root without verifying any MAC.
     #[test]
-    #[ignore = "board 15084: authenticated recovery accepts forged segment footer tagged with unheld KeyId"]
     fn recovery_must_reject_forged_segment_footer_with_unheld_encrypted_key_id() {
         futures::executor::block_on(async {
             let memory = Arc::new(InMemory::new());

@@ -665,6 +665,9 @@ impl Opening {
                         };
                         opened(dek, key, salt, keyed)
                     }
+                    // Reject unheld KeyIds whenever the reader holds encrypted keys so a forged
+                    // frame cannot skip MAC verification via Opening::Locked (board 15084).
+                    None if keys.encrypted() => return Err(Error::NoKey(key)),
                     None => Self::Locked(key),
                 }
             }
@@ -3129,7 +3132,6 @@ mod tests {
     /// `Frame::check_footer_opened` skip MAC verification, letting a forged frame tagged with an
     /// unheld `KeyId` pass `extent_frame::footer` and `extent_frame::check_under`.
     #[test]
-    #[ignore = "board 15084: Opening::of skips MAC verification for Encrypted/Sectors frames with unheld KeyId"]
     fn forged_encrypted_frame_with_unheld_key_id_must_not_bypass_mac_check() {
         let keys = Encrypting(holding(dek()));
         assert!(keys.encrypted());

@@ -153,6 +153,10 @@ pub mod keys {
             true
         }
 
+        pub fn is_revoked(&self) -> bool {
+            false
+        }
+
         pub fn of(&self, _cell: u64) -> RingView {
             RingView
         }
