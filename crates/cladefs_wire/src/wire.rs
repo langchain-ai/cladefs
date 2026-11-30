@@ -1938,6 +1938,7 @@ mod tests {
     /// cladefs: the daemon's sends wait for no room (TASK-79.9): what its socket has none for
     /// queues, and arrives as the other end reads, whole and in order, with its descriptors; once
     /// the other end is gone, sends fail.
+    #[cfg(not(madsim))]
     #[test]
     fn async_sends_queue_what_the_socket_has_no_room_for() {
         let runtime =
@@ -1972,6 +1973,7 @@ mod tests {
     /// it (TASK-91.16); IDs it gives as it makes the messages, under the queue's lock, reach the
     /// other end in the order they were given, whatever other threads send meanwhile
     /// (TASK-160.11): a stage operation's ID sent behind a later one's would be acknowledged by it.
+    #[cfg(not(madsim))]
     #[test]
     fn sends_of_a_batch_arrive_in_the_order_made() {
         let runtime =
@@ -2016,6 +2018,7 @@ mod tests {
         assert!(received == expected, "IDs out of order: {received:?}");
     }
 
+    #[cfg(not(madsim))]
     #[test]
     #[ignore = "board 15133: AsyncReceiver::receive rejects valid max-payload inline WRITE + WRITE_ROOT (> MAX_PAYLOAD + 72)"]
     fn async_receiver_accepts_max_payload_inline_write_with_root() {

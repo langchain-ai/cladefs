@@ -884,8 +884,8 @@ impl OpenCell {
         &self.bucket
     }
 
-    /// cladefs: its open cell, for tests of what it holds.
-    #[cfg(any(test, feature = "testing"))]
+    /// cladefs: its open cell, for tests of what it holds and madsim reopening checks (board 15215).
+    #[cfg(any(test, feature = "testing", madsim))]
     pub fn local(&self) -> &Arc<LocalCell<HostDir>> {
         &self.local
     }
