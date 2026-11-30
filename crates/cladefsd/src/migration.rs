@@ -2528,18 +2528,22 @@ pub(super) mod target {
                     _ if moved_before => None,
                     _ => match lacking(&staged, &files) {
                         Some(lacking) => Some(lacking),
-                        // Whole as named, it must open as the cell prepared, as its opening here
-                        // will, before it goes into place (board 8455): of another format
-                        // (`ENOTSUP` at its first opening), or not opening at all, it is refused,
-                        // its source serving the cell again, whose only copy it is.
-                        None => ephemeral_host::not_its_on(&local, &staged, &entry)
-                            .unwrap_or_else(|err| Some(format!("it does not open: {err:#}"))),
+                        // Remove any staged segments reaped on the source after an earlier round
+                        // (board 5376), plus any unlisted control files, BEFORE validating the
+                        // staged cell so a manifest omitting a required file (e.g.
+                        // `local-checkpoint`) cannot pass validation and be renamed into place
+                        // gutted (board 8455, board 15294).
+                        None => match prune_extra_files(&staged, &files) {
+                            Err(err) => Some(format!("pruning staged files: {err}")),
+                            Ok(()) => ephemeral_host::not_its_on(&local, &staged, &entry)
+                                .unwrap_or_else(|err| Some(format!("it does not open: {err:#}"))),
+                        },
                     },
                 };
-                Ok((moved_before, lacking, files))
+                Ok((moved_before, lacking))
             })
         };
-        let (moved_before, lacking, files) = checked.await?;
+        let (moved_before, lacking) = checked.await?;
         if let Some(lacking) = lacking {
             log::warn!("cladefsd: refusing migration {migration:x}: {lacking}");
             refuse(&daemon, &host, &entry, Errno::EAGAIN, &format!("hand-over refused: {lacking}"))
@@ -2552,9 +2556,6 @@ pub(super) mod target {
         daemon.migrations.staging.lock().unwrap().remove(&migration);
         let moved = move || -> std::io::Result<()> {
             if !moved_before {
-                // Remove any staged segments reaped on the source after an earlier round (board
-                // 5376), plus any unlisted control files, before syncing and renaming into place.
-                prune_extra_files(&staged, &files)?;
                 sync_tree(&staged)?;
                 host_fs::rename(&staged, &into_for_move)?;
             }
@@ -3210,7 +3211,6 @@ pub(super) mod target {
         /// unopenable directory is renamed into place, and `hand_over` returns `Ok(true)` so the
         /// source deletes the only live copy.
         #[test]
-        #[ignore = "board 15294: target::take_over runs prune_extra_files after not_its_on, accepting and installing a gutted cell"]
         fn hand_over_must_validate_after_pruning_unlisted_files() {
             let daemon = Daemon::new();
             let dir = tempfile::tempdir().unwrap();
