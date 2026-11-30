@@ -59,6 +59,8 @@ mod test_fxfs_guest_pmem_window_snapshot;
 use test_fxfs_guest_pmem_window_snapshot::TestFxfsGuestPmemWindowSnapshot;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_disk_import;
+use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_fxfs_guest_park_resume;
@@ -628,6 +630,16 @@ pub fn test_cases() -> Vec<TestCase> {
             Box::new(TestFxfsGuestPmemWindow),
         ),
         TestCase::new("dax-disk", &[Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
+        TestCase::new(
+            "dax-disk-import-ext4",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
+        ),
+        TestCase::new(
+            "dax-disk-import-xfs",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestDaxDiskImport { fs: DiskFsKind::Xfs }),
+        ),
         TestCase::new("dax-disk-resize", &[Tag::Kernel, Tag::Nightly], Box::new(TestDaxDiskResize)),
         TestCase::new(
             "fxfs-guest-pmem-window-snapshot",

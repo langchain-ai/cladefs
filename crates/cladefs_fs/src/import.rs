@@ -27,8 +27,13 @@
 //! times differ. Directories' times are set once every layer is applied, as the entries made in a
 //! directory change its times. A file's runs of zeros a block long are left as holes.
 
+pub mod disk;
 #[cfg(feature = "testing")]
 pub mod testing;
+
+#[cfg(not(madsim))]
+pub use disk::import_disk;
+pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_keeping_on};
 
 use crate::filesystem::{Filesystem, Node};
 use crate::node::{FileType, Owner, SetAttr, SetTime, XattrMode};

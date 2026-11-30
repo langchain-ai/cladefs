@@ -12,7 +12,7 @@
 //! cladefsctl take CAPACITY TENANT/CELL [TOKEN]
 //! cladefsctl place TENANT/CELL TOKEN
 //! cladefsctl sync TENANT/CELL
-//! cladefsctl import [--tenant TENANT] CAPACITY IMAGE [REF]
+//! cladefsctl import [--fs fxfs|ext4|xfs] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF]
 //! cladefsctl import-memory [--version] [--tenant TENANT] FILE
 //! cladefsctl fork [--tenant TENANT] TENANT/CELL
 //! cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION
@@ -495,7 +495,7 @@ mod cli {
          cladefsctl take CAPACITY TENANT/CELL [TOKEN] | \
          cladefsctl place TENANT/CELL TOKEN | \
          cladefsctl sync TENANT/CELL | \
-         cladefsctl import [--tenant TENANT] CAPACITY IMAGE [REF] | \
+         cladefsctl import [--fs fxfs|ext4|xfs] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
          cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
          cladefsctl fork [--tenant TENANT] TENANT/CELL | \
          cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
@@ -593,6 +593,9 @@ mod cli {
             capacity: u64,
             image: PathBuf,
             reference: Option<String>,
+            filesystem: cladefs::cladefsd::control::proto::ImportFilesystem,
+            make_version: bool,
+            ephemeral: bool,
         },
         /// cladefs: a new memory cell holding a snapshot memory file (board 11222).
         ImportMemory {
@@ -1006,20 +1009,56 @@ mod cli {
                     Self::Place { target: target(cell)?, token: token(given)? }
                 }
                 ["sync", cell] => Self::Sync { target: target(cell)? },
-                ["import", "--tenant", t, size, image, ref rest @ ..] if rest.len() <= 1 => {
+                ["import", ref rest @ ..] => {
+                    use cladefs::cladefsd::control::proto::ImportFilesystem;
+                    let mut t = bucket_cell::layout::DEFAULT_TENANT;
+                    let mut filesystem = ImportFilesystem::Fxfs;
+                    let mut make_version = false;
+                    let mut ephemeral = false;
+                    let mut r = rest;
+                    loop {
+                        r = match *r {
+                            ["--tenant", given, ref tail @ ..] => {
+                                t = tenant(given)?;
+                                tail
+                            }
+                            ["--fs", given, ref tail @ ..] => {
+                                filesystem = match given {
+                                    "fxfs" => ImportFilesystem::Fxfs,
+                                    "ext4" => ImportFilesystem::Ext4,
+                                    "xfs" => ImportFilesystem::Xfs,
+                                    _ => bail!(
+                                        "unknown --fs {given:?} (expected fxfs, ext4, or xfs)"
+                                    ),
+                                };
+                                tail
+                            }
+                            ["--version", ref tail @ ..] => {
+                                make_version = true;
+                                tail
+                            }
+                            ["--ephemeral", ref tail @ ..] => {
+                                ephemeral = true;
+                                tail
+                            }
+                            _ => break,
+                        };
+                    }
+                    let (size, image, reference) = match *r {
+                        [size, image] => (size, image, None),
+                        [size, image, reference] => (size, image, Some(reference.to_string())),
+                        _ => bail!(usage()),
+                    };
                     Self::Import {
-                        tenant: tenant(t)?,
+                        tenant: t,
                         capacity: capacity(size)?,
                         image: image.into(),
-                        reference: rest.first().map(|reference| reference.to_string()),
+                        reference,
+                        filesystem,
+                        make_version,
+                        ephemeral,
                     }
                 }
-                ["import", size, image, ref rest @ ..] if rest.len() <= 1 => Self::Import {
-                    tenant: bucket_cell::layout::DEFAULT_TENANT,
-                    capacity: capacity(size)?,
-                    image: image.into(),
-                    reference: rest.first().map(|reference| reference.to_string()),
-                },
                 ["import-memory", ref rest @ ..] => {
                     let mut make_version = false;
                     let mut t = bucket_cell::layout::DEFAULT_TENANT;
@@ -1273,16 +1312,32 @@ mod cli {
                     let request = SyncCellRequest { tenant: cell.tenant, cell: cell.id };
                     call!(format!("waiting for cell {cell} to be uploaded"), sync_cell, request);
                 }
-                Self::Import { tenant, capacity, image, reference, .. } => {
+                Self::Import {
+                    tenant,
+                    capacity,
+                    image,
+                    reference,
+                    filesystem,
+                    make_version,
+                    ephemeral,
+                } => {
                     let request = ImportImageRequest {
                         capacity,
                         image: name(&image)?,
                         reference: reference.unwrap_or_default(),
                         tenant,
+                        filesystem: filesystem.into(),
+                        make_version,
+                        ephemeral,
                     };
                     let made =
                         call!(format!("importing {}", image.display()), import_image, request);
-                    println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
+                    let cell = cladefs::CellId { tenant: made.tenant, id: made.cell };
+                    if made.version != 0 {
+                        println!("{cell} {:x}", made.version);
+                    } else {
+                        println!("{cell}");
+                    }
                 }
                 Self::ImportMemory { tenant, file, make_version, .. } => {
                     let request = ImportMemoryRequest {

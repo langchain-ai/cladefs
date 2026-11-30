@@ -500,6 +500,7 @@ RUN find / -xdev -name '*.pyc' -delete
                         image: control_path(layout),
                         reference: String::new(),
                         tenant: 0,
+                        ..Default::default()
                     })
                     .await
             })

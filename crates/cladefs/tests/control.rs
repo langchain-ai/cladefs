@@ -308,6 +308,7 @@ fn imports_given_up_on_hold_their_paths_to_their_end() {
         image: name(&image),
         reference: String::new(),
         tenant: 0,
+        ..Default::default()
     };
     let mut client = daemon.client.clone();
     daemon.runtime.block_on(async {

@@ -607,6 +607,7 @@ RUN apk add --no-cache postgresql postgresql-contrib git
                                 image: control_path(&layout),
                                 reference: String::new(),
                                 tenant: 0,
+                                ..Default::default()
                             })
                             .await
                     })

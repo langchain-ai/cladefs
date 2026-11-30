@@ -611,19 +611,41 @@ message CreateCellResponse {
   uint64 cell = 3;
 }
 
-// Makes a cell of a container image. The daemon chooses the managed JBOD disk automatically.
+// What filesystem format ImportImage writes into the new cell.
+enum ImportFilesystem {
+  // An Fxfs filesystem cell (default, for `mount -t cladefs` guests).
+  IMPORT_FILESYSTEM_FXFS = 0;
+  // A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
+  // `-o dax=always` and online grow via `resize2fs`).
+  IMPORT_FILESYSTEM_EXT4 = 1;
+  // A sparse XFS filesystem (`-m reflink=0`) inside a block-device cell (for `F_DISK` /
+  // `/dev/vextN` with `-o dax=always` and online grow via `xfs_growfs`; minimum 300 MiB).
+  IMPORT_FILESYSTEM_XFS = 2;
+}
+
+// Makes a cell of a container image or host directory. The daemon chooses the managed JBOD disk
+// automatically.
 message ImportImageRequest {
   reserved 1;
-  // The most bytes it holds.
+  // The most bytes it holds (for EXT4/XFS disk cells: the exact page-aligned disk image size).
   uint64 capacity = 2;
   // The image, on the daemon's host: an OCI image layout (as `skopeo copy` makes, or
-  // `docker save`'s tarball extracted), or a tar archive of one layer, gzipped or not (as
-  // `docker export` makes).
+  // `docker save`'s tarball extracted), a tar archive of one layer, gzipped or not (as
+  // `docker export` makes), or (for EXT4/XFS) a plain host directory tree.
   string image = 3;
-  // The image in the layout to import, by its reference; empty for its only image.
+  // The image in the layout to import, by its reference; empty for its only image (or for a
+  // single tar layer or host directory).
   string reference = 4;
   // The tenant of the new cell (0 for the default tenant).
   uint64 tenant = 5;
+  // The filesystem format to build into the cell. Unset (0) builds an Fxfs cell.
+  ImportFilesystem filesystem = 6;
+  // Whether to make an initial version of the cell as part of the import.
+  bool make_version = 7;
+  // Whether to import into a standalone host-local ephemeral cell (doc-25): kept on host SSD
+  // alone with zero bucket uploads. Cannot be combined with `make_version` (INVALID_ARGUMENT).
+  // Supported for EXT4 and XFS block-device cells.
+  bool ephemeral = 8;
 }
 
 // The cell made.
@@ -633,6 +655,8 @@ message ImportImageResponse {
   uint64 tenant = 2;
   // Its cell, a new one.
   uint64 cell = 3;
+  // Its initial version, if `make_version` was set; 0 otherwise.
+  uint64 version = 4;
 }
 
 // Makes a memory cell of a snapshot's memory file (board 11222). The daemon chooses the managed

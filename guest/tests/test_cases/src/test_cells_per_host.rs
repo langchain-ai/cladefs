@@ -812,6 +812,7 @@ mod host {
                             image: control_path(&layout),
                             reference: String::new(),
                             tenant: 0,
+                            ..Default::default()
                         })
                         .await
                 })

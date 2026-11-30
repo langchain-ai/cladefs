@@ -219,6 +219,7 @@ impl Daemon {
             image: name(image),
             reference: String::new(),
             tenant,
+            ..Default::default()
         };
         let response = self.runtime.block_on(self.client.import_image(request))?.into_inner();
         Ok(CellId { tenant: response.tenant, id: response.cell })

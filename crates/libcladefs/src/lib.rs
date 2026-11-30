@@ -276,7 +276,29 @@ impl Daemon {
         let (daemon, image) = (Arc::clone(&self.daemon), image.as_ref().to_owned());
         let reference = reference.map(str::to_owned);
         self.daemon
-            .run(async move { daemon.import_image(tenant, capacity, image, reference).await })
+            .run(async move {
+                Box::pin(daemon.import_image(tenant, capacity, image, reference)).await
+            })
+            .await
+            .map_err(Error::new)
+    }
+
+    /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
+    /// `block_device::BlockDevice` cell formatted as `options.fs` (ext4 or XFS).
+    pub async fn import_disk(
+        &self,
+        tenant: u64,
+        capacity: u64,
+        image: impl AsRef<Path>,
+        reference: Option<&str>,
+        options: cladefsd::DiskImportOptions,
+    ) -> Result<(CellId, Option<u64>), Error> {
+        let (daemon, image) = (Arc::clone(&self.daemon), image.as_ref().to_owned());
+        let reference = reference.map(str::to_owned);
+        self.daemon
+            .run(async move {
+                Box::pin(daemon.import_disk(tenant, capacity, image, reference, options)).await
+            })
             .await
             .map_err(Error::new)
     }

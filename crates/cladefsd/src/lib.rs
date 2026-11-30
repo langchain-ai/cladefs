@@ -156,6 +156,7 @@ use std::sync::Arc;
 
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub use boot::boot;
+pub use cladefs_fs::import::{DiskFs, DiskImportOptions};
 pub use client::{CellClient, DaemonConnection, Unmapped, spawn_on_replies};
 #[cfg(not(madsim))]
 pub use control::serve_control;

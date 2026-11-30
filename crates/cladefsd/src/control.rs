@@ -839,8 +839,8 @@ async fn commit_staged(
 }
 
 /// Imports the container image at `image` (a `docker export` tarball, or an OCI image layout and
-/// its `reference`) into a new managed cell of `tenant`'s, of `capacity` bytes, on a disk of
-/// `daemon`'s: as `ImportImage` does, and `cladefsctl import`.
+/// its `reference`) into a new managed Fxfs cell of `tenant`'s, of `capacity` bytes, on a disk of
+/// `daemon`'s: as `ImportImage` (filesystem = FXFS) does, and `cladefsctl import`.
 async fn import_image(
     daemon: &Arc<Daemon>,
     tenant: u64,
@@ -862,6 +862,46 @@ async fn import_image(
     Ok(made)
 }
 
+/// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
+/// `block_device::BlockDevice` cell formatted as ext4 or XFS.
+async fn import_disk(
+    daemon: &Arc<Daemon>,
+    tenant: u64,
+    capacity: u64,
+    image: PathBuf,
+    reference: Option<String>,
+    options: cladefs_fs::import::DiskImportOptions,
+) -> Result<(cladefs_core::CellId, Option<u64>), Status> {
+    if options.ephemeral && options.make_version {
+        return Err(status(Errno::EINVAL));
+    }
+    room_for_a_cell(daemon)?;
+    let (disk, staging) = stage_for(daemon, tenant).await?;
+    let (made, version) = match cells::import_disk(
+        daemon,
+        staging.clone(),
+        capacity,
+        image,
+        reference,
+        tenant,
+        options,
+    )
+    .await
+    {
+        Ok(imported) => imported,
+        Err(err) => {
+            cleanup_staging(daemon, staging).await;
+            return Err(status(err));
+        }
+    };
+    let final_path = commit_staged(daemon, disk, made, staging).await?;
+    if let Some(ver) = version {
+        let named = std::collections::BTreeSet::from([ver]);
+        cladefs_core::host_cell::made_version_on(&daemon.host, made, ver, &final_path, &named);
+    }
+    Ok((made, version))
+}
+
 impl Daemon {
     /// Imports the container image at `image` (a `docker export` tarball, or an OCI image layout
     /// and its `reference`) into a new managed cell of `tenant`'s, of `capacity` bytes: what
@@ -879,6 +919,21 @@ impl Daemon {
         Box::pin(import_image(self, tenant, capacity, image, reference))
             .await
             .map_err(|status| anyhow::anyhow!("importing an image: {}", status.message()))
+    }
+
+    /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
+    /// `block_device::BlockDevice` cell formatted as `options.fs`.
+    pub async fn import_disk(
+        self: &Arc<Self>,
+        tenant: u64,
+        capacity: u64,
+        image: PathBuf,
+        reference: Option<String>,
+        options: cladefs_fs::import::DiskImportOptions,
+    ) -> anyhow::Result<(cladefs_core::CellId, Option<u64>)> {
+        Box::pin(import_disk(self, tenant, capacity, image, reference, options))
+            .await
+            .map_err(|status| anyhow::anyhow!("importing a disk image: {}", status.message()))
     }
 }
 
@@ -996,11 +1051,63 @@ impl Cladefsd for Control {
         &self,
         request: Request<ImportImageRequest>,
     ) -> Result<Response<ImportImageResponse>, Status> {
-        let ImportImageRequest { capacity, image, reference, tenant } = request.into_inner();
+        let ImportImageRequest {
+            capacity,
+            image,
+            reference,
+            tenant,
+            filesystem,
+            make_version,
+            ephemeral,
+        } = request.into_inner();
         let image = input_path(image)?;
         let reference = Some(reference).filter(|reference| !reference.is_empty());
-        let made = import_image(&self.daemon, tenant, capacity, image, reference).await?;
-        Ok(Response::new(ImportImageResponse { tenant: made.tenant, cell: made.id }))
+        let fs = ImportFilesystem::try_from(filesystem).map_err(|_| status(Errno::EINVAL))?;
+        let (made, version) = match fs {
+            ImportFilesystem::Fxfs => {
+                if ephemeral {
+                    return Err(saying(
+                        Errno::ENOTSUP,
+                        "ephemeral import is only supported for EXT4/XFS block-device cells"
+                            .to_owned(),
+                    ));
+                }
+                let made = import_image(&self.daemon, tenant, capacity, image, reference).await?;
+                let version = if make_version {
+                    let (_, path) = self.resolve_cell(made.tenant, made.id).await?;
+                    let ver = cells::make_version(&self.daemon, path.clone(), None)
+                        .await
+                        .map_err(status)?;
+                    let named = std::collections::BTreeSet::from([ver]);
+                    cladefs_core::host_cell::made_version_on(
+                        &self.daemon.host,
+                        made,
+                        ver,
+                        &path,
+                        &named,
+                    );
+                    Some(ver)
+                } else {
+                    None
+                };
+                (made, version)
+            }
+            ImportFilesystem::Ext4 | ImportFilesystem::Xfs => {
+                let disk_fs = match fs {
+                    ImportFilesystem::Ext4 => cladefs_fs::import::DiskFs::Ext4,
+                    ImportFilesystem::Xfs => cladefs_fs::import::DiskFs::Xfs,
+                    ImportFilesystem::Fxfs => unreachable!(),
+                };
+                let options =
+                    cladefs_fs::import::DiskImportOptions { fs: disk_fs, make_version, ephemeral };
+                import_disk(&self.daemon, tenant, capacity, image, reference, options).await?
+            }
+        };
+        Ok(Response::new(ImportImageResponse {
+            tenant: made.tenant,
+            cell: made.id,
+            version: version.unwrap_or(0),
+        }))
     }
 
     async fn import_memory(
@@ -2013,6 +2120,7 @@ mod tests {
                 image: "/nonexistent/image".into(),
                 reference: String::new(),
                 tenant: 0,
+                ..Default::default()
             }),
         )
         .await

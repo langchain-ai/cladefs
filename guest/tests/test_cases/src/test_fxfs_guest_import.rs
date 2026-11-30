@@ -128,6 +128,7 @@ mod host {
                             image: control_path(&layout),
                             reference: "cladefs/test:import".into(),
                             tenant: 0,
+                            ..Default::default()
                         })
                         .await
                 })

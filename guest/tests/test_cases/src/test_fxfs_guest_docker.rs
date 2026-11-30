@@ -229,6 +229,7 @@ pub(crate) mod host {
                 image: control_path(&layout),
                 reference: String::new(),
                 tenant: 0,
+                ..Default::default()
             };
             let cell = control(Path::new(&cladefsd))?
                 .call(async |client| client.import_image(request).await)

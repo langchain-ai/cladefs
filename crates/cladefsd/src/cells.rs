@@ -949,6 +949,50 @@ pub(super) async fn import(
     .await
 }
 
+/// Makes an `F_DISK` `block_device::BlockDevice` cell at `path` on `daemon`, which must not exist
+/// (`EEXIST`), of `capacity` bytes, holding an ext4 or XFS filesystem built from `image` (an OCI
+/// image layout, a single tar layer, or a host directory).
+pub(super) async fn import_disk(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+    capacity: u64,
+    image: PathBuf,
+    reference: Option<String>,
+    tenant: u64,
+    options: cladefs_fs::import::DiskImportOptions,
+) -> Result<(CellId, Option<u64>), Errno> {
+    if options.ephemeral && options.make_version {
+        return Err(Errno::EINVAL);
+    }
+    let _held = hold(daemon, &path).await?;
+    let checked = path.clone();
+    let host = daemon.host.clone();
+    blocking(move || {
+        removed_if_unmade_on(&host, &checked)?;
+        if exists(&checked)? {
+            return Err(Errno::EEXIST);
+        }
+        Ok(())
+    })
+    .await?;
+    blocking(|| {
+        fail::fail_point!("cladefsd::import");
+        Ok(())
+    })
+    .await?;
+    let keeping = keeping(daemon)?;
+    cladefs_core::caller::finish_to_end(cladefs_fs::import::import_disk_keeping_on(
+        &daemon.host,
+        &path,
+        (capacity, tenant),
+        (image.as_path(), reference.as_deref()),
+        options,
+        keeping,
+    ))
+    .await
+    .map_err(|err| errno_of(format_args!("importing disk {}", image.display()), err))
+}
+
 /// Makes a memory cell at `path` on `daemon`, which must not exist (`EEXIST`), holding the
 /// snapshot memory file at `file`, optionally making an initial version (board 11222).
 pub(super) async fn import_memory(

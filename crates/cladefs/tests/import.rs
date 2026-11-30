@@ -1070,3 +1070,80 @@ fn cladefsctl_makes_cells_of_images() {
     assert!(stderr.contains(&format!("importing {}", path("image"))), "{stderr}");
     assert_eq!(cells(), before, "a cell left behind");
 }
+
+/// `cladefsctl import --fs ext4` and the daemon's `ImportImage` RPC build sparse `BlockDevice`
+/// disk cells from OCI layouts, tarballs, and host directories, with optional `--version` and
+/// `--ephemeral`.
+#[cfg(target_os = "linux")]
+#[test]
+fn cladefsctl_and_daemon_import_disk_cells() {
+    use cladefs::cladefsd::control::proto::{
+        ForkCellRequest, ImportFilesystem, ImportImageRequest,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut daemon = common::daemon::Daemon::isolated(dir.path());
+    let control = dir.path().join("control.sock");
+    let layout = dir.path().join("image");
+    let layers = sample_layers();
+    oci_layout(&layout, "sample:1", &layers).unwrap();
+
+    // 1. cladefsctl import --fs ext4 --version from OCI layout.
+    let (ok, said, stderr) = cladefsctl(
+        &control,
+        &["import", "--fs", "ext4", "--version", "16777216", layout.to_str().unwrap(), "sample:1"],
+    );
+    assert!(ok, "cladefsctl import --fs ext4 --version failed: {stderr}");
+    let parts: Vec<&str> = said.split_whitespace().collect();
+    assert_eq!(parts.len(), 2, "expected '<cell> <version>', got {said:?}");
+    let base: cladefs::CellId = parts[0].parse().unwrap();
+    let ver = u64::from_str_radix(parts[1], 16).unwrap();
+    assert_ne!(ver, 0);
+
+    // 2. Forking that version succeeds through the daemon.
+    let forked = daemon
+        .runtime
+        .block_on(daemon.client.fork_cell(ForkCellRequest {
+            tenant: base.tenant,
+            cell: base.id,
+            version: ver,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert_ne!(forked.cell, base.id);
+
+    // 3. Host directory import into an ephemeral ext4 disk cell via control RPC.
+    let host_dir = dir.path().join("host-dir");
+    std::fs::create_dir_all(host_dir.join("etc")).unwrap();
+    std::fs::write(host_dir.join("etc/hello"), b"world\n").unwrap();
+    let eph = daemon
+        .runtime
+        .block_on(daemon.client.import_image(ImportImageRequest {
+            capacity: 16 << 20,
+            image: host_dir.to_str().unwrap().to_owned(),
+            reference: String::new(),
+            tenant: 0,
+            filesystem: ImportFilesystem::Ext4.into(),
+            make_version: false,
+            ephemeral: true,
+        }))
+        .unwrap()
+        .into_inner();
+    assert_eq!(eph.version, 0);
+
+    // 4. Combining ephemeral + make_version is refused with INVALID_ARGUMENT (EINVAL).
+    let bad = daemon
+        .runtime
+        .block_on(daemon.client.import_image(ImportImageRequest {
+            capacity: 16 << 20,
+            image: host_dir.to_str().unwrap().to_owned(),
+            reference: String::new(),
+            tenant: 0,
+            filesystem: ImportFilesystem::Ext4.into(),
+            make_version: true,
+            ephemeral: true,
+        }))
+        .unwrap_err();
+    assert_eq!(bad.code(), tonic::Code::InvalidArgument);
+}

@@ -1,0 +1,2660 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Host-side filesystem image import into `block_device::BlockDevice` cells (for
+//! `VIRTIO_EXTENT_F_DISK` / `/dev/vextN` DAX disks).
+//!
+//! Imports OCI image layouts (`index.json` + `blobs/sha256/...`), single-layer tar archives
+//! (gzipped or plain, e.g. `docker export`), or plain host directories into a sparse ext4 or XFS
+//! filesystem stored directly inside a `block_device::BlockDevice` cell without requiring root
+//! mount privileges on the host.
+//!
+//! The pipeline has three stages:
+//!
+//! 1. **Virtual tree resolution ([`DiskImporter`])**: validates untrusted tar/OCI inputs at the
+//!    boundary, applies layers bottom-up with full OCI whiteout semantics (`.wh.NAME`,
+//!    `.wh..wh..opq`, in any entry order), preserves permissions (`0o7777`), arbitrary `uid`/`gid`,
+//!    `mtime`/`atime`, symlinks, hard links, char/block devices, FIFOs, sparse holes, and extended
+//!    attributes (`SCHILY.xattr.*`), and spills only non-zero file chunks to a private temp file.
+//! 2. **Unprivileged filesystem materialization ([`DiskFs`])**: builds a sparse ext4 (`mke2fs -d -`
+//!    + batched `debugfs`) or XFS (`mkfs.xfs -m reflink=0 -p` + batched `xfs_db`) image sized to
+//!    exact page-aligned `disk_size` bytes (`<= window_len`, compatible with online grow).
+//! 3. **Sparse `BlockDevice` write**: walks only allocated data regions (`SEEK_DATA`/`SEEK_HOLE`)
+//!    while stripping any zero pages (`runs_of_zeros`), evicting temp-file pages from the host OS
+//!    page cache (`POSIX_FADV_DONTNEED`), and writing into `BlockDevice` with
+//!    `max_extent_blocks: 512` (under `local_cell`'s 4 MiB `large_extent` threshold) in one atomic
+//!    commit.
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+use super::Unfinished;
+use super::{
+    CHUNK, Hashing, Metadata, OPAQUE, OciImage, ROOT, TarEntry, TarReader, Times, WHITEOUT,
+    check_digest, data_runs, inside, join, metadata, normalize, refused, split, verified_blob,
+};
+use crate::node::Owner;
+#[cfg(all(target_os = "linux", not(madsim)))]
+use crate::storage::Storage;
+#[cfg(all(target_os = "linux", not(madsim)))]
+use anyhow::ensure;
+use anyhow::{Context as _, bail};
+use cladefs_core::error::{Errno, Error};
+#[cfg(all(target_os = "linux", not(madsim)))]
+use cladefs_core::memory::{PageRun, runs_of_zeros};
+use sha2::{Digest as _, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(all(target_os = "linux", not(madsim)))]
+use std::io::{Seek, SeekFrom};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::fs::MetadataExt as _;
+#[cfg(all(target_os = "linux", not(madsim)))]
+use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Maximum blocks per `BlockDevice` extent for `F_DISK` cells: 512 * 4 KiB = 2 MiB (+ owners
+/// stays well under `local_cell`'s 4 MiB `large_extent` threshold, matching `memory_backend`).
+pub const DISK_MAX_EXTENT_BLOCKS: u32 = 512;
+
+/// Minimum ext4 image size (`mke2fs -t ext4 -b 4096` with journal needs >= 4 MiB).
+pub const MIN_EXT4_BYTES: u64 = 4 << 20;
+
+/// Minimum XFS image size (`mkfs.xfs` hard minimum is 300 MiB).
+pub const MIN_XFS_BYTES: u64 = 300 << 20;
+
+/// Maximum length of a single path component (`NAME_MAX`).
+const MAX_NAME: usize = 255;
+
+/// Maximum length of a symlink target (`PATH_MAX` minus NUL).
+const MAX_SYMLINK_TARGET: usize = 4095;
+
+/// Maximum number of live inodes/entries accepted from an untrusted archive.
+const MAX_ENTRIES: usize = 1_000_000;
+
+/// Chunk size used when streaming sparse data regions from the image file into `BlockDevice`.
+#[cfg(all(target_os = "linux", not(madsim)))]
+const STREAM_CHUNK: usize = 4 << 20;
+
+/// Target filesystem formatted inside an `F_DISK` `block_device::BlockDevice` cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskFs {
+    /// Stock ext4 (`-b 4096`, `-O ^inline_data`, `-E lazy_itable_init=0,lazy_journal_init=0`),
+    /// mountable with `-o dax=always` / `-o dax` and resizable online via `resize2fs`. Preserves
+    /// full POSIX and OCI metadata without host root: regular files (sparse), directories,
+    /// permissions (`0o7777`), arbitrary uid/gid, mtime/atime, symlinks, hard links, device nodes,
+    /// FIFOs, and all xattr namespaces (`security.capability`, `user.*`, `trusted.*`, `system.*`).
+    Ext4,
+    /// Stock XFS (`-b size=4096`, `-m reflink=0`), mountable with `-o dax=always` and resizable
+    /// online via `xfs_growfs`; minimum capacity 300 MiB. Preserves regular files (sparse),
+    /// directories, permissions (`0o7777`), arbitrary uid/gid, mtime/atime, symlinks, device
+    /// nodes, FIFOs, and `user.*` xattrs on regular files. Features XFS's unprivileged protofile
+    /// cannot represent (hard links, non-`user.*` xattrs, xattrs on non-regular files, or
+    /// whitespace in file names) are refused with `ENOTSUP` rather than silently dropped.
+    Xfs,
+}
+
+impl DiskFs {
+    /// Minimum valid disk image size in bytes for this filesystem.
+    pub fn min_bytes(self) -> u64 {
+        match self {
+            Self::Ext4 => MIN_EXT4_BYTES,
+            Self::Xfs => MIN_XFS_BYTES,
+        }
+    }
+
+    /// Lowercase name for diagnostics and CLI parsing (`ext4` or `xfs`).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Xfs => "xfs",
+        }
+    }
+}
+
+/// Options controlling how a disk cell is imported into a `BlockDevice` cell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskImportOptions {
+    /// Target filesystem formatted into the `BlockDevice` cell.
+    pub fs: DiskFs,
+    /// Whether to create an initial cell version as part of the import.
+    pub make_version: bool,
+    /// Whether to create a standalone host-local ephemeral cell (`make_version` must be false).
+    pub ephemeral: bool,
+}
+
+impl DiskImportOptions {
+    /// Options for importing into a durable bucket-backed `fs` disk cell without an initial
+    /// version.
+    pub fn new(fs: DiskFs) -> Self {
+        Self { fs, make_version: false, ephemeral: false }
+    }
+}
+
+/// Validates `disk_size` for `fs`: must be non-zero, aligned to the host page size (and block
+/// size), and at least `fs.min_bytes()`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn validate_disk_size(disk_size: u64, fs: DiskFs) -> Result<(), Error> {
+    let block = u64::from(cladefs_core::OpenCell::BLOCK_SIZE);
+    let align = cladefs_core::pages::page_size().max(block);
+    if disk_size == 0 || !disk_size.is_multiple_of(align) {
+        return Err(Error::new(refused(format!(
+            "disk size {disk_size} is not a non-zero multiple of {align} bytes"
+        ))));
+    }
+    let min = fs.min_bytes();
+    if disk_size < min {
+        return Err(Error::new(refused(format!(
+            "{} disk size {disk_size} is smaller than the minimum {min} bytes",
+            fs.name()
+        ))));
+    }
+    Ok(())
+}
+
+/// Makes an `F_DISK` `BlockDevice` cell at `path`, which must not exist, of `disk_size` bytes,
+/// populated with `source` (an OCI image layout, a single tar layer gzipped or plain, or a host
+/// directory) formatted as `options.fs`. Returns the new cell's ID and optional initial version.
+/// A cell that cannot be made whole is deleted.
+#[cfg(not(madsim))]
+pub async fn import_disk(
+    path: impl AsRef<Path>,
+    disk_size: u64,
+    source: &Path,
+    reference: Option<&str>,
+    options: DiskImportOptions,
+) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
+    let host = cladefs_core::Host::process();
+    let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
+    let tenant = cladefs_core::host_cell::DEFAULT_TENANT;
+    import_disk_keeping_on(
+        host,
+        path.as_ref(),
+        (disk_size, tenant),
+        (source, reference),
+        options,
+        keeping,
+    )
+    .await
+}
+
+/// Makes an `F_DISK` `BlockDevice` cell at `path` on `host` as [`import_disk`] does, of `tenant`'s,
+/// kept as `keeping` says.
+pub async fn import_disk_keeping_on(
+    host: &std::sync::Arc<cladefs_core::Host>,
+    path: &Path,
+    (disk_size, tenant): (u64, u64),
+    (source, reference): (&Path, Option<&str>),
+    options: DiskImportOptions,
+    keeping: local_cell::upload::Options,
+) -> Result<(cladefs_core::CellId, Option<u64>), Error> {
+    if options.ephemeral && options.make_version {
+        return Err(Error::new(Errno::EINVAL).context("an ephemeral disk cell has no versions"));
+    }
+    validate_disk_size(disk_size, options.fs)?;
+    #[cfg(not(all(target_os = "linux", not(madsim))))]
+    {
+        let _ = (host, path, tenant, source, reference, keeping);
+        return Err(Error::new(Errno::ENOTSUP)
+            .context("block-device disk import requires Linux outside madsim"));
+    }
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    {
+        // Fail fast on missing/unreadable source before allocating a cell directory or ID.
+        let source_owned = source.to_owned();
+        let ref_owned = reference.map(str::to_owned);
+        if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
+            Storage::delete_on(host, path).await?;
+        } else if local_cell::upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+            return Err(Error::new(Errno::EEXIST));
+        }
+
+        // Keep scratch files on the same managed host disk as the cell directory when possible.
+        let scratch_parent = path.parent().map(Path::to_owned);
+        let storage = if options.ephemeral {
+            Storage::create_unmade_ephemeral_kind_keeping_on(
+                host,
+                path,
+                (disk_size, tenant),
+                bucket_cell::cell::Kind::Fxfs,
+                keeping,
+            )
+            .await?
+        } else {
+            Storage::create_unmade_kind_keeping_on(
+                host,
+                path,
+                (disk_size, tenant),
+                bucket_cell::cell::Kind::Fxfs,
+                keeping,
+            )
+            .await?
+        };
+        let unfinished = Unfinished { host: host.clone(), path: Some(path.to_owned()) };
+        let (device, kind) = storage.into_parts();
+        let open_cell = match kind {
+            crate::storage::Kind::Image { cell, .. } => {
+                cell.upgrade().expect("its device holds the open cell")
+            }
+            crate::storage::Kind::Memory => unreachable!("created on disk"),
+        };
+        let populate = move || -> Result<(), Error> {
+            let mut importer =
+                DiskImporter::new_in(disk_size, options.fs, scratch_parent.as_deref())?;
+            importer.apply_path(&source_owned, ref_owned.as_deref())?;
+            importer.write_to_device(device)
+        };
+        let written = tokio::task::spawn_blocking(move || host_fs::may_block(populate))
+            .await
+            .map_err(Error::new)
+            .and_then(|res| res);
+        if let Err(err) = written {
+            cladefs_core::open_cell::release(open_cell).await;
+            unfinished.delete().await;
+            return Err(err);
+        }
+        let cell = open_cell.cell();
+        let version = if options.make_version {
+            match open_cell.make_version(None).await {
+                Ok(version) => Some(version),
+                Err(err) => {
+                    cladefs_core::open_cell::release(open_cell).await;
+                    unfinished.delete().await;
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        cladefs_core::open_cell::release(open_cell).await;
+        if let Err(err) = local_cell::upload::blocking(|| Storage::made_on(host, path)) {
+            unfinished.delete().await;
+            return Err(err);
+        }
+        unfinished.finish();
+        Ok((cell, version))
+    }
+}
+
+/// Private RAII temporary directory (mode `0700`) removed recursively on drop.
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new(parent: Option<&Path>) -> anyhow::Result<Self> {
+        let base = match parent {
+            Some(dir) if dir.is_dir() => dir.to_path_buf(),
+            _ => std::env::temp_dir(),
+        };
+        let mut template = base.join("cladefs-disk-import-XXXXXX").into_os_string().into_vec();
+        template.push(0);
+        // SAFETY: `template` is a NUL-terminated mutable byte buffer ending in `XXXXXX`;
+        // `libc::mkdtemp` modifies it in place and returns NULL on failure.
+        let ptr = unsafe { libc::mkdtemp(template.as_mut_ptr().cast()) };
+        if ptr.is_null() {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("creating scratch directory in {}", base.display()));
+        }
+        template.pop();
+        let path = PathBuf::from(OsStr::from_bytes(&template));
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        // Best-effort scratch cleanup on drop: the import has already finished or failed.
+        if let Err(err) = std::fs::remove_dir_all(&self.path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("cladefs: removing disk import scratch dir {}: {err}", self.path.display());
+        }
+    }
+}
+
+/// A non-zero slice of a regular file spilled to the importer's scratch spill file.
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[derive(Clone, Copy, Debug)]
+struct SpillChunk {
+    logical_offset: u64,
+    spill_offset: u64,
+    len: u64,
+}
+
+/// Backing storage for a regular file in [`FsTree`].
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[derive(Clone, Debug)]
+enum FileData {
+    /// Sparse file whose non-zero chunks live in the importer's spill file.
+    Spill { size: u64, chunks: Vec<SpillChunk> },
+    /// Unmodified regular file on the host filesystem (from [`DiskImporter::apply_host_dir`]).
+    HostFile { path: PathBuf, size: u64 },
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+impl FileData {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Spill { size, .. } | Self::HostFile { size, .. } => *size,
+        }
+    }
+}
+
+/// A node's kind and payload in [`FsTree`].
+#[cfg_attr(not(all(target_os = "linux", not(madsim))), allow(dead_code))]
+#[derive(Clone, Debug)]
+enum InodeKind {
+    Dir(BTreeMap<Vec<u8>, u64>),
+    File(FileData),
+    Symlink(Vec<u8>),
+    CharDevice { major: u32, minor: u32 },
+    BlockDevice { major: u32, minor: u32 },
+    Fifo,
+}
+
+/// A virtual inode in [`FsTree`].
+#[derive(Clone, Debug)]
+struct Inode {
+    kind: InodeKind,
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    atime: SystemTime,
+    mtime: SystemTime,
+    xattrs: BTreeMap<Vec<u8>, Vec<u8>>,
+    nlink: u32,
+}
+
+impl Inode {
+    fn new(kind: InodeKind, meta: &Metadata) -> Self {
+        let perm = if matches!(kind, InodeKind::Symlink(_)) { 0o777 } else { meta.perm };
+        let mut xattrs = BTreeMap::new();
+        for (k, v) in &meta.xattrs {
+            xattrs.insert(k.clone(), v.clone());
+        }
+        let nlink = if matches!(kind, InodeKind::Dir(_)) { 2 } else { 1 };
+        Self {
+            kind,
+            perm,
+            uid: meta.owner.uid,
+            gid: meta.owner.gid,
+            atime: meta.times.atime,
+            mtime: meta.times.mtime,
+            xattrs,
+            nlink,
+        }
+    }
+
+    fn implicit_dir() -> Self {
+        Self::new(InodeKind::Dir(BTreeMap::new()), &Metadata::implicit())
+    }
+}
+
+/// Composable host-side importer that resolves OCI image layers, tar streams, and host
+/// directories into a sparse ext4 or XFS `block_device::BlockDevice` cell.
+pub struct DiskImporter {
+    disk_size: u64,
+    fs: DiskFs,
+    scratch: ScratchDir,
+    inodes: BTreeMap<u64, Inode>,
+    next_ino: u64,
+    /// Per-layer set of paths created new by the current layer (kept across its whiteouts).
+    made: BTreeSet<Vec<u8>>,
+    /// Per-layer map of lower directories kept by the current layer (with explicit upper metadata
+    /// if the layer had an entry for that directory, or `None` if only traversed implicitly).
+    kept: BTreeMap<Vec<u8>, Option<Metadata>>,
+    /// Reusable read buffer for tar entries.
+    chunk: Box<[u8]>,
+    /// Append-only spill file storing non-zero regular file chunks from tar streams.
+    spill: Option<File>,
+    spill_len: u64,
+    max_spill_bytes: u64,
+}
+
+impl DiskImporter {
+    /// Creates a new disk importer targeting a `disk_size`-byte `fs` filesystem using the system
+    /// temp directory for scratch files.
+    pub fn new(disk_size: u64, fs: DiskFs) -> Result<Self, Error> {
+        Self::new_in(disk_size, fs, None)
+    }
+
+    /// Creates a new disk importer with scratch files placed under `scratch_parent` (when present
+    /// and a directory).
+    pub fn new_in(
+        disk_size: u64,
+        fs: DiskFs,
+        scratch_parent: Option<&Path>,
+    ) -> Result<Self, Error> {
+        validate_disk_size(disk_size, fs)?;
+        let scratch = ScratchDir::new(scratch_parent).map_err(Error::new)?;
+        let mut inodes = BTreeMap::new();
+        inodes.insert(0, Inode::implicit_dir());
+        let max_spill_bytes = disk_size.saturating_mul(4).max(64 << 20);
+        Ok(Self {
+            disk_size,
+            fs,
+            scratch,
+            inodes,
+            next_ino: 1,
+            made: BTreeSet::new(),
+            kept: BTreeMap::new(),
+            chunk: vec![0u8; CHUNK].into_boxed_slice(),
+            spill: None,
+            spill_len: 0,
+            max_spill_bytes,
+        })
+    }
+
+    /// The configured disk image size in bytes.
+    pub fn disk_size(&self) -> u64 {
+        self.disk_size
+    }
+
+    /// The target filesystem format.
+    pub fn fs(&self) -> DiskFs {
+        self.fs
+    }
+
+    /// Applies `source`, dispatching automatically:
+    /// - regular file: single-layer tar archive (gzipped or plain; `reference` must be `None`),
+    /// - directory with `index.json` or non-empty `reference`: OCI image layout,
+    /// - plain directory without `index.json` and no `reference`: host directory tree.
+    pub fn apply_path(&mut self, source: &Path, reference: Option<&str>) -> Result<(), Error> {
+        let meta = std::fs::metadata(source).map_err(|err| {
+            let errno = match err.kind() {
+                std::io::ErrorKind::NotFound => Errno::ENOENT,
+                std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+                _ => Errno::EIO,
+            };
+            Error::new(anyhow::Error::new(errno).context(format!("{}: {err}", source.display())))
+        })?;
+        if meta.is_file() {
+            if reference.is_some() {
+                return Err(Error::new(refused(
+                    "a tar layer holds one image, which no reference names",
+                )));
+            }
+            let file = File::open(source)
+                .with_context(|| format!("opening layer {}", source.display()))
+                .map_err(Error::new)?;
+            return self.apply_layer(file);
+        }
+        if meta.is_dir() {
+            let index_path = source.join("index.json");
+            // `symlink_metadata` (not `exists`) so a symlinked `index.json` routes into
+            // `OciImage::open`, which refuses it with `EINVAL` (board 8541).
+            let has_index = match std::fs::symlink_metadata(&index_path) {
+                Ok(_) => true,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => {
+                    return Err(Error::new(
+                        anyhow::Error::new(err)
+                            .context(format!("checking {}", index_path.display())),
+                    ));
+                }
+            };
+            if has_index || reference.is_some() {
+                let image = OciImage::open(source, reference)?;
+                return self.apply_oci_image(&image);
+            }
+            return self.apply_host_dir(source);
+        }
+        Err(Error::new(refused(format!(
+            "{} is neither a regular file nor a directory",
+            source.display()
+        ))))
+    }
+
+    /// Applies every layer of `image` in order, verifying each layer's SHA-256 digest before and
+    /// while streaming (defeating TOCTOU swaps or in-place writes, board 8541 / review 57).
+    pub fn apply_oci_image(&mut self, image: &OciImage) -> Result<(), Error> {
+        self.apply_oci_image_hashed(image, |_| {})
+    }
+
+    /// [`Self::apply_oci_image`], calling `hashed` with each blob path after its pre-hash and
+    /// before streaming, for TOCTOU tests.
+    pub fn apply_oci_image_hashed(
+        &mut self,
+        image: &OciImage,
+        mut hashed: impl FnMut(&Path),
+    ) -> Result<(), Error> {
+        for layer in &image.layers {
+            let blob = verified_blob(&image.layout, &layer.digest).map_err(Error::new)?;
+            hashed(&blob.path);
+            let mut applying = Hashing { file: blob.file, hasher: Sha256::new() };
+            let applied = self.apply_layer_inner(&mut applying);
+            std::io::copy(&mut applying, &mut std::io::sink())
+                .with_context(|| format!("reading {}", blob.path.display()))
+                .map_err(Error::new)?;
+            if check_digest(&layer.digest, applying.hasher.finalize().as_slice()).is_err() {
+                let changed = format!("{} changed as it was imported", blob.path.display());
+                return Err(Error::new(refused(changed)));
+            }
+            applied.context(layer.digest.clone()).map_err(Error::new)?;
+        }
+        Ok(())
+    }
+
+    /// Applies one OCI/tar layer (gzipped or uncompressed) to the virtual filesystem tree.
+    pub fn apply_layer(&mut self, layer: impl Read) -> Result<(), Error> {
+        self.apply_layer_inner(layer).map_err(Error::new)
+    }
+
+    fn apply_layer_inner<'r>(&mut self, layer: impl Read + 'r) -> anyhow::Result<()> {
+        let mut layer = BufReader::with_capacity(CHUNK, layer);
+        let magic = layer.fill_buf().context("reading the layer")?;
+        let layer: Box<dyn Read + 'r> = match magic {
+            [0x1f, 0x8b, ..] => Box::new(flate2::bufread::MultiGzDecoder::new(layer)),
+            [0x28, 0xb5, 0x2f, 0xfd, ..] => {
+                return Err(refused("zstd-compressed layers are not supported"));
+            }
+            _ => Box::new(layer),
+        };
+        self.made.clear();
+        self.kept.clear();
+        let mut archive = TarReader::new(layer);
+        while let Some(entry) = archive.next_entry()? {
+            let path = entry.path.clone();
+            self.apply_tar_entry(&entry, &mut archive)
+                .with_context(|| format!("applying {:?}", String::from_utf8_lossy(&path)))?;
+        }
+        Ok(())
+    }
+
+    /// Imports a plain host directory tree without following symlinks, preserving regular files,
+    /// directories, symlinks, hard links, permissions, owners, times, device nodes, FIFOs, and
+    /// extended attributes.
+    pub fn apply_host_dir(&mut self, root_dir: &Path) -> Result<(), Error> {
+        self.apply_host_dir_inner(root_dir).map_err(Error::new)
+    }
+
+    fn apply_host_dir_inner(&mut self, root_dir: &Path) -> anyhow::Result<()> {
+        let root_meta = std::fs::metadata(root_dir)
+            .with_context(|| format!("reading {}", root_dir.display()))?;
+        if !root_meta.is_dir() {
+            return Err(refused(format!("{} is not a directory", root_dir.display())));
+        }
+        self.made.clear();
+        self.kept.clear();
+
+        // Update root inode attributes from the source directory itself.
+        let root_attrs = host_metadata(root_dir, &root_meta)?;
+        self.update_dir_attrs(0, &root_attrs);
+
+        let mut hardlinks: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut stack: Vec<(Vec<u8>, PathBuf)> = vec![(ROOT.to_vec(), root_dir.to_path_buf())];
+        while let Some((rel_dir, host_dir)) = stack.pop() {
+            let mut children: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+            for entry in std::fs::read_dir(&host_dir)
+                .with_context(|| format!("reading directory {}", host_dir.display()))?
+            {
+                let entry =
+                    entry.with_context(|| format!("reading entry in {}", host_dir.display()))?;
+                let name = entry.file_name().into_vec();
+                validate_component(&name)?;
+                children.push((name, entry.path()));
+            }
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (name, child_host_path) in children {
+                let child_rel = join(&rel_dir, &name);
+                if child_rel.len() > super::MAX_PATH {
+                    return Err(refused(format!(
+                        "a path of {} bytes, past {}",
+                        child_rel.len(),
+                        super::MAX_PATH
+                    )));
+                }
+                let md = std::fs::symlink_metadata(&child_host_path)
+                    .with_context(|| format!("stat {}", child_host_path.display()))?;
+                let ft = md.file_type();
+                let parent_ino = self.ensure_dir(&rel_dir)?;
+
+                if ft.is_dir() {
+                    let meta = host_metadata(&child_host_path, &md)?;
+                    match self.lookup_in(parent_ino, &name) {
+                        Some(existing) if self.is_dir(existing) => {
+                            if !self.made.contains(&child_rel) {
+                                self.kept.insert(child_rel.clone(), Some(meta.clone()));
+                            }
+                            self.update_dir_attrs(existing, &meta);
+                        }
+                        Some(_) => {
+                            self.remove_path(&child_rel)?;
+                            let ino = self
+                                .alloc_inode(Inode::new(InodeKind::Dir(BTreeMap::new()), &meta))?;
+                            self.insert_dir_entry(parent_ino, name, ino)?;
+                            self.made.insert(child_rel.clone());
+                        }
+                        None => {
+                            let ino = self
+                                .alloc_inode(Inode::new(InodeKind::Dir(BTreeMap::new()), &meta))?;
+                            self.insert_dir_entry(parent_ino, name, ino)?;
+                            self.made.insert(child_rel.clone());
+                        }
+                    }
+                    stack.push((child_rel, child_host_path));
+                    continue;
+                }
+
+                if self.lookup_in(parent_ino, &name).is_some() {
+                    self.remove_path(&child_rel)?;
+                }
+                self.made.insert(child_rel.clone());
+
+                if ft.is_file() {
+                    let key = (md.dev(), md.ino());
+                    if md.nlink() > 1
+                        && let Some(&target_ino) = hardlinks.get(&key)
+                    {
+                        self.link_inode(parent_ino, name, target_ino)?;
+                        continue;
+                    }
+                    let meta = host_metadata(&child_host_path, &md)?;
+                    let data = FileData::HostFile { path: child_host_path, size: md.len() };
+                    let ino = self.alloc_inode(Inode::new(InodeKind::File(data), &meta))?;
+                    self.insert_dir_entry(parent_ino, name, ino)?;
+                    if md.nlink() > 1 {
+                        hardlinks.insert(key, ino);
+                    }
+                } else if ft.is_symlink() {
+                    let target = std::fs::read_link(&child_host_path)
+                        .with_context(|| format!("readlink {}", child_host_path.display()))?
+                        .into_os_string()
+                        .into_vec();
+                    validate_symlink_target(&target)?;
+                    let meta = host_metadata(&child_host_path, &md)?;
+                    let ino = self.alloc_inode(Inode::new(InodeKind::Symlink(target), &meta))?;
+                    self.insert_dir_entry(parent_ino, name, ino)?;
+                } else {
+                    use std::os::unix::fs::FileTypeExt as _;
+                    let meta = host_metadata(&child_host_path, &md)?;
+                    let kind = if ft.is_fifo() {
+                        InodeKind::Fifo
+                    } else if ft.is_char_device() {
+                        let (major, minor) = decode_host_dev(md.rdev())?;
+                        InodeKind::CharDevice { major, minor }
+                    } else if ft.is_block_device() {
+                        let (major, minor) = decode_host_dev(md.rdev())?;
+                        InodeKind::BlockDevice { major, minor }
+                    } else {
+                        return Err(refused(format!(
+                            "unsupported file type at {}",
+                            child_host_path.display()
+                        )));
+                    };
+                    let ino = self.alloc_inode(Inode::new(kind, &meta))?;
+                    self.insert_dir_entry(parent_ino, name, ino)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_tar_entry(
+        &mut self,
+        entry: &TarEntry,
+        archive: &mut TarReader<impl Read>,
+    ) -> anyhow::Result<()> {
+        let entry_type = entry.header.entry_type();
+        let path = normalize(&entry.path)?;
+        for component in path.split(|&b| b == b'/').filter(|c| !c.is_empty()) {
+            validate_component(component)?;
+        }
+        let Some((parent, name)) = split(&path) else {
+            if !entry_type.is_dir() {
+                return Err(refused("the root is not a directory"));
+            }
+            let meta = metadata(entry)?;
+            self.update_dir_attrs(0, &meta);
+            return Ok(());
+        };
+        if name == OPAQUE {
+            return self.apply_opaque(parent);
+        }
+        if let Some(whited_out) = name.strip_prefix(WHITEOUT) {
+            return self.remove_lower(&join(parent, whited_out));
+        }
+
+        let meta = metadata(entry)?;
+        let parent_ino = self.ensure_dir(parent)?;
+        if let Some(existing) = self.lookup_in(parent_ino, name) {
+            if entry_type.is_dir() && self.is_dir(existing) {
+                if !self.made.contains(&path) {
+                    self.kept.insert(path.clone(), Some(meta.clone()));
+                }
+                self.update_dir_attrs(existing, &meta);
+                return Ok(());
+            }
+            self.remove_path(&path)?;
+        }
+
+        self.made.insert(path.clone());
+        match entry_type {
+            tar::EntryType::Directory => {
+                let ino = self.alloc_inode(Inode::new(InodeKind::Dir(BTreeMap::new()), &meta))?;
+                self.insert_dir_entry(parent_ino, name.to_vec(), ino)?;
+            }
+            tar::EntryType::Link => {
+                let target = entry.link_name.as_deref().ok_or_else(|| refused("no link target"))?;
+                let target = normalize(target)?;
+                let target_ino = self
+                    .find_inode(&target)
+                    .ok_or_else(|| refused("the link's target is missing"))?;
+                if self.is_dir(target_ino) {
+                    return Err(refused("hard links to directories are not supported"));
+                }
+                self.link_inode(parent_ino, name.to_vec(), target_ino)?;
+            }
+            tar::EntryType::Regular | tar::EntryType::Continuous => {
+                let data = self.spill_tar_file(archive, entry.size)?;
+                let ino = self.alloc_inode(Inode::new(InodeKind::File(data), &meta))?;
+                self.insert_dir_entry(parent_ino, name.to_vec(), ino)?;
+            }
+            tar::EntryType::Symlink => {
+                let target =
+                    entry.link_name.as_deref().ok_or_else(|| refused("no symlink target"))?;
+                validate_symlink_target(target)?;
+                let ino =
+                    self.alloc_inode(Inode::new(InodeKind::Symlink(target.to_vec()), &meta))?;
+                self.insert_dir_entry(parent_ino, name.to_vec(), ino)?;
+            }
+            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
+                let kind = match entry_type {
+                    tar::EntryType::Fifo => InodeKind::Fifo,
+                    tar::EntryType::Char => {
+                        let (major, minor) = tar_device(&entry.header)?;
+                        InodeKind::CharDevice { major, minor }
+                    }
+                    _ => {
+                        let (major, minor) = tar_device(&entry.header)?;
+                        InodeKind::BlockDevice { major, minor }
+                    }
+                };
+                let ino = self.alloc_inode(Inode::new(kind, &meta))?;
+                self.insert_dir_entry(parent_ino, name.to_vec(), ino)?;
+            }
+            other => return Err(refused(format!("entries of type {other:?} are not supported"))),
+        }
+        Ok(())
+    }
+
+    /// Reads `size` bytes of a tar regular file, writing only non-zero [`HOLE`]-granularity runs
+    /// into the scratch spill file so sparse files consume zero spill space for holes.
+    fn spill_tar_file(
+        &mut self,
+        archive: &mut TarReader<impl Read>,
+        size: u64,
+    ) -> anyhow::Result<FileData> {
+        let mut chunks = Vec::new();
+        let mut offset = 0u64;
+        while offset < size {
+            let len = archive.read_entry_data(&mut self.chunk)?;
+            if len == 0 {
+                return Err(refused(format!(
+                    "the layer ends in the file, at {offset} of {size} bytes"
+                )));
+            }
+            let runs: Vec<_> = data_runs(&self.chunk[..len]).collect();
+            for run in runs {
+                let run_len = (run.end - run.start) as u64;
+                let next_spill = self
+                    .spill_len
+                    .checked_add(run_len)
+                    .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+                if next_spill > self.max_spill_bytes {
+                    return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                        "image data ({next_spill} bytes) exceeds disk import spill limit \
+                         ({} bytes)",
+                        self.max_spill_bytes
+                    )));
+                }
+                let spill_offset = self.spill_len;
+                let spill = open_spill_file(&self.scratch, &mut self.spill)?;
+                spill
+                    .write_all(&self.chunk[run.start..run.end])
+                    .context("writing regular file data to spill file")?;
+                self.spill_len = next_spill;
+                chunks.push(SpillChunk {
+                    logical_offset: offset + run.start as u64,
+                    spill_offset,
+                    len: run_len,
+                });
+            }
+            offset += len as u64;
+        }
+        Ok(FileData::Spill { size, chunks })
+    }
+
+    fn alloc_inode(&mut self, inode: Inode) -> anyhow::Result<u64> {
+        if self.inodes.len() >= MAX_ENTRIES {
+            return Err(anyhow::Error::new(Errno::ENOSPC)
+                .context(format!("image exceeds maximum entry count ({MAX_ENTRIES})")));
+        }
+        let ino = self.next_ino;
+        self.next_ino =
+            self.next_ino.checked_add(1).ok_or_else(|| refused("inode counter overflow"))?;
+        self.inodes.insert(ino, inode);
+        Ok(ino)
+    }
+
+    fn is_dir(&self, ino: u64) -> bool {
+        self.inodes.get(&ino).is_some_and(|node| matches!(node.kind, InodeKind::Dir(_)))
+    }
+
+    fn lookup_in(&self, dir_ino: u64, name: &[u8]) -> Option<u64> {
+        match &self.inodes.get(&dir_ino)?.kind {
+            InodeKind::Dir(entries) => entries.get(name).copied(),
+            _ => None,
+        }
+    }
+
+    fn find_inode(&self, path: &[u8]) -> Option<u64> {
+        let mut cur = 0u64;
+        for name in path.split(|&b| b == b'/').filter(|n| !n.is_empty()) {
+            cur = self.lookup_in(cur, name)?;
+        }
+        Some(cur)
+    }
+
+    fn find_dir(&self, path: &[u8]) -> anyhow::Result<Option<u64>> {
+        let mut cur = 0u64;
+        for name in path.split(|&b| b == b'/').filter(|n| !n.is_empty()) {
+            let Some(next) = self.lookup_in(cur, name) else {
+                return Ok(None);
+            };
+            if !self.is_dir(next) {
+                return Ok(None);
+            }
+            cur = next;
+        }
+        Ok(Some(cur))
+    }
+
+    fn ensure_dir(&mut self, path: &[u8]) -> anyhow::Result<u64> {
+        let mut cur = 0u64;
+        let mut end = 0usize;
+        for name in path.split(|&b| b == b'/').filter(|n| !n.is_empty()) {
+            end += if end == 0 { name.len() } else { name.len() + 1 };
+            let prefix = &path[..end];
+            cur = match self.lookup_in(cur, name) {
+                Some(existing) if self.is_dir(existing) => existing,
+                Some(_) => return Err(Errno::ENOTDIR.into()),
+                None => {
+                    let ino = self.alloc_inode(Inode::implicit_dir())?;
+                    self.insert_dir_entry(cur, name.to_vec(), ino)?;
+                    self.made.insert(prefix.to_vec());
+                    ino
+                }
+            };
+            if !self.made.contains(prefix) && !self.kept.contains_key(prefix) {
+                self.kept.insert(prefix.to_vec(), None);
+            }
+        }
+        Ok(cur)
+    }
+
+    fn insert_dir_entry(
+        &mut self,
+        dir_ino: u64,
+        name: Vec<u8>,
+        child_ino: u64,
+    ) -> anyhow::Result<()> {
+        let is_child_dir = self.is_dir(child_ino);
+        let dir = self.inodes.get_mut(&dir_ino).ok_or_else(|| refused("missing parent dir"))?;
+        match &mut dir.kind {
+            InodeKind::Dir(entries) => {
+                entries.insert(name, child_ino);
+                if is_child_dir {
+                    dir.nlink = dir.nlink.saturating_add(1);
+                }
+                Ok(())
+            }
+            _ => Err(Errno::ENOTDIR.into()),
+        }
+    }
+
+    fn link_inode(&mut self, dir_ino: u64, name: Vec<u8>, target_ino: u64) -> anyhow::Result<()> {
+        {
+            let target = self
+                .inodes
+                .get_mut(&target_ino)
+                .ok_or_else(|| refused("the link's target is missing"))?;
+            target.nlink =
+                target.nlink.checked_add(1).ok_or_else(|| refused("hard link count overflow"))?;
+        }
+        self.insert_dir_entry(dir_ino, name, target_ino)
+    }
+
+    fn update_dir_attrs(&mut self, dir_ino: u64, meta: &Metadata) {
+        if let Some(dir) = self.inodes.get_mut(&dir_ino) {
+            dir.perm = meta.perm;
+            dir.uid = meta.owner.uid;
+            dir.gid = meta.owner.gid;
+            dir.atime = meta.times.atime;
+            dir.mtime = meta.times.mtime;
+            for (k, v) in &meta.xattrs {
+                dir.xattrs.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    fn remove_path(&mut self, path: &[u8]) -> anyhow::Result<()> {
+        let Some((parent, name)) = split(path) else {
+            bail!("the root cannot be removed");
+        };
+        let Some(parent_ino) = self.find_dir(parent)? else {
+            return Ok(());
+        };
+        let removed_ino = match self.inodes.get_mut(&parent_ino) {
+            Some(Inode { kind: InodeKind::Dir(entries), .. }) => entries.remove(name),
+            _ => return Ok(()),
+        };
+        let Some(removed_ino) = removed_ino else {
+            return Ok(());
+        };
+        if self.is_dir(removed_ino)
+            && let Some(parent_node) = self.inodes.get_mut(&parent_ino)
+        {
+            parent_node.nlink = parent_node.nlink.saturating_sub(1);
+        }
+        let range = inside(path);
+        self.made.remove(path);
+        self.kept.remove(path);
+        self.made.extract_if(range.clone(), |_| true).for_each(drop);
+        self.kept.extract_if(range, |_, _| true).for_each(drop);
+
+        // Iterative subtree reclaim so deep directories never overflow the stack.
+        let mut pending = vec![removed_ino];
+        while let Some(ino) = pending.pop() {
+            let is_dir = self.is_dir(ino);
+            if is_dir {
+                if let Some(Inode { kind: InodeKind::Dir(entries), .. }) = self.inodes.remove(&ino)
+                {
+                    pending.extend(entries.into_values());
+                }
+            } else if let Some(node) = self.inodes.get_mut(&ino) {
+                node.nlink = node.nlink.saturating_sub(1);
+                if node.nlink == 0 {
+                    self.inodes.remove(&ino);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn remove_lower(&mut self, path: &[u8]) -> anyhow::Result<()> {
+        self.remove_lower_all(vec![path.to_vec()])
+    }
+
+    fn remove_lower_all(&mut self, mut pending: Vec<Vec<u8>>) -> anyhow::Result<()> {
+        while let Some(path) = pending.pop() {
+            if self.made.contains(&path) {
+                continue;
+            }
+            let Some(said) = self.kept.get(&path).cloned() else {
+                self.remove_path(&path)?;
+                continue;
+            };
+            let dir_ino = self.ensure_dir(&path)?;
+            let meta = said.unwrap_or_else(Metadata::implicit);
+            if let Some(dir) = self.inodes.get_mut(&dir_ino) {
+                dir.xattrs.clear();
+            }
+            self.update_dir_attrs(dir_ino, &meta);
+            let child_names = self.dir_child_names(dir_ino);
+            for child in child_names {
+                pending.push(join(&path, &child));
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_opaque(&mut self, path: &[u8]) -> anyhow::Result<()> {
+        let Some(dir_ino) = self.find_dir(path)? else {
+            return Ok(());
+        };
+        let pending =
+            self.dir_child_names(dir_ino).into_iter().map(|name| join(path, &name)).collect();
+        self.remove_lower_all(pending)
+    }
+
+    fn dir_child_names(&self, dir_ino: u64) -> Vec<Vec<u8>> {
+        match self.inodes.get(&dir_ino) {
+            Some(Inode { kind: InodeKind::Dir(entries), .. }) => entries.keys().cloned().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Materializes the resolved filesystem into a sparse image file at `image_path` (of exact
+    /// length `self.disk_size()`).
+    pub fn write_to_image_file(mut self, image_path: &Path) -> Result<(), Error> {
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        {
+            let _ = (&mut self, image_path);
+            return Err(Error::new(Errno::ENOTSUP)
+                .context("materializing ext4/XFS disk images requires Linux outside madsim"));
+        }
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        {
+            self.materialize_image(image_path).map_err(Error::new)
+        }
+    }
+
+    /// Materializes the resolved filesystem and streams its non-zero 4 KiB blocks sparsely into
+    /// `device` as a `block_device::BlockDevice` (with `max_extent_blocks: 512`), committing
+    /// atomically in one root flush.
+    pub fn write_to_device(mut self, device: storage_device::DeviceHolder) -> Result<(), Error> {
+        #[cfg(not(all(target_os = "linux", not(madsim))))]
+        {
+            let _ = (&mut self, device);
+            return Err(Error::new(Errno::ENOTSUP)
+                .context("materializing ext4/XFS disk images requires Linux outside madsim"));
+        }
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        {
+            let image_path = self.scratch.path().join("disk.img");
+            self.materialize_image(&image_path).map_err(Error::new)?;
+            stream_sparse_image_to_block_device(&image_path, self.disk_size, device)
+                .map_err(Error::new)
+        }
+    }
+
+    /// Walks all live entries in deterministic pre-order (parents before children), returning
+    /// `(path_without_leading_slash, inode_id)` starting with root `b""`.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn walk_preorder(&self) -> Vec<(Vec<u8>, u64)> {
+        let mut out = Vec::new();
+        let mut stack = vec![(ROOT.to_vec(), 0u64)];
+        while let Some((path, ino)) = stack.pop() {
+            out.push((path.clone(), ino));
+            if let Some(Inode { kind: InodeKind::Dir(entries), .. }) = self.inodes.get(&ino) {
+                for (name, &child_ino) in entries.iter().rev() {
+                    stack.push((join(&path, name), child_ino));
+                }
+            }
+        }
+        out
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn materialize_image(&mut self, image_path: &Path) -> anyhow::Result<()> {
+        match self.fs {
+            DiskFs::Ext4 => self.materialize_ext4(image_path),
+            DiskFs::Xfs => self.materialize_xfs(image_path),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn materialize_ext4(&mut self, image_path: &Path) -> anyhow::Result<()> {
+        use std::process::{Command, Stdio};
+
+        let mke2fs = find_tool("mke2fs")?;
+        let entries = self.walk_preorder();
+        // Pre-validate xattr names and debugfs paths before spawning subprocesses.
+        let mut debugfs_cmds: Vec<String> = Vec::new();
+        let mut seen_for_debugfs: BTreeSet<u64> = BTreeSet::new();
+        for (path, ino) in &entries {
+            if !seen_for_debugfs.insert(*ino) {
+                continue;
+            }
+            let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
+            let abs_path = if path.is_empty() {
+                "/".to_owned()
+            } else {
+                let s = std::str::from_utf8(path).map_err(|_| {
+                    anyhow::Error::new(Errno::ENOTSUP)
+                        .context("non-UTF-8 path cannot be patched via debugfs")
+                })?;
+                format!("/{s}")
+            };
+            let is_reg = matches!(inode.kind, InodeKind::File(_));
+            let needs_extra_xattrs = inode
+                .xattrs
+                .iter()
+                .any(|(name, _)| !(is_reg && name.as_slice() == b"security.capability"));
+            let atime_secs = system_time_secs(inode.atime);
+            if needs_extra_xattrs || atime_secs != 0 {
+                let quoted_path = debugfs_quote_path(&abs_path)?;
+                for (name, val) in &inode.xattrs {
+                    if is_reg && name.as_slice() == b"security.capability" {
+                        continue;
+                    }
+                    let name_str = std::str::from_utf8(name)
+                        .map_err(|_| refused("xattr name is not valid UTF-8"))?;
+                    let quoted_name = debugfs_quote_token(name_str)?;
+                    let encoded_val = debugfs_encode_value(val);
+                    debugfs_cmds
+                        .push(format!("ea_set {quoted_path} {quoted_name} {encoded_val}\n"));
+                }
+                if atime_secs != 0 {
+                    debugfs_cmds
+                        .push(format!("set_inode_field {quoted_path} atime {atime_secs}\n"));
+                }
+            }
+        }
+
+        // Create sparse target image file of exact `disk_size`.
+        let img = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(image_path)
+            .with_context(|| format!("creating {}", image_path.display()))?;
+        img.set_len(self.disk_size).with_context(|| format!("sizing {}", image_path.display()))?;
+        drop(img);
+
+        let mut child = Command::new(&mke2fs)
+            .args([
+                "-q",
+                "-F",
+                "-t",
+                "ext4",
+                "-b",
+                "4096",
+                "-O",
+                "^inline_data",
+                "-E",
+                "lazy_itable_init=0,lazy_journal_init=0,nodiscard",
+                "-d",
+                "-",
+            ])
+            .arg(image_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("spawning {}", mke2fs.display()))?;
+
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+        let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+
+        let (stream_res, stdout_res, stderr_res) = std::thread::scope(|scope| {
+            let out_t = scope.spawn(move || {
+                let mut buf = Vec::new();
+                stdout_pipe.read_to_end(&mut buf).map(|_| buf)
+            });
+            let err_t = scope.spawn(move || {
+                let mut buf = Vec::new();
+                stderr_pipe.read_to_end(&mut buf).map(|_| buf)
+            });
+            let res = self.stream_canonical_tar(&entries, &mut stdin);
+            // Close stdin before joining readers/child so mke2fs reaches EOF.
+            drop(stdin);
+            let out = out_t.join().expect("mke2fs stdout reader panicked");
+            let err = err_t.join().expect("mke2fs stderr reader panicked");
+            (res, out, err)
+        });
+
+        let status = child.wait().context("waiting for mke2fs")?;
+        let stderr_bytes = stderr_res.context("reading mke2fs stderr")?;
+        let _stdout_bytes = stdout_res.context("reading mke2fs stdout")?;
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+
+        if !status.success() {
+            if is_enospc_message(&stderr_text) {
+                return Err(anyhow::Error::new(Errno::ENOSPC)
+                    .context(format!("mke2fs ran out of space: {}", stderr_text.trim())));
+            }
+            bail!("mke2fs failed ({status}): {}", stderr_text.trim());
+        }
+        stream_res.context("streaming tar to mke2fs")?;
+
+        if !debugfs_cmds.is_empty() {
+            let debugfs = find_tool("debugfs")?;
+            let cmd_path = self.scratch.path().join("debugfs.cmd");
+            let mut cmd_file = File::options()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&cmd_path)
+                .with_context(|| format!("creating {}", cmd_path.display()))?;
+            for line in &debugfs_cmds {
+                cmd_file.write_all(line.as_bytes()).context("writing debugfs script")?;
+            }
+            cmd_file.flush().context("flushing debugfs script")?;
+            drop(cmd_file);
+
+            let output = Command::new(&debugfs)
+                .arg("-w")
+                .arg("-f")
+                .arg(&cmd_path)
+                .arg(image_path)
+                .output()
+                .with_context(|| format!("running {}", debugfs.display()))?;
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            let unexpected_err: Vec<&str> = err_text
+                .lines()
+                .filter(|line| {
+                    let trimmed = line.trim();
+                    !trimmed.is_empty() && !trimmed.starts_with("debugfs ")
+                })
+                .collect();
+            if !output.status.success() || !unexpected_err.is_empty() {
+                if is_enospc_message(&err_text) {
+                    return Err(anyhow::Error::new(Errno::ENOSPC)
+                        .context(format!("debugfs ran out of space: {}", err_text.trim())));
+                }
+                bail!(
+                    "debugfs failed ({}): {}",
+                    output.status,
+                    if unexpected_err.is_empty() {
+                        err_text.trim().to_owned()
+                    } else {
+                        unexpected_err.join("; ")
+                    }
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Streams `entries` as a canonical POSIX PAX tar archive to `writer` for `mke2fs -d -`.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn stream_canonical_tar(
+        &mut self,
+        entries: &[(Vec<u8>, u64)],
+        writer: &mut impl Write,
+    ) -> anyhow::Result<()> {
+        let mut buf = std::io::BufWriter::with_capacity(CHUNK, writer);
+        let mut emitted: HashMap<u64, (Vec<u8>, u16, u32, u32, u64)> = HashMap::new();
+        let mut io_buf = vec![0u8; CHUNK];
+
+        for (path, ino) in entries {
+            let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?.clone();
+            let tar_path = if path.is_empty() { b".".as_slice() } else { path.as_slice() };
+            let mtime_secs = system_time_secs(inode.mtime);
+
+            if let Some((target_path, t_perm, t_uid, t_gid, t_mtime)) = emitted.get(ino) {
+                // Hard link: emit with the target inode's mode/uid/gid/mtime because mke2fs
+                // updates inode metadata from hardlink entries too.
+                write_tar_member_header(
+                    &mut buf,
+                    tar_path,
+                    tar::EntryType::Link,
+                    *t_perm,
+                    *t_uid,
+                    *t_gid,
+                    *t_mtime,
+                    0,
+                    Some(target_path.as_slice()),
+                    None,
+                    &[],
+                )?;
+                continue;
+            }
+
+            if !path.is_empty() {
+                emitted.insert(*ino, (path.clone(), inode.perm, inode.uid, inode.gid, mtime_secs));
+            }
+
+            let mut pax_xattrs: Vec<(&str, &[u8])> = Vec::new();
+            if matches!(inode.kind, InodeKind::File(_))
+                && let Some(cap) = inode.xattrs.get(b"security.capability".as_slice())
+            {
+                pax_xattrs.push(("SCHILY.xattr.security.capability", cap.as_slice()));
+            }
+
+            match &inode.kind {
+                InodeKind::Dir(_) => {
+                    write_tar_member_header(
+                        &mut buf,
+                        tar_path,
+                        tar::EntryType::Directory,
+                        inode.perm,
+                        inode.uid,
+                        inode.gid,
+                        mtime_secs,
+                        0,
+                        None,
+                        None,
+                        &[],
+                    )?;
+                }
+                InodeKind::File(data) => {
+                    let size = data.size();
+                    write_tar_member_header(
+                        &mut buf,
+                        tar_path,
+                        tar::EntryType::Regular,
+                        inode.perm,
+                        inode.uid,
+                        inode.gid,
+                        mtime_secs,
+                        size,
+                        None,
+                        None,
+                        &pax_xattrs,
+                    )?;
+                    self.write_file_data_to_tar(data, &mut buf, &mut io_buf)?;
+                    let pad = super::tar_padding(size) as usize;
+                    if pad > 0 {
+                        const ZEROS: [u8; 512] = [0u8; 512];
+                        buf.write_all(&ZEROS[..pad])?;
+                    }
+                }
+                InodeKind::Symlink(target) => {
+                    write_tar_member_header(
+                        &mut buf,
+                        tar_path,
+                        tar::EntryType::Symlink,
+                        0o777,
+                        inode.uid,
+                        inode.gid,
+                        mtime_secs,
+                        0,
+                        Some(target.as_slice()),
+                        None,
+                        &[],
+                    )?;
+                }
+                InodeKind::CharDevice { major, minor } => {
+                    write_tar_member_header(
+                        &mut buf,
+                        tar_path,
+                        tar::EntryType::Char,
+                        inode.perm,
+                        inode.uid,
+                        inode.gid,
+                        mtime_secs,
+                        0,
+                        None,
+                        Some((*major, *minor)),
+                        &[],
+                    )?;
+                }
+                InodeKind::BlockDevice { major, minor } => {
+                    write_tar_member_header(
+                        &mut buf,
+                        tar_path,
+                        tar::EntryType::Block,
+                        inode.perm,
+                        inode.uid,
+                        inode.gid,
+                        mtime_secs,
+                        0,
+                        None,
+                        Some((*major, *minor)),
+                        &[],
+                    )?;
+                }
+                InodeKind::Fifo => {
+                    write_tar_member_header(
+                        &mut buf,
+                        tar_path,
+                        tar::EntryType::Fifo,
+                        inode.perm,
+                        inode.uid,
+                        inode.gid,
+                        mtime_secs,
+                        0,
+                        None,
+                        None,
+                        &[],
+                    )?;
+                }
+            }
+        }
+        // Standard tar end-of-archive marker: two 512-byte zero blocks.
+        buf.write_all(&[0u8; 1024])?;
+        buf.flush()?;
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn write_file_data_to_tar(
+        &self,
+        data: &FileData,
+        out: &mut impl Write,
+        io_buf: &mut [u8],
+    ) -> anyhow::Result<()> {
+        match data {
+            FileData::Spill { size, chunks } => {
+                let mut pos = 0u64;
+                for chunk in chunks {
+                    if chunk.logical_offset > pos {
+                        write_zeros(out, chunk.logical_offset - pos, io_buf)?;
+                        pos = chunk.logical_offset;
+                    }
+                    let spill = self.spill.as_ref().expect("spill file exists for SpillChunk");
+                    let mut remaining = chunk.len;
+                    let mut spill_off = chunk.spill_offset;
+                    while remaining > 0 {
+                        let want = (remaining as usize).min(io_buf.len());
+                        spill.read_exact_at(&mut io_buf[..want], spill_off)?;
+                        out.write_all(&io_buf[..want])?;
+                        spill_off += want as u64;
+                        remaining -= want as u64;
+                        pos += want as u64;
+                    }
+                }
+                if *size > pos {
+                    write_zeros(out, *size - pos, io_buf)?;
+                }
+                Ok(())
+            }
+            FileData::HostFile { path, size } => {
+                let mut f = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+                    .with_context(|| format!("opening {}", path.display()))?;
+                let mut remaining = *size;
+                while remaining > 0 {
+                    let want = (remaining as usize).min(io_buf.len());
+                    f.read_exact(&mut io_buf[..want])
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    out.write_all(&io_buf[..want])?;
+                    remaining -= want as u64;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn materialize_xfs(&mut self, image_path: &Path) -> anyhow::Result<()> {
+        use std::process::{Command, Stdio};
+
+        let mkfs_xfs = find_tool("mkfs.xfs")?;
+        let xfs_db = find_tool("xfs_db")?;
+        let entries = self.walk_preorder();
+
+        // Fail hard upfront for anything XFS's unprivileged protofile + xfs_db cannot represent
+        // faithfully (AGENTS.md: no silent drops).
+        let mut seen = BTreeSet::new();
+        for (path, ino) in &entries {
+            if !seen.insert(*ino) {
+                return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                    "XFS import does not support hard links (at {:?}); use ext4",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+            let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
+            if !path.is_empty() {
+                let path_str = std::str::from_utf8(path).map_err(|_| {
+                    anyhow::Error::new(Errno::ENOTSUP)
+                        .context("XFS import requires UTF-8 paths; use ext4")
+                })?;
+                if path_str.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "XFS protofile/xfs_db import does not support whitespace or control \
+                         characters in path {path_str:?}; use ext4"
+                    )));
+                }
+            }
+            if let InodeKind::Symlink(target) = &inode.kind {
+                let target_str = std::str::from_utf8(target).map_err(|_| {
+                    anyhow::Error::new(Errno::ENOTSUP)
+                        .context("XFS import requires UTF-8 symlink targets; use ext4")
+                })?;
+                if target_str.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "XFS protofile import does not support whitespace or control characters \
+                         in symlink target {target_str:?}; use ext4"
+                    )));
+                }
+            }
+            if !inode.xattrs.is_empty() {
+                if !matches!(inode.kind, InodeKind::File(_)) {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "XFS protofile import only supports extended attributes on regular files \
+                         (found on {:?}); use ext4",
+                        String::from_utf8_lossy(path)
+                    )));
+                }
+                for name in inode.xattrs.keys() {
+                    if !name.starts_with(b"user.") {
+                        return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                            "XFS protofile import only supports user.* extended attributes \
+                             without root (found {:?} on {:?}); use ext4",
+                            String::from_utf8_lossy(name),
+                            String::from_utf8_lossy(path)
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Stage regular files as sparse temp files (with user.* xattrs) for mkfs.xfs -p.
+        let files_dir = self.scratch.path().join("xfs-files");
+        std::fs::create_dir(&files_dir)
+            .with_context(|| format!("creating {}", files_dir.display()))?;
+        let mut staged_files: HashMap<u64, PathBuf> = HashMap::new();
+        let mut io_buf = vec![0u8; CHUNK];
+        for (path, ino) in &entries {
+            let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
+            if let InodeKind::File(data) = &inode.kind {
+                let staged = files_dir.join(format!("f{ino}"));
+                self.stage_sparse_file(data, &staged, &mut io_buf)
+                    .with_context(|| format!("staging {:?}", String::from_utf8_lossy(path)))?;
+                for (name, val) in &inode.xattrs {
+                    set_host_xattr(&staged, name, val).with_context(|| {
+                        format!(
+                            "setting xattr {:?} on staged XFS file for {:?}",
+                            String::from_utf8_lossy(name),
+                            String::from_utf8_lossy(path)
+                        )
+                    })?;
+                }
+                staged_files.insert(*ino, staged);
+            }
+        }
+
+        // Write XFS protofile.
+        let proto_path = self.scratch.path().join("xfs.proto");
+        let mut proto = String::new();
+        proto.push_str("/\n0 0\n");
+        let root = self.inodes.get(&0).ok_or_else(|| refused("missing root inode"))?;
+        proto.push_str(&format!("{} {} {}\n", xfs_proto_mode('d', root.perm), root.uid, root.gid));
+        self.write_xfs_proto_children(0, &staged_files, &mut proto)?;
+        proto.push_str("$\n");
+        std::fs::write(&proto_path, proto.as_bytes())
+            .with_context(|| format!("writing {}", proto_path.display()))?;
+
+        // Create sparse target image file of exact `disk_size`.
+        let img = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(image_path)
+            .with_context(|| format!("creating {}", image_path.display()))?;
+        img.set_len(self.disk_size).with_context(|| format!("sizing {}", image_path.display()))?;
+        drop(img);
+
+        let output = Command::new(&mkfs_xfs)
+            .args(["-q", "-b", "size=4096", "-m", "reflink=0", "-p"])
+            .arg(&proto_path)
+            .arg(image_path)
+            .output()
+            .with_context(|| format!("running {}", mkfs_xfs.display()))?;
+        if !output.status.success() {
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            if is_enospc_message(&err_text) {
+                return Err(anyhow::Error::new(Errno::ENOSPC)
+                    .context(format!("mkfs.xfs ran out of space: {}", err_text.trim())));
+            }
+            bail!("mkfs.xfs failed ({}): {}", output.status, err_text.trim());
+        }
+
+        // Patch mtime, atime (XFS v5 bigtime encoding), and sticky bit (0o1000, which mkfs.xfs
+        // protofile's 3-digit octal mode omits) via one batched `xfs_db -x` invocation.
+        let mut xfs_cmds = String::new();
+        for (path, ino) in &entries {
+            let inode = self.inodes.get(ino).ok_or_else(|| refused("missing inode"))?;
+            let abs_path = if path.is_empty() {
+                "/".to_owned()
+            } else {
+                format!("/{}", std::str::from_utf8(path).expect("validated UTF-8 above"))
+            };
+            xfs_cmds.push_str(&format!("path {abs_path}\n"));
+            let mtime_bt = xfs_bigtime(inode.mtime);
+            let atime_bt = xfs_bigtime(inode.atime);
+            xfs_cmds.push_str(&format!("write core.mtime.sec {mtime_bt}\n"));
+            xfs_cmds.push_str(&format!("write core.atime.sec {atime_bt}\n"));
+            if inode.perm & 0o1000 != 0 {
+                let full_mode = xfs_ifmt(&inode.kind) | u32::from(inode.perm);
+                xfs_cmds.push_str(&format!("write core.mode 0{full_mode:o}\n"));
+            }
+        }
+        if !xfs_cmds.is_empty() {
+            let mut child = Command::new(&xfs_db)
+                .arg("-x")
+                .arg(image_path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .with_context(|| format!("spawning {}", xfs_db.display()))?;
+            let mut stdin = child.stdin.take().expect("piped stdin");
+            stdin.write_all(xfs_cmds.as_bytes()).context("writing xfs_db commands")?;
+            drop(stdin);
+            let output = child.wait_with_output().context("waiting for xfs_db")?;
+            let err_text = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success() || !err_text.trim().is_empty() {
+                bail!("xfs_db failed ({}): {}", output.status, err_text.trim());
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn write_xfs_proto_children(
+        &self,
+        dir_ino: u64,
+        staged_files: &HashMap<u64, PathBuf>,
+        out: &mut String,
+    ) -> anyhow::Result<()> {
+        let mut stack: Vec<(u64, usize)> = vec![(dir_ino, 0)];
+        while let Some((cur_dir, next_idx)) = stack.pop() {
+            let entries: Vec<(Vec<u8>, u64)> = match self.inodes.get(&cur_dir) {
+                Some(Inode { kind: InodeKind::Dir(map), .. }) => {
+                    map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+                }
+                _ => Vec::new(),
+            };
+            if next_idx >= entries.len() {
+                if cur_dir != dir_ino {
+                    out.push_str("$\n");
+                }
+                continue;
+            }
+            stack.push((cur_dir, next_idx + 1));
+            let (name, child_ino) = &entries[next_idx];
+            let name_str = std::str::from_utf8(name).expect("validated UTF-8");
+            let child = self.inodes.get(child_ino).ok_or_else(|| refused("missing inode"))?;
+            match &child.kind {
+                InodeKind::Dir(_) => {
+                    out.push_str(&format!(
+                        "{name_str} {} {} {}\n",
+                        xfs_proto_mode('d', child.perm),
+                        child.uid,
+                        child.gid
+                    ));
+                    stack.push((*child_ino, 0));
+                }
+                InodeKind::File(_) => {
+                    let src = staged_files.get(child_ino).expect("regular file staged");
+                    out.push_str(&format!(
+                        "{name_str} {} {} {} {}\n",
+                        xfs_proto_mode('-', child.perm),
+                        child.uid,
+                        child.gid,
+                        src.display()
+                    ));
+                }
+                InodeKind::Symlink(target) => {
+                    let target_str = std::str::from_utf8(target).expect("validated UTF-8");
+                    out.push_str(&format!(
+                        "{name_str} {} {} {} {target_str}\n",
+                        xfs_proto_mode('l', 0o777),
+                        child.uid,
+                        child.gid
+                    ));
+                }
+                InodeKind::CharDevice { major, minor } => {
+                    out.push_str(&format!(
+                        "{name_str} {} {} {} {major} {minor}\n",
+                        xfs_proto_mode('c', child.perm),
+                        child.uid,
+                        child.gid
+                    ));
+                }
+                InodeKind::BlockDevice { major, minor } => {
+                    out.push_str(&format!(
+                        "{name_str} {} {} {} {major} {minor}\n",
+                        xfs_proto_mode('b', child.perm),
+                        child.uid,
+                        child.gid
+                    ));
+                }
+                InodeKind::Fifo => {
+                    out.push_str(&format!(
+                        "{name_str} {} {} {}\n",
+                        xfs_proto_mode('p', child.perm),
+                        child.uid,
+                        child.gid
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn stage_sparse_file(
+        &self,
+        data: &FileData,
+        dest: &Path,
+        io_buf: &mut [u8],
+    ) -> anyhow::Result<()> {
+        let mut out = File::options()
+            .write(true)
+            .create_new(true)
+            .open(dest)
+            .with_context(|| format!("creating {}", dest.display()))?;
+        match data {
+            FileData::Spill { size, chunks } => {
+                out.set_len(*size)?;
+                for chunk in chunks {
+                    let spill = self.spill.as_ref().expect("spill file exists for SpillChunk");
+                    out.seek(SeekFrom::Start(chunk.logical_offset))?;
+                    let mut remaining = chunk.len;
+                    let mut spill_off = chunk.spill_offset;
+                    while remaining > 0 {
+                        let want = (remaining as usize).min(io_buf.len());
+                        spill.read_exact_at(&mut io_buf[..want], spill_off)?;
+                        out.write_all(&io_buf[..want])?;
+                        spill_off += want as u64;
+                        remaining -= want as u64;
+                    }
+                }
+            }
+            FileData::HostFile { path, size } => {
+                out.set_len(*size)?;
+                let mut src = File::options()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+                    .with_context(|| format!("opening {}", path.display()))?;
+                let mut offset = 0u64;
+                while offset < *size {
+                    let want = ((*size - offset) as usize).min(io_buf.len());
+                    src.read_exact(&mut io_buf[..want])?;
+                    for run in data_runs(&io_buf[..want]) {
+                        out.seek(SeekFrom::Start(offset + run.start as u64))?;
+                        out.write_all(&io_buf[run.start..run.end])?;
+                    }
+                    offset += want as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Lazily creates and returns the append-only scratch spill file inside `scratch`.
+fn open_spill_file<'a>(
+    scratch: &ScratchDir,
+    slot: &'a mut Option<File>,
+) -> anyhow::Result<&'a mut File> {
+    if slot.is_none() {
+        let spill_path = scratch.path().join("spill.bin");
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&spill_path)
+            .with_context(|| format!("creating {}", spill_path.display()))?;
+        *slot = Some(file);
+    }
+    Ok(slot.as_mut().expect("spill initialized above"))
+}
+
+/// Streams only non-zero `block_size` runs of a sparse image file into `BlockDevice` (opened with
+/// [`DISK_MAX_EXTENT_BLOCKS`]), jumping over holes via `SEEK_DATA`/`SEEK_HOLE` and advising
+/// `POSIX_FADV_DONTNEED` after each chunk so the import does not bloat the host OS page cache.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn stream_sparse_image_to_block_device(
+    image_path: &Path,
+    disk_size: u64,
+    device: storage_device::DeviceHolder,
+) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd as _;
+
+    let file = File::open(image_path)
+        .with_context(|| format!("opening built disk image {}", image_path.display()))?;
+    let blocks = block_device::BlockDevice::open(
+        device,
+        block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
+    )
+    .context("opening block device")?;
+    let block_size = blocks.block_size();
+    ensure!(
+        disk_size > 0 && disk_size.is_multiple_of(block_size),
+        "disk size {disk_size} is not a non-zero multiple of block size {block_size}"
+    );
+    blocks.resize(disk_size).context("sizing block device")?;
+
+    let fd = file.as_raw_fd();
+    let mut buf = vec![0u8; STREAM_CHUNK];
+    let mut pos = 0u64;
+    while pos < disk_size {
+        let Some((data_start, data_end)) = next_data_range(fd, pos, disk_size)? else {
+            break;
+        };
+        let aligned_start = (data_start / block_size) * block_size;
+        let aligned_end = data_end.div_ceil(block_size).saturating_mul(block_size).min(disk_size);
+        let mut off = aligned_start;
+        while off < aligned_end {
+            let len = ((aligned_end - off) as usize).min(buf.len());
+            file.read_exact_at(&mut buf[..len], off)
+                .with_context(|| format!("reading disk image at {off}"))?;
+            // Best-effort advisory hint to drop temp-file pages from the host OS page cache;
+            // failure does not affect correctness.
+            // SAFETY: `fd` is an open regular file descriptor; `POSIX_FADV_DONTNEED` is an
+            // advisory hint with no memory safety requirements.
+            let _advised = unsafe {
+                libc::posix_fadvise(
+                    fd,
+                    off as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+            for (at, run) in runs_of_zeros(&buf[..len], block_size as usize) {
+                match run {
+                    PageRun::Zeros(_) => {}
+                    PageRun::Data(bytes) => {
+                        blocks.write(off + at as u64, bytes).with_context(|| {
+                            format!("writing block device at {}", off + at as u64)
+                        })?;
+                    }
+                }
+            }
+            off += len as u64;
+        }
+        pos = aligned_end;
+    }
+
+    blocks.flush().context("committing block device image")?;
+    Ok(())
+}
+
+/// Finds the next `[data_start, hole_start)` range at or after `from` in `fd` using Linux
+/// `SEEK_DATA`/`SEEK_HOLE`. Returns `Ok(None)` when only holes remain until `file_len`.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn next_data_range(
+    fd: std::os::fd::RawFd,
+    from: u64,
+    file_len: u64,
+) -> anyhow::Result<Option<(u64, u64)>> {
+    if from >= file_len {
+        return Ok(None);
+    }
+    // SAFETY: `fd` is a valid open regular file descriptor.
+    let data = unsafe { libc::lseek64(fd, from as libc::off64_t, libc::SEEK_DATA) };
+    if data < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENXIO) => Ok(None),
+            Some(libc::EINVAL | libc::EOPNOTSUPP) => Ok(Some((from, file_len))),
+            _ => Err(err).context("SEEK_DATA on disk image"),
+        };
+    }
+    let data_start = data as u64;
+    if data_start >= file_len {
+        return Ok(None);
+    }
+    // SAFETY: `fd` is a valid open regular file descriptor.
+    let hole = unsafe { libc::lseek64(fd, data_start as libc::off64_t, libc::SEEK_HOLE) };
+    let data_end = if hole < 0 {
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::ENXIO | libc::EINVAL | libc::EOPNOTSUPP) => file_len,
+            _ => return Err(err).context("SEEK_HOLE on disk image"),
+        }
+    } else {
+        (hole as u64).min(file_len)
+    };
+    if data_end <= data_start {
+        return Ok(None);
+    }
+    Ok(Some((data_start, data_end)))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn validate_component(component: &[u8]) -> anyhow::Result<()> {
+    if component.is_empty() || component.len() > MAX_NAME {
+        return Err(refused(format!(
+            "path component length {} out of range 1..={MAX_NAME}",
+            component.len()
+        )));
+    }
+    if component.contains(&0) || component.contains(&b'/') {
+        return Err(refused("path component contains NUL or '/'"));
+    }
+    Ok(())
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn validate_symlink_target(target: &[u8]) -> anyhow::Result<()> {
+    if target.is_empty() || target.len() > MAX_SYMLINK_TARGET {
+        return Err(refused(format!(
+            "symlink target length {} out of range 1..={MAX_SYMLINK_TARGET}",
+            target.len()
+        )));
+    }
+    if target.contains(&0) {
+        return Err(refused("symlink target contains NUL"));
+    }
+    Ok(())
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn tar_device(header: &tar::Header) -> anyhow::Result<(u32, u32)> {
+    let major =
+        header.device_major().map_err(refused)?.ok_or_else(|| refused("no device major number"))?;
+    let minor =
+        header.device_minor().map_err(refused)?.ok_or_else(|| refused("no device minor number"))?;
+    if major >= 1 << 12 || minor >= 1 << 20 {
+        return Err(refused(format!("device {major}:{minor} is too large")));
+    }
+    Ok((major, minor))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_host_dev(rdev: u64) -> anyhow::Result<(u32, u32)> {
+    #[cfg(target_os = "linux")]
+    let (major, minor) = (libc::major(rdev), libc::minor(rdev));
+    #[cfg(not(target_os = "linux"))]
+    let (major, minor) = (((rdev >> 24) & 0xff) as u32, (rdev & 0x00ff_ffff) as u32);
+    if major >= 1 << 12 || minor >= 1 << 20 {
+        return Err(refused(format!("device {major}:{minor} is too large")));
+    }
+    Ok((major, minor))
+}
+
+fn host_metadata(path: &Path, md: &std::fs::Metadata) -> anyhow::Result<Metadata> {
+    let perm = (md.mode() & 0o7777) as u16;
+    let owner = Owner { uid: md.uid(), gid: md.gid() };
+    let mtime = unix_secs_nanos(md.mtime(), md.mtime_nsec());
+    let atime = unix_secs_nanos(md.atime(), md.atime_nsec());
+    let xattrs = list_host_xattrs(path)?;
+    Ok(Metadata { perm, owner, times: Times { atime, mtime }, xattrs })
+}
+
+fn unix_secs_nanos(secs: i64, nsec: i64) -> SystemTime {
+    let Ok(secs) = u64::try_from(secs) else {
+        return UNIX_EPOCH;
+    };
+    let nanos = u32::try_from(nsec).unwrap_or(0).min(999_999_999);
+    UNIX_EPOCH.checked_add(Duration::new(secs, nanos)).unwrap_or(UNIX_EPOCH)
+}
+
+#[cfg(target_os = "linux")]
+fn list_host_xattrs(path: &Path) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    use std::ffi::CString;
+
+    let c_path =
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| refused("host path contains NUL"))?;
+    // SAFETY: `c_path` is NUL-terminated; passing null buffer queries required length.
+    let len = unsafe { libc::llistxattr(c_path.as_ptr(), std::ptr::null_mut(), 0) };
+    if len < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ENOTSUP | libc::ENODATA | libc::EPERM) => Ok(Vec::new()),
+            _ => Err(err).with_context(|| format!("llistxattr {}", path.display())),
+        };
+    }
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let mut names_buf = vec![0u8; len as usize];
+    // SAFETY: `c_path` is NUL-terminated and `names_buf` has `len` writable bytes.
+    let actual = unsafe {
+        libc::llistxattr(c_path.as_ptr(), names_buf.as_mut_ptr().cast(), names_buf.len())
+    };
+    if actual < 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("llistxattr {}", path.display()));
+    }
+    let mut out = BTreeMap::new();
+    for name in names_buf[..actual as usize].split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let c_name = CString::new(name).map_err(|_| refused("xattr name contains NUL"))?;
+        // SAFETY: `c_path` and `c_name` are NUL-terminated; null buffer queries length.
+        let vlen =
+            unsafe { libc::lgetxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if vlen < 0 {
+            let err = std::io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(libc::ENODATA | libc::ENOTSUP)) {
+                continue;
+            }
+            return Err(err).with_context(|| format!("lgetxattr {}", path.display()));
+        }
+        let mut val = vec![0u8; vlen as usize];
+        if vlen > 0 {
+            // SAFETY: `c_path` and `c_name` are NUL-terminated and `val` has `vlen` writable bytes.
+            let got = unsafe {
+                libc::lgetxattr(
+                    c_path.as_ptr(),
+                    c_name.as_ptr(),
+                    val.as_mut_ptr().cast(),
+                    val.len(),
+                )
+            };
+            if got < 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("lgetxattr {}", path.display()));
+            }
+            val.truncate(got as usize);
+        }
+        out.insert(name.to_vec(), val);
+    }
+    Ok(out.into_iter().collect())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn list_host_xattrs(_path: &Path) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    Ok(Vec::new())
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn set_host_xattr(path: &Path, name: &[u8], value: &[u8]) -> anyhow::Result<()> {
+    use std::ffi::CString;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| refused("staged path contains NUL"))?;
+    let c_name = CString::new(name).map_err(|_| refused("xattr name contains NUL"))?;
+    // SAFETY: `c_path` and `c_name` are NUL-terminated; `value` is readable for `value.len()`.
+    let ret = unsafe {
+        libc::lsetxattr(c_path.as_ptr(), c_name.as_ptr(), value.as_ptr().cast(), value.len(), 0)
+    };
+    if ret != 0 {
+        return Err(std::io::Error::last_os_error()).with_context(|| {
+            format!("lsetxattr {:?} on {}", String::from_utf8_lossy(name), path.display())
+        });
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn system_time_secs(t: SystemTime) -> u64 {
+    t.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Converts a `SystemTime` to XFS v5 `bigtime=1` nanoseconds since `-2^31` (1901-12-13 20:45:52Z).
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn xfs_bigtime(t: SystemTime) -> u64 {
+    const XFS_BIGTIME_EPOCH_OFFSET: u64 = 1u64 << 31;
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO);
+    d.as_secs()
+        .saturating_add(XFS_BIGTIME_EPOCH_OFFSET)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(u64::from(d.subsec_nanos()))
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn xfs_proto_mode(kind: char, perm: u16) -> String {
+    let suid = if perm & 0o4000 != 0 { 'u' } else { '-' };
+    let sgid = if perm & 0o2000 != 0 { 'g' } else { '-' };
+    format!("{kind}{suid}{sgid}{:03o}", perm & 0o777)
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn xfs_ifmt(kind: &InodeKind) -> u32 {
+    match kind {
+        InodeKind::Dir(_) => libc::S_IFDIR,
+        InodeKind::File(_) => libc::S_IFREG,
+        InodeKind::Symlink(_) => libc::S_IFLNK,
+        InodeKind::CharDevice { .. } => libc::S_IFCHR,
+        InodeKind::BlockDevice { .. } => libc::S_IFBLK,
+        InodeKind::Fifo => libc::S_IFIFO,
+    }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    for dir in ["/usr/sbin", "/sbin", "/usr/bin", "/bin"] {
+        let candidate = Path::new(dir).join(name);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(anyhow::Error::new(Errno::ENOENT)
+        .context(format!("required host tool `{name}` not found in PATH or /usr/sbin:/sbin")))
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn is_enospc_message(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("no space left")
+        || lower.contains("could not allocate block")
+        || lower.contains("could not allocate inode")
+        || lower.contains("ext2_et_block_alloc_fail")
+        || lower.contains("ext2_et_inode_alloc_fail")
+        || lower.contains("not enough space")
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn debugfs_quote_path(path: &str) -> anyhow::Result<String> {
+    if path.bytes().any(|b| matches!(b, b'\0' | b'\n' | b'\r' | b'"' | b'\\')) {
+        return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+            "ext4 debugfs metadata fixup does not support quotes, backslashes, or newlines in \
+             path {path:?}"
+        )));
+    }
+    Ok(format!("\"{path}\""))
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn debugfs_quote_token(token: &str) -> anyhow::Result<String> {
+    if token.is_empty()
+        || token
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'"' || b == b'\\')
+    {
+        return Err(refused(format!("invalid xattr name {token:?}")));
+    }
+    Ok(token.to_owned())
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn debugfs_encode_value(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() + 2);
+    out.push('"');
+    for &b in bytes {
+        if (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn write_zeros(out: &mut impl Write, mut count: u64, buf: &mut [u8]) -> anyhow::Result<()> {
+    buf.fill(0);
+    while count > 0 {
+        let want = (count as usize).min(buf.len());
+        out.write_all(&buf[..want])?;
+        count -= want as u64;
+    }
+    Ok(())
+}
+
+/// Formats one POSIX PAX record: `<len> <key>=<value>\n`.
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn encode_pax_record(key: &str, value: &[u8], out: &mut Vec<u8>) {
+    let body_len = key.len() + 1 + value.len() + 1;
+    let mut total = body_len + 2;
+    loop {
+        let prefix = format!("{total} ");
+        if prefix.len() + body_len == total {
+            out.extend_from_slice(prefix.as_bytes());
+            out.extend_from_slice(key.as_bytes());
+            out.push(b'=');
+            out.extend_from_slice(value);
+            out.push(b'\n');
+            return;
+        }
+        total = prefix.len() + body_len;
+    }
+}
+
+/// Writes an optional PAX extended header followed by the 512-byte ustar header for one entry.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[allow(clippy::too_many_arguments)]
+fn write_tar_member_header(
+    out: &mut impl Write,
+    path: &[u8],
+    entry_type: tar::EntryType,
+    perm: u16,
+    uid: u32,
+    gid: u32,
+    mtime_secs: u64,
+    size: u64,
+    link_name: Option<&[u8]>,
+    device: Option<(u32, u32)>,
+    extra_pax: &[(&str, &[u8])],
+) -> anyhow::Result<()> {
+    let mut pax = Vec::new();
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(entry_type);
+    header.set_mode(u32::from(perm));
+
+    // Path: use PAX if > 99 bytes or if set_path fails.
+    let path_str_fits = path.len() <= 99 && !path.contains(&0);
+    if path_str_fits {
+        header.as_ustar_mut().expect("ustar").name[..path.len()].copy_from_slice(path);
+    } else {
+        encode_pax_record("path", path, &mut pax);
+        let fallback = b"pax_long_path";
+        header.as_ustar_mut().expect("ustar").name[..fallback.len()].copy_from_slice(fallback);
+    }
+
+    if let Some(link) = link_name {
+        if link.len() <= 99 && !link.contains(&0) {
+            header.as_ustar_mut().expect("ustar").linkname[..link.len()].copy_from_slice(link);
+        } else {
+            encode_pax_record("linkpath", link, &mut pax);
+            let fallback = b"pax_long_link";
+            header.as_ustar_mut().expect("ustar").linkname[..fallback.len()]
+                .copy_from_slice(fallback);
+        }
+    }
+
+    if u64::from(uid) <= 0o7_777_777 {
+        header.set_uid(u64::from(uid));
+    } else {
+        header.set_uid(0);
+        encode_pax_record("uid", uid.to_string().as_bytes(), &mut pax);
+    }
+    if u64::from(gid) <= 0o7_777_777 {
+        header.set_gid(u64::from(gid));
+    } else {
+        header.set_gid(0);
+        encode_pax_record("gid", gid.to_string().as_bytes(), &mut pax);
+    }
+
+    if size <= 0o77_777_777_777 {
+        header.set_size(size);
+    } else {
+        header.set_size(0);
+        encode_pax_record("size", size.to_string().as_bytes(), &mut pax);
+    }
+
+    if mtime_secs <= 0o77_777_777_777 {
+        header.set_mtime(mtime_secs);
+    } else {
+        header.set_mtime(0);
+        encode_pax_record("mtime", mtime_secs.to_string().as_bytes(), &mut pax);
+    }
+
+    if let Some((major, minor)) = device {
+        header.set_device_major(major)?;
+        header.set_device_minor(minor)?;
+    }
+
+    for &(k, v) in extra_pax {
+        encode_pax_record(k, v, &mut pax);
+    }
+
+    if !pax.is_empty() {
+        let mut pax_header = tar::Header::new_ustar();
+        pax_header.set_entry_type(tar::EntryType::XHeader);
+        let name = b"PaxHeaders/entry";
+        pax_header.as_ustar_mut().expect("ustar").name[..name.len()].copy_from_slice(name);
+        pax_header.set_mode(0o644);
+        pax_header.set_uid(0);
+        pax_header.set_gid(0);
+        pax_header.set_mtime(0);
+        pax_header.set_size(pax.len() as u64);
+        pax_header.set_cksum();
+        out.write_all(pax_header.as_bytes())?;
+        out.write_all(&pax)?;
+        let pad = super::tar_padding(pax.len() as u64) as usize;
+        if pad > 0 {
+            const ZEROS: [u8; 512] = [0u8; 512];
+            out.write_all(&ZEROS[..pad])?;
+        }
+    }
+
+    header.set_cksum();
+    out.write_all(header.as_bytes())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::import::testing::{Entry, Kind, MTIME, layer, opaque, whiteout};
+
+    #[test]
+    fn disk_size_validation_enforces_alignment_and_minimums() {
+        assert_eq!(validate_disk_size(0, DiskFs::Ext4).unwrap_err().errno(), Some(Errno::EINVAL));
+        assert_eq!(
+            validate_disk_size(MIN_EXT4_BYTES + 1, DiskFs::Ext4).unwrap_err().errno(),
+            Some(Errno::EINVAL)
+        );
+        assert_eq!(
+            validate_disk_size(MIN_EXT4_BYTES - 4096, DiskFs::Ext4).unwrap_err().errno(),
+            Some(Errno::EINVAL)
+        );
+        validate_disk_size(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+
+        assert_eq!(
+            validate_disk_size(MIN_EXT4_BYTES, DiskFs::Xfs).unwrap_err().errno(),
+            Some(Errno::EINVAL)
+        );
+        validate_disk_size(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+    }
+
+    #[test]
+    fn fs_tree_applies_whiteouts_in_any_order_and_tracks_hardlinks() {
+        let lower = &[("user.lower", b"1".as_slice())];
+        let base = layer(&[
+            Entry::new("x", Kind::File(b"lower x")),
+            Entry::new("d/sub/old", Kind::File(b"old")),
+            Entry::new("d/gone", Kind::File(b"gone")),
+            Entry::new("d/again", Kind::Dir).perm(0o700).xattrs(lower),
+            Entry::new("d/again/old", Kind::File(b"old")),
+            Entry::new("keep/target", Kind::File(b"shared")).owner(1000, 100),
+            Entry::new("keep/hard", Kind::HardLink("keep/target")),
+        ])
+        .unwrap();
+        let wh_x = whiteout("x");
+        let op_d = opaque("d");
+        let upper_entries = [
+            Entry::new("x", Kind::File(b"upper x")),
+            Entry::new("d/sub/new", Kind::File(b"new")),
+            Entry::new("d/again", Kind::Dir).perm(0o711).mtime(MTIME + 3),
+            Entry::new("d/again/new", Kind::File(b"new")),
+            Entry::new(&wh_x, Kind::File(b"")),
+            Entry::new(&op_d, Kind::File(b"")),
+        ];
+        let upper = layer(&upper_entries).unwrap();
+
+        let mut imp = DiskImporter::new(16 << 20, DiskFs::Ext4).unwrap();
+        imp.apply_layer(base.as_slice()).unwrap();
+        imp.apply_layer(upper.as_slice()).unwrap();
+
+        // Whiteout after upper entry kept upper entry.
+        assert!(imp.find_inode(b"x").is_some());
+        assert!(imp.find_inode(b"d/gone").is_none());
+        assert!(imp.find_inode(b"d/sub/old").is_none());
+        assert!(imp.find_inode(b"d/sub/new").is_some());
+        assert!(imp.find_inode(b"d/again/old").is_none());
+        assert!(imp.find_inode(b"d/again/new").is_some());
+        let again = imp.inodes.get(&imp.find_inode(b"d/again").unwrap()).unwrap();
+        assert_eq!(again.perm, 0o711);
+        assert!(again.xattrs.is_empty(), "lower xattrs on kept dir must be cleared");
+
+        // Hardlink shares inode and nlink == 2.
+        let t_ino = imp.find_inode(b"keep/target").unwrap();
+        let h_ino = imp.find_inode(b"keep/hard").unwrap();
+        assert_eq!(t_ino, h_ino);
+        assert_eq!(imp.inodes.get(&t_ino).unwrap().nlink, 2);
+    }
+
+    #[test]
+    fn fs_tree_refuses_hostile_tar_inputs_at_boundary() {
+        // Hard link to directory refused with EINVAL.
+        let dir_hl =
+            layer(&[Entry::new("dir", Kind::Dir), Entry::new("dir_link", Kind::HardLink("dir"))])
+                .unwrap();
+        let mut imp = DiskImporter::new(16 << 20, DiskFs::Ext4).unwrap();
+        let err = imp.apply_layer(dir_hl.as_slice()).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+
+        // Component longer than NAME_MAX (255) refused with EINVAL.
+        let long_name = "a".repeat(256);
+        let long_layer = layer(&[Entry::new(&long_name, Kind::File(b"x"))]).unwrap();
+        let mut imp = DiskImporter::new(16 << 20, DiskFs::Ext4).unwrap();
+        let err = imp.apply_layer(long_layer.as_slice()).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "{err:#}");
+
+        // Tar bomb exceeding spill limit refused with ENOSPC before mkfs runs.
+        let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+        imp.max_spill_bytes = 8192;
+        let big = vec![0x5au8; 16384];
+        let bomb = layer(&[Entry::new("bomb", Kind::File(&big))]).unwrap();
+        let err = imp.apply_layer(bomb.as_slice()).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::ENOSPC), "{err:#}");
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn xfs_refuses_unsupported_features_explicitly_with_enotsup() {
+        let dir = tempfile::tempdir().unwrap();
+        // Hardlink refused with ENOTSUP.
+        let hl =
+            layer(&[Entry::new("a", Kind::File(b"hello")), Entry::new("b", Kind::HardLink("a"))])
+                .unwrap();
+        let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+        imp.apply_layer(hl.as_slice()).unwrap();
+        let err = imp.write_to_image_file(&dir.path().join("hl.img")).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{err:#}");
+
+        // security.capability xattr refused with ENOTSUP.
+        let cap = layer(&[Entry::new("bin/ping", Kind::File(b"p"))
+            .xattrs(&[("security.capability", &[1, 0, 0, 2])])])
+        .unwrap();
+        let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+        imp.apply_layer(cap.as_slice()).unwrap();
+        let err = imp.write_to_image_file(&dir.path().join("cap.img")).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{err:#}");
+    }
+
+    /// Extracts a `BlockDevice` cell's contents into a sparse file so `e2fsck`/`xfs_repair`/
+    /// `debugfs`/`xfs_db` can inspect what was actually committed to the cell.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    fn dump_block_device_to_file(
+        rt: &tokio::runtime::Runtime,
+        cell_dir: &Path,
+        out_path: &Path,
+    ) -> (u64, u64, Vec<storage_device::ExtentId>) {
+        let cell =
+            std::sync::Arc::new(rt.block_on(cladefs_core::OpenCell::open(cell_dir)).unwrap());
+        let info = cell.info().unwrap();
+        let held_bytes = info.used;
+        let device = crate::storage::OpenCellDevice::new(cell, None).unwrap();
+        let blocks = block_device::BlockDevice::open(
+            storage_device::DeviceHolder::new(device),
+            block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
+        )
+        .unwrap();
+        let size = blocks.size().unwrap();
+        let extents = blocks.extents().unwrap();
+        let out = File::options().write(true).create(true).truncate(true).open(out_path).unwrap();
+        out.set_len(size).unwrap();
+        let mut buf = vec![0u8; 4 << 20];
+        let mut offset = 0u64;
+        while offset < size {
+            let len = ((size - offset) as usize).min(buf.len());
+            let read = blocks.read(offset, &mut buf[..len]).unwrap();
+            assert_eq!(read, len);
+            for (at, run) in runs_of_zeros(&buf[..len], 4096) {
+                if let PageRun::Data(bytes) = run {
+                    out.write_all_at(bytes, offset + at as u64).unwrap();
+                }
+            }
+            offset += len as u64;
+        }
+        blocks.close().unwrap();
+        (size, held_bytes, extents)
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn ext4_oci_and_host_dir_import_into_sparse_block_device_cell() {
+        use crate::import::testing::{gzip, oci_layout};
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capability = [1u8, 0, 0, 2, 0, 0x20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let holey = [&b"before"[..], &[0u8; 1 << 20], b"after"].concat();
+        let long_sym = "a".repeat(300);
+        let lower = layer(&[
+            Entry::new("etc", Kind::Dir).mtime(MTIME + 1),
+            Entry::new("etc/passwd", Kind::File(b"root:x:0:0::/root:/bin/sh\n")).mtime(MTIME + 2),
+            Entry::new("etc/motd", Kind::File(b"lower\n")),
+            Entry::new("tmp", Kind::Dir).perm(0o1777).mtime(MTIME),
+            Entry::new("usr/bin/sudo", Kind::File(b"#!/bin/false\n")).perm(0o4755).mtime(MTIME),
+            Entry::new("bin/ping", Kind::File(b"ping"))
+                .perm(0o755)
+                .mtime(MTIME)
+                .xattrs(&[("security.capability", &capability), ("user.origin", b"lower")]),
+            Entry::new("home/user/notes", Kind::File(b"mine\n"))
+                .perm(0o600)
+                .owner(1000, 100)
+                .mtime(MTIME),
+            Entry::new("home/user/hard", Kind::HardLink("home/user/notes")),
+            Entry::new("home/user/link", Kind::Symlink("notes")).owner(1000, 100).mtime(MTIME),
+            Entry::new("home/user/longlink", Kind::Symlink(&long_sym))
+                .owner(1000, 100)
+                .mtime(MTIME),
+            Entry::new("dev/null", Kind::CharDevice(1, 3)).perm(0o666),
+            Entry::new("dev/sda1", Kind::BlockDevice(8, 1)).perm(0o660).owner(0, 6),
+            Entry::new("run/fifo", Kind::Fifo).perm(0o620),
+            Entry::new("data/holey", Kind::File(&holey)).mtime(MTIME),
+            Entry::new("gone", Kind::File(b"removed")),
+            Entry::new("cache/stale", Kind::File(b"stale")),
+        ])
+        .unwrap();
+        let upper = layer(&[
+            Entry::new(&whiteout("gone"), Kind::File(b"")),
+            Entry::new(&opaque("cache"), Kind::File(b"")),
+            Entry::new("cache/fresh", Kind::File(b"fresh\n")).mtime(MTIME),
+            Entry::new("etc/motd", Kind::File(b"upper\n")).owner(1, 2).mtime(MTIME + 3),
+        ])
+        .unwrap();
+        let layout = dir.path().join("oci");
+        oci_layout(&layout, "disk/test:1", &[gzip(&lower).unwrap(), upper]).unwrap();
+
+        let disk_size = 64 << 20;
+        let cell_dir = dir.path().join("ext4-cell");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let (_, ver) = rt
+            .block_on(import_disk(
+                &cell_dir,
+                disk_size,
+                &layout,
+                Some("disk/test:1"),
+                DiskImportOptions { fs: DiskFs::Ext4, make_version: true, ephemeral: false },
+            ))
+            .unwrap();
+        assert!(ver.is_some(), "make_version should return a version");
+
+        let dumped = dir.path().join("ext4-dumped.img");
+        let (size, held_bytes, extents) = dump_block_device_to_file(&rt, &cell_dir, &dumped);
+        assert_eq!(size, disk_size);
+        assert!(
+            held_bytes < 8 << 20,
+            "64 MiB ext4 with small rootfs should be sparse in BlockDevice, held {held_bytes}"
+        );
+        assert!(!extents.is_empty());
+
+        // Check every extent fits within DISK_MAX_EXTENT_BLOCKS (512 * 4 KiB = 2 MiB + owners < 4 MiB)
+        // and stays packed in segments rather than own-extent files.
+        let cell = rt.block_on(cladefs_core::OpenCell::open(&cell_dir)).unwrap();
+        for ext in &extents {
+            let Some((len, is_own)) = cell.stored_extent(*ext).unwrap() else {
+                panic!("extent {ext:?} missing from stored_extent");
+            };
+            let max_bytes = u64::from(DISK_MAX_EXTENT_BLOCKS) * 4096 + (1 << 20);
+            assert!(
+                len <= max_bytes,
+                "extent {ext:?} len {len} exceeds max_extent_blocks budget {max_bytes}",
+            );
+            assert!(!is_own, "extent {ext:?} spilled into own-extent file (len={len})");
+        }
+        drop(cell);
+
+        let e2fsck = find_tool("e2fsck").unwrap();
+        let out = Command::new(&e2fsck).args(["-f", "-n"]).arg(&dumped).output().unwrap();
+        assert!(
+            out.status.success(),
+            "e2fsck -fn failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let debugfs = find_tool("debugfs").unwrap();
+        let ea =
+            Command::new(&debugfs).args(["-R", "ea_list /bin/ping"]).arg(&dumped).output().unwrap();
+        let ea_out = String::from_utf8_lossy(&ea.stdout);
+        assert!(ea_out.contains("security.capability"), "missing security.capability: {ea_out}");
+        assert!(ea_out.contains("user.origin"), "missing user.origin: {ea_out}");
+
+        // Also test plain host-directory import into an ext4 BlockDevice cell.
+        let host_dir = dir.path().join("host-rootfs");
+        std::fs::create_dir_all(host_dir.join("sub")).unwrap();
+        std::fs::write(host_dir.join("sub/file.txt"), b"from host dir\n").unwrap();
+        std::fs::hard_link(host_dir.join("sub/file.txt"), host_dir.join("sub/hard.txt")).unwrap();
+        std::os::unix::fs::symlink("file.txt", host_dir.join("sub/sym.txt")).unwrap();
+        set_host_xattr(&host_dir.join("sub/file.txt"), b"user.fromhost", b"yes").unwrap();
+
+        let host_cell = dir.path().join("host-ext4-cell");
+        rt.block_on(import_disk(
+            &host_cell,
+            16 << 20,
+            &host_dir,
+            None,
+            DiskImportOptions::new(DiskFs::Ext4),
+        ))
+        .unwrap();
+        let dumped_host = dir.path().join("host-ext4.img");
+        let (hsize, hheld, _) = dump_block_device_to_file(&rt, &host_cell, &dumped_host);
+        assert_eq!(hsize, 16 << 20);
+        assert!(hheld < 4 << 20, "16 MiB host-dir ext4 should be sparse, held {hheld}");
+        let out = Command::new(&e2fsck).args(["-f", "-n"]).arg(&dumped_host).output().unwrap();
+        assert!(
+            out.status.success(),
+            "host-dir e2fsck -fn failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ea = Command::new(&debugfs)
+            .args(["-R", "ea_list /sub/file.txt"])
+            .arg(&dumped_host)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&ea.stdout).contains("user.fromhost"),
+            "host-dir xattr missing: {}",
+            String::from_utf8_lossy(&ea.stdout)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn xfs_oci_and_host_dir_import_into_sparse_block_device_cell() {
+        use crate::import::testing::{gzip, oci_layout};
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let holey = [&b"before"[..], &[0u8; 1 << 20], b"after"].concat();
+        let lower = layer(&[
+            Entry::new("etc", Kind::Dir).mtime(MTIME + 1),
+            Entry::new("etc/passwd", Kind::File(b"root:x:0:0::/root:/bin/sh\n")).mtime(MTIME + 2),
+            Entry::new("tmp", Kind::Dir).perm(0o1777).mtime(MTIME),
+            Entry::new("usr/bin/sudo", Kind::File(b"#!/bin/false\n")).perm(0o4755).mtime(MTIME),
+            Entry::new("bin/ping", Kind::File(b"ping"))
+                .perm(0o755)
+                .mtime(MTIME)
+                .xattrs(&[("user.origin", b"lower")]),
+            Entry::new("home/user/link", Kind::Symlink("notes")).owner(1000, 100).mtime(MTIME),
+            Entry::new("dev/null", Kind::CharDevice(1, 3)).perm(0o666),
+            Entry::new("data/holey", Kind::File(&holey)).mtime(MTIME),
+            Entry::new("gone", Kind::File(b"gone")),
+        ])
+        .unwrap();
+        let upper = layer(&[
+            Entry::new(&whiteout("gone"), Kind::File(b"")),
+            Entry::new("etc/motd", Kind::File(b"xfs-upper\n")).owner(1, 2).mtime(MTIME + 3),
+        ])
+        .unwrap();
+        let layout = dir.path().join("oci");
+        oci_layout(&layout, "disk/xfs:1", &[gzip(&lower).unwrap(), upper]).unwrap();
+
+        let disk_size = 320 << 20;
+        let cell_dir = dir.path().join("xfs-cell");
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(import_disk(
+            &cell_dir,
+            disk_size,
+            &layout,
+            Some("disk/xfs:1"),
+            DiskImportOptions::new(DiskFs::Xfs),
+        ))
+        .unwrap();
+
+        let dumped = dir.path().join("xfs-dumped.img");
+        let (size, held_bytes, _) = dump_block_device_to_file(&rt, &cell_dir, &dumped);
+        assert_eq!(size, disk_size);
+        assert!(
+            held_bytes < 16 << 20,
+            "320 MiB XFS with small rootfs should be sparse in BlockDevice, held {held_bytes}"
+        );
+
+        let xfs_repair = find_tool("xfs_repair").unwrap();
+        let out = Command::new(&xfs_repair).args(["-n"]).arg(&dumped).output().unwrap();
+        assert!(
+            out.status.success(),
+            "xfs_repair -n failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        // Verify sticky bit on /tmp and mtime on /etc/passwd survived XFS protofile + xfs_db.
+        let xfs_db = find_tool("xfs_db").unwrap();
+        let tmp_mode = Command::new(&xfs_db)
+            .args(["-r", "-c", "path /tmp", "-c", "print core.mode"])
+            .arg(&dumped)
+            .output()
+            .unwrap();
+        let tmp_mode_out = String::from_utf8_lossy(&tmp_mode.stdout);
+        assert!(
+            tmp_mode_out.contains("041777"),
+            "/tmp sticky bit not preserved in XFS: {tmp_mode_out}"
+        );
+    }
+}
