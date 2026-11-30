@@ -2030,4 +2030,114 @@ mod tests {
             "denied connection on guest port 40002 must get RST, not SYN-ACK: {out:?}"
         );
     }
+
+    /// Reproducer (board 15263): `Stack::host_event` pushes replayed SYNs to `phy.rx` via
+    /// `push_front` (LIFO) while binding each listening smoltcp socket to `(dst.ip(), dst.port())`
+    /// regardless of guest source port. When two valid concurrent guest connections to the same
+    /// destination settle in the same `host_event` batch before `poll()`:
+    ///
+    /// 1. If `id1` succeeds and `id2` fails (`connect_result().is_err()`), `syn2` is popped first
+    ///    and steals `id1`'s listening socket: the failed guest port gets `SYN-ACK` backed by
+    ///    `id1`'s host stream, while the succeeded guest port gets `RST`.
+    /// 2. If both `id1` and `id2` succeed, `syn2` binds to `id1`'s host stream and `syn1` binds to
+    ///    `id2`'s host stream, silently cross-wiring guest traffic between the two TCP connections
+    ///    and corrupting `tuples` / connection-log attribution.
+    #[test]
+    #[ignore = "board 15263: Stack::host_event LIFO replay swaps host streams and lets failed connects hijack succeeded sockets"]
+    fn concurrent_host_events_do_not_swap_or_hijack_tcp_streams() {
+        let one = Ipv4Addr::new(1, 1, 1, 1);
+        let dst = SocketAddrV4::new(one, 443);
+        let ready = Ready { readable: true, writable: true, closed: false };
+
+        // Part 1: id1 succeeds, id2 fails in the same host_event batch before poll().
+        {
+            let mut g = Guest::new();
+            let mut s = Stack::new(
+                policy(EgressPolicy::allow_all()),
+                FakeHost::default(),
+                1,
+                Options::default(),
+                g.now,
+            );
+            s.guest_frame(arp_request());
+            s.poll(g.tick());
+            s.take_frame();
+
+            s.guest_frame(syn(40001, one, 443));
+            s.poll(g.tick());
+            let id1 = s.connection_ids()[0];
+
+            s.host_mut().refuse = true;
+            s.guest_frame(syn(40002, one, 443));
+            s.poll(g.tick());
+            let id2 = *s.connection_ids().iter().find(|&&id| id != id1).unwrap();
+
+            s.host_event(id1, ready);
+            s.host_event(id2, Ready { readable: false, writable: false, closed: true });
+            s.poll(g.tick());
+
+            let out = tcp_out(&mut s);
+            let for_succeeded: Vec<TcpControl> =
+                out.iter().filter(|(r, _)| r.dst_port == 40001).map(|(r, _)| r.control).collect();
+            let for_failed: Vec<TcpControl> =
+                out.iter().filter(|(r, _)| r.dst_port == 40002).map(|(r, _)| r.control).collect();
+            assert_eq!(
+                for_succeeded,
+                vec![TcpControl::Syn],
+                "succeeded connection (guest port 40001) must receive SYN-ACK, got {for_succeeded:?} \
+                 (failed port 40002 got {for_failed:?})"
+            );
+            assert_eq!(
+                for_failed,
+                vec![TcpControl::Rst],
+                "failed connection (guest port 40002) must receive RST, got {for_failed:?}"
+            );
+        }
+
+        // Part 2: both id1 and id2 succeed in the same host_event batch before poll().
+        {
+            let mut g = Guest::new();
+            let mut s = Stack::new(
+                policy(EgressPolicy::allow_all()),
+                FakeHost::default(),
+                1,
+                Options::default(),
+                g.now,
+            );
+            s.guest_frame(arp_request());
+            s.poll(g.tick());
+            s.take_frame();
+
+            s.guest_frame(syn(40001, one, 443));
+            s.poll(g.tick());
+            let id1 = s.connection_ids()[0];
+
+            s.guest_frame(syn(40002, one, 443));
+            s.poll(g.tick());
+            let id2 = *s.connection_ids().iter().find(|&&id| id != id1).unwrap();
+
+            s.host_event(id1, ready);
+            s.host_event(id2, ready);
+            s.poll(g.tick());
+
+            let out = tcp_out(&mut s);
+            let ack1 = out.iter().find(|(r, _)| r.dst_port == 40001).unwrap().0.seq_number + 1;
+            let ack2 = out.iter().find(|(r, _)| r.dst_port == 40002).unwrap().0.seq_number + 1;
+
+            s.guest_frame(segment(40001, dst, TcpControl::Psh, 1, ack1, b"from-40001"));
+            s.guest_frame(segment(40002, dst, TcpControl::Psh, 1, ack2, b"from-40002"));
+            s.poll(g.tick());
+
+            assert_eq!(
+                s.host().written(id1),
+                b"from-40001",
+                "host stream id1 (opened for guest port 40001) received wrong guest's data"
+            );
+            assert_eq!(
+                s.host().written(id2),
+                b"from-40002",
+                "host stream id2 (opened for guest port 40002) received wrong guest's data"
+            );
+        }
+    }
 }

@@ -2416,4 +2416,70 @@ mod tests {
             fs.close().await.unwrap().check().await.unwrap();
         });
     }
+
+    /// `Node::setattr_with` handles `kill_suid_sgid` (used by FUSE `SETATTR` on `truncate` /
+    /// `chown` with `FATTR_KILL_SUIDGID`) by reading `fxfs.attr(ino)` outside the object's
+    /// transaction lock, stripping `S_ISUID`/`S_ISGID`, and passing `SET_MODE` to `fxfs.setattr`.
+    /// If a concurrent `chmod` (e.g. restricting `0o4755` to `0o600`) commits while `setattr_with`
+    /// waits for the object lock, `setattr_with` overwrites the file's mode back to world-readable
+    /// `0o755`.
+    #[test]
+    #[ignore = "board 15265: Node::setattr_with kill_suid_sgid TOCTOU reverts concurrent chmod to stale world-readable mode"]
+    fn concurrent_setattr_kill_suid_sgid_does_not_revert_chmod() {
+        use fxfs::object_store::{HandleOptions, MutableNodeAttributes, ObjectStore};
+
+        block_on(async {
+            let fs = Filesystem::format(Storage::memory(8 << 20)).await.unwrap();
+            let (file, _) = fs.root().create(b"secret", 0o755, OWNER).await.unwrap();
+            file.setattr(&SetAttr { perm: Some(0o4755), ..Default::default() }).await.unwrap();
+            assert_eq!(file.getattr().await.unwrap().mode() & 0o7777, 0o4755);
+            let ino = file.inode().0;
+            let inner = Arc::clone(&fs.inner);
+
+            // Simulate a concurrent `chmod(0o600)` holding the object's transaction lock before
+            // committing the restricted permissions.
+            let fxfs = inner.fxfs().unwrap();
+            let store = fxfs.filesystem().object_manager().store(fxfs.volume_id()).unwrap();
+            drop(fxfs);
+            let (locked, held) = oneshot::channel();
+            let (release, released) = oneshot::channel::<()>();
+            let chmodder = inner.runtime.spawn(async move {
+                let handle =
+                    ObjectStore::open_object(&store, ino, HandleOptions::default()).await.unwrap();
+                let keys = lock_keys![LockKey::object(store.store_object_id(), ino)];
+                let mut txn = store.new_transaction(keys, Default::default()).await.unwrap();
+                let _ = locked.send(());
+                let _ = released.await;
+                let attrs = MutableNodeAttributes {
+                    mode: Some(0o100600),
+                    uid: Some(OWNER.uid),
+                    gid: Some(OWNER.gid),
+                    ..Default::default()
+                };
+                handle.update_attributes(&mut txn, Some(&attrs), None).await.unwrap();
+                txn.commit().await.unwrap();
+            });
+            held.await.unwrap();
+
+            // `chown` with `kill_suid_sgid` (`FATTR_KILL_SUIDGID`) reads stale mode `0o4755`
+            // outside the object lock, computes `SET_MODE = 0o755`, and blocks on `LockKey::object`.
+            let chown_attr =
+                SetAttr { uid: Some(OWNER.uid), kill_suid_sgid: true, ..Default::default() };
+            let mut chown = Box::pin(file.setattr(&chown_attr));
+            assert!(futures::poll!(&mut chown).is_pending());
+
+            // Let `chmod(0o600)` commit and release the object lock, then let `chown` finish.
+            release.send(()).unwrap();
+            chmodder.await.unwrap();
+            chown.await.unwrap();
+
+            let final_perm = file.getattr().await.unwrap().mode() & 0o7777;
+            assert_eq!(
+                final_perm, 0o600,
+                "concurrent setattr(kill_suid_sgid) reverted chmod(0o600) back to {final_perm:#o}"
+            );
+            drop((file, inner));
+            fs.close().await.unwrap().check().await.unwrap();
+        });
+    }
 }

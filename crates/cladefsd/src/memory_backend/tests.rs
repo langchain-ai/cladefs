@@ -3131,3 +3131,83 @@ fn disk_resize_grows_across_partial_node_without_clobbering_dirty_pages() {
         assert_eq!(buf, vec![expected; ps as usize], "mismatch at offset {off:#x}");
     }
 }
+
+/// `Vm::discard_disk` splits a materialized `F_DISK` node's mapping with `Entry::Zeros` via
+/// `drop(self.lay_out(index, &entries)); self.send_map(index, entries, &[])?;` without ever
+/// checking `self.budget.windows`. Repeated alternating 1-page discards (`fstrim` / `blkdiscard` /
+/// `mount -o discard` or a hostile guest) grow the VMM's VMA count without bound past
+/// `budget.windows` (and on a real VM past `vm.max_map_count`, causing `MapRefused` -> backend
+/// failure -> VM crash).
+#[test]
+#[ignore = "board 15264: Vm::discard_disk bypasses budget.windows and splits F_DISK VMAs without bound"]
+fn disk_discard_must_respect_window_mapping_budget() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+
+    let disk_path = versions.dir.path().join("f-disk-discard-budget");
+    let disk_size: u64 = 2 << 20;
+    {
+        let cell = MemoryCell::open(&versions.socket, &disk_path, disk_size).unwrap();
+        let full: Vec<u8> =
+            (0..disk_size / ps).flat_map(|p| vec![((p % 250) as u8) + 1; ps as usize]).collect();
+        cell.write(0, &full).unwrap();
+        cell.commit().unwrap();
+        cell.close().unwrap();
+    }
+
+    let tenant = default_tenant().unwrap();
+    let embed =
+        crate::embedded::embed_at(tenant.daemon(), &disk_path, tenant.memory_arena().clone());
+    let disk_embedded = tenant.daemon().runtime().handle().block_on(embed).unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let budget = super::Budget { memory: 1024, windows: 16 };
+    let limits =
+        super::Limits { persist: PERSIST_DEADLINE, mappings: budget, ..super::Limits::default() };
+    let (backend, serving) = versions.serve_fork_limited(
+        versions.version,
+        "disk-discard-budget-vm",
+        limits,
+        versions.size,
+    );
+    let windows = [("disk", disk_size)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
+
+    // Materialize node 0 into the window via a read fault (creates <= 2 VMAs).
+    let page0 = vmm.read_window(0, 0, ps);
+    assert_eq!(page0, vec![1u8; ps as usize]);
+    let before_vmas = mappings_in(vmm.window_addr(0, 0), disk_size);
+    assert!(
+        before_vmas <= budget.windows,
+        "initial materialized node 0 exceeded budget: {before_vmas} > {}",
+        budget.windows
+    );
+
+    // Issue 20 alternating 1-page discards inside node 0 (all within 40 * ps <= 640 KiB < node_bytes).
+    for page in (0..40u64).step_by(2) {
+        assert_eq!(
+            runtime.block_on(window.discard("disk", disk_cell.clone(), page * ps, ps)),
+            Ok(()),
+            "discard at page {page} failed"
+        );
+    }
+
+    let after_vmas = mappings_in(vmm.window_addr(0, 0), disk_size);
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    assert!(
+        after_vmas <= budget.windows,
+        "Vm::discard_disk bypassed budget.windows ({}): 20 alternating 1-page discards grew \
+         window VMAs from {before_vmas} to {after_vmas}",
+        budget.windows
+    );
+}
