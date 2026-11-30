@@ -2346,3 +2346,54 @@ async fn forget_revokes_promoted_source_extent_still_in_tenant_arena() {
     drop(promoted);
     publisher.close().await;
 }
+
+/// `bucket_cell::evidence::decode` accepts unbounded `Unit::mib`, and `evidence::ahead` computes
+/// `let offset = unit.mib * UNIT;` unchecked. A recording containing `mib == u64::MAX` panics the
+/// prefetch task on integer overflow before valid predicted units are prefetched (or wraps to a
+/// bogus offset in release builds).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "board 15301: evidence::ahead panics on integer overflow (unit.mib * UNIT) from decoded read evidence"]
+async fn overflowing_read_evidence_unit_does_not_crash_prefetch() {
+    use bucket_cell::evidence::{Of, UNIT, Unit};
+
+    let (base, dir) = cell(64 << 20).await;
+    let extent = id(&base, 1);
+    write(&base, extent, 0, &pattern(5, 2 * UNIT as usize)).await.unwrap();
+    base.commit(None).await.unwrap();
+    let at = dir.path().join("version");
+    base.uploaded_version_at(&at).await.unwrap();
+    drop(base);
+
+    let version = Opening::here().unwrap().for_host().open(&at).await.unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    version.fork_to(&first, host_cell::named(5)).await.unwrap();
+    version.fork_to(&second, host_cell::named(5)).await.unwrap();
+
+    // Write a recording for this version/tenant containing an overflowing `mib` sorted before a
+    // valid unit (`first: 0 < first: 1`).
+    let one = OpenCell::open(&first).await.unwrap();
+    let forked = one.forked_from().unwrap();
+    let of = Of { origin: forked.origin, tenant: one.cell().tenant };
+    let encrypting = forked.ring.encrypting_as(forked.origin.parent.id).unwrap();
+    let units = [Unit { extent, mib: u64::MAX, first: 0 }, Unit { extent, mib: 1, first: 1 }];
+    bucket_cell::evidence::write(&*one.bucket, of, &units, encrypting).await.unwrap();
+    one.close().await;
+
+    crate::evidence::forget();
+    let cache =
+        host_fs::may_block(|| bucket_cell::cache::Cache::open(&dir.path().join("cache"), 1 << 30))
+            .unwrap();
+    let cache = Arc::new(cache);
+    let here = Opening::here().unwrap();
+    let keeping = local_cell::upload::Options { cache: Some(cache.clone()), ..here.keeping };
+    let opening = Opening { keeping, ..here };
+    let two = OpenCell::open_with(&second, opening).await.unwrap();
+    two.evidence().unwrap().prefetched().await;
+    assert!(
+        cache.bytes() > 0,
+        "overflowing Unit::mib must not panic the prefetch task and abort valid prefetches"
+    );
+    two.close().await;
+    version.close().await;
+}

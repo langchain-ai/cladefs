@@ -996,4 +996,116 @@ mod tests {
         assert!(records.iter().all(|bytes| *bytes <= TRANSACTION_ROOM), "{records:?}");
         fs.close().await.expect("close failed");
     }
+
+    /// `writes_in_room` never splits a single contiguous `BlocksWrite` (`if held > 0 && cost > room`),
+    /// so a single contiguous `write_many(&[(offset, buf)])` (as called by `fxfs_posix::write_at`
+    /// and FUSE `write` up to 1 MiB) over a fragmented file commits all freed-extent mutations and
+    /// checksums in one transaction exceeding `TRANSACTION_MAX_JOURNAL_USAGE`, panicking in
+    /// `ObjectManager::did_commit_transaction` in debug builds and bypassing transaction size caps
+    /// in release builds.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15297: write_many does not split a single large write over fragmented extents, panicking in did_commit_transaction"]
+    async fn test_single_contiguous_write_over_fragmented_extents_fits_journal() {
+        use crate::object_store::transaction::TRANSACTION_MAX_JOURNAL_USAGE;
+
+        let (fs, _, journal, _, _hooks) = counted_filesystem(u64::MAX >> 1).await;
+        let bs = fs.block_size().get() as usize;
+        // 1024 separate 4 KiB extents written in reverse logical order so their physical ranges
+        // are non-contiguous and cannot coalesce on deallocation; overwriting them in one
+        // contiguous slice emits > TRANSACTION_MAX_JOURNAL_USAGE (24 KiB) of deallocation
+        // mutations in a single transaction.
+        const BLOCKS: usize = 1024;
+        const AT: u64 = 1 << 40;
+        let file = create_file(&fs).await;
+        let initial = vec![1u8; bs];
+        for i in (0..BLOCKS).rev() {
+            file.write_many(&[(AT + (i * bs) as u64, &initial)]).await.expect("initial write");
+        }
+
+        journal.take();
+        let overwrite = vec![2u8; BLOCKS * bs];
+        file.write_many(&[(AT, &overwrite)])
+            .await
+            .expect("single contiguous overwrite over fragmented extents must split into bounded transactions");
+        let usages = journal.take();
+        assert!(
+            usages.iter().all(|usage| *usage <= TRANSACTION_MAX_JOURNAL_USAGE),
+            "single contiguous write exceeded TRANSACTION_MAX_JOURNAL_USAGE: {usages:?}"
+        );
+        fsck(fs.clone()).await.expect("fsck failed");
+        fs.close().await.expect("close failed");
+    }
+
+    /// `write_many_paid` only calls `txn_apply_write_attrs` on `if after.is_empty()` (the final
+    /// transaction). When `write_many_with_attrs` splits across >= 2 transactions and a later
+    /// transaction fails (e.g. `ENOSPC`), transaction 1's attacker-controlled bytes remain
+    /// permanently committed while `S_ISUID`, `S_ISGID`, and `security.capability` stay intact.
+    #[fuchsia_async::run_singlethreaded(test)]
+    #[ignore = "board 15298: write_many_with_attrs only clears S_ISUID/S_ISGID/security.capability on the last transaction"]
+    async fn test_write_many_with_attrs_clears_privileges_on_first_transaction() {
+        use super::WriteAttrs;
+        use crate::object_store::MutableNodeAttributes;
+        use crate::object_store::object_record::Timestamp;
+        use crate::object_store::store_object_handle::SetExtendedAttributeMode;
+
+        let device = DeviceHolder::new(FakeDevice::new(32768, TEST_DEVICE_BLOCK_SIZE));
+        let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");
+        let bs = fs.block_size().get() as usize;
+        let file = create_file(&fs).await;
+
+        let mut txn = file.new_transaction().await.expect("new_transaction");
+        file.update_attributes(
+            &mut txn,
+            Some(&MutableNodeAttributes { mode: Some(0o106755), ..Default::default() }),
+            None,
+        )
+        .await
+        .expect("set suid/sgid mode");
+        txn.commit().await.expect("commit mode");
+        file.set_extended_attribute(
+            b"security.capability".to_vec(),
+            b"cap_net_admin".to_vec(),
+            SetExtendedAttributeMode::Set,
+        )
+        .await
+        .expect("set security.capability");
+
+        // Reserve space so transaction 1 (first batch from `writes_in_room`) commits, while
+        // transaction 2 fails with ENOSPC.
+        let leave = 220 * bs as u64;
+        let _pin = fs.allocator().reserve_with(None, |limit| limit.saturating_sub(leave));
+
+        let payload = vec![0xAAu8; bs];
+        let writes: Vec<(u64, &[u8])> =
+            (0..300usize).map(|i| ((i * 2 * bs) as u64, payload.as_slice())).collect();
+        let attrs = WriteAttrs {
+            change_time: Some(Timestamp::from_nanos(123_456)),
+            kill_suid_sgid: true,
+            kill_security_cap: true,
+        };
+        let err = file
+            .write_many_with_attrs(&writes, attrs)
+            .await
+            .expect_err("multi-transaction write must fail with ENOSPC on later transaction");
+        assert!(FxfsError::NoSpace.matches(&err), "expected NoSpace, got {err:?}");
+
+        // Transaction 1's attacker bytes were persisted at offset 0.
+        let contents = file.contents(usize::MAX).await.expect("contents");
+        assert_eq!(&contents[..bs], payload.as_slice(), "first transaction bytes committed");
+
+        let props = file.get_properties().await.expect("get_properties");
+        let mode = props.posix_attributes.expect("posix_attributes").mode;
+        assert_eq!(
+            mode & 0o6000,
+            0,
+            "S_ISUID/S_ISGID must be cleared on first modifying transaction, mode is {mode:#o}"
+        );
+        let cap = file.get_extended_attribute(b"security.capability".to_vec()).await;
+        assert!(
+            cap.as_ref().is_err_and(|e| FxfsError::NotFound.matches(e)),
+            "security.capability must be cleared on first modifying transaction, got {cap:?}"
+        );
+        drop(_pin);
+        fs.close().await.expect("close failed");
+    }
 }

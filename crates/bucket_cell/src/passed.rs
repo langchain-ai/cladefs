@@ -510,4 +510,47 @@ mod tests {
             assert_eq!(CollectorLease::decode(TEST_CELL, &layout::encode(&lease)), Err(refused));
         }
     }
+
+    /// `<C>gc/lease` is decoded without MAC authentication, and `passed::take` computes
+    /// `lease.epoch + 1` unchecked. A crafted or corrupted lease with `epoch: u64::MAX` and an
+    /// expired `until` panics `cladefs-gc` on every sweep in debug builds (permanent GC DoS) or
+    /// wraps `epoch` to `0` in release builds (breaking monotonic epoch fencing).
+    #[test]
+    #[ignore = "board 15300: passed::take panics or wraps epoch to 0 when untrusted gc/lease has epoch == u64::MAX"]
+    fn take_does_not_panic_or_wrap_on_max_epoch_lease() {
+        use crate::bucket::{Bucket as _, PutMode};
+        use crate::testing::{Direct, SimBucket};
+        use futures::executor::block_on;
+
+        let bucket = Direct(SimBucket::new());
+        let cell = layout::test_cell(7);
+        let crafted = CollectorLease {
+            format: FORMAT.current,
+            epoch: u64::MAX,
+            holder: 1,
+            until: 0,
+            ended: 0,
+            passed: None,
+        };
+        block_on(async {
+            bucket
+                .put(
+                    &layout::collector_lease(cell),
+                    layout::encode(&crafted).into(),
+                    PutMode::Create,
+                )
+                .await
+                .unwrap();
+            let lease = super::found(&bucket, cell).await.unwrap();
+            let res =
+                super::take(&bucket, cell, lease, 2, Holding { lease: 60_000, since: None }).await;
+            match res {
+                Err(_) => {}
+                Ok(taken) => panic!(
+                    "take must reject epoch == u64::MAX instead of wrapping epoch to {}",
+                    taken.epoch
+                ),
+            }
+        });
+    }
 }

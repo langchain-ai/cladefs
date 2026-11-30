@@ -1693,4 +1693,32 @@ mod tests {
         );
         assert!(table.is_alive(extent), "live shared extent must not be killed by duplicate free");
     }
+
+    /// `Journal::validate_mutation` (`valid_device_range`) accepts any non-empty block-aligned
+    /// `ExtentRange` up to `u64::MAX & !(BS - 1)`, while `ExtentTable::commit`, `ExtentTable::load`,
+    /// `ExtentTable::reach`, `ExtentTable::queue_dead`, and `Loading::add` accumulate byte totals
+    /// with unchecked `+=`. Two crafted `Allocate` records from an untrusted disk image panic in
+    /// debug builds (`attempt to add with overflow`) or wrap `alive_bytes` to near-zero in release
+    /// builds, breaking space accounting and causing underflow on `die()`.
+    #[test]
+    #[ignore = "board 15299: ExtentTable unchecked alive_bytes/allocated addition panics or wraps on untrusted large extents"]
+    fn untrusted_large_extents_do_not_overflow_alive_bytes() {
+        let mut table = ExtentTable::default();
+        let half = (u64::MAX / 2) & !(BS - 1);
+        let e1 = ExtentId::new(DEFAULT_CELL, 1);
+        let e2 = ExtentId::new(DEFAULT_CELL, 2);
+
+        let _ = table
+            .commit(&ExtentRange::new(e1, 0..half), OWNER, Applied::Replayed)
+            .expect("first large extent");
+        // Second extent pushes total alive_bytes past u64::MAX: must return Err(Inconsistent),
+        // never panic on overflow or wrap `alive_bytes` below `half`.
+        let res = table.commit(&ExtentRange::new(e2, 0..half + 2 * BS), OWNER, Applied::Replayed);
+        assert!(
+            res.is_err(),
+            "alive_bytes overflow past u64::MAX must be rejected with Inconsistent, got {res:?} \
+             (alive_bytes={})",
+            table.alive_bytes()
+        );
+    }
 }
