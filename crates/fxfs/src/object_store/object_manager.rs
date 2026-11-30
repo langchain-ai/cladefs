@@ -271,6 +271,10 @@ impl ObjectManager {
         self.inner.read().root_store_object_id
     }
 
+    pub fn allocator_object_id(&self) -> u64 {
+        self.inner.read().allocator_object_id
+    }
+
     pub fn root_store(&self) -> Arc<ObjectStore> {
         let inner = self.inner.read();
         inner.stores.get(&inner.root_store_object_id).unwrap().clone()
@@ -495,6 +499,15 @@ impl ObjectManager {
                     }
                 }
                 Mutation::DeleteVolume => {
+                    ensure!(
+                        object_id != inner.root_parent_store_object_id
+                            && object_id != inner.root_store_object_id
+                            && object_id != inner.allocator_object_id
+                            && object_id != INVALID_OBJECT_ID,
+                        anyhow!(FxfsError::Inconsistent).context(format!(
+                            "DeleteVolume is not allowed on system store {object_id}"
+                        ))
+                    );
                     if let Some(store) = inner.stores.remove(&object_id) {
                         store.mark_deleted();
                     }

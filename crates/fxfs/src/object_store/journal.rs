@@ -434,10 +434,13 @@ pub struct JournaledChecksums {
     pub first_write: bool,
 }
 
-/// cladefs: whether what a journal record says is allocated could be: not empty, and on blocks, as an
-/// allocator's key, which what it says becomes, must be for a layer to hold it.
+/// cladefs: whether what a journal record says is allocated could be: not empty, on blocks, and
+/// not using the exhausted `u64::MAX` extent sequence (board 15305), as an allocator's key must be
+/// for a layer to hold it.
 fn valid_device_range(device_range: &ExtentRange, block_size: BlockSize) -> bool {
-    !device_range.is_empty() && block_size.is_aligned(&device_range.range)
+    device_range.extent.sequence < u64::MAX
+        && !device_range.is_empty()
+        && block_size.is_aligned(&device_range.range)
 }
 
 /// Handles for journal-like streams (the journal itself, super-block extent, and fake objects).
@@ -1121,6 +1124,15 @@ impl Journal {
                                     }
                                 }
                                 Mutation::DeleteVolume => {
+                                    ensure!(
+                                        object_id != root_parent_store_object_id
+                                            && object_id != self.objects.root_store_object_id()
+                                            && object_id != self.objects.allocator_object_id()
+                                            && object_id != INVALID_OBJECT_ID,
+                                        anyhow!(FxfsError::Inconsistent).context(format!(
+                                            "DeleteVolume is not allowed on system store {object_id}"
+                                        ))
+                                    );
                                     if let Some((flushed_object, _)) =
                                         &current_transaction.end_flush
                                     {
@@ -3846,7 +3858,6 @@ mod tests {
     /// `ObjectManager.stores` and panics on `Option::unwrap()` in `ObjectManager::root_parent_store`
     /// (or on any subsequent root-parent mutation).
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15280: committed DeleteVolume on root_parent_store in crafted journal panics mount"]
     async fn test_committed_delete_volume_on_root_parent_store_is_rejected_without_panicking() {
         use super::JournalRecord;
         use crate::errors::FxfsError;

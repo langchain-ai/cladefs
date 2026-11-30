@@ -668,8 +668,13 @@ impl ObjectStore {
         truncate_guard: &TruncateGuard<'_>,
     ) -> Result<(), Error> {
         // For the root and root parent store, we would need to use the metadata reservation which
-        // we don't currently support, so assert that we're not those stores.
-        assert!(self.parent_store.as_ref().unwrap().parent_store.is_some());
+        // we don't currently support; reject untrusted Trim entries on system stores cleanly
+        // (board 15281).
+        ensure!(
+            self.parent_store.as_ref().is_some_and(|parent| parent.parent_store.is_some()),
+            anyhow!(FxfsError::Inconsistent)
+                .context("Trim is not supported for root_store or root_parent_store")
+        );
 
         self.trim_or_tombstone(
             object_id,
@@ -862,8 +867,9 @@ impl ObjectStore {
                         self.block_size.align_up(*size).ok_or(FxfsError::Inconsistent)?
                     } else if let ObjectKeyData::Attribute(found, _) = &item_ref.key.data {
                         // Asserting that this is a size record would be brittle, so just skip to
-                        // the next attribute instead: a removed one's tombstone is not.
-                        return Ok(TrimResult::Done(Some(found.next())));
+                        // the next attribute instead: a removed one's tombstone is not. Terminate
+                        // cleanly at `AttributeId(u64::MAX)` (board 15286).
+                        return Ok(TrimResult::Done(found.checked_next()));
                     } else {
                         // cladefs: past the attributes, there are none to trim: an object's extended
                         // attributes sort after them, and this would find them from each attribute
@@ -2246,7 +2252,6 @@ mod tests {
     /// builds, looping infinitely in `trim_or_tombstone` and permanently wedging the graveyard
     /// reaper and unmount.
     #[test]
-    #[ignore = "board 15286: ObjectStore::trim_some overflows AttributeId::next on AttributeId(u64::MAX), panicking or infinite-looping graveyard trim"]
     fn test_trim_attribute_id_u64_max_does_not_overflow_or_loop() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

@@ -494,6 +494,7 @@ impl<'a> ScannedStore<'a> {
                     attributes,
                     tombstoned_attributes,
                     observed_allocated_size: allocated_size,
+                    stored_allocated_size,
                     in_graveyard,
                     ..
                 } = attributes;
@@ -521,7 +522,18 @@ impl<'a> ScannedStore<'a> {
                         ))?;
                     }
                 }
-                *allocated_size += len;
+                match allocated_size.checked_add(len) {
+                    Some(sum) => *allocated_size = sum,
+                    None => {
+                        *allocated_size = u64::MAX;
+                        self.fsck.error(FsckError::AllocatedSizeMismatch(
+                            self.store_id,
+                            object_id,
+                            u64::MAX,
+                            *stored_allocated_size,
+                        ))?;
+                    }
+                }
             }
             Some(ScannedObject::Graveyard | ScannedObject::Tombstone) => { /* NOP */ }
             None => {
@@ -537,7 +549,17 @@ impl<'a> ScannedStore<'a> {
                 device_offset,
             ))?;
         }
-        self.fsck.reference(store_extent, device_offset..device_offset + len, self.store_id);
+        match device_offset.checked_add(len) {
+            Some(end) => self.fsck.reference(store_extent, device_offset..end, self.store_id),
+            None => {
+                self.fsck.error(FsckError::MalformedExtent(
+                    self.store_id,
+                    object_id,
+                    range.clone(),
+                    device_offset,
+                ))?;
+            }
+        }
         Ok(())
     }
 
@@ -606,7 +628,7 @@ async fn scan_extents_and_directory_children<'a>(
     let layer_set = store.tree().layer_set();
     let mut merger = layer_set.merger();
     let mut iter = merger.query(Query::FullScan).await?;
-    let mut allocated_bytes = 0;
+    let mut allocated_bytes: u64 = 0;
     let mut extent_count = 0;
     let mut previous_object_id = INVALID_OBJECT_ID;
     while let Some(itemref) = iter.get() {
@@ -624,7 +646,16 @@ async fn scan_extents_and_directory_children<'a>(
                 // Ignore deleted extents.
                 if let ExtentValue::Some { extent: store_extent, extent_offset, .. } = extent {
                     let size = extent_key.length().unwrap_or(0);
-                    allocated_bytes += size;
+                    match allocated_bytes.checked_add(size) {
+                        Some(sum) => allocated_bytes = sum,
+                        None => {
+                            allocated_bytes = u64::MAX;
+                            scanned.fsck.error(FsckError::AllocatedBytesMismatch(
+                                vec![(store.store_object_id(), u64::MAX)],
+                                vec![],
+                            ))?;
+                        }
+                    }
 
                     if previous_object_id != *object_id {
                         if previous_object_id != INVALID_OBJECT_ID {

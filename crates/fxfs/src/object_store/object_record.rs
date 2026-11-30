@@ -629,6 +629,7 @@ impl ObjectValue {
     /// (`Journal::validate_mutation`), a super-block's records, and a layer's items
     /// (`LayerKey::is_valid_item`), after which what reads them trusts them. Any extent's key is
     /// on blocks, not only those of extents that have a value, and what its value says fits it.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn is_valid_for(&self, key: &ObjectKey, block_size: BlockSize) -> bool {
         let ObjectKeyData::Attribute(_, AttributeKey::Extent(extent)) = &key.data else {
             return true;
@@ -636,9 +637,12 @@ impl ObjectValue {
         if extent.is_empty() || !block_size.is_aligned(extent) {
             return false;
         }
+        let Some(len) = extent.end.checked_sub(extent.start) else {
+            return false;
+        };
         match self {
-            ObjectValue::Extent(value) => value.fits(extent.end - extent.start, block_size),
-            _ => true,
+            ObjectValue::Extent(value) => value.fits(len, block_size),
+            _ => false,
         }
     }
 
@@ -795,6 +799,15 @@ impl AttributeId {
     /// Returns the current id + 1.
     pub const fn next(self) -> Self {
         Self(self.0 + 1)
+    }
+
+    /// Returns the current id + 1, or `None` if already at `u64::MAX` (board 15286).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub const fn checked_next(self) -> Option<Self> {
+        match self.0.checked_add(1) {
+            Some(next) => Some(Self(next)),
+            None => None,
+        }
     }
 
     /// Returns true if the attribute ID is within the range of extended attributes.

@@ -309,6 +309,12 @@ impl Graveyard {
                             "Trim is not currently supported for a single attribute"
                         ));
                     }
+                    if store.parent_store().and_then(|parent| parent.parent_store()).is_none() {
+                        bail!(
+                            anyhow!(FxfsError::Inconsistent)
+                                .context("Trim graveyard entry in root_store or root_parent_store")
+                        );
+                    }
                     self.queue_trim(store_id, object_id)
                 }
                 _ => bail!(anyhow!(FxfsError::Inconsistent).context("Bad graveyard value")),
@@ -1185,7 +1191,6 @@ mod tests {
     /// graveyard reaper task in `ObjectStore::trim` (`assert!(self.parent_store.as_ref().unwrap()
     /// .parent_store.is_some())` in release builds too).
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15281: crafted ObjectValue::Trim graveyard entry in root_store panics mount reaper in ObjectStore::trim"]
     async fn test_crafted_root_store_graveyard_trim_entry_does_not_panic_reaper() {
         let device = DeviceHolder::new(FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE));
         let fs = FxFilesystem::new_empty(device).await.expect("new_empty failed");

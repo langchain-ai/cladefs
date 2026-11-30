@@ -581,15 +581,19 @@ pub enum AllocatorValueV32 {
 
 impl AllocatorValue {
     /// cladefs: whether this is what an allocator's item of `key` may hold, in a filesystem of
-    /// `block_size` blocks: a range on blocks, of an owner, as the journal's allocations must be
-    /// (`Journal::validate_mutation`), checked of a layer's items as they're read
-    /// (`LayerKey::is_valid_item`).
+    /// `block_size` blocks: a range on blocks, of an owner, with a non-exhausted extent sequence
+    /// (board 15305), as the journal's allocations must be (`Journal::validate_mutation`), checked
+    /// of a layer's items as they're read (`LayerKey::is_valid_item`).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn is_valid_for(&self, key: &AllocatorKey, block_size: BlockSize) -> bool {
         let owned = match self {
             AllocatorValue::None => true,
             AllocatorValue::Abs { owner_object_id, .. } => *owner_object_id != INVALID_OBJECT_ID,
         };
-        owned && !key.range.is_empty() && block_size.is_aligned(&key.range.0)
+        owned
+            && key.extent.sequence < u64::MAX
+            && !key.range.is_empty()
+            && block_size.is_aligned(&key.range.0)
     }
 }
 
@@ -876,27 +880,45 @@ impl Inner {
 
     /// cladefs: commits the allocation of `range` for `owner_object_id` as a transaction applied
     /// in `context` does, and returns its record (`ExtentTable::commit`).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn commit(
         &mut self,
         range: &ExtentRange,
         owner_object_id: u64,
         context: &ApplyContext<'_, '_>,
     ) -> Result<Records, Error> {
-        let records = self.extents.commit(range, owner_object_id, Applied::of(context))?;
+        // Cell 0's extents are those no allocator mints; reject exhausted sequences before
+        // mutating `self.extents` or `owner_bytes` (board 15305).
+        let next_sequence = if range.extent.cell != 0 {
+            Some(range.extent.sequence.checked_add(1).ok_or_else(|| {
+                anyhow!(FxfsError::Inconsistent).context("allocator extent sequence overflow")
+            })?)
+        } else {
+            None
+        };
         let len = range.len();
+        let next_owner_allocated = self
+            .owner_bytes
+            .get(&owner_object_id)
+            .map_or(0u64, |b| b.allocated_bytes.0)
+            .checked_add(len)
+            .ok_or_else(|| {
+                anyhow!(FxfsError::Inconsistent).context("allocator owner allocated_bytes overflow")
+            })?;
+        let records = self.extents.commit(range, owner_object_id, Applied::of(context))?;
         let bytes = self.owner_bytes.entry(owner_object_id).or_default();
-        bytes.allocated_bytes += len;
+        bytes.allocated_bytes = std::num::Saturating(next_owner_allocated);
         // Live, the bytes were counted as uncommitted, and held by the transaction's reservation if
         // it has one, since it allocated them (`allocate_in`).
         if let ApplyMode::Live(transaction) = context.mode {
-            bytes.uncommitted_allocated_bytes -= len;
+            bytes.uncommitted_allocated_bytes =
+                bytes.uncommitted_allocated_bytes.saturating_sub(len);
             if let Some(reservation) = transaction.allocator_reservation {
                 reservation.commit(len);
             }
         }
-        // Cell 0's extents are those no allocator mints.
-        if range.extent.cell != 0 {
-            self.info.next_sequence = self.info.next_sequence.max(range.extent.sequence + 1);
+        if let Some(next_sequence) = next_sequence {
+            self.info.next_sequence = self.info.next_sequence.max(next_sequence);
         }
         Ok(records)
     }
@@ -1015,9 +1037,19 @@ impl Allocator {
                 .await
                 .context("Failed to open allocator object")?;
 
+        // Bound AllocatorInfo reads before allocating so a crafted sparse allocator object
+        // (up to MAX_FILE_SIZE) cannot OOM-abort mount (board 15285).
+        const MAX_ALLOCATOR_INFO_SERIALIZED_SIZE: usize = 4 * 1024 * 1024;
         if handle.get_size() > 0 {
+            ensure!(
+                handle.get_size() <= MAX_ALLOCATOR_INFO_SERIALIZED_SIZE as u64,
+                anyhow!(FxfsError::Inconsistent).context(format!(
+                    "AllocatorInfo size {} exceeds limit {MAX_ALLOCATOR_INFO_SERIALIZED_SIZE}",
+                    handle.get_size()
+                ))
+            );
             let serialized_info = handle
-                .contents(handle.get_size() as usize)
+                .contents(MAX_ALLOCATOR_INFO_SERIALIZED_SIZE)
                 .await
                 .context("Failed to read AllocatorInfo")?;
             let mut cursor = std::io::Cursor::new(serialized_info);
@@ -1089,7 +1121,7 @@ impl Allocator {
         let Inner { info, extents, .. } = &mut *inner;
         // The extents dying when the tree was last compacted, which it doesn't hold, are freed again.
         let records =
-            extents.load(loading, std::mem::take(&mut info.dying), &info.marked_for_deletion);
+            extents.load(loading, std::mem::take(&mut info.dying), &info.marked_for_deletion)?;
         self.record(records);
         Ok(())
     }
@@ -2219,7 +2251,7 @@ impl JournalingObject for Allocator {
                 self.record(records);
             }
             Mutation::Allocator(AllocatorMutation::Reach { device_range, .. }) => {
-                let records = self.inner.lock().extents.reach(&device_range);
+                let records = self.inner.lock().extents.reach(&device_range)?;
                 self.record(records);
             }
             Mutation::Allocator(AllocatorMutation::Deallocate { device_range, .. }) => {
@@ -5259,7 +5291,6 @@ mod tests {
     /// sparse `ObjectValue::Attribute { size }` (up to `MAX_FILE_SIZE`) causes `Allocator::open` to
     /// allocate and read unbounded memory on mount, OOM-aborting the host daemon or guest kernel.
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15285: Allocator::open calls handle.contents(handle.get_size()) unboundedly, allowing OOM on mount of crafted image"]
     async fn test_allocator_open_rejects_oversized_allocator_info_without_reading_it() {
         use crate::object_store::{AttributeId, AttributeKey, ObjectKey, ObjectValue};
 
@@ -5342,7 +5373,6 @@ mod tests {
     /// record from an untrusted disk image panics on mount in debug builds or wraps
     /// `next_sequence` to `0` in release builds.
     #[fuchsia_async::run_singlethreaded(test)]
-    #[ignore = "board 15305: Allocator Inner::commit overflows u64 on untrusted Allocate with extent.sequence == u64::MAX"]
     async fn test_replay_allocate_with_u64_max_sequence_does_not_overflow_next_sequence() {
         use crate::object_store::ApplyContext;
         use crate::object_store::allocator::{AllocatorMutation, ApplyMode};
@@ -5358,8 +5388,8 @@ mod tests {
             owner_object_id: owner,
         });
         assert!(
-            Journal::validate_mutation(&mutation, fs.block_size()),
-            "precondition: Journal::validate_mutation currently accepts sequence == u64::MAX"
+            !Journal::validate_mutation(&mutation, fs.block_size()),
+            "Journal::validate_mutation must reject extent.sequence == u64::MAX"
         );
         let ctx =
             ApplyContext { mode: ApplyMode::Replay, checkpoint: JournalCheckpoint::default() };

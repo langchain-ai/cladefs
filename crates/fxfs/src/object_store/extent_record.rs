@@ -82,18 +82,25 @@ impl ExtentValue {
     }
 
     /// cladefs: whether what this says fits an extent `len` bytes long, of `block_size` blocks:
-    /// checksums each of a whole number of blocks, and an offset on blocks that
-    /// doesn't overflow, as an object store's records must (`ObjectValue::is_valid_for`).
+    /// checksums aligned to 8 bytes with one checksum per block (when present), and an offset on
+    /// blocks that doesn't overflow, as an object store's records must
+    /// (`ObjectValue::is_valid_for`; board 15279).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     pub fn fits(&self, len: u64, block_size: BlockSize) -> bool {
         let ExtentValue::Some { extent_offset, mode, .. } = self else {
             return true;
         };
         let entries_fit = match mode {
-            ExtentMode::Cow(checksums) if checksums.len() > 0 => {
-                let sums = checksums.len() as u64;
-                len % sums == 0 && block_size.is_aligned(len / sums)
-            }
-            _ => true,
+            ExtentMode::Cow(checksums) => match checksums.exact_len() {
+                None => false,
+                Some(0) => true,
+                Some(count) => {
+                    let count = count as u64;
+                    len.checked_rem(count) == Some(0)
+                        && len.checked_div(count) == Some(block_size.get())
+                }
+            },
+            ExtentMode::Raw => true,
         };
         entries_fit
             && block_size.is_aligned(*extent_offset)
@@ -218,7 +225,6 @@ mod tests {
     /// 3. `ObjectValue::is_valid_for` has a wildcard `_ => true` for `AttributeKey::Extent`,
     ///    accepting non-`Extent` variants (such as `ObjectValue::Trim`) under extent keys.
     #[test]
-    #[ignore = "board 15279: ExtentValue::fits and ObjectValue::is_valid_for accept multi-block checksums, misaligned Checksums, and non-Extent values"]
     fn extent_validation_rejects_multi_block_checksums_misaligned_sums_and_non_extent_values() {
         use crate::object_store::{AttributeId, ObjectKey, ObjectValue};
         use bincode::Options as _;

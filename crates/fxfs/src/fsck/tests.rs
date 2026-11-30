@@ -2601,7 +2601,6 @@ async fn test_a_check_while_compacting_finds_nothing() {
 /// `FxFilesystem::open` cause `fsck` to panic with integer overflow in debug builds (or wrap to 0
 /// in release builds, bypassing `ObjectHasAllocatedSizeMismatch`).
 #[fuchsia_async::run_singlethreaded(test)]
-#[ignore = "board 15304: fsck store_scanner overflows u64 allocated_bytes/observed_allocated_size on large extents"]
 async fn test_fsck_does_not_overflow_on_large_extent_sums() {
     use crate::object_store::{AttributeId, ObjectKey, ObjectValue};
     use storage_device::ExtentId;

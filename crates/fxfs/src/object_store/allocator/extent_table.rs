@@ -403,7 +403,12 @@ impl Loading {
         );
         extent.size = extent.size.max(key.range.end);
         if count > 0 {
-            extent.allocated += key.range.length()?;
+            let len = key.range.length()?;
+            extent.allocated = extent.allocated.checked_add(len).ok_or_else(|| {
+                anyhow!(FxfsError::Inconsistent).context(format!(
+                    "{key:?} overflows extent allocated bytes"
+                ))
+            })?;
         }
         if count > 1 {
             extent.references.set(key.range.0.clone(), count);
@@ -513,6 +518,20 @@ impl ExtentTable {
         if let Applied::Replayed = applied {
             self.revive(extent);
         }
+        // Check `alive_bytes` and per-extent `allocated` bounds before mutating `self.extents`
+        // so an overflowing untrusted allocation leaves the table intact (board 15299).
+        let current_size = self.extents.get(&extent).map_or(0, ExtentState::size);
+        let alive_delta = range.range.end.saturating_sub(current_size);
+        let new_alive_bytes = self.alive_bytes.checked_add(alive_delta).ok_or_else(|| {
+            anyhow!(FxfsError::Inconsistent).context(format!("{range:?} overflows alive_bytes"))
+        })?;
+        if let Some(ExtentState::Allocated { info, .. }) = self.extents.get(&extent) {
+            ensure!(
+                info.allocated.get().checked_add(len.get()).is_some(),
+                anyhow!(FxfsError::Inconsistent)
+                    .context(format!("{range:?} overflows extent allocated bytes"))
+            );
+        }
         let new = |size| ExtentInfo {
             owner_object_id,
             size,
@@ -529,7 +548,7 @@ impl ExtentTable {
             }
         };
         if range.range.end > info.size {
-            self.alive_bytes += range.range.end - info.size;
+            self.alive_bytes = new_alive_bytes;
             info.size = range.range.end;
         }
         if let Applied::Live(_) = applied {
@@ -635,7 +654,7 @@ impl ExtentTable {
         if self.is_pinned(range.extent) {
             let state = self.extents.get_mut(&range.extent).expect("a pinned extent is held");
             let before = state.size();
-            self.alive_bytes += state.reach(range.range.end);
+            self.alive_bytes = self.alive_bytes.saturating_add(state.reach(range.range.end));
             let records = self.unpin(range.extent);
             // Dead with its last pin, it takes nothing alive: what it took is freed with it.
             let kept = match self.extents.contains_key(&range.extent) {
@@ -729,7 +748,7 @@ impl ExtentTable {
         loading: Loading,
         dying: Vec<ExtentId>,
         marked_for_deletion: &HashSet<u64>,
-    ) -> Records {
+    ) -> Result<Records, Error> {
         let mut records = Records::default();
         debug_assert!(self.extents.is_empty() && self.dead.is_empty());
         for extent in dying {
@@ -747,8 +766,11 @@ impl ExtentTable {
                 let free_after = FreeAfter::RecordedFlush(0);
                 self.queue_dead(DeadExtent { free_after, extent, size, owner_object_id });
             } else if let Some(allocated) = NonZero::new(allocated) {
+                self.alive_bytes = self.alive_bytes.checked_add(size).ok_or_else(|| {
+                    anyhow!(FxfsError::Inconsistent)
+                        .context(format!("{extent:?} overflows alive_bytes on load"))
+                })?;
                 let info = ExtentInfo { owner_object_id, size, allocated, references };
-                self.alive_bytes += size;
                 self.extents.insert(extent, ExtentState::Allocated { info, pins: 0 });
             } else {
                 // Empty when the tree was compacted, as the staging extent emptied may be: an
@@ -758,7 +780,7 @@ impl ExtentTable {
                 records.add_removal(extent, size);
             }
         }
-        records
+        Ok(records)
     }
 
     /// Kills the extents of `cell` with `sequences`, and those `discarded` names, of what replay
@@ -843,7 +865,7 @@ impl ExtentTable {
     /// as many bytes as its killer knows of.
     fn queue_dead(&mut self, dead: DeadExtent) {
         self.uncommitted.remove(&dead.extent);
-        self.dead_bytes += dead.size;
+        self.dead_bytes = self.dead_bytes.saturating_add(dead.size);
         self.dead.push_back(dead);
     }
 
@@ -986,16 +1008,21 @@ impl ExtentTable {
     /// dropped took it, which the extent keeps, as it is written once (`drop_allocation`), and
     /// `AllocatorMutation::Reach` records. Returns the range's record, counted 0, which sizes the
     /// extent as a mount loads it. One not alive takes nothing of it: dead, it goes whole.
-    pub(super) fn reach(&mut self, range: &ExtentRange) -> Records {
+    pub(super) fn reach(&mut self, range: &ExtentRange) -> Result<Records, Error> {
         let mut records = Records::default();
         let Some(state) = self.extents.get_mut(&range.extent).filter(|state| state.is_alive())
         else {
-            return records;
+            return Ok(records);
         };
         let owner_object_id = state.owner().expect("an extent alive has an owner");
-        self.alive_bytes += state.reach(range.range.end);
+        let delta = range.range.end.saturating_sub(state.size());
+        let new_alive_bytes = self.alive_bytes.checked_add(delta).ok_or_else(|| {
+            anyhow!(FxfsError::Inconsistent).context(format!("{range:?} overflows alive_bytes"))
+        })?;
+        let _ = state.reach(range.range.end);
+        self.alive_bytes = new_alive_bytes;
         records.add_count(range.extent, range.range.clone(), 0, owner_object_id);
-        records
+        Ok(records)
     }
 
     /// The bytes the table counts `extent` taking, in whatever state, dead and not yet freed too:
@@ -1529,7 +1556,8 @@ mod tests {
         assert!(FxfsError::Inconsistent.matches(&wrong.expect_err("added")));
 
         let mut table = ExtentTable::default();
-        let records = table.load(loading, vec![gone, alive], &HashSet::from([OTHER_OWNER]));
+        let records =
+            table.load(loading, vec![gone, alive], &HashSet::from([OTHER_OWNER])).unwrap();
         assert_eq!(records.0, [removed(empty, BS)]);
         assert_eq!(table.alive().collect::<Vec<_>>(), [(alive, OWNER, 2 * BS)]);
         assert_eq!(table.extent_size(alive, &device), Some(3 * BS));
@@ -1631,7 +1659,7 @@ mod tests {
             loading.add(&AllocatorKey::new(deleted, 0..BS), 1, OTHER_OWNER).expect("add failed");
             let mut table = ExtentTable::default();
             let deleting = HashSet::from([OTHER_OWNER]);
-            let _ = table.load(loading, compacted.recorded_dying(), &deleting);
+            let _ = table.load(loading, compacted.recorded_dying(), &deleting).unwrap();
             let range = ExtentRange::new(replayed, 0..BS);
             commit(&mut table, &range, Applied::Replayed);
             let _ = table.recount(&range, -1, Applied::Replayed).expect("recount failed");
@@ -1701,7 +1729,6 @@ mod tests {
     /// debug builds (`attempt to add with overflow`) or wrap `alive_bytes` to near-zero in release
     /// builds, breaking space accounting and causing underflow on `die()`.
     #[test]
-    #[ignore = "board 15299: ExtentTable unchecked alive_bytes/allocated addition panics or wraps on untrusted large extents"]
     fn untrusted_large_extents_do_not_overflow_alive_bytes() {
         let mut table = ExtentTable::default();
         let half = (u64::MAX / 2) & !(BS - 1);

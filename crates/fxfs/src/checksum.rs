@@ -52,6 +52,14 @@ impl Checksums {
         self.sums.len() / std::mem::size_of::<Checksum>()
     }
 
+    /// Number of checksums, or `None` if the underlying byte buffer is not a whole multiple of
+    /// `size_of::<Checksum>()` (board 15279).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn exact_len(&self) -> Option<usize> {
+        let width = std::mem::size_of::<Checksum>();
+        self.sums.len().is_multiple_of(width).then(|| self.sums.len().checked_div(width)).flatten()
+    }
+
     pub fn maybe_as_ref(&self) -> Result<&[Checksum], Error> {
         assert_cfg!(target_endian = "little");
         <[Checksum]>::ref_from_bytes(&self.sums).map_err(|_| FxfsError::Inconsistent.into())
