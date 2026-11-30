@@ -9859,3 +9859,119 @@ fn promote_ephemeral_review_241_daemon_regressions() {
     let reopened = CellClient::connect(&socket, &pre_flip_copy, 1 << 24).unwrap();
     assert_eq!(reopened.root().unwrap(), b"tok50");
 }
+
+/// Reproducer: `server::flush_behind` (`crates/cladefsd/src/server.rs`) breaks out of its loop
+/// permanently on ANY `Err` from `open_cell.flush().await`, even after board 15015 made transient
+/// OS errors (`ENOSPC`, `EMFILE`, `EIO`, etc.) non-fatal so `LocalCell` re-queues commits and
+/// stays healthy. Once a transient `EMFILE` hits one `flush_behind` turn, `flush_behind` exits
+/// forever and never flushes the requeued (or subsequent) `Commit::Ordered` commits again for the
+/// remaining lifetime of the VM connection.
+#[test]
+#[cfg(target_os = "linux")]
+#[ignore = "board 15249: flush_behind exits permanently on transient local_cell flush error"]
+fn flush_behind_must_survive_transient_flush_error() {
+    struct FdHog {
+        orig: libc::rlimit,
+    }
+
+    impl FdHog {
+        fn exhaust() -> Self {
+            let mut orig: libc::rlimit = unsafe { std::mem::zeroed() };
+            assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
+            // Lowering RLIMIT_NOFILE soft limit to 1 guarantees every subsequent open()/openat()
+            // returns EMFILE regardless of any background thread closing an FD (stdin/stdout/stderr
+            // keep FDs 0..=2 occupied, so every new FD would be >= 3 >= 1).
+            let lowered = libc::rlimit { rlim_cur: 1, rlim_max: orig.rlim_max };
+            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+            let probe = std::fs::File::open("/dev/null");
+            assert_eq!(
+                probe.as_ref().err().and_then(|e| e.raw_os_error()),
+                Some(libc::EMFILE),
+                "expected EMFILE with RLIMIT_NOFILE=1, got {probe:?}"
+            );
+            Self { orig }
+        }
+    }
+
+    impl Drop for FdHog {
+        fn drop(&mut self) {
+            let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.orig) };
+        }
+    }
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let store = dir.path().join("store");
+    let daemon = crate::Daemon::process();
+    // Use an ephemeral cell (no bucket uploader) so `flush_behind` is the sole background flusher
+    // responsible for making ordered commits locally durable within `FLUSH_EVERY` (50 ms).
+    control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+        &daemon.host,
+        &store,
+        1 << 24,
+        0,
+        Kind::Fxfs,
+        &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+    ))
+    .unwrap();
+    let (client, served) = connect(&store, 1 << 24);
+    let key = crate::cells::cell_dir_key(&store);
+    let open_cell = crate::cells::table().writer(&key).unwrap().cell().unwrap().clone();
+    assert!(open_cell.is_ephemeral(), "expected ephemeral cell with no bucket uploader");
+
+    // Confirm `flush_behind` is alive and taking periodic turns before injecting EMFILE.
+    let turns_initial = open_cell.flush_turns();
+    let start = std::time::Instant::now();
+    while open_cell.flush_turns() == turns_initial
+        && start.elapsed() < std::time::Duration::from_secs(1)
+    {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(open_cell.flush_turns() > turns_initial, "flush_behind must be active before EMFILE");
+
+    // Write the extent before exhausting FDs so the raw segment file is already open; then exhaust
+    // FDs transiently before ordering the commit so `commit_ordered` succeeds in memory while the
+    // next `flush_behind` turn hits EMFILE opening the segment log / syncing dirs (a transient
+    // error per board 15015 that leaves `open_cell` healthy and re-queues the commit).
+    let e1 = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, e1, 0, &pattern(1, BLOCK)).unwrap();
+    let hog = FdHog::exhaust();
+    client.commit_ordered(Some(b"ordered-1")).unwrap();
+    assert!(open_cell.flush_pending(), "ordered commit should be pending flush");
+
+    // Let at least 4 `FLUSH_EVERY` (50 ms) turns elapse while EMFILE is active.
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let pending_during_emfile = open_cell.flush_pending();
+    let turns_after_emfile = open_cell.flush_turns();
+    drop(hog);
+    assert!(pending_during_emfile, "flush must remain pending while EMFILE is active");
+
+    // The transient EMFILE is over and the cell is still healthy; `flush_behind` must recover and
+    // flush the pending ordered commit within a few `FLUSH_EVERY` intervals.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while open_cell.flush_pending() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let still_pending = open_cell.flush_pending();
+    let turns_after_recovery = open_cell.flush_turns();
+    let halted = open_cell.is_halted();
+
+    // Prove the cell itself is healthy (manual flush and new ordered commits still work), then
+    // clean up before asserting.
+    let manual_flush = futures::executor::block_on(async { open_cell.flush().await });
+    drop(open_cell);
+    drop(client);
+    served.join().unwrap();
+
+    assert!(!halted, "transient EMFILE must not halt the cell");
+    assert!(
+        manual_flush.is_ok(),
+        "cell itself remained healthy after transient EMFILE: {manual_flush:?}"
+    );
+    assert!(
+        !still_pending && turns_after_recovery > turns_after_emfile,
+        "flush_behind exited permanently after transient EMFILE and never flushed the pending ordered commit \
+         (still_pending={still_pending}, turns_after_emfile={turns_after_emfile}, turns_after_recovery={turns_after_recovery})"
+    );
+}

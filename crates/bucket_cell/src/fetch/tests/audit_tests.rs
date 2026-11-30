@@ -67,3 +67,38 @@ fn unexpected_cache_read_errors_do_not_issue_gets() {
     }
     assert_eq!(results, [(0, true), (0, true)], "(GET count, read failed) for cold and warm tails");
 }
+
+/// Reproducer: `extent_frame::segment::Footer::decode` does not validate that `(offset, len)`
+/// pairs do not overflow `u64`, and `Fetcher::located` computes
+/// `at + range.start.min(held)..at + range.end.min(held)` BEFORE calling `Fetcher::data` /
+/// `tail.opened()` (MAC verification). A crafted/tampered bucket segment (valid CRC32C, wrong key
+/// / invalid MAC) with `(EXTENT, u64::MAX - 4095, 8192)` panics the host daemon on arithmetic
+/// overflow in debug builds (and wraps around to read `0..4096` of another extent in release
+/// builds) before MAC verification ever runs.
+#[test]
+#[ignore = "board 15248: Fetcher::located overflows u64 on crafted pre-MAC segment footer"]
+fn crafted_segment_footer_extent_offset_overflow_must_not_panic_before_mac() {
+    let data = noise(8192);
+    let contents = layout::Contents {
+        extents: vec![(EXTENT, u64::MAX - 4095, 8192)],
+        ..layout::Contents::default()
+    };
+    let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+    // Encrypt with an attacker-chosen key (no valid MAC under the host's ring) to prove the
+    // overflow happens strictly before MAC verification.
+    let attacker_key = extent_frame::Secret::from_bytes(&[0xaa; 32]);
+    let attacker_key_id =
+        extent_frame::KeyId { cell: test_cell(1).id, generation: crate::keys::FIRST };
+    let crafted = layout::Segment { data, footer }.encode((&attacker_key, attacker_key_id));
+
+    let bucket = holding(crafted);
+    let fetcher = Rc::new(Fetcher::new(bucket.clone(), limits(4), memory(), None));
+    let mut reads = Reads::new();
+    let read = reads.read(&fetcher, location(8192), 4096, 4096, Priority::Demand);
+    complete_all(&bucket, &mut reads);
+    assert!(
+        matches!(reads.result(read), Some(Err(_))),
+        "crafted segment footer with overflowing extent offset must return Err, got {:?}",
+        reads.result(read)
+    );
+}
