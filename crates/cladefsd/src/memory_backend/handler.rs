@@ -1510,8 +1510,10 @@ impl Vm {
             disk.stats.reclaimed_pages += reclaimed_pages;
             disk.stats.reclaim_ns += t0.elapsed().as_nanos() as u64;
         }
-        // Any WP fault queued while `send_map` ran for a reclaimed range is stale: the atomic
-        // `mremap` already woke the faulting vCPU to retry on the new `Entry::Lazy` VMA.
+        // Any WP fault queued while `send_map` ran for a reclaimed range is stale. `mremap` with
+        // `MREMAP_FIXED` does not wake threads sleeping in `ctx->fault_wqh` / `fault_pending_wqh`,
+        // so wake every reclaimed range explicitly so faulting vCPUs retry on the new `Entry::Lazy`
+        // VMA instead of hanging forever.
         self.pending_faults.retain(|fault| {
             if !fault.wp {
                 return true;
@@ -1521,6 +1523,11 @@ impl Vm {
             };
             !ranges.iter().any(|r| r.contains(&off))
         });
+        for r in &ranges {
+            self.uffd()
+                .wake(base + r.start, r.end - r.start)
+                .map_err(|err| format!("waking reclaimed {:#x}: {err}", base + r.start))?;
+        }
         Ok(())
     }
 
@@ -1692,18 +1699,30 @@ impl Vm {
             .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
         if fault.wp {
-            let region = &mut self.regions[index];
-            if let Some(disk) = &mut region.disk {
-                let node = offset / node_bytes(&disk.blocks);
-                if !region.nodes.contains_key(&node) {
-                    // Stale WP fault queued before an atomic reclaim replaced this node with
-                    // `Entry::Lazy`; `mremap` already woke the faulting vCPU to retry on the new
-                    // `Entry::Lazy` VMA (`UFFD_MISSING`).
-                    return Ok(());
+            let stale_reclaimed = {
+                let region = &mut self.regions[index];
+                if let Some(disk) = &mut region.disk {
+                    let node = offset / node_bytes(&disk.blocks);
+                    if !region.nodes.contains_key(&node) {
+                        true
+                    } else {
+                        disk.dirty.insert(offset);
+                        disk.note_private_page(node, offset);
+                        disk.stats.wp_faults += 1;
+                        false
+                    }
+                } else {
+                    false
                 }
-                disk.dirty.insert(offset);
-                disk.note_private_page(node, offset);
-                disk.stats.wp_faults += 1;
+            };
+            if stale_reclaimed {
+                // Stale WP fault queued before an atomic reclaim replaced this node with
+                // `Entry::Lazy`: wake the waiter so it retries on the new `Entry::Lazy` VMA
+                // (`UFFD_MISSING`) rather than sleeping forever on `fault_wqh`.
+                return self
+                    .uffd()
+                    .wake(address, ps)
+                    .map_err(|err| format!("waking stale wp fault at {address:#x}: {err}"));
             }
             return self
                 .uffd()

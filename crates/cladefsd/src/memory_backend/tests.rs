@@ -3490,7 +3490,7 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
 
     let ps = page_size();
     let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let disk_size: u64 = 3 << 20;
+    let disk_size: u64 = 6 << 20;
 
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
@@ -3536,7 +3536,13 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
     assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
 
     let stop = std::sync::Arc::new(AtomicBool::new(false));
-    let last_written = std::sync::Arc::new(AtomicU8::new(1));
+    let write_nodes = [0u64, 2, 3, 4];
+    let last_written: std::sync::Arc<[AtomicU8; 4]> = std::sync::Arc::new([
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+        AtomicU8::new(0),
+    ]);
 
     let reader = {
         let stop = stop.clone();
@@ -3556,21 +3562,25 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
         let vmm = vmm.clone();
         std::thread::spawn(move || {
             let mut val: u8 = 1;
-            let ptr0 = vmm.window_addr(0, 0) as *mut u8;
-            let ptr2 = vmm.window_addr(0, 2 * nb) as *mut u8;
+            let mut idx: usize = 0;
+            let ptrs = write_nodes.map(|n| vmm.window_addr(0, n * nb) as *mut u8);
             while !stop.load(Ordering::Acquire) {
                 val = val.wrapping_add(1).max(1);
+                let slot = idx % ptrs.len();
+                idx = idx.wrapping_add(1);
                 // SAFETY: `FakeVmm` keeps the window mapped until `vmm` is dropped.
                 unsafe {
-                    std::ptr::write_bytes(ptr0, val, ps as usize);
-                    std::ptr::write_bytes(ptr2, val, ps as usize);
+                    std::ptr::write_bytes(ptrs[slot], val, ps as usize);
                 }
-                last_written.store(val, Ordering::Release);
+                last_written[slot].store(val, Ordering::Release);
+                // Rotate across nodes with a brief pause so commits routinely reclaim clean nodes
+                // right as the writer circles back to write them (exercising WP-vs-mremap races).
+                std::thread::sleep(std::time::Duration::from_micros(200));
             }
         })
     };
 
-    for _ in 0..25 {
+    for _ in 0..30 {
         assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
@@ -3579,8 +3589,13 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
     reader.join().unwrap();
     writer.join().unwrap();
 
-    // Final commit after writer stops must capture the final written value cleanly.
-    let final_val = last_written.load(Ordering::Acquire);
+    // Final commit after writer stops must capture the final written values cleanly.
+    let final_vals = [
+        last_written[0].load(Ordering::Acquire),
+        last_written[1].load(Ordering::Acquire),
+        last_written[2].load(Ordering::Acquire),
+        last_written[3].load(Ordering::Acquire),
+    ];
     assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
 
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
@@ -3588,7 +3603,11 @@ fn disk_reclaim_concurrent_reads_and_writes_never_fault_or_lose_writes() {
 
     let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
-    for (off, expected) in [(0u64, final_val), (nb, 0x5Au8), (2 * nb, final_val)] {
+    let mut checks = vec![(nb, 0x5Au8)];
+    for (i, &node) in write_nodes.iter().enumerate() {
+        checks.push((node * nb, final_vals[i]));
+    }
+    for (off, expected) in checks {
         let mut buf = vec![0u8; ps as usize];
         assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
         assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
