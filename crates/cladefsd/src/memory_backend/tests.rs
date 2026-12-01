@@ -262,6 +262,12 @@ impl FakeVmm {
     /// Maps `entries` over region `region` as Firecracker does: inaccessible, registered, opened;
     /// and answers map `id`.
     fn apply(&self, id: u64, region: usize, entries: &[Entry], fds: &[File]) {
+        self.apply_entries(region, entries, fds);
+        protocol::send(&self.stream, &FromVmm::Mapped { id }, &[]).unwrap();
+    }
+
+    /// Applies `entries` over region `region` without sending `FromVmm::Mapped`.
+    fn apply_entries(&self, region: usize, entries: &[Entry], fds: &[File]) {
         let (base, size) = self.region(region);
         // UFFDIO_REGISTER_MODE_MISSING, WP, and MINOR.
         const MISSING: u64 = 1;
@@ -381,7 +387,6 @@ impl FakeVmm {
                 assert_eq!(opened, 0);
             }
         }
-        protocol::send(&self.stream, &FromVmm::Mapped { id }, &[]).unwrap();
     }
 
     /// Answers the backend's maps on a thread of its own, as Firecracker's reader does, until the
@@ -2144,18 +2149,21 @@ fn window_prefault_flood_must_not_starve_persist() {
     );
 }
 
-/// Review 349 #2067 / board 15538: a steady pipeline of `Persist` frames keeping the backend's
-/// `events` channel populated must not starve a synchronous F_DISK commit queued on `windows`.
+/// Review 349 #2067 / Review 350 #2068 / board 15538: while a `Persist` is in flight and both a
+/// second `Persist` (delivered ahead of `Mapped` so `self.persist_due` is populated before
+/// `Persist #1` returns) and a synchronous F_DISK commit (`window.commit_dirty_sync`) are already
+/// queued, `Vm::run` must service the disk commit before starting `Persist #2`.
 #[test]
 fn persist_flood_must_not_starve_disk_commit() {
+    use std::future::Future;
     use std::os::fd::AsFd;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let ps = page_size();
     const PAGES: u64 = 16;
+    const RAM_SIZE: u64 = 12 << 20;
+    const SECOND_NODE_OFFSET: u64 = 6 << 20;
     let disk_size = PAGES * ps;
-    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let versions = Versions::of(&vec![0x01u8; RAM_SIZE as usize], 0..0);
     let disk_path = versions.dir.path().join("persist-flood-disk");
     seed_disk_cell(&disk_path, disk_size, |blocks| {
         let image = pattern(0x51, disk_size as usize);
@@ -2173,64 +2181,99 @@ fn persist_flood_must_not_starve_disk_commit() {
         .unwrap();
     let cell = disk_embedded.open_cell().clone();
 
+    // Drive `vmm.stream` directly so we can pause `Persist #1` at its `ToVmm::Map` reply and
+    // deterministically queue both `Persist #2` and `commit_dirty_sync` before `Persist #1` exits.
     let windows = [("extents", disk_size)];
     let (vmm, serving) = versions.restore_with(versions.version, "persist-flood-vm", &windows);
-    let persisted = vmm.serve_maps();
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-    assert_eq!(runtime.block_on(window.disk("extents", cell.clone())), Ok(disk_size));
 
-    // Pipeline `Persist` frames continuously (4 in flight to keep `read_on`'s 4-slot `events`
-    // channel saturated).
-    let stop = Arc::new(AtomicBool::new(false));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let stop_flood = stop.clone();
-    let completed_flood = completed.clone();
-    let stream = vmm.stream.try_clone().unwrap();
-    let flooder = std::thread::spawn(move || {
-        for _ in 0..4 {
-            if protocol::send(&stream, &FromVmm::Persist { private: None }, &[]).is_err() {
-                return;
-            }
-        }
-        while !stop_flood.load(Ordering::Acquire) {
-            if persisted.recv_timeout(std::time::Duration::from_millis(200)).is_err() {
-                break;
-            }
-            completed_flood.fetch_add(1, Ordering::Release);
-            if protocol::send(&stream, &FromVmm::Persist { private: None }, &[]).is_err() {
-                break;
-            }
-        }
-    });
+    let waker = futures::task::noop_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut disk_fut = Box::pin(window.disk("extents", cell.clone()));
+    assert!(disk_fut.as_mut().poll(&mut cx).is_pending());
+    let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Map { id, region, entries } = msg else {
+        panic!("expected disk attach Map, got {msg:?}");
+    };
+    vmm.apply(id, region, &entries, &fds);
+    assert_eq!(runtime.block_on(disk_fut), Ok(disk_size));
 
-    // Wait until the persist pipeline is actively flowing before issuing a synchronous commit.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while completed.load(Ordering::Acquire) < 4 && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    assert!(
-        completed.load(Ordering::Acquire) >= 4,
-        "persist pipeline never started before issuing disk commit"
-    );
+    let dirty_page_at = |offset: u64, byte: u8| {
+        // SAFETY: `offset + ps <= RAM_SIZE`, staying within `FakeVmm`'s own guest RAM reservation.
+        let ptr = unsafe { vmm.base.as_ptr().add(offset as usize) };
+        // SAFETY: Replaces one page inside `FakeVmm`'s own reservation with a private anonymous
+        // page so `keep_private_pages` observes a dirty page without triggering a UFFD fault.
+        let mapped = unsafe {
+            libc::mmap(
+                ptr as *mut libc::c_void,
+                ps as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapped, libc::MAP_FAILED);
+        // SAFETY: The page was just mapped readable/writable for `ps` bytes.
+        unsafe { std::ptr::write(ptr, byte) };
+    };
 
+    // Start Persist #1 (dirtying node 0) and pause it at its `ToVmm::Map` reply.
+    dirty_page_at(0, 0x11);
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    let (msg, fds1) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Map { id: id1, region: reg1, entries: entries1 } = msg else {
+        panic!("expected Persist #1 Map on region 0, got {msg:?}");
+    };
+    assert_eq!(reg1, 0);
+    // Apply Persist #1's node-0 mapping before replying `Mapped` so Persist #1's post-`Mapped`
+    // `install` succeeds cleanly, while leaving `SECOND_NODE_OFFSET` in a distinct node.
+    vmm.apply_entries(reg1, &entries1, &fds1);
+
+    // While Persist #1 is blocked waiting for `Mapped { id: id1 }`:
+    // 1. Dirty a distinct tree node (`SECOND_NODE_OFFSET`) so Persist #2 will also block on its
+    //    own `ToVmm::Map` reply without disturbing Persist #1's node-0 installation.
+    // 2. Send Persist #2 ahead of `Mapped { id: id1 }` on the same stream so `wait_for_mapped`
+    //    deterministically stashes Persist #2 in `self.persist_due` before Persist #1 returns.
+    // 3. Poll `commit_dirty_sync` once so its `window::Request` is already in `self.windows`.
+    dirty_page_at(SECOND_NODE_OFFSET, 0x22);
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    let mut commit_fut = Box::pin(window.commit_dirty_sync("extents", cell.clone(), vec![0..ps]));
+    assert!(commit_fut.as_mut().poll(&mut cx).is_pending());
+
+    // Release Persist #1 and observe its `Persisted` reply, WITHOUT answering Persist #2's map.
+    protocol::send(&vmm.stream, &FromVmm::Mapped { id: id1 }, &[]).unwrap();
+    let (msg, _) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Persisted { result: res1 } = msg else {
+        panic!("expected Persist #1 Persisted, got {msg:?}");
+    };
+    assert!(res1.get("error").is_none(), "Persist #1 failed: {res1}");
+
+    // If `Vm::run` serviced Persist #2 before `serve_window`, Persist #2 would block waiting for
+    // its unanswered `ToVmm::Map` reply and `commit_fut` could never complete.
     let committed = runtime.block_on(async {
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            window.commit_dirty_sync("extents", cell.clone(), vec![0..ps]),
-        )
-        .await
+        tokio::time::timeout(std::time::Duration::from_secs(2), commit_fut).await
     });
-
-    stop.store(true, Ordering::Release);
-    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-    flooder.join().unwrap();
-    let _ = joined_within(serving, std::time::Duration::from_secs(30));
-
     assert_eq!(
         committed,
         Ok(Ok(())),
-        "synchronous F_DISK commit was starved while Persist frames stayed queued"
+        "synchronous F_DISK commit did not run before queued Persist #2"
     );
+
+    // Now finish Persist #2 cleanly.
+    let (msg, fds2) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Map { id: id2, region: reg2, entries: entries2 } = msg else {
+        panic!("expected Persist #2 Map, got {msg:?}");
+    };
+    vmm.apply(id2, reg2, &entries2, &fds2);
+    let (msg, _) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+    let ToVmm::Persisted { result: res2 } = msg else {
+        panic!("expected Persist #2 Persisted, got {msg:?}");
+    };
+    assert!(res2.get("error").is_none(), "Persist #2 failed: {res2}");
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
 }
 
 #[test]
