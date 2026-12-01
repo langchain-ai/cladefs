@@ -334,7 +334,6 @@ fn streams_past_the_protocols_bounds_are_closed() {
 }
 
 #[cfg(target_os = "linux")]
-#[ignore = "board 15067: authenticated stream reconnects during an in-flight request spawn unbounded threads"]
 #[test]
 fn audit_authenticated_reconnects_spawn_unbounded_threads() {
     let rig = Rig::new();

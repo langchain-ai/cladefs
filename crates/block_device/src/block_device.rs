@@ -466,6 +466,17 @@ impl BlockDevice {
     pub fn unfetch(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.fetches = inner.fetches.checked_sub(1).expect("a page fetched");
+        // Once the last fetched pointer is released on a mapped device, refresh any stale window
+        // chunks and free deferred dying extents that were held back while `fetches > 0`
+        // (board 15081).
+        if inner.fetches == 0
+            && self.window.is_some()
+            && inner.failed.is_none()
+            && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
+        {
+            self.refresh(&mut inner);
+            self.maybe_free_dying(&mut inner);
+        }
     }
 
     /// Reads into `buf` from `offset`, as far as the contents go: how many bytes it read.
@@ -711,11 +722,36 @@ impl BlockDevice {
             inner.pages.apply(plan);
             inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
         }
-        // Mapped again a batch at a time: read from memory or the extent device meanwhile.
-        if inner.pages.stale_chunks() >= REMAP_BATCH {
+        // Mapped again a batch at a time: read from memory or the extent device meanwhile. Also
+        // refresh when dying extents reached the free threshold and no fetched pointers are held,
+        // so stale window mappings are unmapped before freeing those extents (board 15081).
+        if inner.pages.stale_chunks() >= REMAP_BATCH
+            || (self.window.is_some()
+                && inner.fetches == 0
+                && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT))
+        {
             self.refresh(inner);
         }
+        self.maybe_free_dying(inner);
         Ok(())
+    }
+
+    /// Frees `inner.dying` once a full batch (or dying list) has accumulated, provided no DAX
+    /// window can still map those extents or hold active `fetch()` pointers into them
+    /// (board 15081).
+    fn maybe_free_dying(&self, inner: &mut Inner) {
+        if inner.failed.is_some() || inner.dying.is_empty() {
+            return;
+        }
+        if self.window.is_some() && (inner.fetches > 0 || inner.pages.stale_chunks() > 0) {
+            return;
+        }
+        if inner.list.is_some() || inner.dying.len() >= DYING_KEPT {
+            let dying = std::mem::take(&mut inner.dying);
+            let t_free = std::time::Instant::now();
+            inner.dying = block_on(free(&**self.device, &dying));
+            inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+        }
     }
 
     /// Commits the root naming `plan`'s tree: the plan's extents written first, the last write
@@ -773,13 +809,11 @@ impl BlockDevice {
                 return Err(error);
             }
         }
-        let t_free = std::time::Instant::now();
-        inner.dying = match list.is_some() || dying.len() >= DYING_KEPT {
-            true => block_on(free(device, &dying)),
-            false => dying,
-        };
-        inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+        inner.dying = dying;
         inner.list = list.map(|(extent, _)| extent);
+        if self.window.is_none() {
+            self.maybe_free_dying(inner);
+        }
         Ok(())
     }
 
@@ -1151,7 +1185,6 @@ mod tests {
     /// even while `inner.fetches > 0` prevents `refresh()` from remapping the window — freeing an
     /// extent on the extent device while the window still maps it and a reader holds `fetch()`.
     #[test]
-    #[ignore = "board 15081: commit_root frees dying extents while fetch() still pins them in the DAX window"]
     fn commit_root_does_not_free_extent_while_fetched_in_window() {
         let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
         let window = Box::new(crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32));

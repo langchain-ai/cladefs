@@ -1631,7 +1631,12 @@ impl Receiver {
             }
         };
         self.start += size_of::<Header>();
-        if header.len > MAX_PAYLOAD + size_of::<Header>() as u64 && header.len > most() {
+        // Coarse frame ceiling covering the largest valid protocol payload (`WRITE + WRITE_ROOT +
+        // REQUEST`, matching `codec::most_payload`; board 15133). Per-kind limits are enforced by
+        // `most()` / `admit`.
+        const MAX_FRAME_PAYLOAD: u64 =
+            MAX_PAYLOAD + cladefs_core::protocol::MAX_ROOT as u64 + REQUEST_BYTES as u64;
+        if header.len > MAX_FRAME_PAYLOAD && header.len > most() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a message too large"));
         }
         // Its descriptors came with its first bytes, which were read.
@@ -1724,7 +1729,11 @@ impl AsyncReceiver {
                 at += received;
             }
         }
-        if header.len > MAX_PAYLOAD + size_of::<Header>() as u64 {
+        // Cover the largest valid protocol payload (`MAX_PAYLOAD + MAX_ROOT + REQUEST_BYTES`,
+        // matching `codec::most_payload`; board 15133) before `admit` enforces per-kind limits.
+        const MAX_FRAME_PAYLOAD: u64 =
+            MAX_PAYLOAD + cladefs_core::protocol::MAX_ROOT as u64 + REQUEST_BYTES as u64;
+        if header.len > MAX_FRAME_PAYLOAD {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "a message too large"));
         }
         let admitted = admit(&header).await?;
@@ -2055,7 +2064,6 @@ mod tests {
 
     #[cfg(not(madsim))]
     #[test]
-    #[ignore = "board 15133: AsyncReceiver::receive rejects valid max-payload inline WRITE + WRITE_ROOT (> MAX_PAYLOAD + 72)"]
     fn async_receiver_accepts_max_payload_inline_write_with_root() {
         use std::io::Write as _;
 

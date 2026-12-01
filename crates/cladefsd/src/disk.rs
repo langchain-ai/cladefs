@@ -665,9 +665,21 @@ pub fn line() -> String {
 /// is under pressure, each allotment on it refused past its share; none otherwise (TASK-539.10).
 /// What its cells in no allotment take, the default tenant's, comes off first.
 fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) {
-    let on_disk: Vec<_> = (footprint::allotments_on(daemon.host.local()).into_iter())
+    // Only live tenants registered on `daemon` receive weighted shares under pressure; any
+    // non-live allotment still kept alive by closed cells on disk has its share cleared and its
+    // bytes accounted for in `others` so revoked tenants never starve live tenants (board 15125).
+    let live_disks: Vec<_> = daemon.disk.registry.lock().unwrap().alive().collect();
+    let on_disk: Vec<_> = allotments(&live_disks)
+        .into_iter()
         .filter(|allotment| Arc::ptr_eq(allotment.disk(), disk))
         .collect();
+    for allotment in footprint::allotments_on(daemon.host.local()) {
+        if Arc::ptr_eq(allotment.disk(), disk)
+            && !on_disk.iter().any(|live| Arc::ptr_eq(live, &allotment))
+        {
+            allotment.set_share(None);
+        }
+    }
     if !pressure {
         on_disk.iter().for_each(|allotment| allotment.set_share(None));
         return;
@@ -1025,7 +1037,6 @@ mod tests {
     /// that ever ran on the host, starving the remaining live tenant with `DiskFull::Share`
     /// (`ENOSPC`) while growing `allotments` unboundedly.
     #[test]
-    #[ignore = "board 15125: revoked tenants' allotments starve live tenant under disk pressure"]
     fn revoked_tenants_allotments_starve_live_tenant_under_disk_pressure() {
         let daemon = Daemon::new();
         let dir = tempfile::tempdir().unwrap();
@@ -1080,7 +1091,6 @@ mod tests {
     /// (`group: Option<Arc<Group>>`), permanently leaking the `Group`, all its `Allotment`s, and
     /// their `HostDisk` handles even after both `Disk` and `Daemon` are dropped.
     #[test]
-    #[ignore = "board 15126: strong Arc cycle between Group and Allotment leaks JBOD multi-disk tenants"]
     fn jbod_multi_disk_tenant_group_allotment_cycle_leaks_memory() {
         let daemon = Daemon::new();
         let dir = tempfile::tempdir().unwrap();

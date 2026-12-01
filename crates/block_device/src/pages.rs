@@ -1095,12 +1095,11 @@ impl Pages {
     pub async fn discard(&mut self, device: &dyn Device, chunks: Range<u64>) -> Result<(), Error> {
         let end = chunks.end.min(self::chunks(self.size, self.block_size()));
         let chunks = chunks.start..end.max(chunks.start);
-        let mut after = self.dirty.split_off(&chunks.start);
-        let tail = after.split_off(&chunks.end);
-        self.dirty.extend(tail);
-        self.free_dirty_slots(after);
         let mut discarded: Vec<Range<u64>> = Vec::new();
         let held = chunks.start..chunks.end.min(self.cut);
+        // Complete fallible tree lookups BEFORE mutating `self.dirty` and `self.holes` so a
+        // transient read failure never drops uncommitted writes and resurrects old committed data
+        // (board 15128).
         if held.end.saturating_sub(held.start) <= 64 {
             // Fast path for small discards (e.g. zero pages during flush): look up just the leaf
             // nodes for `held` instead of walking every slot of every level in `tree.visit`.
@@ -1127,6 +1126,10 @@ impl Pages {
                 })
                 .await?;
         }
+        let mut after = self.dirty.split_off(&chunks.start);
+        let tail = after.split_off(&chunks.end);
+        self.dirty.extend(tail);
+        self.free_dirty_slots(after);
         discarded.append(&mut self.holes);
         self.holes = merged(discarded);
         Ok(())
@@ -2179,7 +2182,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15128: Pages::discard clears self.dirty before fallible tree.visit, resurrecting overwritten committed data"]
     fn discard_failure_must_not_resurrect_overwritten_committed_data() {
         use std::sync::atomic::AtomicBool;
 

@@ -373,12 +373,20 @@ struct Held {
     refresh_at: Instant,
 }
 
+/// Maximum accepted OAuth/IMDS token lifetime (30 days). Larger untrusted `expires_in` values are
+/// refused instead of overflowing `Instant + Duration` (board 15095).
+const MAX_TOKEN_LIFETIME: Duration = Duration::from_secs(30 * 24 * 3600);
+
 impl Held {
     /// `token`, asked for at `asked` and good for `lifetime`: fetched again [`REFRESH_BEFORE`] it
     /// expires, or, if it lives less than twice that, half its lifetime in, so that a short-lived
-    /// one is used, not fetched at every call (board 8475).
+    /// one is used, not fetched at every call (board 8475). Uses bounded checked arithmetic so an
+    /// overflowing duration can never panic (board 15095).
     fn new(token: Zeroizing<String>, asked: Instant, lifetime: Duration) -> Self {
-        Self { token, refresh_at: asked + lifetime - REFRESH_BEFORE.min(lifetime / 2) }
+        let effective = lifetime.min(MAX_TOKEN_LIFETIME);
+        let refresh_in = effective.saturating_sub(REFRESH_BEFORE.min(effective / 2));
+        let refresh_at = asked.checked_add(refresh_in).unwrap_or(asked);
+        Self { token, refresh_at }
     }
 }
 
@@ -596,11 +604,35 @@ impl Tokens {
     /// one the fetch going gets, or a fetch started now, which those asking meanwhile share
     /// (board 8475).
     async fn token(&self, audience: &'static str) -> Result<Zeroizing<String>, String> {
+        /// Clears `slot.fetching` if polling `fetch` panics or the sole waiter is cancelled,
+        /// preventing a poisoned `Shared` future from bricking future token fetches (board 15095).
+        struct ClearFetching<'a> {
+            slots: &'a Mutex<HashMap<&'static str, Slot>>,
+            audience: &'static str,
+            fetch: &'a Fetch,
+            armed: bool,
+        }
+        impl Drop for ClearFetching<'_> {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if std::thread::panicking() || self.fetch.strong_count().is_some_and(|n| n <= 2) {
+                    let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(slot) = slots.get_mut(self.audience)
+                        && slot.fetching.as_ref().is_some_and(|going| going.ptr_eq(self.fetch))
+                    {
+                        slot.fetching = None;
+                    }
+                }
+            }
+        }
+
         if let Source::Static(token) = &self.fetcher.source {
             return Ok(token.clone());
         }
         let fetch = {
-            let mut slots = self.slots.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
             let slot = slots.entry(audience).or_default();
             if let Some(held) = &slot.held
                 && Instant::now() < held.refresh_at
@@ -611,10 +643,12 @@ impl Tokens {
             let start = move || async move { fetcher.fetch(audience).await }.boxed().shared();
             slot.fetching.get_or_insert_with(start).clone()
         };
+        let mut clear = ClearFetching { slots: &self.slots, audience, fetch: &fetch, armed: true };
         let fetched = fetch.clone().await;
+        clear.armed = false;
         // The first to see its fetch end keeps what it got, and ends it: a failure is not kept,
         // the next call fetching anew.
-        let mut slots = self.slots.lock().unwrap();
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let slot = slots.entry(audience).or_default();
         if slot.fetching.as_ref().is_some_and(|going| going.ptr_eq(&fetch)) {
             slot.fetching = None;
@@ -735,6 +769,12 @@ impl Fetcher {
         let seconds = seconds.ok_or_else(|| {
             Failed::refused("the authority's answer: its expires_in is no number of seconds".into())
         })?;
+        if seconds > MAX_TOKEN_LIFETIME.as_secs() {
+            return Err(Failed::refused(format!(
+                "the authority's answer: expires_in {seconds}s exceeds maximum {}s",
+                MAX_TOKEN_LIFETIME.as_secs()
+            )));
+        }
         Ok(Held::new(Zeroizing::new(parsed.access_token), asked, Duration::from_secs(seconds)))
     }
 }
