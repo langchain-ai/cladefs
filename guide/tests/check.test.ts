@@ -19,9 +19,8 @@ const none: Evidence = { mutants: [], mutations: [], specs: [], deadEnds: [], do
 describe("the content check", () => {
   test("the guide's content matches the repo", () => {
     const evidence = readEvidence();
-    const traces = evidence.mutations.filter((m) => m.spec === "dax-cow").map((m) => `${m.spec}/${m.name}`);
-    expect(checkContent(REPO, GUIDE, { anchors, invariants, layers, mutants: {}, traces }, evidence)).toEqual([]);
-  });
+    expect(checkContent(REPO, GUIDE, { anchors, invariants, layers, mutants: {}, traces: [] }, evidence)).toEqual([]);
+  }, 30_000);
 
   test("an anchor whose snippet is missing, or repeated, fails it", () => {
     const repo = mkdtempSync(join(tmpdir(), "guide-check-"));

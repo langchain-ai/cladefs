@@ -22,7 +22,6 @@ cladefs_rust_library(
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = [
         "//crates/fprint",
-        "//crates/fuchsia-sync:fuchsia_sync",
     ] + all_crate_deps(normal = True),
 )
 
@@ -32,7 +31,5 @@ cladefs_rust_test(
     crate = ":storage_device",
     crate_features = ["fake-device"],
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
-    deps = [
-        "//crates/fuchsia-async:fuchsia_async",
-    ] + all_crate_deps(normal_dev = True),
+    deps = all_crate_deps(normal_dev = True),
 )

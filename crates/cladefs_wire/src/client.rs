@@ -581,9 +581,8 @@ impl CellClient {
     /// [`CellClient::window_mappings_quiescent`], also returning whether the guest's filesystem is
     /// frozen on the connection's stream (`MAPPINGS_FROZEN`, board 15014).
     pub fn window_mappings_quiescent_with_frozen(&self) -> Result<(Vec<WindowMapping>, bool)> {
-        let reply = self
-            .client
-            .request_blocking(&Request::Mappings { quiescent: true, release: false })?;
+        let reply =
+            self.client.request_blocking(&Request::Mappings { quiescent: true, release: false })?;
         let frozen = reply.header.flags & MAPPINGS_FROZEN != 0;
         let mappings = crate::codec::mappings(&reply.payload).map_err(|_| Errno::EIO)?;
         Ok((mappings, frozen))
@@ -593,9 +592,8 @@ impl CellClient {
     /// and dropping its extent placements in the memory backend before replying
     /// (`MAPPINGS_RELEASE`, board 15204).
     pub fn window_mappings_quiescent_and_release(&self) -> Result<(Vec<WindowMapping>, bool)> {
-        let reply = self
-            .client
-            .request_blocking(&Request::Mappings { quiescent: true, release: true })?;
+        let reply =
+            self.client.request_blocking(&Request::Mappings { quiescent: true, release: true })?;
         let frozen = reply.header.flags & MAPPINGS_FROZEN != 0;
         let mappings = crate::codec::mappings(&reply.payload).map_err(|_| Errno::EIO)?;
         Ok((mappings, frozen))
@@ -1117,9 +1115,10 @@ impl DaemonConnection {
         self.opening(cell_dir.as_ref(), Opening::Existing)
     }
 
-    /// The cell at `cell_dir`, created with `capacity` bytes if it doesn't exist.
+    /// The cell at `cell_dir`, created as a disk cell (`Kind::Disk`) with `capacity` bytes if it
+    /// doesn't exist.
     pub fn open(self, cell_dir: impl AsRef<Path>, capacity: u64) -> Result<CellClient, Error> {
-        self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Fxfs))
+        self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
     }
 
     /// Opens an existing managed cell `cell` by its `(tenant, cell)` ID without passing a host
@@ -1128,11 +1127,11 @@ impl DaemonConnection {
         self.opening(Path::new(&cell.to_string()), Opening::Existing)
     }
 
-    /// Creates and opens a new managed Fxfs cell for `tenant` with `capacity` bytes on a disk
-    /// chosen automatically by the daemon (hotbed question 547).
+    /// Creates and opens a new managed disk cell (`Kind::Disk`) for `tenant` with `capacity` bytes
+    /// on a disk chosen automatically by the daemon (hotbed question 547).
     pub fn create_cell(self, tenant: u64, capacity: u64) -> Result<CellClient, Error> {
         let target = cladefs_core::CellId { tenant, id: 0 }.to_string();
-        self.opening(Path::new(&target), Opening::Create(capacity, Kind::Fxfs))
+        self.opening(Path::new(&target), Opening::Create(capacity, Kind::Disk))
     }
 
     /// Creates and opens a new managed memory cell for `tenant` with `capacity` bytes on a disk

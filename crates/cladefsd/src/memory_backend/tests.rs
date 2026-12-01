@@ -8,10 +8,9 @@
 //! map answered.
 
 use super::protocol::{self, Entry, FromVmm, GuestRegion, ToVmm};
-use super::window::WindowEntry;
 use crate::server::{default_tenant, serve};
+use cladefs_core::Errno;
 use cladefs_core::pages::page_size;
-use cladefs_core::{Errno, ExtentId};
 use cladefs_wire::memory_cell::MemoryCell;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
@@ -564,51 +563,6 @@ impl Versions {
         let limits = super::Limits { persist: PERSIST_DEADLINE, ..super::Limits::default() };
         let (backend, serving) = self.serve_fork_limited(self.version, name, limits, self.size);
         (std::sync::Arc::new(FakeVmm::start_eager(&backend, self.size)), serving)
-    }
-
-    /// A VM restored from version `version`, as [`Versions::restore_with`] does, made by a persist
-    /// of a VM with `windows`: its image its memory's, its windows', and their record's page.
-    fn restore_persisted(
-        &self,
-        version: cladefs_core::CellVersion,
-        name: &str,
-        windows: &[(&str, u64)],
-    ) -> (std::sync::Arc<FakeVmm>, std::thread::JoinHandle<Result<(), String>>) {
-        let limits = super::Limits { persist: PERSIST_DEADLINE, ..super::Limits::default() };
-        let image = self.size + windows.iter().map(|(_, len)| len).sum::<u64>() + page_size();
-        let (backend, serving) = self.serve_fork_limited(version, name, limits, image);
-        (std::sync::Arc::new(FakeVmm::start_with(&backend, self.size, windows)), serving)
-    }
-
-    /// A cell of the daemon's, named `name`, holding `image`, as an extent device's cell is,
-    /// whose extents a window maps: embedded, and the extents of its image, each run of the image
-    /// an extent's bytes from its offset, by where the run is in it.
-    fn device(
-        &self,
-        name: &str,
-        image: &[u8],
-    ) -> (std::sync::Arc<crate::embedded::EmbeddedCell>, Vec<(std::ops::Range<u64>, ExtentId, u64)>)
-    {
-        let path = self.dir.path().join(name);
-        let cell = MemoryCell::open(&self.socket, &path, image.len() as u64).unwrap();
-        cell.write(0, image).unwrap();
-        cell.commit().unwrap();
-        cell.close().unwrap();
-        let tenant = default_tenant().unwrap();
-        let embed =
-            crate::embedded::embed_at(tenant.daemon(), &path, tenant.memory_arena().clone());
-        let embedded = tenant.daemon().runtime().handle().block_on(embed).unwrap();
-        let device = storage_device::DeviceHolder::new(embedded.device().unwrap());
-        let blocks = block_device::BlockDevice::open(device, Default::default()).unwrap();
-        let extents = (blocks.runs(0, image.len() as u64).unwrap().into_iter())
-            .filter_map(|(range, contents)| match contents {
-                Some(block_device::Contents::Extent { extent, offset }) => {
-                    Some((range, ExtentId { cell: extent.cell, sequence: extent.sequence }, offset))
-                }
-                _ => None,
-            })
-            .collect();
-        (embedded, extents)
     }
 
     /// A fork of version `version` of the memory cell, named `name`, served by a memory backend,
@@ -1387,109 +1341,6 @@ fn own_pidfd() -> std::os::fd::OwnedFd {
     unsafe { std::os::fd::OwnedFd::from_raw_fd(fd as i32) }
 }
 
-/// Whether the page at `addr` is mapped inaccessible, as /proc/self/maps says: an entry of
-/// nothing's.
-fn inaccessible(addr: usize) -> bool {
-    let maps = std::fs::read_to_string("/proc/self/maps").unwrap();
-    for line in maps.lines() {
-        let fields: Vec<&str> = line.split_whitespace().collect();
-        let (start, end) = fields[0].split_once('-').unwrap();
-        let (start, end) =
-            (usize::from_str_radix(start, 16).unwrap(), usize::from_str_radix(end, 16).unwrap());
-        if (start..end).contains(&addr) {
-            return fields[1].starts_with("---");
-        }
-    }
-    panic!("{addr:#x} isn't mapped");
-}
-
-/// Board 14696: a VM's window, a pmem region its memory backend lists nothing at first, changed
-/// as its extent device's stream asks. Extents mapped read their bytes from the arena's pages,
-/// shared. Zeros and nothing mapped over some of them leave the rest as it was, its pages
-/// installed where they were after an eviction too, and ahead of the guest's touches by a
-/// prefault. A change of a window the VM hasn't, or not
-/// of whole pages of it, is refused, nothing changed.
-#[test]
-fn windows_map_what_their_streams_ask() {
-    use std::os::fd::AsFd;
-    let ps = page_size();
-    const PAGES: u64 = 32;
-    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let image: Vec<u8> =
-        (0..PAGES).flat_map(|page| pattern(0x40 ^ page as u8, ps as usize)).collect();
-    let (device, extents) = versions.device("device", &image);
-    let window_len = 2 * PAGES * ps;
-    let (vmm, _serving) =
-        versions.restore_with(versions.version, "one", &[("extents", window_len)]);
-    vmm.serve_maps();
-    let tenant = default_tenant().unwrap();
-    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap();
-    let window = window.expect("the VM's windows");
-    assert_eq!(window.len("extents"), Some(window_len));
-    assert_eq!(window.len("root"), None);
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let cell = device.open_cell().clone();
-    let map = |device: &str, entries: Vec<WindowEntry>| {
-        runtime.block_on(window.map(device, cell.clone(), entries))
-    };
-    assert!(inaccessible(vmm.window_addr(0, 0)), "a window maps nothing at first");
-
-    // The image's extents, mapped from the window's page PAGES on.
-    let base = PAGES * ps;
-    let entries = (extents.iter())
-        .map(|(range, extent, offset)| WindowEntry::Extent {
-            at: base + range.start,
-            len: range.end - range.start,
-            extent: *extent,
-            offset: *offset,
-        })
-        .collect();
-    assert_eq!(map("extents", entries), Ok(()));
-    let read = |range: std::ops::Range<u64>| vmm.read_window(0, range.start, range.end);
-    assert!(read(base..base + PAGES * ps) == image, "the window reads the extents' bytes");
-    for page in [0, 7, PAGES - 1] {
-        assert!(maps_file_page(vmm.window_addr(0, base + page * ps)), "page {page} is a copy");
-    }
-
-    // Zeros and nothing over some of it: the rest as it was, after an eviction too.
-    let (zeros, none) = (base + 4 * ps..base + 8 * ps, base + 12 * ps..base + 14 * ps);
-    let changes = vec![
-        WindowEntry::Zeros { at: zeros.start, len: zeros.end - zeros.start },
-        WindowEntry::Unmap { at: none.start, len: none.end - none.start },
-    ];
-    assert_eq!(map("extents", changes), Ok(()));
-    cladefs_core::cache::evict_least_used(None, |_| false);
-    for page in [0, 8, 14] {
-        let at = vmm.window_addr(0, base + page * ps);
-        assert!(!resident(at), "page {page} wasn't evicted");
-    }
-    // A prefault installs what it names ahead of the guest's touches: in its turn, before a change
-    // asked after it, which it doesn't wait for.
-    assert!(!installed(vmm.window_addr(0, base)), "page 0 is installed, evicted");
-    window.prefault("extents", cell.clone(), base, 4 * ps);
-    assert_eq!(map("root", vec![]), Err(Errno::ENOENT));
-    for page in 0..4 {
-        let at = vmm.window_addr(0, base + page * ps);
-        assert!(installed(at), "page {page} wasn't prefaulted");
-    }
-    let mut expected = image.clone();
-    expected[(4 * ps) as usize..(8 * ps) as usize].fill(0);
-    assert!(read(base..none.start) == expected[..(12 * ps) as usize], "before the unmapped range");
-    assert!(read(none.end..base + PAGES * ps) == expected[(14 * ps) as usize..], "after it");
-    assert!(inaccessible(vmm.window_addr(0, none.start)), "an unmapped range maps nothing");
-    for page in [0, 3, 8, 11, 14, PAGES - 1] {
-        let at = vmm.window_addr(0, base + page * ps);
-        assert!(maps_file_page(at), "page {page} is a copy after the change");
-    }
-
-    // Refused: a window it hasn't, a change not of whole pages, or past the window.
-    let one = |at: u64, len: u64| vec![WindowEntry::Zeros { at, len }];
-    assert_eq!(map("root", one(0, ps)), Err(Errno::ENOENT));
-    assert_eq!(map("extents", one(base + 1, ps)), Err(Errno::EINVAL));
-    assert_eq!(map("extents", one(window_len - ps, 2 * ps)), Err(Errno::EINVAL));
-    assert!(read(base..base + 4 * ps) == image[..(4 * ps) as usize], "a refusal changed it");
-}
-
 /// How many mappings of this process's are in the `len` bytes at `addr`, as /proc/self/maps says:
 /// the VM process's, the test's own, which its kernel merges where it can.
 fn mappings_in(addr: usize, len: u64) -> usize {
@@ -1505,87 +1356,6 @@ fn mappings_in(addr: usize, len: u64) -> usize {
             start < end && stop > addr
         })
         .count()
-}
-
-/// Stores `bytes` at `at` in window `window` of `vmm`'s, as its guest would.
-fn store_window(vmm: &FakeVmm, window: usize, at: u64, bytes: &[u8]) {
-    for (i, byte) in bytes.iter().enumerate() {
-        // SAFETY: Its window's memory, whose faults the backend serves.
-        unsafe { (vmm.window_addr(window, at + i as u64) as *mut u8).write_volatile(*byte) };
-    }
-}
-
-/// Board 14696: a persist keeps what a VM's window maps, and what its guest stored there, and a VM
-/// restored from its version maps the window so: zeros, and the pages stored, from the version's
-/// image, at once; its extents once its stream names its cell, before which they map nothing.
-/// The VM persisted reads what it did, the pages its guest stored shared again from the image.
-#[test]
-fn windows_are_kept_by_persists_and_restored() {
-    use std::os::fd::AsFd;
-    let ps = page_size();
-    const PAGES: u64 = 32;
-    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let image: Vec<u8> =
-        (0..PAGES).flat_map(|page| pattern(0x40 ^ page as u8, ps as usize)).collect();
-    let (device, extents) = versions.device("device", &image);
-    let windows = [("extents", 2 * PAGES * ps)];
-    let (a, a_serving) = versions.restore_with(versions.version, "one", &windows);
-    let persisted = a.serve_maps();
-    let tenant = default_tenant().unwrap();
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let cell = device.open_cell().clone();
-    let window = || tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-
-    // The image's extents from the window's page PAGES on, zeros in its first four pages.
-    let base = PAGES * ps;
-    let mut entries: Vec<WindowEntry> = (extents.iter())
-        .map(|(range, extent, offset)| WindowEntry::Extent {
-            at: base + range.start,
-            len: range.end - range.start,
-            extent: *extent,
-            offset: *offset,
-        })
-        .collect();
-    entries.push(WindowEntry::Zeros { at: 0, len: 4 * ps });
-    assert_eq!(runtime.block_on(window().map("extents", cell.clone(), entries)), Ok(()));
-    // The guest's stores: over an extent's page, and a page of zeros.
-    let (stored, zero_stored) = (pattern(0xa1, ps as usize), pattern(0xb2, ps as usize));
-    store_window(&a, 0, base + 3 * ps, &stored);
-    store_window(&a, 0, ps, &zero_stored);
-    let mut extents_read = image.clone();
-    extents_read[(3 * ps) as usize..(4 * ps) as usize].copy_from_slice(&stored);
-    let mut zeros_read = vec![0; (4 * ps) as usize];
-    zeros_read[ps as usize..(2 * ps) as usize].copy_from_slice(&zero_stored);
-
-    let result = a.persist(&persisted);
-    let version: cladefs_core::CellVersion =
-        serde_json::from_value(result.clone()).unwrap_or_else(|_| panic!("{result}"));
-    assert!(
-        a.read_window(0, base, base + PAGES * ps) == extents_read,
-        "the VM persisted's extents"
-    );
-    assert!(a.read_window(0, 0, 4 * ps) == zeros_read, "the VM persisted's zeros");
-    for at in [base + 3 * ps, ps] {
-        assert!(maps_file_page(a.window_addr(0, at)), "the page stored at {at:#x} is private");
-    }
-    // Its VM gone, whose windows go with it: the restored VM's are this process's too.
-    a.stream.shutdown(std::net::Shutdown::Both).unwrap();
-    let within = std::time::Duration::from_secs(30);
-    assert_eq!(joined_within(a_serving, within), Ok(()));
-
-    let (c, _c_serving) = versions.restore_persisted(version, "two", &windows);
-    c.serve_maps();
-    assert!(c.read_window(0, 0, 4 * ps) == zeros_read, "the VM restored's zeros");
-    assert_eq!(c.read_window(0, base + 3 * ps, base + 4 * ps), stored, "the page stored");
-    assert!(maps_file_page(c.window_addr(0, base + 3 * ps)), "the page stored isn't shared");
-    for at in [base, base + 4 * ps, base + (PAGES - 1) * ps] {
-        assert!(inaccessible(c.window_addr(0, at)), "{at:#x} maps before its stream's cell");
-    }
-    assert_eq!(runtime.block_on(window().restore("extents", cell.clone())), Ok(()));
-    assert!(c.read_window(0, base, base + PAGES * ps) == extents_read, "the VM restored's extents");
-    assert!(inaccessible(c.window_addr(0, 4 * ps)), "a range unmapped before maps");
-    assert_eq!(runtime.block_on(window().restore("extents", cell)), Ok(()), "a second restore");
-    assert_eq!(c.read_window(0, base, base + ps), image[..ps as usize], "after a second restore");
 }
 
 /// Board 14703: a VM whose image is fragmented past its guest memory's budget is served, each node
@@ -1628,41 +1398,6 @@ fn guest_memory_past_its_budget_is_written_again() {
     let (restored, _restored_serving) = versions.restore_limited(version, "two", &[], limits);
     restored.serve_maps();
     assert!(restored.read(0, size) == expected, "the VM restored reads what was stored");
-}
-
-/// Board 14703: a change to a VM's window that would pass its windows' budget is refused with
-/// `ENOMEM`, nothing of it changed; unmapping makes room again, the ranges of nothing beside each
-/// other one mapping.
-#[test]
-fn window_maps_past_their_budget_are_refused() {
-    use std::os::fd::AsFd;
-    let ps = page_size();
-    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let (device, _) = versions.device("device", &pattern(2, ps as usize));
-    let budget = super::Budget { memory: 1024, windows: 8 };
-    let limits =
-        super::Limits { persist: PERSIST_DEADLINE, mappings: budget, ..super::Limits::default() };
-    let windows = [("extents", 64 * ps)];
-    let (vmm, _serving) = versions.restore_limited(versions.version, "one", &windows, limits);
-    vmm.serve_maps();
-    let tenant = default_tenant().unwrap();
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-    let cell = device.open_cell().clone();
-    let change =
-        |entry: WindowEntry| runtime.block_on(window.map("extents", cell.clone(), vec![entry]));
-    let zeros = |page: u64| WindowEntry::Zeros { at: page * ps, len: ps };
-    // Nothing, then each page of zeros apart two mappings more: itself, and the nothing after it.
-    for page in [0, 2, 4, 6] {
-        assert_eq!(change(zeros(page)), Ok(()), "page {page}");
-    }
-    assert_eq!(change(zeros(8)), Err(Errno::ENOMEM));
-    assert!(inaccessible(vmm.window_addr(0, 8 * ps)), "a change refused mapped");
-    for page in [4, 6] {
-        assert_eq!(change(WindowEntry::Unmap { at: page * ps, len: ps }), Ok(()), "page {page}");
-    }
-    assert_eq!(change(zeros(8)), Ok(()), "a change once there is room");
-    assert_eq!(vmm.read_window(0, 8 * ps, 9 * ps), vec![0; ps as usize]);
 }
 
 /// What a VM process of the test's in a process of its own does ([`child_vmm`]): its role, then
@@ -2185,208 +1920,6 @@ fn live_eager_vm_must_not_read_reused_subslab_after_cache_revoke() {
 }
 
 #[test]
-#[ignore = "board 15131: memory_backend::Vm::restore_window exceeds ToVmm::MAX (64 MiB) when restoring multi-part extents"]
-fn restore_window_with_multipart_extents_must_not_exceed_to_vmm_max() {
-    use cladefs_core::VolatileSlice;
-    use cladefs_core::open_cell::OpenCell;
-    use std::collections::BTreeMap;
-    use std::os::fd::AsFd;
-
-    let ps = page_size();
-    let ram_size = 16 * ps;
-    let versions = Versions::of(&pattern(1, ram_size as usize), 0..0);
-
-    // Create a single 64 MiB extent (64 x 1 MiB parts) in a device cell.
-    let dev_path = versions.dir.path().join("multipart-device");
-    MemoryCell::open(&versions.socket, &dev_path, OpenCell::MAX_EXTENT).unwrap().close().unwrap();
-    let tenant = default_tenant().unwrap();
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let dev_embedded = runtime
-        .block_on(crate::embedded::embed_at(
-            tenant.daemon(),
-            &dev_path,
-            tenant.memory_arena().clone(),
-        ))
-        .unwrap();
-    let dev_cell = dev_embedded.open_cell().clone();
-    let ext_id =
-        ExtentId { cell: dev_cell.cell().id, sequence: dev_cell.info().unwrap().next_sequence };
-    let big = vec![0x5Au8; OpenCell::MAX_EXTENT as usize];
-    let slice = [VolatileSlice::from(&big[..])];
-    runtime.block_on(dev_cell.write(ext_id, 0, &slice)).unwrap();
-    runtime.block_on(dev_cell.commit_ordered(None)).unwrap();
-
-    // Build a persisted window record with 16,384 non-overlapping mappings of that 64 MiB extent.
-    // `restore_window` chunks by `MAP_RANGES = 16384` `WindowEntry`s, so all 16,384 entries land
-    // in a single `ToVmm::Map` frame of 16,384 * 64 = 1,048,576 `Entry::File` items (~90+ MiB JSON
-    // > `ToVmm::MAX = 64 MiB`).
-    const RANGES: u64 = 16_384;
-    let ext_len = OpenCell::MAX_EXTENT;
-    let window_size = RANGES * ext_len;
-    let mut ranges = super::record::Ranges::new();
-    for i in 0..RANGES {
-        ranges.insert(
-            i * ext_len,
-            (ext_len, super::record::Mapped::Extent { extent: ext_id, offset: 0 }),
-        );
-    }
-    let rec = super::record::Record { windows: BTreeMap::from([("extents".to_owned(), ranges)]) };
-    let encoded = rec.encode(ps as usize).unwrap();
-
-    // Fork a memory cell and write the window record at `record::at(ram_size + window_size, ps)`.
-    let mem_path = versions.dir.path().join("multipart-vm");
-    MemoryCell::open_forked(&versions.socket, &mem_path, versions.version, versions.size)
-        .unwrap()
-        .close()
-        .unwrap();
-    let mem_embedded = runtime
-        .block_on(crate::embedded::embed_at(
-            tenant.daemon(),
-            &mem_path,
-            tenant.memory_arena().clone(),
-        ))
-        .unwrap();
-    {
-        let device = storage_device::DeviceHolder::new(mem_embedded.device().unwrap());
-        let blocks = block_device::BlockDevice::open(device, Default::default()).unwrap();
-        let rec_at = super::record::at(ram_size + window_size, ps);
-        blocks.resize(rec_at + encoded.len() as u64).unwrap();
-        blocks.write(rec_at, &encoded).unwrap();
-        blocks.flush().unwrap();
-    }
-
-    let backend_sock = versions.dir.path().join("multipart.sock");
-    let listening = super::Listening {
-        listener: UnixListener::bind(&backend_sock).unwrap(),
-        socket: backend_sock.clone(),
-    };
-    let limits = super::Limits {
-        persist: PERSIST_DEADLINE,
-        mappings: super::Budget { memory: 1024, windows: 2_000_000 },
-        ..super::Limits::default()
-    };
-    let serving = super::serve(listening, tenant.clone(), mem_embedded, limits);
-
-    // Lightweight VMM handshake responder (answers `ToVmm::Map` without mmap'ing 1 TiB).
-    let stream = UnixStream::connect(&backend_sock).unwrap();
-    let uffd = userfaultfd();
-    let regions = vec![
-        GuestRegion {
-            base_host_virt_addr: ps,
-            size: ram_size as usize,
-            offset: 0,
-            page_size: ps as usize,
-            pmem_id: None,
-        },
-        GuestRegion {
-            base_host_virt_addr: ram_size + ps,
-            size: window_size as usize,
-            offset: ram_size,
-            page_size: ps as usize,
-            pmem_id: Some("extents".into()),
-        },
-    ];
-    protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
-    // Answer initial Lazy + None region maps.
-    for _ in 0..2 {
-        let (msg, _) = protocol::recv::<ToVmm>(&stream).unwrap();
-        let ToVmm::Map { id, .. } = msg else { panic!("expected Map, got {msg:?}") };
-        protocol::send(&stream, &FromVmm::Mapped { id }, &[]).unwrap();
-    }
-    let responder_stream = stream.try_clone().unwrap();
-    let responder = std::thread::spawn(move || {
-        while let Ok((msg, _)) = protocol::recv::<ToVmm>(&responder_stream) {
-            if let ToVmm::Map { id, .. } = msg {
-                if protocol::send(&responder_stream, &FromVmm::Mapped { id }, &[]).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-
-    // Wait briefly for windows to register, then invoke `window.restore`.
-    let window = loop {
-        if let Some(w) = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap() {
-            break w;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    };
-    let restored = runtime.block_on(window.restore("extents", dev_cell));
-
-    let _ = stream.shutdown(std::net::Shutdown::Both);
-    let _ = responder.join();
-    let ended = joined_within(serving, std::time::Duration::from_secs(30));
-
-    assert_eq!(
-        restored,
-        Ok(()),
-        "restore_window failed for 16,384 multi-part extents because chunking by MAP_RANGES \
-         exceeded ToVmm::MAX (64 MiB); backend ended with {ended:?}"
-    );
-}
-
-#[test]
-#[ignore = "board 15132: Window::prefault unbounded channel starves Persist in Vm::run()"]
-fn window_prefault_flood_must_not_starve_persist() {
-    use std::os::fd::AsFd;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let ps = page_size();
-    const PAGES: u64 = 16;
-    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let image = pattern(0x42, (PAGES * ps) as usize);
-    let (device, extents) = versions.device("prefault-dev", &image);
-    let windows = [("extents", PAGES * ps)];
-    let (vmm, serving) = versions.restore_with(versions.version, "prefault-vm", &windows);
-    let persisted = vmm.serve_maps();
-    let tenant = default_tenant().unwrap();
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let cell = device.open_cell().clone();
-    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-
-    let entries: Vec<WindowEntry> = extents
-        .iter()
-        .map(|(range, extent, offset)| WindowEntry::Extent {
-            at: range.start,
-            len: range.end - range.start,
-            extent: *extent,
-            offset: *offset,
-        })
-        .collect();
-    assert_eq!(runtime.block_on(window.map("extents", cell.clone(), entries)), Ok(()));
-
-    // Continuously enqueue fire-and-forget `Window::prefault` hints (modeling a guest sending
-    // `PREFAULT` messages over its extent stream). Because `Window.requests` is unbounded and
-    // `Vm::run()` drains `while let Ok(req) = self.windows.try_recv()` without checking
-    // `self.events`, `Event::Persist` is starved indefinitely.
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flood = stop.clone();
-    let flood_window = window.clone();
-    let flood_cell = cell.clone();
-    let flooder = std::thread::spawn(move || {
-        while !stop_flood.load(Ordering::Relaxed) {
-            flood_window.prefault("extents", flood_cell.clone(), 0, PAGES * ps);
-        }
-    });
-
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
-    let got = persisted.recv_timeout(std::time::Duration::from_millis(500));
-
-    stop.store(true, Ordering::Relaxed);
-    flooder.join().unwrap();
-    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-    let _ = joined_within(serving, std::time::Duration::from_secs(30));
-
-    assert!(
-        got.is_ok(),
-        "Persist was starved past 500ms while Window::prefault flooded the unbounded \
-         self.windows channel (Vm::run drains try_recv() without checking self.events)"
-    );
-}
-
-#[test]
 #[ignore = "board 15170: UFFD fault during persist installs private zero page and resumes VM with corrupted RAM"]
 fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
     let ps = page_size();
@@ -2475,106 +2008,6 @@ fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
 }
 
 #[test]
-#[ignore = "board 15173: Vm::commit_image mutates region.mapped before blocks.flush(), corrupting subsequent snapshots"]
-fn failed_commit_image_must_not_corrupt_window_mapped_state() {
-    use std::os::fd::AsFd;
-
-    struct ClearLimit(std::sync::Arc<local_cell::footprint::Allotment>);
-    impl Drop for ClearLimit {
-        fn drop(&mut self) {
-            self.0.set_limit(None);
-        }
-    }
-
-    let ps = page_size();
-    const PAGES: u64 = 8;
-    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let image: Vec<u8> =
-        (0..PAGES).flat_map(|page| pattern(0x40 ^ page as u8, ps as usize)).collect();
-    let (device, extents) = versions.device("commit-image-dev", &image);
-    let windows = [("extents", PAGES * ps)];
-    let (a, a_serving) = versions.restore_with(versions.version, "commit-image-a", &windows);
-    let persisted = a.serve_maps();
-    let tenant = default_tenant().unwrap();
-    let allotment =
-        local_cell::footprint::allotment_on(tenant.daemon().host.local(), versions.dir.path())
-            .unwrap();
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let cell = device.open_cell().clone();
-    let window = || tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-
-    let entries: Vec<WindowEntry> = extents
-        .iter()
-        .map(|(range, extent, offset)| WindowEntry::Extent {
-            at: range.start,
-            len: range.end - range.start,
-            extent: *extent,
-            offset: *offset,
-        })
-        .collect();
-    assert_eq!(runtime.block_on(window().map("extents", cell.clone(), entries)), Ok(()));
-
-    // Dirty page 0 of the window so `keep_private` stages it into `blocks` and `commit_image`
-    // rewrites `region.mapped[0..ps]` from `Mapped::Extent` to `Mapped::Image`.
-    let dirty = pattern(0xA1, ps as usize);
-    store_window(&a, 0, 0, &dirty);
-
-    // Force `blocks.flush()` inside `commit_image` to fail transiently with ENOSPC while
-    // `keep_private` (which only stages in-memory `BlockDevice` writes) and `region.mapped`
-    // mutation have already run.
-    let failed = {
-        let _guard = ClearLimit(allotment.clone());
-        allotment.set_limit(Some(1));
-        a.persist(&persisted)
-    };
-    assert!(
-        failed.get("error").is_some(),
-        "Persist #1 must fail at blocks.flush() under disk cap, got: {failed}"
-    );
-
-    // `persist()` reopened `self.blocks` (discarding the uncommitted dirty page) and never called
-    // `share_window_range`, so the VMA in the VM process is still `MAP_PRIVATE` backed by the
-    // original `Extent`. Discarding the private COW page cleanly reverts the live VM's window
-    // page 0 back to the extent's bytes (`image[..ps]`).
-    // SAFETY: Valid page-aligned window address owned by `a`.
-    let advised = unsafe {
-        libc::madvise(a.window_addr(0, 0) as *mut libc::c_void, ps as usize, libc::MADV_DONTNEED)
-    };
-    assert_eq!(advised, 0, "madvise(MADV_DONTNEED): {}", std::io::Error::last_os_error());
-    assert_eq!(
-        a.read_window(0, 0, ps),
-        image[..ps as usize],
-        "live VM window page 0 must hold the underlying extent bytes"
-    );
-
-    // Now the disk cap is cleared and Persist #2 succeeds.
-    let succeeded = a.persist(&persisted);
-    let version: cladefs_core::CellVersion =
-        serde_json::from_value(succeeded.clone()).unwrap_or_else(|_| panic!("{succeeded}"));
-
-    a.stream.shutdown(std::net::Shutdown::Both).unwrap();
-    assert_eq!(joined_within(a_serving, std::time::Duration::from_secs(30)), Ok(()));
-
-    // Restore a new VM from `version` and restore its window extents.
-    let (c, c_serving) = versions.restore_persisted(version, "commit-image-c", &windows);
-    c.serve_maps();
-    assert_eq!(runtime.block_on(window().restore("extents", cell)), Ok(()));
-    let restored_page0 = c.read_window(0, 0, ps);
-
-    c.stream.shutdown(std::net::Shutdown::Both).unwrap();
-    let _ = joined_within(c_serving, std::time::Duration::from_secs(30));
-
-    assert_eq!(
-        restored_page0,
-        image[..ps as usize],
-        "restored window page 0 was silently corrupted (first 8 bytes: {:?}, expected: {:?}) \
-         because failed commit_image left stale Mapped::Image in region.mapped",
-        &restored_page0[..8],
-        &image[..8]
-    );
-}
-
-#[test]
 #[ignore = "board 15171: Vm::answered ignores daemon drain and resets ANSWER timeout on Event::Persist"]
 fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
     use std::sync::Arc;
@@ -2614,7 +2047,7 @@ fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
         .handle()
         .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(2)));
 
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = sender.join();
     let _ = joined_within(serving, std::time::Duration::from_secs(10));
@@ -3954,7 +3387,7 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
 }
 
 #[test]
-fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
+fn attached_disk_window_refuses_foreign_cell_disk_ops() {
     use std::os::fd::AsFd;
 
     let ps = page_size();
@@ -4024,16 +3457,8 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
     assert_eq!(runtime.block_on(window.commit("disk", cell1.clone())), Ok(()));
     assert_eq!(vmm.read_window(0, 0, ps), vec![0x5Au8; ps as usize]);
 
-    // 1. `map_window` on a window with an attached `F_DISK` must be refused (`EBUSY`), not
-    //    silently clobber the disk VMA and leave dual disk+mapped state.
-    let map_res = runtime.block_on(window.map(
-        "disk",
-        cell2.clone(),
-        vec![WindowEntry::Zeros { at: 0, len: ps }],
-    ));
-
-    // 2. Foreign-cell `discard`, `commit`, and `resize_disk` on cell1's attached disk must be
-    //    refused (`EBUSY`), not mutate cell1's disk.
+    // Foreign-cell `discard`, `commit`, and `resize_disk` on cell1's attached disk must be
+    // refused (`EBUSY`), not mutate cell1's disk.
     let discard_res = runtime.block_on(window.discard("disk", cell2.clone(), 0, ps));
     let commit_res = runtime.block_on(window.commit("disk", cell2.clone()));
     let resize_res = runtime.block_on(window.resize_disk("disk", cell2.clone(), disk_size + ps));
@@ -4043,11 +3468,6 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
 
-    assert_eq!(
-        map_res,
-        Err(cladefs_core::Errno::EBUSY),
-        "map_window succeeded on an attached F_DISK window, clobbering its VMA"
-    );
     assert_eq!(
         discard_res,
         Err(cladefs_core::Errno::EBUSY),
@@ -4064,100 +3484,6 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
         "resize_disk accepted a foreign cell on an attached F_DISK window"
     );
     assert_eq!(page0_after, vec![0x5Au8; ps as usize], "page 0 of cell1's disk was clobbered");
-}
-
-/// cladefs board 15204: `Window::snapshot` captures a pmem window's mappings, refuses with
-/// `EBUSY` while private pages exist, unmaps and drops extent placements when `release` is set,
-/// and `Window::restore_entries` restores the captured mappings after `Window::reset`.
-#[test]
-fn windows_snapshot_release_and_restore_entries() {
-    use cladefs_core::open_cell::MappingContents;
-    use std::os::fd::AsFd;
-
-    let ps = page_size();
-    const PAGES: u64 = 16;
-    let versions = Versions::of(&pattern(1, (8 * ps) as usize), 0..0);
-    let image: Vec<u8> =
-        (0..PAGES).flat_map(|page| pattern(0x60 ^ page as u8, ps as usize)).collect();
-    let (device, extents) = versions.device("mig-device", &image);
-    let window_len = 2 * PAGES * ps;
-    let (vmm, _serving) =
-        versions.restore_with(versions.version, "mig-win", &[("extents", window_len)]);
-    vmm.serve_maps();
-    let tenant = default_tenant().unwrap();
-    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
-    let runtime = tenant.daemon().runtime().handle().clone();
-    let cell = device.open_cell().clone();
-
-    let entries: Vec<WindowEntry> = extents
-        .iter()
-        .map(|(range, extent, offset)| WindowEntry::Extent {
-            at: range.start,
-            len: range.end - range.start,
-            extent: *extent,
-            offset: *offset,
-        })
-        .chain(std::iter::once(WindowEntry::Zeros { at: PAGES * ps, len: 2 * ps }))
-        .collect();
-    assert_eq!(runtime.block_on(window.map("extents", cell.clone(), entries)), Ok(()));
-    assert_eq!(vmm.read_window(0, 0, PAGES * ps), image);
-
-    // Snapshot without release returns every mapped range and keeps the window mapped.
-    let snapped = runtime.block_on(window.snapshot("extents", cell.clone(), false)).unwrap();
-    assert!(!snapped.is_empty());
-    assert!(snapped.iter().any(|m| m.window_offset == PAGES * ps && m.contents == MappingContents::Zeros));
-
-    // A private (CoW) page in the window causes snapshot to refuse with EBUSY.
-    store_window(&vmm, 0, 0, &[0xEE; 16]);
-    assert_eq!(
-        runtime.block_on(window.snapshot("extents", cell.clone(), false)),
-        Err(Errno::EBUSY)
-    );
-
-    // Remapping the first extent back clears the private page so release succeeds.
-    let (r0, e0, o0) = extents[0].clone();
-    assert_eq!(
-        runtime.block_on(window.map(
-            "extents",
-            cell.clone(),
-            vec![WindowEntry::Extent {
-                at: r0.start,
-                len: r0.end - r0.start,
-                extent: e0,
-                offset: o0,
-            }],
-        )),
-        Ok(())
-    );
-    let released = runtime.block_on(window.snapshot("extents", cell.clone(), true)).unwrap();
-    assert_eq!(released, snapped);
-    assert!(inaccessible(vmm.window_addr(0, 0)), "release must unmap the window");
-
-    // Reset + restore_entries brings back the exact captured mappings.
-    assert_eq!(runtime.block_on(window.reset("extents", cell.clone())), Ok(()));
-    let restore: Vec<WindowEntry> = released
-        .iter()
-        .map(|m| match m.contents {
-            MappingContents::Zeros => WindowEntry::Zeros { at: m.window_offset, len: m.len },
-            MappingContents::Extent { extent, offset } => {
-                WindowEntry::Extent { at: m.window_offset, len: m.len, extent, offset }
-            }
-        })
-        .collect();
-    assert_eq!(runtime.block_on(window.restore_entries("extents", cell.clone(), restore)), Ok(()));
-    assert_eq!(vmm.read_window(0, 0, PAGES * ps), image);
-    assert_eq!(vmm.read_window(0, PAGES * ps, (PAGES + 2) * ps), vec![0u8; (2 * ps) as usize]);
-
-    // `refresh_stats` succeeds on a clean or dirty window without error.
-    assert_eq!(runtime.block_on(window.refresh_stats("extents", cell.clone())), Ok(()));
-
-    // A failing `restore_entries` call clears the window cleanly (no stale mappings left behind).
-    let bad = vec![WindowEntry::Zeros { at: 0, len: ps }, WindowEntry::Zeros { at: 0, len: 0 }];
-    assert_eq!(
-        runtime.block_on(window.restore_entries("extents", cell.clone(), bad)),
-        Err(Errno::EINVAL)
-    );
-    assert!(inaccessible(vmm.window_addr(0, 0)), "failed restore_entries must clear the window");
 }
 
 /// Guest-tracked dirty runs (`Window::disk` + `Window::commit_dirty`):

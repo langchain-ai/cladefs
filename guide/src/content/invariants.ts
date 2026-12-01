@@ -25,12 +25,12 @@ export const invariants: Invariant[] = [
     id: "host-sees-extents",
     layer: "driver",
     claim:
-      "The host sees extents and bytes, never files. The guest's Fxfs owns all metadata; the " +
-      "device's requests name extents by (cell, sequence).",
+      "The host sees extents and block-device pages, never files. The guest's XFS owns all filesystem metadata; the " +
+      "storage engine names extents by (cell, sequence).",
     why:
       "The host stays a keeper of immutable pieces: no filesystem semantics to get right twice, and " +
       "a guest's metadata is as private as its data.",
-    enforcedBy: ["device_trait", "extent_id", "extent_device"],
+    enforcedBy: ["device_trait", "extent_id", "block_device"],
     evidence: [{ kind: "doc", id: "doc-2" }, { kind: "doc", id: "doc-4" }],
     standing: "stated",
   },
@@ -46,11 +46,9 @@ export const invariants: Invariant[] = [
     enforcedBy: ["es_map", "es_commit"],
     evidence: [
       { kind: "doc", id: "doc-13", heading: "Invariants" },
-      { kind: "mutation", spec: "dax-cow", name: "NoKeepUntilSealed" },
-      { kind: "mutation", spec: "dax-cow", name: "NoRebindAfterSeal" },
       { kind: "deadEnd", file: "writable-dax.md" },
     ],
-    standing: "checked",
+    standing: "stated",
   },
   {
     id: "three-kinds",
@@ -58,7 +56,7 @@ export const invariants: Invariant[] = [
     claim:
       "A window page is one of three: a sealed extent's page, shared by every window that maps " +
       "it; zeros; or a private page, the VM's own, which no extent names. A write makes a page " +
-      "private at the same window address; only the guest's MAP or UNMAP over it ends it.",
+      "private at the same window address; only the host's rebind or unmap ends it.",
     why:
       "No write moves a page, so no guest PTE changes for a write, and the host can copy on write " +
       "without the guest's page tables knowing.",
@@ -70,64 +68,49 @@ export const invariants: Invariant[] = [
     id: "dirty-implies-private",
     layer: "guest",
     claim:
-      "Before the guest puts a page in its dirty set, it has the host make the page private " +
-      "(PRIVATE). A write never makes the host copy a page.",
+      "Before a written page is marked dirty in the guest disk driver, it is made private in the " +
+      "VM process's memory so writes never mutate shared sealed extents.",
     why:
-      "A fault's write lands after its iomap_end, maybe after a writeback moved the page's block " +
-      "and a seal freed the old one: a copy made at the write would copy that freed block's zeros.",
-    enforcedBy: ["guest_dirty", "guest_device_private", "server_make_private"],
-    evidence: [
-      { kind: "mutation", spec: "dax-cow", name: "NoPrivateAtIomap" },
-      { kind: "mutant", file: "task-164.9-private-failure-ignored.patch" },
-      { kind: "mutant", file: "task-164.4-writeback-unowned.patch" },
-    ],
-    standing: "checked",
+      "Shared sealed extents are mapped into many VMs at once; copy-on-write keeps each VM's " +
+      "uncommitted writes isolated until flush.",
+    enforcedBy: ["vext_disk_mark_dirty", "server_make_private"],
+    evidence: [{ kind: "doc", id: "doc-13", heading: "Invariants" }],
+    standing: "stated",
   },
   {
     id: "exclusive-swap-rebind",
     layer: "guest",
     claim:
-      "Writeback's swap of the dirty set, and a rebind (a private page mapped anew to its sealed " +
-      "extent), each hold the file's semaphore exclusively.",
+      "Flushing dirty runs from the guest disk driver serializes draining and committing dirty " +
+      "pages so concurrent writes are never lost across a flush boundary.",
     why:
-      "No write(2) may straddle them: one that dirtied its page before the swap and copies its " +
-      "bytes after the writeback's copy is in no set, and the next fsync writes nothing of it.",
-    enforcedBy: ["guest_swap", "pages_swap", "guest_rebind_range"],
-    evidence: [
-      { kind: "doc", id: "doc-13", heading: "Invariants" },
-      { kind: "mutation", spec: "dax-cow", name: "NoSwapExclusive" },
-      { kind: "mutation", spec: "dax-cow", name: "NoRebindExclusive" },
-      { kind: "mutant", file: "task-164.4-swap-shared.patch" },
-      { kind: "mutant", file: "task-164.4-rebind-shared.patch" },
-    ],
-    standing: "checked",
+      "A write landing during a flush must either be included in the flush or remain dirty for " +
+      "the next flush.",
+    enforcedBy: ["vext_disk_flush", "vext_disk_submit_bio"],
+    evidence: [{ kind: "doc", id: "doc-13", heading: "Invariants" }],
+    standing: "stated",
   },
   {
     id: "private-max",
     layer: "vmm",
     claim:
       "A device holds at most private_max private pages, 1 GiB unless configured, whatever the " +
-      "window's size. The guest counts its pages and waits for room; the host refuses a write past " +
-      "the bound, and that VM alone stops.",
+      "window's size. The host refuses a write past the bound, and that VM alone stops.",
     why: "Memory for writes is bounded per VM, reserved against its tenant, without asking any other VM.",
-    enforcedBy: ["vmm_private_max", "guest_dirty"],
-    evidence: [
-      { kind: "doc", id: "doc-13", heading: "Invariants" },
-      { kind: "mutation", spec: "dax-cow", name: "NoCountPrivate" },
-      { kind: "mutant", file: "task-164.4-private-uncounted.patch" },
-    ],
-    standing: "checked",
+    enforcedBy: ["vmm_private_max", "vext_disk_mark_dirty"],
+    evidence: [{ kind: "doc", id: "doc-13", heading: "Invariants" }],
+    standing: "stated",
   },
   {
     id: "bytes-first",
     layer: "guest",
     claim:
-      "Writeback commits the transaction naming a new extent only after the extent's bytes are " +
+      "Writeback commits the block-device root naming a new extent only after the extent's bytes are " +
       "written. A crash shows a page's old data or its new, never what an extent held unwritten.",
-    why: "A seal can come at any moment (another file's fsync, the journal); it must never make garbage durable.",
-    enforcedBy: ["guest_write_back_keeping", "es_write", "es_commit"],
-    evidence: [{ kind: "mutation", spec: "dax-cow", name: "NoBytesFirst" }],
-    standing: "checked",
+    why: "A seal can come at any moment; it must never make garbage durable.",
+    enforcedBy: ["vext_disk_flush", "es_write", "es_commit"],
+    evidence: [{ kind: "doc", id: "doc-13", heading: "Invariants" }],
+    standing: "stated",
   },
   {
     id: "fsync-ordered",
@@ -139,7 +122,7 @@ export const invariants: Invariant[] = [
     why:
       "doc-2's rule: a crash may lose a suffix of recent history, never a middle. fsync keeps its " +
       "ordering without a round trip to the disk.",
-    enforcedBy: ["dev_commit_root", "es_commit_ordered", "flush_behind", "es_uploaded"],
+    enforcedBy: ["vext_disk_flush", "es_commit_ordered", "flush_behind", "es_uploaded"],
     evidence: [{ kind: "doc", id: "doc-12" }, { kind: "doc", id: "doc-2" }],
     standing: "stated",
   },

@@ -18,7 +18,6 @@ exports_files([
     "firecracker_seccomp_build.rs",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
-    "run_sim_test.sh",
     "run_tla.sh",
     "vite_build.mjs",
 ])

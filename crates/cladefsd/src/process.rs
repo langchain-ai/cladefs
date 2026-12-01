@@ -165,9 +165,7 @@ pub fn anon_budget() -> AnonBudget {
 }
 
 fn budget(daemon: &Daemon, state: &mut State) -> AnonBudget {
-    let (attached, detaching, _) = crate::mount::counts_on(daemon);
-    state.writers =
-        state.writers.max((crate::cells::open_count(daemon) + attached + detaching) as u64);
+    state.writers = state.writers.max(crate::cells::open_count(daemon) as u64);
     state.in_flight = state.in_flight.max(crate::memory::in_flight_held_on(daemon));
     state.extents = state.extents.max(extents_held_on(daemon));
     let recent =

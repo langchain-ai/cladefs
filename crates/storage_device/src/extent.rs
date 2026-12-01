@@ -4,8 +4,8 @@
 
 // cladefs's own: where a device keeps data, as backlog doc-4's extent store names it.
 
+use crate::Mutex;
 use fprint::TypeFingerprint;
-use fuchsia_sync::Mutex;
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -17,7 +17,6 @@ use std::ops::Range;
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TypeFingerprint,
 )]
-#[cfg_attr(fuzz, derive(arbitrary::Arbitrary))]
 pub struct ExtentId {
     pub cell: u64,
     pub sequence: u64,

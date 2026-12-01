@@ -99,6 +99,62 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let dir = &test_setup.tmp_dir;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
+            let migrate_phase = std::env::var("CLADEFS_MIGRATE_PHASE").ok();
+            let migrate_bundle = std::env::var_os("CLADEFS_MIGRATE_BUNDLE").map(PathBuf::from);
+            if migrate_phase.as_deref() == Some("target") {
+                let bundle =
+                    migrate_bundle.context("CLADEFS_MIGRATE_BUNDLE required for target phase")?;
+                let meta: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(bundle.join("meta.json"))
+                        .context("reading migration bundle meta.json")?,
+                )?;
+                let persisted = crate::common::PersistedMemory {
+                    tenant: meta["tenant"].as_u64().context("meta.tenant")?,
+                    cell: meta["cell"].as_u64().context("meta.cell")?,
+                    version: meta["version"].as_u64().context("meta.version")?,
+                    ephemeral: false,
+                };
+                let rootfs_path =
+                    PathBuf::from(meta["rootfs_path"].as_str().context("rootfs_path")?);
+                if !rootfs_path.exists() {
+                    if let Some(parent) = rootfs_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::copy(bundle.join("rootfs.ext4"), &rootfs_path)?;
+                }
+                let snapshot = bundle.join("disk-boot.state");
+                let uds_fork = uds("daxdisk-snap", "migrated");
+                let listen_fork = listen(&uds_fork, SNAP_PORT)?;
+                let mem_sock = memory_socket("migrated");
+                let fork_mem = serve_forked_memory(&cladefsd, persisted, &mem_sock)?;
+                let overrides = serde_json::json!([{
+                    "id": "disk",
+                    "path_on_host": "0/0",
+                    "cladefsd_socket": cladefsd,
+                }]);
+                let overrides = Vm::streamed_overrides(overrides, &["disk"], &uds_fork)?;
+                let mut forked =
+                    Firecracker::spawn(dir, "migrated", &Vm::api_socket("migrated"), None, &[])?;
+                forked.memory = Some(fork_mem);
+                forked.request(
+                    "PUT",
+                    "/snapshot/load",
+                    &serde_json::json!({
+                        "snapshot_path": snapshot,
+                        "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock },
+                        "resume_vm": true,
+                        "vsock_override": { "uds_path": uds_fork },
+                        "cladefs_overrides": overrides,
+                    }),
+                )?;
+                let mut stream =
+                    forked.accept_within(&listen_fork, Some(Duration::from_secs(120)))?;
+                writeln!(stream, "fork-a")?;
+                hear(&mut BufReader::new(stream), "done-fork-a")?;
+                forked.kill()?;
+                println!("OK dax-disk-snapshot");
+                return Ok(());
+            }
             let cell = create_disk_cell(&cladefsd, INITIAL)?;
 
             // 1. Boot, format XFS + DAX, grow online 320 -> 768 MiB, write dirty data, snapshot.
@@ -132,9 +188,42 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 
             // Pause without fsfreeze and take a versioned snapshot.
             boot.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-            let snapshot = dir.join("disk-boot.state");
+            let snapshot = if migrate_phase.as_deref() == Some("source") {
+                let bundle =
+                    migrate_bundle.context("CLADEFS_MIGRATE_BUNDLE required for source phase")?;
+                std::fs::create_dir_all(&bundle)?;
+                bundle.join("disk-boot.state")
+            } else {
+                dir.join("disk-boot.state")
+            };
             let persisted = boot.persist_memory(&snapshot)?;
             ensure!(persisted.version != 0, "persist made no memory version: {persisted:?}");
+
+            if migrate_phase.as_deref() == Some("source") {
+                boot.kill()?;
+                let bundle = snapshot.parent().expect("bundle dir");
+                let rootfs_path = dir.join("rootfs.ext4");
+                std::fs::copy(&rootfs_path, bundle.join("rootfs.ext4"))?;
+                let ctrl = control(&cladefsd)?;
+                ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await
+                })?;
+                ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: persisted.tenant, cell: persisted.cell })
+                        .await
+                })?;
+                std::fs::write(
+                    bundle.join("meta.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "tenant": persisted.tenant,
+                        "cell": persisted.cell,
+                        "version": persisted.version,
+                        "rootfs_path": rootfs_path,
+                    }))?,
+                )?;
+                println!("OK dax-disk-snapshot");
+                return Ok(());
+            }
 
             // Resume original VM and confirm it continues writing cleanly after snapshot.
             drop(reader);

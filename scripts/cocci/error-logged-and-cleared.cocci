@@ -1,8 +1,6 @@
-// An error logged and then cleared, so that what failed goes on as if it hadn't: as a failed
-// PRIVATE that went on, its pages dirty without being the VM's, warned of and its error set to 0
-// (TASK-164.9). A failure is passed on, or handled where it is logged; never a log line and on
-// (AGENTS.md: no silent fallbacks).
-// Mutants: task-164.9-private-failure-ignored
+// An error logged and then cleared, so that what failed goes on as if it hadn't. A failure is
+// passed on, or handled where it is logged; never a log line and on (AGENTS.md: no silent
+// fallbacks).
 
 @@
 expression E;

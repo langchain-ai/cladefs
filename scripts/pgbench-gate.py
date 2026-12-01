@@ -92,6 +92,12 @@ from guest_results import case_lines, case_logs  # noqa: E402
 
 # The pgbench cases, by the name the JSON gives them.
 CASES = {
+    "pgbench-xfs-dax-disk": "xfs-dax-disk",
+    "pgbench-xfs-dax-disk-forked": "xfs-dax-disk-forked",
+    "pgbench-xfs-dax-disk-density": "xfs-dax-disk-density",
+    "pgbench-ext4-dax-disk": "ext4-dax-disk",
+    "pgbench-ext4-dax-disk-forked": "ext4-dax-disk-forked",
+    "pgbench-ext4-dax-disk-density": "ext4-dax-disk-density",
     "fxfs-guest-pgbench": "no-dax",
     "fxfs-guest-pgbench-dax": "dax",
     "pgbench-ext4-dax-pmem": "ext4-dax-pmem",
@@ -102,18 +108,24 @@ CASES = {
     "fxfs-guest-pgbench-density": "no-dax-density",
     "fxfs-guest-pgbench-dax-density": "dax-density",
 }
-# Those of the guest's Fxfs, which its gates of decay and density hold to.
-FXFS = tuple(name for name in CASES.values() if not name.startswith("ext4-"))
+# Cladefs storage cases (XFS/ext4 on F_DISK and legacy Fxfs) held to decay and density gates.
+FXFS = tuple(
+    name for name in CASES.values()
+    if name not in ("ext4-dax-pmem", "ext4-blk-unsafe", "ext4-blk-writeback")
+)
 # The gates of a case against another's median run of its first VM: the case and the other.
 AGAINST = {
+    "xfs-static-dax": ("xfs-dax-disk", "ext4-dax-pmem"),
+    "xfs-unsafe-dax": ("xfs-dax-disk", "ext4-blk-unsafe"),
+    "xfs-writeback-dax": ("xfs-dax-disk", "ext4-blk-writeback"),
     "dax": ("dax", "no-dax"),
     "forked-dax": ("dax-forked", "no-dax-forked"),
     "static-dax": ("dax", "ext4-dax-pmem"),
     "unsafe-dax": ("dax", "ext4-blk-unsafe"),
     "writeback-dax": ("dax", "ext4-blk-writeback"),
 }
-# The DAX density cases, gated on their memory against no DAX's.
-DENSITY_DAX = ("dax-density",)
+# The DAX density cases, gated on their memory ceiling (and against no-dax if present).
+DENSITY_DAX = ("xfs-dax-disk-density", "ext4-dax-disk-density", "dax-density")
 # The bigmap cases, by the name the JSON gives them.
 BIGMAP = {
     "fxfs-guest-bigmap": "bigmap-no-dax",
@@ -137,6 +149,9 @@ RESULT = re.compile(r"^bigmap: ([a-z0-9_]+) (-?[0-9.]+)$")
 PERCENTILES = (50, 90, 99)
 DEFAULTS = {
     "decay": 0.9,
+    "xfs-static-dax": 0.5,
+    "xfs-unsafe-dax": 0.5,
+    "xfs-writeback-dax": 0.5,
     "dax": 0.95,
     # The user's decision (2026-11-06): 0.836 and 0.854 measured (r650), with room for noise.
     "forked-dax": 0.8,
@@ -429,6 +444,11 @@ def main():
     if not measured and not bigmap:
         raise SystemExit(f"no pgbench runs in {' '.join(args.results)}")
     found = gates(measured, thresholds(), density, bigmap)
+    if not found:
+        raise SystemExit(
+            f"no cladefs performance gates evaluated in {' '.join(args.results)} "
+            "(missing XFS/DAX pgbench measurements)"
+        )
     report = {"host": args.host, "tps": measured, "gates": found}
     if latency := measure_latencies(*args.results):
         report["latency"] = latency

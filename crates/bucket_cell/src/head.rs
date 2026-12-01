@@ -320,10 +320,9 @@ async fn write(
     // One more than the head found's: bytes of its own ([`Head::swaps`]).
     let swaps = match found.head.as_ref().ok().and_then(Option::as_ref) {
         None => 0,
-        Some(head) => head
-            .swaps
-            .checked_add(1)
-            .ok_or_else(|| Unwritten::FormatGated(Error::Corrupt(format!("{cell}: head swaps exhausted"))))?,
+        Some(head) => head.swaps.checked_add(1).ok_or_else(|| {
+            Unwritten::FormatGated(Error::Corrupt(format!("{cell}: head swaps exhausted")))
+        })?,
     };
     let mut next = Head { swaps, ..next };
     let storage = bucket.storage_for(cell).await.map_err(Unwritten::FormatGated)?;

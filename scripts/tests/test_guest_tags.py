@@ -32,16 +32,14 @@ def named():
 
 class GuestTags(unittest.TestCase):
     def test_lib_rs_declares_the_suites(self):
-        self.assertGreater(len(tags()), 10)
+        self.assertGreaterEqual(len(tags()), 6)
         self.assertIn("e2e", tags())
 
     def test_every_suite_named_is_one(self):
         self.assertEqual(named() - tags(), set())
 
     def test_every_suite_runs_but_the_manual_one(self):
-        groups = ["crash", "checks", "sanitized", "replicas", "mixed"]
-        soaked = {f"soak-{group}" for group in groups}
-        self.assertEqual(tags() - named() - soaked, {"manual"})
+        self.assertEqual(tags() - named(), {"manual"})
 
 
 if __name__ == "__main__":

@@ -184,8 +184,7 @@ pub(crate) fn read_frame<F: File>(
     if frame.size() != size || size > MAX_FRAMED_BYTES {
         return Ok(None);
     }
-    let Some(tail_len) =
-        size.checked_sub(frame.stored_len).and_then(|n| usize::try_from(n).ok())
+    let Some(tail_len) = size.checked_sub(frame.stored_len).and_then(|n| usize::try_from(n).ok())
     else {
         return Ok(None);
     };

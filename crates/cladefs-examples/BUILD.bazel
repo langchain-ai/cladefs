@@ -29,8 +29,6 @@ _EXAMPLE_DEPS = [
     "//crates/cladefs:cladefs_testing",
     "//crates/extent_frame:extent_frame_testing",
     "//crates/extent_keys:extent_keys_testing",
-    "//crates/fuchsia-async:fuchsia_async",
-    "//crates/fxfs",
     "//crates/local_cell:local_cell_unkept",
     "//crates/storage_device",
 ] + all_crate_deps(normal = True, normal_dev = True)
@@ -43,14 +41,8 @@ _LINUX_EXAMPLES = [
 
 _PORTABLE_EXAMPLES = [
     "cell-bench",
-    "cell-read",
-    "cell-tree",
-    "filesystem-io-bench",
     "fork-bench",
     "frame-bench",
-    "fxfs-metabench",
-    "fxfs-stack",
-    "import-bench",
     "pagein-bench",
     "span-bench",
     "versions-pass-bench",

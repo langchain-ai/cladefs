@@ -17,8 +17,9 @@ import script
 
 gate = script.load("pgbench-gate")
 
-THRESHOLDS = {"decay": 0.9, "dax": 0.95, "forked-dax": 0.8, "static-dax": 0.0, "unsafe-dax": 0.0,
-              "writeback-dax": 0.0, "density": 0.9,
+THRESHOLDS = {"decay": 0.9, "xfs-static-dax": 0.5, "xfs-unsafe-dax": 0.5,
+              "xfs-writeback-dax": 0.5, "dax": 0.95, "forked-dax": 0.8, "static-dax": 0.0,
+              "unsafe-dax": 0.0, "writeback-dax": 0.0, "density": 0.9,
               "density-memory": 0.9, "density-memory-mib": 2560.0, "bigmap-read": 4.0,
               "bigmap-guest-cache": 0.05, "bigmap-written-memory": 1.5}
 MIB = 1 << 20
@@ -389,3 +390,25 @@ class PgbenchGate(unittest.TestCase):
             capture_output=True, text=True)
         self.assertEqual((passed.returncode, passed.stderr), (0, ""))
         self.assertEqual(json.loads(passed.stdout)["tps"], {})
+
+    def test_xfs_dax_disk_regression_fails_and_missing_xfs_results_fail(self):
+        """Hotbed review 292 finding 1693: XFS DAX-disk cases must be measured and gated against
+        ext4 baselines, and an ext4-only directory with zero evaluated gates must fail non-zero."""
+        regressed = self.results({
+            "pgbench-ext4-dax-pmem": log([100, 100, 100]),
+            "pgbench-xfs-dax-disk": log([1, 1, 1]),
+        })
+        failed = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", regressed],
+            capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        report = json.loads(failed.stdout)
+        self.assertIn("xfs-dax-disk", report["tps"])
+        self.assertIn("failed: xfs-static-dax of xfs-dax-disk: 0.01 under 0.5", failed.stderr)
+
+        ext4_only = self.results({"pgbench-ext4-dax-pmem": log([100, 100, 100])})
+        missing = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", ext4_only],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+        self.assertIn("no cladefs performance gates evaluated", missing.stderr)

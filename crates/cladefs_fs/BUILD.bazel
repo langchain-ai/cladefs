@@ -19,9 +19,6 @@ _LIB_SRCS = glob(["src/**/*.rs"])
 _BASE_DEPS = [
     "//crates/base32_id",
     "//crates/block_device",
-    "//crates/fuchsia-async:fuchsia_async",
-    "//crates/fxfs",
-    "//crates/fxfs-posix:fxfs_posix",
     "//crates/host_fs",
     "//crates/storage_device",
 ]

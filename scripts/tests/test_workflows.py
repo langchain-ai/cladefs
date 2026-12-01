@@ -58,11 +58,10 @@ class Workflows(unittest.TestCase):
         floating = []
         for path in sorted(GITHUB.rglob("*.yml")):
             for line in path.read_text().splitlines():
-                if re.search(r"rust-toolchain@|toolchain install (stable|nightly|beta)\b", line):
+                if re.search(r"rust-toolchain@|toolchain install (stable|nightly|beta)(?!-)\b", line):
                     floating.append((str(path.relative_to(ROOT)), line.strip()))
         self.assertEqual(floating, [])
         self.assertRegex(channel("rust-toolchain.toml"), r"^\d+\.\d+\.\d+$")
-        self.assertRegex(channel("guest/rust/rust-toolchain.toml"), r"^nightly-\d{4}-\d{2}-\d{2}$")
 
     def test_the_test_hosts_build_with_it(self):
         hosts = subprocess.run(

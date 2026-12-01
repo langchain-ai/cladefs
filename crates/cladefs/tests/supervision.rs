@@ -168,22 +168,6 @@ fn a_panic_on_any_service_aborts_the_daemon_naming_it() {
             }));
         },
     ));
-    // board 12443: the reader threads of the daemon's FUSE mount of cells, which it makes as it
-    // boots. Before, a panic on one outside a handler ended it alone, and with all gone the mount
-    // hung, its callers with it.
-    let mounting = dir("fuse env");
-    let mountpoint = Detached(mounting.join("mnt"));
-    std::fs::create_dir(&mountpoint.0).unwrap();
-    services.push(Service::starting(
-        "cladefsd fuse",
-        vec![
-            ("CLADEFSD_MOUNT", mountpoint.0.display().to_string()),
-            ("CLADEFSD_MOUNT_STORES", mounting.join("cells").display().to_string()),
-            // Which the mount's Mount service is on: a daemon refuses a mount without it.
-            control(&mounting),
-        ],
-        nothing,
-    ));
     services.push(Service {
         name: "health reporter",
         failpoint: "cladefsd::health_reporter_gone=panic".into(),
@@ -205,63 +189,5 @@ fn a_panic_on_any_service_aborts_the_daemon_naming_it() {
             "{}: {said}",
             service.name
         );
-    }
-}
-
-/// board 12891: the daemon's FUSE mount ends visibly, aborting the daemon naming it, on a panic in
-/// a tenant's request task outside its handler (here its failpoint's, as `Admission::next`'s
-/// `expect` or a poisoned lock would), and on a reader's unexpected error reading `/dev/fuse`.
-/// Before, Tokio swallowed the task's panic, its tenant's waiting requests never answered, and the
-/// reader said its error and ended alone: the daemon served on, none the wiser, its mount hanging
-/// once every reader had.
-#[test]
-fn the_daemons_mount_ends_visibly_on_a_task_panic_or_a_read_error() {
-    let root = tempfile::tempdir().unwrap();
-    // A lookup of a tenant's directory, at the mount's root: one of that tenant's requests. On a
-    // thread of its own: unanswered, as its task's panic left it before, it holds its caller until
-    // the daemon is killed, which the test's deadline then does.
-    let looked_up = |dir: &Path| {
-        let at = dir.join("mnt").join("0000000000001");
-        std::thread::spawn(move || drop(std::fs::metadata(at)));
-    };
-    let cases = [
-        ("task panic", "fuse::tenant::0000000000001=panic", looked_up as fn(&Path)),
-        // The first read of any reader, as the mount starts.
-        ("read error", "fuse::read=1*return", nothing),
-    ];
-    for (case, failpoint, then) in cases {
-        let dir = root.path().join(case.replace(' ', "-"));
-        std::fs::create_dir(&dir).unwrap();
-        let mountpoint = Detached(dir.join("mnt"));
-        std::fs::create_dir(&mountpoint.0).unwrap();
-        let service = Service {
-            name: "cladefsd fuse",
-            failpoint: failpoint.into(),
-            env: vec![
-                ("CLADEFSD_MOUNT", mountpoint.0.display().to_string()),
-                ("CLADEFSD_MOUNT_STORES", dir.join("cells").display().to_string()),
-                control(&dir),
-            ],
-            then,
-        };
-        let (status, said) = panicking(&dir, &service);
-        assert_eq!(status.signal(), Some(libc::SIGABRT), "{case}: {status}: {said}");
-        assert!(local_cell::shared::aborted_holding(&said, service.name), "{case}: {said}");
-    }
-}
-
-/// A mount point a test's daemon mounts and dies with, its mount left in the kernel, dead (board
-/// 8537): detached as the test ends, passed or failed, as the next daemon there would, so that
-/// nothing of the test's stays mounted on the host.
-struct Detached(std::path::PathBuf);
-
-impl Drop for Detached {
-    fn drop(&mut self) {
-        let detached = Command::new("fusermount3").args(["-u", "-z", "--"]).arg(&self.0).status();
-        // Said, not asserted: a drop as the test's panic unwinds must not panic again.
-        match detached {
-            Ok(status) if status.success() => {}
-            other => eprintln!("fusermount3 -uz {}: {other:?}", self.0.display()),
-        }
     }
 }

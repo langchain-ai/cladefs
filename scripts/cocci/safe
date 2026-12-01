@@ -1,7 +1,6 @@
 # Matches of scripts/cocci's rules in the guest's C that are no bug, each with why, a line each:
 # RULE FILE FUNCTION: CODE -- WHY. CODE is the line the rule matched, stripped, the first of a match
 # of several lines; FUNCTION the one spatch's hunk names (scripts/cocci-guest.py).
-unwoken.cocci device.c cladefs_device_seal_begin: dev->sealing = true; -- the seal begins: the waits on dev->wait are for !sealing, which this makes false, so none is due a wake
 unwoken.cocci driver.c vext_stream_mark: WRITE_ONCE(stream->sending, tag); -- the waits on stream->sent_wait are for sending to leave a tag it is, a reply's, at most U32_MAX (vext_stream_receiver); sends hold send_lock and leave sending U64_MAX as they end, waking, so this moves it from U64_MAX, which no waiter's tag is, to a tag no reply waits on yet
 unwoken.cocci driver.c vext_stream_reconnect: WRITE_ONCE(stream->sending, index); -- as in vext_stream_mark, its old receiver stopped first
 unwoken.cocci driver.c vext_stream_reconnect: stream->broken = false; -- the waits on stream->wake and stream->sent_wait are for broken set, which this makes false, so none is due a wake
@@ -10,7 +9,3 @@ unwoken.cocci driver.c vext_stream_finish_partial: stream->partial = NULL; -- th
 unwoken.cocci driver.c vext_stream_sender: stream->partial = NULL; -- the waits on stream->wake are for partial set, which this makes false, so none is due a wake
 unwoken.cocci driver.c vext_stream_close: stream->partial = NULL; -- the waits on stream->wake are for partial set, which this makes false, so none is due a wake
 unwoken.cocci driver.c vext_stream_start: stream->sending = U64_MAX; -- its waitqueues just made: nothing waits on them yet
-lock-not-held.cocci super.c cladefs_vfs_reconfigure: err = cladefs_vfs_settle_frozen(sb); -- the VFS calls reconfigure with s_umount held (reconfigure_super)
-lock-not-held.cocci dax.c cladefs_dax_iomap_write: err = cladefs_dax_dirty(inode, range, first, pages, zero, -- cladefs_dax_get_range returned holding the file's semaphore shared, as its comment says: a lock taken by a callee for its caller, which the rule can't see
-guarded-fields.cocci dax.c cladefs_dax_put_region: if (region->mapped) -- its last reference dropped and the region out of the hash, under the regions lock: nothing else can reach it to change mapped
-lock-not-held.cocci dax.c cladefs_dax_write_back_keeping: pages += cladefs_dax_range_swap(range, batch[nr].pages); -- after its for (;;) breaks holding the file's semaphore for writing: Coccinelle takes the loop for one that may not run

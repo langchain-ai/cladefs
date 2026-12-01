@@ -21,25 +21,23 @@ const answer = (id: keyof typeof anchors) => anchors[id];
 export const transferTasks: TransferTask[] = [
   {
     id: "private-before-dirty",
-    question: "Where does the guest have the host make a page private, before the page goes in the dirty set?",
-    accepts: (s) =>
-      (s.path === "guest/linux/fs/cladefs/dax.c" && s.name === "cladefs_dax_dirty") ||
-      (s.path === "guest/linux/fs/cladefs/device.c" && s.name === "cladefs_device_private"),
-    hint: "It is in the guest's C, on the path an iomap_begin takes for a write.",
-    answer: answer("guest_dirty"),
+    question: "Where does the guest disk driver record written pages as dirty before flush?",
+    accepts: (s) => s.path === "guest/linux/drivers/virtio_extent/disk.c" && s.name === "vext_disk_mark_dirty",
+    hint: "It is in guest/linux/drivers/virtio_extent/disk.c.",
+    answer: answer("vext_disk_mark_dirty"),
   },
   {
     id: "host-copy",
     question: "Where does the host copy a page into the VM's private memory when the guest asks for it?",
     accepts: (s) => s.path === "crates/cladefs_core/src/dax/uffd.rs" && s.name === "make_private",
-    hint: "It is the VM process's second stage, in crates/cladefs: what serves PRIVATE.",
+    hint: "It is the VM process's second stage, in crates/cladefs_core: what serves PRIVATE.",
     answer: answer("window_make_private"),
   },
   {
     id: "rebind",
-    question: "Where does the guest map its clean private pages back to their sealed extents?",
-    accepts: (s) => s.path === "guest/linux/fs/cladefs/dax.c" && (s.name === "cladefs_dax_rebind_range" || s.name === "cladefs_dax_rebind"),
-    hint: "The guest's dax.c calls it a rebind.",
-    answer: answer("guest_rebind_range"),
+    question: "Where does the guest disk driver flush dirty runs and commit them on the extent device?",
+    accepts: (s) => s.path === "guest/linux/drivers/virtio_extent/disk.c" && s.name === "vext_disk_flush",
+    hint: "Look for the flush function in guest/linux/drivers/virtio_extent/disk.c.",
+    answer: answer("vext_disk_flush"),
   },
 ];

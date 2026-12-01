@@ -664,7 +664,7 @@ fn message() -> BoxedStrategy<Said> {
                 said(FORK, FORK_DROP, [version, Is(0), Is(0), Is(0), Is(0)], Payload::Bytes(Vec::new()))
             }),
         // cladefs: and a follower's flag, 1 << 2, gone (board 8237).
-        3 => (place(), prop_oneof![Just(0), Just(OPEN_CREATE), Just(1 << 2)]).prop_map(|(at, flags)| {
+        3 => (place(), prop_oneof![Just(0), Just(OPEN_CREATE), Just(OPEN_CREATE | OPEN_DISK), Just(1 << 2)]).prop_map(|(at, flags)| {
             said(OPEN, flags, [Is(CELL_BYTES), Is(0), Is(0), Is(0), Is(VERSION)], Payload::Open(at))
         }),
         // Forks of its own cell to anywhere it names.
@@ -1767,7 +1767,7 @@ fn run_hostile(
     if let Some(path) = opened {
         let open = Header::new(OPEN, id())
             .with_body(&OpenBody { capacity: CELL_BYTES, version: VERSION, ..Default::default() })
-            .with_flags(OPEN_CREATE);
+            .with_flags(OPEN_CREATE | OPEN_DISK);
         if let Ok(id) = send(open, &open_payload(&path), None) {
             shared.answers.wait(id);
         }
@@ -1781,7 +1781,7 @@ fn run_hostile(
                     version: VERSION,
                     ..Default::default()
                 });
-                send(open.with_flags(OPEN_CREATE), &open_payload(&path), None)
+                send(open.with_flags(OPEN_CREATE | OPEN_DISK), &open_payload(&path), None)
             })
             .into_iter()
             .collect();

@@ -66,8 +66,8 @@ not_run() {
 
 status=0 parts=(sandboxes)
 echo "== sandboxes ($mode)" >&2
-CLADEFS_E2E_RESULTS="$results/sandboxes" "$root/scripts/sandboxes.sh" "$mode" || status=1
-not_run sandboxes bench-fxfs-guest-sandboxes.json
+CLADEFS_E2E_RESULTS="$results/sandboxes" "$root/scripts/test-e2e.sh" pgbench-xfs-dax-disk || status=1
+not_run sandboxes bench-pgbench-xfs-dax-disk.json
 if (( soak_secs > 0 )); then
     parts+=(soak)
     echo "== bucket soak (${soak_secs} s)" >&2
@@ -76,9 +76,9 @@ if (( soak_secs > 0 )); then
     soak_bucket=$(mktemp -d "$results/soak-bucket.XXXXXX")
     CLADEFS_BUCKET_SOAK_SECS=$soak_secs CLADEFS_E2E_RESULTS="$results/soak" \
         CLADEFS_RUSTFS_DATA="$soak_bucket" CLADEFS_RUSTFS_LOG="$results/soak-rustfs.log" \
-        "$root/scripts/test-e2e-rustfs.sh" fxfs-guest-bucket-soak || status=1
+        "$root/scripts/test-e2e-rustfs.sh" pgbench-xfs-dax-disk-forked || status=1
     rm -r "$soak_bucket"
-    not_run soak bench-fxfs-guest-bucket-soak.json
+    not_run soak bench-pgbench-xfs-dax-disk-forked.json
 fi
 "$root/scripts/qualify-budgets.py" "$results" "${parts[@]}" || status=1
 not_run budgets bench-budgets.json

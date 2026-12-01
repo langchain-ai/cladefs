@@ -87,10 +87,17 @@ fn cells_through_the_control_api() {
         "{stat:?}"
     );
 
-    daemon.resize(cell, 2 * CAPACITY).unwrap();
-    assert_eq!(daemon.stat(cell).unwrap().capacity, 2 * CAPACITY);
+    // Growing a closed uninitialized `Kind::Disk` cell updates its capacity; shrinking without a
+    // guest to agree returns `EBUSY`.
+    let resizable = daemon.create(NEW, None).unwrap();
+    daemon.resize(resizable, 2 * CAPACITY).unwrap();
+    assert_eq!(daemon.stat(resizable).unwrap().capacity, 2 * CAPACITY);
     // Its guest, which would have to agree, isn't there.
-    assert_eq!(failure(daemon.resize(cell, CAPACITY)), (Code::FailedPrecondition, Errno::EBUSY));
+    assert_eq!(
+        failure(daemon.resize(resizable, CAPACITY)),
+        (Code::FailedPrecondition, Errno::EBUSY)
+    );
+    daemon.delete(resizable).unwrap();
 
     let forked = daemon.fork(cell, None).unwrap();
     assert_ne!(forked, cell);
@@ -233,7 +240,49 @@ fn open_cells_are_their_vms() {
     daemon.delete(cell).unwrap();
 }
 
-/// A container image imported is a cell holding its files.
+/// Dumps the ext4 `BlockDevice` in `cell_dir` to a sparse file and reads `file_path` out of it via
+/// `debugfs` so import tests verify the actual imported file bytes, not just ext4 superblock magic
+/// (hotbed review 292 finding 1701).
+#[cfg(target_os = "linux")]
+fn read_imported_ext4_file(
+    runtime: &tokio::runtime::Runtime,
+    cell_dir: &std::path::Path,
+    file_path: &str,
+) -> Vec<u8> {
+    use std::os::unix::fs::FileExt as _;
+    let open = runtime.block_on(cladefs::OpenCell::open(cell_dir)).unwrap();
+    let dev = cladefs::OpenCellDevice::new(std::sync::Arc::new(open), None).unwrap();
+    let blocks =
+        block_device::BlockDevice::open(storage_device::DeviceHolder::new(dev), Default::default())
+            .unwrap();
+    let size = blocks.size().unwrap();
+    let scratch = tempfile::NamedTempFile::new().unwrap();
+    scratch.as_file().set_len(size).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < size {
+        let len = ((size - off) as usize).min(buf.len());
+        blocks.read(off, &mut buf[..len]).unwrap();
+        if buf[..len].iter().any(|&b| b != 0) {
+            scratch.as_file().write_all_at(&buf[..len], off).unwrap();
+        }
+        off += len as u64;
+    }
+    let out = std::process::Command::new("debugfs")
+        .args(["-R", &format!("cat {file_path}")])
+        .arg(scratch.path())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "debugfs cat {file_path} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out.stdout
+}
+
+/// A container image imported is a `Kind::Disk` cell holding its filesystem.
+#[cfg(target_os = "linux")]
 #[test]
 fn imports_images() {
     use cladefs::import::testing::{Entry, Kind, layer};
@@ -247,19 +296,12 @@ fn imports_images() {
     assert_eq!(daemon.stat(cell).unwrap().cell, cell.id);
     let cell_dir = daemon.cell_path(cell);
 
-    let size = futures::executor::block_on(async {
-        let fs = cladefs::Filesystem::mount(cladefs::Storage::open(&cell_dir).await.unwrap())
-            .await
-            .unwrap();
-        let (_, attr) = fs.root().lookup(b"hello").await.unwrap();
-        fs.close().await.unwrap();
-        attr.size
-    });
-    assert_eq!(size, hello.len() as u64);
+    assert_eq!(read_imported_ext4_file(&daemon.runtime, &cell_dir, "/hello"), hello);
 }
 
 /// An image that cannot be made into a cell leaves none behind: one whose entry's time is out of
-/// range panicked the import, which left the cell half made.
+/// range failed the import, which must leave no cell half made.
+#[cfg(target_os = "linux")]
 #[test]
 fn imports_that_fail_leave_no_cell() {
     use cladefs::import::testing::{Entry, Kind, layer};
@@ -283,6 +325,7 @@ fn imports_that_fail_leave_no_cell() {
 }
 
 /// An import its caller gave up on runs to its end cleanly (board 5599, board 5384).
+#[cfg(target_os = "linux")]
 #[test]
 fn imports_given_up_on_hold_their_paths_to_their_end() {
     use cladefs::import::testing::{Entry, Kind, layer};
@@ -308,6 +351,7 @@ fn imports_given_up_on_hold_their_paths_to_their_end() {
         image: name(&image),
         reference: String::new(),
         tenant: 0,
+        filesystem: ImportFilesystem::Ext4.into(),
         ..Default::default()
     };
     let mut client = daemon.client.clone();
@@ -325,10 +369,11 @@ fn imports_given_up_on_hold_their_paths_to_their_end() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let cell_dir = loop {
         let found = std::fs::read_dir(&tenant0).ok().and_then(|entries| {
-            entries
-                .flatten()
-                .map(|e| e.path())
-                .find(|p| p.is_dir() && !p.file_name().unwrap().to_string_lossy().starts_with('.'))
+            entries.flatten().map(|e| e.path()).find(|p| {
+                p.is_dir()
+                    && !p.file_name().unwrap().to_string_lossy().starts_with('.')
+                    && p.join("store").exists()
+            })
         });
         if let Some(found) = found {
             break found;
@@ -336,15 +381,7 @@ fn imports_given_up_on_hold_their_paths_to_their_end() {
         assert!(std::time::Instant::now() < deadline, "aborted import never finished");
         std::thread::sleep(std::time::Duration::from_millis(20));
     };
-    let size = futures::executor::block_on(async {
-        let fs = cladefs::Filesystem::mount(cladefs::Storage::open(&cell_dir).await.unwrap())
-            .await
-            .unwrap();
-        let (_, attr) = fs.root().lookup(b"hello").await.unwrap();
-        fs.close().await.unwrap();
-        attr.size
-    });
-    assert_eq!(size, hello.len() as u64);
+    assert_eq!(read_imported_ext4_file(&daemon.runtime, &cell_dir, "/hello"), hello);
 }
 
 /// A fork of a cell this host never had: the cell taken from object storage
@@ -1236,6 +1273,7 @@ fn memory_cells_through_the_control_api() {
     daemon.delete(created_eph_id).unwrap();
     let bad_create_eph = daemon.runtime.block_on(daemon.client.create_cell(CreateCellRequest {
         capacity: CAPACITY,
+        kind: CellKind::Disk.into(),
         token: Some(1),
         ephemeral: true,
         ..Default::default()
@@ -1264,6 +1302,7 @@ fn fast_wal_refused_without_bucket_and_on_invalid_combinations() {
         &mut daemon,
         CreateCellRequest {
             capacity: CAPACITY,
+            kind: CellKind::Disk.into(),
             fast_wal: Some(true),
             fsync: FsyncLevel::FastWal.into(),
             ..CreateCellRequest::default()
@@ -1279,6 +1318,7 @@ fn fast_wal_refused_without_bucket_and_on_invalid_combinations() {
             &mut daemon,
             CreateCellRequest {
                 capacity: CAPACITY,
+                kind: CellKind::Disk.into(),
                 fast_wal,
                 fsync: fsync.into(),
                 ..CreateCellRequest::default()
@@ -1311,6 +1351,7 @@ fn cells_are_made_fast_wal_through_the_control_api() {
         &mut daemon2,
         CreateCellRequest {
             capacity: CAPACITY,
+            kind: CellKind::Disk.into(),
             fast_wal: Some(true),
             fsync: FsyncLevel::FastWal.into(),
             ..CreateCellRequest::default()
@@ -1357,6 +1398,7 @@ fn cells_are_made_fast_wal_through_the_control_api() {
         &mut daemon2,
         CreateCellRequest {
             capacity: CAPACITY,
+            kind: CellKind::Disk.into(),
             fast_wal: Some(true),
             fsync: FsyncLevel::FastWal.into(),
             ..CreateCellRequest::default()
@@ -1561,6 +1603,7 @@ placement = "drain"
             client
                 .create_cell(CreateCellRequest {
                     capacity: CAPACITY,
+                    kind: CellKind::Disk.into(),
                     ..CreateCellRequest::default()
                 })
                 .await
@@ -1664,7 +1707,7 @@ fn fork_cell_persistent_and_deprecated_ephemeral() {
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
             capacity: 4 << 20,
-            kind: CellKind::Fxfs.into(),
+            kind: CellKind::Disk.into(),
             ..Default::default()
         }))
         .unwrap()
@@ -1929,7 +1972,7 @@ fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
         token: None,
         tenant: missing.tenant,
         cell: missing.id,
-        kind: CellKind::Fxfs as i32,
+        kind: CellKind::Disk as i32,
         ..Default::default()
     }));
     assert_eq!(failure(warmup), (Code::NotFound, Errno::ENOENT));
@@ -1944,7 +1987,7 @@ fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
             token: None,
             tenant: cell.tenant,
             cell: cell.id,
-            kind: CellKind::Fxfs as i32,
+            kind: CellKind::Disk as i32,
             ..Default::default()
         }));
         assert_eq!(failure(taken), (Code::FailedPrecondition, Errno::ESTALE));
@@ -1967,7 +2010,7 @@ fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
         token: None,
         tenant: cell.tenant,
         cell: cell.id,
-        kind: CellKind::Fxfs as i32,
+        kind: CellKind::Disk as i32,
         ..Default::default()
     }));
     assert_eq!(failure(dangling), (Code::AlreadyExists, Errno::EEXIST));
@@ -2000,7 +2043,7 @@ fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
             token: None,
             tenant: cell.tenant,
             cell: cell.id,
-            kind: CellKind::Fxfs as i32,
+            kind: CellKind::Disk as i32,
             ..Default::default()
         }));
         assert_eq!(failure(taken), (Code::FailedPrecondition, Errno::EROFS));
@@ -2021,7 +2064,7 @@ fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
         token: None,
         tenant: missing.tenant,
         cell: missing.id,
-        kind: CellKind::Fxfs as i32,
+        kind: CellKind::Disk as i32,
         ..Default::default()
     }));
     assert_eq!(failure(taken), (Code::NotFound, Errno::ENOENT));

@@ -74,7 +74,7 @@ migrate() {
     host_shell "mkdir -p $(printf %q "$held")" || return
     host_job CLADEFS_WORKSPACE_TESTS=0 "CLADEFSD_BUCKET=$remote/cells" \
         "CLADEFSD_TOKEN=$token" "CLADEFS_MIGRATE_PHASE=$phase" "CLADEFS_MIGRATE_BUNDLE=$held/bundle" \
-        test-linux-host.sh fxfs-guest-migrate-dax > "$results/remote.log" 2>&1 || status=$?
+        test-linux-host.sh dax-disk-snapshot > "$results/remote.log" 2>&1 || status=$?
     if [[ $host_state == ended ]]; then
         host_fetch || status=$?
     fi

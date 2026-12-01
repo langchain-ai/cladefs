@@ -142,9 +142,8 @@ for core in "$cores"/core.*; do
     rm "$core"
 done
 if [[ -n ${CLADEFS_COVERAGE:-} ]]; then
-    "$repo/scripts/guest-coverage.py" "$CLADEFS_COVERAGE" "$(dirname "$(find "$host_kernel_work" \
-        -path '*/fs/cladefs/dax.gcno' -print -quit)")" "$results/coverage" ||
-        echo "guest coverage: failed" >&2
+    echo "CLADEFS_COVERAGE was for fs/cladefs and has been retired (hotbed question 673)" >&2
+    exit 2
 fi
 if (( status == 0 )); then status=$e2e_status; fi
 exit "$status"

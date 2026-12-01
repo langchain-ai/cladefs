@@ -16,7 +16,7 @@ UNDERSCORED = re.compile(r"[a-z][a-z0-9_]*")
 # cladefs's own crates named before the convention, until board 14600 renames them. None is added:
 # one renamed leaves the list.
 HYPHENATED = {
-    "cladefs-examples", "fxfs-posix", "fxfs-sim-diff", "libmachine-agent", "libmachine-firecracker",
+    "cladefs-examples", "libmachine-agent", "libmachine-firecracker",
 }
 
 

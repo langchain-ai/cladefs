@@ -42,8 +42,9 @@ mod hvf {
 
     /// The tenant the environment's cells are of.
     const TENANT: u64 = 1;
-    /// The root cell's capacity: room for the workspaces' builds.
-    const CAPACITY: u64 = 512 << 30;
+    /// The root cell's capacity and DAX window size (within both the 64 GiB wire window limit and
+    /// arm64's 256 GiB MMIO64 PCI BAR aperture; hotbed review 292 finding 1688).
+    const CAPACITY: u64 = 32 << 30;
     /// The root device's tag, which the kernel mounts as root.
     const ROOT_TAG: &str = "root";
 
@@ -68,7 +69,7 @@ cd /work
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let env_dir = std::env::var_os("LIBMACHINE_LINUX_TEST_ENV")
             .map_or_else(|| root.join("target/linux-test-env"), PathBuf::from);
-        let image = env_dir.join("rootfs.tar");
+        let image = env_dir.join("rootfs.img");
         let guest = std::env::var_os("LIBMACHINE_GUEST_DIR")
             .map_or_else(|| root.join("target/arm64-guest"), PathBuf::from);
         let kernel = guest.join("Image");
@@ -103,28 +104,36 @@ cd /work
             ExtentDaemonConfig::local(&daemon_dir).memory(8 << 30).disk_headroom(8 << 30),
         )?;
         let started = Instant::now();
-        let cell = daemon.import_image(TENANT, CAPACITY, &image, None)?;
+        let (cell, _) = daemon.import_disk(
+            TENANT,
+            CAPACITY,
+            &image,
+            None,
+            cladefs::cladefsd::DiskImportOptions::new(cladefs::cladefsd::DiskFs::Raw),
+        )?;
         eprintln!(
             "linux_test_env: imported {} as cell {cell} in {:?}",
             image.display(),
             started.elapsed()
         );
 
+        let mut root_store = ExtentStore::new(ROOT_TAG, ExtentCell::Existing(cell), CAPACITY);
+        root_store.disk = true;
+        root_store.dax_window_size = Some(CAPACITY);
         let config = MachineConfig {
             mem_size: mem_gib << 30,
             vcpus,
             nested_virtualization: true,
             extent_daemon: Some(Arc::new(daemon)),
-            extent_stores: vec![ExtentStore::new(ROOT_TAG, ExtentCell::Existing(cell), CAPACITY)],
+            extent_stores: vec![root_store],
             ..Default::default()
         };
         let boot = LinuxBoot {
             kernel,
             initrd: None,
-            cmdline: format!(
-                "root={ROOT_TAG} rootfstype=cladefs rw init=/sbin/libmachine-init \
-                 libmachine_action=agent"
-            ),
+            cmdline: "root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait \
+                      init=/sbin/libmachine-init libmachine_action=agent"
+                .into(),
         };
         let mut m = Machine::boot_linux(config, &boot)?;
         let agent = m.agent().expect("a board has the agent's vsock").timeout(None);

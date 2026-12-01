@@ -56,15 +56,29 @@ pub async fn cladefsd(
 }
 
 /// A root for machines: a cell of the machined at `socket`'s daemon holding the test initramfs's
-/// files (its init, libmachine's agent, busybox), imported as an image of one layer (a tar of
-/// them, written to `scratch`).
+/// files (its init, libmachine's agent, busybox). On Linux it formats XFS directly from a tar of
+/// `initramfs`; on macOS it imports the pre-built XFS `rootfs.img` sibling produced by
+/// `crates/libmachine/scripts/arm64-guest.sh` via `ImportFilesystem::Raw` (hotbed review 292
+/// finding 1687).
 pub async fn import_root(socket: &Path, initramfs: &Path, scratch: &Path) -> machined::proto::Cell {
-    use cladefsd::control::proto::ImportImageRequest;
-    let tar = scratch.join("root.tar");
-    cpio_to_tar(&std::fs::read(initramfs).unwrap(), &tar);
+    use cladefsd::control::proto::{ImportFilesystem, ImportImageRequest};
+    let (image, filesystem) = if cfg!(target_os = "linux") {
+        let tar = scratch.join("root.tar");
+        cpio_to_tar(&std::fs::read(initramfs).unwrap(), &tar);
+        (tar, ImportFilesystem::Xfs)
+    } else {
+        let img = initramfs.with_file_name("rootfs.img");
+        assert!(
+            img.is_file(),
+            "no {}: run crates/libmachine/scripts/arm64-guest.sh",
+            img.display()
+        );
+        (img, ImportFilesystem::Raw)
+    };
     let request = ImportImageRequest {
         capacity: 1 << 30,
-        image: tar.to_string_lossy().into_owned(),
+        image: image.to_string_lossy().into_owned(),
+        filesystem: filesystem.into(),
         ..Default::default()
     };
     let imported = cladefsd(socket).await.import_image(request).await.unwrap().into_inner();

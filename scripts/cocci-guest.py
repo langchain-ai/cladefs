@@ -36,7 +36,7 @@ RULES = ROOT / "scripts/cocci"
 MUTANTS = ROOT / "guest/mutants"
 UNRULED = RULES / "unruled"
 SAFE = RULES / "safe"
-GUEST_C = ["guest/linux/fs/cladefs", "guest/linux/drivers/virtio_extent"]
+GUEST_C = ["guest/linux/drivers/virtio_extent"]
 SOURCES = [ROOT / source for source in GUEST_C]
 
 
@@ -156,9 +156,10 @@ def check_mutants():
                 failures.append(f"{rule.name}: {mutant} {why_not}")
             elif not found:
                 failures.append(f"{rule.name}: matches nothing with {mutant} in")
-    for patch in sorted(MUTANTS.glob("*.patch")):
-        if patch.stem not in ruled and patch.stem not in reasons:
-            failures.append(f"{patch.stem}: no rule names it, nor scripts/cocci/unruled")
+    if MUTANTS.is_dir():
+        for patch in sorted(MUTANTS.glob("*.patch")):
+            if patch.stem not in ruled and patch.stem not in reasons:
+                failures.append(f"{patch.stem}: no rule names it, nor scripts/cocci/unruled")
     for mutant, why in reasons.items():
         if mutant in ruled:
             failures.append(f"{mutant}: named by {ruled[mutant]}, and unruled too")

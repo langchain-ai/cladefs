@@ -10,18 +10,15 @@
 use super::pagemap;
 use super::peer::Peer;
 use super::protocol::{self, Entry, FromVmm, GuestRegion, PrivatePages, ToVmm};
-use super::record::{self, Mapped, Ranges, Record};
 #[cfg(target_os = "linux")]
 use super::uffd::{Fault, Next, Uffd};
-use super::window::{self, WindowEntry};
-use crate::codec::StageCounts;
+use super::window;
 use crate::embedded::EmbeddedCell;
 use crate::server::Tenant;
-use crate::stats::Report;
 use block_device::{BlockDevice, Contents};
 use cladefs_core::cache::CachedExtent;
-use cladefs_core::dax::{Gauges, Live, Source};
-use cladefs_core::open_cell::{MappingContents, OpenCell, WindowMapping};
+use cladefs_core::dax::Source;
+use cladefs_core::open_cell::OpenCell;
 use cladefs_core::pages::page_size;
 use cladefs_core::slabs::{ArenaId, PhysLocation};
 use cladefs_core::{CellVersion, Errno, ExtentId};
@@ -37,7 +34,7 @@ use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 /// How long a map waits for Firecracker's answer before the VM is taken for gone.
@@ -77,21 +74,6 @@ impl Default for Limits {
             disk_private_bytes: DEFAULT_DISK_PRIVATE_BYTES,
         }
     }
-}
-
-/// The most ranges of a window one map of a restore lists, each a few entries at most: well within
-/// a frame's most bytes ([`protocol::ToVmm`]), however fragmented a window its record is of
-/// (cladefs hotbed review 225).
-const MAP_RANGES: usize = 16384;
-
-/// Whose change of a window [`Vm::map_window`] makes.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mapping {
-    /// The guest's, through its stream: within the windows' budget.
-    Guest,
-    /// A restore's, of what the VM persisted mapped: unbudgeted, as the VM had it all; an extent
-    /// freed since (`ENOENT`), whose range the guest reads no more, zeros (hotbed review 225).
-    Restore,
 }
 
 /// How much of a VM's private memory a persist reads at a time.
@@ -177,17 +159,6 @@ impl Span for Piece {
             placed: self.placed.clone(),
         };
         (Piece { len: at, ..self }, tail)
-    }
-}
-
-/// A window's range, as its record says what it maps ([`record::Ranges`]).
-impl Span for (u64, Mapped) {
-    fn len(&self) -> u64 {
-        self.0
-    }
-
-    fn split(self, at: u64) -> (Self, Self) {
-        ((at, self.1), (self.0 - at, self.1.advanced(at)))
     }
 }
 
@@ -425,49 +396,10 @@ enum RegionKind {
         /// The image's nodes mapped, by index, and the parts each placed.
         nodes: HashMap<u64, Placed>,
     },
-    /// A pmem extent window serving mapped extents, zeros, or restored private image pages.
-    Window(WindowRegion),
+    /// A pmem window with no disk currently attached.
+    Unattached,
     /// A pmem window attached as its cell's `F_DISK` block device (board 14870).
     Disk(Disk),
-}
-
-/// State of a pmem window when it is serving extent mappings rather than an attached disk.
-struct WindowRegion {
-    /// What each of its ranges maps: what a persist records ([`record`]).
-    mapped: Ranges,
-    /// Of a window restored, the ranges its record maps extents in, which wait for its stream's
-    /// cell to be mapped ([`Vm::restore_window`]): nothing until then.
-    pending: Ranges,
-    /// Live window gauges registered with `cladefs_core::dax::live()`.
-    gauges: Arc<Gauges>,
-    /// Weak reference to the extent connection's stats report bound to this window, if any
-    /// (weak so a closed connection leaves `daemon.stats_reports` immediately; review 268).
-    report: Option<Weak<Report>>,
-    /// Cumulative map entries applied and elapsed nanoseconds for this window's current report.
-    stage_ops: u64,
-    stage_ns: u64,
-    /// Last sampled count of private pages in this window (updated on `RefreshStats` / snapshot).
-    private_pages: u64,
-}
-
-impl Default for WindowRegion {
-    fn default() -> Self {
-        Self {
-            mapped: Ranges::new(),
-            pending: Ranges::new(),
-            gauges: Gauges::registered(),
-            report: None,
-            stage_ops: 0,
-            stage_ns: 0,
-            private_pages: 0,
-        }
-    }
-}
-
-impl Drop for WindowRegion {
-    fn drop(&mut self) {
-        self.gauges.clear();
-    }
 }
 
 /// A window that is its cell's block device, byte for byte (doc-4's `F_DISK`, board 14870): served
@@ -608,9 +540,10 @@ impl Drop for Disk {
 }
 
 impl Region {
-    fn new(described: GuestRegion, image_at: u64) -> Self {
+    fn new(described: GuestRegion) -> Self {
+        let image_at = described.offset;
         let kind = if described.pmem_id.is_some() {
-            RegionKind::Window(WindowRegion::default())
+            RegionKind::Unattached
         } else {
             RegionKind::GuestRam { nodes: HashMap::new() }
         };
@@ -629,14 +562,14 @@ impl Region {
     fn disk(&self) -> Option<&Disk> {
         match &self.kind {
             RegionKind::Disk(disk) => Some(disk),
-            RegionKind::GuestRam { .. } | RegionKind::Window(_) => None,
+            RegionKind::GuestRam { .. } | RegionKind::Unattached => None,
         }
     }
 
     fn disk_mut(&mut self) -> Option<&mut Disk> {
         match &mut self.kind {
             RegionKind::Disk(disk) => Some(disk),
-            RegionKind::GuestRam { .. } | RegionKind::Window(_) => None,
+            RegionKind::GuestRam { .. } | RegionKind::Unattached => None,
         }
     }
 
@@ -644,7 +577,7 @@ impl Region {
         match &self.kind {
             RegionKind::GuestRam { nodes } => Some(nodes),
             RegionKind::Disk(disk) => Some(&disk.nodes),
-            RegionKind::Window(_) => None,
+            RegionKind::Unattached => None,
         }
     }
 
@@ -652,43 +585,9 @@ impl Region {
         match &mut self.kind {
             RegionKind::GuestRam { nodes } => Some(nodes),
             RegionKind::Disk(disk) => Some(&mut disk.nodes),
-            RegionKind::Window(_) => None,
+            RegionKind::Unattached => None,
         }
     }
-
-    /// Where it ends in the memory cell's image.
-    fn end(&self) -> u64 {
-        self.image_at + self.described.size as u64
-    }
-}
-
-/// Where each of `regions` is in the memory cell's image: guest memory's at its place in the
-/// backend's layout, as a memory file has it; each window's after guest memory's, in order of its
-/// extent device's ID (cladefs hotbed review 225), so that a VM whose VMM lists its pmem devices in
-/// another order on restore finds each window's kept pages where its persist wrote them. The
-/// windows' parts end where the backend's layout does, so that its record is found there either
-/// way.
-fn image_layout(regions: &[GuestRegion]) -> Vec<u64> {
-    let ram_end = (regions.iter())
-        .filter(|r| r.pmem_id.is_none())
-        .map(|r| r.offset + r.size as u64)
-        .max()
-        .unwrap_or(0);
-    let mut windows: Vec<(&str, usize)> =
-        regions.iter().filter_map(|r| Some((r.pmem_id.as_deref()?, r.size))).collect();
-    windows.sort_unstable();
-    let mut at = ram_end;
-    let mut windows_at = HashMap::new();
-    for (id, size) in windows {
-        windows_at.insert(id, at);
-        at += size as u64;
-    }
-    (regions.iter())
-        .map(|r| match &r.pmem_id {
-            None => r.offset,
-            Some(id) => windows_at[id.as_str()],
-        })
-        .collect()
 }
 
 /// A persist's deadline: on Linux, kills the VM process atomically through its pidfd if not
@@ -953,11 +852,6 @@ impl Vm {
             apply_diff_overlay(&blocks, &overlay)
                 .map_err(|errno| format!("applying diff_files: {errno:?}"))?;
         }
-        let record = match regions.iter().any(|r| r.pmem_id.is_some()) {
-            true => read_record(&blocks, &regions)?,
-            false => None,
-        };
-        let image_at = image_layout(&regions);
         let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
         let (requests, windows) = mpsc::channel();
         let mut vm = Self {
@@ -967,10 +861,7 @@ impl Vm {
             blocks,
             writer: writer.clone(),
             filling,
-            regions: (regions.into_iter())
-                .zip(image_at)
-                .map(|(region, image_at)| Region::new(region, image_at))
-                .collect(),
+            regions: regions.into_iter().map(Region::new).collect(),
             events: mpsc::sync_channel(0).1,
             windows,
             registered: None,
@@ -1039,11 +930,6 @@ impl Vm {
         vm.events = read_on(stream, vm.gone.clone(), vm.bell.clone());
         if !lazy {
             vm.list_resolved()?;
-        }
-        // Its windows as its record says, before it is told it may start, so before its streams
-        // change them: what maps extents waits for each stream's cell (hotbed review 225).
-        if let Some(record) = record {
-            vm.restore_windows(record)?;
         }
         protocol::send(&vm.writer.lock().unwrap(), &ToVmm::Ready, &[])
             .map_err(|err| err.to_string())?;
@@ -1144,117 +1030,10 @@ impl Vm {
         let region = &self.regions[index];
         match &region.kind {
             RegionKind::Disk(disk) => (disk.cell.clone(), disk.blocks.clone(), 0),
-            RegionKind::GuestRam { .. } | RegionKind::Window(_) => {
+            RegionKind::GuestRam { .. } | RegionKind::Unattached => {
                 (self.cell.clone(), self.blocks.clone(), region.image_at)
             }
         }
-    }
-
-    /// Maps its windows as `record`, kept by the persist it was restored from, says: zeros, and its
-    /// private pages, from the image, at once; its extents once each window's stream names its
-    /// cell ([`Vm::restore_window`]). Refused if it names a window the VM hasn't, or ranges not of
-    /// whole pages of it.
-    fn restore_windows(&mut self, record: Record) -> Result<(), String> {
-        let ps = page_size();
-        for (id, ranges) in record.windows {
-            let index = (self.regions.iter())
-                .position(|r| r.described.pmem_id.as_deref() == Some(&id))
-                .ok_or_else(|| format!("its windows' record names {id}, a window it hasn't"))?;
-            let size = self.regions[index].described.size as u64;
-            let whole = |(&at, &(len, mapped)): (&u64, &(u64, Mapped))| {
-                let offset = match mapped {
-                    Mapped::Extent { offset, .. } => offset,
-                    _ => 0,
-                };
-                [at, len, offset].iter().all(|n| n.is_multiple_of(ps)) && at + len <= size
-            };
-            if !ranges.iter().all(whole) {
-                return Err(format!("its windows' record maps {id} past it, or not whole pages"));
-            }
-            let mut pending = Ranges::new();
-            let listed: Vec<(u64, (u64, Mapped))> = (ranges.iter())
-                .filter(|(_, (_, mapped))| !matches!(mapped, Mapped::Extent { .. }))
-                .map(|(&at, &range)| (at, range))
-                .collect();
-            pending.extend(
-                (ranges.iter()).filter(|(_, (_, mapped))| matches!(mapped, Mapped::Extent { .. })),
-            );
-            // A map a chunk of ranges, within a frame's most (`ToVmm::MAX`), however fragmented
-            // the window (hotbed review 225).
-            for chunk in listed.chunks(MAP_RANGES) {
-                let mut listing = Listing::default();
-                for &(at, (len, mapped)) in chunk {
-                    match mapped {
-                        Mapped::Zeros => listing.entries.push(Entry::Zeros { offset: at, len }),
-                        Mapped::Image => {
-                            let placed = Arc::new(Placed::default());
-                            self.list_image(&mut listing, index, at..at + len, Some(&placed))?;
-                        }
-                        Mapped::Extent { .. } => unreachable!("filtered out"),
-                    }
-                }
-                let Listing { entries, fds, pieces, .. } = listing;
-                let ops = entries.len() as u64;
-                drop(self.lay_out(index, &entries));
-                let began = Instant::now();
-                self.send_map(index, entries, &fds)?;
-                let ns = began.elapsed().as_nanos() as u64;
-                self.regions[index].pieces.extend(pieces);
-                self.record_window_stage(index, ops, ns);
-            }
-            match &mut self.regions[index].kind {
-                RegionKind::Window(window) => {
-                    window.mapped = ranges;
-                    window.pending = pending;
-                }
-                RegionKind::Disk(_) | RegionKind::GuestRam { .. } => {
-                    return Err(format!("its windows' record names {id}, not a window"));
-                }
-            }
-            self.sync_window_stats(index);
-        }
-        Ok(())
-    }
-
-    /// Maps what extent device `device`'s window, restored, maps of the extents of its cell
-    /// `cell`, the restored VM's stream's, which its record names ([`Vm::restore_windows`]), and
-    /// answers: refused as a change of it is ([`Vm::map_window`]), but for its budget, as the
-    /// VM persisted had them all; nothing if it has none waiting.
-    fn restore_window(
-        &mut self,
-        device: &str,
-        cell: &Arc<OpenCell>,
-    ) -> Result<Result<(), Errno>, String> {
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        let pending = match &mut self.regions[index].kind {
-            RegionKind::Window(window) => std::mem::take(&mut window.pending),
-            RegionKind::Disk(_) => return Ok(Err(Errno::EBUSY)),
-            RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
-        };
-        let entries: Vec<WindowEntry> = (pending.iter())
-            .filter_map(|(&at, &(len, mapped))| match mapped {
-                Mapped::Extent { extent, offset } => {
-                    Some(WindowEntry::Extent { at, len, extent, offset })
-                }
-                _ => None,
-            })
-            .collect();
-        let mut pending = pending;
-        // A map a chunk of them, within a frame's most (`ToVmm::MAX`, hotbed review 225).
-        for chunk in entries.chunks(MAP_RANGES) {
-            let mapped = self.map_window(device, cell, chunk, Mapping::Restore)?;
-            if mapped.is_err() {
-                // Left waiting, those not mapped yet, for a stream that can map them.
-                let first = chunk.first().map_or(0, |entry| entry.range().0);
-                if let RegionKind::Window(window) = &mut self.regions[index].kind {
-                    window.pending = pending.split_off(&first);
-                }
-                return Ok(mapped);
-            }
-        }
-        Ok(Ok(()))
     }
 
     /// Installs the pages extent device `device`'s window maps from `at`, `len` bytes, its
@@ -1296,7 +1075,7 @@ impl Vm {
                 }
                 Ok((index, disk))
             }
-            RegionKind::Window(_) | RegionKind::GuestRam { .. } => Err(Errno::EINVAL),
+            RegionKind::Unattached | RegionKind::GuestRam { .. } => Err(Errno::EINVAL),
         }
     }
 
@@ -1320,11 +1099,7 @@ impl Vm {
                     Err(Errno::EBUSY)
                 });
             }
-            RegionKind::Window(window) => {
-                if !window.mapped.is_empty() || !window.pending.is_empty() {
-                    return Ok(Err(Errno::EBUSY));
-                }
-            }
+            RegionKind::Unattached => {}
             RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
         }
         if let Some(kind) = cell.kind()
@@ -2206,7 +1981,7 @@ impl Vm {
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
         let region = &mut self.regions[index];
-        region.kind = RegionKind::Window(WindowRegion::default());
+        region.kind = RegionKind::Unattached;
         region.pieces.clear();
         // Prune any faults drained into `pending_faults` while `send_map` waited for `Mapped` and
         // wake any thread still sleeping in `handle_userfault` on the detached window: the region
@@ -2378,7 +2153,7 @@ impl Vm {
         // `Entry::None` (unregistered from userfaultfd) has no VMA left to unprotect; wake any
         // thread parked in `handle_userfault` and drop the fault rather than failing with `ENOENT`
         // and killing the VM memory backend (board 15292).
-        if matches!(self.regions[index].kind, RegionKind::Window(_))
+        if matches!(self.regions[index].kind, RegionKind::Unattached)
             && self.regions[index].layout.0.is_empty()
         {
             let _ = self.uffd().wake(address, ps);
@@ -2740,29 +2515,6 @@ impl Vm {
         let window::Request { device, cell, change, answer } = request;
         let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
         let changed = match change {
-            window::Change::Map(entries) => {
-                unit(self.map_window(&device, &cell, &entries, Mapping::Guest))
-            }
-            window::Change::RestoreEntries(entries) => {
-                unit(self.restore_entries(&device, &cell, &entries))
-            }
-            window::Change::Restore => unit(self.restore_window(&device, &cell)),
-            window::Change::AttachReport(report) => unit(Ok(self.attach_report(&device, report))),
-            window::Change::RefreshStats => unit(Ok(self.refresh_window_stats(&device))),
-            window::Change::Snapshot { release, mappings } => {
-                unit(match self.snapshot_window(&device, release) {
-                    Ok(res) => {
-                        let ok = res.as_ref().map(|_| ()).map_err(|&e| e);
-                        let _ = mappings.send(res);
-                        Ok(ok)
-                    }
-                    Err(err) => {
-                        let _ = mappings.send(Err(Errno::EIO));
-                        Err(err)
-                    }
-                })
-            }
-            window::Change::Reset => unit(self.reset_window(&device)),
             window::Change::Prefault { at, len } => unit(Ok(self.prefault(&device, at, len))),
             window::Change::Disk => self.attach_disk(&device, &cell),
             window::Change::ResizeDisk { new_size } => {
@@ -2783,354 +2535,6 @@ impl Vm {
             let _ = extra.send(answered);
         }
         ended
-    }
-
-    /// Accumulates stage operation counts for window region `index`.
-    fn record_window_stage(&mut self, index: usize, ops: u64, ns: u64) {
-        if let RegionKind::Window(window) = &mut self.regions[index].kind {
-            window.stage_ops = window.stage_ops.saturating_add(ops);
-            window.stage_ns = window.stage_ns.saturating_add(ns);
-        }
-    }
-
-    /// Pushes window region `index`'s current mapping gauges and host VMA stage counts into its
-    /// registered [`Gauges`] and attached [`Report`], if any.
-    fn sync_window_stats(&self, index: usize) {
-        let ps = page_size();
-        let region = &self.regions[index];
-        let RegionKind::Window(window) = &region.kind else {
-            return;
-        };
-        let mappings = window.mapped.len() as u64;
-        let mapped_bytes: u64 = window.mapped.values().map(|(len, _)| *len).sum();
-        window.gauges.set(Live { mappings, mapped_bytes, pages: mapped_bytes / ps });
-        if let Some(report) = window.report.as_ref().and_then(Weak::upgrade) {
-            let installed =
-                region.layout.0.values().filter(|(_, kind)| *kind != VmaKind::None).count() as u64;
-            report.stage_counted(StageCounts {
-                costs: [window.stage_ops, window.stage_ns, 0, 0],
-                installed,
-                private: window.private_pages,
-                budget: self.budget.windows as u64,
-            });
-        }
-    }
-
-    /// Binds `report` to `device`'s window region and publishes its gauges and current stage
-    /// counts. Resets per-report cumulative stage counters so reattaching a new `Report` never
-    /// double-counts global counters (review 268 findings 1473, 1482).
-    fn attach_report(&mut self, device: &str, report: Arc<Report>) -> Result<(), Errno> {
-        let index = self.window_of(device).ok_or(Errno::ENOENT)?;
-        let budget = self.budget.windows as u64;
-        let RegionKind::Window(window) = &mut self.regions[index].kind else {
-            return Err(Errno::EBUSY);
-        };
-        report.windowed(window.gauges.clone(), budget);
-        window.report = Some(Arc::downgrade(&report));
-        window.stage_ops = 0;
-        window.stage_ns = 0;
-        window.private_pages = 0;
-        self.sync_window_stats(index);
-        Ok(())
-    }
-
-    /// Counts private pages in `device`'s window region on Linux via `/proc/<pid>/pagemap` and
-    /// publishes updated stats into the window's attached report (review 268 finding 1482).
-    fn refresh_window_stats(&mut self, device: &str) -> Result<(), Errno> {
-        let index = self.window_of(device).ok_or(Errno::ENOENT)?;
-        if !matches!(self.regions[index].kind, RegionKind::Window(_)) {
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let described = &self.regions[index].described;
-            let base = described.base_host_virt_addr;
-            let end = base + described.size as u64;
-            let pagemap = self.peer.pagemap().map_err(|_| Errno::EIO)?;
-            let runs = pagemap::private_runs(&pagemap, base, end).map_err(|_| Errno::EIO)?;
-            self.peer.check().map_err(|_| Errno::EIO)?;
-            let ps = page_size();
-            let pages: u64 = runs.iter().map(|r| (r.end - r.start) / ps).sum();
-            if let RegionKind::Window(window) = &mut self.regions[index].kind {
-                window.private_pages = pages;
-            }
-        }
-        self.sync_window_stats(index);
-        Ok(())
-    }
-
-    /// Maps `entries` over `device`'s window unbudgeted in restore chunks (board 15204). Refuses
-    /// disk windows and clears any partial chunks if a later chunk fails (review 268 findings
-    /// 1471, 1478, 1480).
-    fn restore_entries(
-        &mut self,
-        device: &str,
-        cell: &Arc<OpenCell>,
-        entries: &[WindowEntry],
-    ) -> Result<Result<(), Errno>, String> {
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        if !matches!(self.regions[index].kind, RegionKind::Window(_)) {
-            return Ok(Err(Errno::EINVAL));
-        }
-        for chunk in entries.chunks(MAP_RANGES) {
-            let mapped = self.map_window(device, cell, chunk, Mapping::Restore)?;
-            if mapped.is_err() {
-                self.clear_window(index, false)?;
-                return Ok(mapped);
-            }
-        }
-        Ok(Ok(()))
-    }
-
-    /// Captures `device`'s current window mappings for live migration (`EBUSY` if private pages or
-    /// persisted image pages exist in the window) and, if `release`, unmaps the window and drops
-    /// every extent placement before returning (board 15204).
-    fn snapshot_window(
-        &mut self,
-        device: &str,
-        release: bool,
-    ) -> Result<Result<Vec<WindowMapping>, Errno>, String> {
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        if !matches!(self.regions[index].kind, RegionKind::Window(_)) {
-            return Ok(Err(Errno::ENOTSUP));
-        }
-        #[cfg(target_os = "linux")]
-        {
-            let described = &self.regions[index].described;
-            let base = described.base_host_virt_addr;
-            let end = base + described.size as u64;
-            let pagemap = match self.peer.pagemap() {
-                Ok(pagemap) => pagemap,
-                Err(err) => {
-                    log::error!("cladefsd: opening VM pagemap for window snapshot: {err}");
-                    return Ok(Err(Errno::EIO));
-                }
-            };
-            let runs = match pagemap::private_runs(&pagemap, base, end) {
-                Ok(runs) => runs,
-                Err(err) => {
-                    log::error!("cladefsd: scanning VM pagemap for window snapshot: {err}");
-                    return Ok(Err(Errno::EIO));
-                }
-            };
-            if let Err(err) = self.peer.check() {
-                log::error!("cladefsd: checking VM process during window snapshot: {err}");
-                return Ok(Err(Errno::EIO));
-            }
-            let ps = page_size();
-            let pages: u64 = runs.iter().map(|r| (r.end - r.start) / ps).sum();
-            if let RegionKind::Window(window) = &mut self.regions[index].kind {
-                window.private_pages = pages;
-            }
-            if !runs.is_empty() {
-                self.sync_window_stats(index);
-                log::warn!(
-                    "cladefsd: window {device} holds {pages} private pages; refusing migration snapshot"
-                );
-                return Ok(Err(Errno::EBUSY));
-            }
-        }
-        let RegionKind::Window(window) = &self.regions[index].kind else {
-            return Ok(Err(Errno::ENOTSUP));
-        };
-        let mut mappings = Vec::with_capacity(window.mapped.len());
-        for (&window_offset, &(len, mapped)) in &window.mapped {
-            let contents = match mapped {
-                Mapped::Extent { extent, offset } => MappingContents::Extent { extent, offset },
-                Mapped::Zeros => MappingContents::Zeros,
-                Mapped::Image => {
-                    log::warn!(
-                        "cladefsd: window {device} holds persisted image pages at {window_offset:#x}; \
-                         refusing migration snapshot"
-                    );
-                    return Ok(Err(Errno::EBUSY));
-                }
-            };
-            mappings.push(WindowMapping { window_offset, len, contents });
-        }
-        if release {
-            self.clear_window(index, true)?;
-        }
-        Ok(Ok(mappings))
-    }
-
-    /// Resets `device`'s window to unmapped (`Entry::None`) and clears any pending record ranges
-    /// (board 15204).
-    fn reset_window(&mut self, device: &str) -> Result<Result<(), Errno>, String> {
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        if !matches!(self.regions[index].kind, RegionKind::Window(_)) {
-            return Ok(Err(Errno::EBUSY));
-        }
-        self.clear_window(index, false)?;
-        Ok(Ok(()))
-    }
-
-    /// Unmaps window region `index` (`Entry::None`), clearing all pieces/mappings/pending entries
-    /// (dropping every placed extent reference). When `detach_report` is true (on cell release),
-    /// detaches the current stats report and zeroes stage counters so a subsequent reopen's report
-    /// does not double-count global counters.
-    fn clear_window(&mut self, index: usize, detach_report: bool) -> Result<(), String> {
-        let size = self.regions[index].described.size as u64;
-        let has_state = !self.regions[index].pieces.is_empty()
-            || matches!(
-                &self.regions[index].kind,
-                RegionKind::Window(w) if !w.mapped.is_empty() || !w.pending.is_empty()
-            );
-        if has_state && size > 0 {
-            let entries = vec![Entry::None { offset: 0, len: size }];
-            drop(self.lay_out(index, &entries));
-            let began = Instant::now();
-            self.send_map(index, entries, &[])?;
-            let ns = began.elapsed().as_nanos() as u64;
-            let region = &mut self.regions[index];
-            region.pieces.clear();
-            if let RegionKind::Window(window) = &mut region.kind {
-                window.mapped.clear();
-                window.pending.clear();
-                window.private_pages = 0;
-            }
-            if !detach_report {
-                self.record_window_stage(index, 1, ns);
-            }
-        } else if let RegionKind::Window(window) = &mut self.regions[index].kind {
-            window.private_pages = 0;
-        }
-        if detach_report && let RegionKind::Window(window) = &mut self.regions[index].kind {
-            window.report = None;
-            window.stage_ops = 0;
-            window.stage_ns = 0;
-            window.private_pages = 0;
-        }
-        self.sync_window_stats(index);
-        Ok(())
-    }
-
-    /// Maps `entries` over the window of extent device `device`, the cell it serves `cell`: each
-    /// extent's parts placed, held while any piece of the entry is mapped, its pages installed
-    /// as the guest touches them. What refuses the change, or, outside, what ends the backend.
-    /// The guest's: `ENOMEM` if it would have the VM's windows' mappings more than they are, and
-    /// past their budget (board 14703), nothing changed: the guest's to reclaim from. A change
-    /// making them fewer is made, past the budget still, as a restore onto a host of a smaller
-    /// one leaves them (hotbed review 225).
-    fn map_window(
-        &mut self,
-        device: &str,
-        cell: &Arc<OpenCell>,
-        entries: &[WindowEntry],
-        how: Mapping,
-    ) -> Result<Result<(), Errno>, String> {
-        let ps = page_size();
-        let Some(index) = self.window_of(device) else {
-            return Ok(Err(Errno::ENOENT));
-        };
-        match &self.regions[index].kind {
-            RegionKind::Window(_) => {}
-            RegionKind::Disk(_) => return Ok(Err(Errno::EBUSY)),
-            RegionKind::GuestRam { .. } => return Ok(Err(Errno::EINVAL)),
-        }
-        let size = self.regions[index].described.size as u64;
-        let whole = |entry: &WindowEntry| {
-            let (at, len) = entry.range();
-            let offset = match entry {
-                WindowEntry::Extent { offset, .. } => *offset,
-                _ => 0,
-            };
-            len > 0
-                && at.is_multiple_of(ps)
-                && len.is_multiple_of(ps)
-                && offset.is_multiple_of(ps)
-                && at.checked_add(len).is_some_and(|end| end <= size)
-        };
-        if !entries.iter().all(whole) {
-            return Ok(Err(Errno::EINVAL));
-        }
-        let mut listing = Listing::default();
-        // Where each entry's pieces end in the listing's.
-        let mut ends = Vec::with_capacity(entries.len());
-        // The entries of extents freed since, a restore's, mapped zeros.
-        let mut freed = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let mut zeroed = false;
-            match *entry {
-                WindowEntry::Zeros { at, len } => {
-                    listing.entries.push(Entry::Zeros { offset: at, len });
-                }
-                WindowEntry::Unmap { at, len } => {
-                    listing.entries.push(Entry::None { offset: at, len });
-                }
-                WindowEntry::Extent { at, len, extent, offset } => {
-                    let placed = Arc::new(Placed::default());
-                    let listed = self.list_extent(
-                        &mut listing,
-                        cell,
-                        extent,
-                        offset,
-                        len,
-                        at,
-                        Some(&placed),
-                    );
-                    match listed {
-                        Ok(()) => {}
-                        Err(Errno::ENOENT) if how == Mapping::Restore => {
-                            listing.entries.push(Entry::Zeros { offset: at, len });
-                            zeroed = true;
-                        }
-                        // Refused, what it placed so far is unplaced as the listing goes.
-                        Err(errno) => return Ok(Err(errno)),
-                    }
-                }
-            }
-            ends.push(listing.pieces.len());
-            freed.push(zeroed);
-        }
-        let before = self.mappings(true);
-        let steps = self.lay_out(index, &listing.entries);
-        let after = self.mappings(true);
-        if how == Mapping::Guest && after > before && after > self.budget.windows {
-            // What it placed, unplaced as the listing goes.
-            self.regions[index].layout.undo(steps);
-            return Ok(Err(Errno::ENOMEM));
-        }
-        let Listing { entries: map, fds, pieces, .. } = listing;
-        let ops = map.len() as u64;
-        let began = Instant::now();
-        self.send_map(index, map, &fds)?;
-        let ns = began.elapsed().as_nanos() as u64;
-        // As the VM process applied them: in order, a later entry over an earlier.
-        let region = &mut self.regions[index];
-        let RegionKind::Window(window) = &mut region.kind else {
-            unreachable!("RegionKind::Window checked above");
-        };
-        let mut pieces = pieces.into_iter();
-        let mut taken = 0;
-        for ((entry, end), zeroed) in entries.iter().zip(ends).zip(freed) {
-            let (at, len) = entry.range();
-            cut(&mut region.pieces, at, at + len);
-            region.pieces.extend(pieces.by_ref().take(end - taken));
-            taken = end;
-            cut(&mut window.mapped, at, at + len);
-            cut(&mut window.pending, at, at + len);
-            let mapped = match *entry {
-                _ if zeroed => Some(Mapped::Zeros),
-                WindowEntry::Extent { extent, offset, .. } => {
-                    Some(Mapped::Extent { extent, offset })
-                }
-                WindowEntry::Zeros { .. } => Some(Mapped::Zeros),
-                WindowEntry::Unmap { .. } => None,
-            };
-            if let Some(mapped) = mapped {
-                window.mapped.insert(at, (len, mapped));
-            }
-        }
-        self.record_window_stage(index, ops, ns);
-        self.sync_window_stats(index);
-        Ok(Ok(()))
     }
 
     /// Waits for Firecracker's answer to map `id`. On Linux, drains the userfaultfd while waiting:
@@ -3262,17 +2666,14 @@ impl Vm {
     fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
         let _deadline = Deadline::arm(&self.peer, &self.writer, self.persist_deadline)
             .map_err(|err| format!("a persist's deadline: {err}"))?;
-        let kept = (self.grow_image()).and_then(|()| self.keep_private(asked)).and_then(|kept| {
-            self.commit_image(&kept.windows)?;
+        let kept = self.keep_private(asked).and_then(|kept| {
+            self.blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
             Ok((kept, self.version()?))
         });
         let result = match kept {
             Ok((kept, version)) => {
                 for (index, node) in kept.nodes {
                     self.map_node(index, node)?;
-                }
-                for (index, range) in kept.windows {
-                    self.share_window_range(index, range)?;
                 }
                 version
             }
@@ -3346,83 +2747,6 @@ impl Vm {
                 keeping.join().map_err(|_| "keeping its private pages panicked".to_owned())?;
             faulted.and(kept)
         })
-    }
-
-    /// Its image made long enough to hold its windows' parts, if it has windows: to the start of
-    /// its windows' record, past its layout.
-    fn grow_image(&self) -> Result<(), String> {
-        if !self.regions.iter().any(Region::is_window) {
-            return Ok(());
-        }
-        let at = self.record_at();
-        let size = self.blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
-        if size < at {
-            self.blocks.resize(at).map_err(|err| format!("its image made {at} bytes: {err:#}"))?;
-        }
-        Ok(())
-    }
-
-    /// Where its windows' record is in its image ([`record::at`]).
-    fn record_at(&self) -> u64 {
-        record::at(self.regions.iter().map(Region::end).max().unwrap_or(0), page_size())
-    }
-
-    /// Takes each range of its windows' `kept`, private pages a persist wrote into the image, as
-    /// mapping the image there; writes the record of what its windows map, past its layout, if it
-    /// has windows; and commits its image.
-    fn commit_image(&mut self, kept: &[(usize, Range<u64>)]) -> Result<(), String> {
-        for (index, range) in kept {
-            if let RegionKind::Window(window) = &mut self.regions[*index].kind {
-                cut(&mut window.mapped, range.start, range.end);
-                window.mapped.insert(range.start, (range.end - range.start, Mapped::Image));
-            }
-        }
-        if self.regions.iter().any(Region::is_window) {
-            let windows = (self.regions.iter())
-                .filter_map(|r| match &r.kind {
-                    RegionKind::Window(window) => {
-                        Some((r.described.pmem_id.clone()?, window.mapped.clone()))
-                    }
-                    RegionKind::GuestRam { .. } | RegionKind::Disk(_) => None,
-                })
-                .collect();
-            let bytes = Record { windows }.encode(page_size() as usize)?;
-            let at = self.record_at();
-            let end = at + bytes.len() as u64;
-            (self.blocks.resize(end))
-                .and_then(|()| self.blocks.write(at, &bytes))
-                .map_err(|err| format!("writing its windows' record at {at:#x}: {err:#}"))?;
-        }
-        self.blocks.flush().map_err(|err| format!("committing its image: {err:#}"))
-    }
-
-    /// Maps region `index`'s `range`, a window's whose private pages a persist kept, anew from the
-    /// image, so that they are shared again: as its windows' budget allows, else left private.
-    fn share_window_range(&mut self, index: usize, range: Range<u64>) -> Result<(), String> {
-        let placed = Arc::new(Placed::default());
-        let mut listing = Listing::default();
-        self.list_image(&mut listing, index, range.clone(), Some(&placed))?;
-        let steps = self.lay_out(index, &listing.entries);
-        if self.mappings(true) > self.budget.windows {
-            self.regions[index].layout.undo(steps);
-            return Ok(());
-        }
-        let Listing { entries, fds, pieces, .. } = listing;
-        let ops = entries.len() as u64;
-        let began = Instant::now();
-        self.send_map(index, entries, &fds)?;
-        let ns = began.elapsed().as_nanos() as u64;
-        let region = &mut self.regions[index];
-        cut(&mut region.pieces, range.start, range.end);
-        region.pieces.extend(pieces);
-        let installs: Vec<(u64, u64)> =
-            region.pieces.range(range.clone()).map(|(&at, piece)| (at, piece.len)).collect();
-        for (at, len) in installs {
-            self.install(index, at, len)?;
-        }
-        self.record_window_stage(index, ops, ns);
-        self.sync_window_stats(index);
-        Ok(())
     }
 
     /// A version of its memory cell, made now; of an ephemeral cell, a checkpoint: what a persist
@@ -3615,16 +2939,13 @@ fn read_on(stream: UnixStream, gone: Arc<AtomicBool>, bell: Arc<Bell>) -> Receiv
 }
 
 /// What a persist wrote of a VM's private pages into its image: the nodes of guest memory they
-/// were in, by region; and its windows' ranges they were, by region, offsets in it.
+/// were in, by region.
 struct Kept {
     nodes: BTreeSet<(usize, u64)>,
-    windows: Vec<(usize, Range<u64>)>,
 }
 
 /// Writes the private pages of `peer`, the VM process whose memory `regions` are, into its memory
-/// cell's image, `blocks`, an all-zero one as a hole, uncommitted: guest memory's at its place in
-/// the image, a window's at the window's part of the layout, which the image holds
-/// ([`Vm::grow_image`]). What it wrote.
+/// cell's image, `blocks`, an all-zero one as a hole, uncommitted. What it wrote.
 #[cfg(target_os = "linux")]
 fn keep_private_pages(
     peer: &Peer,
@@ -3633,11 +2954,11 @@ fn keep_private_pages(
 ) -> Result<Kept, String> {
     let ps = page_size();
     let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
-    let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
+    let mut kept = Kept { nodes: BTreeSet::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
     for (index, region) in regions.iter().enumerate() {
-        // A disk's are its cell's, which its own commits write (board 14870).
-        if region.disk().is_some() {
+        // Pmem windows (attached disks or unattached) are not part of the VM's memory cell.
+        if region.is_window() {
             continue;
         }
         let described = &region.described;
@@ -3654,10 +2975,6 @@ fn keep_private_pages(
                     .map_err(|err| format!("reading its memory at {at:#x}: {err}"))?;
                 write_pages(blocks, region.image_at + (at - base), bytes, ps)?;
                 at += bytes.len() as u64;
-            }
-            if region.is_window() {
-                kept.windows.push((index, run.start - base..run.end - base));
-                continue;
             }
             let node_of = |at: u64| (described.offset + (at - base)) / node_bytes(blocks);
             let nodes = node_of(run.start)..=node_of(run.end - 1);
@@ -4261,7 +3578,7 @@ fn keep_sent_pages(
     .map_err(|err| format!("its private pages: {err}"))?;
 
     // Pass 2: stream runs and write pages into `blocks`.
-    let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
+    let mut kept = Kept { nodes: BTreeSet::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
     protocol::for_each_private_run(file, pages, ps, end, |run, mut from| {
         let (index, region) = region_of(&run)?;
@@ -4483,44 +3800,6 @@ fn commit_runs(
         flush_ns,
         ..DiskStats::default()
     })
-}
-
-/// The record of what a VM's windows map, which a persist kept in its memory cell's image,
-/// `blocks`, past its layout, `regions` ([`record`]): none if the image ends there, as a VM's
-/// never persisted with its windows does. An image past there holds one: anything else there,
-/// a header cut short or no magic, is refused (cladefs hotbed review 225), rather than the VM
-/// restored with its windows mapping nothing.
-fn read_record(blocks: &BlockDevice, regions: &[GuestRegion]) -> Result<Option<Record>, String> {
-    let ends = regions.iter().zip(image_layout(regions)).map(|(r, at)| at + r.size as u64);
-    let at = record::at(ends.max().unwrap_or(0), page_size());
-    let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
-    if image <= at {
-        return Ok(None);
-    }
-    if image < at + record::HEADER as u64 {
-        return Err(format!(
-            "its windows' record at {at:#x} cut short: its image ends at {image:#x}"
-        ));
-    }
-    let read = |at: u64, len: usize| -> Result<Vec<u8>, String> {
-        let mut bytes = vec![0; len];
-        let read = (blocks.read(at, &mut bytes))
-            .map_err(|err| format!("reading its windows' record at {at:#x}: {err:#}"))?;
-        match read == len {
-            true => Ok(bytes),
-            false => {
-                Err(format!("its windows' record at {at:#x} cut short, {read} of {len} bytes"))
-            }
-        }
-    };
-    let header: [u8; record::HEADER] =
-        read(at, record::HEADER)?.try_into().expect("a header's bytes");
-    let refused = |err: String| format!("its windows' record: {err}");
-    let Some(len) = Record::payload_len(&header).map_err(refused)? else {
-        return Err(format!("no windows' record at {at:#x}, where its image holds one"));
-    };
-    let payload = read(at + record::HEADER as u64, len as usize)?;
-    Record::decode(&payload).map(Some).map_err(refused)
 }
 
 /// The connection of the VM process `listener` listens for, which must come within `within`, the

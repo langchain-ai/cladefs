@@ -46,7 +46,6 @@ _BASE_DEPS = [
     ":cladefs_core_build_script",
     "//crates/base32_id",
     "//crates/formats",
-    "//crates/fxfs-posix:fxfs_posix",
     "//crates/host_fs",
     "//crates/node_local",
     "//crates/storage_device",

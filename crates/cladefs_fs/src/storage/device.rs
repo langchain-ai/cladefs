@@ -245,7 +245,7 @@ mod tests {
     async fn image(capacity: u64) -> (tempfile::TempDir, Storage, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("image");
-        (dir, Storage::create(&path, capacity).await.unwrap(), path)
+        (dir, Storage::create_disk(&path, capacity).await.unwrap(), path)
     }
 
     fn extent(device: &dyn Device, sequence: u64) -> ExtentId {

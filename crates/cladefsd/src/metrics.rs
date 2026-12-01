@@ -955,30 +955,6 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         single(out, name, "counter", help, value);
     }
 
-    let (attached, detaching, mount) = crate::mount::counts_on(daemon);
-    let name = "cladefsd_mount_cells";
-    family(out, name, "gauge", "Cells the FUSE mount of cells holds, attached or detaching.");
-    for (state, count) in [("attached", attached), ("detaching", detaching)] {
-        let _ = writeln!(out, "{name}{{state=\"{state}\"}} {count}");
-    }
-    let mounted: [(&str, &str, u64); 4] = [
-        (
-            "cladefsd_mount_requests_total",
-            "The kernel's requests the FUSE mount served.",
-            mount.requests,
-        ),
-        (
-            "cladefsd_mount_request_errors_total",
-            "The FUSE mount's requests answered with an error but ENOENT and ENOSYS.",
-            mount.errors,
-        ),
-        ("cladefsd_mount_attaches_total", "Cells the FUSE mount attached.", mount.attaches),
-        ("cladefsd_mount_detaches_total", "Cells the FUSE mount detached.", mount.detaches),
-    ];
-    for (name, help, value) in mounted {
-        single(out, name, "counter", help, value);
-    }
-
     let pages = daemon.host.local().pages();
     let (usage, options) = (pages.usage(), pages.options());
     let gauges: [(&str, &str, u64); 6] = [

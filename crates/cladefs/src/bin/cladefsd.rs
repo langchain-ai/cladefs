@@ -61,22 +61,6 @@
 //! seconds (60 by default), exiting 0; past them, it logs what is left and exits 1. A host is
 //! upgraded so, its VMs moved off or stopped first (`docs/upgrading-a-host.md`).
 //!
-//! With `CLADEFSD_MOUNT` naming a mount point, a directory, and `CLADEFSD_MOUNT_STORES` one or
-//! more colon-separated JBOD directories for their cells, the daemon mounts a directory of
-//! tenants' cells there with FUSE, none at first
-//! (TASK-302, TASK-364, TASK-475.2), and serves its Mount service on the control socket
-//! (`proto/cladefs/mount/v1/mount.proto`; `cladefsctl mount`), which `CLADEFSD_GRPC` must name.
-//! Attaching a cell (`Attach`; a cell of 0, a new Fxfs one, its filesystem made empty) takes it
-//! from the daemon's bucket, at the placement of the token the call gives, the daemon's if none,
-//! into a cell directory at `CELLS/TENANT/CELL`, an Fxfs cell shown at `MOUNT/TENANT/CELL`
-//! (doc-20), TENANT and CELL in base 32, padded (`base32_id::Padded`); a SQLite cell, or a VM's, is
-//! not shown. `Detach` takes a cell away once nothing uses it, written back, or at once if forced;
-//! `List` says what is attached. The mount is the daemon's user's; with
-//! `CLADEFSD_MOUNT_ALLOW_OTHER=1`, other users may use it as its permissions say (for a user other
-//! than root, `/etc/fuse.conf` must have `user_allow_other`). Root mounts with mount(2), any other
-//! user through libfuse's `fusermount3`. The drain closes it: unmounted lazily, its cells written
-//! back and their cells closed once nothing uses it, within the drain's bound.
-//!
 //! With `CLADEFSD_METRICS` naming an address (`HOST:PORT`), the daemon serves its metrics
 //! there, over HTTP, at `/metrics`, in Prometheus' text format (`cladefs::cladefsd::metrics`,
 //! TASK-47); cladefs: and its z-pages under `/z/`, its spans by latency, CPU profiles and what it

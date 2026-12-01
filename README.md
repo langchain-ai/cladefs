@@ -12,12 +12,12 @@ it, at any depth.
 
 It has three parts:
 
-- **In the guest**, Fuchsia's [Fxfs](https://fuchsia.dev/fuchsia-src/contribute/governance/rfcs/0136_fxfs)
-  filesystem, ported into the VM's own Linux kernel (`guest/`). Programs in the VM see an ordinary
-  Linux filesystem.
-- **On the host**, one extent daemon, `cladefsd`, which keeps every VM's data, caches it in memory
-  of its own, and maps that memory straight into the VMs (DAX). A virtio extent store device in
-  Firecracker connects each guest to it.
+- **In the guest**, Linux running XFS on cladefs's custom DAX block device (`/dev/vext0`,
+  `guest/linux/drivers/virtio_extent/`). Programs in the VM see an ordinary Linux XFS filesystem.
+- **On the host**, one extent daemon, `cladefsd`, which keeps every VM's data in extent-backed
+  `BlockDevice` cells, caches sealed extents in shared host memory, and maps that memory straight
+  into VMs (DAX). A virtio extent device (`VIRTIO_EXTENT_F_DISK`) in Firecracker or libmachine
+  connects each guest to it.
 - **In object storage**, one or more buckets (S3, Google Cloud Storage or Azure Blob Storage, one
   per cloud region), which hold the durable copy of every cell. A host's local disk is its
   write-ahead log and its part cache.
@@ -37,21 +37,21 @@ usual choices give up at least one.
 
 cladefs splits the filesystem where each half is cheap:
 
-- **Metadata lives in the guest.** The guest's Fxfs keeps its directories, inodes and journal
-  itself, so a `stat` or a `create` is work in guest memory, as with ext4.
+- **Metadata lives in the guest.** The guest runs standard Linux XFS (or ext4) on cladefs's
+  custom DAX block device (`/dev/vext0`), so a `stat` or a `create` is work in guest memory with
+  zero VM exits per metadata operation.
 - **Data lives on the host, as extents.** An extent is an immutable piece of data, written once
-  and named by an ID, not by an address. The guest reads, writes, maps, frees and commits extents
-  through its extent store device, in place of a block device. The cell has no fixed size and no
-  free space to manage: it holds what was written.
+  and named by an ID, not by an address. `cladefsd` maps the disk's logical blocks onto immutable
+  extents (`crates/block_device`) and exposes them directly in the guest's DAX window
+  (`VIRTIO_EXTENT_F_DISK`).
 - **Immutable extents can be shared.** The daemon maps a sealed extent's pages read-only into
   every guest that asks for it, so file data is one copy per host, not one per VM, and is in no
   guest's RAM. A fork names its parent's extents and copies nothing. A page a guest writes becomes
-  its own private copy until writeback seals a new extent and maps the page back to it.
+  its own private copy until flush/commit seals a new extent and rebinds the page back to it.
 
-**Why Fxfs in the guest?** Porting Fuchsia's Fxfs into Linux rather than modifying ext4 or XFS is
-deliberate: Fxfs is written in Rust, log-structured and copy-on-write, and sits over an abstract
-storage trait rather than assuming a mutable fixed-size block device. That lets it map directly
-onto immutable extents without rewriting a C filesystem's block allocator.
+*(Historical note: cladefs originally ported Fuchsia's Fxfs into the guest kernel; Fxfs, host
+FUSE mounts, and non-disk pmem windows were removed in favor of XFS on the custom DAX block
+device, `hotbed question 673`.)*
 
 ## Explainer films
 
@@ -71,9 +71,9 @@ Four abstractions carry the whole design ([CONTEXT.md](CONTEXT.md) defines every
   `COMMIT` seals it. Sealed extents are packed into compressed, encrypted segments for the bucket
   and mapped read-only into guests via DAX.
 - **Cell:** a tenant's independent unit of storage, concurrency, placement, fencing and encryption:
-  one writer at a time, its own log, head, key and versions. A cell has one kind—an Fxfs
-  filesystem, a SQLite database (`crates/sqlite_cladefs`) or a VM's memory image. Any host can
-  take any cell whole.
+  one writer at a time, its own log, head, key and versions. A cell has one kind—a DAX block device
+  (`Kind::Disk`, formatted with XFS or ext4), a SQLite database (`crates/sqlite_cladefs`), or a
+  VM's memory image (`Kind::Memory`). Any host can take any cell whole.
 - **Version:** a named read-only state of a cell in its past, made by a single local commit on the
   cell's writer and uploaded in the background.
 - **Fork:** a new cell created in O(1) from a parent's version, inheriting its extents without
@@ -84,11 +84,11 @@ Four abstractions carry the whole design ([CONTEXT.md](CONTEXT.md) defines every
 ## How it works
 
 ```
-guest (Linux + Fxfs)     guest/: Fxfs in the kernel; DAX reads and writes
-  │  virtio extent store device: READ, WRITE, MAP, UNMAP, FREE, COMMIT
-Firecracker              vendor/firecracker: the device, a client of the daemon
-  │  Unix socket; shared memfd arenas mirrored into KVM via userfaultfd
-cladefsd                 crates/cladefs: extent cache in part slabs, DAX windows, peer network
+guest (Linux + XFS)      guest/linux/drivers/virtio_extent: /dev/vext0 DAX block device
+  │  virtio-extent (F_DISK): DAX window, FLUSH/COMMIT, DISCARD
+Firecracker / libmachine vendor/firecracker & crates/virtio_extent: device client of cladefsd
+  │  Unix socket; shared memfd arenas mirrored into KVM/HVF via userfaultfd
+cladefsd                 crates/cladefsd & crates/block_device: extent cache, DAX windows, BlockDevice
   │  O_DIRECT / F_NOCACHE (one memory budget, one disk governor)
 local disk               crates/local_cell: open segment, write-ahead log, part cache
   │  async framing & upload (or optional Fast WAL to appendable zonal object storage)
@@ -132,8 +132,9 @@ See [docs/architecture.md](docs/architecture.md) for the full mechanics.
 
 ### Storage, branching and snapshots
 
-- **Three cell kinds:** Fxfs filesystems, SQLite databases (`crates/sqlite_cladefs`), and VM memory
-  images, the last two each a block device kept on the cell's extents (`crates/block_device`).
+- **Three cell kinds:** DAX block-device disks (`Kind::Disk`, formatted with XFS or ext4),
+  SQLite databases (`crates/sqlite_cladefs`), and VM memory images (`Kind::Memory`), each kept as
+  a block device on the cell's extents (`crates/block_device`).
 - **Host-local versions and O(1) forks:** make a version of a cell locally and fork it in constant
   time on any number of hosts.
 - **VM snapshots:** pause a VM, make a version of its disk cell and memory-image cell locally with
@@ -173,13 +174,12 @@ See [docs/architecture.md](docs/architecture.md) for the full mechanics.
 
 ### Linux semantics and host tooling
 
-- **Linux file semantics:** `mmap`, `O_DIRECT`, reflinks, `fallocate`, ACLs, extended attributes,
-  idmapped mounts, freezing and online resize. [docs/code.md](docs/code.md) lists what the guest's
-  Fxfs does not do.
-- **Host access and control API:** `cladefsd`'s Mount service exposes cells on the host via
-  FUSE; `cladefs` is a Rust library for formatting, populating and checking images;
-  a gRPC control API on a Unix socket—with a Go client (`go/`) and the `cladefsctl` CLI—drives the
-  daemon for a VM manager.
+- **Linux file semantics:** full stock Linux XFS (or ext4) semantics inside the guest—`mmap`,
+  `O_DIRECT`, reflinks, `fallocate`, ACLs, extended attributes, idmapped mounts, freezing and
+  online resize.
+- **Host access and control API:** `cladefs` is a Rust library for creating, importing and
+  managing cells; a gRPC control API on a Unix socket—with a Go client (`go/`) and the
+  `cladefsctl` CLI—drives the daemon for a VM manager.
 
 ## Verification
 
@@ -187,15 +187,14 @@ Storage protocols fail on rare interleavings, crashes and degraded networks, so 
 at several layers ([docs/testing.md](docs/testing.md)):
 
 - **Formal specifications:** TLA+ models (`specs/`) cover the bucket protocol,
-  multi-bucket mirroring, fast WAL, ephemeral hand-over, DAX copy-on-write and the journal—each
-  paired with spec mutations that TLC must reject (`make check-tla`).
+  multi-bucket mirroring, fast WAL and ephemeral hand-over—each paired with spec mutations that
+  TLC must reject (`make check-tla`).
 - **Deterministic simulation:** single-threaded seeded simulations test both the storage engine
   (`local_cell::sim`) and multi-daemon clusters under `madsim` ([doc-24](<docs/design/doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)), injecting crashes, torn disks, network partitions and failing buckets.
 - **Concurrency and memory ordering:** `shuttle` explores thread schedules and `loom` verifies
   weak-ordering atomic protocols ([docs/memory-ordering.md](docs/memory-ordering.md)).
-- **Mutation and differential testing:** hand mutants (`crates/*/mutants`, `guest/mutants`) put
-  past bugs back to prove tests catch them; FUSE mounts run differential tests against `tmpfs` and
-  `pjdfstest`.
+- **Mutation testing:** hand mutants (`crates/*/mutants`) put past bugs back to prove tests catch
+  them.
 - **KVM guest suites and qualification:** end-to-end tests boot Firecracker VMs with the guest
   kernel, and release candidates are qualified against LangSmith's production pin in interleaved
   A/B runs under strict memory, disk-write and CPU budgets.
@@ -207,11 +206,12 @@ candidate for the next pin is qualified against the current one under their load
 ([docs/testing.md](docs/testing.md)).
 
 - **Hosts:** Linux 6.1 or later with KVM, on x86-64 and aarch64.
-- **Guests:** Amazon Linux's 6.18 kernel with cladefs's patches and Fxfs built in
-  (`scripts/build-guest-kernel.sh`).
+- **Guests:** Amazon Linux's 6.18 kernel with cladefs's `virtio_extent` DAX block-device driver
+  built in (`scripts/build-guest-kernel.sh`).
 - **VMM:** Firecracker 1.18.0 with cladefs's series of changes (`vendor/firecracker`, a
   submodule). `crates/virtio_extent` is the device without its transport, for another VMM to host.
-- **macOS:** the workspace builds and its tests run there. VMs and FUSE mounts need Linux.
+- **macOS:** the workspace builds and its tests run there; `libmachine` also supports macOS VMs on
+  Hypervisor.framework. Firecracker VMs need Linux.
 - **Formats change without migration:** on-disk, bucket and wire formats change when that is the
   better design, and new code refuses old data instead of converting it.
 - **No single-node mode:** the daemon needs a bucket and a fencing token to start. For development
@@ -251,7 +251,8 @@ cargo run --bin cladefsctl -- stat "$fork"
 `stat` on the fork shows its bytes as `inherited`, holding the base's extents without copying them.
 
 Boot guests, on Linux with KVM. This builds the guest kernel and Firecracker, starts a daemon and
-runs the guest tests, each of which boots VMs that mount Fxfs from an extent store device:
+runs the guest tests, each of which boots VMs that mount XFS or ext4 on the custom DAX block
+device (`/dev/vext0`):
 
 ```sh
 scripts/test-guest-kernel.sh   # this host, Linux with KVM; scripts/test-host.sh runs it on a test host
@@ -266,13 +267,11 @@ read [docs/integrator-guide.md](docs/integrator-guide.md).
 | Path | What |
 |---|---|
 | `crates/cladefs` | The extent daemon (`cladefsd`), `cladefsctl`, and the host's library. |
-| `crates/cladefs_fuse` | The host's FUSE mount of cells: the FUSE server and its mount through `/dev/fuse`, which `cladefsd`'s Mount service serves (the daemon's `mount` feature, on by default). |
 | `crates/local_cell`, `crates/bucket_cell` | An extent store on local disk, and cells in the bucket (including Fast WAL and `cladefs-gc`). |
 | `crates/virtio_extent` | The extent store device, transport-independent, for a VMM to host. |
-| `crates/sqlite_cladefs`, `crates/block_device` | SQLite over a block device kept on extents, and the block device itself (one a SQLite or VM memory-image cell). |
-| `crates/fxfs`, `crates/fxfs-posix` | Fxfs, copied from Fuchsia, and the POSIX layer the guest and the host both call. |
-| `crates/` (the rest) | Fuchsia's libraries, copied, and stand-ins for what only Fuchsia's build has ([docs/code.md](docs/code.md)). |
-| `guest/` | Fxfs in the guest's kernel: its C glue, its Rust, the kernel patches and the guest tests. |
+| `crates/sqlite_cladefs`, `crates/block_device` | SQLite over a block device kept on extents, and the block device itself (for disk, SQLite, and VM memory-image cells). |
+| `crates/` (the rest) | Shared libraries (`storage_device`, `storage_xts`, `fprint`, `extent_frame`, `extent_keys`, `formats`, `libmachine`, etc.; [docs/code.md](docs/code.md)). |
+| `guest/` | The guest kernel's `virtio_extent` driver, kernel patches, and the KVM guest tests. |
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |
 | `specs/` | TLA+ specs of the protocols whose bugs are rare interleavings. |
@@ -303,9 +302,6 @@ before, such as `docs/measurements` and tasks closed before it, keep the old nam
   `AUTHORS`). What was copied or adapted from Fuchsia keeps The Fuchsia
   Authors' copyright; cladefs's own code, and its changes, are The cladefs
   Authors'.
-- **The parts of Rust's std imported into the guest's
-  (`scripts/import-guest-std.py`):** MIT OR Apache-2.0, as Rust is (the
-  licenses and Rust's `COPYRIGHT` in `guest/rust/std`).
 - **`guest/linux`:** GPL-2.0 or BSD-3-Clause, built into the guest's Linux
   kernel (GPL-2.0), which `scripts/build-guest-kernel.sh` downloads; its
   patches to the kernel are GPL-2.0, as the kernel is.

@@ -269,13 +269,15 @@ func (FsyncLevel) EnumDescriptor() ([]byte, []int) {
 type CellKind int32
 
 const (
-	// An Fxfs filesystem: a VM's disk, or a host's mount's.
+	// Retired (hotbed question 673): Fxfs has been removed; use CELL_KIND_DISK.
+	//
+	// Deprecated: Marked as deprecated in cladefs/cladefsd/v1/cladefsd.proto.
 	CellKind_CELL_KIND_FXFS CellKind = 0
 	// A database of sqlite_cladefs, which its VFS alone opens.
 	CellKind_CELL_KIND_SQLITE CellKind = 1
 	// A VM's memory: a block_device whose contents are its image (TASK-456).
 	CellKind_CELL_KIND_MEMORY CellKind = 2
-	// A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. ext4 or XFS; storage v3+).
+	// A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. XFS or ext4; storage v3+).
 	CellKind_CELL_KIND_DISK CellKind = 3
 )
 
@@ -326,7 +328,9 @@ func (CellKind) EnumDescriptor() ([]byte, []int) {
 type ImportFilesystem int32
 
 const (
-	// An Fxfs filesystem cell (default, for `mount -t cladefs` guests).
+	// Retired (hotbed question 673): Fxfs has been removed; use IMPORT_FILESYSTEM_XFS, EXT4, or RAW.
+	//
+	// Deprecated: Marked as deprecated in cladefs/cladefsd/v1/cladefsd.proto.
 	ImportFilesystem_IMPORT_FILESYSTEM_FXFS ImportFilesystem = 0
 	// A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
 	// `-o dax=always` and online grow via `resize2fs`).
@@ -6963,14 +6967,14 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"FsyncLevel\x12\x17\n" +
 	"\x13FSYNC_LEVEL_ORDERED\x10\x00\x12\x19\n" +
 	"\x11FSYNC_LEVEL_LOCAL\x10\x01\x1a\x02\b\x01\x12\x18\n" +
-	"\x14FSYNC_LEVEL_FAST_WAL\x10\x03\"\x04\b\x02\x10\x02*\x16FSYNC_LEVEL_REPLICATED*^\n" +
-	"\bCellKind\x12\x12\n" +
-	"\x0eCELL_KIND_FXFS\x10\x00\x12\x14\n" +
+	"\x14FSYNC_LEVEL_FAST_WAL\x10\x03\"\x04\b\x02\x10\x02*\x16FSYNC_LEVEL_REPLICATED*b\n" +
+	"\bCellKind\x12\x16\n" +
+	"\x0eCELL_KIND_FXFS\x10\x00\x1a\x02\b\x01\x12\x14\n" +
 	"\x10CELL_KIND_SQLITE\x10\x01\x12\x14\n" +
 	"\x10CELL_KIND_MEMORY\x10\x02\x12\x12\n" +
-	"\x0eCELL_KIND_DISK\x10\x03*\x80\x01\n" +
-	"\x10ImportFilesystem\x12\x1a\n" +
-	"\x16IMPORT_FILESYSTEM_FXFS\x10\x00\x12\x1a\n" +
+	"\x0eCELL_KIND_DISK\x10\x03*\x84\x01\n" +
+	"\x10ImportFilesystem\x12\x1e\n" +
+	"\x16IMPORT_FILESYSTEM_FXFS\x10\x00\x1a\x02\b\x01\x12\x1a\n" +
 	"\x16IMPORT_FILESYSTEM_EXT4\x10\x01\x12\x19\n" +
 	"\x15IMPORT_FILESYSTEM_XFS\x10\x02\x12\x19\n" +
 	"\x15IMPORT_FILESYSTEM_RAW\x10\x032\xd2#\n" +

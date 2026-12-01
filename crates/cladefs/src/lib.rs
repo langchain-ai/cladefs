@@ -26,15 +26,6 @@ pub use cladefs_wire::memory_cell;
 
 pub use cladefsd;
 
-/// FUSE filesystem server and (on Linux) multi-cell mount control API: `cladefs_fuse`'s, of a
-/// build with the `mount` feature (board 14536).
-#[cfg(feature = "mount")]
-pub mod fuse {
-    pub use cladefs_fuse::*;
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    pub use cladefsd::fuse_control as control;
-}
-
 /// Test utilities shared across cladefs and sqlite_cladefs tests.
 #[cfg(any(test, feature = "testing"))]
 pub mod testing {
@@ -58,8 +49,5 @@ pub use cladefs_core::{
     Prefault, describe_windows, guest_access_failed, guest_thread_ended, guest_thread_started,
     userfaultfd_accessible,
 };
-pub use cladefs_fs::{
-    Attr, Compactions, DirEntry, FileType, Filesystem, Inode, Node, Options, Owner, RenameFlags,
-    SetAttr, SetTime, StatFs, Storage, TreeCompactions, VolumeMetadata, XattrMode,
-};
+pub use cladefs_fs::{OpenCellDevice, Storage};
 pub use cladefs_wire::{CellClient, DaemonConnection, DaemonDevice, Unmapped};

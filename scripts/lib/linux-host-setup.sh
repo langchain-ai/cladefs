@@ -213,23 +213,20 @@ host_tree() {
 # with the last few others. One build of a KIND at a time. A coverage kernel builds in WORK alone,
 # as its counts are read against its build's notes (scripts/guest-coverage.py).
 host_kernel() {
-    local kind=$1 kernel_work=${2:-$work/guest-kernel-$1} channel key cache built old
+    local kind=$1 kernel_work=${2:-$work/guest-kernel-$1} key cache built old
     local log=${host_kernel_log:-$results/guest-kernel.log}
-    local debug=0 kasan=0 coverage=0 rust_checks=0
+    local debug=0 kasan=0 coverage=0
     case $kind in
         release) ;;
         debug) debug=1 ;;
         kasan) kasan=1 ;;
         coverage) coverage=1 ;;
-        rust-checks) rust_checks=1 ;;
-        *) echo "host_kernel: a kernel is release, debug, kasan, coverage or rust-checks" >&2; return 2 ;;
+        *) echo "host_kernel: a kernel is release, debug, kasan or coverage" >&2; return 2 ;;
     esac
     if [[ $(uname -m) != x86_64 ]]; then
         echo "host_kernel: the guest kernel is x86-64's, and this host is $(uname -m)" >&2
         return 2
     fi
-    channel=$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$repo/guest/rust/rust-toolchain.toml")
-    rustup toolchain install --no-self-update "$channel" --component rust-src --profile minimal > /dev/null || return
     if [[ -z ${CLADEFS_TEST_HOST_KERNELS:-} || $kind == coverage ]]; then
         host_kernel_build "$kernel_work" || return
         # shellcheck disable=SC2034 # The sourcing scripts read them.
@@ -263,7 +260,7 @@ host_kernel_build() {
     measurement_refuses "The $kind guest kernel's build"
     env -u RUSTUP_TOOLCHAIN CLADEFS_GUEST_KERNEL_WORK="$1" \
         CLADEFS_GUEST_KERNEL_DEBUG="$debug" CLADEFS_GUEST_KERNEL_KASAN="$kasan" \
-        CLADEFS_GUEST_KERNEL_COVERAGE="$coverage" CLADEFS_GUEST_KERNEL_RUST_CHECKS="$rust_checks" \
+        CLADEFS_GUEST_KERNEL_COVERAGE="$coverage" \
         "$repo/scripts/build-guest-kernel.sh" x86_64 > "$log" 2>&1
 }
 

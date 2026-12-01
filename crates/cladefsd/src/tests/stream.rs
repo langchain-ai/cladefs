@@ -242,36 +242,22 @@ fn a_guests_data_requests_are_served_on_its_stream() {
     rig.finish();
 }
 
-/// cladefs board 14804: a stream naming its guest's pmem window takes its window's requests, `MAP`,
-/// `UNMAP` and `PRIVATE`, which the VM's memory backend maps: where it serves no window, as here,
-/// with no backend, each fails `ENOSYS`, as a cell with no window's `MAP` does, and its data
-/// requests are served still.
+/// Non-disk pmem window streams (`window = Some`, `disk = false`) were Fxfs-only and are refused
+/// with `ENOTSUP` (hotbed question 673).
 #[test]
-fn window_requests_need_the_vms_window() {
-    let rig = Rig::windowed(Some("extents"));
-    let cell = rig.cell.cell();
-    let mut stream = rig.stream();
-    let window = doc4::UnmapArgs { window_offset: 0, len: (BLOCK as u64).to_le() };
-    let map = bytes(
-        doc4::VIRTIO_EXTENT_T_MAP,
-        doc4::VIRTIO_EXTENT_MAP_ZEROS,
-        Some(doc4::MapArgs {
-            id: ExtentIdLe { cell: cell.to_le(), sequence: 1u64.to_le() },
-            offset: 0,
-            len: (BLOCK as u64).to_le(),
-            window_offset: 0,
-        }),
-        &[],
-    );
-    let unmap = bytes(doc4::VIRTIO_EXTENT_T_UNMAP, 0, Some(window), &[]);
-    let private = bytes(doc4::VIRTIO_EXTENT_T_PRIVATE, 0, Some(window), &[]);
-    for refused in [map, unmap, private] {
-        assert_eq!(request(&mut stream, &refused, RESPONSE), (vec![], errno(Errno::ENOSYS)));
-    }
-    let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
-    let (written, status) = request(&mut stream, &info, size_of::<Info>() + RESPONSE);
-    assert_eq!((written.len(), status), (size_of::<Info>(), 0));
-    rig.finish();
+fn non_disk_pmem_window_stream_is_refused() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
+    let listener = dir.path().join("vsock.sock_5000");
+    let bound = UnixListener::bind(&listener).unwrap();
+    let err = cell
+        .guest_stream(false, false, TOKEN, Some("extents"), false, false, bound.as_fd())
+        .unwrap_err();
+    assert_eq!(err, Errno::ENOTSUP);
+    drop(bound);
+    drop(cell);
+    served.join().unwrap();
 }
 
 /// A write sent again on a stream, as its guest does once its connection is lost, its first send
@@ -619,7 +605,7 @@ fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
     let mallory_cell = CellClient::over(
         mallory_sock,
         &mallory_dir.join("store"),
-        Opening::Create(64 << 20, Kind::Fxfs),
+        Opening::Create(64 << 20, Kind::Disk),
     )
     .unwrap();
     let listener = mallory_dir.join("vsock.sock_5000");
@@ -632,7 +618,7 @@ fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
     let alice_cell = CellClient::over(
         alice_sock,
         &alice_dir.join("store"),
-        Opening::Create(64 << 20, Kind::Fxfs),
+        Opening::Create(64 << 20, Kind::Disk),
     )
     .unwrap();
 
@@ -925,7 +911,7 @@ fn slow_drip_guest_stream_cannot_starve_other_tenants() {
     let mallory_cell = CellClient::over(
         mallory_sock,
         &mallory_dir.join("store"),
-        Opening::Create(64 << 20, Kind::Fxfs),
+        Opening::Create(64 << 20, Kind::Disk),
     )
     .unwrap();
     let listener = mallory_dir.join("vsock.sock_5001");
@@ -938,7 +924,7 @@ fn slow_drip_guest_stream_cannot_starve_other_tenants() {
     let alice_cell = CellClient::over(
         alice_sock,
         &alice_dir.join("store"),
-        Opening::Create(64 << 20, Kind::Fxfs),
+        Opening::Create(64 << 20, Kind::Disk),
     )
     .unwrap();
 

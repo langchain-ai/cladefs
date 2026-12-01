@@ -36,8 +36,6 @@
 
 use super::{Connection, Turn, Work, serve_future};
 use crate::codec::Told;
-#[cfg(target_os = "linux")]
-use crate::memory_backend::WindowEntry;
 use crate::reads::Kind;
 use crate::wire::{COMMIT, FREE, Header, INFO, MAP, READ, RESIZED, ROOT, STATS, UNMAP, WRITE};
 use bucket_cell::trace;
@@ -697,22 +695,16 @@ impl Connection {
         let Started { ordered_only, frozen, token, window, disk, no_restore } = started;
         let reply = answer.reply_header();
         let prepared = self.serving().and_then(|open_cell| {
-            if let Some(kind) = open_cell.kind() {
-                if disk && kind != bucket_cell::cell::Kind::Disk {
-                    log::warn!(
-                        "cladefsd: refusing F_DISK guest stream for cell {} of kind {}",
-                        open_cell.cell(),
-                        kind.name()
-                    );
-                    return Err(Errno::EINVAL);
-                }
-                if !disk && kind == bucket_cell::cell::Kind::Disk {
-                    log::warn!(
-                        "cladefsd: refusing non-disk guest stream for Kind::Disk cell {}",
-                        open_cell.cell()
-                    );
-                    return Err(Errno::EINVAL);
-                }
+            if let Some(kind) = open_cell.kind()
+                && disk
+                && kind != bucket_cell::cell::Kind::Disk
+            {
+                log::warn!(
+                    "cladefsd: refusing F_DISK guest stream for cell {} of kind {}",
+                    open_cell.cell(),
+                    kind.name()
+                );
+                return Err(Errno::EINVAL);
             }
             let listener = Arc::new(check_listener(listener)?);
             #[cfg(target_os = "linux")]
@@ -754,9 +746,8 @@ impl Connection {
                 // or spawning the accept thread (board 15314).
                 let attached_size = match (window, disk) {
                     (Some(device), true) => self.attach_disk_on(device).await.map(Some),
-                    (Some(device), false) => {
-                        self.restore_window_on(device, no_restore).await.map(|()| None)
-                    }
+                    // Non-disk pmem windows were Fxfs-only and have been removed (hotbed question 673).
+                    (Some(_), false) => Err(Errno::ENOTSUP),
                     #[cfg(target_os = "macos")]
                     (None, true) => self.attach_dax_disk_if_windowed().await.map(|()| None),
                     #[cfg(not(target_os = "macos"))]
@@ -798,10 +789,7 @@ impl Connection {
                                                 if disk {
                                                     self.stream_disk.store(true, Ordering::Release);
                                                 }
-                                                if no_restore {
-                                                    self.stream_no_restore
-                                                        .store(true, Ordering::Release);
-                                                }
+                                                let _ = no_restore;
                                                 if let Some(size) = disk_size {
                                                     self.stream_disk_size
                                                         .store(size, Ordering::Release);
@@ -842,163 +830,6 @@ impl Connection {
         };
         answer.send(outcome, reply, Vec::new(), Vec::new());
     }
-
-    /// Maps what its guest's window, restored, maps of its cell's extents, as the persist its VM
-    /// was restored from recorded them ([`crate::memory_backend::Window::restore`]), or resets the
-    /// window when `no_restore` is set (live-migration restore / abort reopen, board 15204), and
-    /// attaches this connection's stats report to the window. Nothing if its VM has no window of
-    /// its memory backend's (`ENOSYS`), which no request of its then maps.
-    #[cfg(target_os = "linux")]
-    async fn restore_window_on(&self, device: &str, no_restore: bool) -> Result<(), Errno> {
-        let open_cell = self.serving()?.clone();
-        let (window, len) = match self.window_for(device) {
-            Ok(found) => found,
-            Err(Errno::ENOSYS) => return Ok(()),
-            Err(errno) => return Err(errno),
-        };
-        if len > cladefs_wire::wire::MAX_WINDOW {
-            log::warn!(
-                "cladefsd: pmem window length {len} exceeds wire MAX_WINDOW ({})",
-                cladefs_wire::wire::MAX_WINDOW
-            );
-            return Err(Errno::EINVAL);
-        }
-        self.peer.set_window(len);
-        window.attach_report(device, open_cell.clone(), self.report.clone()).await?;
-        if no_restore {
-            window.reset(device, open_cell).await.inspect_err(|errno| {
-                log::error!("cladefsd: resetting the window of extent device {device}: {errno:?}");
-            })
-        } else {
-            window.restore(device, open_cell).await.inspect_err(|errno| {
-                log::error!("cladefsd: restoring the window of extent device {device}: {errno:?}");
-            })
-        }
-    }
-
-    /// macOS's VMs have no memory backend, so no pmem window to restore.
-    #[cfg(not(target_os = "linux"))]
-    async fn restore_window_on(&self, _device: &str, _no_restore: bool) -> Result<(), Errno> {
-        Ok(())
-    }
-
-    /// Captures this connection's pmem window mappings (and optionally releases its placements)
-    /// when serving a pmem window; returns `Ok(None)` when this connection has no pmem window.
-    /// Acquires `pmem_fence` write lock so no concurrent or late guest-stream `MAP`/`UNMAP` can
-    /// race with quiescence or repopulate a released window (review 268 finding 1479).
-    #[cfg(target_os = "linux")]
-    pub(super) async fn pmem_window_snapshot(
-        &self,
-        quiescent: bool,
-        release: bool,
-    ) -> Result<Option<Vec<cladefs_core::open_cell::WindowMapping>>, Errno> {
-        let Some(device) = self.stream_window.get() else {
-            return Ok(None);
-        };
-        if self.is_disk() {
-            return Err(Errno::ENOTSUP);
-        }
-        let open_cell = self.serving()?.clone();
-        let mut released = self.pmem_fence.write().await;
-        if *released {
-            return Err(Errno::EBADF);
-        }
-        if quiescent && !open_cell.is_quiescent()? {
-            return Err(Errno::EBUSY);
-        }
-        let (window, _) = match self.window() {
-            Ok(found) => found,
-            Err(Errno::ENOSYS) => {
-                if release {
-                    *released = true;
-                    self.stop_guest_stream();
-                }
-                return Ok(Some(Vec::new()));
-            }
-            Err(errno) => return Err(errno),
-        };
-        let mappings = window.snapshot(device, open_cell, release).await?;
-        if release {
-            *released = true;
-            self.stop_guest_stream();
-        }
-        Ok(Some(mappings))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) async fn pmem_window_snapshot(
-        &self,
-        _quiescent: bool,
-        _release: bool,
-    ) -> Result<Option<Vec<cladefs_core::open_cell::WindowMapping>>, Errno> {
-        Ok(None)
-    }
-
-    /// Restores `mappings` into this connection's pmem window when serving a pmem window opened
-    /// with `GUEST_STREAM_NO_RESTORE`; returns `Ok(false)` when this connection has no pmem
-    /// window. Rejects disk windows, `MAP_WARM`, ordinary non-restore streams, and missing memory
-    /// backends (`ENOSYS`) rather than bypassing budgets or silently dropping mappings (review 268
-    /// findings 1471, 1478).
-    #[cfg(target_os = "linux")]
-    pub(super) async fn pmem_window_restore_mappings(
-        &self,
-        mappings: &[cladefs_core::open_cell::WindowMapping],
-        warm: bool,
-    ) -> Result<bool, Errno> {
-        let Some(device) = self.stream_window.get() else {
-            return Ok(false);
-        };
-        if self.is_disk() || warm || !self.stream_no_restore.load(Ordering::Acquire) {
-            return Err(Errno::EINVAL);
-        }
-        let open_cell = self.serving()?.clone();
-        let released = self.pmem_fence.read().await;
-        if *released {
-            return Err(Errno::EBADF);
-        }
-        let (window, _) = self.window()?;
-        let entries: Vec<WindowEntry> = mappings
-            .iter()
-            .map(|m| match m.contents {
-                cladefs_core::open_cell::MappingContents::Zeros => {
-                    WindowEntry::Zeros { at: m.window_offset, len: m.len }
-                }
-                cladefs_core::open_cell::MappingContents::Extent { extent, offset } => {
-                    WindowEntry::Extent { at: m.window_offset, len: m.len, extent, offset }
-                }
-            })
-            .collect();
-        window.restore_entries(device, open_cell, entries).await?;
-        Ok(true)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) async fn pmem_window_restore_mappings(
-        &self,
-        _mappings: &[cladefs_core::open_cell::WindowMapping],
-        _warm: bool,
-    ) -> Result<bool, Errno> {
-        Ok(false)
-    }
-
-    /// Refreshes private-page stats for this connection's pmem window before answering
-    /// `Request::Stats` (review 268 finding 1482).
-    #[cfg(target_os = "linux")]
-    pub(super) async fn pmem_window_refresh_stats(&self) {
-        let Some(device) = self.stream_window.get() else {
-            return;
-        };
-        if self.is_disk() {
-            return;
-        }
-        let (Ok(open_cell), Ok((window, _))) = (self.serving(), self.window()) else {
-            return;
-        };
-        let _ = window.refresh_stats(device, open_cell.clone()).await;
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(super) async fn pmem_window_refresh_stats(&self) {}
 
     /// Whether its guest's window is its cell's block device (board 14870).
     pub(super) fn is_disk(&self) -> bool {
@@ -1505,26 +1336,13 @@ impl Connection {
         found.ok_or(Errno::ENOSYS)
     }
 
-    /// Changes its guest's pmem window as `entries` say, through its VM's memory backend.
-    #[cfg(target_os = "linux")]
-    async fn window_map(&self, entries: Vec<WindowEntry>) -> Result<(), Errno> {
-        let open_cell = self.serving()?.clone();
-        let (window, _) = self.window()?;
-        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
-        window.map(device, open_cell, entries).await
-    }
-
-    /// The bounds its guest's window requests keep to: a pmem window's, its VM's memory
-    /// backend's, of whole host pages, if its stream named one ([`Self::window`]); else its cell's
-    /// own DAX window's, of whole map units (`F_STREAM_WINDOW`), which the VMM's second stage
-    /// follows. `EINVAL` if its cell has no window.
+    /// The bounds its guest's window requests keep to: a pmem disk window's, of whole host pages,
+    /// if its stream named one ([`Self::window`]); else its cell's own DAX window's, of whole map
+    /// units (`F_STREAM_WINDOW`), which the VMM's second stage follows. `EINVAL` if its cell has
+    /// no window.
     fn window_bounds(&self) -> Result<Bounds, Errno> {
         if self.stream_window.get().is_some() {
-            let len = if self.is_disk() {
-                self.stream_disk_size.load(Ordering::Acquire)
-            } else {
-                self.pmem_window_len()?
-            };
+            let len = self.stream_disk_size.load(Ordering::Acquire);
             let map_alignment = cladefs_core::pages::page_size();
             return Ok(Bounds { map_alignment, window: len, ..BOUNDS });
         }
@@ -1534,17 +1352,6 @@ impl Connection {
             self.serving()?.window_len()?.ok_or(Errno::EINVAL)?
         };
         Ok(Bounds { map_alignment: cladefs_core::dax::map_unit(), window: len, ..BOUNDS })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn pmem_window_len(&self) -> Result<u64, Errno> {
-        self.window().map(|(_, len)| len)
-    }
-
-    /// macOS's VMs have no memory backend, so no pmem window.
-    #[cfg(not(target_os = "linux"))]
-    fn pmem_window_len(&self) -> Result<u64, Errno> {
-        Err(Errno::ENOSYS)
     }
 
     /// Its cell, to serve a request with: `EBADF` before it opened one, its halting's errno once a
@@ -1882,7 +1689,7 @@ impl Backend for Connection {
             self.peer.acks.made_taking().await;
             return Ok(());
         }
-        self.pmem_map_many(mappings).await
+        Err(Errno::ENOTSUP)
     }
 
     /// A window's `UNMAP`, as its `MAP` ([`Backend::map_many`]); a disk's discards (board 14870).
@@ -1895,7 +1702,7 @@ impl Backend for Connection {
             self.peer.acks.made_taking().await;
             return Ok(());
         }
-        self.pmem_unmap(at, len).await
+        Err(Errno::ENOTSUP)
     }
 
     /// A disk's commits what its window was written since its last into its image, of no root
@@ -1943,46 +1750,9 @@ impl Backend for Connection {
     }
 }
 
-/// A pmem window's changes, through its VM's memory backend (board 14804): Linux's alone, whose
+/// A pmem disk's operations through its VM's memory backend (board 14870): Linux's alone, whose
 /// VMs' memory a memory backend serves.
 impl Connection {
-    #[cfg(target_os = "linux")]
-    async fn pmem_map_many(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
-        use cladefs_core::MappingContents;
-        let released = self.pmem_fence.read().await;
-        if *released {
-            return Err(Errno::EBADF);
-        }
-        let entries = (mappings.iter())
-            .map(|&WindowMapping { window_offset: at, len, contents }| match contents {
-                MappingContents::Extent { extent, offset } => {
-                    WindowEntry::Extent { at, len, extent, offset }
-                }
-                MappingContents::Zeros => WindowEntry::Zeros { at, len },
-            })
-            .collect();
-        self.window_map(entries).await
-    }
-
-    #[cfg(target_os = "linux")]
-    async fn pmem_unmap(&self, at: u64, len: u64) -> Result<(), Errno> {
-        let released = self.pmem_fence.read().await;
-        if *released {
-            return Err(Errno::EBADF);
-        }
-        self.window_map(vec![WindowEntry::Unmap { at, len }]).await
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn pmem_map_many(&self, _: &[WindowMapping]) -> Result<(), Errno> {
-        Err(Errno::ENOSYS)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    async fn pmem_unmap(&self, _: u64, _: u64) -> Result<(), Errno> {
-        Err(Errno::ENOSYS)
-    }
-
     /// cladefs board 14870: serves its guest's window as its cell's block device, through its VM's
     /// memory backend, before the guest runs ([`crate::memory_backend::Window::disk`]). Returns
     /// the attached disk size without mutating connection stream state so `serve_guest_stream`
@@ -2399,12 +2169,6 @@ impl Connection {
 
     #[cfg(target_os = "linux")]
     fn prefault_pmem(&self, at: u64, len: u64) {
-        let Ok(released) = self.pmem_fence.try_read() else {
-            return;
-        };
-        if *released {
-            return;
-        }
         let (Ok(open_cell), Ok((window, _)), Some(device)) =
             (self.serving(), self.window(), self.stream_window.get())
         else {

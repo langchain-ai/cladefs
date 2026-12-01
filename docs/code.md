@@ -16,34 +16,15 @@ follows the revision in the root `Cargo.toml`'s
 
 ## Fuchsia, copied
 
-Most crates are Fuchsia's own, with only the files the workspace builds, and
-their tests:
+Only `crates/storage_device` remains copied from Fuchsia (Fxfs, `fxfs-posix`, `cladefs_fuse`,
+`storage_units`, `fuchsia-async`, and `fuchsia-sync` were removed when cladefs moved completely to
+XFS on its custom DAX block device, `hotbed question 673`).
 
-- Fxfs, which cladefs owns outright since board 8246: no upstream change is
-  brought over to it any more;
-- its libraries (`storage_device`, `storage_units` and others);
-- the Rust runtime crates (`fuchsia-async`, `fuchsia-sync`): the runtime seam
-  Fxfs runs on in the guest's kernel (`guest/rust/linux-rt`), on the host, and
-  under Shuttle and madsim.
+Each crate's `Cargo.toml` cites the Fuchsia directory it is copied from. Files that deviate say how
+in their leading comment:
 
-Each crate's `Cargo.toml` cites the Fuchsia directory it is copied from. Most
-files are as upstream wrote them. Those that aren't say how they deviate in
-their leading comment:
-
-- The runtime crates have no Fuchsia runtime, handles or Zircon: what only
-  Fuchsia builds is removed, as are FIDL protocols, Inspect and tests that need
-  Fuchsia's component framework. Tests run on `fuchsia-async`'s own test
-  macros.
-- Fxfs encrypts nothing (no Fxfs keys, fscrypt or encrypted stores: cladefs
-  encrypts below it, in its extents and buckets), has no fsverity or blobs, and
-  has no casefold directories, overwrite/preallocation extents, project quotas,
-  image-builder mode, or per-volume byte limits.
-- `storage_device` has no `FileBackedDevice`: cladefs has its own image device
-  (see `crates/cladefs`).
-- Fxfs volume snapshots (`RootVolume::snapshot_volume`) were removed (board 11695,
-  board 2578) — cell forks replace per-volume snapshots (`doc-10`). Frozen
-  version-66 serialized fields stay in place for read compatibility, and non-empty
-  snapshot metadata is refused at open.
+- `storage_device` has no `FileBackedDevice` and no Fuchsia runtime dependencies: cladefs has its
+  own `OpenCellDevice` (in `crates/cladefs_fs`) and internal sync primitives.
 
 ## `crates/cladefs/src/slabs.rs`: physical memory
 

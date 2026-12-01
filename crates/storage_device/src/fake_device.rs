@@ -11,12 +11,12 @@
 // (`Awkward`): its numbers start large and its floor jumps, and its requests take turns of the
 // executor to answer, in no order but what barriers keep.
 
+use crate::Mutex;
 use crate::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use crate::{Device, DeviceHolder, ExtentId, NoExtent, OpenExtents, OtherCell, SealedExtent};
 use crate::{WriteFlags, WriteOptions};
 use anyhow::{Error, ensure};
 use async_trait::async_trait;
-use fuchsia_sync::Mutex;
 use futures::future::BoxFuture;
 use rand::rngs::StdRng;
 use rand::{RngExt as _, SeedableRng as _};
@@ -1214,9 +1214,9 @@ impl Drop for FakeDevice {
 mod tests {
     use super::{Crashes, EPOCH_SHIFT, FakeDevice, RoundTrips};
     use crate::Device;
+    use crate::Mutex;
     use crate::{ExtentId, OtherCell, SealedExtent};
     use crate::{WriteFlags, WriteOptions};
-    use fuchsia_sync::Mutex;
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
 
@@ -1234,171 +1234,187 @@ mod tests {
         buffer.to_vec()
     }
 
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_extents() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32).calm().with_cell(7);
-        assert_eq!(device.cell(), 7);
-        assert_eq!(device.next_sequence().await.unwrap(), 0);
-        let (a, b) = (ExtentId::new(7, 1), ExtentId::new(7, 4));
-        write(&device, a, BS as u64, 1, BS).await;
-        write(&device, b, 0, 2, 2 * BS).await;
-        assert_eq!(device.extents(), vec![a, b]);
-        assert_eq!(device.next_sequence().await.unwrap(), 5);
-        // Blocks never written read as zeros, within the extent and past its end.
-        assert_eq!(
-            read(&device, a, 0, 3 * BS).await,
-            [vec![0; BS], vec![1; BS], vec![0; BS]].concat()
-        );
-        assert_eq!(read(&device, b, 0, 2 * BS).await, vec![2; 2 * BS]);
-        assert_eq!(read(&device, a, 4 * BS as u64, BS).await, vec![0; BS]);
+    #[test]
+    fn test_extents() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32).calm().with_cell(7);
+            assert_eq!(device.cell(), 7);
+            assert_eq!(device.next_sequence().await.unwrap(), 0);
+            let (a, b) = (ExtentId::new(7, 1), ExtentId::new(7, 4));
+            write(&device, a, BS as u64, 1, BS).await;
+            write(&device, b, 0, 2, 2 * BS).await;
+            assert_eq!(device.extents(), vec![a, b]);
+            assert_eq!(device.next_sequence().await.unwrap(), 5);
+            // Blocks never written read as zeros, within the extent and past its end.
+            assert_eq!(
+                read(&device, a, 0, 3 * BS).await,
+                [vec![0; BS], vec![1; BS], vec![0; BS]].concat()
+            );
+            assert_eq!(read(&device, b, 0, 2 * BS).await, vec![2; 2 * BS]);
+            assert_eq!(read(&device, a, 4 * BS as u64, BS).await, vec![0; BS]);
 
-        // The device holds 8 blocks, of which the extents hold 4.
-        let mut buffer = device.allocate_buffer(5 * BS).await;
-        assert!(device.write(ExtentId::new(7, 9), 0, buffer.as_ref()).await.is_err());
-        buffer.fill(3);
-        device
-            .write(ExtentId::new(7, 9), 0, buffer.subslice(..4 * BS))
-            .await
-            .expect("write failed");
+            // The device holds 8 blocks, of which the extents hold 4.
+            let mut buffer = device.allocate_buffer(5 * BS).await;
+            assert!(device.write(ExtentId::new(7, 9), 0, buffer.as_ref()).await.is_err());
+            buffer.fill(3);
+            device
+                .write(ExtentId::new(7, 9), 0, buffer.subslice(..4 * BS))
+                .await
+                .expect("write failed");
 
-        device.free(a).await.expect("free failed");
-        device.free(a).await.expect("freeing a freed extent failed");
-        let mut buffer = device.allocate_buffer(BS).await;
-        assert!(device.read(a, 0, buffer.as_mut()).await.is_err());
-        assert_eq!(device.extents(), vec![b, ExtentId::new(7, 9)]);
-        // Freeing doesn't make sequence numbers available again.
-        assert_eq!(device.next_sequence().await.unwrap(), 10);
-        // Only the device's cell writes.
-        let other = ExtentId::new(8, 20);
-        let error = device.write(other, 0, buffer.as_ref()).await.expect_err("wrote");
-        assert_eq!(error.downcast_ref::<OtherCell>(), Some(&OtherCell(other)));
+            device.free(a).await.expect("free failed");
+            device.free(a).await.expect("freeing a freed extent failed");
+            let mut buffer = device.allocate_buffer(BS).await;
+            assert!(device.read(a, 0, buffer.as_mut()).await.is_err());
+            assert_eq!(device.extents(), vec![b, ExtentId::new(7, 9)]);
+            // Freeing doesn't make sequence numbers available again.
+            assert_eq!(device.next_sequence().await.unwrap(), 10);
+            // Only the device's cell writes.
+            let other = ExtentId::new(8, 20);
+            let error = device.write(other, 0, buffer.as_ref()).await.expect_err("wrote");
+            assert_eq!(error.downcast_ref::<OtherCell>(), Some(&OtherCell(other)));
+        });
     }
 
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_write_once() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32);
-        let (a, b) = (ExtentId::new(1, 1), ExtentId::new(1, 2));
-        // An extent can be written until the next barrier, and no write says it is open.
-        write(&device, a, 0, 1, BS).await;
-        write(&device, a, BS as u64, 2, BS).await;
-        assert!(!device.is_open(a));
-        device.flush().await.expect("flush failed");
-        let buffer = device.allocate_buffer(BS).await;
-        let error = device.write(a, 2 * BS as u64, buffer.as_ref()).await.expect_err("rewrote");
-        assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(a)));
+    #[test]
+    fn test_write_once() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32);
+            let (a, b) = (ExtentId::new(1, 1), ExtentId::new(1, 2));
+            // An extent can be written until the next barrier, and no write says it is open.
+            write(&device, a, 0, 1, BS).await;
+            write(&device, a, BS as u64, 2, BS).await;
+            assert!(!device.is_open(a));
+            device.flush().await.expect("flush failed");
+            let buffer = device.allocate_buffer(BS).await;
+            let error = device.write(a, 2 * BS as u64, buffer.as_ref()).await.expect_err("rewrote");
+            assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(a)));
 
-        // A write with a barrier first seals what was written before it.
-        device.opened(b);
-        assert!(device.is_open(b));
-        write(&device, b, 0, 3, BS).await;
-        let options = WriteOptions { flags: WriteFlags::PRE_BARRIER, ..Default::default() };
-        device
-            .write_with_opts(ExtentId::new(1, 3), 0, buffer.as_ref(), options)
-            .await
-            .expect("write failed");
-        assert!(!device.is_open(b));
-        assert!(device.write(b, BS as u64, buffer.as_ref()).await.is_err());
-        device.write(ExtentId::new(1, 3), BS as u64, buffer.as_ref()).await.expect("write failed");
+            // A write with a barrier first seals what was written before it.
+            device.opened(b);
+            assert!(device.is_open(b));
+            write(&device, b, 0, 3, BS).await;
+            let options = WriteOptions { flags: WriteFlags::PRE_BARRIER, ..Default::default() };
+            device
+                .write_with_opts(ExtentId::new(1, 3), 0, buffer.as_ref(), options)
+                .await
+                .expect("write failed");
+            assert!(!device.is_open(b));
+            assert!(device.write(b, BS as u64, buffer.as_ref()).await.is_err());
+            device
+                .write(ExtentId::new(1, 3), BS as u64, buffer.as_ref())
+                .await
+                .expect("write failed");
 
-        // What was written before a rewrite failed is as it was.
-        assert_eq!(read(&device, a, 0, 2 * BS).await, [vec![1; BS], vec![2; BS]].concat());
+            // What was written before a rewrite failed is as it was.
+            assert_eq!(read(&device, a, 0, 2 * BS).await, [vec![1; BS], vec![2; BS]].concat());
+        });
     }
 
     /// An extent the filesystem minted is open once it says so, until the next barrier; one sealed
     /// stays sealed.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_opened() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32);
-        let (a, b) = (ExtentId::new(1, 1), ExtentId::new(1, 2));
-        device.opened(a);
-        assert!(device.is_open(a));
-        write(&device, a, 0, 1, BS).await;
-        assert!(device.is_open(a));
-        device.flush().await.expect("flush failed");
-        assert!(!device.is_open(a));
-        device.opened(a);
-        assert!(!device.is_open(a));
-        // Opened and sealed before anything wrote it, it doesn't exist.
-        device.opened(b);
-        device.flush().await.expect("flush failed");
-        assert!(!device.is_open(b));
-        assert_eq!(device.extents(), vec![a]);
+    #[test]
+    fn test_opened() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32);
+            let (a, b) = (ExtentId::new(1, 1), ExtentId::new(1, 2));
+            device.opened(a);
+            assert!(device.is_open(a));
+            write(&device, a, 0, 1, BS).await;
+            assert!(device.is_open(a));
+            device.flush().await.expect("flush failed");
+            assert!(!device.is_open(a));
+            device.opened(a);
+            assert!(!device.is_open(a));
+            // Opened and sealed before anything wrote it, it doesn't exist.
+            device.opened(b);
+            device.flush().await.expect("flush failed");
+            assert!(!device.is_open(b));
+            assert_eq!(device.extents(), vec![a]);
+        });
     }
 
     /// A write reaching an extent a barrier came before opens nothing: the device takes it, the
     /// barrier having sealed nothing of the extent, which goes on reading as sealed, as it is once
     /// the next barrier comes (TASK-153.3).
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_writes_open_nothing() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32);
-        let extent = ExtentId::new(1, 1);
-        device.opened(extent);
-        device.flush().await.expect("flush failed");
-        assert!(!device.is_open(extent));
+    #[test]
+    fn test_writes_open_nothing() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32);
+            let extent = ExtentId::new(1, 1);
+            device.opened(extent);
+            device.flush().await.expect("flush failed");
+            assert!(!device.is_open(extent));
 
-        write(&device, extent, 0, 1, BS).await;
-        assert!(!device.is_open(extent));
-        write(&device, extent, BS as u64, 2, BS).await;
-        assert!(!device.is_open(extent));
+            write(&device, extent, 0, 1, BS).await;
+            assert!(!device.is_open(extent));
+            write(&device, extent, BS as u64, 2, BS).await;
+            assert!(!device.is_open(extent));
 
-        device.flush().await.expect("flush failed");
-        let buffer = device.allocate_buffer(BS).await;
-        let error = device.write(extent, 0, buffer.as_ref()).await.expect_err("rewrote");
-        assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(extent)));
-        assert!(!device.is_open(extent));
+            device.flush().await.expect("flush failed");
+            let buffer = device.allocate_buffer(BS).await;
+            let error = device.write(extent, 0, buffer.as_ref()).await.expect_err("rewrote");
+            assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(extent)));
+            assert!(!device.is_open(extent));
+        });
     }
 
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_root() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32);
-        assert_eq!(device.root().await.unwrap(), Vec::<u8>::new());
-        let extent = ExtentId::new(1, 1);
-        write(&device, extent, 0, 1, BS).await;
-        device.commit_root(b"one").await.expect("commit failed");
-        assert_eq!(device.root().await.unwrap(), b"one");
-        // Committing is a barrier: a crash keeps the root, and what was written before it.
-        let snapshot = device.snapshot().expect("snapshot failed");
-        snapshot.discard_random_since_last_flush().expect("discard failed");
-        assert_eq!(snapshot.root().await.unwrap(), b"one");
-        assert_eq!(read(&**snapshot, extent, 0, BS).await, vec![1; BS]);
+    #[test]
+    fn test_root() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32);
+            assert_eq!(device.root().await.unwrap(), Vec::<u8>::new());
+            let extent = ExtentId::new(1, 1);
+            write(&device, extent, 0, 1, BS).await;
+            device.commit_root(b"one").await.expect("commit failed");
+            assert_eq!(device.root().await.unwrap(), b"one");
+            // Committing is a barrier: a crash keeps the root, and what was written before it.
+            let snapshot = device.snapshot().expect("snapshot failed");
+            snapshot.discard_random_since_last_flush().expect("discard failed");
+            assert_eq!(snapshot.root().await.unwrap(), b"one");
+            assert_eq!(read(&**snapshot, extent, 0, BS).await, vec![1; BS]);
+        });
     }
 
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_crashes() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let crashes = Crashes::new(1, 1);
-        let device = FakeDevice::new(8, BS as u32).record_crashes(crashes.clone());
-        let (a, b) = (ExtentId::new(1, 1), ExtentId::new(1, 2));
-        // Nothing is recorded before the first mark.
-        write(&device, a, 0, 1, BS).await;
-        device.flush().await.expect("flush failed");
-        crashes.mark(1);
-        write(&device, b, 0, 2, BS).await;
-        device.flush().await.expect("flush failed");
-        crashes.mark(2);
-        device.commit_root(b"one").await.expect("commit failed");
+    #[test]
+    fn test_crashes() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let crashes = Crashes::new(1, 1);
+            let device = FakeDevice::new(8, BS as u32).record_crashes(crashes.clone());
+            let (a, b) = (ExtentId::new(1, 1), ExtentId::new(1, 2));
+            // Nothing is recorded before the first mark.
+            write(&device, a, 0, 1, BS).await;
+            device.flush().await.expect("flush failed");
+            crashes.mark(1);
+            write(&device, b, 0, 2, BS).await;
+            device.flush().await.expect("flush failed");
+            crashes.mark(2);
+            device.commit_root(b"one").await.expect("commit failed");
 
-        let recorded = crashes.take();
-        let recorded: Vec<_> =
-            recorded.map(|(mark, device)| (mark, crate::DeviceHolder::new(device))).collect();
-        assert_eq!(recorded.iter().map(|(mark, _)| *mark).collect::<Vec<_>>(), vec![1, 2]);
-        // A crash before a flush keeps what the flush before sealed.
-        let (_, before_flush) = &recorded[0];
-        assert_eq!(read(&***before_flush, a, 0, BS).await, vec![1; BS]);
-        // A crash before a commit keeps the root before it, and what was flushed.
-        let (_, before_commit) = &recorded[1];
-        assert_eq!(before_commit.root().await.unwrap(), Vec::<u8>::new());
-        assert_eq!(read(&***before_commit, b, 0, BS).await, vec![2; BS]);
-        // A device that recovered holds its extents sealed.
-        let buffer = before_commit.allocate_buffer(BS).await;
-        let error = before_commit.write(b, BS as u64, buffer.as_ref()).await.expect_err("rewrote");
-        assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(b)));
-        assert!(crashes.take().next().is_none());
+            let recorded = crashes.take();
+            let recorded: Vec<_> =
+                recorded.map(|(mark, device)| (mark, crate::DeviceHolder::new(device))).collect();
+            assert_eq!(recorded.iter().map(|(mark, _)| *mark).collect::<Vec<_>>(), vec![1, 2]);
+            // A crash before a flush keeps what the flush before sealed.
+            let (_, before_flush) = &recorded[0];
+            assert_eq!(read(&***before_flush, a, 0, BS).await, vec![1; BS]);
+            // A crash before a commit keeps the root before it, and what was flushed.
+            let (_, before_commit) = &recorded[1];
+            assert_eq!(before_commit.root().await.unwrap(), Vec::<u8>::new());
+            assert_eq!(read(&***before_commit, b, 0, BS).await, vec![2; BS]);
+            // A device that recovered holds its extents sealed.
+            let buffer = before_commit.allocate_buffer(BS).await;
+            let error =
+                before_commit.write(b, BS as u64, buffer.as_ref()).await.expect_err("rewrote");
+            assert_eq!(error.downcast_ref::<SealedExtent>(), Some(&SealedExtent(b)));
+            assert!(crashes.take().next().is_none());
+        });
     }
 
     /// What a crash left of `extents`' first blocks, each `Some` of what it held.
@@ -1414,375 +1430,413 @@ mod tests {
 
     /// cladefs: every crash at a barrier is every subset of what it may lose: writes to an extent
     /// lost together, frees alone. A barrier with nothing to lose has no crash.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_every_crash() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let crashes = Crashes::every(1, 3);
-        let device = FakeDevice::new(8, BS as u32).calm().record_crashes(crashes.clone());
-        let extents = [ExtentId::new(1, 1), ExtentId::new(1, 2), ExtentId::new(1, 3)];
-        write(&device, extents[0], 0, 1, BS).await;
-        device.flush().await.expect("flush failed");
-        crashes.mark(1);
-        write(&device, extents[1], 0, 2, BS).await;
-        write(&device, extents[1], BS as u64, 2, BS).await;
-        write(&device, extents[2], 0, 3, BS).await;
-        device.free(extents[0]).await.expect("free failed");
-        device.flush().await.expect("flush failed");
-        device.flush().await.expect("flush failed");
+    #[test]
+    fn test_every_crash() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let crashes = Crashes::every(1, 3);
+            let device = FakeDevice::new(8, BS as u32).calm().record_crashes(crashes.clone());
+            let extents = [ExtentId::new(1, 1), ExtentId::new(1, 2), ExtentId::new(1, 3)];
+            write(&device, extents[0], 0, 1, BS).await;
+            device.flush().await.expect("flush failed");
+            crashes.mark(1);
+            write(&device, extents[1], 0, 2, BS).await;
+            write(&device, extents[1], BS as u64, 2, BS).await;
+            write(&device, extents[2], 0, 3, BS).await;
+            device.free(extents[0]).await.expect("free failed");
+            device.flush().await.expect("flush failed");
+            device.flush().await.expect("flush failed");
 
-        let mut left = Vec::new();
-        for (mark, recovered) in crashes.take() {
-            assert_eq!(mark, 1);
-            left.push(held(&recovered, &extents).await);
-        }
-        const LOST: u8 = 0xaf;
-        let mut expected = Vec::new();
-        for b in [2, LOST] {
-            for c in [3, LOST] {
-                for freed in [None, Some(1)] {
-                    expected.push(vec![freed, Some(b), Some(c)]);
+            let mut left = Vec::new();
+            for (mark, recovered) in crashes.take() {
+                assert_eq!(mark, 1);
+                left.push(held(&recovered, &extents).await);
+            }
+            const LOST: u8 = 0xaf;
+            let mut expected = Vec::new();
+            for b in [2, LOST] {
+                for c in [3, LOST] {
+                    for freed in [None, Some(1)] {
+                        expected.push(vec![freed, Some(b), Some(c)]);
+                    }
                 }
             }
-        }
-        left.sort();
-        expected.sort();
-        assert_eq!(left, expected);
-        let counts = crashes.counts();
-        assert_eq!((counts.barriers, counts.crashes, counts.beyond_the_bound), (1, 8, 0));
+            left.sort();
+            expected.sort();
+            assert_eq!(left, expected);
+            let counts = crashes.counts();
+            assert_eq!((counts.barriers, counts.crashes, counts.beyond_the_bound), (1, 8, 0));
+        });
     }
 
     /// cladefs: past its bound, a barrier's crashes are losing nothing, all, each alone, or all but
     /// each, which the counts own up to.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_every_crash_past_the_bound() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let crashes = Crashes::every(1, 2);
-        let device = FakeDevice::new(8, BS as u32).calm().record_crashes(crashes.clone());
-        let extents: Vec<_> = (1..=4).map(|sequence| ExtentId::new(1, sequence)).collect();
-        crashes.mark(1);
-        for extent in &extents {
-            write(&device, *extent, 0, 1, BS).await;
-        }
-        device.flush().await.expect("flush failed");
+    #[test]
+    fn test_every_crash_past_the_bound() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let crashes = Crashes::every(1, 2);
+            let device = FakeDevice::new(8, BS as u32).calm().record_crashes(crashes.clone());
+            let extents: Vec<_> = (1..=4).map(|sequence| ExtentId::new(1, sequence)).collect();
+            crashes.mark(1);
+            for extent in &extents {
+                write(&device, *extent, 0, 1, BS).await;
+            }
+            device.flush().await.expect("flush failed");
 
-        let mut lost = Vec::new();
-        for (_, recovered) in crashes.take() {
-            let left = held(&recovered, &extents).await;
-            lost.push(left.iter().filter(|block| **block != Some(1)).count());
-        }
-        lost.sort();
-        assert_eq!(lost, [0, 1, 1, 1, 1, 3, 3, 3, 3, 4]);
-        let counts = crashes.counts();
-        assert_eq!((counts.barriers, counts.crashes, counts.beyond_the_bound), (1, 10, 1));
+            let mut lost = Vec::new();
+            for (_, recovered) in crashes.take() {
+                let left = held(&recovered, &extents).await;
+                lost.push(left.iter().filter(|block| **block != Some(1)).count());
+            }
+            lost.sort();
+            assert_eq!(lost, [0, 1, 1, 1, 1, 3, 3, 3, 3, 4]);
+            let counts = crashes.counts();
+            assert_eq!((counts.barriers, counts.crashes, counts.beyond_the_bound), (1, 10, 1));
+        });
     }
 
     /// cladefs: a free waits while the test holds the frees, and is made once it lets go.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_frees_held() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let held = Arc::new(futures::lock::Mutex::new(()));
-        let device = FakeDevice::new(8, BS as u32).calm().with_frees_held_by(held.clone());
-        let extent = ExtentId::new(1, 1);
-        write(&device, extent, 0, 1, BS).await;
-        let holding = held.lock().await;
-        let mut free = std::pin::pin!(device.free(extent));
-        assert!(futures::poll!(free.as_mut()).is_pending());
-        assert_eq!(device.extents(), vec![extent]);
-        drop(holding);
-        free.await.expect("free failed");
-        assert_eq!(device.extents(), vec![]);
+    #[test]
+    fn test_frees_held() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let held = Arc::new(futures::lock::Mutex::new(()));
+            let device = FakeDevice::new(8, BS as u32).calm().with_frees_held_by(held.clone());
+            let extent = ExtentId::new(1, 1);
+            write(&device, extent, 0, 1, BS).await;
+            let holding = held.lock().await;
+            let mut free = std::pin::pin!(device.free(extent));
+            assert!(futures::poll!(free.as_mut()).is_pending());
+            assert_eq!(device.extents(), vec![extent]);
+            drop(holding);
+            free.await.expect("free failed");
+            assert_eq!(device.extents(), vec![]);
+        });
     }
 
     /// cladefs: reads, or writes, awaited one after another take a round trip each; those issued
     /// together, few or many (which `join_all` polls otherwise), share one.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_round_trips() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let trips = Arc::new(RoundTrips::default());
-        let device = FakeDevice::new(128, BS as u32).calm().with_round_trips(trips.clone());
-        let extent = ExtentId::new(1, 1);
-        write(&device, extent, 0, 1, 40 * BS).await;
-        for block in 0..3 {
-            assert_eq!(read(&device, extent, block * BS as u64, BS).await, vec![1; BS]);
-        }
-        assert_eq!((trips.reads.count(), trips.reads.trips()), (3, 3));
-        for together in [2, 40] {
-            let reads = (0..together).map(|block| read(&device, extent, block * BS as u64, BS));
-            assert_eq!(
-                futures::future::join_all(reads).await,
-                vec![vec![1; BS]; together as usize]
-            );
-        }
-        assert_eq!((trips.reads.count(), trips.reads.trips()), (45, 5));
+    #[test]
+    fn test_round_trips() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let trips = Arc::new(RoundTrips::default());
+            let device = FakeDevice::new(128, BS as u32).calm().with_round_trips(trips.clone());
+            let extent = ExtentId::new(1, 1);
+            write(&device, extent, 0, 1, 40 * BS).await;
+            for block in 0..3 {
+                assert_eq!(read(&device, extent, block * BS as u64, BS).await, vec![1; BS]);
+            }
+            assert_eq!((trips.reads.count(), trips.reads.trips()), (3, 3));
+            for together in [2, 40] {
+                let reads = (0..together).map(|block| read(&device, extent, block * BS as u64, BS));
+                assert_eq!(
+                    futures::future::join_all(reads).await,
+                    vec![vec![1; BS]; together as usize]
+                );
+            }
+            assert_eq!((trips.reads.count(), trips.reads.trips()), (45, 5));
 
-        for block in 0..2 {
-            write(&device, ExtentId::new(1, 2), block * BS as u64, 2, BS).await;
-        }
-        let writes =
-            (0..40).map(|block| write(&device, ExtentId::new(1, 3), block * BS as u64, 3, BS));
-        futures::future::join_all(writes).await;
-        assert_eq!((trips.writes.count(), trips.writes.trips()), (43, 4));
-        assert_eq!(read(&device, ExtentId::new(1, 3), 0, 40 * BS).await, vec![3; 40 * BS]);
+            for block in 0..2 {
+                write(&device, ExtentId::new(1, 2), block * BS as u64, 2, BS).await;
+            }
+            let writes =
+                (0..40).map(|block| write(&device, ExtentId::new(1, 3), block * BS as u64, 3, BS));
+            futures::future::join_all(writes).await;
+            assert_eq!((trips.writes.count(), trips.writes.trips()), (43, 4));
+            assert_eq!(read(&device, ExtentId::new(1, 3), 0, 40 * BS).await, vec![3; 40 * BS]);
+        });
     }
 
     /// cladefs: an awkward device's numbers start large, as its seed says, some past a floor, and
     /// only those floors jump, as another writer takes over: all of it as its seed says.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_awkward_numbers() {
-        let numbers = async |seed| {
-            let device = FakeDevice::new(8, 512).awkward(seed);
-            let next = device.next_sequence().await.unwrap();
-            assert!(next >= 1 << 20, "started from {next}");
-            let floor = device.sequence_floor().await.unwrap();
-            let mut floors = vec![floor];
-            for _ in 0..16 {
-                device.reopen(false);
-                floors.push(device.sequence_floor().await.unwrap());
+    #[test]
+    fn test_awkward_numbers() {
+        futures::executor::block_on(async {
+            let numbers = async |seed| {
+                let device = FakeDevice::new(8, 512).awkward(seed);
+                let next = device.next_sequence().await.unwrap();
+                assert!(next >= 1 << 20, "started from {next}");
+                let floor = device.sequence_floor().await.unwrap();
+                let mut floors = vec![floor];
+                for _ in 0..16 {
+                    device.reopen(false);
+                    floors.push(device.sequence_floor().await.unwrap());
+                }
+                (next, floors)
+            };
+            let mut floorless = 0;
+            for seed in 0..32 {
+                let (next, floors) = numbers(seed).await;
+                assert_eq!((next, floors.clone()), numbers(seed).await, "seed {seed}");
+                if floors[0] == 0 {
+                    floorless += 1;
+                    assert_eq!(floors, vec![0; floors.len()]);
+                } else {
+                    assert!(floors[0] > next, "{next} isn't below its floor, {}", floors[0]);
+                    assert!(floors.is_sorted());
+                    assert!(floors[16] > floors[0], "seed {seed}: its floor never jumped");
+                    assert_eq!(floors[16] % (1 << EPOCH_SHIFT), 0);
+                }
             }
-            (next, floors)
-        };
-        let mut floorless = 0;
-        for seed in 0..32 {
-            let (next, floors) = numbers(seed).await;
-            assert_eq!((next, floors.clone()), numbers(seed).await, "seed {seed}");
-            if floors[0] == 0 {
-                floorless += 1;
-                assert_eq!(floors, vec![0; floors.len()]);
-            } else {
-                assert!(floors[0] > next, "{next} isn't below its floor, {}", floors[0]);
-                assert!(floors.is_sorted());
-                assert!(floors[16] > floors[0], "seed {seed}: its floor never jumped");
-                assert_eq!(floors[16] % (1 << EPOCH_SHIFT), 0);
-            }
-        }
-        assert!((1..32).contains(&floorless), "{floorless} of 32 had no floor");
+            assert!((1..32).contains(&floorless), "{floorless} of 32 had no floor");
+        });
     }
 
     /// cladefs: what a crash leaves of an awkward device is awkward: a floor as it was, or past it,
     /// and numbers as they were.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_awkward_crashes() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let seed = (0..).find(|seed| {
-            let device = FakeDevice::new(8, BS as u32).awkward(*seed);
-            device.sequence_floor.load(Ordering::Relaxed) != 0
+    #[test]
+    fn test_awkward_crashes() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let seed = (0..).find(|seed| {
+                let device = FakeDevice::new(8, BS as u32).awkward(*seed);
+                device.sequence_floor.load(Ordering::Relaxed) != 0
+            });
+            let crashes = Crashes::new(1, 1);
+            let device = FakeDevice::new(8, BS as u32)
+                .awkward(seed.unwrap())
+                .record_crashes(crashes.clone());
+            crashes.mark(1);
+            let floor = device.sequence_floor().await.unwrap();
+            let extent = ExtentId::new(1, floor);
+            write(&device, extent, 0, 1, BS).await;
+            device.flush().await.expect("flush failed");
+            let (_, recovered) = crashes.take().last().expect("a crash");
+            assert_eq!(recovered.next_sequence().await.unwrap(), floor + 1);
+            assert!(recovered.sequence_floor().await.unwrap() >= floor);
+            assert!(recovered.awkward.is_some());
         });
-        let crashes = Crashes::new(1, 1);
-        let device =
-            FakeDevice::new(8, BS as u32).awkward(seed.unwrap()).record_crashes(crashes.clone());
-        crashes.mark(1);
-        let floor = device.sequence_floor().await.unwrap();
-        let extent = ExtentId::new(1, floor);
-        write(&device, extent, 0, 1, BS).await;
-        device.flush().await.expect("flush failed");
-        let (_, recovered) = crashes.take().last().expect("a crash");
-        assert_eq!(recovered.next_sequence().await.unwrap(), floor + 1);
-        assert!(recovered.sequence_floor().await.unwrap() >= floor);
-        assert!(recovered.awkward.is_some());
     }
 
     /// cladefs: reads, writes and frees issued together on an awkward device end in another order
     /// than they were issued, as its seed says.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_awkward_requests_finish_out_of_order() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        async fn order(seed: u64) -> Vec<usize> {
-            let device = FakeDevice::new(64, BS as u32).awkward(seed);
-            let extent = ExtentId::new(1, 1 << 50);
-            let finished = Mutex::new(Vec::new());
-            let writes = (0..32).map(|block| {
-                let (device, finished) = (&device, &finished);
-                async move {
-                    write(device, extent, block as u64 * BS as u64, block as u8, BS).await;
-                    finished.lock().push(block);
-                }
-            });
-            futures::future::join_all(writes).await;
-            let reads = (0..32).map(|block| read(&device, extent, block as u64 * BS as u64, BS));
-            let read = futures::future::join_all(reads).await;
-            assert_eq!(read, (0..32).map(|block| vec![block as u8; BS]).collect::<Vec<_>>());
-            finished.into_inner()
-        }
-        let (first, again, other) = (order(1).await, order(1).await, order(2).await);
-        assert_ne!(first, (0..32).collect::<Vec<_>>());
-        assert_eq!(first, again);
-        assert_ne!(first, other);
+    #[test]
+    fn test_awkward_requests_finish_out_of_order() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            async fn order(seed: u64) -> Vec<usize> {
+                let device = FakeDevice::new(64, BS as u32).awkward(seed);
+                let extent = ExtentId::new(1, 1 << 50);
+                let finished = Mutex::new(Vec::new());
+                let writes = (0..32).map(|block| {
+                    let (device, finished) = (&device, &finished);
+                    async move {
+                        write(device, extent, block as u64 * BS as u64, block as u8, BS).await;
+                        finished.lock().push(block);
+                    }
+                });
+                futures::future::join_all(writes).await;
+                let reads =
+                    (0..32).map(|block| read(&device, extent, block as u64 * BS as u64, BS));
+                let read = futures::future::join_all(reads).await;
+                assert_eq!(read, (0..32).map(|block| vec![block as u8; BS]).collect::<Vec<_>>());
+                finished.into_inner()
+            }
+            let (first, again, other) = (order(1).await, order(1).await, order(2).await);
+            assert_ne!(first, (0..32).collect::<Vec<_>>());
+            assert_eq!(first, again);
+            assert_ne!(first, other);
+        });
     }
 
     /// cladefs: a seal on an awkward device, as a guest's: it waits for writes in flight and keeps
     /// new ones out until it answers, and no one takes an extent for open from when it starts.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_awkward_seals() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32).awkward(3);
-        let (open, other) = (ExtentId::new(1, 1 << 50), ExtentId::new(1, (1 << 50) + 1));
-        let awkward = device.awkward.as_ref().unwrap();
-        device.opened(open);
-        write(&device, open, 0, 1, BS).await;
+    #[test]
+    fn test_awkward_seals() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32).awkward(3);
+            let (open, other) = (ExtentId::new(1, 1 << 50), ExtentId::new(1, (1 << 50) + 1));
+            let awkward = device.awkward.as_ref().unwrap();
+            device.opened(open);
+            write(&device, open, 0, 1, BS).await;
 
-        let writing = awkward.write().await;
-        let mut seal = std::pin::pin!(device.flush());
-        assert!(futures::poll!(seal.as_mut()).is_pending());
-        assert!(device.is_open(open), "a seal waiting for a write has started");
-        drop(writing);
-        while !awkward.sealed.load(Ordering::SeqCst) || device.is_open(open) {
+            let writing = awkward.write().await;
+            let mut seal = std::pin::pin!(device.flush());
             assert!(futures::poll!(seal.as_mut()).is_pending());
-        }
-        let mut late = std::pin::pin!(write(&device, other, 0, 2, BS));
-        assert!(futures::poll!(late.as_mut()).is_pending());
-        seal.await.expect("flush failed");
-        late.await;
-        assert!(!device.is_open(open));
-        // Written before the seal, it would be sealed.
-        let buffer = device.allocate_buffer(BS).await;
-        device.write(other, BS as u64, buffer.as_ref()).await.expect("the write came before");
+            assert!(device.is_open(open), "a seal waiting for a write has started");
+            drop(writing);
+            while !awkward.sealed.load(Ordering::SeqCst) || device.is_open(open) {
+                assert!(futures::poll!(seal.as_mut()).is_pending());
+            }
+            let mut late = std::pin::pin!(write(&device, other, 0, 2, BS));
+            assert!(futures::poll!(late.as_mut()).is_pending());
+            seal.await.expect("flush failed");
+            late.await;
+            assert!(!device.is_open(open));
+            // Written before the seal, it would be sealed.
+            let buffer = device.allocate_buffer(BS).await;
+            device.write(other, BS as u64, buffer.as_ref()).await.expect("the write came before");
+        });
     }
 
     /// cladefs: a seal's own write may write what was open when it started.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_awkward_commit_writes_what_was_open() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32).awkward(3);
-        let extent = ExtentId::new(1, 1 << 50);
-        device.opened(extent);
-        write(&device, extent, 0, 1, BS).await;
-        let buffer = device.allocate_buffer(BS).await;
-        let options = WriteOptions { flags: WriteFlags::POST_BARRIER, ..Default::default() };
-        device
-            .write_with_opts(extent, BS as u64, buffer.as_ref(), options)
-            .await
-            .expect("write failed");
-        assert!(!device.is_open(extent));
+    #[test]
+    fn test_awkward_commit_writes_what_was_open() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32).awkward(3);
+            let extent = ExtentId::new(1, 1 << 50);
+            device.opened(extent);
+            write(&device, extent, 0, 1, BS).await;
+            let buffer = device.allocate_buffer(BS).await;
+            let options = WriteOptions { flags: WriteFlags::POST_BARRIER, ..Default::default() };
+            device
+                .write_with_opts(extent, BS as u64, buffer.as_ref(), options)
+                .await
+                .expect("write failed");
+            assert!(!device.is_open(extent));
+        });
     }
 
     /// cladefs: a write's barrier sets the root it carries, which a crash after it keeps, with the
     /// write.
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_post_barrier_sets_the_root() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32);
-        let extent = ExtentId::new(1, 1);
-        let mut buffer = device.allocate_buffer(BS).await;
-        buffer.fill(7);
-        let options = WriteOptions {
-            flags: WriteFlags::POST_BARRIER,
-            root: Some(b"root"),
-            ..Default::default()
-        };
-        device.write_with_opts(extent, 0, buffer.as_ref(), options).await.expect("write failed");
-        let snapshot = device.snapshot().expect("snapshot failed");
-        snapshot.discard_random_since_last_flush().expect("discard failed");
-        assert_eq!(snapshot.root().await.expect("root failed"), b"root");
-        assert_eq!(read(snapshot.as_ref(), extent, 0, BS).await, vec![7; BS]);
-    }
-
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_discard_random_undoes_frees() {
-        const BS: usize = TEST_DEVICE_BLOCK_SIZE;
-        let device = FakeDevice::new(8, BS as u32);
-        let extent = ExtentId::new(1, 1);
-        write(&device, extent, 0, 1, BS).await;
-        device.flush().await.expect("flush failed");
-        device.free(extent).await.expect("free failed");
-        let (mut kept, mut undone) = (false, false);
-        while !(kept && undone) {
+    #[test]
+    fn test_post_barrier_sets_the_root() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32);
+            let extent = ExtentId::new(1, 1);
+            let mut buffer = device.allocate_buffer(BS).await;
+            buffer.fill(7);
+            let options = WriteOptions {
+                flags: WriteFlags::POST_BARRIER,
+                root: Some(b"root"),
+                ..Default::default()
+            };
+            device
+                .write_with_opts(extent, 0, buffer.as_ref(), options)
+                .await
+                .expect("write failed");
             let snapshot = device.snapshot().expect("snapshot failed");
             snapshot.discard_random_since_last_flush().expect("discard failed");
-            let mut buffer = snapshot.allocate_buffer(BS).await;
-            match snapshot.read(extent, 0, buffer.as_mut()).await {
-                Ok(()) => {
-                    assert_eq!(buffer.to_vec(), vec![1; BS]);
-                    undone = true;
-                }
-                Err(_) => kept = true,
-            }
-        }
+            assert_eq!(snapshot.root().await.expect("root failed"), b"root");
+            assert_eq!(read(snapshot.as_ref(), extent, 0, BS).await, vec![7; BS]);
+        });
     }
 
-    #[fuchsia_async::run(10, test)]
-    async fn test_discard_random_with_barriers() {
-        let device = FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE as u32);
-        // Loop 100 times to catch errors.
-        for iteration in 0..1000 {
-            // cladefs: extents are written once, before the next barrier, so each epoch's writes are
-            // to an extent of their own: writes 0-1, 2-4 and 5-6.
-            let extent = |i: usize| {
-                let epoch = if i < 2 {
-                    0
-                } else if i < 5 {
-                    1
-                } else {
-                    2
+    #[test]
+    fn test_discard_random_undoes_frees() {
+        futures::executor::block_on(async {
+            const BS: usize = TEST_DEVICE_BLOCK_SIZE;
+            let device = FakeDevice::new(8, BS as u32);
+            let extent = ExtentId::new(1, 1);
+            write(&device, extent, 0, 1, BS).await;
+            device.flush().await.expect("flush failed");
+            device.free(extent).await.expect("free failed");
+            let (mut kept, mut undone) = (false, false);
+            while !(kept && undone) {
+                let snapshot = device.snapshot().expect("snapshot failed");
+                snapshot.discard_random_since_last_flush().expect("discard failed");
+                let mut buffer = snapshot.allocate_buffer(BS).await;
+                match snapshot.read(extent, 0, buffer.as_mut()).await {
+                    Ok(()) => {
+                        assert_eq!(buffer.to_vec(), vec![1; BS]);
+                        undone = true;
+                    }
+                    Err(_) => kept = true,
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn test_discard_random_with_barriers() {
+        futures::executor::block_on(async {
+            let device = FakeDevice::new(8192, TEST_DEVICE_BLOCK_SIZE as u32);
+            // Loop 100 times to catch errors.
+            for iteration in 0..1000 {
+                // cladefs: extents are written once, before the next barrier, so each epoch's writes are
+                // to an extent of their own: writes 0-1, 2-4 and 5-6.
+                let extent = |i: usize| {
+                    let epoch = if i < 2 {
+                        0
+                    } else if i < 5 {
+                        1
+                    } else {
+                        2
+                    };
+                    ExtentId::new(1, iteration * 3 + epoch)
                 };
-                ExtentId::new(1, iteration * 3 + epoch)
-            };
-            let mut data = vec![0; 7 * TEST_DEVICE_BLOCK_SIZE];
-            rand::fill(&mut data[..]);
-            // Ensure that barriers work with overwrites.
-            let indices = [1, 2, 3, 4, 3, 5, 6];
-            for i in 0..indices.len() {
-                let mut buffer = device.allocate_buffer(TEST_DEVICE_BLOCK_SIZE).await;
-                if i == 2 || i == 5 {
-                    buffer.copy_from_slice(
-                        &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
-                            ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
-                    );
-                    device
-                        .write_with_opts(
-                            extent(i),
-                            i as u64 * TEST_DEVICE_BLOCK_SIZE as u64,
-                            buffer.as_ref(),
-                            WriteOptions { flags: WriteFlags::PRE_BARRIER, ..Default::default() },
-                        )
-                        .await
-                        .expect("Failed to write to FakeDevice");
-                } else {
-                    buffer.copy_from_slice(
-                        &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
-                            ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
-                    );
-                    device
-                        .write_with_opts(
-                            extent(i),
-                            i as u64 * TEST_DEVICE_BLOCK_SIZE as u64,
-                            buffer.as_ref(),
-                            WriteOptions::default(),
-                        )
-                        .await
-                        .expect("Failed to write to FakeDevice");
+                let mut data = vec![0; 7 * TEST_DEVICE_BLOCK_SIZE];
+                rand::fill(&mut data[..]);
+                // Ensure that barriers work with overwrites.
+                let indices = [1, 2, 3, 4, 3, 5, 6];
+                for i in 0..indices.len() {
+                    let mut buffer = device.allocate_buffer(TEST_DEVICE_BLOCK_SIZE).await;
+                    if i == 2 || i == 5 {
+                        buffer.copy_from_slice(
+                            &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
+                                ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
+                        );
+                        device
+                            .write_with_opts(
+                                extent(i),
+                                i as u64 * TEST_DEVICE_BLOCK_SIZE as u64,
+                                buffer.as_ref(),
+                                WriteOptions {
+                                    flags: WriteFlags::PRE_BARRIER,
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                            .expect("Failed to write to FakeDevice");
+                    } else {
+                        buffer.copy_from_slice(
+                            &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
+                                ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE],
+                        );
+                        device
+                            .write_with_opts(
+                                extent(i),
+                                i as u64 * TEST_DEVICE_BLOCK_SIZE as u64,
+                                buffer.as_ref(),
+                                WriteOptions::default(),
+                            )
+                            .await
+                            .expect("Failed to write to FakeDevice");
+                    }
                 }
-            }
-            device.discard_random_since_last_flush().expect("failed to randomly discard writes");
-            let mut discard = false;
-            let mut discard_2 = false;
-            for i in 0..7 {
-                let mut read_buffer = device.allocate_buffer(TEST_DEVICE_BLOCK_SIZE).await;
                 device
-                    .read(extent(i), i as u64 * TEST_DEVICE_BLOCK_SIZE as u64, read_buffer.as_mut())
-                    .await
-                    .expect("failed to read from FakeDevice");
-                let mut read_data = vec![0u8; TEST_DEVICE_BLOCK_SIZE];
-                read_buffer.copy_to_slice(&mut read_data);
-                let expected_data = &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
-                    ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE];
-                if i < 2 {
-                    if expected_data != &read_data[..] {
-                        discard = true;
-                    }
-                } else if i < 5 {
-                    if discard == true {
+                    .discard_random_since_last_flush()
+                    .expect("failed to randomly discard writes");
+                let mut discard = false;
+                let mut discard_2 = false;
+                for i in 0..7 {
+                    let mut read_buffer = device.allocate_buffer(TEST_DEVICE_BLOCK_SIZE).await;
+                    device
+                        .read(
+                            extent(i),
+                            i as u64 * TEST_DEVICE_BLOCK_SIZE as u64,
+                            read_buffer.as_mut(),
+                        )
+                        .await
+                        .expect("failed to read from FakeDevice");
+                    let mut read_data = vec![0u8; TEST_DEVICE_BLOCK_SIZE];
+                    read_buffer.copy_to_slice(&mut read_data);
+                    let expected_data = &data[indices[i] * TEST_DEVICE_BLOCK_SIZE
+                        ..indices[i] * TEST_DEVICE_BLOCK_SIZE + TEST_DEVICE_BLOCK_SIZE];
+                    if i < 2 {
+                        if expected_data != &read_data[..] {
+                            discard = true;
+                        }
+                    } else if i < 5 {
+                        if discard == true {
+                            assert_ne!(expected_data, &read_data[..]);
+                            discard_2 = true;
+                        } else if expected_data != &read_data[..] {
+                            discard_2 = true;
+                        }
+                    } else if discard_2 == true {
                         assert_ne!(expected_data, &read_data[..]);
-                        discard_2 = true;
-                    } else if expected_data != &read_data[..] {
-                        discard_2 = true;
                     }
-                } else if discard_2 == true {
-                    assert_ne!(expected_data, &read_data[..]);
+                }
+                for i in [0, 2, 5] {
+                    device.free(extent(i)).await.expect("free failed");
                 }
             }
-            for i in [0, 2, 5] {
-                device.free(extent(i)).await.expect("free failed");
-            }
-        }
+        });
     }
 }

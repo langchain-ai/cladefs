@@ -63,7 +63,6 @@ _BASE_INTERNAL_DEPS = [
     ":cladefs_build_script",
     "//crates/base32_id",
     "//crates/formats",
-    "//crates/fxfs",
 ]
 
 _PROD_DAEMON_DEP = select({
@@ -90,7 +89,6 @@ _PROD_INTERNAL_DEPS = _BASE_INTERNAL_DEPS + [
     "//crates/bucket_cell",
     "//crates/cladefs_core",
     "//crates/cladefs_fs",
-    "//crates/cladefs_fuse",
     "//crates/cladefs_wire",
     "//crates/extent_frame",
     "//crates/extent_keys",
@@ -101,7 +99,6 @@ _TEST_INTERNAL_DEPS = _BASE_INTERNAL_DEPS + [
     "//crates/bucket_cell:bucket_cell_testing",
     "//crates/cladefs_core:cladefs_core_for_test",
     "//crates/cladefs_fs:cladefs_fs_for_test",
-    "//crates/cladefs_fuse:cladefs_fuse_for_test",
     "//crates/cladefs_wire:cladefs_wire_for_test",
     "//crates/extent_frame:extent_frame_testing",
     "//crates/extent_keys:extent_keys_testing",
@@ -110,13 +107,10 @@ _TEST_INTERNAL_DEPS = _BASE_INTERNAL_DEPS + [
 
 _COMMON_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True)
 
-# Every library, binary and test with the daemon's FUSE mount of cells (`mount`, Cargo's default;
-# board 14536).
 cladefs_rust_library(
     name = "cladefs",
     srcs = ["src/lib.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["mount"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _PROD_INTERNAL_DEPS + all_crate_deps(normal = True),
 )
@@ -125,14 +119,13 @@ cladefs_rust_library(
     name = "cladefs_testing",
     srcs = ["src/lib.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["mount", "testing"],
+    crate_features = ["testing"],
     crate_name = "cladefs",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _BASE_INTERNAL_DEPS + [
         "//crates/bucket_cell:bucket_cell_keys_testing",
         "//crates/cladefs_core:cladefs_core_testing",
         "//crates/cladefs_fs:cladefs_fs_testing",
-        "//crates/cladefs_fuse:cladefs_fuse_testing",
         "//crates/cladefs_wire:cladefs_wire_testing",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
@@ -144,14 +137,13 @@ cladefs_rust_library(
     name = "cladefs_tests_kms",
     srcs = ["src/lib.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["mount", "testing", "tests-kms"],
+    crate_features = ["testing", "tests-kms"],
     crate_name = "cladefs",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _BASE_INTERNAL_DEPS + [
         "//crates/bucket_cell:bucket_cell_testing",
         "//crates/cladefs_core:cladefs_core_tests_kms",
         "//crates/cladefs_fs:cladefs_fs_tests_kms",
-        "//crates/cladefs_fuse:cladefs_fuse_tests_kms",
         "//crates/cladefs_wire:cladefs_wire_tests_kms",
         "//crates/extent_frame:extent_frame_testing",
         "//crates/extent_keys:extent_keys_testing",
@@ -163,7 +155,7 @@ cladefs_rust_library(
     name = "cladefs_for_test",
     srcs = ["src/lib.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["failpoints", "mount", "testing", "tests-kms"],
+    crate_features = ["failpoints", "testing", "tests-kms"],
     crate_name = "cladefs",
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _TEST_INTERNAL_DEPS + all_crate_deps(normal = True),
@@ -175,7 +167,6 @@ cladefs_rust_binary(
     name = "cladefsd",
     srcs = ["src/bin/cladefsd.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["mount"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     target_compatible_with = ["@platforms//os:linux"],
     deps = _PROD_BIN_DEPS,
@@ -185,7 +176,6 @@ cladefs_rust_binary(
     name = "cladefsctl",
     srcs = ["src/bin/cladefsctl.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["mount"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _PROD_BIN_DEPS,
 )
@@ -194,7 +184,6 @@ cladefs_rust_binary(
     name = "cladefs-gets",
     srcs = ["src/bin/cladefs-gets.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["mount"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _PROD_BIN_DEPS,
 )
@@ -205,7 +194,7 @@ cladefs_rust_binary(
     name = "cladefsd_for_test",
     srcs = ["src/bin/cladefsd.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["failpoints", "mount", "testing", "tests-kms"],
+    crate_features = ["failpoints", "testing", "tests-kms"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     target_compatible_with = ["@platforms//os:linux"],
     deps = _TEST_BIN_DEPS,
@@ -215,7 +204,7 @@ cladefs_rust_binary(
     name = "cladefsctl_for_test",
     srcs = ["src/bin/cladefsctl.rs"],
     aliases = _CLADEFS_ALIASES,
-    crate_features = ["failpoints", "mount", "testing", "tests-kms"],
+    crate_features = ["failpoints", "testing", "tests-kms"],
     proc_macro_deps = _COMMON_PROC_MACRO_DEPS,
     deps = _TEST_BIN_DEPS,
 )
@@ -240,8 +229,10 @@ cladefs_rust_test(
 )
 
 _INTEGRATION_TEST_DEPS = _TEST_BIN_DEPS + [
+    "//crates/block_device",
     "//crates/host_fs",
     "//crates/node_local",
+    "//crates/storage_device",
 ] + all_crate_deps(normal_dev = True)
 _INTEGRATION_TEST_PROC_MACRO_DEPS = all_crate_deps(proc_macro = True, proc_macro_dev = True)
 _COMMON_TEST_SRCS = glob(["tests/common/**/*.rs"])
@@ -255,8 +246,6 @@ _INTEGRATION_TESTS = {
     "disk": {"linux": True, "common": True, "bins": [], "data": []},
     "disk_full": {"linux": True, "common": True, "bins": [], "data": []},
     "drain": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
-    "filesystem": {"linux": False, "common": False, "bins": [], "data": []},
-    "fuse_mount": {"linux": True, "common": False, "bins": ["cladefsctl", "cladefsd"], "data": []},
     "governor": {"linux": True, "common": False, "bins": [], "data": []},
     "grants": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
     "handover": {"linux": True, "common": True, "bins": ["cladefsd"], "data": []},
@@ -268,7 +257,6 @@ _INTEGRATION_TESTS = {
     "page_in_tracing": {"linux": True, "common": True, "bins": [], "data": []},
     "pages": {"linux": False, "common": False, "bins": [], "data": []},
     "peers": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":peer_tls_testdata"]},
-    "storage": {"linux": False, "common": False, "bins": [], "data": []},
     "supervision": {"linux": True, "common": False, "bins": ["cladefsd"], "data": []},
     "tenants": {"linux": True, "common": True, "bins": [], "data": []},
     "tracing": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [":otlp_tls_testdata"]},
@@ -284,7 +272,6 @@ _BIN_TARGETS = {
         name = test_name + "_test",
         srcs = ["tests/" + test_name + ".rs"] + (_COMMON_TEST_SRCS if cfg["common"] else []),
         aliases = _CLADEFS_ALIASES,
-        crate_features = ["mount"],
         crate_root = "tests/" + test_name + ".rs",
         data = cfg["data"] + [_BIN_TARGETS[b] for b in cfg["bins"]],
         isolated = cfg.get("isolated", False),

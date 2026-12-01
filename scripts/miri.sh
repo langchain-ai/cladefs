@@ -22,7 +22,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-toolchain=$(sed -n 's/^channel = "\(.*\)"$/\1/p' guest/rust/rust-toolchain.toml)
+toolchain=nightly-2026-10-12
 export MIRIFLAGS="${MIRIFLAGS:--Zmiri-disable-isolation}"
 
 probe=""
@@ -45,9 +45,8 @@ if [[ -z $probe ]]; then
 fi
 
 if (( ${#crates[@]} == 0 )); then
-    crates=(virtio_extent block_device extent_frame extent_store extent_remote extent_keys
-            fxfs-posix sqlite_cladefs fxfs-sim-diff cladefs-examples cladefs
-            cladefs_fuse)
+    crates=(virtio_extent block_device extent_frame local_cell bucket_cell extent_keys
+            sqlite_cladefs cladefs-examples cladefs)
 fi
 logs=${CLADEFS_MIRI_LOGS:-$(mktemp -d)}
 mkdir -p "$logs"

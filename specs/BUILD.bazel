@@ -21,10 +21,8 @@ _DEEP_CFGS = [
 _SPECS = [
     "bucket",
     "buckets",
-    "dax-cow",
     "ephemeral",
     "fast-wal",
-    "journal",
     "part-slabs",
     "placed-parts",
     "promote",

@@ -1,7 +1,8 @@
 # cladefs
 
-Fxfs in a VM's own Linux kernel, on extents its host keeps for it and maps
-straight from the host's memory (DAX), one copy shared by every VM of a clade.
+Linux XFS on cladefs's custom DAX block device (`/dev/vext0`, `BlockDevice`), backed by immutable
+extents its host keeps for it and maps straight from the host's memory (DAX), one copy shared by
+every VM of a clade.
 This is the project's glossary: the words to use, and the ones to avoid.
 
 ## Language
@@ -12,7 +13,7 @@ This is the project's glossary: the words to use, and the ones to avoid.
 A base and every fork grown from it, at any depth.
 
 **Guest**:
-The VM's Linux kernel and what runs on it, its Fxfs included.
+The VM's Linux kernel and what runs on it, including its `virtio_extent` driver and XFS/ext4 mounts.
 _Avoid_: VM (when the kernel is meant), client
 
 **Host**:
@@ -26,8 +27,8 @@ _Avoid_: VMM (when the process is meant), jail
 ### Extents and the device
 
 **Extent store device**:
-The virtio device through which the guest's Fxfs reads, writes, maps, frees and commits extents.
-_Avoid_: extent device (fine in passing), block device
+The virtio device (`virtio_extent`) through which the guest accesses its custom DAX block device (`/dev/vext0`, `VIRTIO_EXTENT_F_DISK`) or raw extent operations.
+_Avoid_: extent device (fine in passing)
 
 **Extent**:
 An immutable piece of data, written while open and never again once sealed.
@@ -273,7 +274,7 @@ The time by the bucket's backend, which dates its objects, as a host reads it: f
 _Avoid_: now, wall clock, host time (the host's own)
 
 **Cell**:
-A tenant's data of one kind (Fxfs, SQLite, or a VM's memory image), with a root and a capacity, one writer at a time, its head, its key and its versions. A tenant's unit of concurrency, placement, fencing, encryption and collection; a host holds it whole. Its ID is unique across buckets, given by its bucket and carrying its bucket number; no caller names a new one. On a host, a cell is kept in its cell directory: its open segment, its write-ahead log and the extents not yet uploaded, a write-back cache of the bucket's copy.
+A tenant's data of one kind (a DAX block-device disk `Kind::Disk`, SQLite `Kind::Sqlite`, or a VM's memory image `Kind::Memory`; legacy `Kind::Fxfs` metadata remains readable on decode only), with a root and a capacity, one writer at a time, its head, its key and its versions. A tenant's unit of concurrency, placement, fencing, encryption and collection; a host holds it whole. Its ID is unique across buckets, given by its bucket and carrying its bucket number; no caller names a new one. On a host, a cell is kept in its cell directory: its open segment, its write-ahead log and the extents not yet uploaded, a write-back cache of the bucket's copy.
 _Avoid_: volume, disk, store
 
 **Cell directory**:
@@ -284,12 +285,8 @@ _Avoid_: store, store directory
 A cell opened from its cell directory in the extent daemon (`OpenCell`), which VMs' daemon clients read and write through; where the difference from the cell or its directory doesn't matter, just the cell.
 _Avoid_: store
 
-**Volume**:
-One of an Fxfs filesystem's object stores, mounted with `-o volume=NAME`, as upstream Fxfs says.
-_Avoid_: volume for a cell
-
 **Block device**:
-A cell's contents as one array of blocks, read and written at offsets, discarded, resized and flushed, each flush one commit, kept straight on its extent store with no filesystem between: what a SQLite cell (its one database) and a memory cell (a VM's memory) hold (`block_device::BlockDevice`). No names or files: a cell needing those is an Fxfs cell. Not the extent store device, which is none.
+A cell's contents as one array of blocks, read and written at offsets, discarded, resized and flushed, each flush one commit, kept straight on its extent store with no filesystem between: what a disk cell (`Kind::Disk`, formatted with XFS or ext4 in the guest), a SQLite cell (its one database) and a memory cell (a VM's memory) hold (`block_device::BlockDevice`).
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
 **Version**:

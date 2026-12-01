@@ -130,9 +130,6 @@ pub struct Daemon {
     /// Guest stream listener accepts backed off and retried on transient resource exhaustion
     /// (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
     pub(super) stream_accept_retries: AtomicU64,
-    /// FUSE mount state: nothing, of a daemon that mounts no cells ([`crate::mount`]).
-    #[allow(dead_code, reason = "nothing to read of a daemon that mounts no cells")]
-    pub(super) mount: crate::mount::State,
     /// Temporary `cladefs-versions/` directories whose removal failed (e.g. transient `EIO`) and
     /// must be retried by the disk governor and never reused without re-checking the bucket head
     /// (board 15050).
@@ -193,7 +190,6 @@ impl Daemon {
             process: process::State::new(),
             stats_written: AtomicU64::new(0),
             stream_accept_retries: AtomicU64::new(0),
-            mount: crate::mount::State::default(),
             pending_version_discards: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(test)]
             kept_opens: AtomicU64::new(0),

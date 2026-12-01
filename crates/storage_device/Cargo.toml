@@ -18,7 +18,6 @@ async-trait.workspace = true
 bitflags.workspace = true
 event-listener.workspace = true
 fprint.workspace = true
-fuchsia-sync.workspace = true
 futures.workspace = true
 log.workspace = true
 rand = { workspace = true, optional = true }
@@ -26,12 +25,7 @@ serde.workspace = true
 # cladefs: the errors of extent.rs.
 thiserror.workspace = true
 
-# cladefs: what the fuzz targets (crates/fxfs/fuzz) make extents of.
-[target.'cfg(fuzz)'.dependencies]
-arbitrary.workspace = true
-
 [dev-dependencies]
-fuchsia-async.workspace = true
 rand.workspace = true
 
 # The workspace's lints.

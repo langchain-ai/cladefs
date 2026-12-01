@@ -283,9 +283,10 @@ type MachineSpec struct {
 	// The caller's own labels, kept and returned as they are: at most 32, each key 1 to 63 bytes
 	// and value at most 256 bytes.
 	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// The size of its root's DAX window, a multiple of 2 MiB, through which the guest maps its
-	// files' data from the daemon's extent cache, shared by every machine on the host: 0 for none,
-	// every read and write then a request to the daemon.
+	// The size of its root's DAX window, a multiple of 2 MiB up to 64 GiB, through which the guest
+	// accesses its `F_DISK` XFS root block device (`/dev/vext0`) from the daemon's extent cache,
+	// shared by every machine on the host: 0 selects the default 64 GiB sparse window reservation;
+	// any non-zero value must be at least the root disk's logical size.
 	RootDaxWindowBytes uint64 `protobuf:"varint,8,opt,name=root_dax_window_bytes,json=rootDaxWindowBytes,proto3" json:"root_dax_window_bytes,omitempty"`
 	// Gives the guest a virtio-balloon: its free memory reported and given back to the host as it
 	// frees it (free page reporting).

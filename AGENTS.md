@@ -8,18 +8,16 @@ A new term of art, or one that changed meaning, goes into it with the change.
 
 ## Crate names: underscores
 
-A crate of cladefs's own is named in lower case with underscores (`bucket_cell`, `cladefs_fuse`),
+A crate of cladefs's own is named in lower case with underscores (`bucket_cell`, `local_cell`),
 and lives in the directory of that name in `crates/`: the name Rust code says (`use
-cladefs_fuse::Server`), so that one spelling finds a crate in code, manifests, Bazel labels and
+bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Bazel labels and
 scripts (the user asked for a convention, 2026-11-27; hotbed question 621). A crate copied from
-Fuchsia keeps the name it came with, hyphen or not (`fuchsia-async`, `storage_device`). Commands
-keep their hyphens, whatever crate builds them: binaries (`cladefs-gc`) and examples
-(`fuse-bench`).
+Fuchsia keeps the name it came with (`storage_device`). Commands keep their hyphens, whatever
+crate builds them: binaries (`cladefs-gc`) and examples.
 
-`scripts/tests/test_crate_names.py` holds every crate to it, but the five named before it, which
-its `HYPHENATED` lists until board 14600 renames them (`fxfs-posix`, `fxfs-sim-diff`,
-`cladefs-examples`, `libmachine-agent`, `libmachine-firecracker`): a new crate is never added to
-that list.
+`scripts/tests/test_crate_names.py` holds every crate to it, but the three named before it, which
+its `HYPHENATED` lists until board 14600 renames them (`cladefs-examples`, `libmachine-agent`,
+`libmachine-firecracker`): a new crate is never added to that list.
 
 ## Batch Rust changes; compile and test once per batch
 
@@ -58,7 +56,7 @@ keeping both Bazel and Cargo working for now.
 
 - Common configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`,
   `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`) and top-level bundles in
-  `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`, `//guest/sim/...`,
+  `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`,
   `//guide/...`, `//scripts/...`, `//specs/...`).
 - Keep `Cargo.toml`/`Cargo.lock` and `BUILD.bazel`/`MODULE.bazel` in sync whenever adding or moving
   a crate, binary, test, or dependency (`_MEMBER_MANIFESTS` in `MODULE.bazel` for new workspace

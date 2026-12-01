@@ -7,9 +7,9 @@
 # the tests that need Linux and KVM (the linux_test_env example): crates/libmachine/linux-test-env's
 # Dockerfile over this checkout's tracked files as they are now, libmachine's init and agent and
 # cladefs's arm64 guest kernel from the arm64 guest (crates/libmachine/scripts/arm64-guest.sh, or
-# LIBMACHINE_GUEST_DIR), exported as one tarball, which cladefs imports as an image's single layer:
-# target/linux-test-env/rootfs.tar (LIBMACHINE_LINUX_TEST_ENV). Needs docker (any engine) and
-# bsdtar, macOS's tar.
+# LIBMACHINE_GUEST_DIR), formatted inside Linux as a sparse 32 GiB XFS disk image that macOS
+# ingests via DiskFs::Raw: target/linux-test-env/rootfs.img (LIBMACHINE_LINUX_TEST_ENV). Needs
+# docker (any engine) and bsdtar, macOS's tar.
 #
 #   crates/libmachine/scripts/linux-test-env.sh
 set -euo pipefail
@@ -40,6 +40,21 @@ docker build --platform linux/arm64 -f "$root/crates/libmachine/linux-test-env/D
 container=$(docker create --platform linux/arm64 "$image")
 trap 'docker rm -f "$container" >/dev/null' EXIT
 docker export "$container" > "$out/rootfs.tar.part"
-mv "$out/rootfs.tar.part" "$out/rootfs.tar"
+# Format a sparse 32 GiB XFS image inside the Linux arm64 container (mkfs.xfs is Linux-only;
+# macOS ingests the resulting raw image with DiskFs::Raw).
+docker run --rm --platform linux/arm64 -v "$out:/out" "$image" bash -c '
+    set -euo pipefail
+    staging=$(mktemp -d)
+    trap "rm -rf \"$staging\"" EXIT
+    tar -C "$staging" -xf /out/rootfs.tar.part
+    truncate -s 32G /out/rootfs.img.part
+    metadir=()
+    if mkfs.xfs --help 2>&1 | grep -q metadir; then
+        metadir=(-m metadir=0)
+    fi
+    mkfs.xfs -f "${metadir[@]}" -p "$staging" /out/rootfs.img.part
+'
+rm -f "$out/rootfs.tar.part"
+mv "$out/rootfs.img.part" "$out/rootfs.img"
 rm -rf "$context"
-ls -l "$out/rootfs.tar"
+ls -l "$out/rootfs.img"

@@ -11,7 +11,6 @@ go_test(
     srcs = ["compat_test.go"],
     data = [
         "//crates/cladefs/proto/cladefs/cladefsd/v1:cladefsd.proto",
-        "//crates/cladefs/proto/cladefs/mount/v1:mount.proto",
         "//crates/cladefs/proto/cladefs/peer/v1:peer.proto",
         "//crates/cladefs:proto_buf_yaml",
         "//crates/machined/proto",

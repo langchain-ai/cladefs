@@ -101,20 +101,6 @@ pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
     })
 }
 
-/// cladefs: holds the cell at `path` on `daemon` for the daemon's FUSE mount of cells, which
-/// attaches it (TASK-475.3): until what it returns is dropped, as the mount detaches it, a VM
-/// process opening it, or the control API working on it, fails with `EBUSY` at once.
-#[cfg(all(feature = "mount", target_os = "linux", not(madsim)))]
-pub(crate) async fn hold_mounted(daemon: &Arc<Daemon>, path: &Path) -> Result<MountHold, Errno> {
-    let (hold, kept) = daemon.table.hold_mounted(&cell_dir_key(path), CLOSING_WAIT).await?;
-    close_kept(daemon, kept).await;
-    Ok(MountHold(hold))
-}
-
-/// cladefs: a cell the daemon's FUSE mount holds ([`hold_mounted`]), let go as it is dropped.
-#[cfg(all(feature = "mount", target_os = "linux", not(madsim)))]
-pub(crate) struct MountHold(#[allow(dead_code, reason = "held for its drop")] Hold);
-
 /// Holds the cell at `path` for `daemon`, which no connection opens meanwhile.
 async fn hold(daemon: &Arc<Daemon>, path: &Path) -> Result<Hold, Errno> {
     hold_within(daemon, path, CLOSING_WAIT).await
@@ -645,6 +631,9 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
             Ok((blocks, current))
         })
         .await?;
+        if open_cell.is_public() && current > 0 && current < capacity {
+            return Err(Errno::EPERM);
+        }
         open_cell.set_capacity(capacity).await?;
         if current > 0 && current < capacity {
             let cell_id = open_cell.cell();
@@ -802,7 +791,8 @@ async fn attached<T>(
     open: impl AsyncFnOnce(local_cell::upload::Options) -> Result<T, cladefs_core::Error>,
 ) -> Result<T, Errno> {
     // The daemon's own first, which the cells naming it share (`host_cell::bucket`).
-    let mut keeping = mount_keeping(daemon)?;
+    daemon_bucket_on(daemon)?;
+    let mut keeping = keeping(daemon)?;
     if let Some(interval) = daemon
         .upload_intervals
         .lock()
@@ -813,14 +803,6 @@ async fn attached<T>(
         keeping.interval = interval;
     }
     open(keeping).await.map_err(|err| errno_of(format_args!("opening {}", path.display()), err))
-}
-
-/// cladefs: ensures `daemon`'s bucket is open and returns its uploader/cache options for
-/// host-FUSE mounted cells (`crate::fuse_control`, board 11363) so mounted cells share the
-/// daemon's `CLADEFSD_PART_CACHE`, fetch budget, and held-parts pool.
-pub(crate) fn mount_keeping(daemon: &Arc<Daemon>) -> Result<local_cell::upload::Options, Errno> {
-    daemon_bucket_on(daemon)?;
-    keeping(daemon)
 }
 
 /// How `daemon`'s cells' uploaders keep them in their buckets.
@@ -947,63 +929,9 @@ pub(super) async fn create(
     Ok(made)
 }
 
-/// Makes a cell at `path` on `daemon`, which must not exist (`EEXIST`), of `capacity` bytes,
-/// holding a filesystem of the container image at `image`.
-pub(super) async fn import(
-    daemon: &Arc<Daemon>,
-    path: PathBuf,
-    capacity: u64,
-    image: PathBuf,
-    reference: Option<String>,
-    tenant: u64,
-) -> Result<CellId, Errno> {
-    let _held = hold(daemon, &path).await?;
-    // cladefs: what an import its host died in left, unmade, is no cell: made anew
-    // (TASK-196).
-    let checked = path.clone();
-    let host = daemon.host.clone();
-    blocking(move || {
-        removed_if_unmade_on(&host, &checked)?;
-        if exists(&checked)? {
-            return Err(Errno::EEXIST);
-        }
-        Ok(())
-    })
-    .await?;
-    // As the daemon's cells are kept: with the host's cache, which what the bucket
-    // acknowledged of the image goes into and the import's check reads (TASK-237).
-    // cladefs: an import under way, its path held: what its caller may give up on (board 5599);
-    // on a blocking thread, as what a test has the failpoint do waits.
-    blocking(|| {
-        fail::fail_point!("cladefsd::import");
-        Ok(())
-    })
-    .await?;
-    // cladefs: awaited, its walk of a layer's entries async (board 5614). Once under way, an
-    // import runs to completion even if its caller gives up (board 5599).
-    let imported = (image.as_path(), reference.as_deref());
-    let keeping = keeping(daemon)?;
-    cladefs_core::caller::finish_to_end(async {
-        cladefs_fs::import::make_base_keeping_on(
-            &daemon.host,
-            &path,
-            (capacity, tenant),
-            imported,
-            keeping,
-        )
-        .await
-        .map_err(|err| errno_of(format_args!("importing {}", image.display()), err))?;
-        let open_cell = open_here(daemon, &path).await?;
-        let cell = open_cell.cell();
-        open_cell.close().await;
-        Ok(cell)
-    })
-    .await
-}
-
 /// Makes an `F_DISK` `block_device::BlockDevice` cell at `path` on `daemon`, which must not exist
-/// (`EEXIST`), of `capacity` bytes, holding an ext4 or XFS filesystem built from `image` (an OCI
-/// image layout, a single tar layer, or a host directory).
+/// (`EEXIST`), of `capacity` bytes, holding an XFS, ext4, or raw disk image built from `image`
+/// (an OCI image layout, a single tar layer, a host directory, or a raw disk image file).
 pub(super) async fn import_disk(
     daemon: &Arc<Daemon>,
     path: PathBuf,

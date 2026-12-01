@@ -9,7 +9,7 @@
    `tokio = "=1.53.1"`), keeps `Cargo.lock` 100% locked and untouched, materializes
    optional/cfg(madsim)/seccompiler deps in `@crates`, and mirrors out-of-workspace path
    dependencies inside the external repo so `cargo-bazel` never writes BUILD files into
-   `vendor/firecracker` or `guest/rust`.
+   `vendor/firecracker`.
 
 2. `firecracker`: Mirrors `vendor/firecracker`'s Cargo workspace inside an external repo
    so `@firecracker_crates` can resolve `vendor/firecracker/Cargo.lock` without writing
@@ -37,14 +37,6 @@ def _rewrite_member_manifest(text, crate_name):
         # bucket_cell's `tokio = { workspace = true, optional = true }` is rewritten above
         # to `madsim-tokio`, so its feature entry `"dep:tokio"` must follow.
         text = text.replace('"dep:tokio"', '"dep:madsim-tokio"')
-    elif crate_name == "fuchsia-async":
-        # target_os = "none" (guest kernel) is built by //guest/rust, never by @crates;
-        # stripping the out-of-workspace path dep keeps @crates 100% hermetic and prevents
-        # cargo-bazel from overwriting guest/rust/linux-rt/BUILD.bazel.
-        text = text.replace(
-            'linux-rt = { path = "../../guest/rust/linux-rt" }\n',
-            "",
-        )
     elif crate_name == "node_local":
         # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, and serde_core
         # in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
@@ -76,10 +68,6 @@ tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
 """
     elif crate_name in ("cladefs_core", "cladefs_fs", "cladefs_wire", "cladefsd"):
-        text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
-    elif crate_name == "cladefs_fuse":
-        # Its own failpoints too, its tests' dependency on itself turning them on.
-        text = text.replace('cladefs_fuse = { path = ".", features = ["failpoints"] }\n', "")
         text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
     elif crate_name == "cladefs":
         # Keep fail/failpoints out of the unified @crates//:fail target (controlled by //tools/bazel:fail_lib

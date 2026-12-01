@@ -7,56 +7,12 @@
 //! and its guest half, in the guest agent, under `guest`. Moved from libkrun's tests (TASK-40),
 //! whose framework this is.
 
-/// A POSIX ACL xattr's value: its version, then each entry's tag, permissions and id.
-pub fn posix_acl(entries: &[(u16, u16, u32)]) -> Vec<u8> {
-    let mut value = 2u32.to_le_bytes().to_vec();
-    for &(tag, perm, id) in entries {
-        value.extend(tag.to_le_bytes());
-        value.extend(perm.to_le_bytes());
-        value.extend(id.to_le_bytes());
-    }
-    value
-}
-
 // cladefs: the known plaintext cases write, and the check that a run's cells keep none of it in the
 // clear (TASK-411.15).
 pub mod canary;
 #[cfg(feature = "host")]
 pub mod encrypted;
 
-mod test_pjdfstest;
-use test_pjdfstest::TestPjdfstest;
-
-mod test_xfstests;
-use test_xfstests::TestXfstests;
-
-mod test_fxfs_guest;
-use test_fxfs_guest::TestFxfsGuest;
-mod test_fxfs_guest_resize;
-use test_fxfs_guest_resize::TestFxfsGuestResize;
-mod test_fxfs_guest_pressure;
-use test_fxfs_guest_pressure::TestFxfsGuestPressure;
-mod test_fxfs_guest_disk_full;
-use test_fxfs_guest_disk_full::TestFxfsGuestDiskFull;
-mod test_fxfs_guest_stats;
-use test_fxfs_guest_stats::TestFxfsGuestStats;
-mod test_fxfs_guest_live_fork;
-use test_fxfs_guest_live_fork::TestFxfsGuestLiveFork;
-mod test_fxfs_guest_pgbench;
-use test_fxfs_guest_pgbench::{
-    Database as PgbenchDatabase, Probe, Storage as PgbenchStorage, TestFxfsGuestPgbench,
-};
-mod test_fxfs_guest_bigmap;
-mod test_fxfs_guest_ephemeral_suspend;
-use test_fxfs_guest_ephemeral_suspend::TestFxfsGuestEphemeralSuspend;
-mod test_fxfs_guest_memory_backend;
-use test_fxfs_guest_memory_backend::TestFxfsGuestMemoryBackend;
-mod test_fxfs_guest_memory_cell;
-use test_fxfs_guest_memory_cell::TestFxfsGuestMemoryCell;
-mod test_fxfs_guest_pmem_window;
-use test_fxfs_guest_pmem_window::TestFxfsGuestPmemWindow;
-mod test_fxfs_guest_pmem_window_snapshot;
-use test_fxfs_guest_pmem_window_snapshot::TestFxfsGuestPmemWindowSnapshot;
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
 mod test_dax_disk_import;
@@ -65,110 +21,31 @@ mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot};
-mod test_fxfs_guest_park_resume;
-use test_fxfs_guest_park_resume::TestFxfsGuestParkResume;
-mod test_fxfs_guest_live_migration;
-use test_fxfs_guest_live_migration::TestFxfsGuestLiveMigration;
-// cladefs: what cladefsd asks of a disk it shares with many VMs and the bucket (TASK-310).
-mod test_fxfs_guest_shared_disk;
-use test_fxfs_guest_shared_disk::TestFxfsGuestSharedDisk;
-mod test_fxfs_guest_bucket_soak;
-use test_fxfs_guest_bucket_soak::TestFxfsGuestBucketSoak;
-// cladefs: sandboxes as LangSmith's CI runs them, two hosts and a bucket on one disk (TASK-330.1).
-mod test_fxfs_guest_sandboxes;
-// cladefs: a data-analysis sandbox timed from its fork to its answers, three hosts, one bucket
-// (TASK-665).
-mod test_fxfs_guest_python_sandbox;
-use test_fxfs_guest_bigmap::TestFxfsGuestBigmap;
-use test_fxfs_guest_python_sandbox::TestFxfsGuestPythonSandbox;
-use test_fxfs_guest_sandboxes::TestFxfsGuestSandboxes;
-// cladefs: what a VM costs its host's memory, measured when its guest asks (TASK-164.5).
-mod measure;
-// cladefs: how many VMs on forks of a base a host holds (board 5583).
-mod test_cells_per_host;
-use test_cells_per_host::TestCellsPerHost;
-mod test_fxfs_guest_daemon_lost;
-use test_fxfs_guest_daemon_lost::TestFxfsGuestDaemonLost;
-mod test_fxfs_guest_import;
-use test_fxfs_guest_import::TestFxfsGuestImport;
-// cladefs: the guest Fxfs's tracepoints under bpftrace (TASK-44.16).
-mod test_fxfs_guest_bpftrace;
-use test_fxfs_guest_bpftrace::TestFxfsGuestBpftrace;
-// cladefs: what a checkout the size of Linux's costs (TASK-136.1).
-mod test_linux_checkout;
-use test_linux_checkout::{Checkout, TestLinuxCheckout};
-mod test_fxfs_guest_volumes;
-use test_fxfs_guest_volumes::TestFxfsGuestVolumes;
-mod test_fxfs_guest_docker;
-use test_fxfs_guest_docker::TestFxfsGuestDocker;
-mod test_fxfs_guest_snapshot;
-use test_fxfs_guest_snapshot::{
-    Memory as SnapshotMemory, Mode as SnapshotMode, ReadOnly as SnapshotReadOnly,
-    TestFxfsGuestSnapshot, VOLUMES,
-};
 mod test_extent_guest;
-use test_extent_guest::{
-    TestExtentGuest, TestExtentGuestBadConfig, TestExtentGuestOtherVersion,
-    TestExtentGuestSelftestMounted,
+use test_extent_guest::{TestExtentGuestBadConfig, TestExtentGuestOtherVersion};
+mod test_fxfs_guest_pgbench;
+use test_fxfs_guest_pgbench::{
+    Database as PgbenchDatabase, Probe, Storage as PgbenchStorage, TestFxfsGuestPgbench,
 };
 mod test_runner_deadlock;
 use test_runner_deadlock::TestRunnerDeadlock;
 
-#[cfg(any(feature = "host", target_os = "linux"))]
-mod test_fxfs_guest_checks;
-#[cfg(any(feature = "host", target_os = "linux"))]
-use test_fxfs_guest_checks::{PAGE_CACHE_CHECKS, TestFxfsGuestChecks};
-#[cfg(any(feature = "host", target_os = "linux"))]
-mod test_fxfs_guest_script;
-#[cfg(any(feature = "host", target_os = "linux"))]
-use test_fxfs_guest_script::TestFxfsGuestScript;
-#[cfg(any(feature = "host", target_os = "linux"))]
-mod test_fxfs_guest_fsx;
-#[cfg(any(feature = "host", target_os = "linux"))]
-use test_fxfs_guest_fsx::TestFxfsGuestFsx;
-// cladefs: hours of mixed load through every crash doc-12 names (TASK-67), its plans and verdicts
-// in `soak`.
-pub mod soak;
-#[cfg(any(feature = "host", target_os = "linux"))]
-mod test_fxfs_guest_soak;
-#[cfg(any(feature = "host", target_os = "linux"))]
-use test_fxfs_guest_soak::TestFxfsGuestSoak;
-
-// The scripts of operations of fxfs-guest-checks' random_ops and fxfs-guest-script: what they are,
-// the guest's running of them, and the host's replays of them in VMs.
-pub mod script;
-#[cfg(all(feature = "guest", target_os = "linux"))]
-mod script_run;
-// cladefs: a script on two filesystems at once, step by step (TASK-44.15).
-#[cfg(all(feature = "guest", target_os = "linux"))]
-mod differential;
-#[cfg(feature = "host")]
-mod script_vm;
+// cladefs: what a VM costs its host's memory, measured when its guest asks (TASK-164.5).
+mod measure;
 
 // What the guest's checks print as they fail.
 #[cfg(feature = "guest")]
 mod kernel_log;
 
-// cladefs: what the guest halves of the guest's Fxfs's tests share: evicting, DAX, a mount's
-// counts, and copying on write's files read in from sealed extents (doc-13).
+// Guest helpers shared by DAX disk tests (STATX_ATTR_DAX and host vsock coordination).
 #[cfg(feature = "guest")]
 mod guest_fxfs;
 
-// What the guest's tests unbind the extent driver with.
-#[cfg(feature = "guest")]
-mod extent_driver;
-
-#[cfg(any(feature = "guest", test))]
-mod sqlite;
-#[cfg(any(feature = "host", target_os = "linux"))]
-mod test_fs_bench;
 // cladefs: the loop-device baseline's disk keeps what a guest fsyncs (TASK-350.1).
 #[cfg(any(feature = "host", target_os = "linux"))]
 mod test_ext4_loop_persists;
 #[cfg(any(feature = "host", target_os = "linux"))]
 use test_ext4_loop_persists::TestExt4LoopPersists;
-#[cfg(any(feature = "host", target_os = "linux"))]
-use test_fs_bench::{Backend as BenchBackend, TestFsBench};
 
 pub enum TestOutcome {
     Pass,
@@ -186,27 +63,16 @@ pub enum ShouldRun {
     LinuxOnly(&'static str),
 }
 
-// cladefs: what the cases that run on Linux alone need of their host that only Linux has
-// ([`Test::linux_only`], board 14336). Each is something macOS has no counterpart of for the case,
-// not a feature its VMM, or cladefs on macOS, lacks yet: those cases run there, and fail, until it
-// has it.
-
 /// A loop device, the Linux host's block device over an image file, as production's local disk
 /// images are: what the case measures or checks (TASK-350.1).
 pub const LINUX_ONLY_LOOP: &str = "a loop device over an image, as production's local disks are";
-/// What a Linux host, the production host, says of itself and its VM processes in /proc, which the
-/// case measures: their proportional shares of memory (smaps_rollup), KVM's page tables, its
-/// disks' I/O and pressure (PSI).
-pub const LINUX_ONLY_HOST_MEASURES: &str =
-    "measures a Linux host's /proc: PSS (smaps_rollup), KVM's page tables, disk I/O and PSI";
 
 /// cladefs: declares [`Tag`], each tag's variant and name, its doc its help (`runner list --help`).
 macro_rules! tags {
     ($($(#[doc = $doc:literal])+ $tag:ident = $name:literal,)+) => {
         /// cladefs: the suites a case is in, which the scripts select it by (`runner list --tag`),
-        /// none of them keeping a list of names: each list a script kept missed cases the others
-        /// had, and a case new to the harness was in none (TASK-160.29). Every case has one at
-        /// least, [`Tag::Manual`] if no suite runs it.
+        /// none of them keeping a list of names (TASK-160.29). Every case has one at least,
+        /// [`Tag::Manual`] if no suite runs it.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum Tag {
             $($(#[doc = $doc])+ $tag,)+
@@ -239,38 +105,21 @@ macro_rules! tags {
 
 tags! {
     /// scripts/test-e2e.sh's cases unless it is told others, which scripts/test-host.sh runs
-    /// unless CLADEFS_E2E_TEST says otherwise: the guest's Fxfs, its crash tests and checks, and
-    /// pgbench, with a DAX window and without, in minutes.
+    /// unless CLADEFS_E2E_TEST says otherwise: XFS/ext4 on `F_DISK` DAX block devices, snapshots,
+    /// live migration, online resize, pgbench, and the virtio-extent driver checks.
     E2e = "e2e",
-    /// scripts/test-guest-kernel.sh's: the guest kernel's Fxfs, as its every feature is used.
+    /// scripts/test-guest-kernel.sh's: the guest kernel's virtio-extent driver and `F_DISK` DAX
+    /// block device with XFS/ext4.
     Kernel = "kernel",
-    /// The nightly's (.github/workflows/nightly.yml), as production runs them: e2e's and
-    /// kernel's, every other case cheap enough on a release kernel, and xfstests.
+    /// The nightly's (.github/workflows/nightly.yml), as production runs them.
     Nightly = "nightly",
-    /// scripts/dax-gate.sh's suites, repeats of each, in its first run.
-    DaxGate = "dax-gate",
-    /// scripts/soak-workloads-host.sh's crash group: the VM stopped mid-workload.
-    SoakCrash = "soak-crash",
-    /// scripts/soak-workloads-host.sh's checks group: with delays and on a small window.
-    SoakChecks = "soak-checks",
-    /// scripts/soak-workloads-host.sh's sanitized group, on the debug kernel.
-    SoakSanitized = "soak-sanitized",
-    /// scripts/soak-workloads-host.sh's replicas group: snapshots and migrations.
-    SoakReplicas = "soak-replicas",
-    /// scripts/soak-workloads-host.sh's mixed group: VMs on forks of a base under mixed load for
-    /// hours, through VMs, the daemon and the host crashing and uploads failing.
-    SoakMixed = "soak-mixed",
+    /// scripts/bench.sh's default benchmark cases.
+    Bench = "bench",
     /// scripts/perf-gate-host.sh's cases of one VM each.
     PerfSingle = "perf-single",
     /// scripts/perf-gate-host.sh's density run, VMs on forks of one base.
     PerfDensity = "perf-density",
-    /// scripts/cells-per-host-host.sh's: VMs on forks of one base, added until the host holds no
-    /// more (board 5581).
-    CellsPerHost = "cells-per-host",
-    /// scripts/bench.sh's cases unless CLADEFS_BENCH_CASES says others.
-    Bench = "bench",
-    /// In no suite, run by name alone: measurements of one thing (a profile, a lock's
-    /// contention, a fork's), and runner-deadlock, which fails on purpose.
+    /// In no suite, run by name alone: profiling, lock-stat, and runner-deadlock.
     Manual = "manual",
 }
 
@@ -294,9 +143,7 @@ pub fn select(
 }
 
 /// cladefs: one of a run's parts, the `index`th of `count` (`runner list --shard K/N`): a
-/// selection's every `count`th case from its `index`th, as registered. The parts of a selection
-/// are it, each case in one of them, and a case's part is its place's alone, so that jobs of a
-/// matrix, each a part, run a suite together, no list of names kept (TASK-284).
+/// selection's every `count`th case from its `index`th, as registered (TASK-284).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shard {
     index: usize,
@@ -327,171 +174,85 @@ impl Shard {
 pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
+        TestCase::new("dax-disk", &[Tag::E2e, Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
         TestCase::new(
-            "pjdfstest-fxfs-guest",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestPjdfstest { dax: false }),
-        ),
-        TestCase::new(
-            "pjdfstest-fxfs-guest-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestPjdfstest { dax: true }),
-        ),
-        // cladefs: the kernel's own filesystem suite, nightly, its known failures checked each
-        // night: in no suite, it ran only when someone named it (TASK-149.20.1).
-        TestCase::new(
-            "xfstests-fxfs-guest",
-            &[Tag::Nightly],
-            Box::new(TestXfstests { dax: false }),
-        ),
-        TestCase::new(
-            "xfstests-fxfs-guest-dax",
-            &[Tag::Nightly],
-            Box::new(TestXfstests { dax: true }),
-        ),
-        TestCase::new(
-            "fxfs-guest",
+            "dax-disk-import-xfs",
             &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuest::host_formats()),
+            Box::new(TestDaxDiskImport { fs: DiskFsKind::Xfs }),
         ),
         TestCase::new(
-            "fxfs-guest-format",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuest::guest_formats()),
+            "dax-disk-import-ext4",
+            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
         ),
         TestCase::new(
-            "fxfs-guest-crash",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::SoakCrash],
-            Box::new(TestFxfsGuest::crash()),
+            "dax-disk-resize",
+            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            Box::new(TestDaxDiskResize),
         ),
         TestCase::new(
-            "fxfs-guest-resize",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestResize),
+            "dax-disk-snapshot",
+            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            Box::new(TestDaxDiskSnapshot),
         ),
         TestCase::new(
-            "fxfs-guest-pressure",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestPressure),
-        ),
-        TestCase::new(
-            "fxfs-guest-disk-full",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestDiskFull),
-        ),
-        TestCase::new(
-            "fxfs-guest-stats",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestStats),
-        ),
-        TestCase::new(
-            "fxfs-guest-shared-disk",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestSharedDisk { dax: false }),
-        ),
-        TestCase::new(
-            "fxfs-guest-shared-disk-dax",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestSharedDisk { dax: true }),
-        ),
-        // cladefs: guests writing against a degraded bucket for half an hour, TASK-330's
-        // qualification's (TASK-330.3).
-        TestCase::new("fxfs-guest-bucket-soak", &[Tag::Manual], Box::new(TestFxfsGuestBucketSoak)),
-        // cladefs: sandboxes as LangSmith's CI runs them, TASK-330's qualification's, which
-        // scripts/sandboxes.sh runs with the S3 server it needs (TASK-330.1).
-        TestCase::new("fxfs-guest-sandboxes", &[Tag::Manual], Box::new(TestFxfsGuestSandboxes)),
-        // cladefs: a data-analysis sandbox, uv-installed and uncompiled, timed from its fork to its
-        // answers on three hosts sharing one bucket, which scripts/test-e2e-rustfs.sh starts
-        // (TASK-665).
-        TestCase::new(
-            "fxfs-guest-python-sandbox",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestPythonSandbox),
-        ),
-        TestCase::new(
-            "fxfs-guest-live-fork",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestLiveFork),
-        ),
-        TestCase::new(
-            "fxfs-guest-volumes",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestVolumes { dax: false }),
-        ),
-        TestCase::new(
-            "fxfs-guest-volumes-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestVolumes { dax: true }),
-        ),
-        TestCase::new(
-            "fxfs-guest-bpftrace-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestBpftrace),
-        ),
-        TestCase::new(
-            "linux-checkout-ext4",
-            &[Tag::Manual],
-            Box::new(TestLinuxCheckout { on: Checkout::Ext4 }),
-        ),
-        TestCase::new(
-            "linux-checkout-ext4-pmem",
-            &[Tag::Manual],
-            Box::new(TestLinuxCheckout { on: Checkout::Ext4Pmem }),
-        ),
-        TestCase::new(
-            "linux-checkout-fxfs",
-            &[Tag::Manual],
-            Box::new(TestLinuxCheckout { on: Checkout::Fxfs }),
-        ),
-        TestCase::new(
-            "linux-checkout-fxfs-dax",
-            &[Tag::Manual],
-            Box::new(TestLinuxCheckout { on: Checkout::FxfsDax }),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench",
-            &[Tag::E2e, Tag::Nightly, Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Fxfs)),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-dax",
-            &[Tag::E2e, Tag::Nightly, Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::FxfsDax)),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-profile",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Fxfs).probed(Probe::Profile)),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-dax-profile",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::FxfsDax).probed(Probe::Profile)),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-locks",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Fxfs).probed(Probe::Locks)),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-nofsync",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Fxfs).without_fsync()),
-        ),
-        TestCase::new(
-            "pgbench-ext4-dax-pmem",
-            &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
-        ),
-        TestCase::new(
-            "pgbench-ext4-dax-disk",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
+            "dax-disk-live-migration",
+            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
+            Box::new(TestDaxDiskLiveMigration),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk",
-            &[Tag::Manual],
+            &[Tag::E2e, Tag::Nightly, Tag::Bench, Tag::PerfSingle],
             Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)),
+        ),
+        TestCase::new(
+            "pgbench-xfs-dax-disk-forked",
+            &[Tag::PerfSingle],
+            Box::new(
+                TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)
+                    .with_database(PgbenchDatabase::Forked),
+            ),
+        ),
+        TestCase::new(
+            "pgbench-xfs-dax-disk-density",
+            &[Tag::PerfDensity],
+            Box::new(
+                TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)
+                    .with_database(PgbenchDatabase::Density),
+            ),
+        ),
+        TestCase::new(
+            "pgbench-xfs-dax-disk-profile",
+            &[Tag::Manual],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Profile)),
+        ),
+        TestCase::new(
+            "pgbench-xfs-dax-disk-locks",
+            &[Tag::Manual],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Locks)),
+        ),
+        TestCase::new(
+            "pgbench-xfs-dax-disk-nofsync",
+            &[Tag::Manual],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk).without_fsync()),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-disk",
+            &[Tag::PerfSingle],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-disk-density",
+            &[Tag::PerfDensity],
+            Box::new(
+                TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)
+                    .with_database(PgbenchDatabase::Density),
+            ),
+        ),
+        TestCase::new(
+            "pgbench-ext4-dax-pmem",
+            &[Tag::Bench, Tag::PerfSingle],
+            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
         ),
         TestCase::new(
             "pgbench-ext4-blk-unsafe",
@@ -513,415 +274,7 @@ pub fn test_cases() -> Vec<TestCase> {
             &[Tag::PerfSingle],
             Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4LoopUnsafe)),
         ),
-        TestCase::new(
-            "fxfs-guest-pgbench-forked",
-            &[Tag::PerfSingle],
-            Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::Fxfs)
-                    .with_database(PgbenchDatabase::Forked),
-            ),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-dax-forked",
-            &[Tag::PerfSingle],
-            Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::FxfsDax)
-                    .with_database(PgbenchDatabase::Forked),
-            ),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-density",
-            &[Tag::PerfDensity],
-            Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::Fxfs)
-                    .with_database(PgbenchDatabase::Density),
-            ),
-        ),
-        TestCase::new(
-            "fxfs-guest-pgbench-dax-density",
-            &[Tag::PerfDensity],
-            Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::FxfsDax)
-                    .with_database(PgbenchDatabase::Density),
-            ),
-        ),
-        // cladefs: how many cells a host holds, without DAX and with it (board 5583); and with
-        // each VM restoring a zygote, its memory shared (board 7084).
-        TestCase::new(
-            "cells-per-host",
-            &[Tag::CellsPerHost],
-            Box::new(TestCellsPerHost { dax: false, zygote: false }),
-        ),
-        TestCase::new(
-            "cells-per-host-dax",
-            &[Tag::CellsPerHost],
-            Box::new(TestCellsPerHost { dax: true, zygote: false }),
-        ),
-        TestCase::new(
-            "cells-per-host-dax-zygote",
-            &[Tag::CellsPerHost],
-            Box::new(TestCellsPerHost { dax: true, zygote: true }),
-        ),
-        TestCase::new(
-            "fxfs-guest-bigmap",
-            &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestBigmap { dax: false }),
-        ),
-        TestCase::new(
-            "fxfs-guest-bigmap-dax",
-            &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestBigmap { dax: true }),
-        ),
-        TestCase::new(
-            "fxfs-guest-daemon-lost",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestDaemonLost),
-        ),
         TestCase::new("runner-deadlock", &[Tag::Manual], Box::new(TestRunnerDeadlock)),
-        TestCase::new(
-            "fxfs-guest-import",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestImport { dax: false }),
-        ),
-        TestCase::new(
-            "fxfs-guest-import-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestImport { dax: true }),
-        ),
-        TestCase::new(
-            "fxfs-guest-snapshot",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: false,
-                mode: SnapshotMode::Zygote,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-snapshot-dax",
-            &[Tag::Kernel, Tag::Nightly, Tag::SoakReplicas],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: true,
-                mode: SnapshotMode::Zygote,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-snapshot-memory-cell-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: true,
-                mode: SnapshotMode::Zygote,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::Cell,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-memory-backend",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestMemoryBackend),
-        ),
-        TestCase::new(
-            "fxfs-guest-pmem-window",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestPmemWindow),
-        ),
-        TestCase::new("dax-disk", &[Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
-        TestCase::new(
-            "dax-disk-import-ext4",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestDaxDiskImport { fs: DiskFsKind::Ext4 }),
-        ),
-        TestCase::new(
-            "dax-disk-import-xfs",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestDaxDiskImport { fs: DiskFsKind::Xfs }),
-        ),
-        TestCase::new("dax-disk-resize", &[Tag::Kernel, Tag::Nightly], Box::new(TestDaxDiskResize)),
-        TestCase::new(
-            "dax-disk-snapshot",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestDaxDiskSnapshot),
-        ),
-        TestCase::new(
-            "dax-disk-live-migration",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestDaxDiskLiveMigration),
-        ),
-        TestCase::new(
-            "fxfs-guest-pmem-window-snapshot",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestPmemWindowSnapshot),
-        ),
-        TestCase::new(
-            "fxfs-guest-memory-cell-snapshot-and-dirty",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestMemoryCell),
-        ),
-        TestCase::new(
-            "fxfs-guest-ephemeral-local-suspend",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestEphemeralSuspend),
-        ),
-        TestCase::new(
-            "fxfs-guest-park-resume-vsock-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestParkResume),
-        ),
-        TestCase::new(
-            "fxfs-guest-live-migration",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestLiveMigration),
-        ),
-        TestCase::new(
-            "fxfs-guest-suspend-dax",
-            &[Tag::Kernel, Tag::Nightly, Tag::SoakReplicas],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: true,
-                mode: SnapshotMode::Suspend,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-suspend-read-only-volume",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: false,
-                mode: SnapshotMode::Suspend,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Volume,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-suspend-remounted-read-only",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: false,
-                mode: SnapshotMode::Suspend,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Remounted,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-snapshot-volumes",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: false,
-                mode: SnapshotMode::Suspend,
-                volumes: VOLUMES,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-snapshot-volumes-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: true,
-                mode: SnapshotMode::Suspend,
-                volumes: VOLUMES,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-migrate-dax",
-            &[Tag::Kernel, Tag::Nightly, Tag::SoakReplicas],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: true,
-                mode: SnapshotMode::Migrate,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        TestCase::new(
-            "fxfs-guest-migrate-tenant-dax",
-            &[Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestSnapshot {
-                dax: true,
-                mode: SnapshotMode::TenantMigrate,
-                volumes: 0,
-                read_only: SnapshotReadOnly::Nothing,
-                memory: SnapshotMemory::File,
-            }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-checks",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::SoakChecks, Tag::SoakSanitized],
-            Box::new(PAGE_CACHE_CHECKS),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-checks-dax",
-            &[
-                Tag::E2e,
-                Tag::Kernel,
-                Tag::Nightly,
-                Tag::DaxGate,
-                Tag::SoakChecks,
-                Tag::SoakSanitized,
-            ],
-            Box::new(TestFxfsGuestChecks { dax: true, ..PAGE_CACHE_CHECKS }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-checks-dax-delay",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::DaxGate, Tag::SoakChecks],
-            Box::new(TestFxfsGuestChecks { dax: true, delay: true, ..PAGE_CACHE_CHECKS }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-checks-dax-small",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::DaxGate, Tag::SoakChecks],
-            Box::new(TestFxfsGuestChecks { dax: true, small_window: true, ..PAGE_CACHE_CHECKS }),
-        ),
-        // cladefs: a check outrunning its budget fails the run by name (TASK-168).
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-checks-overrun",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestFxfsGuestChecks { overrun: true, ..PAGE_CACHE_CHECKS }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new("fxfs-guest-soak", &[Tag::SoakMixed], Box::new(TestFxfsGuestSoak)),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: false, full: false, killed: false }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-dax",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: true, full: false, killed: false }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-full",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: false, full: true, killed: false }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-full-dax",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: true, full: true, killed: false }),
-        ),
-        // cladefs: the script's VM killed part way, its files checked against what a kill may leave
-        // (TASK-149.2).
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-killed",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: false, full: false, killed: true }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-killed-dax",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: true, full: false, killed: true }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-killed-full",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: false, full: true, killed: true }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-script-killed-full-dax",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuestScript { dax: true, full: true, killed: true }),
-        ),
-        // cladefs: fsx-style scripts on Fxfs and ext4 in one guest (TASK-44.15).
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-fsx",
-            &[Tag::Kernel, Tag::Nightly, Tag::SoakChecks],
-            Box::new(TestFxfsGuestFsx { dax: false, delay: false, faults: false }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-fsx-dax",
-            &[Tag::Kernel, Tag::Nightly, Tag::SoakChecks],
-            Box::new(TestFxfsGuestFsx { dax: true, delay: false, faults: false }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-fsx-delay-dax",
-            &[Tag::Nightly, Tag::SoakChecks],
-            Box::new(TestFxfsGuestFsx { dax: true, delay: true, faults: false }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "fxfs-guest-fsx-faults-dax",
-            &[Tag::SoakSanitized],
-            Box::new(TestFxfsGuestFsx { dax: true, delay: false, faults: true }),
-        ),
-        TestCase::new(
-            "fxfs-guest-dax",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::DaxGate],
-            Box::new(TestFxfsGuest::host_formats().with_dax()),
-        ),
-        TestCase::new(
-            "fxfs-guest-crash-dax",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::DaxGate, Tag::SoakCrash],
-            Box::new(TestFxfsGuest::crash().with_dax()),
-        ),
-        TestCase::new(
-            "fxfs-guest-crash-dax-killed",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly, Tag::DaxGate, Tag::SoakCrash],
-            Box::new(TestFxfsGuest::crash_killed()),
-        ),
-        TestCase::new(
-            "fxfs-guest-crash-dax-daemon-killed",
-            &[Tag::Nightly],
-            Box::new(TestFxfsGuest::crash_daemon_killed()),
-        ),
-        TestCase::new(
-            "fxfs-guest-crash-stray-dax",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestFxfsGuest::crash_stray()),
-        ),
-        TestCase::new(
-            "fxfs-guest-faults-dax",
-            &[Tag::SoakSanitized],
-            Box::new(TestFxfsGuest::faults()),
-        ),
-        TestCase::new(
-            "fxfs-guest-docker-dax",
-            &[Tag::E2e, Tag::Nightly],
-            Box::new(TestFxfsGuestDocker { build: false }),
-        ),
-        // cladefs: LangSmith's builds, on 8 vCPUs, which oopsed 2 in 17 times (TASK-311).
-        TestCase::new(
-            "fxfs-guest-docker-build-dax",
-            &[Tag::Manual],
-            Box::new(TestFxfsGuestDocker { build: true }),
-        ),
-        TestCase::new(
-            "extent-guest",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestExtentGuest),
-        ),
-        // cladefs board 14352: the self-test refused while a filesystem is mounted.
-        TestCase::new(
-            "extent-guest-selftest-mounted",
-            &[Tag::E2e, Tag::Kernel, Tag::Nightly],
-            Box::new(TestExtentGuestSelftestMounted),
-        ),
         TestCase::new(
             "extent-guest-other-version",
             &[Tag::E2e, Tag::Kernel, Tag::Nightly],
@@ -961,90 +314,7 @@ pub fn test_cases() -> Vec<TestCase> {
             }),
         ),
         #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-ext4-guest-kernel",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4GuestKernel }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
         TestCase::new("ext4-loop-persists", &[Tag::Nightly], Box::new(TestExt4LoopPersists)),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-fxfs-guest-dax-unsafe",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuestDaxUnsafe }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-ext4-loop",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4Loop }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-ext4-loop-unsafe",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4LoopUnsafe }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-ext4-dax-pmem",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4DaxPmem }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-ext4-pmem",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4Pmem }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-fxfs-guest",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuest }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fs-fxfs-guest-dax",
-            &[Tag::Bench],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuestDax }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fork-fxfs-guest-dax-warm",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuestDaxForkWarm }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fork-fxfs-guest-dax-cold",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuestDaxForkCold }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fork-fxfs-guest-warm",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuestForkWarm }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fork-ext4-dax-pmem",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4DaxPmemFork }),
-        ),
-        #[cfg(any(feature = "host", target_os = "linux"))]
-        TestCase::new(
-            "bench-fork-ext4-pmem",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::Ext4PmemFork }),
-        ),
-        TestCase::new(
-            "bench-fork-fxfs-guest-dax-predicted",
-            &[Tag::Manual],
-            Box::new(TestFsBench { backend: BenchBackend::FxfsGuestDaxForkPredicted }),
-        ),
     ]
 }
 
@@ -1101,7 +371,6 @@ pub mod cgroups;
 #[cfg(feature = "host")]
 pub mod rootfs;
 
-mod checkout_vms;
 pub mod reconnect;
 
 #[cfg(feature = "host")]
@@ -1140,10 +409,6 @@ pub struct TestSetup {
 #[host]
 impl TestSetup {
     /// Register a PID to be killed after the test finishes.
-    ///
-    /// The runner will SIGKILL these PIDs after check() returns, even if the
-    /// test crashed. Use this for background processes (e.g. gvproxy) that
-    /// outlive the VM.
     pub fn register_cleanup_pid(&self, pid: u32) {
         use std::io::Write;
         let path = self.tmp_dir.join("cleanup.pids");
@@ -1182,10 +447,7 @@ pub trait Test {
         None
     }
 
-    /// Return the image (its Containerfile, cladefs: and what its build takes from the host) if
-    /// this test needs a custom rootfs image.
-    /// The runner will build the image via podman (cladefs: or docker, `rootfs::engine`) and
-    /// extract it before launching the VM. If neither runs, the test is skipped.
+    /// Return the image if this test needs a custom rootfs image.
     fn rootfs_image(&self) -> Option<rootfs::Image> {
         None
     }
@@ -1221,13 +483,10 @@ pub struct TestCase {
 }
 
 impl TestCase {
-    // Your test can be parametrized, so you can add the same test multiple times constructed with
-    // different parameters with and specify a different name here.
     pub fn new(name: &'static str, tags: &'static [Tag], test: Box<dyn Test>) -> Self {
         Self { name, tags, test }
     }
 
-    /// Check if this test should run on this platform.
     #[host]
     pub fn should_run(&self) -> ShouldRun {
         match self.test.linux_only() {
@@ -1274,13 +533,10 @@ mod tests {
         }
     }
 
-    /// cladefs: the names of the cases of `cases` in no suite, not even [`Tag::Manual`].
     fn untagged(cases: &[TestCase]) -> Vec<&'static str> {
         cases.iter().filter(|case| case.tags.is_empty()).map(|case| case.name).collect()
     }
 
-    /// cladefs: a case new to the harness says where it runs, or where it doesn't: one in no suite
-    /// was run by none of the scripts, as xfstests' and the scripts' cases were (TASK-160.29).
     #[test]
     fn every_case_is_in_a_suite() {
         assert_eq!(untagged(&test_cases()), Vec::<&str>::new());
@@ -1289,7 +545,6 @@ mod tests {
         assert_eq!(untagged(&cases), ["untagged"]);
     }
 
-    /// cladefs: no suite is empty, and each tag's name is its own.
     #[test]
     fn every_tag_selects_cases() {
         let cases = test_cases();
@@ -1301,28 +556,19 @@ mod tests {
         assert_eq!(Tag::named("nope"), None);
     }
 
-    /// cladefs: the cases that run on Linux alone, each saying why, and no others: one joins them
-    /// here, as what it needs of Linux, or runs on macOS too (board 14336).
     #[cfg(feature = "host")]
     #[test]
     fn linux_only_cases_say_why() {
         let linux_only: Vec<(&str, &str)> = (test_cases().iter())
             .filter_map(|case| Some((case.name, case.test.linux_only()?)))
             .collect();
-        let (looped, measured) = (LINUX_ONLY_LOOP, LINUX_ONLY_HOST_MEASURES);
+        let looped = LINUX_ONLY_LOOP;
         assert_eq!(
             linux_only,
             [
-                ("fxfs-guest-shared-disk", measured),
-                ("fxfs-guest-shared-disk-dax", measured),
                 ("pgbench-ext4-loop-writeback", looped),
                 ("pgbench-ext4-loop-unsafe", looped),
-                ("cells-per-host", measured),
-                ("cells-per-host-dax", measured),
-                ("cells-per-host-dax-zygote", measured),
                 ("ext4-loop-persists", looped),
-                ("bench-fs-ext4-loop", looped),
-                ("bench-fs-ext4-loop-unsafe", looped),
             ]
         );
     }
@@ -1331,7 +577,6 @@ mod tests {
         cases.into_iter().map(|case| case.name).collect()
     }
 
-    /// cladefs: a selection is of the cases named and tagged, once each, as registered.
     #[test]
     fn a_selection_is_of_cases_named_and_tagged() {
         let select = |names: &[&str], tags: &[Tag]| {
@@ -1340,31 +585,24 @@ mod tests {
         };
         assert_eq!(
             select(&[], &[Tag::PerfDensity]),
-            Ok(vec!["fxfs-guest-pgbench-density", "fxfs-guest-pgbench-dax-density"])
+            Ok(vec!["pgbench-xfs-dax-disk-density", "pgbench-ext4-dax-disk-density"])
         );
-        // Named before the tag's, but run as registered, and once.
         assert_eq!(
-            select(&["fxfs-guest-dax", "extent-guest"], &[Tag::DaxGate, Tag::PerfDensity]),
+            select(&["dax-disk", "extent-guest-other-version"], &[Tag::PerfDensity]),
             Ok(vec![
-                "fxfs-guest-pgbench-density",
-                "fxfs-guest-pgbench-dax-density",
-                "fxfs-guest-checks-dax",
-                "fxfs-guest-checks-dax-delay",
-                "fxfs-guest-checks-dax-small",
-                "fxfs-guest-dax",
-                "fxfs-guest-crash-dax",
-                "fxfs-guest-crash-dax-killed",
-                "extent-guest",
+                "dax-disk",
+                "pgbench-xfs-dax-disk-density",
+                "pgbench-ext4-dax-disk-density",
+                "extent-guest-other-version",
             ])
         );
         assert_eq!(select(&[], &[]), Ok(vec![]));
         assert_eq!(
-            select(&["fxfs-guest-dax", "fxfs-guest-nope"], &[]),
-            Err("no such test case: fxfs-guest-nope".to_string())
+            select(&["dax-disk", "dax-disk-nope"], &[]),
+            Err("no such test case: dax-disk-nope".to_string())
         );
     }
 
-    /// cladefs: a suite's parts are it, each case in one part, every Nth from the Kth (TASK-284).
     #[test]
     fn a_suites_parts_are_it_each_case_in_one() {
         let nightly = || select(test_cases(), &[], &[Tag::Nightly]).unwrap();
@@ -1389,11 +627,10 @@ mod tests {
                     .unwrap()
                     .of(select(test_cases(), &[], &[Tag::PerfDensity]).unwrap())
             ),
-            vec!["fxfs-guest-pgbench-dax-density"]
+            vec!["pgbench-ext4-dax-disk-density"]
         );
     }
 
-    /// cladefs: a shard is K/N, 1 <= K <= N.
     #[test]
     fn a_shard_is_its_part_of_a_count() {
         assert_eq!("3/8".parse(), Ok(Shard { index: 3, count: 8 }));

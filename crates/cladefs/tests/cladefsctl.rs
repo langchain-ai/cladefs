@@ -354,46 +354,75 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
         let host = dir.path().join("host");
         std::fs::create_dir(&host).unwrap();
         let daemon = Cladefsctl::through_daemon(&host, &[("CLADEFSD_BUCKET", &east)]);
-        let imported = daemon.run(&[Path::new("import"), Path::new("67108864"), &image]).unwrap();
+        let imported = daemon
+            .run(&[
+                Path::new("import"),
+                Path::new("--fs"),
+                Path::new("ext4"),
+                Path::new("67108864"),
+                &image,
+            ])
+            .unwrap();
         let cell: cladefs::CellId = imported.trim().parse().unwrap();
         assert_eq!(cell.id >> 48, 2, "{cell}");
     }
 }
 
-/// `cladefsctl import` builds a base image into a cell of the daemon's, the daemon owning its
-/// host's cells (board 14305; offline, into a directory, before): its filesystem mounts and reads
-/// back cleanly, in the daemon's process.
+/// `cladefsctl import` builds a base image into a `Kind::Disk` cell of the daemon's, the daemon
+/// owning its host's cells (board 14305): its `BlockDevice` opens and reads back cleanly.
+#[cfg(target_os = "linux")]
 #[test]
 fn images_imported_mount_and_read_back() {
     use cladefs::import::testing::{Entry, Kind, layer};
-    use cladefs::{Filesystem, Storage};
-    use futures::executor::block_on;
     let dir = tempfile::tempdir().unwrap();
     let daemon = common::daemon::Daemon::new(dir.path());
     let control = dir.path().join("control.sock");
     let cladefsctl = Cladefsctl::with_env(&[("CLADEFSD_GRPC", control.to_str().unwrap())]);
     let image = dir.path().join("layer.tar");
     std::fs::write(&image, layer(&[Entry::new("hello", Kind::File(b"hello\n"))]).unwrap()).unwrap();
-    let imported = cladefsctl.run(&[Path::new("import"), Path::new("67108864"), &image]).unwrap();
+    let imported = cladefsctl
+        .run(&[
+            Path::new("import"),
+            Path::new("--fs"),
+            Path::new("ext4"),
+            Path::new("67108864"),
+            &image,
+        ])
+        .unwrap();
     let cell: cladefs::CellId = imported.trim().parse().unwrap();
     let stat = cladefsctl.run(&[Path::new("stat"), Path::new(imported.trim())]).unwrap();
     assert!(stat.contains("capacity 67108864\n"), "{stat}");
     let base = daemon.cell_path(cell);
-    let read = block_on(async {
-        let fs = Filesystem::mount(Storage::open(&base).await.unwrap()).await.unwrap();
-        let (file, _) = fs.root().lookup(b"hello").await.unwrap();
-        let mut read = vec![0; 16];
-        let len = file.read(0, &mut read).await.unwrap();
-        read.truncate(len);
-        drop(file);
-        fs.close().await.unwrap();
-        read
-    });
-    assert_eq!(read, b"hello\n");
+    let open = daemon.runtime.block_on(OpenCell::open(&base)).unwrap();
+    let dev = cladefs::OpenCellDevice::new(std::sync::Arc::new(open), None).unwrap();
+    let blocks =
+        block_device::BlockDevice::open(storage_device::DeviceHolder::new(dev), Default::default())
+            .unwrap();
+    let size = blocks.size().unwrap();
+    let scratch = tempfile::NamedTempFile::new().unwrap();
+    scratch.as_file().set_len(size).unwrap();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut off = 0u64;
+    while off < size {
+        let len = ((size - off) as usize).min(buf.len());
+        blocks.read(off, &mut buf[..len]).unwrap();
+        if buf[..len].iter().any(|&b| b != 0) {
+            std::os::unix::fs::FileExt::write_all_at(scratch.as_file(), &buf[..len], off).unwrap();
+        }
+        off += len as u64;
+    }
+    let out = std::process::Command::new("debugfs")
+        .args(["-R", "cat /hello"])
+        .arg(scratch.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "debugfs cat /hello: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(out.stdout, b"hello\n");
 }
 
 /// Every command through the daemon: a cell imported, made a public base, grown, forked, synced
 /// to object storage, its fork dropped locally, taken back placed after it, and deleted.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
 async fn commands_through_the_daemon() {
     use cladefs::import::testing::{Entry, Kind, layer};
@@ -408,10 +437,10 @@ async fn commands_through_the_daemon() {
         cladefsctl.run(&args).unwrap()
     };
 
-    let base_str = run(&[&"import", &"67108864", &image]).trim().to_owned();
+    let base_str = run(&[&"import", &"--fs", &"ext4", &"67108864", &image]).trim().to_owned();
     let base_id: cladefs::CellId = base_str.parse().unwrap();
-    run(&[&"public", &base_str.as_str()]);
     run(&[&"resize", &base_str.as_str(), &"134217728"]);
+    run(&[&"public", &base_str.as_str()]);
     let fork_str = run(&[&"fork", &base_str.as_str()]).trim().to_owned();
     let fork_id: cladefs::CellId = fork_str.parse().unwrap();
     run(&[&"sync", &fork_str.as_str()]);
@@ -966,77 +995,6 @@ fn calls_end_at_their_timeouts() {
     let (refused, _) = timed(&cladefsctl, &["--timeout", "soon", "stats"]);
     assert!(refused.contains("--timeout must be a positive number of seconds"), "{refused}");
     drop(vm);
-}
-
-/// Mount calls use the same deadline options as the rest of the control API.
-#[cfg(all(feature = "mount", target_os = "linux"))]
-#[test]
-fn mount_calls_end_at_their_timeouts() {
-    use cladefs::fuse::control::proto::{
-        AttachRequest, AttachResponse, DetachRequest, DetachResponse, ListRequest, ListResponse,
-        mount_server::{Mount, MountServer},
-    };
-    use tonic::{Request, Response, Status};
-
-    struct SlowMount;
-
-    #[tonic::async_trait]
-    impl Mount for SlowMount {
-        async fn attach(
-            &self,
-            _: Request<AttachRequest>,
-        ) -> Result<Response<AttachResponse>, Status> {
-            unreachable!("the test only lists mounts")
-        }
-
-        async fn detach(
-            &self,
-            _: Request<DetachRequest>,
-        ) -> Result<Response<DetachResponse>, Status> {
-            unreachable!("the test only lists mounts")
-        }
-
-        async fn list(&self, _: Request<ListRequest>) -> Result<Response<ListResponse>, Status> {
-            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-            Ok(Response::new(ListResponse { cells: Vec::new() }))
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("control.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let (shutdown, stopped) = tokio::sync::oneshot::channel();
-    let server = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
-            let listener = tokio::net::UnixListener::from_std(listener).unwrap();
-            tonic::transport::Server::builder()
-                .add_service(MountServer::new(SlowMount))
-                .serve_with_incoming_shutdown(
-                    tokio_stream::wrappers::UnixListenerStream::new(listener),
-                    async {
-                        stopped.await.unwrap();
-                    },
-                )
-                .await
-                .unwrap();
-        });
-    });
-    let mut cladefsctl = Cladefsctl::with_env(&[
-        ("CLADEFSD_GRPC", socket.to_str().unwrap()),
-        ("CLADEFSCTL_TIMEOUT", ""),
-    ]);
-    let flag = cladefsctl.run(&["--timeout", "1", "mount", "list"].map(Path::new));
-    cladefsctl.env.push(("CLADEFSCTL_TIMEOUT", "1".to_owned()));
-    let env = cladefsctl.run(&["mount", "list"].map(Path::new));
-    shutdown.send(()).unwrap();
-    server.join().unwrap();
-    for result in [flag, env] {
-        let refused = result.unwrap_err();
-        assert!(refused.contains("listing the cells"), "{refused}");
-        assert!(refused.contains("ETIMEDOUT"), "{refused}");
-    }
 }
 
 /// board 8585: the control API's calls cladefsctl makes are the daemon's: without one, refused,

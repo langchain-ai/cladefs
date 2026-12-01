@@ -75,10 +75,6 @@ impl TestFxfsGuestPgbench {
 /// What the database is stored on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Storage {
-    /// The guest's Fxfs, on a fork of a base cell a daemon of the case's own serves.
-    Fxfs,
-    /// The same, through a DAX window.
-    FxfsDax,
     /// cladefs: ext4 with DAX on writable virtio-pmem, on a copy of a base image (TASK-131.5).
     Ext4DaxPmem,
     /// cladefs: ext4 with DAX on a block-device cell's virtio-extent disk (board 14870).
@@ -564,9 +560,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             match self.storage {
-                Storage::Fxfs | Storage::FxfsDax | Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
-                    self.run_cells(test_setup, &root)
-                }
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => self.run_cells(test_setup, &root),
                 Storage::Ext4DaxPmem => Self::run_images(test_setup, &root, Image::Pmem),
                 Storage::Ext4BlkUnsafe => {
                     Self::run_images(test_setup, &root, Image::Blk(DiskCache::Unsafe))
@@ -634,9 +628,24 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let daemon_memory = daemon_memory()?;
             let mut daemon =
                 crate::common::spawn_daemon(test_setup, &socket, "cladefsd", &env, daemon_memory)?;
+            let disk_window = match self.storage {
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
+                    if std::env::var_os("CLADEFS_PGBENCH_WINDOW_MIB").is_some() {
+                        let w = window()?;
+                        anyhow::ensure!(
+                            w >= 512 << 20 && w.is_multiple_of(2 << 20),
+                            "CLADEFS_PGBENCH_WINDOW_MIB ({w} bytes) must be a 2 MiB multiple >= 512 MiB"
+                        );
+                        w
+                    } else {
+                        PMEM_SIZE
+                    }
+                }
+                _ => 0,
+            };
             let base = match self.storage {
                 Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
-                    crate::common::create_disk_cell(&socket, CAPACITY)?
+                    crate::common::create_disk_cell(&socket, disk_window)?
                 }
                 _ => crate::common::create_cell(&socket, CAPACITY)?,
             };
@@ -647,13 +656,13 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 Storage::Ext4DaxDisk => Device::DiskCell {
                     cell: base,
                     cladefsd: &socket,
-                    window: PMEM_SIZE,
+                    window: disk_window,
                     fstype: "ext4",
                 },
                 Storage::XfsDaxDisk => Device::DiskCell {
                     cell: base,
                     cladefsd: &socket,
-                    window: PMEM_SIZE,
+                    window: disk_window,
                     fstype: "xfs",
                 },
                 _ => Device::Cell { cell: base, cladefsd: &socket, window: 0 },
@@ -696,12 +705,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                     daemon_memory,
                 )?;
             }
-            let window = match self.storage {
-                Storage::FxfsDax => window()?,
-                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => PMEM_SIZE,
-                _ => 0,
-            };
-            let served = Served { test_setup, root, socket, stats, base, window };
+            let served = Served { test_setup, root, socket, stats, base, window: disk_window };
             if self.database == Database::Density {
                 let host = crate::measure::HostMemory::new(daemon.id(), metrics);
                 return self.run_held(&served, &host);
@@ -844,11 +848,50 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             if std::env::var_os("CLADEFS_HOST_GUEST_PROFILE").is_some() {
                 let report = test_setup.tmp_dir.join("perf-kvm.txt");
                 let text = std::fs::read_to_string(&report).unwrap_or_default();
-                if !text.contains("fxfs_") {
-                    return TestOutcome::Fail(format!(
-                        "{}: no Fxfs symbol: {text}",
-                        report.display()
-                    ));
+                if text.trim().is_empty() {
+                    return TestOutcome::Fail(format!("{}: empty guest profile", report.display()));
+                }
+            }
+            // Record pgbench TPS into `bench-<case>.json` when `CLADEFS_BENCH_RESULTS` is set so
+            // `scripts/bench.sh`, `scripts/bench-report.py`, and `scripts/qualify.sh` can report
+            // and compare XFS/ext4 pgbench runs (hotbed review 292 finding 1694).
+            if std::env::var_os("CLADEFS_BENCH_RESULTS").is_some() {
+                let mut tps_values = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&test_setup.tmp_dir) {
+                    let mut paths: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| {
+                            p.file_name().and_then(OsStr::to_str).is_some_and(|name| {
+                                name.ends_with(".txt")
+                                    && (name.starts_with("run") || name.starts_with("load"))
+                            })
+                        })
+                        .collect();
+                    paths.sort();
+                    for path in paths {
+                        if let Ok(text) = std::fs::read_to_string(&path) {
+                            for line in text.lines() {
+                                if let Some(rest) = line.strip_prefix("tps = ")
+                                    && let Some(num) = rest.split_whitespace().next()
+                                    && let Ok(val) = num.parse::<f64>()
+                                {
+                                    tps_values.push(val);
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut measured = crate::common::Measured::new(&test_setup.test_case);
+                if tps_values.is_empty() {
+                    measured.failed("pgbench", "no pgbench tps lines found in VM console logs");
+                } else {
+                    tps_values.sort_by(f64::total_cmp);
+                    let median = tps_values[tps_values.len() / 2];
+                    measured.higher("pgbench.tps", "tps", median);
+                }
+                if let Err(err) = measured.save() {
+                    return TestOutcome::Fail(format!("saving bench results: {err:#}"));
                 }
             }
             TestOutcome::Pass
@@ -937,7 +980,7 @@ mod guest {
             match (std::env::var("CLADEFS_PGBENCH_PMEM"), std::env::var("CLADEFS_PGBENCH_BLK")) {
                 (Ok(device), _) => block_fs(device, "dax=always"),
                 (_, Ok(device)) => block_fs(device, ""),
-                _ => ("extents".to_owned(), "cladefs".to_owned(), ""),
+                _ => panic!("CLADEFS_PGBENCH_PMEM or CLADEFS_PGBENCH_BLK must be set"),
             };
         let (source, target, fstype, options) = (
             CString::new(source).unwrap(),

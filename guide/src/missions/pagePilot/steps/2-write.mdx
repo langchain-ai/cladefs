@@ -30,11 +30,10 @@ Step through it. The order is the point: private first, dirty second, write last
 <Inv id="three-kinds" />
 <Inv id="private-max" />
 
-The guest side: `cladefs_dax_dirty` asks for `PRIVATE` before anything is dirty, holding the file's
-semaphore shared until the write or copy is done.
+The guest side: `vext_disk_mark_dirty` records written pages in the disk driver's dirty bitmap.
 
-<Ref id="guest_dirty" />
-<Ref id="guest_device_private" />
+<Ref id="vext_disk_mark_dirty" />
+<Ref id="vext_disk_submit_bio" />
 
 The host side: the VM process serves `PRIVATE` itself (doc-26), copying each page from its
 tenant's arena into its own memory, laid out as the window is, so a private page costs it no

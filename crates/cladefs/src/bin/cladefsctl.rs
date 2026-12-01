@@ -253,18 +253,6 @@
 //! KMS): never a key or a credential. Its provider and URL are recorded too. `buckets` prints the
 //! record in the root of the bucket at URL: its version, then each bucket, a line each, its number
 //! and its details, `name=value`.
-//!
-//! `mount`, through the daemon alone, calls the Mount service of its FUSE mount of tenants' cells
-//! (`CLADEFSD_MOUNT`, TASK-475.2; `proto/cladefs/mount/v1/mount.proto`), TENANT and CELL in base 32
-//! (`base32_id`).
-//! `attach` takes CELL from the daemon's bucket, at the placement whose fencing token is TOKEN if
-//! given, the daemon's otherwise, and shows it, if an Fxfs cell, at `MOUNT/TENANT/CELL`; it
-//! prints the cell. `create` makes a new Fxfs cell of TENANT's, its filesystem empty, of CAPACITY
-//! bytes, attached so, and prints the same.
-//! `detach` takes the cell away, and returns once its cell is unmounted and written
-//! back: once nothing has a file of it open, or a directory of it as its current one; with
-//! `--force`, at once, what is open of it failing from then on. `list` prints the cells attached,
-//! a line each, `TENANT CELL`, and `detaching` after one being detached.
 
 // Every unsafe block says why it is sound, other threads included (TASK-444.4).
 #![deny(clippy::undocumented_unsafe_blocks)]
@@ -491,11 +479,11 @@ mod cli {
     fn usage() -> anyhow::Error {
         anyhow::anyhow!(
             "usage (daemon via --config PATH / CLADEFSD_GRPC): \
-         cladefsctl create [--tenant TENANT] [--kind fxfs|sqlite|memory|disk] CAPACITY | \
-         cladefsctl take [--kind fxfs|sqlite|memory|disk] CAPACITY TENANT/CELL [TOKEN] | \
+         cladefsctl create [--tenant TENANT] [--kind disk|sqlite|memory] CAPACITY | \
+         cladefsctl take [--kind disk|sqlite|memory] CAPACITY TENANT/CELL [TOKEN] | \
          cladefsctl place TENANT/CELL TOKEN | \
          cladefsctl sync TENANT/CELL | \
-         cladefsctl import [--fs fxfs|ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
+         cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
          cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
          cladefsctl fork [--tenant TENANT] TENANT/CELL | \
          cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
@@ -531,9 +519,6 @@ mod cli {
          cladefsctl forget-tenant-keys TENANT | cladefsctl shred-tenant [--bucket URL] TENANT | \
          cladefsctl kms reload | \
          cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
-         cladefsctl mount attach TENANT CELL [TOKEN] | \
-         cladefsctl mount create TENANT CAPACITY [TOKEN] | \
-         cladefsctl mount detach [--force] TENANT CELL | cladefsctl mount list | \
          cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
          cladefsctl buckets URL | cladefsctl formats URL | \
          cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
@@ -796,8 +781,6 @@ mod cli {
         },
         /// cladefs: the incarnations of hosts with ephemeral cells' references (board 8521).
         EphemeralHosts,
-        /// cladefs: the daemon's FUSE mount of cells (TASK-475.2).
-        Mount(Mount),
         /// cladefs: a bucket formatted, a root of its own unless formatted or added (TASK-633.9).
         FormatBucket {
             url: String,
@@ -823,115 +806,6 @@ mod cli {
             storage: Option<u32>,
             fxfs: Option<u32>,
         },
-    }
-
-    /// What cladefsctl was asked to do with the daemon's FUSE mount of cells (`cladefsctl mount`,
-    /// TASK-475.2): its Mount service's calls.
-    #[cfg_attr(not(all(feature = "mount", target_os = "linux")), allow(dead_code))]
-    enum Mount {
-        /// A cell attached, at `token`'s placement if given; or, `capacity` given, a new one of its
-        /// tenant's, a new Fxfs cell of `capacity` bytes.
-        Attach { cell: cladefs::CellId, capacity: u64, token: Option<u64> },
-        /// A cell detached, at once if `force`.
-        Detach { cell: cladefs::CellId, force: bool },
-        /// The cells attached.
-        List,
-    }
-
-    impl Mount {
-        /// The `mount` command `args` say, the words after `mount`.
-        fn parse(args: &[&str]) -> anyhow::Result<Self> {
-            let cell = |tenant: &str, cell: &str| -> anyhow::Result<cladefs::CellId> {
-                Ok(cladefs::CellId { tenant: id("TENANT", tenant)?, id: id("CELL", cell)? })
-            };
-            let token = |rest: &[&str]| -> anyhow::Result<Option<u64>> {
-                let parsed = rest.first().map(|token| token.parse()).transpose();
-                parsed.context("TOKEN must be a number")
-            };
-            Ok(match args {
-                ["attach", tenant, id, rest @ ..] if rest.len() <= 1 => {
-                    Self::Attach { cell: cell(tenant, id)?, capacity: 0, token: token(rest)? }
-                }
-                ["create", tenant, capacity, rest @ ..] if rest.len() <= 1 => Self::Attach {
-                    cell: cell(tenant, "0")?,
-                    capacity: capacity.parse().context("CAPACITY must be a number")?,
-                    token: token(rest)?,
-                },
-                ["detach", "--force", tenant, id] => {
-                    Self::Detach { cell: cell(tenant, id)?, force: true }
-                }
-                ["detach", tenant, id] => Self::Detach { cell: cell(tenant, id)?, force: false },
-                ["list"] => Self::List,
-                _ => bail!(usage()),
-            })
-        }
-    }
-
-    /// cladefs: the daemon's FUSE mount of cells is Linux's (`cladefsd::fuse_control`), and of a
-    /// build with its `mount` feature (board 14536).
-    #[cfg(not(all(feature = "mount", target_os = "linux")))]
-    impl Mount {
-        async fn through(
-            self,
-            _socket: &Path,
-            _timeout: Option<std::time::Duration>,
-        ) -> anyhow::Result<()> {
-            if cfg!(target_os = "linux") {
-                bail!(
-                    "this cladefsctl is built without the daemon's FUSE mount (the `mount` feature)"
-                )
-            }
-            bail!("the daemon's FUSE mount of cells is Linux's")
-        }
-    }
-
-    #[cfg(all(feature = "mount", target_os = "linux"))]
-    impl Mount {
-        /// Calls the Mount service of the daemon whose control socket is at `socket`, and prints what
-        /// it answers: `attach` and `create`, the cell; `list`, each cell, `TENANT CELL`, `detaching`
-        /// after one being detached. IDs padded, as the mount's paths have them.
-        async fn through(
-            self,
-            socket: &Path,
-            timeout: Option<std::time::Duration>,
-        ) -> anyhow::Result<()> {
-            use cladefs::fuse::control::proto::{AttachRequest, DetachRequest, ListRequest};
-            let channel =
-                connect_within(timeout, socket, cladefs::cladefsd::control::channel(socket))
-                    .await?;
-            // Taking answers as large as the daemon sends (board 10297).
-            let mut mount = cladefs::fuse::control::client(channel);
-            match self {
-                Self::Attach { cell, capacity, token } => {
-                    let request = AttachRequest {
-                        tenant: cell.tenant,
-                        cell: cell.id,
-                        token,
-                        capacity,
-                        upload_interval_ms: None,
-                    };
-                    let attached =
-                        rpc(timeout, format!("attaching cell {cell}"), mount.attach(request))
-                            .await?;
-                    println!("{}", base32_id::Padded(attached.cell));
-                }
-                Self::Detach { cell, force } => {
-                    let request = DetachRequest { tenant: cell.tenant, cell: cell.id, force };
-                    rpc(timeout, format!("detaching cell {cell}"), mount.detach(request)).await?;
-                }
-                Self::List => {
-                    let listed =
-                        rpc(timeout, "listing the cells", mount.list(ListRequest {})).await?;
-                    for cell in listed.cells {
-                        let detaching = if cell.detaching { " detaching" } else { "" };
-                        let (tenant, id) =
-                            (base32_id::Padded(cell.tenant), base32_id::Padded(cell.cell));
-                        println!("{tenant} {id}{detaching}");
-                    }
-                }
-            }
-            Ok(())
-        }
     }
 
     async fn connect_within<T>(
@@ -996,19 +870,18 @@ mod cli {
             let cell_kind = |name: &str| {
                 use cladefs::cladefsd::control::proto::CellKind;
                 match name {
-                    "fxfs" => Ok(CellKind::Fxfs),
                     "sqlite" => Ok(CellKind::Sqlite),
                     "memory" => Ok(CellKind::Memory),
                     "disk" => Ok(CellKind::Disk),
-                    other => anyhow::bail!(
-                        "unknown --kind {other:?} (expected fxfs, sqlite, memory, or disk)"
-                    ),
+                    other => {
+                        anyhow::bail!("unknown --kind {other:?} (expected disk, sqlite, or memory)")
+                    }
                 }
             };
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
             Ok(match words[..] {
                 ["take", ref rest @ ..] => {
-                    let mut kind = cladefs::cladefsd::control::proto::CellKind::Fxfs;
+                    let mut kind = cladefs::cladefsd::control::proto::CellKind::Disk;
                     let mut r = rest;
                     while let ["--kind", k, tail @ ..] = r {
                         kind = cell_kind(k)?;
@@ -1026,7 +899,7 @@ mod cli {
                 }
                 ["create", ref rest @ ..] => {
                     let mut t = bucket_cell::layout::DEFAULT_TENANT;
-                    let mut kind = cladefs::cladefsd::control::proto::CellKind::Fxfs;
+                    let mut kind = cladefs::cladefsd::control::proto::CellKind::Disk;
                     let mut r = rest;
                     loop {
                         match r {
@@ -1053,7 +926,7 @@ mod cli {
                 ["import", ref rest @ ..] => {
                     use cladefs::cladefsd::control::proto::ImportFilesystem;
                     let mut t = bucket_cell::layout::DEFAULT_TENANT;
-                    let mut filesystem = ImportFilesystem::Fxfs;
+                    let mut filesystem = ImportFilesystem::Xfs;
                     let mut make_version = false;
                     let mut ephemeral = false;
                     let mut r = rest;
@@ -1065,13 +938,12 @@ mod cli {
                             }
                             ["--fs", given, ref tail @ ..] => {
                                 filesystem = match given {
-                                    "fxfs" => ImportFilesystem::Fxfs,
                                     "ext4" => ImportFilesystem::Ext4,
                                     "xfs" => ImportFilesystem::Xfs,
                                     "raw" => ImportFilesystem::Raw,
-                                    _ => bail!(
-                                        "unknown --fs {given:?} (expected fxfs, ext4, xfs, or raw)"
-                                    ),
+                                    _ => {
+                                        bail!("unknown --fs {given:?} (expected xfs, ext4, or raw)")
+                                    }
                                 };
                                 tail
                             }
@@ -1286,7 +1158,6 @@ mod cli {
                     Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: true }
                 }
                 ["ephemeral-hosts"] => Self::EphemeralHosts,
-                ["mount", ref rest @ ..] => Self::Mount(Mount::parse(rest)?),
                 ["format-bucket", url, ref rest @ ..] => {
                     Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
                 }
@@ -1313,9 +1184,6 @@ mod cli {
         ) -> anyhow::Result<()> {
             use cladefs::cladefsd::control::{self, proto::*};
 
-            if let Self::Mount(mount) = self {
-                return mount.through(socket, timeout).await;
-            }
             let mut daemon = connect_within(timeout, socket, control::connect(socket)).await?;
             macro_rules! call {
                 ($what:expr, $method:ident, $request:expr) => {
@@ -1823,8 +1691,7 @@ mod cli {
                     );
                     print!("{}", ephemeral_hosts_lines(&listed.hosts));
                 }
-                Self::Mount(_)
-                | Self::FormatBucket { .. }
+                Self::FormatBucket { .. }
                 | Self::AddBucket { .. }
                 | Self::Buckets { .. }
                 | Self::Formats { .. }
@@ -1940,7 +1807,6 @@ mod cli {
                 Self::DecommissionHost { .. } | Self::EphemeralHosts => {
                     "decommissioning hosts, and listing them, are"
                 }
-                Self::Mount(_) => "its FUSE mount of cells is",
                 Self::Cells { .. } => "the cells VM processes have open are",
                 Self::Counters { .. } => "its counters are",
                 Self::SetPeers { .. } => "its peers are",

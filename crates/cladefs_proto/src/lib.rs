@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Generated gRPC and protobuf stubs for cladefs's control, peer, and mount services.
+//! Generated gRPC and protobuf stubs for cladefs's control and peer services.
 
 #![allow(clippy::all)]
 
@@ -14,11 +14,6 @@ pub mod cladefsd_v1 {
 /// Daemon-to-daemon peer API (`cladefs.peer.v1`).
 pub mod peer_v1 {
     tonic::include_proto!("cladefs.peer.v1");
-}
-
-/// Multi-cell FUSE mount control API (`cladefs.mount.v1`).
-pub mod mount_v1 {
-    tonic::include_proto!("cladefs.mount.v1");
 }
 
 /// Static descriptors of every gRPC service and method defined in cladefs's `.proto` files.

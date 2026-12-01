@@ -141,8 +141,6 @@ export function Scenes({ scenes }: { scenes: Scene[] }) {
 }
 
 /** DaxCow's rules dax.c keeps another way, so that guest/sim has no mutant of them (the spec's header). */
-const KEPT_OTHERWISE = new Set(["keepUntilSealed", "rebindAfterSeal"]);
-
 /** Remove one of a spec's rules; guess what breaks; replay TLC's counterexample. */
 export function CatchLab({ spec: specName }: { spec: string }) {
   const keyRule = useKey(`catch-rule-${specName}`);
@@ -150,15 +148,23 @@ export function CatchLab({ spec: specName }: { spec: string }) {
   const spec = evidence.specs.find((s) => s.spec === specName);
   const mutations = useMemo(() => evidence.mutations.filter((m) => m.spec === specName && m.removed.length === 1), [specName]);
   const [rule, setRule] = useState<string | null>(progress.catches[keyRule] ?? null);
-  const [trace, setTrace] = useState<Trace | null>(null);
+  const [traceState, setTraceState] = useState<"loading" | "none" | Trace>("loading");
   const mutation = mutations.find((m) => m.removed[0] === rule);
   const guessKey = `${keyRule}/${rule}`;
   const guess = rule ? progress.catches[guessKey] : undefined;
   useEffect(() => {
-    setTrace(null);
-    if (!mutation || guess === undefined) return;
+    if (!mutation || guess === undefined) {
+      setTraceState("loading");
+      return;
+    }
+    const pending = loadTrace(mutation.spec, mutation.name);
+    if (!pending) {
+      setTraceState("none");
+      return;
+    }
+    setTraceState("loading");
     let live = true;
-    void loadTrace(mutation.spec, mutation.name)?.then((t) => live && setTrace(t));
+    void pending.then((t) => live && setTraceState(t));
     return () => {
       live = false;
     };
@@ -214,20 +220,27 @@ export function CatchLab({ spec: specName }: { spec: string }) {
           <p>
             <b>What TLC found.</b> {mutation.story}
           </p>
-          <TraceLegend spec={specName} />
-          {trace ? <TracePlayer trace={trace} spec={spec} /> : <p className="muted">Loading the trace…</p>}
-          <div className="evidence">
-            <span className="eyebrow">The same mistake in dax.c</span>
-            {(ruleMutants[mutation.removed[0]] ?? []).length === 0 ? (
-              <p className="muted">
-                {KEPT_OTHERWISE.has(mutation.removed[0])
-                  ? "No mutant of dax.c stands for this rule. The spec says why: dax.c keeps it another way. A rebind maps only what Fxfs says is sealed, and leaves a page private on the host’s EPERM."
-                  : "No mutant in guest/mutants stands for this rule yet."}
-              </p>
-            ) : (
-              ruleMutants[mutation.removed[0]].map((file) => <EvidenceItem key={file} item={{ kind: "mutant", file }} />)
-            )}
-          </div>
+          {traceState === "none" ? (
+            <p className="muted">
+              No recorded counterexample trace fixture is bundled for <code>{mutation.name}</code>. Run{" "}
+              <code>scripts/check-tla.sh specs/{specName}</code> to reproduce this violation with TLC.
+            </p>
+          ) : traceState === "loading" ? (
+            <p className="muted">Loading the trace…</p>
+          ) : (
+            <>
+              <TraceLegend spec={specName} />
+              <TracePlayer trace={traceState} spec={spec} />
+            </>
+          )}
+          {(ruleMutants[mutation.removed[0]] ?? []).length > 0 && (
+            <div className="evidence">
+              <span className="eyebrow">Matching mutants</span>
+              {ruleMutants[mutation.removed[0]].map((file) => (
+                <EvidenceItem key={file} item={{ kind: "mutant", file }} />
+              ))}
+            </div>
+          )}
         </>
       )}
     </div>

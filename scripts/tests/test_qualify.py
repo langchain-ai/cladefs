@@ -203,9 +203,9 @@ class NotRun(unittest.TestCase):
         status, _, err = bash(f"{SCRIPTS / 'qualify.sh'} {results}",
                               {"CLADEFS_QUALIFY_SOAK_SECS": "0", "CLADEFS_SANDBOX_DISK": disk})
         self.assertEqual(status, 3, err)
-        self.assertIn(f"qualify: NOT RUN: sandboxes left no result (bench-fxfs-guest-sandboxes.json): "
+        self.assertIn(f"qualify: NOT RUN: sandboxes left no result (bench-pgbench-xfs-dax-disk.json): "
                       f"see its log, {results}/sandboxes\n", err)
-        report = json.loads((results / "bench-fxfs-guest-sandboxes.json").read_text())
+        report = json.loads((results / "bench-pgbench-xfs-dax-disk.json").read_text())
         self.assertEqual(report["failures"], {"sandboxes.not-run": 1})
         self.assertEqual(json.loads((results / "bench-budgets.json").read_text())["failures"],
                          {"budgets.not-run": 1})

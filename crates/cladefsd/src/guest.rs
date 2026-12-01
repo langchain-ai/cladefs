@@ -74,7 +74,7 @@ impl Guest {
     /// Opens the cell at `path` to write, made of `capacity` bytes if it isn't there: its cell's
     /// ID.
     pub async fn open(&self, path: &Path, capacity: u64) -> Result<u64, Errno> {
-        self.opening(path, Opening::Create(capacity, Kind::Fxfs)).await
+        self.opening(path, Opening::Create(capacity, Kind::Disk)).await
     }
 
     /// cladefs: opens a new managed cell of `tenant`'s, of `capacity` bytes, forked from version

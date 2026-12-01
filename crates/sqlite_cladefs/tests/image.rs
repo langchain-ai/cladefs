@@ -54,7 +54,7 @@ async fn survives_closing(name: &str) -> Vec<String> {
         (format!("cladefs-image-write-{name}"), format!("cladefs-image-read-{name}"));
     {
         let database = Database::open(
-            Storage::create(&path, 256 << 20).await.unwrap().into_device(),
+            Storage::create_sqlite(&path, 256 << 20).await.unwrap().into_device(),
             Options::default(),
         )
         .unwrap();

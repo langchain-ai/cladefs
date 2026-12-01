@@ -101,7 +101,10 @@ func TestDaemon(t *testing.T) {
 	client := daemon(t, dir)
 	ctx := t.Context()
 
-	created, err := client.CreateCell(ctx, &cladefsdv1.CreateCellRequest{Capacity: 1 << 24})
+	created, err := client.CreateCell(ctx, &cladefsdv1.CreateCellRequest{
+		Capacity: 1 << 24,
+		Kind:     cladefsdv1.CellKind_CELL_KIND_DISK,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

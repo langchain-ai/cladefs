@@ -288,9 +288,10 @@ fn main() {
         summary("wal-full", &mut times);
     }
     {
-        let device = local_cell::upload::wait_on(Storage::create(root.join("image"), 64 << 30))
-            .unwrap()
-            .into_device();
+        let device =
+            local_cell::upload::wait_on(Storage::create_sqlite(root.join("image"), 64 << 30))
+                .unwrap()
+                .into_device();
         let database =
             Database::open(DeviceHolder::new(Timing(device)), Options::default()).unwrap();
         on_database("image", database, count);

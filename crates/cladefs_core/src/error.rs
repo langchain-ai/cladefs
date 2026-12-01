@@ -6,9 +6,8 @@
 
 use std::fmt;
 
-/// A Linux errno value, as a guest's Linux kernel understands it: Fxfs's VFSs' own, which gives
-/// the errnos of Fxfs's errors (`fxfs_posix::errno`).
-pub use fxfs_posix::Errno;
+/// A Linux errno value, as a guest's Linux kernel understands it.
+pub use crate::errno::Errno;
 
 /// The result of a filesystem operation, or with `E`, of setting one up.
 pub type Result<T, E = Errno> = std::result::Result<T, E>;

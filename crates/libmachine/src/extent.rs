@@ -85,23 +85,23 @@ impl ExtentDaemon {
         }
     }
 
-    /// Imports the container image at `image` into a new cell of `tenant`'s, of `capacity` bytes, on
-    /// the daemon this process runs ([`ExtentDaemon::start`]): a `docker export` tarball, or an OCI
-    /// image layout and the `reference` of the image in it. A machine boots from it with an extent
-    /// store device on it ([`ExtentCell::Existing`]) and `root=TAG rootfstype=cladefs rw` on its
-    /// kernel's command line.
-    pub fn import_image(
+    /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
+    /// `F_DISK` `block_device::BlockDevice` cell of `tenant`'s, of `capacity` bytes, on the daemon
+    /// this process runs ([`ExtentDaemon::start`]). A machine boots from it with a disk extent
+    /// device (`disk: true`) and `root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw`.
+    pub fn import_disk(
         &self,
         tenant: u64,
         capacity: u64,
         image: impl AsRef<std::path::Path>,
         reference: Option<&str>,
-    ) -> crate::Result<CellId> {
+        options: cladefs::cladefsd::DiskImportOptions,
+    ) -> crate::Result<(CellId, Option<u64>)> {
         let daemon = self.daemon().ok_or_else(|| {
             crate::Error::InvalidConfig("only a daemon this process runs imports images".into())
         })?;
-        futures::executor::block_on(daemon.import_image(tenant, capacity, image, reference))
-            .map_err(|err| crate::Error::ExtentStore(format!("importing an image: {err:#}")))
+        futures::executor::block_on(daemon.import_disk(tenant, capacity, image, reference, options))
+            .map_err(|err| crate::Error::ExtentStore(format!("importing a disk image: {err:#}")))
     }
 
     /// A new connection to the daemon, for a device to open its cell over: the device's one seam

@@ -13,12 +13,6 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
-    inputs:
-      guest-sim:
-        description: guest/sim's jobs whole, a smoke run, or as what they test changed
-        type: choice
-        options: [auto, full, smoke]
-        default: auto
 
 # cladefs: one run of a ref at a time, each going on to its end, and every push made meanwhile
 # waiting its turn (`queue: max`, up to 100 waiting): each push to main is tested, none replaced by
@@ -194,11 +188,6 @@ jobs:
             scripts/test.sh --no-fail-fast
           fi
 
-  # pjdfstest (BSD-2-Clause) on FUSE mounts of new stores, as root, in a directory of the mount
-  # and from its root: the host's Node layer, fxfs-posix under it and cladefs_fuse's server held to
-  # POSIX's permissions, owners, times and errnos, which the guest's pjdfstest case checks only in
-  # the nightly (TASK-149.38). Failures but scripts/pjdfstest-fuse-known's fail it. A debug build, its
-  # assertions and overflow checks on.
   # The workspace's suite, the Shuttle suites and the full-stack simulation on macOS,
   # scripts/test.sh's parts as a Mac runs them: what cladefs compiles for macOS alone, and its tests,
   # ran on laptops alone, so a regression there landed green (TASK-149.20.2): the slabs' arenas'
@@ -246,44 +235,6 @@ jobs:
       # stores', the bucket's and physical memory's tests were run within, all passing (TASK-149.20.2).
       - name: scripts/test.sh
         run: scripts/test.sh --no-fail-fast
-
-  pjdfstest-fuse:
-    needs: firecracker-lock
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      # With vendor/firecracker, a path dependency of the workspace's, which Cargo reads.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          submodules: true
-      # pjdfstest's build (autotools, a C compiler) and prove (perl's), fuse3 for /dev/fuse's
-      # helpers, clang as every part builds with.
-      - name: Install the build's tools
-        uses: ./.github/actions/apt-install
-        with:
-          packages: clang musl-tools fuse3 autoconf automake gcc make perl
-      - name: Rust, as rust-toolchain.toml pins it
-        run: rustup toolchain install
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: cargo-${{ runner.os }}-pjdfstest-fuse-${{ hashFiles('Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-pjdfstest-fuse-
-      - name: Build cladefsd and cladefsctl
-        run: |
-          source scripts/lib/musl.sh
-          musl_setup x86_64-unknown-linux-musl
-          env "${MUSL_ENV[@]}" cargo build --locked --target "$MUSL_TARGET" -p cladefs --bin cladefsd --bin cladefsctl
-      - name: pjdfstest on the daemon's FUSE mounts of new cells, as root
-        run: sudo --preserve-env env "PATH=$PATH" scripts/pjdfstest-fuse.py target/x86_64-unknown-linux-musl/debug
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: pjdfstest-fuse-logs
-          path: target/pjdfstest/*.log
 
   # vendor/firecracker only goes forward: b781ff302 took main's back to before F_SEAL, and nothing
   # here builds Firecracker to notice (TASK-166).
@@ -402,7 +353,6 @@ jobs:
       - name: Rust, as each workspace's rust-toolchain.toml pins it
         run: |
           rustup toolchain install
-          (cd guest/rust && rustup toolchain install)
           (cd vendor/firecracker && rustup toolchain install)
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -474,15 +424,6 @@ jobs:
       # (go/compat.sh, board 10056).
       - name: The daemon's APIs break no caller of the last build's
         run: go/compat.sh "$BEFORE"
-
-  # TASK-330.1: the sandboxes' short mode, LangSmith's CI's topology on the runner's KVM (two extent
-  # daemons, an S3 bucket on one ext4 disk, more vCPUs than CPUs), which found TASK-310 and TASK-311
-  # where the suites didn't. On every push to main; by hand on a branch (sandboxes.yml's
-  # workflow_dispatch). Its long mode is ubu1's, by hand (scripts/qualify.sh, TASK-330.5).
-  sandboxes:
-    if: github.event_name == 'push'
-    needs: firecracker-lock
-    uses: ./.github/workflows/sandboxes.yml
 
   # guide/: the codebase guide, which cites code by exact snippets. Its build fails when a snippet
   # no longer occurs exactly once in its file, or evidence it cites is gone, so code changes that
@@ -570,94 +511,7 @@ jobs:
         if: steps.moved.outputs.moved == 'true'
         run: scripts/firecracker-series-check.sh
 
-  # guest/sim: dax.c in a process, over a fake kernel, as zloop.sh runs ztest (TASK-149.14). Its
-  # 3,000 seeds when what it tests changed since the base (scripts/guest-sim-scope.py), else 200: the
-  # whole took half an hour, CI's wall time, and the nightly workflow runs it whole every day.
-  guest-sim:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      KERNEL: ${{ github.workspace }}/target/sim-kernel
-      BUILD: ${{ github.workspace }}/target/sim
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Whole, or a smoke run
-        id: scope
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          CLADEFS_GUEST_SIM: ${{ inputs.guest-sim }}
-        run: echo "scope=$(scripts/guest-sim-scope.py "$BASE")" | tee -a "$GITHUB_OUTPUT"
-      - name: Install the build's tools
-        uses: ./.github/actions/apt-install
-        with:
-          packages: clang lld llvm
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/sim-kernel
-          key: sim-kernel-${{ hashFiles('scripts/build-guest-kernel.sh', 'scripts/lib/guest-kernel-release.sh', 'guest/sim/kernel-tree.sh', 'guest/linux/patches/*') }}
-      - name: Fetch the kernel's sources
-        run: guest/sim/kernel-tree.sh "$KERNEL"
-      # First, as it takes seconds: a past bug whose patch no longer applies would test nothing.
-      - name: The mutants apply
-        run: guest/sim/mutants.sh --check
-      - name: Run the seeds of each, 3,000 or 200
-        env:
-          SEEDS: ${{ steps.scope.outputs.scope == 'full' && 3000 || 200 }}
-        run: guest/sim/zloop.sh -s "$SEEDS" -d "$BUILD/logs"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: guest-sim-logs
-          path: target/sim/logs
-
-  # guest/sim's sweep (TASK-149.15): each run of one, each of its calls that may fail failing in
-  # turn, 17,000 runs, a job of its own beside guest-sim's seeds: all of them when what it tests
-  # changed since the base, else a twelfth, every 12th call of each run from one the run's number
-  # says, so that twelve runs of CI go through them all; the nightly workflow sweeps them all daily.
-  guest-sim-sweep:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    env:
-      KERNEL: ${{ github.workspace }}/target/sim-kernel
-      BUILD: ${{ github.workspace }}/target/sim
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-      - name: Whole, or a smoke run
-        id: scope
-        env:
-          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
-          CLADEFS_GUEST_SIM: ${{ inputs.guest-sim }}
-        run: echo "scope=$(scripts/guest-sim-scope.py "$BASE")" | tee -a "$GITHUB_OUTPUT"
-      - name: Install the build's tools
-        uses: ./.github/actions/apt-install
-        with:
-          packages: clang lld llvm
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/sim-kernel
-          key: sim-kernel-${{ hashFiles('scripts/build-guest-kernel.sh', 'scripts/lib/guest-kernel-release.sh', 'guest/sim/kernel-tree.sh', 'guest/linux/patches/*') }}
-      - name: Fetch the kernel's sources
-        run: guest/sim/kernel-tree.sh "$KERNEL"
-      - name: Fail each call of every run of one in turn, or a twelfth of them
-        env:
-          SCOPE: ${{ steps.scope.outputs.scope }}
-        run: |
-          if [[ $SCOPE == full ]]; then
-            guest/sim/sweep.sh -d "$BUILD/sweep"
-          else
-            guest/sim/sweep.sh -s "$GITHUB_RUN_NUMBER/12" -d "$BUILD/sweep"
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: guest-sim-sweep-logs
-          path: target/sim/sweep
-
-  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-mount, cladefs-gc) for both
+  # Static Linux musl release binaries (cladefsd, cladefsctl, cladefs-gc) for both
   # x86-64 and arm64, built with mimalloc so one binary per architecture runs across Ubuntu,
   # Debian, and Fedora Asahi (16 KiB pages) with zero glibc version coupling.
   musl-release:
@@ -694,7 +548,7 @@ jobs:
       - name: Build and verify static musl binaries
         run: |
           scripts/build-musl.sh --target "${{ matrix.target }}"
-          for bin in cladefsd cladefsctl cladefs-mount cladefs-gc; do
+          for bin in cladefsd cladefsctl cladefs-gc; do
             path="target/${{ matrix.target }}/release/$bin"
             out="$(ldd "$path" 2>&1 || true)"
             echo "$bin: $out"

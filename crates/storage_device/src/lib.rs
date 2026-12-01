@@ -34,6 +34,29 @@ use std::sync::{Arc, OnceLock};
 pub mod buffer;
 mod extent;
 
+/// Non-poisoning mutex wrapper around `std::sync::Mutex`.
+#[derive(Debug, Default)]
+pub(crate) struct Mutex<T>(std::sync::Mutex<T>);
+
+impl<T> Mutex<T> {
+    pub(crate) const fn new(value: T) -> Self {
+        Self(std::sync::Mutex::new(value))
+    }
+
+    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn into_inner(self) -> T {
+        self.0.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 pub use extent::{ExtentId, ExtentRange, NoExtent, NoRoom, OpenExtents, OtherCell, SealedExtent};
 #[cfg(any(test, feature = "fake-device"))]
 pub mod fake_device;
@@ -309,11 +332,13 @@ mod tests {
     use super::DeviceHolder;
     use crate::fake_device::FakeDevice;
 
-    #[fuchsia_async::run_singlethreaded(test)]
-    async fn test_take_when_dropped() {
-        let holder = DeviceHolder::new(FakeDevice::new(1, 512));
-        let fut = holder.take_when_dropped();
-        std::mem::drop(holder);
-        fut.await.ensure_unique();
+    #[test]
+    fn test_take_when_dropped() {
+        futures::executor::block_on(async {
+            let holder = DeviceHolder::new(FakeDevice::new(1, 512));
+            let fut = holder.take_when_dropped();
+            std::mem::drop(holder);
+            fut.await.ensure_unique();
+        });
     }
 }
