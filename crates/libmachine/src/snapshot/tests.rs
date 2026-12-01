@@ -37,6 +37,7 @@ fn header(mem_size: u64) -> MachineHeader {
         mem_size,
         layout: memory_layout(mem_size),
         balloon: false,
+        network: false,
         disks: Vec::new(),
         extent_stores: Vec::new(),
         caller_data: Vec::new(),

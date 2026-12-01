@@ -21,8 +21,10 @@
 //! and a guest that posts no receive buffers makes the stack wait.
 //!
 //!
-//! A machine with a network is never snapshotted: its connections are host sockets that no
-//! restored machine could share, so the device saves no state.
+//! A machine with a network may be snapshotted and restored: only the virtio-net transport and
+//! any held receive buffers are saved. On restore, a fresh host userspace TCP/IP stack is attached
+//! with the caller's egress policy, so pre-snapshot host TCP sockets are dropped and new guest
+//! connections work immediately.
 
 use std::sync::Arc;
 
@@ -30,14 +32,16 @@ use crate::sys::EventFd;
 use virtio_queue::DescriptorChain;
 use vm_memory::{Bytes, GuestMemoryMmap};
 
-use super::VirtioDevice;
 use super::queue::{DeviceQueue, WritableBuffer};
+use super::{DeviceState, VirtioDevice, other_version};
 use crate::error::Result;
 use crate::net::host::{LINK_FRAMES, Link, NetThread};
 use crate::net::stack::{GUEST_MAC, MAX_FRAME};
 use crate::net::{MTU, Shared};
+use crate::snapshot::codec::{Decoder, Encoder};
 
 const VIRTIO_ID_NET: u16 = 1;
+const STATE_VERSION: u32 = 1;
 const VIRTIO_NET_F_MTU: u32 = 3;
 const VIRTIO_NET_F_MAC: u32 = 5;
 const VIRTIO_NET_F_MRG_RXBUF: u32 = 15;
@@ -284,6 +288,29 @@ impl VirtioDevice for NetDevice {
 
     fn woken(&mut self, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
         self.serve(queues, mem);
+    }
+
+    fn save(&self) -> Result<DeviceState> {
+        let mut e = Encoder::default();
+        e.count(self.held.len());
+        for buffer in &self.held {
+            buffer.save(&mut e);
+        }
+        Ok(DeviceState { version: STATE_VERSION, data: e.finish() })
+    }
+
+    fn restore(&mut self, state: &DeviceState) -> Result<()> {
+        if state.version != STATE_VERSION {
+            return Err(other_version(VIRTIO_ID_NET, state.version, STATE_VERSION));
+        }
+        let mut d = Decoder::new(&state.data);
+        let n = d.count(2)?;
+        let held = (0..n)
+            .map(|_| WritableBuffer::restore(&mut d))
+            .collect::<Result<std::collections::VecDeque<_>>>()?;
+        d.end()?;
+        self.held = held;
+        Ok(())
     }
 }
 

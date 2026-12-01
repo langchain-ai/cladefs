@@ -65,7 +65,7 @@ use codec::{Decoder, Encoder};
 
 /// The snapshot format this libmachine writes and reads; any other is
 /// refused.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 
 const MAGIC: [u8; 8] = *b"lmsnap\0\0";
 const HEADER_LEN: usize = 64;
@@ -84,6 +84,8 @@ pub(crate) struct MachineHeader {
     pub(crate) layout: MemoryLayout,
     /// Whether it has a balloon.
     pub(crate) balloon: bool,
+    /// Whether it has a virtio-net card.
+    pub(crate) network: bool,
     /// Its disks, in their order.
     pub(crate) disks: Vec<crate::Disk>,
     /// Its extent store devices, in their order, as virtio_extent saves each once its snapshot
@@ -126,6 +128,7 @@ impl MachineHeader {
             e.u8(kind_code(r.kind));
         }
         e.bool(self.balloon);
+        e.bool(self.network);
         e.count(self.disks.len());
         for disk in &self.disks {
             e.bytes(disk.path.as_os_str().as_bytes());
@@ -150,6 +153,7 @@ impl MachineHeader {
             .map(|_| Ok(MemoryRegion::new(d.u64()?, d.u64()?, kind_of(d.u8()?)?)))
             .collect::<Result<_>>()?;
         let balloon = d.bool()?;
+        let network = d.bool()?;
         let n = d.count(10)?;
         let disks = (0..n)
             .map(|_| {
@@ -179,6 +183,7 @@ impl MachineHeader {
             mem_size,
             layout: MemoryLayout { regions },
             balloon,
+            network,
             disks,
             extent_stores,
             caller_data,
@@ -541,6 +546,12 @@ impl Snapshot {
         }
     }
 
+    /// Whether the snapshotted machine had a virtio-net card: if true, a restore must supply a
+    /// `NetworkConfig` in `MachineConfig::network` (with the target host's egress policy).
+    pub fn has_network(&self) -> bool {
+        self.machine.network
+    }
+
     /// What the caller kept with the snapshot as it took it
     /// ([`Machine::snapshot_with`](crate::Machine::snapshot_with)): empty if nothing.
     pub fn caller_data(&self) -> &[u8] {
@@ -591,12 +602,12 @@ impl Snapshot {
     /// are on the host: a disk's file, an extent store device's cell.
     pub(crate) fn check(&self, config: &MachineConfig, layout: &MemoryLayout) -> Result<()> {
         let m = &self.machine;
-        if config.network.is_some() {
-            return Err(Error::Snapshot(
-                "a machine restored from a snapshot has no network (networked machines are \
-                 not snapshotted)"
-                    .into(),
-            ));
+        if config.network.is_some() != m.network {
+            return Err(Error::Snapshot(format!(
+                "the snapshot's machine {} a network; this one would {}",
+                if m.network { "has" } else { "has no" },
+                if config.network.is_some() { "have one" } else { "have none" },
+            )));
         }
         if config.vcpus != m.vcpus {
             return Err(Error::Snapshot(format!(

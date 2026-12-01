@@ -8,30 +8,37 @@
 //! is what its failures, its memory and its limits are scoped to, as Firecracker's is; machined,
 //! the long-lived daemon with the API, keeps no VM of its own, and outlives any helper.
 //!
-//! The helper makes its machine from the spec it is given (checked and planned again, as machined
-//! did), serves the machine's vsock socket itself (`vsock`, Firecracker's protocol), sends its
-//! console's bytes, and runs it on a thread of its own. machined's stop, or its end (the socket's
-//! gone), ends the machine, and so the helper.
+//! The helper makes (or restores) its machine from the `Start` frame, serves the machine's vsock
+//! socket itself (`vsock`, Firecracker's protocol), sends its console's bytes, runs it on a thread
+//! of its own, and serves live-migration commands (`Pause`, `Resume`, `Snapshot`, `ReleaseCells`,
+//! `ReopenCells`, `Stop`) between runs. machined's stop, or its end (the socket's gone), ends the
+//! machine, and so the helper.
 
 use std::io::{self, Write};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::Duration;
 
-use libmachine::{ExitReason, Machine};
+use libmachine::{
+    CellId, ExitReason, ExtentCell, ExtentDaemon, Machine, MemoryBackend, Snapshot,
+    SnapshotOptions, SnapshotRam, StopHandle,
+};
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{mpsc, oneshot};
-use tonic::Status;
+use tonic::{Code, Status};
 
-use crate::{checks, errors, vsock};
+use crate::{checks, errors, proto, vsock};
 
 pub(crate) mod wire;
 
-use wire::{Ended, Event, How, event};
+use wire::{
+    Command, Ended, Event, How, Reply, SnapshotCmd, SnapshotReply, Started, command, event,
+};
 
 /// Events queued for machined: past that, the console's writer waits.
 const QUEUED: usize = 256;
-/// The run thread only waits: its stack needs little.
-const THREAD_STACK: usize = 256 << 10;
+/// The run thread only runs `Machine::run` and handles commands: 2 MiB stack for snapshot I/O.
+const THREAD_STACK: usize = 2 << 20;
 
 /// The helper's main: serves machined on its standard input until its machine ends. A failure
 /// to speak to machined at all is the process's error; the machine's are told to machined.
@@ -75,6 +82,19 @@ fn ended(how: How, detail: impl Into<String>) -> event::Kind {
 fn boot_failed(status: &Status) -> event::Kind {
     let code = status.code().into();
     event::Kind::Ended(Ended { how: How::BootFailed.into(), detail: status.message().into(), code })
+}
+
+fn reply_ok(id: u64, snapshot: Option<SnapshotReply>) -> event::Kind {
+    event::Kind::Reply(Reply { id, code: Code::Ok.into(), message: String::new(), snapshot })
+}
+
+fn reply_err(id: u64, status: &Status) -> event::Kind {
+    event::Kind::Reply(Reply {
+        id,
+        code: status.code().into(),
+        message: status.message().to_owned(),
+        snapshot: None,
+    })
 }
 
 /// The socket to machined, which is standard input.
@@ -133,20 +153,47 @@ impl Write for Console {
     }
 }
 
-/// Makes the machine as `start` says and runs it to its end, stopping it when machined says, or
-/// goes.
+/// Shared interrupt handle so the memory backend reader thread can stop `Machine::run()`.
+#[derive(Clone, Default)]
+struct Interrupt(Arc<Mutex<Option<StopHandle>>>);
+
+impl Interrupt {
+    fn set(&self, stop: StopHandle) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(stop);
+    }
+
+    fn interrupt(&self) {
+        if let Some(stop) = &*self.0.lock().unwrap_or_else(|e| e.into_inner()) {
+            stop.stop();
+        }
+    }
+}
+
+struct Built {
+    machine: Machine,
+    vsock_server: vsock::Server,
+    backend: Option<MemoryBackend>,
+    paused: bool,
+    cpu_fingerprint: String,
+    restored_spec: Option<proto::MachineSpec>,
+}
+
+/// Makes or restores the machine as `start` says and runs it to its end, handling commands from
+/// machined between runs.
 async fn run(
     start: wire::Start,
     from: &mut tokio::net::unix::OwnedReadHalf,
     events: mpsc::Sender<Event>,
 ) {
+    let interrupt = Interrupt::default();
     let made = tokio::task::spawn_blocking({
         let events = events.clone();
-        move || make(&start, events)
+        let interrupt = interrupt.clone();
+        move || make(&start, events, &interrupt)
     })
     .await;
-    let (machine, vsock_server) = match made {
-        Ok(Ok(made)) => made,
+    let built = match made {
+        Ok(Ok(built)) => built,
         Ok(Err(status)) => {
             tell(&events, boot_failed(&status)).await;
             return;
@@ -160,16 +207,26 @@ async fn run(
             return;
         }
     };
-    let stop = machine.stop_handle();
+    let stop = built.machine.stop_handle();
+    interrupt.set(stop.clone());
+    let started = Started {
+        cpu_fingerprint: built.cpu_fingerprint.clone(),
+        restored_spec: built.restored_spec.clone(),
+    };
+    let vsock_server = built.vsock_server;
+    let (cmd_tx, cmd_rx) = std_mpsc::channel::<Command>();
     let (ended_tx, mut ended_rx) = oneshot::channel();
+    let run_events = events.clone();
     let spawned = std::thread::Builder::new()
         .name("machined-vm-run".into())
         .stack_size(THREAD_STACK)
         .spawn(move || {
-            // The helper waits for it: gone, it ends too.
-            let _ = ended_tx.send(run_thread(machine));
+            let outcome =
+                run_thread(built.machine, built.backend, built.paused, cmd_rx, run_events);
+            let _ = ended_tx.send(outcome);
         });
     if let Err(e) = spawned {
+        vsock_server.stop();
         tell(
             &events,
             boot_failed(&Status::resource_exhausted(format!("a machine's run thread: {e}"))),
@@ -177,16 +234,28 @@ async fn run(
         .await;
         return;
     }
-    tell(&events, event::Kind::Started(wire::Empty {})).await;
+    tell(&events, event::Kind::Started(started)).await;
     let mut reading = true;
     let how = loop {
         tokio::select! {
             how = &mut ended_rx => break how.unwrap_or_else(|_| ended(How::Failed, "the machine's run thread panicked")),
-            // machined's stop, which says nothing more than that, or machined gone, or its socket
-            // broken: the machine goes either way.
-            _ = wire::read::<_, wire::Empty>(from), if reading => {
-                reading = false;
-                stop.stop();
+            frame = wire::read::<_, Command>(from), if reading => {
+                match frame {
+                    Ok(Some(cmd)) => {
+                        let is_stop = matches!(cmd.kind, Some(command::Kind::Stop(_)));
+                        let _ = cmd_tx.send(cmd);
+                        stop.stop();
+                        if is_stop {
+                            reading = false;
+                        }
+                    }
+                    // machined gone or socket broken: stop the machine cleanly.
+                    Ok(None) | Err(_) => {
+                        reading = false;
+                        let _ = cmd_tx.send(Command { id: 0, kind: Some(command::Kind::Stop(wire::Empty {})) });
+                        stop.stop();
+                    }
+                }
             }
         }
     };
@@ -194,37 +263,326 @@ async fn run(
     tell(&events, how).await;
 }
 
-/// Makes the machine and serves its vsock socket.
+/// Makes or restores the machine and serves its vsock socket.
 fn make(
     start: &wire::Start,
     events: mpsc::Sender<Event>,
-) -> Result<(Machine, vsock::Server), Status> {
+    interrupt: &Interrupt,
+) -> Result<Built, Status> {
+    if let Some(restore) = &start.restore {
+        return make_restore(start, restore, events, interrupt);
+    }
     let spec =
         start.spec.clone().ok_or_else(|| Status::invalid_argument("a start names its machine"))?;
-    let mut plan = checks::plan(std::path::Path::new(&start.images), &spec)?;
-    plan.config.extent_daemon =
-        Some(Arc::new(libmachine::ExtentDaemon::at_socket(&start.cladefs_socket)));
-    let mut machine = Machine::boot_linux(plan.config, &plan.boot).map_err(errors::status)?;
+    let mut plan = checks::plan(Path::new(&start.images), &spec)?;
+    plan.config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
+    let backend = if spec.memory_backend_socket.is_empty() {
+        None
+    } else {
+        let wake = interrupt.clone();
+        let b = MemoryBackend::connect(
+            Path::new(&spec.memory_backend_socket),
+            plan.config.mem_size,
+            move || wake.interrupt(),
+        )
+        .map_err(|e| Status::failed_precondition(format!("connecting memory backend: {e}")))?;
+        Some(b)
+    };
+    let mut machine = match &backend {
+        Some(b) => Machine::boot_linux_onto(plan.config, &plan.boot, b.ram().clone()),
+        None => Machine::boot_linux(plan.config, &plan.boot),
+    }
+    .map_err(errors::status)?;
     machine.set_console(Console(events));
+    let cpu_fingerprint = machine.cpu_fingerprint().to_owned();
     let vsock =
         machine.vsock().ok_or_else(|| Status::internal("a machine booting Linux has a vsock"))?;
-    let server =
+    let vsock_server =
         vsock::Server::start(PathBuf::from(&start.vsock_socket), &vsock, &spec.vsock_listen_ports)
             .map_err(|e| Status::internal(format!("the machine's vsock socket: {e}")))?;
-    Ok((machine, server))
+    Ok(Built {
+        machine,
+        vsock_server,
+        backend,
+        paused: false,
+        cpu_fingerprint,
+        restored_spec: None,
+    })
 }
 
-/// The run thread: runs the machine until it ends; frees it, then says how it ended.
-fn run_thread(mut machine: Machine) -> event::Kind {
-    let how = match machine.run() {
-        // Only machined's stop stops it.
-        Ok(ExitReason::Stopped) => ended(How::Stopped, ""),
-        Ok(ExitReason::Poweroff) => ended(How::Poweroff, ""),
-        Ok(ExitReason::Reset) => ended(How::Reset, ""),
-        Ok(ExitReason::Shutdown) => ended(How::Shutdown, ""),
-        Ok(other) => ended(How::Failed, format!("{other:?}")),
-        Err(e) => ended(How::Failed, e.to_string()),
+fn make_restore(
+    start: &wire::Start,
+    restore: &wire::Restore,
+    events: mpsc::Sender<Event>,
+    interrupt: &Interrupt,
+) -> Result<Built, Status> {
+    let snapshot_path = checks::host_path("snapshot_path", &restore.snapshot_path)?;
+    let memory_path = checks::optional_host_path("memory_path", &restore.memory_path)?;
+    let backend_sock =
+        checks::optional_host_path("memory_backend_socket", &restore.memory_backend_socket)?;
+    checks::vsock_ports(&restore.vsock_listen_ports)?;
+    let snapshot = match (&memory_path, &backend_sock) {
+        (Some(mem), None) => Snapshot::open_split(&snapshot_path, mem),
+        (None, Some(_)) => Snapshot::open_without_ram(&snapshot_path),
+        (None, None) => {
+            return Err(Status::invalid_argument(
+                "RestoreMachine requires either memory_path or memory_backend_socket",
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(Status::invalid_argument(
+                "RestoreMachine: set memory_path or memory_backend_socket, not both",
+            ));
+        }
+    }
+    .map_err(errors::status)?;
+
+    let mut config = snapshot.config();
+    config.serial_capture_limit = 0;
+    config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(&start.cladefs_socket)));
+
+    let mut root_cell = None;
+    if let Some(root) = &restore.root {
+        if root.cell == 0 {
+            return Err(Status::invalid_argument("root: cell 0 names no cell"));
+        }
+        let store = config.extent_stores.first_mut().ok_or_else(|| {
+            Status::failed_precondition("the snapshot has no root extent store device")
+        })?;
+        store.cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
+        root_cell = Some(*root);
+    } else if let Some(store) = config.extent_stores.first()
+        && let ExtentCell::Existing(id) = store.cell
+    {
+        root_cell = Some(proto::Cell { tenant: id.tenant, cell: id.id });
+    }
+    let root_dax_window_bytes =
+        config.extent_stores.first().and_then(|s| s.dax_window_size).unwrap_or(0);
+
+    if let Some(net) = &restore.network {
+        config.network = Some(checks::network(net)?);
+    }
+
+    let (vcpus, mem_size, balloon) = (config.vcpus, config.mem_size as u64, config.balloon);
+    let (machine, backend) = match backend_sock {
+        Some(sock) => {
+            let wake = interrupt.clone();
+            let b = MemoryBackend::connect(&sock, config.mem_size, move || wake.interrupt())
+                .map_err(|e| {
+                    Status::failed_precondition(format!("connecting memory backend: {e}"))
+                })?;
+            let m = Machine::restore_onto(&snapshot, config, b.ram().clone())
+                .map_err(errors::status)?;
+            (m, Some(b))
+        }
+        None => (Machine::restore(&snapshot, config).map_err(errors::status)?, None),
+    };
+    let mut machine = machine;
+    machine.set_console(Console(events));
+    let cpu_fingerprint = machine.cpu_fingerprint().to_owned();
+    let vsock =
+        machine.vsock().ok_or_else(|| Status::internal("a restored machine has a vsock"))?;
+    let vsock_server = vsock::Server::start(
+        PathBuf::from(&start.vsock_socket),
+        &vsock,
+        &restore.vsock_listen_ports,
+    )
+    .map_err(|e| Status::internal(format!("the machine's vsock socket: {e}")))?;
+
+    let restored_spec = proto::MachineSpec {
+        vcpus,
+        memory_bytes: mem_size,
+        boot: None,
+        network: restore.network.clone(),
+        root: root_cell,
+        vsock_listen_ports: restore.vsock_listen_ports.clone(),
+        labels: Default::default(),
+        root_dax_window_bytes,
+        balloon,
+        nested_virtualization: false,
+        memory_backend_socket: restore.memory_backend_socket.clone(),
+    };
+    Ok(Built {
+        machine,
+        vsock_server,
+        backend,
+        paused: !restore.resume,
+        cpu_fingerprint,
+        restored_spec: Some(restored_spec),
+    })
+}
+
+/// The run thread: runs the machine and serves commands between runs until stopped or the guest
+/// exits.
+fn run_thread(
+    mut machine: Machine,
+    mut backend: Option<MemoryBackend>,
+    mut paused: bool,
+    cmd_rx: std_mpsc::Receiver<Command>,
+    events: mpsc::Sender<Event>,
+) -> event::Kind {
+    let mut released = false;
+    let how = loop {
+        if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
+            break ended(How::Failed, "the memory backend went");
+        }
+        if !paused {
+            match machine.run() {
+                Ok(ExitReason::Stopped) => {}
+                Ok(ExitReason::Poweroff) => break ended(How::Poweroff, ""),
+                Ok(ExitReason::Reset) => break ended(How::Reset, ""),
+                Ok(ExitReason::Shutdown) => break ended(How::Shutdown, ""),
+                Ok(other) => break ended(How::Failed, format!("{other:?}")),
+                Err(e) => break ended(How::Failed, e.to_string()),
+            }
+            if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
+                break ended(How::Failed, "the memory backend went");
+            }
+        }
+        let cmd = match paused {
+            true if backend.is_some() => match cmd_rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(cmd) => cmd,
+                Err(std_mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std_mpsc::RecvTimeoutError::Disconnected) => break ended(How::Stopped, ""),
+            },
+            true => match cmd_rx.recv() {
+                Ok(cmd) => cmd,
+                Err(_) => break ended(How::Stopped, ""),
+            },
+            false => match cmd_rx.try_recv() {
+                Ok(cmd) => cmd,
+                Err(std_mpsc::TryRecvError::Empty) => continue,
+                Err(std_mpsc::TryRecvError::Disconnected) => break ended(How::Stopped, ""),
+            },
+        };
+        let Some(kind) = cmd.kind else {
+            continue;
+        };
+        match kind {
+            command::Kind::Stop(_) => {
+                if cmd.id != 0 {
+                    let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
+                }
+                break ended(How::Stopped, "");
+            }
+            command::Kind::Pause(_) => {
+                paused = true;
+                let _ = events.blocking_send(Event { kind: Some(reply_ok(cmd.id, None)) });
+            }
+            command::Kind::Resume(_) => {
+                let rep = if backend.as_ref().is_some_and(MemoryBackend::is_lost) {
+                    reply_err(cmd.id, &Status::failed_precondition("the memory backend went"))
+                } else if released {
+                    reply_err(
+                        cmd.id,
+                        &Status::failed_precondition(
+                            "machine cells are released: call ReopenMachineCells before ResumeMachine",
+                        ),
+                    )
+                } else {
+                    paused = false;
+                    reply_ok(cmd.id, None)
+                };
+                let _ = events.blocking_send(Event { kind: Some(rep) });
+            }
+            command::Kind::ReleaseCells(_) => {
+                let rep = if !paused {
+                    reply_err(
+                        cmd.id,
+                        &Status::failed_precondition("machine must be paused to release its cells"),
+                    )
+                } else {
+                    match machine.release_extent_cells() {
+                        Ok(()) => {
+                            released = true;
+                            reply_ok(cmd.id, None)
+                        }
+                        Err(e) => reply_err(cmd.id, &errors::status(e)),
+                    }
+                };
+                let _ = events.blocking_send(Event { kind: Some(rep) });
+            }
+            command::Kind::ReopenCells(_) => {
+                let rep = if !paused {
+                    reply_err(
+                        cmd.id,
+                        &Status::failed_precondition("machine must be paused to reopen its cells"),
+                    )
+                } else {
+                    match machine.reopen_extent_cells() {
+                        Ok(()) => {
+                            released = false;
+                            reply_ok(cmd.id, None)
+                        }
+                        Err(e) => reply_err(cmd.id, &errors::status(e)),
+                    }
+                };
+                let _ = events.blocking_send(Event { kind: Some(rep) });
+            }
+            command::Kind::Snapshot(snap) => {
+                let rep = if !paused {
+                    reply_err(
+                        cmd.id,
+                        &Status::failed_precondition("machine must be paused to snapshot it"),
+                    )
+                } else {
+                    match take_snapshot(&mut machine, &mut backend, &snap) {
+                        Ok(res) => reply_ok(cmd.id, Some(res)),
+                        Err(status) => reply_err(cmd.id, &status),
+                    }
+                };
+                let _ = events.blocking_send(Event { kind: Some(rep) });
+            }
+        }
     };
     drop(machine);
+    drop(backend);
     how
+}
+
+fn take_snapshot(
+    machine: &mut Machine,
+    backend: &mut Option<MemoryBackend>,
+    cmd: &SnapshotCmd,
+) -> Result<SnapshotReply, Status> {
+    let snapshot_path = checks::host_path("snapshot_path", &cmd.snapshot_path)?;
+    let memory_path = checks::optional_host_path("memory_path", &cmd.memory_path)?;
+    match (&memory_path, backend.as_ref()) {
+        (Some(_), Some(_)) => {
+            return Err(Status::invalid_argument(
+                "machine uses memory_backend_socket; omit memory_path to persist into the memory cell",
+            ));
+        }
+        (None, None) => {
+            return Err(Status::invalid_argument(
+                "machine has no memory_backend_socket; set memory_path for a split snapshot",
+            ));
+        }
+        _ => {}
+    }
+    let ram = match &memory_path {
+        Some(path) => SnapshotRam::File(path),
+        None => SnapshotRam::Kept,
+    };
+    let options = SnapshotOptions { ram, for_migration: cmd.for_migration, caller_data: &[] };
+    let persisted = machine
+        .snapshot_with_ram(&snapshot_path, &options, |_, _| match backend.as_mut() {
+            Some(b) => b.persist().map(Some),
+            None => Ok(None),
+        })
+        .map_err(errors::status)?;
+    if let Some(vsock) = machine.vsock() {
+        vsock.reset_connections();
+    }
+    let (memory_tenant, memory_cell, memory_version, memory_ephemeral) = match persisted {
+        Some(p) => (p.tenant, p.cell, p.version, p.ephemeral),
+        None => (0, 0, 0, false),
+    };
+    Ok(SnapshotReply {
+        memory_tenant,
+        memory_cell,
+        memory_version,
+        memory_ephemeral,
+        cpu_fingerprint: machine.cpu_fingerprint().to_owned(),
+    })
 }
