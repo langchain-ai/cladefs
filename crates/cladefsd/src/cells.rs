@@ -1157,6 +1157,25 @@ pub(super) fn removed_if_unmade_on(host: &cladefs_core::Host, path: &Path) -> Re
     })
 }
 
+/// Removes `path` on `host` only when it is explicitly marked as an unfinished creation
+/// (`unmade` marker file or `left_unmade`, never `store.deleted` or an empty unmarked directory
+/// left by a failed final `rmdir` during `DropCell`, review 339 #2022/#2023). Callers must hold
+/// `hold_cell_alone(daemon, path)` to serialize against concurrent deletion.
+pub(super) fn removed_if_unmade_marked_on(
+    host: &cladefs_core::Host,
+    path: &Path,
+) -> Result<(), Errno> {
+    if !local_cell::unmade_marked_host_on(host.local(), path)
+        .map_err(|err| stat_failed(path, err))?
+    {
+        return Ok(());
+    }
+    local_cell::remove_cell_dir_on(host.local(), path).map_err(|err| {
+        log::warn!("cladefsd: removing {}, a cell unmade: {err:#}", path.display());
+        Errno::EIO
+    })
+}
+
 /// cladefs: where `daemon` keeps the version `version` of `cell`'s cell open for the forks of it
 /// made here ([`host_cell::version_dir`]). When no part cache is active, prefers the daemon's own
 /// managed [`DiskPool`] root so multiple daemons in one process never collide on `/tmp`.

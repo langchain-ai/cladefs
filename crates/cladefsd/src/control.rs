@@ -1015,22 +1015,31 @@ impl Cladefsd for Control {
         if cell != 0 {
             let target_id = cladefs_core::CellId { tenant, id: cell };
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
-            let pool_check = Arc::clone(&pool);
-            let host = Arc::clone(&self.daemon.host);
-            let exists = cells::blocking(move || {
-                if let Some(existing) = pool_check.find_cell(target_id)? {
-                    cells::removed_if_unmade_on(&host, &existing)?;
+            let pool_find = Arc::clone(&pool);
+            let existing =
+                cells::blocking(move || pool_find.find_cell(target_id)).await.map_err(status)?;
+            if let Some(existing) = existing {
+                // Serialize unmade classification and cleanup with concurrent `DropCell` /
+                // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
+                // (never `store.deleted` or an empty unmarked directory left by a failed final
+                // `rmdir`, review 339 #2022/#2023).
+                let _held =
+                    cells::hold_cell_alone(&self.daemon, &existing).await.map_err(status)?;
+                let pool_check = Arc::clone(&pool);
+                let host = Arc::clone(&self.daemon.host);
+                let still_exists = cells::blocking(move || {
+                    cells::removed_if_unmade_marked_on(&host, &existing)?;
                     if cells::exists(&existing)? {
                         return Ok(true);
                     }
                     pool_check.forget_cell(target_id);
+                    Ok(false)
+                })
+                .await
+                .map_err(status)?;
+                if still_exists {
+                    return Err(status(Errno::EEXIST));
                 }
-                Ok(false)
-            })
-            .await
-            .map_err(status)?;
-            if exists {
-                return Err(status(Errno::EEXIST));
             }
             let disk = pool.pick_disk().map_err(status)?;
             let disk_dir = Arc::clone(&disk);

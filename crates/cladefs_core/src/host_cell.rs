@@ -1590,6 +1590,49 @@ fn same_dir(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
 }
 
+/// Finishes retiring an ephemeral fork whose `store` has been renamed to `store.deleted`:
+/// 1. Syncs `dir` so the `store -> store.deleted` rename is durable before the bucket reference
+///    can disappear (review 339 #2020).
+/// 2. Retires the bucket reference while the journal entry is still present.
+/// 3. Removes `local-checkpoint` and syncs `dir` before forgetting the journal entry so later
+///    retries can distinguish completed retirement from pending retirement even without the
+///    original journal (review 339 #2021).
+/// 4. Unlinks the journal entry.
+async fn retire_deleted_ephemeral(
+    dir: &Path,
+    eph: &crate::ephemeral_host::Host,
+    existing: &crate::ephemeral_host::Entry,
+) -> anyhow::Result<()> {
+    upload::blocking(|| host_fs::sync_dir(dir))?;
+    eph.retire_reference(existing).await?;
+    upload::blocking(|| local_cell::remove_local_checkpoint_host(dir))?;
+    upload::blocking(|| eph.forget(existing.child))?;
+    Ok(())
+}
+
+/// Whether `path` (whose `store` is already absent / renamed to `store.deleted`) still carries a
+/// `local-checkpoint` naming a parent origin, read directly via `HostDir` without requiring
+/// `store` (review 339 #2021).
+fn deleted_ephemeral_has_parent_checkpoint(
+    host: &crate::Host,
+    path: &Path,
+) -> anyhow::Result<bool> {
+    let dir = local_cell::HostDir::new_on(host.local(), path)?;
+    match local_cell::LocalCheckpoint::read(&dir) {
+        Ok(cp) => Ok(cp.parent().is_some()),
+        Err(err)
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            Ok(false)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Deletes the cell directory at `path` on `host`, which nothing has open.
 pub async fn delete_on(
     host_ctx: &crate::Host,
@@ -1750,13 +1793,17 @@ pub async fn delete_on(
                     None => {}
                 }
             }
-            // 3. Durably commit `store -> store.deleted` BEFORE retiring the parent reference so a
-            //    failure or crash between `unrefer_ephemeral` and journal unlink can never leave a
-            //    fork openable after losing its parent GC protection (review 337 #2006/#2007).
+            // 3. Durably commit `store -> store.deleted` BEFORE retiring the parent reference,
+            //    then unlink `local-checkpoint` before forgetting the journal entry so a failure
+            //    or crash never leaves a fork openable without its parent reference or confuses
+            //    pending retirement with finished retirement (review 337 #2006/#2007, review 339
+            //    #2020/#2021).
             if let Some((eph, existing)) = owned_entry {
                 upload::blocking(|| local_cell::commit_delete_host(dir))
                     .map_err(anyhow::Error::from)?;
-                eph.retire(&existing).await.map_err(|err| Failure::msg(format!("{err:#}")))?;
+                retire_deleted_ephemeral(dir, &eph, &existing)
+                    .await
+                    .map_err(|err| Failure::msg(format!("{err:#}")))?;
             }
             Ok(())
         })
@@ -1764,7 +1811,9 @@ pub async fn delete_on(
     }
     // Retry of an ephemeral deletion whose `store` was already renamed to `store.deleted` before
     // retirement or `remove_cell_dir_on` finished: complete any pending journal/reference
-    // retirement for this directory before finishing directory removal (review 337 #2006/#2007).
+    // retirement for this directory before finishing directory removal, refusing to delete if
+    // `local-checkpoint` still names a parent and no matching owning journal entry is available
+    // (review 337 #2006/#2007, review 339 #2020/#2021).
     let described = upload::blocking(|| host_fs::exists(path.join(local_cell::DESCRIPTION)))
         .map_err(Error::new)?;
     if !described
@@ -1774,34 +1823,39 @@ pub async fn delete_on(
         match crate::ephemeral_host::host_on(host_ctx) {
             Ok(eph) => {
                 let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
-                if let Some(existing) = existing
-                    && upload::blocking(|| same_dir(&existing.path, path)).map_err(Error::new)?
-                {
-                    if existing.migrating.is_some() {
-                        return Err(Errno::EBUSY.into());
+                match existing {
+                    Some(existing)
+                        if upload::blocking(|| same_dir(&existing.path, path))
+                            .map_err(Error::new)? =>
+                    {
+                        if existing.migrating.is_some() {
+                            return Err(Errno::EBUSY.into());
+                        }
+                        retire_deleted_ephemeral(path, &eph, &existing)
+                            .await
+                            .map_err(Error::new)?;
                     }
-                    eph.retire(&existing).await.map_err(Error::new)?;
+                    _ => {
+                        if upload::blocking(|| {
+                            deleted_ephemeral_has_parent_checkpoint(host_ctx, path)
+                        })
+                        .map_err(Error::new)?
+                        {
+                            return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(
+                                format!(
+                                    "ephemeral fork {cell} at {} has pending retirement with no \
+                                     matching owning journal entry",
+                                    path.display()
+                                ),
+                            )));
+                        }
+                    }
                 }
             }
             Err(errno) => {
-                let checkpoint = upload::blocking(|| {
-                    local_cell::host_local_checkpoint_on(host_ctx.local(), path)
-                });
-                let forked = match checkpoint {
-                    Ok(Some(cp)) => cp.parent().is_some(),
-                    Ok(None) => false,
-                    Err(err)
-                        if err.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                        }) =>
-                    {
-                        false
-                    }
-                    Err(err) => return Err(Error::new(err)),
-                };
-                if forked {
+                if upload::blocking(|| deleted_ephemeral_has_parent_checkpoint(host_ctx, path))
+                    .map_err(Error::new)?
+                {
                     return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
                         "deleting ephemeral cell {cell}: no CLADEFSD_EPHEMERAL: {errno}"
                     ))));

@@ -2143,8 +2143,14 @@ pub(super) mod target {
                 None
             }
             // Noted, but held here no more: its letting go stopped part way, its disk failing
-            // (board 5721). This host holds none of it, as the spec's `Prepare` asks.
-            Some((found, None)) if matches!(host.holds(found), Ok(false)) => {
+            // (board 5721). Only retire automatically once its directory is actually gone so a
+            // pending deletion (`store.deleted` whose rename sync may not be durable yet) is not
+            // retired here before returning `ALREADY_EXISTS` below (review 339 #2020).
+            Some((found, None))
+                if !local_cell::upload::blocking(|| host_fs::exists(&found.path)).map_err(
+                    |err| status(format_args!("a stat of {}", found.path.display()), err),
+                )? && matches!(host.holds(found), Ok(false)) =>
+            {
                 log::info!("cladefsd: {child} noted here, held not: its entry retired");
                 retire(&host, found).await?;
                 None
@@ -2886,8 +2892,14 @@ pub(super) mod target {
     /// more (board 5734). The cell noted taken first, durably ([`noted_taken`]).
     pub(crate) async fn release(daemon: &Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        noted_taken(daemon, &host, migration).await?;
-        forget(daemon, migration);
+        // Only clear in-memory transfer state when `migration` was actually accepted; a premature
+        // `Release` for an active `Receiving` migration remains an idempotent no-op (review 339
+        // #2024).
+        if noted_taken(daemon, &host, migration).await?.is_some()
+            || local_cell::upload::blocking(|| host.accepted(migration)).map_err(journal)?
+        {
+            forget(daemon, migration);
+        }
         local_cell::upload::blocking(|| host.release(migration))
             .map_err(|err| status("forgetting it accepted", err))
     }
@@ -4735,6 +4747,14 @@ pub(super) mod target {
             );
             let canonical_a = host.entry(child).unwrap().expect("receiving entry").path;
 
+            // #2024: Premature `release` on an active `Receiving` migration must be a no-op and
+            // leave `renew` succeeding.
+            runtime.block_on(release(&daemon, m1)).unwrap();
+            assert!(
+                renew(&daemon, m1).is_ok(),
+                "premature release on Receiving migration must not clear renew state"
+            );
+
             // #2010: Fail after `host.accept` (at `migration::noting_taken`) and verify `renew`
             // already returns `NOT_FOUND`, and remains `NOT_FOUND` after retry via
             // `finish_accepted`.
@@ -4781,10 +4801,42 @@ pub(super) mod target {
                 "promote::prepare_on must refuse a copy whose path differs from the journal entry"
             );
 
-            // #2006/#2009/#2005: Place `PROMOTING_MARKER` on the unpromoted fork, fail `DropCell`
-            // at `delete::cell`, verify `store` is already renamed to `store.deleted`, verify
-            // `target::prepare` cannot place a replacement on another disk, and verify retry
-            // deletes cleanly even with `PROMOTING_MARKER` still present.
+            // #2021: A fork whose `store` was renamed to `store.deleted` while `local-checkpoint`
+            // (naming a parent) is still present must NOT be deleted by a daemon without
+            // `CLADEFSD_EPHEMERAL` or with a fresh journal missing its ownership entry.
+            local_cell::commit_delete_host(&other_copy).unwrap();
+            let no_journal_daemon = Daemon::new();
+            assert_eq!(
+                runtime.block_on(crate::cells::drop_here(&no_journal_daemon, other_copy.clone())),
+                Err(Errno::EBUSY),
+                "store.deleted fork with pending local-checkpoint must be refused without journal"
+            );
+            let fresh_daemon = Daemon::new();
+            let _fresh_eph =
+                ephemeral_host::open_on(&fresh_daemon.host, &dir.path().join("fresh-eph-339"))
+                    .unwrap();
+            assert_eq!(
+                runtime.block_on(crate::cells::drop_here(&fresh_daemon, other_copy.clone())),
+                Err(Errno::EBUSY),
+                "store.deleted fork with pending local-checkpoint must be refused with fresh journal"
+            );
+            assert!(other_copy.exists(), "refused pending-retirement fork must stay on disk");
+
+            // #2023: An empty unmarked directory (as left by a failed final `rmdir` in
+            // `remove_cell`) must NOT be removed by `removed_if_unmade_marked_on`.
+            let failed_rmdir_dir = root.join("failed-rmdir");
+            std::fs::create_dir_all(&failed_rmdir_dir).unwrap();
+            crate::cells::removed_if_unmade_marked_on(&daemon.host, &failed_rmdir_dir).unwrap();
+            assert!(
+                failed_rmdir_dir.exists(),
+                "empty unmarked directory from failed rmdir must not be wiped as unmade"
+            );
+
+            // #2006/#2009/#2005/#2025: Place `PROMOTING_MARKER` on the unpromoted fork, fail
+            // `DropCell` at `delete::cell`, verify `store` is already renamed to `store.deleted`
+            // and `local-checkpoint` was removed once retirement finished, force `pick_disk()`
+            // onto `disk-1` (distinct from `disk-0`) and verify `target::prepare` still returns
+            // `ALREADY_EXISTS`, and verify retry deletes cleanly even with `PROMOTING_MARKER`.
             local_cell::mark_promoting_on(daemon.host.local(), &canonical_a).unwrap();
             fail::cfg("delete::cell", "1*return").unwrap();
             let dropped = runtime.block_on(crate::cells::drop_here(&daemon, canonical_a.clone()));
@@ -4794,6 +4846,10 @@ pub(super) mod target {
                 !canonical_a.join(local_cell::DESCRIPTION).exists()
                     && local_cell::deleting_host(&canonical_a).unwrap(),
                 "store must be committed to store.deleted before retirement"
+            );
+            assert!(
+                !canonical_a.join(local_cell::LOCAL_CHECKPOINT).exists(),
+                "local-checkpoint must be removed before forgetting journal entry"
             );
             assert!(
                 canonical_a.join(local_cell::PROMOTING_MARKER).exists(),
@@ -4808,8 +4864,22 @@ pub(super) mod target {
             );
             assert!(open_deleting.is_err(), "committed-to-delete fork must not open");
 
-            // #2005: Preparing a replacement migration for `child` while `canonical_a` still
-            // exists on disk A must be refused with `ALREADY_EXISTS`.
+            // #2005/#2025: Drain disk-0 so `pick_disk()` MUST select disk-1 (`canonical_b`, which
+            // does not exist), exercising the pool-wide `find_cell` check across disks.
+            let pool_ref = daemon.disk_pool().unwrap();
+            pool_ref
+                .update_governance(
+                    "disk-0",
+                    crate::disks::GovernanceUpdate {
+                        placement: Some(bucket_cell::host_disk::DiskPlacement::Drain),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(pool_ref.pick_disk().unwrap().id, "disk-1");
+            let canonical_b = crate::disks::DiskPool::cell_path(&pool_ref.disks()[1], child);
+            assert_ne!(canonical_b, canonical_a);
+            assert!(!canonical_b.exists(), "destination path on disk-1 must be absent");
             let replacement_req = MigratePrepareRequest {
                 tenant: child.tenant,
                 cell: child.id,
@@ -4824,7 +4894,7 @@ pub(super) mod target {
             assert_eq!(
                 prep_dup.err().map(|s| s.code()),
                 Some(tonic::Code::AlreadyExists),
-                "target::prepare must refuse replacement while disk A still holds store.deleted"
+                "target::prepare on disk-1 must refuse replacement while disk-0 holds store.deleted"
             );
 
             // #2009: Retrying `DropCell` must succeed despite leftover `PROMOTING_MARKER` and

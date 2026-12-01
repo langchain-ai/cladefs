@@ -430,7 +430,19 @@ impl Host {
         } else if self.holds(&entry)? {
             return Ok(false);
         }
-        self.retire(&entry).await?;
+        // If `entry.path` was committed to deletion (`store.deleted`), ensure the rename is synced
+        // before retiring the bucket reference, and unlink `local-checkpoint` before forgetting
+        // the journal entry so retries never confuse pending and finished retirement (review 339
+        // #2020/#2021).
+        let deleting = local_cell::upload::blocking(|| local_cell::deleting_host(&entry.path))?;
+        if deleting {
+            local_cell::upload::blocking(|| host_fs::sync_dir(&entry.path))?;
+            self.retire_reference(&entry).await?;
+            local_cell::upload::blocking(|| local_cell::remove_local_checkpoint_host(&entry.path))?;
+            local_cell::upload::blocking(|| self.forget(entry.child))?;
+        } else {
+            self.retire(&entry).await?;
+        }
         Ok(true)
     }
 

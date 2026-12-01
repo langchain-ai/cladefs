@@ -270,6 +270,23 @@ pub fn unmade_host_on(host: &Host, path: &Path) -> std::io::Result<bool> {
         && (!host_fs::exists(path.join(DESCRIPTION))? || host_fs::exists(path.join(UNMADE))?))
 }
 
+/// cladefs: whether `path` is a directory explicitly marked as an unfinished cell creation on
+/// `host` (`left_unmade` or carrying the `unmade` marker file, and NOT `store.deleted`). Unlike
+/// [`unmade_host_on`], this never treats an empty unmarked directory (such as one left by a failed
+/// final `rmdir` in `remove_cell`) as an unmade creation (review 339 #2023).
+pub fn unmade_marked_host_on(host: &Host, path: &Path) -> std::io::Result<bool> {
+    if deleting_host(path)? {
+        return Ok(false);
+    }
+    if host.left_unmade.lock().unwrap().contains(&crate::deferral::key(path)) {
+        return host_fs::is_dir(path);
+    }
+    if crate::deferral::made_here_on(host, path) {
+        return Ok(false);
+    }
+    Ok(host_fs::is_dir(path)? && host_fs::exists(path.join(UNMADE))?)
+}
+
 /// [`unmade_host_on`] on the process's default host outside `madsim`.
 #[cfg(not(madsim))]
 pub fn unmade_host(path: &Path) -> std::io::Result<bool> {
@@ -510,6 +527,18 @@ pub fn commit_delete_host(cell_dir: &Path) -> std::io::Result<()> {
             }
             Ok(())
         }
+        Err(err) => Err(err),
+    }
+}
+
+/// cladefs: removes `local-checkpoint` from `cell_dir` (ignoring `NotFound`) and syncs `cell_dir`
+/// once an ephemeral fork's parent bucket reference has been retired, before unlinking the journal
+/// entry so subsequent retries can distinguish completed retirement from pending retirement even
+/// without the original journal (review 339 #2021).
+pub fn remove_local_checkpoint_host(cell_dir: &Path) -> std::io::Result<()> {
+    match host_fs::remove_file(cell_dir.join(crate::layout::LOCAL_CHECKPOINT)) {
+        Ok(()) => host_fs::sync_dir(cell_dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(err),
     }
 }
