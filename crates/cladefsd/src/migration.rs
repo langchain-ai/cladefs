@@ -1912,8 +1912,10 @@ pub(super) mod target {
     /// Notes, durably, the cell migration `migration`, accepted, took as taken (caller holds
     /// `taking(child)`): returns `(taken, from_receiving)` where `from_receiving` is true when the
     /// journal entry still named `Migrating::Receiving { id: migration }`. Returns `Ok(None)` if
-    /// the cell departed, moved to another migration, or already carries a durable outgoing
-    /// hand-over `MARKER` on disk (boards 5721, 5734; review 354 #2086, #2088; review 355 #2092).
+    /// the cell departed, moved to another migration, or was already promoted to bucket-backed on
+    /// disk; returns `Err(Status::unavailable)` if the cell carries an unresolved durable outgoing
+    /// hand-over `MARKER` on disk (boards 5721, 5734; review 354 #2086, #2088; review 355 #2092;
+    /// review 357 #2108, #2109).
     fn note_taken_held(
         host: &ephemeral_host::Host,
         child: CellId,
@@ -1928,14 +1930,24 @@ pub(super) mod target {
                     return Ok(None);
                 }
             };
+            // If promotion already flipped the cell directory to bucket-backed on disk (e.g.,
+            // crash after `promote_host_dir_on` and before `retire_if_noted`), never rewrite the
+            // ephemeral journal entry or reclaim staged-promotion ownership (review 357 #2108).
+            if matches!(local_cell::host_ephemeral(&entry.path), Ok(false)) {
+                return Ok(None);
+            }
             // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk even while
-            // `entry.migrating` is still `None`; never rewrite the journal or reclaim promotion
-            // ownership once the cell has been given up (review 355 #2092).
+            // `entry.migrating` is still `None`. Defer acknowledgement with `UNAVAILABLE` rather
+            // than returning `Ok(None)` so the original source does not retire while onward
+            // ownership (and any staged `Head::promoting`) is still unresolved (review 355 #2092,
+            // review 357 #2109).
             if super::marker_at(&entry.path)
                 .map_err(|errno| status("checking outgoing hand-over marker", errno))?
                 .is_some()
             {
-                return Ok(None);
+                return Err(Status::unavailable(format!(
+                    "cell {child} has an unresolved outgoing hand-over marker"
+                )));
             }
             let taken = Entry { migrating: None, ..entry };
             host.note(&taken).map_err(|err| status("noting the cell", err))?;
@@ -2864,12 +2876,13 @@ pub(super) mod target {
             return Ok(());
         };
         // Hold `taking(child)` across `note_taken_held`, `transfer_promotion`, and
-        // `complete_accepted`. Because `hand_over_on`, `abort_on`, `migrate_on`, and
-        // `cells::delete_alone` all acquire `taking(child)` before mutating the journal,
-        // `MARKER`, staged promotion, or `DiskPool`, this serializes against outgoing hand-over
-        // and deletion (review 354 #2088) while never failing `EBUSY` on a live guest writer
-        // (review 355 #2093), never skipping `transfer_promotion` (review 356 #2103), and always
-        // durably finalizing a `Receiving` journal entry (review 356 #2104).
+        // `complete_accepted`. Because `hand_over_on`, `abort_on`, `migrate_on`,
+        // `promote::promote_on`, and `cells::delete_alone` all acquire `taking(child)` before
+        // mutating the journal, `MARKER`, staged promotion, or `DiskPool`, this serializes against
+        // outgoing hand-over, promotion retirement, and deletion (review 354 #2088, review 357
+        // #2108) while never failing `EBUSY` on a live guest writer (review 355 #2093), never
+        // skipping `transfer_promotion` (review 356 #2103), and always durably finalizing a
+        // `Receiving` journal entry (review 356 #2104).
         let _taking = taking(daemon, child).await;
         let Some((taken, from_receiving)) = note_taken_held(host, child, migration)? else {
             complete_accepted(daemon, migration, child, None, false, false);
@@ -3070,10 +3083,11 @@ pub(super) mod target {
         if !local_cell::upload::blocking(|| host.accepted(migration)).map_err(journal)? {
             return Ok(());
         }
-        // `_taking` serializes against `hand_over_on`, `abort_on`, `migrate_on`, and
-        // `cells::delete_alone` (review 355 #2095) while ALWAYS finalizing any matching
-        // `Receiving` entry durably before deleting the acceptance record even if a live writer or
-        // opening attempt holds `Claim::Writer` (review 356 #2104).
+        // `_taking` serializes against `hand_over_on`, `abort_on`, `migrate_on`,
+        // `promote::promote_on`, and `cells::delete_alone` (review 355 #2095, review 357 #2108)
+        // while ALWAYS finalizing any matching `Receiving` entry durably before deleting the
+        // acceptance record even if a live writer or opening attempt holds `Claim::Writer`
+        // (review 356 #2104).
         let _ = note_taken_held(&host, child, migration)?;
         forget(daemon, migration);
         local_cell::upload::blocking(|| host.release(migration))
@@ -5175,15 +5189,22 @@ pub(super) mod target {
             });
         }
 
-        /// Review 355 #2092, #2093, #2094 & Review 356 #2103, #2104:
-        /// - #2092: an unanswered outgoing hand-over leaves a durable `MARKER` on disk while
-        ///   `entry.migrating == None`; `finish_accepted` must detect `MARKER` and skip
-        ///   `transfer_promotion` and journal rewrites.
-        /// - #2093 & #2103: a live guest writer (`Claim::Writer`) must NOT block `finish_accepted`
-        ///   with `EBUSY`, AND `finish_accepted` must still run `transfer_promotion` (proven by
-        ///   exercising a real bucket) and finalize any `Receiving` journal entry.
+        /// Review 355 #2092-#2094, Review 356 #2103-#2104 & Review 357 #2108-#2110:
+        /// - #2092 & #2109: an unanswered outgoing hand-over leaves a durable `MARKER` on disk
+        ///   while `entry.migrating == None`; `finish_accepted` and `release` must defer with
+        ///   `UNAVAILABLE` (without opening the bucket or deleting acceptance) until the onward
+        ///   hand-over resolves, and once `MARKER` clears (refused onward hand-over),
+        ///   `finish_accepted` transfers staged promotion ownership to this host's incarnation.
+        /// - #2093, #2103 & #2110: a live guest writer (`Claim::Writer`) must NOT block
+        ///   `finish_accepted` with `EBUSY`, AND `finish_accepted` must still transfer a real
+        ///   staged `Head::promoting` from the source incarnation to `host.incarnation()` and
+        ///   finalize any `Receiving` journal entry.
         /// - #2104: `release` must durably finalize a `Receiving` journal entry to `None` before
         ///   deleting the acceptance record even while a `Claim::Writer` opening attempt is held.
+        /// - #2108: `promote::hold_for_promote` acquires `taking(child)` before `hold_cell_alone`
+        ///   so `finish_accepted` and `release` cannot race `host.retire` and recreate a promoted
+        ///   cell's retired journal entry; an already-flipped bucket-backed directory also causes
+        ///   `note_taken_held` to return `Ok(None)`.
         /// - #2094: if `refuse` fails partway during `retire`, it must still clear `active` and
         ///   record `Failed` so `WaitEphemeralHandOver` does not strand waiting forever.
         #[test]
@@ -5216,9 +5237,14 @@ pub(super) mod target {
             let dir = tempfile::tempdir().unwrap();
             let (host, root) = target_host(&daemon, dir.path());
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+            let source_inc = host.incarnation() ^ 0x55aa_1234;
+            assert_ne!(source_inc, 0);
+            assert_ne!(source_inc, host.incarnation());
 
-            // #2092: outgoing hand-over marker on disk causes `finish_accepted` to skip
-            // `transfer_promotion` (proven by unreachable bucket URL).
+            // #2092 & #2109: outgoing hand-over marker on disk causes `finish_accepted` and
+            // `release` to defer with `UNAVAILABLE` (proven by unreachable bucket URL never being
+            // opened and acceptance staying intact). Once the marker is removed (onward hand-over
+            // refused), `finish_accepted` transfers the staged promotion head to this host.
             let m_marked = 0xb1;
             let cell_marked = root.join("vm-outgoing-marked");
             std::fs::create_dir_all(&cell_marked).unwrap();
@@ -5246,13 +5272,68 @@ pub(super) mod target {
             };
             std::fs::write(cell_marked.join(super::super::MARKER), outgoing_marker.bytes())
                 .unwrap();
-            runtime
-                .block_on(finish_accepted(&daemon, &host, m_marked))
-                .expect("#2092: finish_accepted must skip transfer_promotion when MARKER exists");
+            let marked_err =
+                runtime.block_on(finish_accepted(&daemon, &host, m_marked)).expect_err(
+                    "#2109: finish_accepted must defer with UNAVAILABLE while MARKER exists",
+                );
+            assert_eq!(marked_err.code(), tonic::Code::Unavailable, "{marked_err:?}");
+            let release_marked_err = runtime
+                .block_on(release(&daemon, m_marked))
+                .expect_err("#2109: release must defer with UNAVAILABLE while MARKER exists");
+            assert_eq!(
+                release_marked_err.code(),
+                tonic::Code::Unavailable,
+                "{release_marked_err:?}"
+            );
+            assert!(
+                host.accepted(m_marked).unwrap(),
+                "#2109: deferred release must preserve acceptance while MARKER exists"
+            );
 
-            // #2093, #2103 & #2104: a live writer / opening attempt holding `Claim::Writer` must
-            // NOT block `finish_accepted` with `EBUSY`, AND `finish_accepted` must still finalize
-            // `Receiving` -> `None` and execute `transfer_promotion` on the real bucket.
+            // Simulate onward hand-over refused: `MARKER` is removed, and a staged promotion
+            // still naming `source_inc` is now transferred on retry.
+            std::fs::remove_file(cell_marked.join(super::super::MARKER)).unwrap();
+            let entry_marked_live =
+                Entry { bucket: "memory:///live-writer-promo".to_owned(), ..entry_marked.clone() };
+            host.note(&entry_marked_live).unwrap();
+            runtime.block_on(async {
+                let bucket = cladefs_core::host_cell::bucket_loaded_on(
+                    &daemon.host,
+                    "memory:///live-writer-promo",
+                )
+                .await
+                .unwrap();
+                let pkeys = bucket_cell::lifecycle::PromoteKeys {
+                    owner: 1,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                bucket_cell::lifecycle::promote_ephemeral(
+                    &*bucket,
+                    child_marked,
+                    bucket_cell::cell::Kind::Disk,
+                    None,
+                    source_inc,
+                    &pkeys,
+                )
+                .await
+                .unwrap();
+                finish_accepted(&daemon, &host, m_marked)
+                    .await
+                    .expect("#2109: finish_accepted must succeed once MARKER clears");
+                let head = bucket_cell::head::get(&*bucket, child_marked).await.unwrap().unwrap();
+                assert_eq!(
+                    head.promoting,
+                    Some(host.incarnation()),
+                    "#2109: once MARKER clears, retry must transfer staged promotion to destination"
+                );
+            });
+
+            // #2093, #2103, #2104 & #2110: a live writer / opening attempt holding `Claim::Writer`
+            // must NOT block `finish_accepted` with `EBUSY`, AND `finish_accepted` must transfer a
+            // real staged `Head::promoting` owned by `source_inc` to `host.incarnation()` and
+            // finalize `Receiving` -> `None`.
             let m_live = 0xb2;
             let cell_live = root.join("vm-live-writer");
             std::fs::create_dir_all(&cell_live).unwrap();
@@ -5268,6 +5349,33 @@ pub(super) mod target {
             };
             host.note(&entry_live).unwrap();
             runtime.block_on(async {
+                let bucket = cladefs_core::host_cell::bucket_loaded_on(
+                    &daemon.host,
+                    "memory:///live-writer-promo",
+                )
+                .await
+                .unwrap();
+                let pkeys = bucket_cell::lifecycle::PromoteKeys {
+                    owner: 1,
+                    kek: None,
+                    deks: Vec::new(),
+                    inherited: Vec::new(),
+                };
+                bucket_cell::lifecycle::promote_ephemeral(
+                    &*bucket,
+                    child_live,
+                    bucket_cell::cell::Kind::Disk,
+                    None,
+                    source_inc,
+                    &pkeys,
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    bucket_cell::head::get(&*bucket, child_live).await.unwrap().unwrap().promoting,
+                    Some(source_inc)
+                );
+
                 let writer: Arc<dyn crate::cells::CellWriter> = Arc::new(LiveWriter);
                 let key = crate::cells::cell_dir_key(&cell_live);
                 let _writer_hold =
@@ -5277,6 +5385,13 @@ pub(super) mod target {
                 finish_accepted(&daemon, &host, m_live)
                     .await
                     .expect("#2093/#2103: live writer must not block durable acceptance ack");
+                let head_after =
+                    bucket_cell::head::get(&*bucket, child_live).await.unwrap().unwrap();
+                assert_eq!(
+                    head_after.promoting,
+                    Some(host.incarnation()),
+                    "#2110: finish_accepted under Claim::Writer must transfer Head::promoting to destination"
+                );
                 let finalized = local_cell::upload::blocking(|| host.entry(child_live))
                     .unwrap()
                     .unwrap();
@@ -5301,6 +5416,81 @@ pub(super) mod target {
                     "#2104: release must finalize Receiving -> None before deleting acceptance"
                 );
                 assert!(!local_cell::upload::blocking(|| host.accepted(m_live)).unwrap());
+            });
+
+            // #2108: `promote::hold_for_promote` acquires `taking(child)` before `hold_cell_alone`
+            // so `finish_accepted` and `release` cannot race `host.retire` and recreate a retired
+            // journal entry for a now bucket-backed cell.
+            let m_promo = 0xb4;
+            let cell_promo = root.join("vm-promote-race");
+            std::fs::create_dir_all(&cell_promo).unwrap();
+            let child_promo = CellId { tenant: req.tenant, id: req.cell + 3 };
+            let store_ephemeral = format!(
+                "{}{}\nblock_size 4096\ncell {child_promo}\ncapacity 4096\nbucket not-a-real-bucket://unreachable\nephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+            );
+            std::fs::write(cell_promo.join(local_cell::DESCRIPTION), store_ephemeral).unwrap();
+            host.accept(m_promo, child_promo).unwrap();
+            let entry_promo = Entry {
+                child: child_promo,
+                path: cell_promo.clone(),
+                origin: entry_marked.origin,
+                bucket: "not-a-real-bucket://unreachable".to_owned(),
+                epoch: req.epoch,
+                migrating: None,
+            };
+            host.note(&entry_promo).unwrap();
+            runtime.block_on(async {
+                let (taking_hold, path_hold) =
+                    crate::promote::hold_for_promote(&daemon, &cell_promo).await.unwrap();
+                assert!(taking_hold.is_some(), "#2108: hold_for_promote must acquire taking(child)");
+                let d_fin = Arc::clone(&daemon);
+                let h_fin = Arc::clone(&host);
+                let fin_task =
+                    tokio::spawn(async move { finish_accepted(&d_fin, &h_fin, m_promo).await });
+                let d_rel = Arc::clone(&daemon);
+                let rel_task = tokio::spawn(async move { release(&d_rel, m_promo).await });
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert!(
+                    !fin_task.is_finished() && !rel_task.is_finished(),
+                    "#2108: finish_accepted and release must wait on taking(child) during promotion"
+                );
+                // Promotion flips `store` to bucket-backed and retires the ephemeral journal entry.
+                let store_bucket = format!(
+                    "{}{}\nblock_size 4096\ncell {child_promo}\ncapacity 4096\nbucket not-a-real-bucket://unreachable\n",
+                    local_cell::DESCRIPTION_HEADER,
+                    local_cell::FORMAT.current,
+                );
+                std::fs::write(cell_promo.join(local_cell::DESCRIPTION), store_bucket).unwrap();
+                local_cell::upload::blocking(|| host.forget(child_promo)).unwrap();
+                drop(path_hold);
+                drop(taking_hold);
+                tokio::time::timeout(Duration::from_secs(5), fin_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expect("#2108: finish_accepted after promotion retirement must succeed");
+                tokio::time::timeout(Duration::from_secs(5), rel_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expect("#2108: release after promotion retirement must succeed");
+                assert!(
+                    local_cell::upload::blocking(|| host.entry(child_promo)).unwrap().is_none(),
+                    "#2108: acceptance retry/release must never recreate retired promoted journal entry"
+                );
+
+                // Defense-in-depth crash window: even if a stale `migrating: None` journal entry
+                // remains after `store` already flipped to bucket-backed, `finish_accepted` must
+                // skip `transfer_promotion` (unreachable bucket never opened) and return `Ok(())`.
+                local_cell::upload::blocking(|| {
+                    host.accept(m_promo, child_promo).unwrap();
+                    host.note(&entry_promo).unwrap();
+                });
+                finish_accepted(&daemon, &host, m_promo).await.expect(
+                    "#2108: already bucket-backed cell must skip transfer_promotion and journal rewrite",
+                );
             });
 
             // #2094: a partial failure inside `refuse` (`retire` fails on invalid bucket URL)

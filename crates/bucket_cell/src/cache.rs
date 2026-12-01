@@ -296,15 +296,27 @@ struct PendingForgets {
     /// drains), kept visible to [`Shard::pending`] until durable unlink completes so concurrent
     /// recovery cannot clear a peer's superseding marker early (review 353 #2078).
     in_flight: HashMap<String, usize>,
+    /// Subset of pending keys specifically superseded by a peer shard's newer [`Cache::adopt`]
+    /// (as opposed to local eviction/CRC-forget `EIO` retries or local invalidation), so recovery
+    /// knows this shard's own marker is obsolete without letting a local `Shard::evict` failure
+    /// erase an authoritative marker (review 357 #2107).
+    superseded_by_peer: HashSet<String>,
 }
 
 impl PendingForgets {
-    fn insert(&mut self, key: String) {
+    fn insert(&mut self, key: String, superseded_by_peer: bool) {
+        if superseded_by_peer {
+            self.superseded_by_peer.insert(key.clone());
+        }
         self.queued.insert(key);
     }
 
     fn contains(&self, key: &str) -> bool {
         self.queued.contains(key) || self.in_flight.contains_key(key)
+    }
+
+    fn is_superseded_by_peer(&self, key: &str) -> bool {
+        self.superseded_by_peer.contains(key)
     }
 
     #[cfg(any(madsim, test))]
@@ -1110,7 +1122,11 @@ impl Shard {
     }
 
     fn queue_pending_forget(&self, key: &str) {
-        self.pending_forgets.lock().unwrap().insert(key.to_owned());
+        self.pending_forgets.lock().unwrap().insert(key.to_owned(), false);
+    }
+
+    fn queue_pending_forget_inner(&self, key: &str, superseded_by_peer: bool) {
+        self.pending_forgets.lock().unwrap().insert(key.to_owned(), superseded_by_peer);
     }
 
     /// Drops every currently indexed key on this shard and unlinks its file (queuing into
@@ -1128,14 +1144,25 @@ impl Shard {
         }
     }
 
-    /// Drops its copy of the object at `key`, which another shard's adoption superseded: from its
+    /// Drops its copy of the object at `key` during reconciliation or local invalidation: from its
     /// index at once, and its file now, unless `defer` (an offline disk's unlink never blocks a
     /// healthy disk's adoption). One put off, or whose unlink fails, or busy (its file goes once
     /// done), stays `removing` and pending until a drain ([`Shard::drain_superseded`]). Returns
     /// whether nothing of it is left to do.
     fn drop_superseded(&self, key: &str, defer: bool) -> bool {
+        self.drop_superseded_inner(key, defer, false)
+    }
+
+    /// Drops its copy of the object at `key` because a peer shard just completed a newer
+    /// [`Cache::adopt`], tagging any deferred/pending forget with `superseded_by_peer` so
+    /// recovery knows this shard's own superseding marker is obsolete (review 357 #2107).
+    fn drop_superseded_by_peer(&self, key: &str, defer: bool) -> bool {
+        self.drop_superseded_inner(key, defer, true)
+    }
+
+    fn drop_superseded_inner(&self, key: &str, defer: bool, by_peer: bool) -> bool {
         if !self.is_initialized() {
-            self.queue_pending_forget(key);
+            self.queue_pending_forget_inner(key, by_peer);
             // Re-check `initialized` after queuing in case `Shard::initialize` raced and finished
             // scanning `pending_forgets` before our push (board 15150).
             if !self.is_initialized() {
@@ -1172,7 +1199,7 @@ impl Shard {
         } else if !unlink && !busy && !in_flight_remove {
             return true;
         }
-        self.queue_pending_forget(key);
+        self.queue_pending_forget_inner(key, by_peer);
         false
     }
 
@@ -1228,6 +1255,9 @@ impl Shard {
                     }
                     let mut pending = self.pending_forgets.lock().unwrap();
                     decrement_refcount(&mut pending.in_flight, &key);
+                    if !pending.contains(&key) {
+                        pending.superseded_by_peer.remove(&key);
+                    }
                     gone.push(key);
                 }
             }
@@ -1235,9 +1265,15 @@ impl Shard {
         gone
     }
 
-    /// Whether the superseded copy at `key` is pending here.
+    /// Whether any unlink of `key` is pending here (superseded copy or local failed unlink).
     fn pending(&self, key: &str) -> bool {
         self.pending_forgets.lock().unwrap().contains(key)
+    }
+
+    /// Whether `key` is specifically pending deletion because a peer shard superseded this shard
+    /// via [`Cache::adopt`] (review 357 #2107).
+    fn is_superseded_by_peer(&self, key: &str) -> bool {
+        self.pending_forgets.lock().unwrap().is_superseded_by_peer(key)
     }
 
     /// Marks, durably, that the object it is adopting at `key` supersedes other shards' copies.
@@ -1822,6 +1858,14 @@ impl Cache {
         &self,
         include_offline: Option<usize>,
     ) -> io::Result<Vec<String>> {
+        self.drop_superseded_found_including_with_hook(include_offline, |_| {})
+    }
+
+    fn drop_superseded_found_including_with_hook(
+        &self,
+        include_offline: Option<usize>,
+        mut after_list: impl FnMut(usize),
+    ) -> io::Result<Vec<String>> {
         let mut first_err: Option<io::Error> = None;
         let mut processed = Vec::new();
         for (at, shard) in self.shards.iter().enumerate() {
@@ -1838,12 +1882,13 @@ impl Cache {
                     continue;
                 }
             };
+            after_list(at);
             for key in keys {
                 let _marker_guard = self.marker_lock(&key).lock().unwrap();
                 // Re-check under `marker_lock` that `shard` still carries this marker on disk and
-                // is not itself pending deletion from a newer adoption; surface metadata errors so
+                // was not superseded by a peer's newer adoption; surface metadata errors so
                 // recovery retries rather than acting on an unverified marker (review 355 #2090,
-                // review 356 #2100, #2101).
+                // review 356 #2100, #2101, review 357 #2107).
                 match shard.has_superseding_marker(&key) {
                     Ok(true) => {}
                     Ok(false) => continue,
@@ -1854,39 +1899,54 @@ impl Cache {
                         continue;
                     }
                 }
-                if shard.pending(&key) {
+                // Only treat `shard`'s marker as obsolete when a peer's newer `Cache::adopt`
+                // specifically superseded `shard` (`is_superseded_by_peer`), NEVER on an ordinary
+                // local failed unlink from `Shard::evict` / `Shard::forget` (review 357 #2107).
+                if shard.is_superseded_by_peer(&key) {
                     shard.unmark_superseding(&key);
                     continue;
                 }
-                let shard_holds = shard.has_key(&key);
+                let mut drop_self = false;
+                let mut peer_err = false;
                 for (other_at, other) in self.shards.iter().enumerate() {
-                    if other_at == at || !other.may_hold(&key) {
+                    if other_at == at {
                         continue;
                     }
-                    // If `shard` no longer holds `key` while `other` holds a live copy with its
-                    // own superseding marker (e.g. a newer adoption on `other` whose peer unmark
-                    // on `shard` hit a transient error or skipped an offline disk), do not drop
-                    // `other`'s newer copy (review 356 #2100).
-                    if !shard_holds && other.is_initialized() && other.has_key(&key) {
+                    let other_accessible = other.is_initialized()
+                        && (!other.health.is_offline() || include_offline == Some(other_at));
+                    if other_accessible && !other.is_superseded_by_peer(&key) {
                         match other.has_superseding_marker(&key) {
                             Ok(true) => {
-                                shard.unmark_superseding(&key);
-                                continue;
+                                // Both `shard` and `other` carry unresolved superseding markers
+                                // for `key` (e.g., after a restart where two disks each adopted
+                                // `key` while another disk was offline). Markers carry no
+                                // ordering, so drop BOTH copies to force a safe cache miss rather
+                                // than risk electing the older copy (review 357 #2106).
+                                drop_self = true;
                             }
                             Ok(false) => {}
                             Err(err) => {
                                 if first_err.is_none() {
                                     first_err = Some(err);
                                 }
+                                peer_err = true;
                                 continue;
                             }
                         }
                     }
+                    if !other.may_hold(&key) {
+                        continue;
+                    }
                     let defer = other.health.is_offline() && include_offline != Some(other_at);
                     other.drop_superseded(&key, defer);
                 }
-                self.settle_superseding_locked(&key);
-                processed.push(key);
+                if drop_self && shard.may_hold(&key) {
+                    shard.drop_superseded(&key, false);
+                }
+                if !peer_err {
+                    self.settle_superseding_locked(&key);
+                    processed.push(key);
+                }
             }
         }
         match first_err {
@@ -2426,10 +2486,11 @@ impl Cache {
         }
         let result = self.shards[target].adopt(key, from);
         if matches!(result, Ok(true)) {
+            self.shards[target].pending_forgets.lock().unwrap().superseded_by_peer.remove(key);
             for &i in &holders {
                 // Never block a healthy disk's WAL adoption on an offline disk's unlink: put off
                 // until the shard passes health probes.
-                self.shards[i].drop_superseded(key, self.shards[i].health.is_offline());
+                self.shards[i].drop_superseded_by_peer(key, self.shards[i].health.is_offline());
             }
             // Clear any obsolete superseding markers for `key` on online peers now that
             // `target`'s newer adoption (and marker, when holders existed) is durable, so
@@ -4647,6 +4708,66 @@ mod tests {
         assert!(cache5.shards[holder5b].drop_superseded(OTHER, false));
         assert!(!cache5.shards[holder5b].kept.lock().unwrap().evicting.contains(OTHER));
         assert!(!cache5.shards[holder5b].kept.lock().unwrap().removing.contains(OTHER));
+
+        // 6. Review 357 #2111: direct unlink failure (`EISDIR`) inside `drop_superseded(false)`
+        //    must keep `OTHER` pending and in `removing` (never `evicting`), and once repaired,
+        //    `drain_superseded` clears `removing` and permits reuse.
+        obj.keep(&cache5);
+        let holder5c = if cache5.shards[0].has_key(OTHER) { 0 } else { 1 };
+        let path5c = cache5.shards[holder5c].files.path(OTHER);
+        std::fs::remove_file(&path5c).unwrap();
+        std::fs::create_dir(&path5c).unwrap();
+        assert!(
+            !cache5.shards[holder5c].drop_superseded(OTHER, false),
+            "#2111: failing remove_durably inside drop_superseded(false) must return false"
+        );
+        assert!(cache5.shards[holder5c].pending(OTHER));
+        {
+            let kept = cache5.shards[holder5c].kept.lock().unwrap();
+            assert!(kept.removing.contains(OTHER));
+            assert!(!kept.evicting.contains(OTHER));
+        }
+        std::fs::remove_dir(&path5c).unwrap();
+        assert_eq!(cache5.shards[holder5c].drain_superseded(), vec![OTHER.to_owned()]);
+        assert!(!cache5.shards[holder5c].pending(OTHER));
+        assert!(!cache5.shards[holder5c].kept.lock().unwrap().removing.contains(OTHER));
+        // Clear any degraded health from the injected EISDIR before verifying reuse.
+        while !cache5.shards[holder5c].health.is_online() {
+            cache5.shards[holder5c].health.on_io_success();
+        }
+        obj.keep(&cache5);
+        assert!(
+            cache5.part(OTHER, 0).unwrap().is_some(),
+            "#2111: key must be reusable after direct-unlink retry drains"
+        );
+
+        // 7. Review 357 #2112: `set_limit_on` with a zero limit on an initialized unreconciled
+        //    shard must report `Some(actual resident bytes)` and defer eviction until recovery
+        //    applies `governed = 0`.
+        let dir_k = tempfile::tempdir().unwrap();
+        let dir_l = tempfile::tempdir().unwrap();
+        let cache6 =
+            Cache::open_all(&[dir_k.path().to_path_buf(), dir_l.path().to_path_buf()], 8 * PART)
+                .unwrap();
+        obj.keep(&cache6);
+        let holder6 = if cache6.shards[0].has_key(OTHER) { 0 } else { 1 };
+        let resident6 = cache6.shards[holder6].bytes();
+        let disk6 = cache6.shards[holder6].files.disk();
+        assert!(resident6 > 0);
+        cache6.shards[holder6].reconciled.store(false, Ordering::SeqCst);
+        let per_disk = cache6.set_limit_on(&disk6, 0, u64::MAX).unwrap();
+        assert_eq!(
+            per_disk,
+            Some(resident6),
+            "#2112: set_limit_on(0) before reconciliation must report actual resident bytes"
+        );
+        assert!(cache6.shards[holder6].has_key(OTHER));
+        cache6.on_shard_recovered(holder6, true);
+        assert!(
+            !cache6.shards[holder6].has_key(OTHER),
+            "#2112: on_shard_recovered must enforce governed=0 stored via set_limit_on"
+        );
+        assert_eq!(cache6.shards[holder6].bytes(), 0);
     }
 
     /// Review 353 #2078 & #2080, Review 354 #2082 & #2085, Review 355 #2090 & #2097:
@@ -4784,5 +4905,171 @@ mod tests {
             "governor pass must retry failed warm-recovery marker scan once online"
         );
         assert!(!cache.shards[0].needs_marker_settle.load(Ordering::Acquire));
+
+        // Review 357 #2106: competing unresolved superseding markers on two shards across restart
+        // must never elect the older copy in EITHER shard scan order (both when both hold copies
+        // and when the newer shard's copy was evicted while retaining its marker).
+        for a_first in [true, false] {
+            let d_a = tempfile::tempdir().unwrap();
+            let d_b = tempfile::tempdir().unwrap();
+            let v1 = Object::noise(OTHER, PART, 11);
+            let v2 = Object::noise(OTHER, PART, 22);
+            {
+                let host = crate::host::Host::new();
+                let sa = Shard::open_on(&host, d_a.path(), 4 * PART).unwrap();
+                let sb = Shard::open_on(&host, d_b.path(), 4 * PART).unwrap();
+                assert!(sa.adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+                sa.mark_superseding(OTHER).unwrap();
+                assert!(sb.adopt(OTHER, &v2.write_to(wal.path())).unwrap());
+                sb.mark_superseding(OTHER).unwrap();
+            }
+            let order = if a_first {
+                [d_a.path().to_path_buf(), d_b.path().to_path_buf()]
+            } else {
+                [d_b.path().to_path_buf(), d_a.path().to_path_buf()]
+            };
+            let reopened = Cache::open_all(&order, 8 * PART).unwrap();
+            let got = reopened.part(OTHER, 0).unwrap();
+            assert_ne!(
+                got.as_deref(),
+                Some(v1.part(0)),
+                "#2106 (a_first={a_first}): restart with two marked copies must never serve stale v1"
+            );
+            assert!(
+                got.is_none() || got.as_deref() == Some(v2.part(0)),
+                "#2106 (a_first={a_first}): expected cache miss or v2"
+            );
+        }
+        // Evicted-copy variant of #2106: A holds v1+marker, B evicted v2 leaving only marker.
+        {
+            let d_a = tempfile::tempdir().unwrap();
+            let d_b = tempfile::tempdir().unwrap();
+            let v1 = Object::noise(OTHER, PART, 33);
+            {
+                let host = crate::host::Host::new();
+                let sa = Shard::open_on(&host, d_a.path(), 4 * PART).unwrap();
+                let sb = Shard::open_on(&host, d_b.path(), 4 * PART).unwrap();
+                assert!(sa.adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+                sa.mark_superseding(OTHER).unwrap();
+                sb.mark_superseding(OTHER).unwrap();
+            }
+            let reopened =
+                Cache::open_all(&[d_a.path().to_path_buf(), d_b.path().to_path_buf()], 8 * PART)
+                    .unwrap();
+            assert!(
+                reopened.part(OTHER, 0).unwrap().is_none(),
+                "#2106: competing marker on copy-less shard B must drop A's stale v1"
+            );
+        }
+
+        // Review 357 #2107: a local eviction/forget unlink failure on B (`Shard::evict` queuing
+        // into `pending_forgets`) must NEVER erase B's authoritative superseding marker against
+        // offline shard A's stale v1 when a third shard C recovers.
+        {
+            let d_a = tempfile::tempdir().unwrap();
+            let d_b = tempfile::tempdir().unwrap();
+            let d_c = tempfile::tempdir().unwrap();
+            let v1 = Object::noise(OTHER, PART, 41);
+            let v2 = Object::noise(OTHER, PART, 42);
+            // Seed A with v1 before booting with A offline.
+            {
+                let host = crate::host::Host::new();
+                let sa = Shard::open_on(&host, d_a.path(), 4 * PART).unwrap();
+                assert!(sa.adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+            }
+            {
+                let host = crate::host::Host::new();
+                let sa = Shard::open_offline(host.disks.clone(), d_a.path(), 4 * PART);
+                let sb = Shard::open_on(&host, d_b.path(), 4 * PART).unwrap();
+                let sc = Shard::open_offline(host.disks.clone(), d_c.path(), 4 * PART);
+                let jbod = Cache {
+                    shards: vec![sa, sb, sc],
+                    total_budget: 12 * PART,
+                    versions_rr: AtomicUsize::new(0),
+                    marker_locks: new_marker_locks(),
+                };
+                // B adopts v2 while A (holding v1) and C are offline.
+                assert!(jbod.adopt(OTHER, &v2.write_to(wal.path())).unwrap());
+                assert!(jbod.shards[1].has_superseding_marker(OTHER).unwrap());
+                assert!(jbod.shards[0].is_superseded_by_peer(OTHER));
+                assert!(!jbod.shards[1].is_superseded_by_peer(OTHER));
+
+                // Inject a local CRC-forget unlink failure (`EISDIR`) on B.
+                let b_file = jbod.shards[1].files.path(OTHER);
+                std::fs::remove_file(&b_file).unwrap();
+                std::fs::create_dir(&b_file).unwrap();
+                assert!(jbod.shards[1].forget(OTHER).is_err());
+                assert!(jbod.shards[1].pending(OTHER));
+                assert!(!jbod.shards[1].is_superseded_by_peer(OTHER));
+                // Keep B healthy enough to be scanned during C's recovery.
+                while !jbod.shards[1].health.is_online() {
+                    jbod.shards[1].health.on_io_success();
+                }
+
+                // Recover shard C: must NOT erase B's authoritative marker!
+                let init_c = jbod.shards[2].probe().expect("shard C probe must succeed");
+                assert!(init_c);
+                jbod.on_shard_recovered(2, init_c);
+                assert!(
+                    jbod.shards[1].has_superseding_marker(OTHER).unwrap(),
+                    "#2107: local forget failure on B must not erase B's authoritative marker"
+                );
+
+                // Repair B's filesystem and drain B's local forget; marker must STILL stay
+                // because A has not drained yet.
+                std::fs::remove_dir(&b_file).unwrap();
+                jbod.drain(1);
+                assert!(
+                    jbod.shards[1].has_superseding_marker(OTHER).unwrap(),
+                    "#2107: B's marker must survive local drain while A is still offline"
+                );
+            }
+            // Restart with A available before A drained: B's surviving marker drops A's v1.
+            let reopened = Cache::open_all(
+                &[d_a.path().to_path_buf(), d_b.path().to_path_buf(), d_c.path().to_path_buf()],
+                12 * PART,
+            )
+            .unwrap();
+            assert!(
+                reopened.part(OTHER, 0).unwrap().is_none(),
+                "#2107: restart must drop A's stale v1 using B's surviving marker"
+            );
+        }
+
+        // Review 357 #2113: a metadata error (`ENOTDIR`) during `has_superseding_marker` after
+        // marker enumeration must return `Err`, preserve the peer's copy, and allow recovery to
+        // finish cleanly once the fault clears.
+        {
+            let d_a = tempfile::tempdir().unwrap();
+            let d_b = tempfile::tempdir().unwrap();
+            let v1 = Object::noise(OTHER, PART, 51);
+            let c =
+                Cache::open_all(&[d_a.path().to_path_buf(), d_b.path().to_path_buf()], 8 * PART)
+                    .unwrap();
+            assert!(c.shards[1].adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+            c.shards[0].mark_superseding(OTHER).unwrap();
+            let sup0 = c.shards[0].superseding.clone();
+            let sup0_bak = d_a.path().join("sup0-backup");
+            let err = c.drop_superseded_found_including_with_hook(None, |at| {
+                if at == 0 {
+                    std::fs::rename(&sup0, &sup0_bak).unwrap();
+                    std::fs::write(&sup0, b"not-a-dir").unwrap();
+                }
+            });
+            assert!(
+                err.is_err(),
+                "#2113: metadata error on has_superseding_marker must be returned"
+            );
+            assert!(
+                c.shards[1].has_key(OTHER),
+                "#2113: peer copy must be preserved when marker verification errors"
+            );
+            std::fs::remove_file(&sup0).unwrap();
+            std::fs::rename(&sup0_bak, &sup0).unwrap();
+            c.drop_superseded_found_including(None)
+                .expect("#2113: recovery must succeed once marker fault clears");
+            assert!(!c.shards[1].has_key(OTHER));
+            assert!(!c.shards[0].has_superseding_marker(OTHER).unwrap());
+        }
     }
 }

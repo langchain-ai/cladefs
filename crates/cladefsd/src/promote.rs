@@ -1345,9 +1345,12 @@ async fn promote_live_memory_inner(
         .map_err(control_errno)??;
 
     // Already bucket-backed while live: idempotent retry if previously promoted, else ENOTSUP,
-    // without disturbing the running VM.
+    // without disturbing the running VM. Hold `taking(meta.cell)` across `retire_if_noted` so
+    // concurrent acceptance retries / releases cannot recreate a retired journal entry (review 357
+    // #2108).
     if !meta.ephemeral {
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
+        let _taking = crate::migration::target::taking(&daemon, meta.cell).await;
         let retired = retire_if_noted(&daemon, meta.cell).await?;
         if meta.promoted || retired {
             return Ok(PromoteResult::empty(meta.cell));
@@ -1408,6 +1411,12 @@ async fn promote_live_memory_inner(
     if let Some(ref mut writer) = staged {
         precopy_live_pass(&daemon, &path, writer).await?;
     }
+
+    // Acquire `taking(meta.cell)` BEFORE pausing the handler / `hold_cell_alone` and hold it
+    // across `finish_cutover` and `retire_if_noted` so concurrent `finish_accepted` / `release`
+    // retries cannot race `host.retire` and recreate a retired ephemeral journal entry (review 357
+    // #2108).
+    let _taking = crate::migration::target::taking(&daemon, meta.cell).await;
 
     // Briefly pause the live `ServeMemory` handler so it drops its memory cell handles, then
     // perform the final delta upload, atomic head swap, and local directory flip.
@@ -1479,6 +1488,37 @@ async fn promote_live_memory_inner(
     }
 }
 
+/// Peeks the cell ID stored at `path` (whether still ephemeral or already flipped to
+/// bucket-backed while retiring its ephemeral journal entry) so [`promote_inner`] can acquire
+/// `migration::target::taking(child)` BEFORE `cells::hold_cell_alone(path)` (matching
+/// `cells::delete_alone`, `migration::hold_outgoing`, and `migration::target::take_over` lock
+/// order; review 357 #2108).
+async fn peek_cell_id(path: &Path) -> Result<Option<CellId>, Errno> {
+    let peek = path.to_owned();
+    crate::cells::blocking(move || Ok(local_cell::host_cell(&peek).ok())).await
+}
+
+/// Acquires `migration::target::taking(child)` BEFORE `cells::hold_cell_alone(path)` so disk
+/// promotion cutover and `retire_if_noted` are serialized by child ID against concurrent
+/// `migration::target::finish_accepted` and `migration::target::release` retries (review 357
+/// #2108).
+pub(crate) async fn hold_for_promote(
+    daemon: &Arc<Daemon>,
+    path: &Path,
+) -> Result<(Option<crate::migration::target::Taking>, crate::cells::Hold), Errno> {
+    loop {
+        let child = peek_cell_id(path).await?;
+        let taking = match child {
+            Some(c) => Some(crate::migration::target::taking(daemon, c).await),
+            None => None,
+        };
+        let held = crate::cells::hold_cell_alone(daemon, path).await?;
+        if peek_cell_id(path).await? == child {
+            return Ok((taking, held));
+        }
+    }
+}
+
 async fn promote_inner(
     daemon: Arc<Daemon>,
     path: PathBuf,
@@ -1490,14 +1530,16 @@ async fn promote_inner(
         return promote_live_memory_inner(daemon, path, requested_token, live).await;
     }
 
-    // Serialize against migrations and deletes first (`migration::guard_delete`), then wait for
-    // any closing VM writer and claim exclusive cell access (`hold_cell_alone`) before stopping
-    // pre-copy. Because `precopy_round` never holds `Arc<OpenCell>` across bucket uploads and
-    // releases it asynchronously via `open_cell::release` (review 231 #1174), `hold_cell_alone`
-    // cannot stall behind a bucket PUT and fails fast with `EBUSY` if a VM is open without
-    // disturbing the active pre-copy.
+    // Serialize against migrations and deletes first (`migration::guard_delete`), then acquire
+    // `taking(child)` -> `hold_cell_alone(path)` (matching `cells::delete_alone` and
+    // `migration::hold_outgoing`) before stopping pre-copy so cutover and `retire_if_noted` cannot
+    // race concurrent `finish_accepted` / `release` retries (review 357 #2108). Because
+    // `precopy_round` never holds `Arc<OpenCell>` across bucket uploads and releases it
+    // asynchronously via `open_cell::release` (review 231 #1174), `hold_cell_alone` cannot stall
+    // behind a bucket PUT and fails fast with `EBUSY` if a VM is open without disturbing the
+    // active pre-copy.
     let _mig_guard = crate::migration::guard_delete(&daemon, &path).map_err(control_errno)?;
-    let _hold = crate::cells::hold_cell_alone(&daemon, &path).await.map_err(control_errno)?;
+    let (_taking, _hold) = hold_for_promote(&daemon, &path).await.map_err(control_errno)?;
     let (_slot, active) = SlotGuard::take_over(&daemon, path.clone()).map_err(control_errno)?;
 
     if let Some(ref promo) = active {
