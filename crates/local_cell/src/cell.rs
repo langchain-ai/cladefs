@@ -461,6 +461,14 @@ impl<D: Dir> Write<'_, D> {
         Ok(self.file.write_at(data, self.offset + at)?)
     }
 
+    /// Encrypts `data` in place and writes it to its file at `at` without copying through a second
+    /// aligned buffer.
+    pub(crate) fn write_in_place(&self, data: &mut [u8], at: u64) -> Result<(), Error> {
+        let len = data.len() as u64;
+        ensure!(at + len <= self.len, "{len} bytes at {at} of a write of {}", self.len);
+        Ok(self.file.write_at_in_place(data, self.offset + at)?)
+    }
+
     /// Records the write, whose data is in the file: reads see it, and the next commit includes
     /// it.
     pub fn finish(mut self) {
@@ -5346,7 +5354,7 @@ impl<D: Dir> LocalCell<D> {
             while at < len {
                 let buf = &mut aligned.as_mut_slice()[..(len - at).min(piece) as usize];
                 fill(at, buf);
-                write.write(buf, at)?;
+                write.write_in_place(buf, at)?;
                 at += buf.len() as u64;
             }
             write.finish();

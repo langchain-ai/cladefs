@@ -159,6 +159,18 @@ impl<F: File> RawFile<F> {
         Ok(())
     }
 
+    /// Encrypts `buf` in place (whole sectors) and writes it directly to the underlying file at
+    /// `offset`, avoiding a second aligned buffer allocation and copy when the caller already owns
+    /// a mutable aligned buffer (as [`crate::LocalCell::write_with`] does).
+    pub(crate) fn write_at_in_place(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        for (piece, at) in buf.chunks_mut(ENCRYPTING_MOST).zip((offset..).step_by(ENCRYPTING_MOST))
+        {
+            self.encrypt(at, piece)?;
+            self.file.write_at(piece, at)?;
+        }
+        Ok(())
+    }
+
     /// Reads `buf.len()` bytes at `offset`, as `read` reads the stored bytes, decrypting them.
     fn read_with(
         &self,
@@ -282,6 +294,31 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "512 bytes at 4096: not whole sectors of an encrypted raw file"
+        );
+    }
+
+    #[test]
+    fn write_at_in_place_matches_write_at() {
+        let dir = MemDir::new();
+        let enc = encryption();
+        let len = ENCRYPTING_MOST + 2 * SECTOR as usize;
+        let data: Vec<u8> = (0..len).map(|at| ((at * 7) % 251) as u8).collect();
+        let a = RawFile::new(dir.create("a", true).unwrap(), enc.clone());
+        let b = RawFile::new(dir.create("b", true).unwrap(), enc);
+        a.write_at(&data, SECTOR).unwrap();
+        let mut in_place = data.clone();
+        b.write_at_in_place(&mut in_place, SECTOR).unwrap();
+        let (mut stored_a, mut stored_b) = (vec![0; len], vec![0; len]);
+        a.file().read_at(&mut stored_a, SECTOR).unwrap();
+        b.file().read_at(&mut stored_b, SECTOR).unwrap();
+        assert_eq!(stored_a, stored_b);
+        let mut read = vec![0; len];
+        b.read_at(&mut read, SECTOR).unwrap();
+        assert_eq!(read, data);
+        let mut short = vec![0; 512];
+        assert_eq!(
+            b.write_at_in_place(&mut short, SECTOR).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
         );
     }
 }

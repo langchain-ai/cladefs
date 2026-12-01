@@ -29,7 +29,7 @@
 use super::collect::Collecting;
 use anyhow::{Context as _, Error, ensure};
 use async_trait::async_trait;
-use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice};
+use cladefs_core::{Commit, Errno, OpenCell, VolatileSlice, VolatileSliceMut};
 use std::sync::Arc;
 use storage_device::buffer::{BufferFuture, BufferRef, MutableBufferRef, TransferBudget};
 use storage_device::{Device, ExtentId, NoExtent, SealedExtent, WriteFlags, WriteOptions};
@@ -44,6 +44,11 @@ pub struct OpenCellDevice {
     collecting: Option<Arc<Collecting>>,
     allocator: TransferBudget,
     block_count: u64,
+    /// Whether reads go through the daemon's extent cache (`OpenCell::read`) rather than bypassing
+    /// it (`OpenCell::read_uncached`). False for host-mounted Fxfs (board 8260); true for DAX
+    /// `BlockDevice` cells so radix-tree nodes, owner trailers, and sparse-compaction chunks do
+    /// not re-decompress framed/base zstd parts on every 4 KiB read.
+    cached: bool,
     /// cladefs: what holds its cell, if given ([`OpenCellDevice::holding`]): dropped after `cell`,
     /// as fields drop in order, so that it lets the cell go last, closing it.
     #[allow(dead_code, reason = "held for its drop")]
@@ -53,11 +58,29 @@ pub struct OpenCellDevice {
 impl OpenCellDevice {
     /// `cell` as a device, whose commits start passes of `collecting`, if given.
     pub fn new(cell: Arc<OpenCell>, collecting: Option<Arc<Collecting>>) -> Result<Self, Error> {
+        Self::new_with_cache(cell, collecting, false)
+    }
+
+    /// `cell` as a device whose reads go through the extent cache (`OpenCell::read`), for
+    /// `BlockDevice` DAX disks that read radix-tree nodes, owner trailers, and sparse chunks
+    /// directly without a host kernel page cache above them.
+    pub fn new_cached(
+        cell: Arc<OpenCell>,
+        collecting: Option<Arc<Collecting>>,
+    ) -> Result<Self, Error> {
+        Self::new_with_cache(cell, collecting, true)
+    }
+
+    fn new_with_cache(
+        cell: Arc<OpenCell>,
+        collecting: Option<Arc<Collecting>>,
+        cached: bool,
+    ) -> Result<Self, Error> {
         let block_size = OpenCell::BLOCK_SIZE;
         let capacity = cell.info().map_err(Error::new).context("the cell's capacity")?.capacity;
         let allocator = TransferBudget::new(block_size as usize, TRANSFER_BUDGET);
         let block_count = capacity / block_size as u64;
-        Ok(Self { cell, collecting, allocator, block_count, holder: None })
+        Ok(Self { cell, collecting, allocator, block_count, cached, holder: None })
     }
 
     /// cladefs: `cell` as a device, which `holder` holds open and closes once let go: kept as long
@@ -80,8 +103,17 @@ impl OpenCellDevice {
             }
         };
         let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
-        // cladefs: `unconstrained` prevents coop-budget livelock when polled from `block_on` inside
-        // a tokio task (board 6525).
+        // Dedicated OS threads (`CommitWorker` for DAX `BlockDevice` cells, where `self.cached` is
+        // true and we are outside any tokio or Fxfs executor) run directly on `runtime.block_on` to
+        // avoid a per-flush cross-thread `tokio::spawn` handoff. Fxfs/tokio callers keep spawning
+        // onto the bucket runtime off Fxfs's executor (board 5614, board 6525).
+        #[cfg(not(madsim))]
+        if self.cached && tokio::runtime::Handle::try_current().is_err() {
+            runtime.block_on(committing)?;
+        } else {
+            cladefs_core::bucket::unconstrained(runtime.spawn(committing)).await??;
+        }
+        #[cfg(madsim)]
         cladefs_core::bucket::unconstrained(runtime.spawn(committing)).await??;
         if let Some(collecting) = &self.collecting {
             collecting.after_commit();
@@ -112,7 +144,12 @@ impl Device for OpenCellDevice {
         mut buffer: MutableBufferRef<'_>,
     ) -> Result<(), Error> {
         let bytes = buffer.as_mut_slice();
-        match self.cell.read_uncached(extent, offset, bytes).await {
+        let res = if self.cached {
+            self.cell.read(extent, offset, &mut [VolatileSliceMut::from(bytes)]).await
+        } else {
+            self.cell.read_uncached(extent, offset, bytes).await
+        };
+        match res {
             Ok(()) => Ok(()),
             Err(Errno::ENOENT) => Err(NoExtent(extent).into()),
             Err(errno) => Err(Error::new(errno).context(format!("reading {extent:?} at {offset}"))),

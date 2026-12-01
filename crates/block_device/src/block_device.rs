@@ -521,6 +521,13 @@ impl BlockDevice {
         self.inner.lock().unwrap().flush_stats
     }
 
+    /// Sets the sparse-extent compaction denominator (`live * denom < blocks`, default 2 = < 50%
+    /// live). Higher values (e.g. 4 = < 25% live) cut compaction read-back and write amplification
+    /// on hot random-write disks while keeping space overhead bounded.
+    pub fn set_sparse_denom(&self, denom: u64) {
+        self.inner.lock().unwrap().pages.set_sparse_denom(denom);
+    }
+
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
     /// bounding dirty in-memory state across multi-chunk operations while keeping a single atomic
     /// commit boundary at the next [`BlockDevice::flush`] (board 15220).

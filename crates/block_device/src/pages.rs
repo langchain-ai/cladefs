@@ -56,7 +56,7 @@ pub(crate) const MAX_CACHED_NODES: usize = 4096;
 /// Maximum number of committed extents whose owner trailers stay cached in [`Pages::owners`]:
 /// populated on commit (`Pages::apply`) and on demand (`Pages::load_owners`), pruned as extents
 /// die. Avoids re-reading recently written extents' owner blocks from the cell on every commit.
-const MAX_CACHED_OWNERS: usize = 4096;
+const MAX_CACHED_OWNERS: usize = 32768;
 
 /// A node's children: a ref, or a hole, for each of `fanout`, holes past the tree's end.
 type Node = Box<[Option<Ref>]>;
@@ -188,7 +188,11 @@ impl Tree {
             return;
         }
         let top = (self.max_nodes > 0 && self.height() > 0).then_some((self.height(), 0));
-        let excess = self.nodes.len() - self.max_nodes;
+        // Evict with 25% hysteresis for large caches so hitting `max_nodes` does not trigger an
+        // O(max_nodes) scan and `select_nth_unstable` on every subsequent commit/lookup.
+        let target =
+            if self.max_nodes >= 16 { self.max_nodes - self.max_nodes / 4 } else { self.max_nodes };
+        let excess = self.nodes.len() - target;
         let mut evictable: Vec<(u64, u32, Place)> = self
             .nodes
             .iter()
@@ -362,8 +366,13 @@ pub(crate) struct Pages {
     size: u64,
     /// The chunks from which those of the last commit read as holes: cut since.
     cut: u64,
-    /// The chunks written since, whole.
-    dirty: BTreeMap<u64, Box<[u8]>>,
+    /// The chunks written since, whole: each maps a chunk index to its byte offset inside
+    /// `dirty_buf` (avoiding per-page heap allocations across commits).
+    dirty: BTreeMap<u64, usize>,
+    /// Contiguous backing storage for `dirty` chunks, reused across commits.
+    dirty_buf: Vec<u8>,
+    /// Recycled `block_size`-byte offsets inside `dirty_buf` freed by `discard`/`resize`.
+    dirty_free: Vec<usize>,
     /// The chunks discarded since that the last commit holds data in, none of them in `dirty`:
     /// ranges, sorted, apart, as a VM's memory discards its zero pages by the million
     /// (TASK-584). What the last commit holds as holes already is left out: discarded, it changes
@@ -388,6 +397,9 @@ pub(crate) struct Pages {
     /// Exact count of live blocks currently referenced by `self.tree` for committed extents seen
     /// in this session. Avoids scanning all owners of a large extent on every single-block update.
     live_counts: HashMap<ExtentId, u32>,
+    /// An extent with `live * sparse_denom < blocks` is scheduled for compaction on the next
+    /// commit (default 2 = < 50% live; F_DISK raises this to 4 = < 25% live to cut write amp).
+    sparse_denom: u64,
 }
 
 #[derive(Default)]
@@ -426,7 +438,10 @@ impl OwnerCache {
         if self.entries.len() <= MAX_CACHED_OWNERS {
             return;
         }
-        let excess = self.entries.len() - MAX_CACHED_OWNERS;
+        // Evict with 25% hysteresis so steady-state commits past `MAX_CACHED_OWNERS` do not run
+        // an O(MAX_CACHED_OWNERS) scan + `select_nth_unstable` on every single flush.
+        let target = MAX_CACHED_OWNERS - MAX_CACHED_OWNERS / 4;
+        let excess = self.entries.len() - target;
         let mut evictable: Vec<(u64, ExtentId)> = self
             .entries
             .iter()
@@ -559,6 +574,8 @@ impl Pages {
             size: root.size,
             cut,
             dirty: BTreeMap::new(),
+            dirty_buf: Vec::new(),
+            dirty_free: Vec::new(),
             holes: Vec::new(),
             region: None,
             stale: Vec::new(),
@@ -566,7 +583,12 @@ impl Pages {
             recent: BTreeMap::new(),
             owners: OwnerCache::default(),
             live_counts: HashMap::new(),
+            sparse_denom: 2,
         })
+    }
+
+    pub fn set_sparse_denom(&mut self, denom: u64) {
+        self.sparse_denom = denom.max(2);
     }
 
     fn block_size(&self) -> usize {
@@ -986,7 +1008,9 @@ impl Pages {
             let len = ((block_size - within as u64).min(end - at)) as usize;
             let out = &mut buf[(at - offset) as usize..][..len];
             match self.dirty.get(&index) {
-                Some(chunk) => out.copy_from_slice(&chunk[within..within + len]),
+                Some(&off) => {
+                    out.copy_from_slice(&self.dirty_buf[off + within..off + within + len])
+                }
                 None if self.discarded(index) => out.fill(0),
                 None if len == block_size as usize => {
                     self.read_committed(device, index, out).await?
@@ -1003,6 +1027,33 @@ impl Pages {
         Ok((end - offset) as usize)
     }
 
+    /// Allocates a `block_size`-byte slot in [`Self::dirty_buf`], reusing recycled slots first.
+    fn alloc_dirty_slot(&mut self, bs: usize, zero: bool) -> usize {
+        if let Some(off) = self.dirty_free.pop() {
+            if zero {
+                self.dirty_buf[off..off + bs].fill(0);
+            }
+            off
+        } else {
+            let off = self.dirty_buf.len();
+            self.dirty_buf.resize(off + bs, 0);
+            off
+        }
+    }
+
+    /// Returns recycled slots to [`Self::dirty_free`] and resets [`Self::dirty_buf`] when empty.
+    fn free_dirty_slots(&mut self, removed: BTreeMap<u64, usize>) {
+        if self.dirty.is_empty() {
+            self.dirty_buf.clear();
+            self.dirty_free.clear();
+            if self.dirty_buf.capacity() > 16 << 20 {
+                self.dirty_buf.shrink_to(16 << 20);
+            }
+        } else {
+            self.dirty_free.extend(removed.into_values());
+        }
+    }
+
     /// Chunk `index`, to be written: read in first, unless it is to be written whole.
     async fn dirty_chunk(
         &mut self,
@@ -1010,18 +1061,31 @@ impl Pages {
         index: u64,
         whole: bool,
     ) -> Result<&mut [u8], Error> {
-        if !self.dirty.contains_key(&index) {
-            let mut chunk = vec![0; self.block_size()].into_boxed_slice();
-            if self.discarded(index) {
-                self.undiscard(index);
-            } else if !whole {
-                self.load_chunks(device, index..index + 1).await?;
-                self.read_committed(device, index, &mut chunk).await?;
-                self.tree.trim();
-            }
-            self.dirty.insert(index, chunk);
-        }
-        Ok(self.dirty.get_mut(&index).unwrap())
+        let bs = self.block_size();
+        let off = if let Some(&off) = self.dirty.get(&index) {
+            off
+        } else if self.discarded(index) {
+            self.undiscard(index);
+            let off = self.alloc_dirty_slot(bs, true);
+            self.dirty.insert(index, off);
+            off
+        } else if whole {
+            let off = self.alloc_dirty_slot(bs, true);
+            self.dirty.insert(index, off);
+            off
+        } else {
+            // Perform all fallible loads/reads BEFORE allocating a slot in `dirty_buf`.
+            self.load_chunks(device, index..index + 1).await?;
+            let mut tmp = vec![0u8; bs];
+            let res = self.read_committed(device, index, &mut tmp).await;
+            self.tree.trim();
+            res?;
+            let off = self.alloc_dirty_slot(bs, false);
+            self.dirty_buf[off..off + bs].copy_from_slice(&tmp);
+            self.dirty.insert(index, off);
+            off
+        };
+        Ok(&mut self.dirty_buf[off..off + bs])
     }
 
     /// Makes `chunks` holes, which read as zeros, those within the contents: a commit stores them
@@ -1032,7 +1096,9 @@ impl Pages {
         let end = chunks.end.min(self::chunks(self.size, self.block_size()));
         let chunks = chunks.start..end.max(chunks.start);
         let mut after = self.dirty.split_off(&chunks.start);
-        self.dirty.append(&mut after.split_off(&chunks.end));
+        let tail = after.split_off(&chunks.end);
+        self.dirty.extend(tail);
+        self.free_dirty_slots(after);
         let mut discarded: Vec<Range<u64>> = Vec::new();
         let held = chunks.start..chunks.end.min(self.cut);
         if held.end.saturating_sub(held.start) <= 64 {
@@ -1081,13 +1147,15 @@ impl Pages {
             let len = ((block_size - within as u64).min(end - at)) as usize;
             let src = &data[(at - offset) as usize..][..len];
             if len == block_size as usize {
-                if let Some(chunk) = self.dirty.get_mut(&index) {
-                    chunk.copy_from_slice(src);
+                if let Some(&off) = self.dirty.get(&index) {
+                    self.dirty_buf[off..off + len].copy_from_slice(src);
                 } else {
                     if self.discarded(index) {
                         self.undiscard(index);
                     }
-                    self.dirty.insert(index, src.to_vec().into_boxed_slice());
+                    let off = self.alloc_dirty_slot(len, false);
+                    self.dirty_buf[off..off + len].copy_from_slice(src);
+                    self.dirty.insert(index, off);
                 }
             } else {
                 let chunk = self.dirty_chunk(device, index, false).await?;
@@ -1108,7 +1176,8 @@ impl Pages {
             if within > 0 {
                 self.dirty_chunk(device, kept - 1, false).await?[within..].fill(0);
             }
-            self.dirty.split_off(&kept);
+            let removed = self.dirty.split_off(&kept);
+            self.free_dirty_slots(removed);
             self.holes.retain_mut(|range| {
                 range.end = range.end.min(kept);
                 !range.is_empty()
@@ -1146,95 +1215,100 @@ impl Pages {
         let sparse_t0 = std::time::Instant::now();
         let mut rewritten: BTreeMap<u64, Box<[u8]>> = BTreeMap::new();
         let mut forced = BTreeSet::new();
-        let sparse_extents: Vec<(ExtentId, u32)> = self.committed.sparse.clone();
-        self.owners.load(device, block_size, sparse_extents.iter().copied()).await?;
-        let sparse_owned: Vec<(ExtentId, u32, Place)> = sparse_extents
-            .iter()
-            .flat_map(|(extent, _)| {
-                let owners = self.owners.get(extent);
-                (0..)
-                    .zip(owners.iter())
-                    .map(|(block, owner)| (*extent, block, (owner.level(), owner.index())))
-            })
-            .collect();
-        let places: Vec<Place> = sparse_owned.iter().map(|(_, _, place)| *place).collect();
-        let found = self.tree.lookup(device, &places).await?;
-        let mut sparse_reads: Vec<(ExtentId, u32, u64)> = Vec::new();
-        for ((extent, block, (level, index)), at) in sparse_owned.into_iter().zip(found) {
-            let live = at.is_some_and(|at| at.extent == extent && at.block == block);
-            if !live {
-                continue;
-            }
-            if level == 0 {
-                if index < self.cut
-                    && !self.dirty.contains_key(&index)
-                    && !self.discarded(index)
-                    && !rewritten.contains_key(&index)
-                {
-                    if let Some(chunk) = self.recent.get(&index) {
-                        rewritten.insert(index, chunk.clone());
-                    } else if let Some(mapped) =
-                        self.mapped(index * block_size as u64, block_size as u64)
-                    {
-                        let mut chunk = vec![0; block_size].into_boxed_slice();
-                        // SAFETY: `self.mapped` checked the window maps the chunk read-only,
-                        // valid until `mark_stale` (which requires `&mut self`).
-                        chunk.copy_from_slice(unsafe {
-                            std::slice::from_raw_parts(mapped, block_size)
-                        });
-                        rewritten.insert(index, chunk);
-                    } else {
-                        sparse_reads.push((extent, block, index));
-                    }
-                }
-            } else if in_new((level, index)) {
-                forced.insert((level, index));
-            }
-        }
-        if !sparse_reads.is_empty() {
-            // Coalesce contiguous live blocks within each sparse extent and read concurrently.
-            let max_run = (TRANSFER_PIECE / block_size).max(1);
-            let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
-            for (extent, block, index) in sparse_reads {
-                match runs.last_mut() {
-                    Some((e, start, indices))
-                        if *e == extent
-                            && *start + indices.len() as u32 == block
-                            && indices.len() < max_run =>
-                    {
-                        indices.push(index);
-                    }
-                    _ => runs.push((extent, block, vec![index])),
-                }
-            }
-            let mut fetches = futures::stream::iter(runs)
-                .map(|(extent, start, indices)| async move {
-                    let bytes = read_bytes(
-                        device,
-                        extent,
-                        u64::from(start) * block_size as u64,
-                        indices.len() * block_size,
-                    )
-                    .await?;
-                    Ok::<_, Error>((indices, bytes))
+        if !self.committed.sparse.is_empty() {
+            let sparse_extents: Vec<(ExtentId, u32)> = self.committed.sparse.clone();
+            self.owners.load(device, block_size, sparse_extents.iter().copied()).await?;
+            let sparse_owned: Vec<(ExtentId, u32, Place)> = sparse_extents
+                .iter()
+                .flat_map(|(extent, _)| {
+                    let owners = self.owners.get(extent);
+                    (0..)
+                        .zip(owners.iter())
+                        .map(|(block, owner)| (*extent, block, (owner.level(), owner.index())))
                 })
-                .buffered(READS_IN_FLIGHT);
-            while let Some(fetched) = fetches.next().await {
-                let (indices, bytes) = fetched?;
-                for (i, index) in indices.into_iter().enumerate() {
-                    let chunk =
-                        bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
-                    rewritten.insert(index, chunk);
+                .collect();
+            let places: Vec<Place> = sparse_owned.iter().map(|(_, _, place)| *place).collect();
+            let found = self.tree.lookup(device, &places).await?;
+            let mut sparse_reads: Vec<(ExtentId, u32, u64)> = Vec::new();
+            for ((extent, block, (level, index)), at) in sparse_owned.into_iter().zip(found) {
+                let live = at.is_some_and(|at| at.extent == extent && at.block == block);
+                if !live {
+                    continue;
+                }
+                if level == 0 {
+                    if index < self.cut
+                        && !self.dirty.contains_key(&index)
+                        && !self.discarded(index)
+                        && !rewritten.contains_key(&index)
+                    {
+                        if let Some(chunk) = self.recent.get(&index) {
+                            rewritten.insert(index, chunk.clone());
+                        } else if let Some(mapped) =
+                            self.mapped(index * block_size as u64, block_size as u64)
+                        {
+                            let mut chunk = vec![0; block_size].into_boxed_slice();
+                            // SAFETY: `self.mapped` checked the window maps the chunk read-only,
+                            // valid until `mark_stale` (which requires `&mut self`).
+                            chunk.copy_from_slice(unsafe {
+                                std::slice::from_raw_parts(mapped, block_size)
+                            });
+                            rewritten.insert(index, chunk);
+                        } else {
+                            sparse_reads.push((extent, block, index));
+                        }
+                    }
+                } else if in_new((level, index)) {
+                    forced.insert((level, index));
+                }
+            }
+            if !sparse_reads.is_empty() {
+                // Coalesce contiguous live blocks within each sparse extent and read concurrently.
+                let max_run = (TRANSFER_PIECE / block_size).max(1);
+                let mut runs: Vec<(ExtentId, u32, Vec<u64>)> = Vec::new();
+                for (extent, block, index) in sparse_reads {
+                    match runs.last_mut() {
+                        Some((e, start, indices))
+                            if *e == extent
+                                && *start + indices.len() as u32 == block
+                                && indices.len() < max_run =>
+                        {
+                            indices.push(index);
+                        }
+                        _ => runs.push((extent, block, vec![index])),
+                    }
+                }
+                let mut fetches = futures::stream::iter(runs)
+                    .map(|(extent, start, indices)| async move {
+                        let bytes = read_bytes(
+                            device,
+                            extent,
+                            u64::from(start) * block_size as u64,
+                            indices.len() * block_size,
+                        )
+                        .await?;
+                        Ok::<_, Error>((indices, bytes))
+                    })
+                    .buffered(READS_IN_FLIGHT);
+                while let Some(fetched) = fetches.next().await {
+                    let (indices, bytes) = fetched?;
+                    for (i, index) in indices.into_iter().enumerate() {
+                        let chunk =
+                            bytes[i * block_size..(i + 1) * block_size].to_vec().into_boxed_slice();
+                        rewritten.insert(index, chunk);
+                    }
                 }
             }
         }
         let sparse_chunks = rewritten.len() as u64;
         let plan_sparse_ns = sparse_t0.elapsed().as_nanos() as u64;
         let holes = self.holes.iter().flat_map(|range| range.clone().map(|index| (index, None)));
-        let written: BTreeMap<u64, Option<&[u8]>> = (self.dirty.iter().chain(&rewritten))
-            .map(|(index, chunk)| (*index, Some(&chunk[..])))
-            .chain(holes)
-            .collect();
+        let dirty_slices = self
+            .dirty
+            .iter()
+            .map(|(&index, &off)| (index, Some(&self.dirty_buf[off..off + block_size])));
+        let rewritten_slices = rewritten.iter().map(|(&index, chunk)| (index, Some(&chunk[..])));
+        let written: BTreeMap<u64, Option<&[u8]>> =
+            dirty_slices.chain(rewritten_slices).chain(holes).collect();
 
         // The nodes to write: above each chunk written, along the end's path if the tree's shape
         // changed, above chunks the last commit had that are cut, and the live nodes of sparse
@@ -1255,16 +1329,18 @@ impl Pages {
             above(&mut rebuilt, 1, (n - 1) / fanout);
         }
         let mut left = BTreeSet::new();
-        self.tree
-            .visit(device, self.cut..u64::MAX, |place @ (level, index), _| {
-                if !in_new(place) || level == 0 {
-                    left.insert(place);
-                }
-                if level == 0 && index < n {
-                    above(&mut rebuilt, 1, index / fanout);
-                }
-            })
-            .await?;
+        if self.cut < old_n {
+            self.tree
+                .visit(device, self.cut..u64::MAX, |place @ (level, index), _| {
+                    if !in_new(place) || level == 0 {
+                        left.insert(place);
+                    }
+                    if level == 0 && index < n {
+                        above(&mut rebuilt, 1, index / fanout);
+                    }
+                })
+                .await?;
+        }
         for (level, index) in forced {
             above(&mut rebuilt, level, index);
         }
@@ -1339,7 +1415,9 @@ impl Pages {
             live_updates.push((extent, remaining));
             match remaining {
                 0 => dead.push(extent),
-                live if (live as u64) * 2 < blocks as u64 => sparse.push((extent, blocks)),
+                live if (live as u64) * self.sparse_denom < blocks as u64 => {
+                    sparse.push((extent, blocks))
+                }
                 _ => {}
             }
         }
@@ -1541,9 +1619,11 @@ impl Pages {
         let height = counts.len() as u32 - 1;
         let tree = &mut self.tree;
         let now = tree.next_tick();
-        tree.nodes.retain(|(level, index), _| {
-            *level <= height && *index < counts.get(*level as usize).copied().unwrap_or(0)
-        });
+        if height < tree.height() || n < old_n {
+            tree.nodes.retain(|(level, index), _| {
+                *level <= height && *index < counts.get(*level as usize).copied().unwrap_or(0)
+            });
+        }
         for (place, node) in nodes {
             match node {
                 Some(node) => tree.nodes.insert(place, (now, node)),
@@ -1557,20 +1637,38 @@ impl Pages {
         let dirty = std::mem::take(&mut self.dirty);
         let holes = std::mem::take(&mut self.holes);
         if self.region.is_none() {
+            self.dirty_buf.clear();
+            self.dirty_free.clear();
+            if self.dirty_buf.capacity() > 16 << 20 {
+                self.dirty_buf.shrink_to(16 << 20);
+            }
             return;
         }
         self.mark_stale(merged(changed));
         // What it wrote of what the region maps as before it, to read until mapped again: of the
         // chunks it holds a copy of already, and others while it holds fewer than REMAP_BATCH.
         self.recent.retain(|index, _| *index < cut.min(n));
-        let zeros = || vec![0; self.tree.block_size].into_boxed_slice();
+        let bs = self.tree.block_size;
+        let zeros = || vec![0; bs].into_boxed_slice();
         let discarded = holes.into_iter().flatten().filter(|index| self.is_stale(*index));
         let discarded: Vec<_> = discarded.map(|index| (index, zeros())).collect();
-        for (index, chunk) in dirty.into_iter().chain(discarded) {
+        for (index, off) in dirty {
+            let kept = self.recent.len() < REMAP_BATCH as usize || self.recent.contains_key(&index);
+            if index < n && self.is_stale(index) && kept {
+                let chunk = self.dirty_buf[off..off + bs].to_vec().into_boxed_slice();
+                self.recent.insert(index, chunk);
+            }
+        }
+        for (index, chunk) in discarded {
             let kept = self.recent.len() < REMAP_BATCH as usize || self.recent.contains_key(&index);
             if index < n && self.is_stale(index) && kept {
                 self.recent.insert(index, chunk);
             }
+        }
+        self.dirty_buf.clear();
+        self.dirty_free.clear();
+        if self.dirty_buf.capacity() > 16 << 20 {
+            self.dirty_buf.shrink_to(16 << 20);
         }
     }
 }
