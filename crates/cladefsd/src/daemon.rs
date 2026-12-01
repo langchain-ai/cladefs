@@ -121,6 +121,11 @@ pub struct Daemon {
     pub(super) migrations: migration::State,
     /// Active ephemeral-to-bucket promotion state (board 14975).
     pub(super) promotions: promote::State,
+    /// Live `ServeMemory` backends keyed by canonical cell directory path, allowing
+    /// `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
+    /// without killing its VM process.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(super) memory_backends: crate::memory_backend::LiveBackends,
     /// Active VM connection reports for `GetStats` and `/metrics`.
     pub(super) stats_reports: Mutex<Vec<Weak<stats::Report>>>,
     /// Process memory budget and RSS/CPU sample state.
@@ -189,6 +194,8 @@ impl Daemon {
             peers_served: peers::PartsServed::default(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            memory_backends: crate::memory_backend::LiveBackends::new(),
             stats_reports: Mutex::new(Vec::new()),
             process: process::State::new(),
             stats_written: AtomicU64::new(0),
