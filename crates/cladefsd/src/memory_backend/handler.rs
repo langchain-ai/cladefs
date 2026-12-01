@@ -32,7 +32,8 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -714,12 +715,148 @@ enum Event {
 const MAX_HANDSHAKE_REGIONS: usize = 64;
 const MAX_HANDSHAKE_RAM_BYTES: u64 = 1 << 40;
 
+/// Per-daemon registry of active `ServeMemory` handlers keyed by canonical cell directory path,
+/// enabling `PromoteEphemeralCell` to swap an open ephemeral `Kind::Memory` cell to bucket-backed
+/// without disconnecting Firecracker.
+pub(crate) struct LiveBackends {
+    next_id: AtomicU64,
+    entries: Mutex<HashMap<PathBuf, LiveBackendHandle>>,
+}
+
+impl LiveBackends {
+    pub(crate) fn new() -> Self {
+        Self { next_id: AtomicU64::new(1), entries: Mutex::new(HashMap::new()) }
+    }
+
+    pub(crate) fn get(&self, path: &std::path::Path) -> Option<LiveBackendHandle> {
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner).get(path).cloned()
+    }
+
+    fn register(
+        &self,
+        daemon: &Arc<crate::Daemon>,
+        path: PathBuf,
+        tx: mpsc::Sender<SwapRequest>,
+        bell: Arc<Bell>,
+        arena: Arc<cladefs_core::pages::Arena>,
+    ) -> LiveGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let handle = LiveBackendHandle { id, tx, bell, arena };
+        self.entries.lock().unwrap_or_else(PoisonError::into_inner).insert(path.clone(), handle);
+        LiveGuard { daemon: Arc::clone(daemon), path, id }
+    }
+
+    fn unregister(&self, path: &std::path::Path, id: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.get(path).is_some_and(|entry| entry.id == id) {
+            entries.remove(path);
+        }
+    }
+}
+
+struct LiveGuard {
+    daemon: Arc<crate::Daemon>,
+    path: PathBuf,
+    id: u64,
+}
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.daemon.memory_backends.unregister(&self.path, self.id);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct LiveBackendHandle {
+    id: u64,
+    tx: mpsc::Sender<SwapRequest>,
+    bell: Arc<Bell>,
+    arena: Arc<cladefs_core::pages::Arena>,
+}
+
+struct SwapRequest {
+    released: tokio::sync::oneshot::Sender<()>,
+    reopen: tokio::sync::oneshot::Receiver<ReopenCell>,
+}
+
+struct ReopenCell {
+    embedded: Result<Arc<EmbeddedCell>, String>,
+    ack: tokio::sync::oneshot::Sender<Result<(), String>>,
+}
+
+/// Active pause held by `PromoteEphemeralCell` while a live `ServeMemory` handler has dropped its
+/// `BlockDevice` / `OpenCell` / `EmbeddedCell` and waits for the reopened cell.
+pub(crate) struct PausedBackend {
+    arena: Arc<cladefs_core::pages::Arena>,
+    reopen: Option<tokio::sync::oneshot::Sender<ReopenCell>>,
+}
+
+impl LiveBackendHandle {
+    /// Asks the live `ServeMemory` handler to drop its memory-cell handles and park until
+    /// [`PausedBackend::resume`] or [`PausedBackend::abort`] is called. Returns `None` if the
+    /// handler exited before accepting the swap.
+    pub(crate) async fn pause_for_swap(&self) -> Option<PausedBackend> {
+        let (released_tx, released_rx) = tokio::sync::oneshot::channel();
+        let (reopen_tx, reopen_rx) = tokio::sync::oneshot::channel();
+        if self.tx.send(SwapRequest { released: released_tx, reopen: reopen_rx }).is_err() {
+            return None;
+        }
+        self.bell.ring();
+        released_rx.await.ok()?;
+        Some(PausedBackend { arena: Arc::clone(&self.arena), reopen: Some(reopen_tx) })
+    }
+}
+
+impl PausedBackend {
+    pub(crate) fn arena(&self) -> &Arc<cladefs_core::pages::Arena> {
+        &self.arena
+    }
+
+    /// Hands `embedded` back to the parked `ServeMemory` handler and waits until it has reopened
+    /// `BlockDevice` and rebound all cached memory extents.
+    pub(crate) async fn resume(mut self, embedded: Arc<EmbeddedCell>) -> Result<(), String> {
+        let Some(reopen) = self.reopen.take() else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        if reopen.send(ReopenCell { embedded: Ok(embedded), ack: ack_tx }).is_err() {
+            return Ok(());
+        }
+        match ack_rx.await {
+            Ok(res) => res,
+            // Handler exited concurrently while finishing the swap.
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Wakes the parked `ServeMemory` handler with a fatal error when the cell cannot be reopened
+    /// (for example after an uncertain bucket head swap with `PROMOTING_MARKER` still on disk).
+    pub(crate) fn abort(mut self, reason: String) {
+        if let Some(reopen) = self.reopen.take() {
+            let (ack_tx, _ack_rx) = tokio::sync::oneshot::channel();
+            let _ = reopen.send(ReopenCell { embedded: Err(reason), ack: ack_tx });
+        }
+    }
+}
+
+/// The live memory cell handles owned by [`Vm`]. Field declaration order is load-bearing:
+/// `blocks` (which holds `OpenCellDevice` -> `Arc<OpenCell>` + `Arc<EmbeddedCell>`) drops first,
+/// then `cell`, then `embedded` (which triggers `EmbeddedCell::drop` and releases `daemon.table`).
+struct MemoryHandle {
+    blocks: Arc<BlockDevice>,
+    cell: Arc<OpenCell>,
+    embedded: Arc<EmbeddedCell>,
+}
+
 /// One VM's memory, served.
 struct Vm {
     tenant: Arc<Tenant>,
-    embedded: Arc<EmbeddedCell>,
-    cell: Arc<OpenCell>,
-    blocks: Arc<BlockDevice>,
+    /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
+    _live_guard: LiveGuard,
+    /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
+    swaps: Receiver<SwapRequest>,
+    /// Open memory cell handles; `None` only while parked inside [`Vm::handle_swap`].
+    memory: Option<MemoryHandle>,
     /// Frames to the VM process, from this thread and the reader.
     writer: Arc<Mutex<UnixStream>>,
     filling: Filling,
@@ -854,18 +991,28 @@ impl Vm {
         }
         let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
         let (requests, windows) = mpsc::channel();
+        let (swaps_tx, swaps) = mpsc::channel();
+        let bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+        let cell_key = crate::cells::cell_dir_key(cell.path());
+        let live_guard = tenant.daemon().memory_backends.register(
+            tenant.daemon(),
+            cell_key,
+            swaps_tx,
+            bell.clone(),
+            tenant.memory_arena().clone(),
+        );
         let mut vm = Self {
             tenant,
-            embedded,
-            cell,
-            blocks,
+            _live_guard: live_guard,
+            swaps,
+            memory: Some(MemoryHandle { blocks, cell, embedded }),
             writer: writer.clone(),
             filling,
             regions: regions.into_iter().map(Region::new).collect(),
             events: mpsc::sync_channel(0).1,
             windows,
             registered: None,
-            bell: Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?),
+            bell,
             persist_due: None,
             #[cfg(target_os = "linux")]
             pending_faults: std::collections::VecDeque::new(),
@@ -936,13 +1083,25 @@ impl Vm {
         Ok(vm)
     }
 
+    fn memory(&self) -> &MemoryHandle {
+        self.memory.as_ref().expect("memory cell is attached outside handle_swap")
+    }
+
+    fn cell(&self) -> &Arc<OpenCell> {
+        &self.memory().cell
+    }
+
+    fn blocks(&self) -> &Arc<BlockDevice> {
+        &self.memory().blocks
+    }
+
     /// Lists guest RAM region `index` at handshake: contiguous `Entry::Zeros` for all-hole
     /// top-level spans (so fresh boots and untouched restored RAM take zero UFFD faults and avoid
     /// per-node VMA fragmentation; board 15224), and `Entry::Lazy` for populated spans.
     fn initial_ram_entries(&self, index: usize, max_entries: usize) -> Result<Vec<Entry>, String> {
         let region = &self.regions[index];
         initial_entries_for(
-            &self.blocks,
+            self.blocks(),
             region.image_at,
             region.described.size as u64,
             max_entries,
@@ -1031,7 +1190,7 @@ impl Vm {
         match &region.kind {
             RegionKind::Disk(disk) => (disk.cell.clone(), disk.blocks.clone(), 0),
             RegionKind::GuestRam { .. } | RegionKind::Unattached => {
-                (self.cell.clone(), self.blocks.clone(), region.image_at)
+                (self.cell().clone(), self.blocks().clone(), region.image_at)
             }
         }
     }
@@ -2019,6 +2178,10 @@ impl Vm {
             if crate::drain::draining(self.tenant.daemon()) {
                 return Err("the daemon drains".into());
             }
+            if let Ok(req) = self.swaps.try_recv() {
+                self.handle_swap(req)?;
+                continue;
+            }
             #[cfg(target_os = "linux")]
             if let Some(fault) = self.pending_faults.pop_front() {
                 self.fault(fault)?;
@@ -2031,6 +2194,10 @@ impl Vm {
             // Always check events and window requests even after serving a fault so heavy
             // vCPU faulting never starves pending `COMMIT` / `Persist` requests.
             let _ = self.wait()?;
+            if let Ok(req) = self.swaps.try_recv() {
+                self.handle_swap(req)?;
+                continue;
+            }
             match self.events.try_recv() {
                 Ok(Event::Persist(asked)) => self.persist(asked)?,
                 // Between maps, no answer is due.
@@ -2080,6 +2247,70 @@ impl Vm {
                     self.window(request)?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Temporarily releases this handler's memory cell handles so `PromoteEphemeralCell` can cut
+    /// over the closed cell directory (ephemeral -> bucket-backed), then reattaches the reopened
+    /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
+    fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
+        // Drop `blocks`, `cell`, then `embedded` (in field order) so `EmbeddedCell::drop` stops
+        // `flush_behind`, flushes and closes `OpenCell`, and releases `daemon.table`.
+        drop(self.memory.take());
+        let _ = req.released.send(());
+        let ReopenCell { embedded, ack } = req
+            .reopen
+            .blocking_recv()
+            .map_err(|_| "memory cell promotion ended before reopening cell".to_owned())?;
+        let embedded = match embedded {
+            Ok(embedded) => embedded,
+            Err(err) => {
+                let _ = ack.send(Err(err.clone()));
+                return Err(err);
+            }
+        };
+        let cell = embedded.open_cell().clone();
+        let blocks = match open_blocks(&embedded) {
+            Ok(blocks) => blocks,
+            Err(err) => {
+                let _ = ack.send(Err(err.clone()));
+                return Err(err);
+            }
+        };
+        self.memory = Some(MemoryHandle { blocks, cell, embedded });
+        let rebound = self.rebind_memory_extents();
+        let _ = ack.send(rebound.clone());
+        rebound
+    }
+
+    /// Re-registers `self.cell()` on every `CachedExtent` still referenced by guest RAM or
+    /// restored `Mapped::Image` window pieces so parts evicted after a live promotion swap page
+    /// back in through the new bucket-backed `OpenCell` rather than the dropped ephemeral one.
+    fn rebind_memory_extents(&self) -> Result<(), String> {
+        let mut extents: BTreeSet<ExtentId> = BTreeSet::new();
+        for region in &self.regions {
+            match &region.kind {
+                RegionKind::GuestRam { nodes } => {
+                    for piece in region.pieces.values() {
+                        extents.insert(piece.cached.extent());
+                    }
+                    for placed in nodes.values() {
+                        let items = placed.0.lock().unwrap_or_else(PoisonError::into_inner);
+                        for (cached, _, _) in items.iter() {
+                            extents.insert(cached.extent());
+                        }
+                    }
+                }
+                RegionKind::Disk(_) | RegionKind::Unattached => {}
+            }
+        }
+        let cell = self.cell();
+        for extent in extents {
+            // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
+            self.runtime
+                .block_on(cell.rebind_cached(extent))
+                .map_err(|errno| format!("rebinding cached memory extent {extent:?}: {errno:?}"))?;
         }
         Ok(())
     }
@@ -2667,7 +2898,7 @@ impl Vm {
         let _deadline = Deadline::arm(&self.peer, &self.writer, self.persist_deadline)
             .map_err(|err| format!("a persist's deadline: {err}"))?;
         let kept = self.keep_private(asked).and_then(|kept| {
-            self.blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
+            self.blocks().flush().map_err(|err| format!("committing its image: {err:#}"))?;
             Ok((kept, self.version()?))
         });
         let result = match kept {
@@ -2679,9 +2910,12 @@ impl Vm {
             }
             Err(err) => {
                 log::error!("cladefsd: persisting a VM's memory: {err}");
-                // Discard any uncommitted writes, discards, or resize staged on `self.blocks` so a
-                // later persist cannot commit bytes from this failed attempt (review 242 finding 1261).
-                self.blocks = open_blocks(&self.embedded)?;
+                // Discard any uncommitted writes, discards, staged batches, or resize staged on
+                // `self.blocks` so a later persist cannot commit bytes from this failed attempt
+                // and staged extents are freed promptly (review 242 finding 1261, board 15220).
+                let _ = self.memory().blocks.abort_staged();
+                let fresh = open_blocks(&self.memory().embedded)?;
+                self.memory.as_mut().expect("memory cell attached").blocks = fresh;
                 serde_json::json!({ "error": err })
             }
         };
@@ -2700,7 +2934,7 @@ impl Vm {
                 Err("private pages sent by a VM process whose memory is read here".into())
             }
             (Filling::Eager, Some((pages, file))) => {
-                keep_sent_pages(&self.regions, &self.blocks, pages, &file)
+                keep_sent_pages(&self.regions, self.blocks(), pages, &file)
             }
             (Filling::Eager, None) => {
                 Err("a persist without its private pages, from a VM process that sends them".into())
@@ -2718,7 +2952,7 @@ impl Vm {
         let ps = page_size();
         let zeros = vec![0u8; ps as usize];
         std::thread::scope(|scope| {
-            let (peer, regions, blocks) = (&self.peer, &self.regions[..], &*self.blocks);
+            let (peer, regions, blocks) = (&self.peer, &self.regions[..], &**self.blocks());
             let keeping = scope.spawn(move || keep_private_pages(peer, regions, blocks));
             let mut faulted: Result<(), String> = Ok(());
             // No return while it runs: the scope would wait for it.
@@ -2754,11 +2988,11 @@ impl Vm {
     /// fields), or 0 and what the checkpoint committed, ephemeral, as a memory cell's snapshot
     /// was answered before (`memory_cell`).
     fn version(&self) -> Result<serde_json::Value, String> {
-        let cell = self.cell.cell();
-        if self.cell.is_ephemeral() {
+        let cell = self.cell().cell();
+        if self.cell().is_ephemeral() {
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             let committed = (self.runtime)
-                .block_on(Box::pin(self.cell.quiesce_ephemeral()))
+                .block_on(Box::pin(self.cell().quiesce_ephemeral()))
                 .map_err(|err| format!("checkpointing its memory cell: {err:#}"))?;
             return Ok(serde_json::json!({
                 "tenant": cell.tenant, "cell": cell.id, "version": 0,
@@ -2767,7 +3001,7 @@ impl Vm {
         }
         // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let version = (self.runtime)
-            .block_on(Box::pin(self.cell.make_version(None)))
+            .block_on(Box::pin(self.cell().make_version(None)))
             .map_err(|err| format!("making a version of its memory cell: {err:#}"))?;
         let version = CellVersion { tenant: cell.tenant, cell: cell.id, version };
         let mut result = serde_json::to_value(version).expect("a version as JSON");
@@ -2956,6 +3190,10 @@ fn keep_private_pages(
     let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
     let mut kept = Kept { nodes: BTreeSet::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
+    // Stage every `DIFF_WINDOW` (16 MiB) of guest pages written so `BlockDevice`'s uncommitted
+    // dirty-page map stays bounded even when persisting multi-GiB VMs, without publishing a root
+    // before the persist finishes.
+    let mut staged_bytes = 0u64;
     for (index, region) in regions.iter().enumerate() {
         // Pmem windows (attached disks or unattached) are not part of the VM's memory cell.
         if region.is_window() {
@@ -2975,6 +3213,11 @@ fn keep_private_pages(
                     .map_err(|err| format!("reading its memory at {at:#x}: {err}"))?;
                 write_pages(blocks, region.image_at + (at - base), bytes, ps)?;
                 at += bytes.len() as u64;
+                staged_bytes += bytes.len() as u64;
+                if staged_bytes >= DIFF_WINDOW {
+                    blocks.stage().map_err(|err| format!("staging persisted memory: {err:#}"))?;
+                    staged_bytes = 0;
+                }
             }
             let node_of = |at: u64| (described.offset + (at - base)) / node_bytes(blocks);
             let nodes = node_of(run.start)..=node_of(run.end - 1);
@@ -3577,9 +3820,11 @@ fn keep_sent_pages(
     })
     .map_err(|err| format!("its private pages: {err}"))?;
 
-    // Pass 2: stream runs and write pages into `blocks`.
+    // Pass 2: stream runs and write pages into `blocks`, staging every `DIFF_WINDOW` so
+    // `BlockDevice`'s uncommitted dirty-page map stays bounded on large VMs.
     let mut kept = Kept { nodes: BTreeSet::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
+    let mut staged_bytes = 0u64;
     protocol::for_each_private_run(file, pages, ps, end, |run, mut from| {
         let (index, region) = region_of(&run)?;
         let mut at = run.start;
@@ -3590,6 +3835,11 @@ fn keep_sent_pages(
                 .map_err(std::io::Error::other)?;
             at += bytes.len() as u64;
             from += bytes.len() as u64;
+            staged_bytes += bytes.len() as u64;
+            if staged_bytes >= DIFF_WINDOW {
+                blocks.stage().map_err(std::io::Error::other)?;
+                staged_bytes = 0;
+            }
         }
         let node_of = |at: u64| at / node_bytes(blocks);
         let nodes = node_of(run.start)..=node_of(run.end - 1);

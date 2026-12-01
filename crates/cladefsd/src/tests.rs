@@ -9233,9 +9233,10 @@ fn promote_ephemeral_precopy_while_open_and_abort() {
     );
 }
 
-/// Board 14975: promotion refuses memory cells and already-bucket-backed cells (`ENOTSUP`), blocks
-/// opens while `PROMOTING_MARKER` is present (`EBUSY`), and recovers cleanly on retry if a crash
-/// interrupted local directory flipping after the bucket head swapped.
+/// Board 14975: promotion supports closed ephemeral memory cells as well as disk cells, refuses
+/// already-bucket-backed cells (`ENOTSUP`), blocks opens while `PROMOTING_MARKER` is present
+/// (`EBUSY`), and recovers cleanly on retry if a crash interrupted local directory flipping after
+/// the bucket head swapped.
 #[cfg(not(madsim))]
 #[test]
 fn promote_ephemeral_crash_recovery_and_refusals() {
@@ -9248,9 +9249,9 @@ fn promote_ephemeral_crash_recovery_and_refusals() {
     std::thread::spawn(move || serve(listener));
     let daemon = crate::Daemon::process();
 
-    // Ephemeral memory cell is refused (`ENOTSUP`, disk cells only).
+    // Closed ephemeral memory cell promotes cleanly into the bucket.
     let mem_path = dir.path().join("mem-ephemeral");
-    control(cladefs_core::OpenCell::create_ephemeral_closed_on(
+    let mem_id = control(cladefs_core::OpenCell::create_ephemeral_closed_on(
         &daemon.host,
         &mem_path,
         1 << 20,
@@ -9259,8 +9260,9 @@ fn promote_ephemeral_crash_recovery_and_refusals() {
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
-    let err = control(crate::promote::promote_on(daemon, mem_path.clone(), 0)).unwrap_err();
-    assert_eq!(crate::control::errno(&err), Some(Errno::ENOTSUP));
+    let promoted = control(crate::promote::promote_on(daemon, mem_path.clone(), 0)).unwrap();
+    assert_eq!(promoted.cell, mem_id);
+    assert!(!local_cell::host_ephemeral(&mem_path).unwrap());
 
     // Bucket-backed cell is refused (`ENOTSUP`).
     let bucket_path = dir.path().join("already-bucket");

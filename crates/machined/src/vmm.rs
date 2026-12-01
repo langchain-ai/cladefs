@@ -2,27 +2,30 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! machined's one seam over its machines' VMs: a running machine ([`Vm`]), its vsock socket,
-//! stopped. Nothing else of machined touches a VM.
+//! machined's one seam over its machines' VMs: a running (or suspended) machine ([`Vm`]), its
+//! vsock socket, and its live-migration commands (`pause`, `resume`, `snapshot`, `release_cells`,
+//! `reopen_cells`, `restore`). Nothing else of machined touches a VM.
 //!
 //! Each machine's VM runs in a helper process of its own (`crate::helper`, board 13460), which
 //! machined starts from the helper binary beside it and speaks to over the helper's standard
-//! input (`helper::wire`): machined keeps no VM, so it runs as many as the host takes
-//! (Hypervisor.framework gives a process one), and a helper that dies ends its machine, with what
-//! killed it said, while machined lives on. A helper is machined's: it ends with machined's end
-//! of its socket.
+//! input (`helper::wire`).
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{oneshot, watch};
-use tonic::Status;
+use tonic::{Code, Status};
 
-use crate::helper::wire::{self, Event, How, event};
+use crate::helper::wire::{
+    self, Command, Event, How, Reply, SnapshotCmd, SnapshotReply, command, event,
+};
+use crate::proto;
 
 /// How a machine ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,19 +40,23 @@ pub(crate) enum Ended {
     Failed(String),
 }
 
-/// A running machine, in its helper. Dropping it stops it, and kills its helper.
+/// A running (or suspended) machine, in its helper. Dropping it stops it, and kills its helper.
 pub(crate) struct Vm {
     /// Its helper's process ID.
     pid: u32,
     vsock_socket: PathBuf,
+    cpu_fingerprint: String,
     shared: Arc<Shared>,
     ended: watch::Receiver<Option<Ended>>,
+    next_cmd: AtomicU64,
 }
 
 /// What a [`Vm`] and the task reading its helper share.
 struct Shared {
     /// machined's end of the helper's socket; None once the helper is gone.
     to: tokio::sync::Mutex<Option<OwnedWriteHalf>>,
+    /// In-flight commands awaiting their [`Reply`] from the helper.
+    pending: Mutex<HashMap<u64, oneshot::Sender<Reply>>>,
 }
 
 /// The helper binary of this machined: `machined-vm`, beside machined's own.
@@ -58,17 +65,57 @@ pub(crate) fn default_helper() -> std::io::Result<PathBuf> {
 }
 
 impl Vm {
-    /// Starts `helper` and has it make the machine of `spec` (its paths in `images`), serving its
-    /// vsock at `vsock_socket`, its console written to `console`: once the machine runs, or why
-    /// it didn't (BOOT_FAILED's detail).
+    /// Starts `helper` and boots the machine of `spec` (its paths in `images`).
     pub(crate) async fn start(
         helper: &Path,
-        spec: crate::proto::MachineSpec,
+        spec: proto::MachineSpec,
         images: &Path,
         cladefs_socket: &Path,
         vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
+        let start = wire::Start {
+            protocol: wire::PROTOCOL,
+            spec: Some(spec),
+            images: images.to_string_lossy().into_owned(),
+            vsock_socket: vsock_socket.to_string_lossy().into_owned(),
+            cladefs_socket: cladefs_socket.to_string_lossy().into_owned(),
+            restore: None,
+        };
+        let (vm, _restored) = Self::spawn(helper, start, vsock_socket, console).await?;
+        Ok(vm)
+    }
+
+    /// Starts `helper` and restores a machine from a snapshot, returning `(Vm, restored_spec)`.
+    pub(crate) async fn restore(
+        helper: &Path,
+        restore: wire::Restore,
+        images: &Path,
+        cladefs_socket: &Path,
+        vsock_socket: PathBuf,
+        console: impl Write + Send + 'static,
+    ) -> Result<(Self, proto::MachineSpec), Status> {
+        let start = wire::Start {
+            protocol: wire::PROTOCOL,
+            spec: None,
+            images: images.to_string_lossy().into_owned(),
+            vsock_socket: vsock_socket.to_string_lossy().into_owned(),
+            cladefs_socket: cladefs_socket.to_string_lossy().into_owned(),
+            restore: Some(restore),
+        };
+        let (vm, restored) = Self::spawn(helper, start, vsock_socket, console).await?;
+        let spec = restored.ok_or_else(|| {
+            Status::internal("helper restored a machine without reporting its spec")
+        })?;
+        Ok((vm, spec))
+    }
+
+    async fn spawn(
+        helper: &Path,
+        start: wire::Start,
+        vsock_socket: PathBuf,
+        console: impl Write + Send + 'static,
+    ) -> Result<(Self, Option<proto::MachineSpec>), Status> {
         let (ours, theirs) = std::os::unix::net::UnixStream::pair()
             .map_err(|e| Status::resource_exhausted(format!("a helper's socket: {e}")))?;
         let mut child = tokio::process::Command::new(helper)
@@ -86,14 +133,10 @@ impl Vm {
         let (mut from, to) = tokio::net::UnixStream::from_std(ours)
             .map_err(|e| Status::internal(format!("a helper's socket: {e}")))?
             .into_split();
-        let start = wire::Start {
-            protocol: wire::PROTOCOL,
-            spec: Some(spec),
-            images: images.to_string_lossy().into_owned(),
-            vsock_socket: vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket: cladefs_socket.to_string_lossy().into_owned(),
-        };
-        let shared = Arc::new(Shared { to: tokio::sync::Mutex::new(Some(to)) });
+        let shared = Arc::new(Shared {
+            to: tokio::sync::Mutex::new(Some(to)),
+            pending: Mutex::new(HashMap::new()),
+        });
         let sent = async {
             let mut to = shared.to.lock().await;
             wire::write(to.as_mut().expect("just made"), &start).await
@@ -103,8 +146,7 @@ impl Vm {
         let (ended_tx, ended) = watch::channel(None);
         let reading = shared.clone();
         tokio::spawn(async move {
-            let how = read_events(&mut from, started_tx, console).await;
-            // A helper that said nothing of its end: its exit says why.
+            let how = read_events(&mut from, started_tx, &reading, console).await;
             let how = match how {
                 Some(how) => how,
                 None => {
@@ -116,14 +158,14 @@ impl Vm {
                 }
             };
             reading.to.lock().await.take();
-            // Its process gone too, before anyone hears its machine ended.
+            reading.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
             if let Err(e) = child.wait().await {
                 log::warn!("machined: waiting for a helper: {e}");
             }
             ended_tx.send_replace(Some(how));
         });
-        match started.await {
-            Ok(Ok(())) => {}
+        let started = match started.await {
+            Ok(Ok(started)) => started,
             Ok(Err(status)) => return Err(status),
             Err(_) => {
                 let mut ended = ended.clone();
@@ -134,7 +176,17 @@ impl Vm {
                 }));
             }
         };
-        Ok(Self { pid, vsock_socket, shared, ended })
+        Ok((
+            Self {
+                pid,
+                vsock_socket,
+                cpu_fingerprint: started.cpu_fingerprint,
+                shared,
+                ended,
+                next_cmd: AtomicU64::new(1),
+            },
+            started.restored_spec,
+        ))
     }
 
     /// Its helper's process ID.
@@ -147,10 +199,70 @@ impl Vm {
         &self.vsock_socket
     }
 
+    /// The host CPU fingerprint reported by the helper.
+    pub(crate) fn cpu_fingerprint(&self) -> &str {
+        &self.cpu_fingerprint
+    }
+
     /// Stops the machine (its helper then frees it and ends): [`wait`](Self::wait) says when.
     pub(crate) fn stop(&self) {
         let shared = self.shared.clone();
         tokio::spawn(async move { send_stop(&shared).await });
+    }
+
+    /// Pauses the machine's vCPUs and device thread.
+    pub(crate) async fn pause(&self) -> Result<(), Status> {
+        self.command(command::Kind::Pause(wire::Empty {})).await.map(|_| ())
+    }
+
+    /// Resumes the paused machine.
+    pub(crate) async fn resume(&self) -> Result<(), Status> {
+        self.command(command::Kind::Resume(wire::Empty {})).await.map(|_| ())
+    }
+
+    /// Takes a snapshot of the paused machine.
+    pub(crate) async fn snapshot(&self, cmd: SnapshotCmd) -> Result<SnapshotReply, Status> {
+        self.command(command::Kind::Snapshot(cmd))
+            .await?
+            .ok_or_else(|| Status::internal("helper answered Snapshot without a result"))
+    }
+
+    /// Releases the paused machine's extent store cells.
+    pub(crate) async fn release_cells(&self) -> Result<(), Status> {
+        self.command(command::Kind::ReleaseCells(wire::Empty {})).await.map(|_| ())
+    }
+
+    /// Reopens the paused machine's released extent store cells.
+    pub(crate) async fn reopen_cells(&self) -> Result<(), Status> {
+        self.command(command::Kind::ReopenCells(wire::Empty {})).await.map(|_| ())
+    }
+
+    async fn command(&self, kind: command::Kind) -> Result<Option<SnapshotReply>, Status> {
+        let id = self.next_cmd.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = oneshot::channel();
+        self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
+        let write_res = {
+            let mut to = self.shared.to.lock().await;
+            match to.as_mut() {
+                Some(w) => wire::write(w, &Command { id, kind: Some(kind) }).await,
+                None => Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "the machine's helper has exited",
+                )),
+            }
+        };
+        if let Err(e) = write_res {
+            self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+            return Err(Status::failed_precondition(format!("machine helper unavailable: {e}")));
+        }
+        let reply = rx.await.map_err(|_| {
+            Status::failed_precondition("the machine's helper exited while handling the request")
+        })?;
+        let code = Code::from_i32(reply.code);
+        if code != Code::Ok {
+            return Err(Status::new(code, reply.message));
+        }
+        Ok(reply.snapshot)
     }
 
     /// Waits until the machine has ended and its helper is gone; says how.
@@ -170,7 +282,9 @@ impl Drop for Vm {
 /// Tells the helper to stop the machine, if it is still there.
 async fn send_stop(shared: &Shared) {
     if let Some(to) = shared.to.lock().await.as_mut()
-        && let Err(e) = wire::write(to, &wire::Empty {}).await
+        && let Err(e) =
+            wire::write(to, &Command { id: 0, kind: Some(command::Kind::Stop(wire::Empty {})) })
+                .await
     {
         log::debug!("machined: a helper's socket: {e}");
     }
@@ -180,7 +294,8 @@ async fn send_stop(shared: &Shared) {
 /// without saying.
 async fn read_events(
     from: &mut tokio::net::unix::OwnedReadHalf,
-    started: oneshot::Sender<Result<(), Status>>,
+    started: oneshot::Sender<Result<wire::Started, Status>>,
+    shared: &Shared,
     mut console: impl Write,
 ) -> Option<Ended> {
     let mut started = Some(started);
@@ -195,15 +310,20 @@ async fn read_events(
             }
         };
         match event {
-            event::Kind::Started(_) => {
+            event::Kind::Started(info) => {
                 if let Some(started) = started.take() {
-                    // The starter may have gone; the machine runs, and is stopped as its Vm goes.
-                    let _ = started.send(Ok(()));
+                    let _ = started.send(Ok(info));
                 }
             }
             event::Kind::Console(data) => {
-                // The console keeps what it can: a write never fails.
                 let _ = console.write_all(&data);
+            }
+            event::Kind::Reply(reply) => {
+                if let Some(tx) =
+                    shared.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&reply.id)
+                {
+                    let _ = tx.send(reply);
+                }
             }
             event::Kind::Ended(ended) => {
                 let how = match How::try_from(ended.how) {

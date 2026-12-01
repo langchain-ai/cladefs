@@ -80,6 +80,21 @@ fn image(images: &Path, what: &str, name: &str) -> Result<PathBuf, Status> {
     Ok(path)
 }
 
+/// A host file or socket path: non-empty, at most [`MAX_PATH`] bytes, no NUL byte.
+pub(crate) fn host_path(what: &str, path: &str) -> Result<PathBuf, Status> {
+    if path.is_empty() || path.len() > MAX_PATH || path.contains('\0') {
+        return Err(invalid(format!(
+            "{what} {path:?}: a non-empty path of at most {MAX_PATH} bytes with no NUL"
+        )));
+    }
+    Ok(PathBuf::from(path))
+}
+
+/// An optional host path: empty means none.
+pub(crate) fn optional_host_path(what: &str, path: &str) -> Result<Option<PathBuf>, Status> {
+    if path.is_empty() { Ok(None) } else { Ok(Some(host_path(what, path)?)) }
+}
+
 /// A machine's labels.
 pub(crate) fn labels(labels: &HashMap<String, String>) -> Result<(), Status> {
     if labels.len() > MAX_LABELS {
@@ -144,6 +159,7 @@ pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Sta
     vsock_ports(&spec.vsock_listen_ports)?;
     labels(&spec.labels)?;
     nested_virtualization(spec.nested_virtualization)?;
+    optional_host_path("memory_backend_socket", &spec.memory_backend_socket)?;
     Ok(Plan {
         config: MachineConfig {
             mem_size,
@@ -221,7 +237,7 @@ fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
 }
 
 /// A machine's network: its egress rules, as libmachine's policy.
-fn network(network: &proto::Network) -> Result<NetworkConfig, Status> {
+pub(crate) fn network(network: &proto::Network) -> Result<NetworkConfig, Status> {
     if !network.port_forwards.is_empty() {
         return Err(Status::unimplemented(
             "port forwards wait on libmachine's network taking inbound connections (board 13486)",

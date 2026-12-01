@@ -379,21 +379,22 @@ type CladefsdClient interface {
 	// daemon begins draining. Serves ephemeral cells only; bucket-backed cells are refused
 	// (FAILED_PRECONDITION, ENOTSUP).
 	WaitEphemeralHandOver(ctx context.Context, in *WaitEphemeralHandOverRequest, opts ...grpc.CallOption) (*WaitEphemeralHandOverResponse, error)
-	// Begins background pre-copy promotion of an ephemeral disk cell into its home bucket while the
-	// guest may still be running (board 14975): creates the cell's bucket head and clone reference
-	// (if forked), then periodically packs and uploads live sealed extents as an unfinished
-	// multi-segment commit so the final PromoteEphemeralCell cutover only uploads the delta since the
-	// last round. Serves ephemeral disk cells only (bucket-backed and memory cells are refused with
-	// FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another promotion is under
-	// way.
+	// Begins background pre-copy promotion of an ephemeral cell (disk or memory) into its home
+	// bucket while the guest may still be running (board 14975): creates the cell's bucket head and
+	// clone reference (if forked), then periodically packs and uploads live sealed extents as an
+	// unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
+	// delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
+	// refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
+	// promotion is under way.
 	PrepareEphemeralPromotion(ctx context.Context, in *PrepareEphemeralPromotionRequest, opts ...grpc.CallOption) (*PrepareEphemeralPromotionResponse, error)
-	// Promotes a quiesced ephemeral disk cell into its home bucket (board 14975), preserving its
-	// cell ID and encryption keys. Refuses while a VM has the cell open (EBUSY: pause the VM and
-	// release_cell, or stop the VM first) or while a peer live migration is under way (EBUSY). If
-	// PrepareEphemeralPromotion is active, stops pre-copy rounds and uploads only the remaining delta
-	// before atomically swapping the bucket head + initial checkpoint, flipping the local cell
-	// directory to bucket-backed, and retiring the ephemeral reference. Serves ephemeral disk cells
-	// only (FAILED_PRECONDITION / ENOTSUP otherwise).
+	// Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
+	// cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
+	// pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
+	// ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
+	// ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
+	// before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
+	// produce bucket versions without killing the VM. Refuses while a peer live migration is under
+	// way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
 	PromoteEphemeralCell(ctx context.Context, in *PromoteEphemeralCellRequest, opts ...grpc.CallOption) (*PromoteEphemeralCellResponse, error)
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
 	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
@@ -1087,21 +1088,22 @@ type CladefsdServer interface {
 	// daemon begins draining. Serves ephemeral cells only; bucket-backed cells are refused
 	// (FAILED_PRECONDITION, ENOTSUP).
 	WaitEphemeralHandOver(context.Context, *WaitEphemeralHandOverRequest) (*WaitEphemeralHandOverResponse, error)
-	// Begins background pre-copy promotion of an ephemeral disk cell into its home bucket while the
-	// guest may still be running (board 14975): creates the cell's bucket head and clone reference
-	// (if forked), then periodically packs and uploads live sealed extents as an unfinished
-	// multi-segment commit so the final PromoteEphemeralCell cutover only uploads the delta since the
-	// last round. Serves ephemeral disk cells only (bucket-backed and memory cells are refused with
-	// FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another promotion is under
-	// way.
+	// Begins background pre-copy promotion of an ephemeral cell (disk or memory) into its home
+	// bucket while the guest may still be running (board 14975): creates the cell's bucket head and
+	// clone reference (if forked), then periodically packs and uploads live sealed extents as an
+	// unfinished multi-segment commit so the final PromoteEphemeralCell cutover only uploads the
+	// delta since the last round. Serves ephemeral cells only (already bucket-backed cells are
+	// refused with FAILED_PRECONDITION / ENOTSUP). EBUSY while a peer live migration or another
+	// promotion is under way.
 	PrepareEphemeralPromotion(context.Context, *PrepareEphemeralPromotionRequest) (*PrepareEphemeralPromotionResponse, error)
-	// Promotes a quiesced ephemeral disk cell into its home bucket (board 14975), preserving its
-	// cell ID and encryption keys. Refuses while a VM has the cell open (EBUSY: pause the VM and
-	// release_cell, or stop the VM first) or while a peer live migration is under way (EBUSY). If
-	// PrepareEphemeralPromotion is active, stops pre-copy rounds and uploads only the remaining delta
-	// before atomically swapping the bucket head + initial checkpoint, flipping the local cell
-	// directory to bucket-backed, and retiring the ephemeral reference. Serves ephemeral disk cells
-	// only (FAILED_PRECONDITION / ENOTSUP otherwise).
+	// Promotes an ephemeral cell (disk or memory) into its home bucket (board 14975), preserving its
+	// cell ID and encryption keys. For disk cells, refuses while a VM has the cell open (EBUSY:
+	// pause the VM and release_cell, or stop the VM first). For Kind::Memory cells currently open in
+	// ServeMemory, pre-copies live own extents while the VM runs, then briefly pauses the
+	// ServeMemory handler across the final delta upload, atomic head swap, and local directory flip
+	// before reopening the promoted bucket-backed cell in place so subsequent /snapshot/create calls
+	// produce bucket versions without killing the VM. Refuses while a peer live migration is under
+	// way (EBUSY) or on already bucket-backed cells (FAILED_PRECONDITION / ENOTSUP).
 	PromoteEphemeralCell(context.Context, *PromoteEphemeralCellRequest) (*PromoteEphemeralCellResponse, error)
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
 	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.

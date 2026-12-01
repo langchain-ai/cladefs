@@ -71,6 +71,9 @@ pub struct Vm {
     /// cladefs: the extent daemon whose memory backend its memory is, and whether the new memory
     /// cell is ephemeral ([`Vm::memory_backend`], [`Vm::memory_backend_ephemeral`]).
     memory_backend: Option<(PathBuf, bool)>,
+    /// Boot directly from an uncompressed `newc` initramfs (`initrd_path`) with zero virtio-blk
+    /// drives.
+    initrd_root: bool,
 }
 
 /// The guest kernel's command line, before the guest's environment and the test's name: the console
@@ -140,6 +143,7 @@ impl Vm {
             kill_instead: None,
             loops: Vec::new(),
             memory_backend: None,
+            initrd_root: false,
         };
         if let Some(cladefsd) = std::env::var_os("CLADEFSD") {
             vm.memory_backend(Path::new(&cladefsd));
@@ -415,6 +419,40 @@ impl Vm {
         self.root_image = name.into();
     }
 
+    /// Packs `root` into an uncompressed `newc` initramfs (`boot-source.initrd_path`) and boots
+    /// with `rdinit=/guest-agent` and zero virtio-blk drives.
+    pub fn initrd_root(&mut self) {
+        self.initrd_root = true;
+    }
+
+    /// Sets Firecracker's `machine-config.cpu_template` (e.g. `"T2A"`).
+    /// Note: Firecracker's static `"T2A"` template checks an exact Milan FMS allowlist
+    /// (`0x00a00f11`); for non-Milan AMD hosts (such as Zen 4/5 EPYC or Ryzen), use
+    /// [`Vm::cpu_config`] with a custom CPU template instead.
+    pub fn cpu_template(&mut self, template: &str) {
+        self.config["machine-config"]["cpu_template"] = template.into();
+    }
+
+    /// Sets Firecracker's custom `"cpu-config"` JSON template (same schema as `PUT /cpu-config`,
+    /// e.g. `T2A.json` modifiers without Firecracker's static CPU-model allowlist).
+    pub fn cpu_config(&mut self, template: serde_json::Value) {
+        self.config["cpu-config"] = template;
+    }
+
+    /// Adds a virtio-net interface backed by host TAP device `host_dev_name`.
+    pub fn network_interface(&mut self, iface_id: &str, host_dev_name: &str, guest_mac: &str) {
+        if !self.config["network-interfaces"].is_array() {
+            self.config["network-interfaces"] = serde_json::json!([]);
+        }
+        push(
+            &mut self.config["network-interfaces"],
+            serde_json::json!({
+                "iface_id": iface_id,
+                "host_dev_name": host_dev_name,
+                "guest_mac": guest_mac,
+            }),
+        );
+    }
     /// Runs its Firecracker, every thread of it, on the host's CPUs `cpus` only.
     pub fn cpus(&mut self, cpus: &[usize]) {
         self.cpus = cpus.to_owned();
@@ -521,10 +559,15 @@ impl Vm {
             "Firecracker boots a VM whose memory is served by a memory backend: set CLADEFSD or \
              Vm::memory_backend"
         );
-        if !self.has_root_image() {
-            self.add_root_image(root)?;
-        }
-        let mut boot_args = CMDLINE.to_owned();
+        let mut boot_args = if self.initrd_root {
+            self.add_root_initrd(root)?;
+            CMDLINE.replace("init=/guest-agent", "rdinit=/guest-agent")
+        } else {
+            if !self.has_root_image() {
+                self.add_root_image(root)?;
+            }
+            CMDLINE.to_owned()
+        };
         for var in &self.args {
             let var = var.to_str().context("the kernel's arguments are not UTF-8")?;
             ensure!(
@@ -621,6 +664,106 @@ impl Vm {
         drives.iter().any(|drive| drive["drive_id"] == "rootfs")
     }
 
+    /// Packs `root` into an uncompressed `newc` cpio initramfs and configures
+    /// `boot-source.initrd_path` with zero virtio-blk drives.
+    fn add_root_initrd(&mut self, root: &Path) -> anyhow::Result<()> {
+        let dir = root.parent().context("the root has no parent")?;
+        for mount_point in ["dev", "proc", "sys", "tmp", "mnt"] {
+            std::fs::create_dir_all(root.join(mount_point))?;
+        }
+        let initrd = dir.join("initrd.cpio");
+        Self::write_newc_cpio(root, &initrd)?;
+        self.config["boot-source"]["initrd_path"] =
+            initrd.to_str().context("initrd path is not UTF-8")?.into();
+        Ok(())
+    }
+
+    fn write_newc_cpio(root: &Path, out_path: &Path) -> anyhow::Result<()> {
+        use std::io::{BufWriter, Write};
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        fn pad4(w: &mut impl Write, n: usize) -> std::io::Result<()> {
+            let rem = n % 4;
+            if rem != 0 {
+                w.write_all(&[0u8; 4][..4 - rem])?;
+            }
+            Ok(())
+        }
+
+        fn write_entry(
+            w: &mut impl Write,
+            ino: u32,
+            mode: u32,
+            nlink: u32,
+            name: &[u8],
+            data: &[u8],
+        ) -> std::io::Result<()> {
+            let namesize = name.len() + 1;
+            let header = format!(
+                "070701{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}{:08X}",
+                ino,
+                mode,
+                0u32,
+                0u32,
+                nlink,
+                0u32,
+                data.len(),
+                0u32,
+                0u32,
+                0u32,
+                0u32,
+                namesize,
+                0u32
+            );
+            w.write_all(header.as_bytes())?;
+            w.write_all(name)?;
+            w.write_all(&[0])?;
+            pad4(w, 110 + namesize)?;
+            w.write_all(data)?;
+            pad4(w, data.len())
+        }
+
+        fn walk(
+            w: &mut impl Write,
+            root: &Path,
+            dir: &Path,
+            next_ino: &mut u32,
+        ) -> anyhow::Result<()> {
+            let mut entries: Vec<_> = std::fs::read_dir(dir)?.collect::<Result<Vec<_>, _>>()?;
+            entries.sort_by_key(|e| e.file_name());
+            for entry in entries {
+                let path = entry.path();
+                let rel = path.strip_prefix(root)?;
+                let meta = std::fs::symlink_metadata(&path)?;
+                let ft = meta.file_type();
+                let ino = *next_ino;
+                *next_ino += 1;
+                let name = rel.as_os_str().as_bytes();
+                if ft.is_dir() {
+                    write_entry(w, ino, 0o040000 | (meta.mode() & 0o7777), 2, name, &[])?;
+                    walk(w, root, &path, next_ino)?;
+                } else if ft.is_symlink() {
+                    let target = std::fs::read_link(&path)?;
+                    write_entry(w, ino, 0o120777, 1, name, target.as_os_str().as_bytes())?;
+                } else if ft.is_file() {
+                    let data = std::fs::read(&path)?;
+                    write_entry(w, ino, 0o100000 | (meta.mode() & 0o7777), 1, name, &data)?;
+                }
+            }
+            Ok(())
+        }
+
+        let file = std::fs::File::create(out_path)
+            .with_context(|| format!("creating initrd {}", out_path.display()))?;
+        let mut w = BufWriter::new(file);
+        let mut next_ino = 1u32;
+        walk(&mut w, root, root, &mut next_ino)?;
+        write_entry(&mut w, 0, 0, 1, b"TRAILER!!!", &[])?;
+        w.flush()?;
+        Ok(())
+    }
+
     /// Makes an ext4 image of `root`, and boots from it, its first disk.
     fn add_root_image(&mut self, root: &Path) -> anyhow::Result<()> {
         let dir = root.parent().context("the root has no parent")?;
@@ -707,6 +850,24 @@ impl Firecracker {
         snapshot: &Path,
     ) -> anyhow::Result<crate::common::PersistedMemory> {
         let body = serde_json::json!({ "snapshot_type": "Full", "snapshot_path": snapshot });
+        let answer: serde_json::Value = self.request_json("PUT", "/snapshot/create", &body)?;
+        ensure!(answer.get("error").is_none(), "the memory backend's persist failed: {answer}");
+        serde_json::from_value(answer.clone())
+            .with_context(|| format!("the memory backend's persist answered {answer}"))
+    }
+
+    /// cladefs: live-migration snapshot (`for_migration: true`, no `mem_file_path`): skips extent
+    /// device versioning while persisting guest RAM through the `Mappings` memory backend into a
+    /// memory cell version.
+    pub fn persist_memory_for_migration(
+        &self,
+        snapshot: &Path,
+    ) -> anyhow::Result<crate::common::PersistedMemory> {
+        let body = serde_json::json!({
+            "snapshot_type": "Full",
+            "snapshot_path": snapshot,
+            "for_migration": true,
+        });
         let answer: serde_json::Value = self.request_json("PUT", "/snapshot/create", &body)?;
         ensure!(answer.get("error").is_none(), "the memory backend's persist failed: {answer}");
         serde_json::from_value(answer.clone())

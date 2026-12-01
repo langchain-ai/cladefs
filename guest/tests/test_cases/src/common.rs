@@ -749,6 +749,33 @@ pub fn serve_forked_memory_with_diffs(
     Ok(fork)
 }
 
+/// cladefs: forks `persisted` into a new **ephemeral** memory cell on `cladefsd` and serves it at
+/// `socket` as a restored VM's memory backend.
+pub fn serve_ephemeral_forked_memory(
+    cladefsd: &Path,
+    persisted: PersistedMemory,
+    socket: &Path,
+) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::ForkCellRequest;
+    let control = control(cladefsd)?;
+    let PersistedMemory { tenant, cell, version, .. } = persisted;
+    #[allow(deprecated)]
+    let forked = control.call(async |client| {
+        client
+            .fork_cell(ForkCellRequest {
+                version,
+                tenant,
+                cell,
+                ephemeral: true,
+                ..Default::default()
+            })
+            .await
+    })?;
+    let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
+    serve_memory(&control, fork, socket, &[])?;
+    Ok(fork)
+}
+
 /// cladefs: serves `cell` as the memory of the VM process that connects to `socket`, given to the
 /// jail's user if Firecracker runs in one (CLADEFS_JAIL_UID, CLADEFS_JAIL_GID).
 fn serve_memory(
@@ -802,6 +829,28 @@ pub fn create_disk_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladef
             .create_cell(CreateCellRequest {
                 capacity,
                 kind: CellKind::Disk.into(),
+                ..Default::default()
+            })
+            .await
+    })?;
+    Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
+}
+
+/// Creates a new standalone ephemeral block-device disk cell (`CellKind::Disk`, `ephemeral: true`)
+/// of `capacity` bytes on the daemon at `cladefsd` (default tenant 0) and returns its assigned
+/// [`cladefs::CellId`].
+pub fn create_ephemeral_disk_cell(
+    cladefsd: &Path,
+    capacity: u64,
+) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
+    #[allow(deprecated)]
+    let response = control(cladefsd)?.call(async |client| {
+        client
+            .create_cell(CreateCellRequest {
+                capacity,
+                kind: CellKind::Disk.into(),
+                ephemeral: true,
                 ..Default::default()
             })
             .await

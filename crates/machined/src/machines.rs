@@ -93,15 +93,20 @@ impl Entry {
     }
 
     pub(crate) fn to_proto(&self) -> proto::Machine {
+        let running = self.running();
         proto::Machine {
             name: self.name.clone(),
             spec: Some(self.spec.clone()),
             status: Some(self.status.borrow().to_proto()),
-            vsock_socket: self
-                .running()
+            vsock_socket: running
+                .as_ref()
                 .map(|r| r.vm.vsock_socket().to_string_lossy().into_owned())
                 .unwrap_or_default(),
-            pid: self.running().map_or(0, |r| r.vm.pid()),
+            pid: running.as_ref().map_or(0, |r| r.vm.pid()),
+            cpu_fingerprint: running
+                .as_ref()
+                .map(|r| r.vm.cpu_fingerprint().to_owned())
+                .unwrap_or_default(),
         }
     }
 
@@ -359,6 +364,222 @@ impl Machines {
         lock(&self.entries).remove(&entry.name);
         entry.deleted.send_replace(true);
         Ok(())
+    }
+
+    /// Pauses a RUNNING machine: SUSPENDED.
+    pub(crate) async fn pause(&self, entry: &Arc<Entry>) -> Result<(), Status> {
+        let _turn = entry.turn().await?;
+        let state = entry.status.borrow().state;
+        if state != MachineState::Running {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} is {}, not RUNNING",
+                entry.name,
+                state.as_str_name()
+            )));
+        }
+        let running = entry.running().ok_or_else(|| {
+            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
+        })?;
+        running.vm.pause().await?;
+        entry.while_current(&running, |status| {
+            status.state = MachineState::Suspended;
+            true
+        });
+        Ok(())
+    }
+
+    /// Resumes a SUSPENDED machine: RUNNING.
+    pub(crate) async fn resume(&self, entry: &Arc<Entry>) -> Result<(), Status> {
+        let _turn = entry.turn().await?;
+        let state = entry.status.borrow().state;
+        if state != MachineState::Suspended {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} is {}, not SUSPENDED",
+                entry.name,
+                state.as_str_name()
+            )));
+        }
+        let running = entry.running().ok_or_else(|| {
+            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
+        })?;
+        running.vm.resume().await?;
+        entry.while_current(&running, |status| {
+            status.state = MachineState::Running;
+            true
+        });
+        Ok(())
+    }
+
+    /// Takes a snapshot of a SUSPENDED machine.
+    pub(crate) async fn snapshot(
+        &self,
+        entry: &Arc<Entry>,
+        snapshot_path: String,
+        memory_path: String,
+        for_migration: bool,
+    ) -> Result<proto::SnapshotMachineResponse, Status> {
+        checks::host_path("snapshot_path", &snapshot_path)?;
+        checks::optional_host_path("memory_path", &memory_path)?;
+        let _turn = entry.turn().await?;
+        let state = entry.status.borrow().state;
+        if state != MachineState::Suspended {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} is {}, not SUSPENDED: pause it first",
+                entry.name,
+                state.as_str_name()
+            )));
+        }
+        let running = entry.running().ok_or_else(|| {
+            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
+        })?;
+        let reply = running
+            .vm
+            .snapshot(crate::helper::wire::SnapshotCmd {
+                snapshot_path,
+                memory_path,
+                for_migration,
+            })
+            .await?;
+        Ok(proto::SnapshotMachineResponse {
+            memory_tenant: reply.memory_tenant,
+            memory_cell: reply.memory_cell,
+            memory_version: reply.memory_version,
+            memory_ephemeral: reply.memory_ephemeral,
+            cpu_fingerprint: reply.cpu_fingerprint,
+        })
+    }
+
+    /// Releases a SUSPENDED machine's extent store cells for live migration hand-over.
+    pub(crate) async fn release_cells(&self, entry: &Arc<Entry>) -> Result<(), Status> {
+        let _turn = entry.turn().await?;
+        let state = entry.status.borrow().state;
+        if state != MachineState::Suspended {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} is {}, not SUSPENDED: pause it first",
+                entry.name,
+                state.as_str_name()
+            )));
+        }
+        let running = entry.running().ok_or_else(|| {
+            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
+        })?;
+        running.vm.release_cells().await
+    }
+
+    /// Reopens a SUSPENDED machine's released extent store cells after an aborted migration.
+    pub(crate) async fn reopen_cells(&self, entry: &Arc<Entry>) -> Result<(), Status> {
+        let _turn = entry.turn().await?;
+        let state = entry.status.borrow().state;
+        if state != MachineState::Suspended {
+            return Err(Status::failed_precondition(format!(
+                "machine {:?} is {}, not SUSPENDED",
+                entry.name,
+                state.as_str_name()
+            )));
+        }
+        let running = entry.running().ok_or_else(|| {
+            Status::failed_precondition(format!("machine {:?} is not running", entry.name))
+        })?;
+        running.vm.reopen_cells().await
+    }
+
+    /// Creates and starts a new machine restored from a snapshot.
+    pub(crate) async fn restore(
+        &self,
+        req: proto::RestoreMachineRequest,
+    ) -> Result<Arc<Entry>, Status> {
+        checks::name("machine", &req.name)?;
+        checks::host_path("snapshot_path", &req.snapshot_path)?;
+        let mem_path = checks::optional_host_path("memory_path", &req.memory_path)?;
+        let mem_sock =
+            checks::optional_host_path("memory_backend_socket", &req.memory_backend_socket)?;
+        if mem_path.is_some() == mem_sock.is_some() {
+            return Err(Status::invalid_argument(
+                "RestoreMachine requires exactly one of memory_path or memory_backend_socket",
+            ));
+        }
+        if let Some(root) = &req.root
+            && root.cell == 0
+        {
+            return Err(Status::invalid_argument("root: cell 0 names no cell"));
+        }
+        if let Some(net) = &req.network {
+            checks::network(net)?;
+        }
+        checks::vsock_ports(&req.vsock_listen_ports)?;
+        checks::labels(&req.labels)?;
+
+        // Reserve the name before spawning the helper so concurrent creates/restores cannot race.
+        {
+            let entries = lock(&self.entries);
+            if entries.contains_key(&req.name) {
+                return Err(Status::already_exists(format!("machine {:?} exists", req.name)));
+            }
+            if entries.len() >= MAX_MACHINES {
+                return Err(Status::resource_exhausted(format!(
+                    "machined holds {MAX_MACHINES} machines, its most"
+                )));
+            }
+        }
+
+        let console = Console::new();
+        let socket =
+            self.vsock_dir.join(self.next_socket.fetch_add(1, Ordering::Relaxed).to_string());
+        let restore_wire = crate::helper::wire::Restore {
+            snapshot_path: req.snapshot_path,
+            memory_path: req.memory_path,
+            memory_backend_socket: req.memory_backend_socket,
+            root: req.root,
+            network: req.network,
+            vsock_listen_ports: req.vsock_listen_ports,
+            resume: req.resume,
+        };
+        let (vm, mut spec) = Vm::restore(
+            &self.helper,
+            restore_wire,
+            &self.images,
+            &self.cladefs_socket,
+            socket,
+            console.writer(),
+        )
+        .await?;
+        spec.labels = req.labels;
+
+        let initial_state =
+            if req.resume { MachineState::Running } else { MachineState::Suspended };
+        let running = Arc::new(Running { vm });
+        let entry = Arc::new(Entry {
+            name: req.name.clone(),
+            spec,
+            lifecycle: tokio::sync::Mutex::new(()),
+            running: Mutex::new(Some(running.clone())),
+            status: watch::channel(Current::new(initial_state, None)).0,
+            console,
+            deleted: watch::channel(false).0,
+        });
+        let insert_err = {
+            let mut entries = lock(&self.entries);
+            if entries.contains_key(&req.name) {
+                Some(Status::already_exists(format!("machine {:?} exists", req.name)))
+            } else if entries.len() >= MAX_MACHINES {
+                Some(Status::resource_exhausted(format!(
+                    "machined holds {MAX_MACHINES} machines, its most"
+                )))
+            } else {
+                entries.insert(req.name, entry.clone());
+                None
+            }
+        };
+        if let Some(err) = insert_err {
+            entry.stop_running(&running).await;
+            return Err(err);
+        }
+        let waiter = entry.clone();
+        tokio::spawn(async move {
+            let ended = running.vm.wait().await;
+            waiter.finish(&running, ended);
+        });
+        Ok(entry)
     }
 
     /// As machined goes: stops every machine, waits until each is freed, and removes them all,

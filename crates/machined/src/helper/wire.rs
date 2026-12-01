@@ -7,21 +7,23 @@
 //! [`MAX_FRAME`] bytes. It is the build's own (machined runs the helper of its own build, from
 //! beside it), unfrozen: a start of another [`PROTOCOL`] is refused.
 //!
-//! - **machined to the helper:** [`Start`] first, once; then [`Empty`], to stop the machine.
-//! - **The helper to machined:** [`event::Kind::Started`] once the machine runs (or
-//!   [`Ended`] if it never did); its console's bytes as they come; [`Ended`] last, once it is
-//!   freed.
+//! - **machined to the helper:** [`Start`] first, once (either booting `spec` or restoring
+//!   `restore`); then [`Command`] frames (`Stop`, `Pause`, `Resume`, `Snapshot`, `ReleaseCells`,
+//!   `ReopenCells`).
+//! - **The helper to machined:** [`event::Kind::Started`] once the machine is ready (or [`Ended`]
+//!   if it never did); its console's bytes as they come; [`event::Kind::Reply`] answering each
+//!   [`Command`]; [`Ended`] last, once it is freed.
 
 use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
 /// The wire's version: a helper of another refuses its start.
-pub(crate) const PROTOCOL: u32 = 2;
+pub(crate) const PROTOCOL: u32 = 3;
 /// The largest frame either side takes: a console chunk, a spec.
 pub(crate) const MAX_FRAME: usize = 4 << 20;
 
-/// How the helper starts its machine.
+/// How the helper starts its machine (either cold-booting `spec`, or restoring `restore`).
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct Start {
     #[prost(uint32, tag = "1")]
@@ -39,31 +41,133 @@ pub(crate) struct Start {
     /// devices (its root's) connect to.
     #[prost(string, tag = "5")]
     pub(crate) cladefs_socket: String,
+    /// When set, restores a snapshot instead of cold-booting `spec`.
+    #[prost(message, optional, tag = "6")]
+    pub(crate) restore: Option<Restore>,
 }
 
-/// The frame that stops the machine, and the one that says it runs.
+/// Snapshot restore parameters sent from machined to its helper.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct Restore {
+    #[prost(string, tag = "1")]
+    pub(crate) snapshot_path: String,
+    #[prost(string, tag = "2")]
+    pub(crate) memory_path: String,
+    #[prost(string, tag = "3")]
+    pub(crate) memory_backend_socket: String,
+    #[prost(message, optional, tag = "4")]
+    pub(crate) root: Option<crate::proto::Cell>,
+    #[prost(message, optional, tag = "5")]
+    pub(crate) network: Option<crate::proto::Network>,
+    #[prost(uint32, repeated, tag = "6")]
+    pub(crate) vsock_listen_ports: Vec<u32>,
+    #[prost(bool, tag = "7")]
+    pub(crate) resume: bool,
+}
+
+/// Empty payload for commands with no arguments.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub(crate) struct Empty {}
+
+/// A command sent from machined to a running helper after `Start`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct Command {
+    #[prost(uint64, tag = "1")]
+    pub(crate) id: u64,
+    #[prost(oneof = "command::Kind", tags = "2, 3, 4, 5, 6, 7")]
+    pub(crate) kind: Option<command::Kind>,
+}
+
+pub(crate) mod command {
+    #[derive(Clone, PartialEq, prost::Oneof)]
+    pub(crate) enum Kind {
+        #[prost(message, tag = "2")]
+        Stop(super::Empty),
+        #[prost(message, tag = "3")]
+        Pause(super::Empty),
+        #[prost(message, tag = "4")]
+        Resume(super::Empty),
+        #[prost(message, tag = "5")]
+        Snapshot(super::SnapshotCmd),
+        #[prost(message, tag = "6")]
+        ReleaseCells(super::Empty),
+        #[prost(message, tag = "7")]
+        ReopenCells(super::Empty),
+    }
+}
+
+/// Snapshot command arguments sent from machined to its helper.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct SnapshotCmd {
+    #[prost(string, tag = "1")]
+    pub(crate) snapshot_path: String,
+    #[prost(string, tag = "2")]
+    pub(crate) memory_path: String,
+    #[prost(bool, tag = "3")]
+    pub(crate) for_migration: bool,
+}
+
+/// Sent by the helper once the machine is built and ready (running, or paused on restore).
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct Started {
+    #[prost(string, tag = "1")]
+    pub(crate) cpu_fingerprint: String,
+    /// Reconstructed spec when started via `Restore` (absent on cold boot).
+    #[prost(message, optional, tag = "2")]
+    pub(crate) restored_spec: Option<crate::proto::MachineSpec>,
+}
+
+/// Answer to a [`Command`] of the same `id`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct Reply {
+    #[prost(uint64, tag = "1")]
+    pub(crate) id: u64,
+    /// `tonic::Code` as i32; 0 (`Code::Ok`) on success.
+    #[prost(int32, tag = "2")]
+    pub(crate) code: i32,
+    #[prost(string, tag = "3")]
+    pub(crate) message: String,
+    #[prost(message, optional, tag = "4")]
+    pub(crate) snapshot: Option<SnapshotReply>,
+}
+
+/// Snapshot result returned in [`Reply::snapshot`].
+#[derive(Clone, PartialEq, prost::Message)]
+pub(crate) struct SnapshotReply {
+    #[prost(uint64, tag = "1")]
+    pub(crate) memory_tenant: u64,
+    #[prost(uint64, tag = "2")]
+    pub(crate) memory_cell: u64,
+    #[prost(uint64, tag = "3")]
+    pub(crate) memory_version: u64,
+    #[prost(bool, tag = "4")]
+    pub(crate) memory_ephemeral: bool,
+    #[prost(string, tag = "5")]
+    pub(crate) cpu_fingerprint: String,
+}
 
 /// What the helper says.
 #[derive(Clone, PartialEq, prost::Message)]
 pub(crate) struct Event {
-    #[prost(oneof = "event::Kind", tags = "1, 2, 3")]
+    #[prost(oneof = "event::Kind", tags = "1, 2, 3, 4")]
     pub(crate) kind: Option<event::Kind>,
 }
 
 pub(crate) mod event {
     #[derive(Clone, PartialEq, prost::Oneof)]
     pub(crate) enum Kind {
-        /// The machine runs.
+        /// The machine started (running, or suspended if restored with `resume == false`).
         #[prost(message, tag = "1")]
-        Started(super::Empty),
+        Started(super::Started),
         /// Its console's bytes.
         #[prost(bytes = "vec", tag = "2")]
         Console(Vec<u8>),
         /// How it ended: the last event.
         #[prost(message, tag = "3")]
         Ended(super::Ended),
+        /// Answer to a [`Command`](super::Command).
+        #[prost(message, tag = "4")]
+        Reply(super::Reply),
     }
 }
 

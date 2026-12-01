@@ -134,6 +134,71 @@ impl Machined for Service {
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
+
+    async fn pause_machine(
+        &self,
+        request: Request<proto::PauseMachineRequest>,
+    ) -> Result<Response<proto::PauseMachineResponse>, Status> {
+        let entry = self.machines.get(&request.into_inner().name)?;
+        let (machines, target) = (self.machines.clone(), entry.clone());
+        detached(async move { machines.pause(&target).await }).await?;
+        Ok(Response::new(proto::PauseMachineResponse { machine: Some(entry.to_proto()) }))
+    }
+
+    async fn resume_machine(
+        &self,
+        request: Request<proto::ResumeMachineRequest>,
+    ) -> Result<Response<proto::ResumeMachineResponse>, Status> {
+        let entry = self.machines.get(&request.into_inner().name)?;
+        let (machines, target) = (self.machines.clone(), entry.clone());
+        detached(async move { machines.resume(&target).await }).await?;
+        Ok(Response::new(proto::ResumeMachineResponse { machine: Some(entry.to_proto()) }))
+    }
+
+    async fn snapshot_machine(
+        &self,
+        request: Request<proto::SnapshotMachineRequest>,
+    ) -> Result<Response<proto::SnapshotMachineResponse>, Status> {
+        let proto::SnapshotMachineRequest { name, snapshot_path, memory_path, for_migration } =
+            request.into_inner();
+        let entry = self.machines.get(&name)?;
+        let (machines, target) = (self.machines.clone(), entry.clone());
+        let resp = detached(async move {
+            machines.snapshot(&target, snapshot_path, memory_path, for_migration).await
+        })
+        .await?;
+        Ok(Response::new(resp))
+    }
+
+    async fn release_machine_cells(
+        &self,
+        request: Request<proto::ReleaseMachineCellsRequest>,
+    ) -> Result<Response<proto::ReleaseMachineCellsResponse>, Status> {
+        let entry = self.machines.get(&request.into_inner().name)?;
+        let (machines, target) = (self.machines.clone(), entry.clone());
+        detached(async move { machines.release_cells(&target).await }).await?;
+        Ok(Response::new(proto::ReleaseMachineCellsResponse {}))
+    }
+
+    async fn reopen_machine_cells(
+        &self,
+        request: Request<proto::ReopenMachineCellsRequest>,
+    ) -> Result<Response<proto::ReopenMachineCellsResponse>, Status> {
+        let entry = self.machines.get(&request.into_inner().name)?;
+        let (machines, target) = (self.machines.clone(), entry.clone());
+        detached(async move { machines.reopen_cells(&target).await }).await?;
+        Ok(Response::new(proto::ReopenMachineCellsResponse {}))
+    }
+
+    async fn restore_machine(
+        &self,
+        request: Request<proto::RestoreMachineRequest>,
+    ) -> Result<Response<proto::RestoreMachineResponse>, Status> {
+        let req = request.into_inner();
+        let machines = self.machines.clone();
+        let entry = detached(async move { machines.restore(req).await }).await?;
+        Ok(Response::new(proto::RestoreMachineResponse { machine: Some(entry.to_proto()) }))
+    }
 }
 
 /// Waits until `flag` is true, or its sender is gone.
