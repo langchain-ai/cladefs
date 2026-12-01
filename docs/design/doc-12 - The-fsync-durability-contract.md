@@ -156,9 +156,12 @@ driver sends as `VIRTIO_EXTENT_T_COMMIT | VIRTIO_EXTENT_COMMIT_DIRTY` (never `CO
 
 - **Guest flush (`Ordered`)**: `cladefsd` copies the reported dirty pages out of guest RAM via
   `process_vm_readv` into a bounded per-VM queue (`MAX_QUEUED_DISK_COMMIT_BYTES = 32 MiB`) before
-  replying `Ok(())`, then coalesces and flushes queued commits asynchronously into `BlockDevice`
-  (and drains all remaining acknowledged commits on detach, resize, discard, reclaim, snapshot,
-  and VM exit/kill). So an acknowledged flush survives guest panic and VMM `SIGKILL` (tested by
+  replying `Ok(())`, then coalesces queued commits over a short linger window (up to 5 ms,
+  flushing early once queued work reaches 2 MiB or 64 commits; board 15519) and flushes
+  asynchronously into `BlockDevice` (bypassing the linger immediately on detach, resize, discard,
+  reclaim, snapshot, backpressure, and VM exit/kill; each fence drains the commits it requires,
+  and VM exit/kill drains every acknowledged commit). So an acknowledged flush survives guest
+  panic and VMM `SIGKILL` (tested by
   `memory_backend::tests::disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop`), while
   a `cladefsd` or host crash recovers to an earlier consistent commit prefix (up to the 1 s crash
   bound).
