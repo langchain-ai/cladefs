@@ -219,7 +219,6 @@ fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
 /// yet `hvf::Vm::map_memory` always maps device memory with `HV_MEMORY_READ | HV_MEMORY_WRITE`.
 /// Creating the device must succeed and a guest write must not silently corrupt the file or wedge.
 #[test]
-#[ignore = "board 15103: read-only virtio-pmem fails to map on macOS HVF (HV_ERROR 0xfae94001)"]
 fn read_only_pmem_must_map_and_enforce_read_only() {
     use crate::arch::aarch64::layout::PMEM_ADDR;
     use crate::devices::virtio::pmem::{Pmem, PmemDevice};

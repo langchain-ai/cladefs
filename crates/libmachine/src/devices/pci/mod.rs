@@ -45,12 +45,19 @@ pub(crate) trait PciHost {
     fn register_ioeventfd(&self, evt: &EventFd, addr: u64) -> Result<()>;
     fn unregister_ioeventfd(&self, evt: &EventFd, addr: u64) -> Result<()>;
     /// Maps `len` bytes of host memory at `host_addr` into the guest at
-    /// `guest_addr`, and returns the mapping's slot.
+    /// `guest_addr`, and returns the mapping's slot. When `writable` is false,
+    /// the guest mapping is read-only.
     ///
     /// # Safety
     /// The host memory must stay mapped until the slot is unmapped or the
     /// VM is destroyed.
-    unsafe fn map_memory(&self, guest_addr: u64, host_addr: *mut u8, len: u64) -> Result<u32>;
+    unsafe fn map_memory(
+        &self,
+        guest_addr: u64,
+        host_addr: *mut u8,
+        len: u64,
+        writable: bool,
+    ) -> Result<u32>;
     fn unmap_memory(&self, slot: u32) -> Result<()>;
 }
 
@@ -280,7 +287,7 @@ pub(crate) mod tests {
             self.record(HostCall::NoIoeventfd(addr));
             Ok(())
         }
-        unsafe fn map_memory(&self, guest_addr: u64, _: *mut u8, len: u64) -> Result<u32> {
+        unsafe fn map_memory(&self, guest_addr: u64, _: *mut u8, len: u64, _: bool) -> Result<u32> {
             let mut slot = self.next_slot.lock().unwrap();
             *slot += 1;
             self.record(HostCall::Map(*slot, guest_addr, len));

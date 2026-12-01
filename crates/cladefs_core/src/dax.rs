@@ -1612,11 +1612,14 @@ impl Window {
             let gone = coalesce_ranges(gone);
             self.kept_ranges(&mut state, &gone);
             state.by_source.entry(source_identity(&to)).or_default().extend(starts);
+            // Register `to` and unregister `from` while holding `self.state` (matching `place` and
+            // `unmapped` lock order `Window -> Source`) so no concurrent fault can stage `to`'s
+            // slabs before `to` knows about this window (board 15068).
+            to.mapped(self);
+            from.unmapped(self);
             dropped
         };
         drop(dropped);
-        from.unmapped(self);
-        to.mapped(self);
     }
 
     /// Unmaps the pages the window has mapped of `source`, by its identity, that `evicted` says
@@ -3247,7 +3250,6 @@ pub mod tests {
     /// `to.mapped(self)` registers the window; if `to` is then evicted, it has no record of the
     /// window and frees its slab without unmapping it from the window or VM second stage.
     #[test]
-    #[ignore = "board 15068: Window::rebind drops state lock before calling to.mapped, allowing eviction to free a staged slab"]
     fn rebind_registers_new_source_before_faults_can_stage_it() {
         use std::sync::{Weak, mpsc};
 

@@ -96,8 +96,12 @@ pub(crate) fn labels(labels: &HashMap<String, String>) -> Result<(), Status> {
     Ok(())
 }
 
-/// A machine's vsock listen ports: at most [`MAX_VSOCK_PORTS`], none twice.
+/// A machine's vsock listen ports: at most [`MAX_VSOCK_PORTS`], none twice, and never
+/// `VMADDR_PORT_ANY` (`u32::MAX`, board 15120).
 pub(crate) fn vsock_ports(ports: &[u32]) -> Result<(), Status> {
+    if ports.contains(&u32::MAX) {
+        return Err(invalid("vsock_listen_ports: u32::MAX (VMADDR_PORT_ANY) is reserved"));
+    }
     let distinct: BTreeSet<_> = ports.iter().collect();
     if ports.len() > MAX_VSOCK_PORTS || distinct.len() != ports.len() {
         return Err(invalid(format!(
@@ -197,10 +201,10 @@ fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
     }
     let dax_window_size = match spec.root_dax_window_bytes {
         0 => None,
-        n if n.is_multiple_of(DAX_ALIGN) => Some(n),
+        n if n.is_multiple_of(DAX_ALIGN) && n.checked_next_power_of_two().is_some() => Some(n),
         n => {
             return Err(invalid(format!(
-                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN}, or 0 for none"
+                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} fitting in a 64-bit BAR, or 0 for none"
             )));
         }
     };
@@ -301,14 +305,12 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15120: vsock_ports accepts u32::MAX (PORT_ANY), bypassing port allowlist"]
     fn vsock_ports_rejects_port_any() {
         let err = vsock_ports(&[u32::MAX]).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
     }
 
     #[test]
-    #[ignore = "board 15121: checks::plan accepts root_dax_window_bytes > 1<<63 which panics ExtentDevice::new"]
     fn plan_rejects_overflowing_dax_window_size() {
         let dir = tempfile::tempdir().unwrap();
         let images = dir.path().join("images");

@@ -104,11 +104,13 @@ impl BackendMemory {
             let (message, fds) = protocol::recv::<ToVmm>(&stream).map_err(|e| e.to_string())?;
             match message {
                 ToVmm::Map { id, region, entries } => {
-                    let answer = match apply(&ram, &tracked, region, &entries, &fds) {
+                    let applied = apply(&ram, &tracked, region, &entries, &fds);
+                    let answer = match &applied {
                         Ok(()) => FromVmm::Mapped { id },
-                        Err(error) => FromVmm::MapRefused { id, error },
+                        Err(error) => FromVmm::MapRefused { id, error: error.clone() },
                     };
                     protocol::send(&stream, &answer, &[]).map_err(|e| e.to_string())?;
+                    applied?;
                 }
                 ToVmm::Ready => break,
                 other => {
@@ -392,6 +394,16 @@ fn apply(
         let (offset, len, backing, is_file) = match *entry {
             Entry::File { fd, file_offset, offset, len } => {
                 let file = fds.get(fd).ok_or_else(|| format!("no descriptor {fd}"))?;
+                let file_len =
+                    file.metadata().map_err(|e| format!("stating descriptor {fd}: {e}"))?.len();
+                let end = file_offset.checked_add(len).ok_or_else(|| {
+                    format!("file mapping {file_offset:#x}+{len:#x} overflows u64")
+                })?;
+                if end > file_len {
+                    return Err(format!(
+                        "file mapping {file_offset:#x}..{end:#x} extends past EOF ({file_len:#x})"
+                    ));
+                }
                 (offset, len, Backing::File { fd: file.as_fd(), offset: file_offset }, true)
             }
             Entry::Zeros { offset, len, .. } => (offset, len, Backing::Zeros, false),
@@ -507,7 +519,6 @@ mod tests {
     /// `connect` must fail instead of looping and accepting a subsequent `ToVmm::Ready` with
     /// partially/unmapped guest RAM.
     #[test]
-    #[ignore = "board 15106: BackendMemory::connect ignores MapRefused before Ready and returns Ok with partially mapped RAM"]
     fn connect_must_fail_after_map_refused_before_ready() {
         use std::os::unix::net::UnixListener;
 
@@ -553,7 +564,6 @@ mod tests {
     /// `apply` must reject `Entry::File` ranges extending past the backing file's length so
     /// guest or `persist` reads cannot crash the VM process with SIGBUS.
     #[test]
-    #[ignore = "board 15107: BackendMemory::apply maps Entry::File past EOF without bounds check (SIGBUS)"]
     fn apply_must_reject_entry_file_past_eof() {
         let page = cladefs::pages::page_size();
         let ram = GuestRam::reserve((4 * page) as usize).unwrap();

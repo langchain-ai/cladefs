@@ -344,25 +344,53 @@ impl Vmm {
             format!("{} is no snapshot of libmachine-firecracker's: {e}", load.snapshot.display())
         })?;
         let mut config = snapshot.config();
+        // Resolve the post-override socket per device so multi-device snapshots can move all
+        // devices together onto a new daemon socket while still rejecting genuine mixed-daemon
+        // configurations (board 15190).
+        let mut device_sockets: std::collections::HashMap<String, Option<String>> = config
+            .extent_stores
+            .iter()
+            .map(|store| (store.id.clone(), kept.cladefsd_socket.clone()))
+            .collect();
+        let mut overridden_socket: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for o in &load.overrides {
             let store = (config.extent_stores.iter_mut())
                 .find(|store| store.id == o.id)
                 .ok_or_else(|| format!("the snapshot has no extent store device {:?}", o.id))?;
             store.cell = ExtentCell::from_path_on_host(&o.path_on_host);
             if let Some(socket) = &o.cladefsd_socket {
-                match &kept.cladefsd_socket {
-                    Some(set) if set != socket && config.extent_stores.len() > 1 => {
-                        return Err(format!(
-                            "extent devices on two daemons ({set}, {socket}) aren't supported"
-                        )
-                        .into());
-                    }
-                    _ => kept.cladefsd_socket = Some(socket.clone()),
+                let entry = device_sockets.get_mut(&o.id).expect("device tracked above");
+                if !overridden_socket.insert(o.id.clone())
+                    && let Some(prev) = entry
+                    && prev != socket
+                {
+                    return Err(format!(
+                        "extent devices on two daemons ({prev}, {socket}) aren't supported"
+                    )
+                    .into());
                 }
+                *entry = Some(socket.clone());
             }
         }
         if !config.extent_stores.is_empty() {
-            let socket = kept.cladefsd_socket.clone().ok_or("the snapshot names no daemon")?;
+            let mut target_socket: Option<String> = None;
+            for store in &config.extent_stores {
+                if let Some(socket) = device_sockets.get(&store.id).and_then(|s| s.as_ref()) {
+                    match &target_socket {
+                        Some(first) if first != socket => {
+                            return Err(format!(
+                                "extent devices on two daemons ({first}, {socket}) aren't supported"
+                            )
+                            .into());
+                        }
+                        None => target_socket = Some(socket.clone()),
+                        Some(_) => {}
+                    }
+                }
+            }
+            let socket = target_socket.ok_or("the snapshot names no daemon")?;
+            kept.cladefsd_socket = Some(socket.clone());
             config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(socket)));
         }
         if let Some(vsock) = load.vsock {
@@ -932,7 +960,6 @@ mod tests {
     /// override validation instead of falsely claiming "extent devices on two daemons" because
     /// `kept.cladefsd_socket` still held the snapshot's old socket.
     #[test]
-    #[ignore = "board 15190: Vmm::load rejects multi-device snapshot restore onto a new cladefsd_socket"]
     fn load_allows_multi_device_socket_override() {
         let dir = tempfile::tempdir().unwrap();
         let snap = dir.path().join("vm.snap");

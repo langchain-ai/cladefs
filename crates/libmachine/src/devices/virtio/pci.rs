@@ -528,7 +528,7 @@ impl VirtioPci {
                     // SAFETY: the region's memory belongs to the device, which
                     // this transport owns; the transport lives as long as the
                     // VM, whose machine destroys the VM before its devices.
-                    let slot = unsafe { host.map_memory(base + offset, ptr, len) }?;
+                    let slot = unsafe { host.map_memory(base + offset, ptr, len, true) }?;
                     self.shm_slots.push(slot);
                 }
                 self.shm_mapped = Some(base);

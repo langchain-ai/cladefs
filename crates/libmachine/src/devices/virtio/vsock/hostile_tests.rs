@@ -66,7 +66,6 @@ fn held_rx_buffers_stay_within_the_queue() {
 /// connections to arbitrary unlisted host ports and bypasses `GuestPorts::Listed` /
 /// `vsock_listen_ports`.
 #[test]
-#[ignore = "board 15120: Vsock::listen(u32::MAX) registers PORT_ANY wildcard listener"]
 fn listen_port_any_is_refused_and_never_acts_as_wildcard() {
     let (mut dev, vsock) = VsockDevice::new(GUEST_CID).unwrap();
     dev.activate(0);

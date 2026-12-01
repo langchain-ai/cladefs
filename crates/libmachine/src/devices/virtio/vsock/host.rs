@@ -197,9 +197,16 @@ impl Vsock {
     }
 
     /// Listens on host port `port` for connections from the guest
-    /// (to CID 2, port `port`). Fails with `AddrInUse` if something already
-    /// listens there.
+    /// (to CID 2, port `port`). Fails with `InvalidInput` if `port` is
+    /// `VMADDR_PORT_ANY` (`u32::MAX`; use [`Self::listen_any`] for wildcard
+    /// listening, board 15120) or `AddrInUse` if something already listens there.
     pub fn listen(&self, port: u32) -> io::Result<VsockListener> {
+        if port == super::state::PORT_ANY {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "vsock port u32::MAX (VMADDR_PORT_ANY) is reserved; use listen_any()",
+            ));
+        }
         self.shared.with(|s| s.listen(port))?;
         Ok(VsockListener { shared: self.shared.clone(), port })
     }
@@ -209,7 +216,8 @@ impl Vsock {
     /// port it was to ([`VsockStream::local_port`]). Fails with `AddrInUse` if one listens so
     /// already.
     pub fn listen_any(&self) -> io::Result<VsockListener> {
-        self.listen(super::state::PORT_ANY)
+        self.shared.with(|s| s.listen(super::state::PORT_ANY))?;
+        Ok(VsockListener { shared: self.shared.clone(), port: super::state::PORT_ANY })
     }
 
     /// Which restore of a snapshot the machine is (0: it booted), for the
