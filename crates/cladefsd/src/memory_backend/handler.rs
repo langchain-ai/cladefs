@@ -46,7 +46,12 @@ const ANSWER: Duration = Duration::from_secs(30);
 /// Default high-water cap on clean private anonymous pages retained in a VM process's `F_DISK`
 /// DAX window before cold committed nodes are reclaimed back to `Entry::Lazy` (and re-faulted as
 /// shared arena mappings on later reads).
-const DEFAULT_DISK_PRIVATE_BYTES: u64 = 256 << 20;
+const DEFAULT_DISK_PRIVATE_BYTES: u64 = 2 << 30;
+
+/// Maximum cold nodes reclaimed in a single `commit_disk` call when `private_budget_pages > 0`,
+/// so workloads that outgrow the private-page cap reclaim smoothly instead of stalling one commit.
+#[cfg(target_os = "linux")]
+const MAX_RECLAIM_NODES_PER_COMMIT: usize = 64;
 
 /// How long a VM's memory backend waits for its VM process, how long a persist may take, how many
 /// mappings it lists, and how many private disk window bytes it retains before reclaiming clean
@@ -238,65 +243,118 @@ impl Budget {
     }
 }
 
+/// What kind of VMA a [`Layout`] span represents in the VM process.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VmaKind {
+    /// Inaccessible `Entry::None`: adjacent mappings merge in the kernel.
+    None,
+    /// UFFD-registered mapping (`Entry::Lazy` or `Entry::File`).
+    Uffd,
+    /// Unregistered anonymous `Entry::Zeros` (THP-eligible via `MADV_HUGEPAGE`).
+    UnregisteredZeros,
+}
+
 /// The mappings a region's entries make in the VM process, as Firecracker maps each entry, by
-/// where each starts: its length, and whether it is of nothing (`Entry::None`). What the budget
-/// counts (board 14703): at most the VM process's mappings there, as its kernel merges more
-/// neighbours than these. Neighbours of nothing are one: inaccessible anonymous memory no page
-/// was ever faulted into, of the same flags, which the kernel merges.
+/// where each starts: its length and [`VmaKind`]. What the budget counts (board 14703): at most
+/// the VM process's mappings there, as its kernel merges more neighbours than these. Neighbours of
+/// nothing (`VmaKind::None`) are one: inaccessible anonymous memory no page was ever faulted into,
+/// of the same flags, which the kernel merges.
 #[derive(Default)]
-struct Layout(BTreeMap<u64, (u64, bool)>);
+struct Layout(BTreeMap<u64, (u64, VmaKind)>);
 
 /// A change to a layout, to undo it.
 enum Step {
-    Removed(u64, (u64, bool)),
+    Removed(u64, (u64, VmaKind)),
     Inserted(u64),
 }
 
 impl Layout {
-    /// Lays out an entry of `len` bytes at `at`, of nothing if `none`, over what was there: what
-    /// it did, in `steps`.
-    fn put(&mut self, at: u64, len: u64, none: bool, steps: &mut Vec<Step>) {
+    /// Lays out an entry of `len` bytes at `at` with `kind`, over what was there: what it did, in
+    /// `steps`.
+    fn put(&mut self, at: u64, len: u64, kind: VmaKind, steps: &mut Vec<Step>) {
         let end = at + len;
         self.split_at(at, steps);
         self.split_at(end, steps);
-        let within: Vec<(u64, (u64, bool))> =
+        let within: Vec<(u64, (u64, VmaKind))> =
             self.0.range(at..end).map(|(&at, &mapping)| (at, mapping)).collect();
         for (start, mapping) in within {
             self.remove(start, mapping, steps);
         }
         let (mut at, mut len) = (at, len);
-        if none {
-            if let Some((&before, &(before_len, true))) = self.0.range(..at).next_back()
+        if kind == VmaKind::None {
+            if let Some((&before, &(before_len, VmaKind::None))) = self.0.range(..at).next_back()
                 && before + before_len == at
             {
-                self.remove(before, (before_len, true), steps);
+                self.remove(before, (before_len, VmaKind::None), steps);
                 (at, len) = (before, before_len + len);
             }
-            if let Some(&(after_len, true)) = self.0.get(&(at + len)) {
-                self.remove(at + len, (after_len, true), steps);
+            if let Some(&(after_len, VmaKind::None)) = self.0.get(&(at + len)) {
+                self.remove(at + len, (after_len, VmaKind::None), steps);
                 len += after_len;
             }
         }
-        self.0.insert(at, (len, none));
+        self.0.insert(at, (len, kind));
         steps.push(Step::Inserted(at));
     }
 
-    fn remove(&mut self, at: u64, mapping: (u64, bool), steps: &mut Vec<Step>) {
+    fn remove(&mut self, at: u64, mapping: (u64, VmaKind), steps: &mut Vec<Step>) {
         self.0.remove(&at);
         steps.push(Step::Removed(at, mapping));
     }
 
     /// Cuts the mapping across `at` there, if one is.
     fn split_at(&mut self, at: u64, steps: &mut Vec<Step>) {
-        if let Some((&start, &(len, none))) = self.0.range(..at).next_back()
+        if let Some((&start, &(len, kind))) = self.0.range(..at).next_back()
             && start + len > at
         {
-            self.remove(start, (len, none), steps);
-            self.0.insert(start, (at - start, none));
+            self.remove(start, (len, kind), steps);
+            self.0.insert(start, (at - start, kind));
             steps.push(Step::Inserted(start));
-            self.0.insert(at, (start + len - at, none));
+            self.0.insert(at, (start + len - at, kind));
             steps.push(Step::Inserted(at));
         }
+    }
+
+    /// Returns coalesced sub-ranges of `range` that are currently `VmaKind::UnregisteredZeros`.
+    #[cfg(target_os = "linux")]
+    fn unregistered_zeros_in(&self, range: Range<u64>) -> Vec<Range<u64>> {
+        let mut out: Vec<Range<u64>> = Vec::new();
+        let mut push = |start: u64, end: u64| {
+            let s = start.max(range.start);
+            let e = end.min(range.end);
+            if s < e {
+                match out.last_mut() {
+                    Some(last) if last.end == s => last.end = e,
+                    _ => out.push(s..e),
+                }
+            }
+        };
+        if let Some((&start, &(len, kind))) = self.0.range(..range.start).next_back()
+            && kind == VmaKind::UnregisteredZeros
+        {
+            push(start, start + len);
+        }
+        for (&start, &(len, kind)) in self.0.range(range.start..range.end) {
+            if kind == VmaKind::UnregisteredZeros {
+                push(start, start + len);
+            }
+        }
+        out
+    }
+
+    /// Returns true if `offset` lies inside a `VmaKind::UnregisteredZeros` span.
+    #[cfg(target_os = "linux")]
+    fn is_unregistered_zeros(&self, offset: u64) -> bool {
+        self.enclosing_unregistered_zeros(offset).is_some()
+    }
+
+    /// Returns the enclosing `VmaKind::UnregisteredZeros` span if `offset` lies inside one.
+    #[cfg(target_os = "linux")]
+    fn enclosing_unregistered_zeros(&self, offset: u64) -> Option<Range<u64>> {
+        self.0.range(..=offset).next_back().and_then(|(&start, &(len, kind))| {
+            (kind == VmaKind::UnregisteredZeros && offset < start + len)
+                .then_some(start..start + len)
+        })
     }
 
     /// Undoes `steps`, the last made of it.
@@ -413,39 +471,42 @@ impl Drop for WindowRegion {
 }
 
 /// A window that is its cell's block device, byte for byte (doc-4's `F_DISK`, board 14870): served
-/// lazily from the cell's image, as guest memory is from its memory cell's, a node at a time as the
-/// guest touches it; what the guest stores there copied on write, into private pages, which each of
-/// its commits writes into the image ([`Vm::commit_disk`]). Synchronous userfaultfd write
-/// protection (`UFFD_FEATURE_WP_HUGETLBFS_SHMEM | UFFD_FEATURE_WP_UNPOPULATED`) faults once on the
-/// first store to each clean page after a commit, recording it in `dirty`, so a commit is
-/// O(dirty pages) regardless of window size.
+/// from the cell's image (contiguous unregistered `Entry::Zeros` for all-hole spans with 2 MiB
+/// THP, `Entry::Lazy` for populated nodes mapped on demand). Guest dirty pages are tracked by the
+/// guest driver and sent via `VIRTIO_EXTENT_COMMIT_DIRTY` (zero UFFD-WP faults on commits);
+/// snapshot/quiesce commits scan all non-lazy spans via `PAGEMAP_SCAN`.
 struct Disk {
     cell: Arc<OpenCell>,
     blocks: Arc<BlockDevice>,
     /// The disk image's nodes mapped, by index, and the parts each placed.
     nodes: HashMap<u64, Placed>,
+    /// Sorted, disjoint byte ranges within `0..size` that are currently mapped as `Entry::Lazy`
+    /// (unmaterialized). Every `node_bytes`-aligned node is either 100% lazy (in `lazy_ranges`)
+    /// or 100% mapped (initial `Entry::Zeros`, `map_node`, or `materialize_disk_node`).
+    lazy_ranges: Vec<Range<u64>>,
     /// Current logical size of the disk in bytes (whole host pages, `<= region.described.size`).
     size: u64,
-    /// Window byte offsets (page-aligned) of pages dirtied since the last commit.
+    /// Window byte offsets (page-aligned) of pages that hit a transient WP fault during reclaim
+    /// or discard-collapse (empty in normal operation).
     dirty: BTreeSet<u64>,
-    /// Private anonymous pages currently resident in the VMM's window, grouped by image node
-    /// (`node -> (page offsets, last commit_gen touched)`), so cold clean nodes can be reclaimed
-    /// back to `Entry::Lazy` once `private_pages > private_budget_pages`.
-    private_nodes: HashMap<u64, (std::collections::HashSet<u64>, u64)>,
-    /// Total count of private pages tracked across `private_nodes`.
-    private_pages: u64,
+    /// Last `commit_gen` at which each image node had committed dirty writes, for LRU victim
+    /// ordering during reclaim (O(nodes), never per-page).
+    node_last_gen: HashMap<u64, u64>,
     /// High-water page budget before clean private nodes are reclaimed after a commit.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     private_budget_pages: u64,
-    /// Monotonic commit generation for LRU ordering of `private_nodes`.
+    /// Last time actual private anonymous RSS was measured via `PAGEMAP_SCAN`.
+    #[cfg(target_os = "linux")]
+    last_rss_scan: Option<Instant>,
+    /// Monotonic commit generation for LRU ordering of `node_last_gen`.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     commit_gen: u64,
     /// Sorted, disjoint byte ranges discarded via `discard_disk` since the last commit so lazy
     /// faults on unmaterialized nodes see zeros without flushing `blocks` (review 265 finding
     /// 1462).
     pending_discards: Vec<Range<u64>>,
-    /// Whether a commit failed: what it re-armed is no longer marked dirty, so each later commit is
-    /// refused (`EIO`) rather than lose it unsaid.
+    /// Whether a commit failed: each later commit is refused (`EIO`) rather than lose writes
+    /// unsaid.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
     failed: bool,
     /// Commit breakdown, logged once as the disk goes.
@@ -453,37 +514,33 @@ struct Disk {
 }
 
 impl Disk {
-    #[cfg(target_os = "linux")]
-    fn note_private_page(&mut self, node: u64, offset: u64) {
-        let generation = self.commit_gen.saturating_add(1);
-        let (pages, last_gen) = self.private_nodes.entry(node).or_default();
-        if pages.insert(offset) {
-            self.private_pages += 1;
-        }
-        *last_gen = generation;
+    fn is_lazy(&self, offset: u64) -> bool {
+        let idx = self.lazy_ranges.partition_point(|r| r.end <= offset);
+        self.lazy_ranges.get(idx).is_some_and(|r| r.contains(&offset))
+    }
+
+    fn add_lazy(&mut self, range: Range<u64>) {
+        add_range(&mut self.lazy_ranges, range);
+    }
+
+    fn remove_lazy(&mut self, range: Range<u64>) {
+        sub_range(&mut self.lazy_ranges, range);
     }
 
     #[cfg(target_os = "linux")]
-    fn note_private_range(&mut self, node: u64, range: Range<u64>, ps: u64) {
-        let generation = self.commit_gen;
-        let (pages, last_gen) = self.private_nodes.entry(node).or_default();
-        for off in (range.start..range.end).step_by(ps as usize) {
-            if pages.insert(off) {
-                self.private_pages += 1;
+    fn note_touched_node(&mut self, node: u64, generation: u64) {
+        let entry = self.node_last_gen.entry(node).or_insert(0);
+        *entry = (*entry).max(generation);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn note_touched_runs(&mut self, runs: &[Range<u64>], nb: u64, generation: u64) {
+        for run in runs {
+            if run.is_empty() {
+                continue;
             }
-        }
-        *last_gen = (*last_gen).max(generation);
-    }
-
-    fn clear_private_range(&mut self, range: Range<u64>, nb: u64) {
-        for node in range.start / nb..range.end.div_ceil(nb) {
-            if let Some((pages, _)) = self.private_nodes.get_mut(&node) {
-                let before = pages.len();
-                pages.retain(|&off| !range.contains(&off));
-                self.private_pages -= (before - pages.len()) as u64;
-                if pages.is_empty() {
-                    self.private_nodes.remove(&node);
-                }
+            for node in run.start / nb..run.end.div_ceil(nb) {
+                self.note_touched_node(node, generation);
             }
         }
     }
@@ -996,61 +1053,14 @@ impl Vm {
     /// Lists guest RAM region `index` at handshake: contiguous `Entry::Zeros` for all-hole
     /// top-level spans (so fresh boots and untouched restored RAM take zero UFFD faults and avoid
     /// per-node VMA fragmentation; board 15224), and `Entry::Lazy` for populated spans.
-    ///
-    /// Every populated span is rounded outward to whole `node_bytes(&self.blocks)` boundaries
-    /// (clamped to the region), which are also whole host pages. That guarantees every
-    /// `Vm::map_node` unit is either 100% `Entry::Lazy` or 100% `Entry::Zeros` at handshake, so a
-    /// later fault inside a populated node can never `MAP_FIXED`-overwrite a guest write that
-    /// landed in an `Entry::Zeros` part of the same node.
     fn initial_ram_entries(&self, index: usize, max_entries: usize) -> Result<Vec<Entry>, String> {
         let region = &self.regions[index];
-        let image_at = region.image_at;
-        let len = region.described.size as u64;
-        if len == 0 {
-            return Ok(Vec::new());
-        }
-        let region_end = image_at + len;
-        let nb = node_bytes(&self.blocks);
-        let ranges = self
-            .blocks
-            .populated_ranges(image_at, len)
-            .map_err(|err| format!("its image's populated ranges: {err:#}"))?;
-        let mut lazy_spans: Vec<Range<u64>> = Vec::new();
-        for (range, has_data) in ranges {
-            if !has_data || range.is_empty() {
-                continue;
-            }
-            let first_node = range.start / nb;
-            let last_node = (range.end - 1) / nb;
-            let start = first_node.saturating_mul(nb).max(image_at) - image_at;
-            let end = last_node.saturating_add(1).saturating_mul(nb).min(region_end) - image_at;
-            if start >= end {
-                continue;
-            }
-            if let Some(last) = lazy_spans.last_mut()
-                && start <= last.end
-            {
-                last.end = last.end.max(end);
-            } else {
-                lazy_spans.push(start..end);
-            }
-        }
-        let mut entries = Vec::with_capacity(lazy_spans.len() * 2 + 1);
-        let mut cursor = 0u64;
-        for span in lazy_spans {
-            if cursor < span.start {
-                entries.push(Entry::Zeros { offset: cursor, len: span.start - cursor });
-            }
-            entries.push(Entry::Lazy { offset: span.start, len: span.end - span.start });
-            cursor = span.end;
-        }
-        if cursor < len {
-            entries.push(Entry::Zeros { offset: cursor, len: len - cursor });
-        }
-        if entries.len() > 1 && entries.len() > max_entries {
-            return Ok(vec![Entry::Lazy { offset: 0, len }]);
-        }
-        Ok(entries)
+        initial_entries_for(
+            &self.blocks,
+            region.image_at,
+            region.described.size as u64,
+            max_entries,
+        )
     }
 
     /// Lays out `entries` over region `index`, as Firecracker will map them: what it did, to undo.
@@ -1058,12 +1068,16 @@ impl Vm {
         let layout = &mut self.regions[index].layout;
         let mut steps = Vec::new();
         for entry in entries {
-            let none = matches!(entry, Entry::None { .. });
+            let kind = match *entry {
+                Entry::None { .. } => VmaKind::None,
+                Entry::Zeros { .. } => VmaKind::UnregisteredZeros,
+                Entry::File { .. } | Entry::Lazy { .. } => VmaKind::Uffd,
+            };
             let (Entry::File { offset, len, .. }
             | Entry::Zeros { offset, len }
             | Entry::None { offset, len }
             | Entry::Lazy { offset, len }) = *entry;
-            layout.put(offset, len, none, &mut steps);
+            layout.put(offset, len, kind, &mut steps);
         }
         steps
     }
@@ -1330,26 +1344,30 @@ impl Vm {
             Err(errno) => return Ok(Err(errno)),
         };
         let initial_len = (cell_cap.min(window_len) / ps) * ps;
-        let opened = cladefs_fs::OpenCellDevice::new(cell.clone(), None).and_then(|device| {
-            // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
-            // threshold) so bulk writes stay in fast segments instead of copying into per-extent
-            // own files.
-            let blocks = BlockDevice::open(
-                storage_device::DeviceHolder::new(device),
-                block_device::Options { max_extent_blocks: 512 },
-            )?;
-            let size = blocks.size()?;
-            if size == 0 {
-                anyhow::ensure!(
-                    initial_len > 0,
-                    "disk cell capacity {cell_cap} / window {window_len} smaller than page {ps}"
-                );
-                // A new disk, of zeros.
-                blocks.resize(initial_len)?;
-                blocks.flush()?;
-            }
-            Ok((blocks.size()?, blocks))
-        });
+        let opened =
+            cladefs_fs::OpenCellDevice::new_cached(cell.clone(), None).and_then(|device| {
+                // Cap extents at 512 blocks (2 MiB + owners < local_cell's 4 MiB large_extent
+                // threshold) so bulk writes stay in fast segments instead of copying into per-extent
+                // own files.
+                let blocks = BlockDevice::open(
+                    storage_device::DeviceHolder::new(device),
+                    block_device::Options { max_extent_blocks: 512 },
+                )?;
+                // F_DISK workloads (e.g. XFS/Postgres) overwrite random blocks in mixed extents;
+                // compacting only below 25% live avoids constant rewrite churn on warm extents.
+                blocks.set_sparse_denom(4);
+                let size = blocks.size()?;
+                if size == 0 {
+                    anyhow::ensure!(
+                        initial_len > 0,
+                        "disk cell capacity {cell_cap} / window {window_len} smaller than page {ps}"
+                    );
+                    // A new disk, of zeros.
+                    blocks.resize(initial_len)?;
+                    blocks.flush()?;
+                }
+                Ok((blocks.size()?, blocks))
+            });
         let (size, blocks) = match opened {
             Ok((size, blocks)) if size > 0 && size <= window_len && size.is_multiple_of(ps) => {
                 (size, blocks)
@@ -1370,22 +1388,32 @@ impl Vm {
         if self.committer.is_none() {
             self.committer = Some(CommitWorker::spawn(&self.peer)?);
         }
+        let available = self.budget.windows.saturating_sub(self.mappings(true));
+        let entries = initial_entries_for(&blocks, 0, size, available.max(1))?;
+        let lazy_ranges: Vec<Range<u64>> = entries
+            .iter()
+            .filter_map(|e| match *e {
+                Entry::Lazy { offset, len } => Some(offset..offset + len),
+                _ => None,
+            })
+            .collect();
         let disk = Disk {
             cell: cell.clone(),
             blocks,
             nodes: HashMap::new(),
+            lazy_ranges,
             size,
             dirty: BTreeSet::new(),
-            private_nodes: HashMap::new(),
-            private_pages: 0,
+            node_last_gen: HashMap::new(),
             private_budget_pages: self.disk_private_bytes / ps,
+            #[cfg(target_os = "linux")]
+            last_rss_scan: None,
             commit_gen: 0,
             pending_discards: Vec::new(),
             failed: false,
             stats: DiskStats::default(),
         };
         self.regions[index].kind = RegionKind::Disk(disk);
-        let entries = vec![Entry::Lazy { offset: 0, len: size }];
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
         Ok(Ok(size))
@@ -1421,9 +1449,9 @@ impl Vm {
         }
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         // Never flush `disk.blocks` while uncommitted discards are staged in it: flushing would
-        // durably commit those discards ahead of uncommitted guest writes in `disk.dirty`
-        // (board 15269). When discards are pending, grow `disk.blocks` in memory only so the next
-        // `commit_disk` commits the grown size, remaining discards, and dirty pages atomically.
+        // durably commit those discards ahead of uncommitted guest writes (board 15269). When
+        // discards are pending, grow `disk.blocks` in memory only so the next `commit_disk`
+        // commits the grown size, remaining discards, and dirty pages atomically.
         let resized = if disk.pending_discards.is_empty() {
             disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush())
         } else {
@@ -1436,23 +1464,29 @@ impl Vm {
         }
         let nb = node_bytes(&disk.blocks);
         let tail_node = old_size / nb;
-        let tail_mapped = disk.nodes.contains_key(&tail_node);
+        let tail_lazy = disk.is_lazy(tail_node * nb);
         let mut entries = Vec::with_capacity(2);
-        if !old_size.is_multiple_of(nb) && tail_mapped {
-            // `tail_node` was already faulted in up to `old_size` and may hold dirty guest pages
-            // below `old_size`: expose the newly grown tail of that node as UFFD-WP zeros without
-            // remapping anything below `old_size`.
+        let mut added_lazy: Option<Range<u64>> = None;
+        if !old_size.is_multiple_of(nb) && tail_lazy {
+            // `tail_node` is currently `Entry::Lazy` up to `old_size`: keep the rest of
+            // `tail_node` lazy so a later fault in `tail_node` never overwrites guest writes
+            // in its grown tail, then map everything past `tail_node` as contiguous zeros.
             let tail_end = ((tail_node + 1) * nb).min(new_size);
-            entries.push(Entry::Zeros { offset: old_size, len: tail_end - old_size });
+            entries.push(Entry::Lazy { offset: old_size, len: tail_end - old_size });
+            added_lazy = Some(old_size..tail_end);
             if tail_end < new_size {
-                entries.push(Entry::Lazy { offset: tail_end, len: new_size - tail_end });
+                entries.push(Entry::Zeros { offset: tail_end, len: new_size - tail_end });
             }
         } else {
-            entries.push(Entry::Lazy { offset: old_size, len: new_size - old_size });
+            entries.push(Entry::Zeros { offset: old_size, len: new_size - old_size });
         }
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
-        self.regions[index].disk_mut().expect("disk checked above").size = new_size;
+        let disk = self.regions[index].disk_mut().expect("disk checked above");
+        if let Some(lazy) = added_lazy {
+            disk.add_lazy(lazy);
+        }
+        disk.size = new_size;
         Ok(Ok(()))
     }
 
@@ -1468,6 +1502,7 @@ impl Vm {
         &mut self,
         _device: &str,
         _cell: &Arc<OpenCell>,
+        _guest_runs: Option<Vec<Range<u64>>>,
     ) -> Result<Result<(), Errno>, String> {
         Ok(Err(Errno::ENOTSUP))
     }
@@ -1477,7 +1512,15 @@ impl Vm {
         &mut self,
         device: &str,
         cell: &Arc<OpenCell>,
+        guest_runs: Option<Vec<Range<u64>>>,
     ) -> Result<Result<(), Errno>, String> {
+        /// Claims above this size are intersected with `PAGEMAP_SCAN` so a hostile guest claiming
+        /// an untouched multi-GiB zero span cannot trigger unbounded reads or allocations.
+        const LARGE_DIRTY_CLAIM_BYTES: u64 = 4 << 20;
+        /// Cadence for measuring actual private anonymous RSS via `PAGEMAP_SCAN` (accounting for
+        /// 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores).
+        const RSS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
+
         let (index, disk) = match self.disk_mut(device, cell) {
             Ok(found) => found,
             Err(errno) => return Ok(Err(errno)),
@@ -1486,6 +1529,9 @@ impl Vm {
             return Ok(Err(Errno::EIO));
         }
         let blocks = disk.blocks.clone();
+        let disk_size = disk.size;
+        let nb = node_bytes(&blocks);
+        let commit_gen = disk.commit_gen.saturating_add(1);
         let dirty = std::mem::take(&mut disk.dirty);
         let described = self.regions[index].described.clone();
         if self.committer.is_none() {
@@ -1497,20 +1543,62 @@ impl Vm {
             .as_mut()
             .map_or_else(Vec::new, |worker| std::mem::take(&mut worker.runs));
         runs.clear();
-        for page in dirty {
-            match runs.last_mut() {
-                Some(last) if last.end == page => last.end = page + ps,
-                _ => runs.push(page..page + ps),
-            }
-        }
         let base = described.base_host_virt_addr;
-        let t0 = Instant::now();
-        for run in &runs {
-            self.uffd()
-                .writeprotect(base + run.start, run.end - run.start, true)
-                .map_err(|err| format!("protecting {:#x}: {err}", base + run.start))?;
-        }
-        let wp_ns = t0.elapsed().as_nanos() as u64;
+        let wp_ns = match guest_runs {
+            Some(raw_runs) => {
+                let disk = self.regions[index].disk().expect("disk verified above");
+                normalize_guest_dirty_runs(
+                    raw_runs,
+                    &dirty,
+                    &disk.lazy_ranges,
+                    disk_size,
+                    ps,
+                    &mut runs,
+                );
+                let total_claimed: u64 =
+                    runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
+                let elapsed = if total_claimed > LARGE_DIRTY_CLAIM_BYTES {
+                    let t0 = Instant::now();
+                    let pagemap =
+                        self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+                    let mut filtered: Vec<Range<u64>> = Vec::new();
+                    for r in runs.drain(..) {
+                        let found =
+                            pagemap::private_runs(&pagemap, base + r.start, base + r.end)
+                                .map_err(|err| format!("filtering claimed dirty runs: {err}"))?;
+                        for pr in found {
+                            let s = pr.start - base;
+                            let e = pr.end - base;
+                            match filtered.last_mut() {
+                                Some(last) if last.end == s => last.end = e,
+                                _ => filtered.push(s..e),
+                            }
+                        }
+                    }
+                    runs = filtered;
+                    t0.elapsed().as_nanos() as u64
+                } else {
+                    0
+                };
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.note_touched_runs(&runs, nb, commit_gen);
+                }
+                elapsed
+            }
+            None => {
+                // Snapshot / quiesce commit (`Request::Version` / `Mappings { quiescent }` /
+                // host-side `Window::commit`): scan all non-lazy spans via `PAGEMAP_SCAN` to
+                // capture any uncommitted or un-msynced `mmap` private pages too.
+                let t0 = Instant::now();
+                let scanned = self.scan_materialized_private(index, disk_size)?;
+                let elapsed = t0.elapsed().as_nanos() as u64;
+                merge_dirty_runs(&scanned, &dirty, disk_size, ps, &mut runs);
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.note_touched_runs(&runs, nb, commit_gen);
+                }
+                elapsed
+            }
+        };
         let mut worker = self.committer.take().expect("commit worker spawned above");
         let bell = worker.bell.clone();
         bell.answer();
@@ -1557,12 +1645,13 @@ impl Vm {
         let Some(disk) = self.regions[index].disk_mut() else {
             return Err("a disk gone as it committed".into());
         };
-        let should_reclaim = match committed {
+        let should_check_rss = match committed {
             Ok(stats) => {
                 disk.commit_gen = disk.commit_gen.saturating_add(1);
                 disk.pending_discards.clear();
                 disk.stats.add(&stats);
-                disk.private_pages > disk.private_budget_pages
+                disk.private_budget_pages == 0
+                    || disk.last_rss_scan.is_none_or(|t| t.elapsed() >= RSS_SCAN_INTERVAL)
             }
             Err(err) => {
                 log::error!("cladefsd: committing a disk, which fails from now on: {err}");
@@ -1570,38 +1659,112 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
         };
-        if should_reclaim {
+        if should_check_rss {
             self.reclaim_disk_private(index)?;
         }
         Ok(Ok(()))
     }
 
-    /// Reclaims the coldest clean private nodes of disk region `index` back to `Entry::Lazy`
-    /// atomically once `disk.private_pages > disk.private_budget_pages`, dropping Firecracker's
-    /// private anonymous RSS and unplacing stale extent references; later reads re-fault the
-    /// committed bytes as shared arena mappings via `map_node`.
+    /// Probes `chosen` `Entry::Lazy` replacements against `self.budget.windows`, returning
+    /// `(kept, dropped)` where `kept` is guaranteed not to exceed `self.budget.windows` without
+    /// modifying `self.regions[index].layout`.
+    #[cfg(target_os = "linux")]
+    fn fit_reclaim_budget(
+        &mut self,
+        index: usize,
+        chosen: Vec<(u64, u64, u64, u64)>,
+    ) -> (Vec<(u64, u64, u64, u64)>, Vec<(u64, u64, u64, u64)>) {
+        if chosen.is_empty() {
+            return (chosen, Vec::new());
+        }
+        let (probe, _) = lazy_entries_for(&chosen);
+        let steps = self.lay_out(index, &probe);
+        let within = self.mappings(true) <= self.budget.windows;
+        self.regions[index].layout.undo(steps);
+        if within {
+            return (chosen, Vec::new());
+        }
+        // Group into contiguous spans and keep only spans that fit within `budget.windows`.
+        let mut kept = Vec::new();
+        let mut dropped = Vec::new();
+        let mut all_steps = Vec::new();
+        let mut i = 0;
+        while i < chosen.len() {
+            let mut j = i + 1;
+            while j < chosen.len() && chosen[j - 1].2 == chosen[j].1 {
+                j += 1;
+            }
+            let span_entry =
+                [Entry::Lazy { offset: chosen[i].1, len: chosen[j - 1].2 - chosen[i].1 }];
+            let steps = self.lay_out(index, &span_entry);
+            if self.mappings(true) <= self.budget.windows {
+                all_steps.extend(steps);
+                kept.extend_from_slice(&chosen[i..j]);
+            } else {
+                self.regions[index].layout.undo(steps);
+                dropped.extend_from_slice(&chosen[i..j]);
+            }
+            i = j;
+        }
+        self.regions[index].layout.undo(all_steps);
+        (kept, dropped)
+    }
+
+    /// Measures actual private anonymous RSS in disk region `index` via `PAGEMAP_SCAN` (accounting
+    /// for 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores) and reclaims the coldest
+    /// clean private nodes back to `Entry::Lazy` atomically when RSS exceeds
+    /// `disk.private_budget_pages`, respecting `self.budget.windows`.
     #[cfg(target_os = "linux")]
     fn reclaim_disk_private(&mut self, index: usize) -> Result<(), String> {
         let t0 = Instant::now();
+        let ps = page_size();
+        let (nb, disk_size, budget_pages, blocks, commit_gen) = {
+            let Some(disk) = self.regions[index].disk_mut() else {
+                return Ok(());
+            };
+            disk.last_rss_scan = Some(t0);
+            (
+                node_bytes(&disk.blocks),
+                disk.size,
+                disk.private_budget_pages,
+                disk.blocks.clone(),
+                disk.commit_gen,
+            )
+        };
+        let priv_runs = self.scan_materialized_private(index, disk_size)?;
+        let mut total_private_pages = 0u64;
+        let mut node_pages: HashMap<u64, u64> = HashMap::new();
+        for r in priv_runs {
+            let mut at = r.start;
+            while at < r.end {
+                let node = at / nb;
+                let node_end = ((node + 1) * nb).min(r.end);
+                let pages = (node_end - at) / ps;
+                total_private_pages += pages;
+                *node_pages.entry(node).or_default() += pages;
+                at = node_end;
+            }
+        }
+        if total_private_pages <= budget_pages {
+            return Ok(());
+        }
+        let target = budget_pages - budget_pages / 4;
         let Some(disk) = self.regions[index].disk() else {
             return Ok(());
         };
-        let nb = node_bytes(&disk.blocks);
-        let disk_size = disk.size;
-        let target = disk.private_budget_pages - disk.private_budget_pages / 4;
-        let mut candidates: Vec<(u64, u64, u64)> = disk
-            .private_nodes
-            .iter()
-            .filter_map(|(&node, (pages, last_gen))| {
-                if !disk.nodes.contains_key(&node) {
-                    return None;
-                }
+        let mut candidates: Vec<(u64, u64, u64)> = node_pages
+            .into_iter()
+            .filter_map(|(node, pages)| {
                 let start = node * nb;
                 let end = ((node + 1) * nb).min(disk_size);
-                if start >= end || disk.dirty.range(start..end).next().is_some() {
+                if start >= end
+                    || disk.is_lazy(start)
+                    || disk.dirty.range(start..end).next().is_some()
+                {
                     return None;
                 }
-                Some((*last_gen, node, pages.len() as u64))
+                let last_gen = disk.node_last_gen.get(&node).copied().unwrap_or(0);
+                Some((last_gen, node, pages))
             })
             .collect();
         if candidates.is_empty() {
@@ -1609,10 +1772,11 @@ impl Vm {
         }
         // Coldest (least-recently-dirtied) nodes first; tie-break by node index.
         candidates.sort_unstable_by_key(|&(last_gen, node, _)| (last_gen, node));
-        let mut remaining = disk.private_pages;
+        let max_nodes = if budget_pages > 0 { MAX_RECLAIM_NODES_PER_COMMIT } else { usize::MAX };
+        let mut remaining = total_private_pages;
         let mut chosen: Vec<(u64, u64, u64, u64)> = Vec::new();
         for (_, node, page_count) in candidates {
-            if remaining <= target {
+            if remaining <= target || chosen.len() >= max_nodes {
                 break;
             }
             let start = node * nb;
@@ -1624,36 +1788,107 @@ impl Vm {
             return Ok(());
         }
         chosen.sort_unstable_by_key(|&(node, _, _, _)| node);
-        let mut entries: Vec<Entry> = Vec::new();
-        let mut ranges: Vec<Range<u64>> = Vec::new();
+        let (chosen, _) = self.fit_reclaim_budget(index, chosen);
+        if chosen.is_empty() {
+            return Ok(());
+        }
+        let base = self.regions[index].described.base_host_virt_addr;
+        // Freeze candidate victim nodes with UFFD-WP before verifying via `pagemap` +
+        // `peer.read` that every present anonymous page matches the committed `BlockDevice`
+        // image. Any uncommitted `pwrite` or un-msynced `mmap(MAP_SHARED)` write causes the
+        // node to be skipped and unprotected, while any post-WP write stalls in UFFD until
+        // `mremap(Entry::Lazy)` + `uffd.wake` retries it on the new lazy VMA.
+        let mut protect_ranges: Vec<Range<u64>> = Vec::new();
         for &(_, start, end, _) in &chosen {
-            match entries.last_mut() {
-                Some(Entry::Lazy { offset, len }) if *offset + *len == start => {
-                    *len += end - start;
-                    ranges.last_mut().expect("ranges mirrors entries").end = end;
-                }
-                _ => {
-                    entries.push(Entry::Lazy { offset: start, len: end - start });
-                    ranges.push(start..end);
-                }
+            match protect_ranges.last_mut() {
+                Some(last) if last.end == start => last.end = end,
+                _ => protect_ranges.push(start..end),
             }
         }
+        for r in &protect_ranges {
+            for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                self.uffd()
+                    .register_wp(base + uz.start, uz.end - uz.start)
+                    .map_err(|err| format!("registering reclaim {:#x}: {err}", base + uz.start))?;
+            }
+            self.uffd()
+                .writeprotect(base + r.start, r.end - r.start, true)
+                .map_err(|err| format!("protecting reclaim {:#x}: {err}", base + r.start))?;
+        }
+        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+        let mut live_buf = Vec::new();
+        let mut committed_buf = Vec::new();
+        let mut clean = Vec::with_capacity(chosen.len());
+        let mut skipped = Vec::new();
+        for item @ (node, start, end, _) in chosen {
+            let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
+                .map_err(|err| format!("scanning reclaim node {node}: {err}"))?;
+            let mut modified = false;
+            for pr in priv_runs {
+                let len = (pr.end - pr.start) as usize;
+                if live_buf.len() < len {
+                    live_buf.resize(len, 0);
+                    committed_buf.resize(len, 0);
+                }
+                self.peer
+                    .read(pr.start, &mut live_buf[..len])
+                    .map_err(|err| format!("reading reclaim {:#x}: {err}", pr.start))?;
+                let off = pr.start - base;
+                let read = blocks
+                    .read(off, &mut committed_buf[..len])
+                    .map_err(|err| format!("reading committed {off:#x}: {err:#}"))?;
+                if read != len || live_buf[..len] != committed_buf[..len] {
+                    modified = true;
+                    break;
+                }
+            }
+            if modified {
+                if let Some(disk) = self.regions[index].disk_mut() {
+                    disk.note_touched_node(node, commit_gen);
+                }
+                skipped.push(start..end);
+            } else {
+                clean.push(item);
+            }
+        }
+        // If skipping dirty victims split a contiguous range into more VMAs than budget allows,
+        // move excess clean victims back to `skipped` so we unprotect & unregister them cleanly.
+        if !skipped.is_empty() && !clean.is_empty() {
+            let (fit, over_budget) = self.fit_reclaim_budget(index, clean);
+            clean = fit;
+            for (_, start, end, _) in over_budget {
+                skipped.push(start..end);
+            }
+        }
+        for r in &skipped {
+            self.uffd()
+                .writeprotect(base + r.start, r.end - r.start, false)
+                .map_err(|err| format!("unprotecting skipped {:#x}: {err}", base + r.start))?;
+            for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                self.uffd().unregister(base + uz.start, uz.end - uz.start).map_err(|err| {
+                    format!("unregistering skipped {:#x}: {err}", base + uz.start)
+                })?;
+            }
+        }
+        if clean.is_empty() {
+            return Ok(());
+        }
+        let (entries, ranges) = lazy_entries_for(&clean);
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
-        let base = self.regions[index].described.base_host_virt_addr;
         let region = &mut self.regions[index];
         let mut reclaimed_pages = 0u64;
-        for &(node, start, end, page_count) in &chosen {
+        for &(node, start, end, page_count) in &clean {
             cut(&mut region.pieces, start, end);
             if let Some(disk) = region.disk_mut() {
                 drop(disk.nodes.remove(&node));
-                disk.private_nodes.remove(&node);
-                disk.private_pages = disk.private_pages.saturating_sub(page_count);
+                disk.add_lazy(start..end);
+                disk.node_last_gen.remove(&node);
             }
             reclaimed_pages += page_count;
         }
         if let Some(disk) = region.disk_mut() {
-            disk.stats.reclaimed_nodes += chosen.len() as u64;
+            disk.stats.reclaimed_nodes += clean.len() as u64;
             disk.stats.reclaimed_pages += reclaimed_pages;
             disk.stats.reclaim_ns += t0.elapsed().as_nanos() as u64;
         }
@@ -1711,7 +1946,7 @@ impl Vm {
         let mut entries: Vec<Entry> = Vec::new();
         let mut affected_nodes: Vec<u64> = Vec::new();
         for node in at / node_bytes..end.div_ceil(node_bytes) {
-            if !disk.nodes.contains_key(&node) {
+            if disk.is_lazy(node * node_bytes) {
                 continue;
             }
             affected_nodes.push(node);
@@ -1747,9 +1982,6 @@ impl Vm {
         let region = &mut self.regions[index];
         if !collapsed {
             cut(&mut region.pieces, at, end);
-            if let Some(disk) = region.disk_mut() {
-                disk.clear_private_range(at..end, node_bytes);
-            }
         }
         if let Some(disk) = region.disk_mut() {
             disk.dirty.retain(|&page| !(at..end).contains(&page));
@@ -1762,9 +1994,8 @@ impl Vm {
     /// back into `Entry::Lazy` VMAs when splitting them with `Entry::Zeros` would exceed
     /// `self.budget.windows` (board 15264). Clean nodes become lazy (re-faulting lazily later via
     /// `map_node` / `materialize_disk_node`); nodes with surviving dirty pages outside `discard`
-    /// have their dirty pages write-protected and snapshotted before the atomic `Entry::Lazy`
-    /// `mremap`, then reinstalled into the single anonymous VMA via `uffd.copy` with UFFD-WP
-    /// preserved on clean pages.
+    /// are frozen, snapshotted before the atomic `Entry::Lazy` `mremap`, and reinstalled into the
+    /// single anonymous VMA via `uffd.copy`.
     #[cfg(target_os = "linux")]
     fn collapse_discarded_nodes(
         &mut self,
@@ -1778,12 +2009,66 @@ impl Vm {
         let base = self.regions[index].described.base_host_virt_addr;
         let blocks = self.regions[index].disk().expect("disk checked by caller").blocks.clone();
 
+        // Preflight `lazy_entries` against `budget.windows`: if collapsing only `nodes` splits an
+        // enclosing `UnregisteredZeros` VMA past `budget.windows`, expand `collapse_nodes` to
+        // replace that entire enclosing VMA with one `Entry::Lazy` (0 net VMAs added).
+        let mut collapse_nodes: BTreeSet<u64> = nodes.iter().copied().collect();
+        let max_node = disk_size.div_ceil(node_bytes);
+        let probe: Vec<Entry> = {
+            let items: Vec<(u64, u64, u64, u64)> = collapse_nodes
+                .iter()
+                .filter_map(|&n| {
+                    let s = n * node_bytes;
+                    let e = ((n + 1) * node_bytes).min(disk_size);
+                    (s < e).then_some((n, s, e, 0))
+                })
+                .collect();
+            lazy_entries_for(&items).0
+        };
+        let steps = self.lay_out(index, &probe);
+        let over_budget = self.mappings(true) > self.budget.windows;
+        self.regions[index].layout.undo(steps);
+        if over_budget {
+            for &node in nodes {
+                if let Some(uz) =
+                    self.regions[index].layout.enclosing_unregistered_zeros(node * node_bytes)
+                {
+                    let first = uz.start / node_bytes;
+                    let last = uz.end.div_ceil(node_bytes).min(max_node);
+                    collapse_nodes.extend(first..last);
+                }
+            }
+        }
+        let collapse_nodes: Vec<u64> = collapse_nodes.into_iter().collect();
+
+        let mut protect_ranges: Vec<Range<u64>> = Vec::new();
+        for &node in &collapse_nodes {
+            let start = node * node_bytes;
+            let end = ((node + 1) * node_bytes).min(disk_size);
+            if start < end {
+                match protect_ranges.last_mut() {
+                    Some(last) if last.end == start => last.end = end,
+                    _ => protect_ranges.push(start..end),
+                }
+            }
+        }
+        for r in &protect_ranges {
+            for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+                self.uffd()
+                    .register_wp(base + uz.start, uz.end - uz.start)
+                    .map_err(|err| format!("registering collapse {:#x}: {err}", base + uz.start))?;
+            }
+            self.uffd()
+                .writeprotect(base + r.start, r.end - r.start, true)
+                .map_err(|err| format!("protecting collapse {:#x}: {err}", base + r.start))?;
+        }
+        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+
         struct DirtyNode {
             node: u64,
             start: u64,
             end: u64,
             bytes: Vec<u8>,
-            surviving_dirty: std::collections::BTreeSet<u64>,
         }
 
         let mut clean_nodes: Vec<(u64, u64, u64)> = Vec::new();
@@ -1791,7 +2076,7 @@ impl Vm {
         let mut lazy_entries: Vec<Entry> = Vec::new();
         let mut lazy_ranges: Vec<Range<u64>> = Vec::new();
 
-        for &node in nodes {
+        for &node in &collapse_nodes {
             let start = node * node_bytes;
             let end = ((node + 1) * node_bytes).min(disk_size);
             if start >= end {
@@ -1807,7 +2092,7 @@ impl Vm {
                     lazy_ranges.push(start..end);
                 }
             }
-            let surviving_dirty: std::collections::BTreeSet<u64> = self.regions[index]
+            let mut surviving_dirty: std::collections::BTreeSet<u64> = self.regions[index]
                 .disk()
                 .expect("disk checked by caller")
                 .dirty
@@ -1815,16 +2100,19 @@ impl Vm {
                 .copied()
                 .filter(|p| !discard.contains(p))
                 .collect();
+            let priv_runs = pagemap::private_runs(&pagemap, base + start, base + end)
+                .map_err(|err| format!("scanning collapse node {node}: {err}"))?;
+            for pr in priv_runs {
+                for addr in (pr.start..pr.end).step_by(ps as usize) {
+                    let off = addr - base;
+                    if !discard.contains(&off) {
+                        surviving_dirty.insert(off);
+                    }
+                }
+            }
             if surviving_dirty.is_empty() {
                 clean_nodes.push((node, start, end));
                 continue;
-            }
-            // Write-protect every surviving dirty page before reading so no concurrent vCPU write
-            // can race between `peer.read` and the atomic `Entry::Lazy` `mremap`.
-            for &page in &surviving_dirty {
-                self.uffd()
-                    .writeprotect(base + page, ps, true)
-                    .map_err(|err| format!("protecting {:#x}: {err}", base + page))?;
             }
             let len = (end - start) as usize;
             let mut bytes = vec![0u8; len];
@@ -1841,7 +2129,7 @@ impl Vm {
                     .read(addr, &mut bytes[within..within + ps as usize])
                     .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
             }
-            dirty_nodes.push(DirtyNode { node, start, end, bytes, surviving_dirty });
+            dirty_nodes.push(DirtyNode { node, start, end, bytes });
         }
 
         if lazy_entries.is_empty() {
@@ -1855,9 +2143,8 @@ impl Vm {
             cut(&mut region.pieces, start, end);
             if let Some(disk) = region.disk_mut() {
                 drop(disk.nodes.remove(&node));
-                if let Some((pages, _)) = disk.private_nodes.remove(&node) {
-                    disk.private_pages = disk.private_pages.saturating_sub(pages.len() as u64);
-                }
+                disk.add_lazy(start..end);
+                disk.node_last_gen.remove(&node);
             }
         }
 
@@ -1865,9 +2152,8 @@ impl Vm {
             let len = (dirty.end - dirty.start) as usize;
             for off in (0..len).step_by(ps as usize) {
                 let page_off = dirty.start + off as u64;
-                let wp = !dirty.surviving_dirty.contains(&page_off);
                 let address = base + page_off;
-                match self.uffd().copy(address, &dirty.bytes[off..off + ps as usize], wp) {
+                match self.uffd().copy(address, &dirty.bytes[off..off + ps as usize], false) {
                     Ok(()) => {}
                     Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                     Err(err) => return Err(format!("installing disk page {address:#x}: {err}")),
@@ -1877,7 +2163,7 @@ impl Vm {
             cut(&mut region.pieces, dirty.start, dirty.end);
             if let Some(disk) = region.disk_mut() {
                 drop(disk.nodes.insert(dirty.node, Placed::default()));
-                disk.note_private_range(dirty.node, dirty.start..dirty.end, ps);
+                disk.remove_lazy(dirty.start..dirty.end);
             }
         }
 
@@ -1967,9 +2253,9 @@ impl Vm {
                 self.persist(asked)?;
                 continue;
             }
-            if self.wait()? {
-                continue;
-            }
+            // Always check events and window requests even after serving a fault so heavy
+            // vCPU faulting never starves pending `COMMIT` / `Persist` requests.
+            let _ = self.wait()?;
             match self.events.try_recv() {
                 Ok(Event::Persist(asked)) => self.persist(asked)?,
                 // Between maps, no answer is due.
@@ -1978,9 +2264,46 @@ impl Vm {
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
             }
-            // Every change waiting: one ring may be of several.
-            while let Ok(request) = self.windows.try_recv() {
-                self.window(request)?;
+            // Every change waiting: one ring may be of several. Coalesce consecutive `Commit`
+            // requests for the same `(device, cell)` into one `commit_disk` barrier, merging any
+            // guest-reported dirty runs so none are dropped.
+            let mut deferred = std::collections::VecDeque::new();
+            while let Some(mut request) =
+                deferred.pop_front().or_else(|| self.windows.try_recv().ok())
+            {
+                if matches!(request.change, window::Change::Commit { .. })
+                    && deferred.iter().all(|r| r.device != request.device)
+                {
+                    let mut extra_answers = Vec::new();
+                    while let Ok(next) = self.windows.try_recv() {
+                        if matches!(next.change, window::Change::Commit { .. })
+                            && next.device == request.device
+                            && Arc::ptr_eq(&next.cell, &request.cell)
+                        {
+                            if let (
+                                window::Change::Commit { runs: base_runs },
+                                window::Change::Commit { runs: next_runs },
+                            ) = (&mut request.change, next.change)
+                            {
+                                match (base_runs.as_mut(), next_runs) {
+                                    (Some(a), Some(b)) => a.extend(b),
+                                    // Either request asks for a full snapshot/quiesce commit.
+                                    _ => *base_runs = None,
+                                }
+                            }
+                            extra_answers.push(next.answer);
+                        } else {
+                            let same_device = next.device == request.device;
+                            deferred.push_back(next);
+                            if same_device {
+                                break;
+                            }
+                        }
+                    }
+                    self.window_with_extra(request, extra_answers)?;
+                } else {
+                    self.window(request)?;
+                }
             }
         }
         Ok(())
@@ -2062,15 +2385,23 @@ impl Vm {
             return Ok(());
         }
         if fault.wp {
+            let unregistered = self.regions[index].layout.is_unregistered_zeros(offset);
+            if unregistered {
+                // Stale WP fault from a briefly WP-protected `Entry::Zeros` range that has since
+                // been unregistered (e.g. skipped during reclaim): already woken.
+                let _ = self.uffd().wake(address, ps);
+                return Ok(());
+            }
             let stale_reclaimed = {
                 let region = &mut self.regions[index];
                 if let Some(disk) = region.disk_mut() {
                     let node = offset / node_bytes(&disk.blocks);
-                    if !disk.nodes.contains_key(&node) {
+                    if disk.is_lazy(offset) {
                         true
                     } else {
                         disk.dirty.insert(offset);
-                        disk.note_private_page(node, offset);
+                        let next_gen = disk.commit_gen.saturating_add(1);
+                        disk.note_touched_node(node, next_gen);
                         disk.stats.wp_faults += 1;
                         false
                     }
@@ -2195,6 +2526,9 @@ impl Vm {
         if let Some(nodes) = region.nodes_mut() {
             drop(nodes.insert(node, placed));
         }
+        if let Some(disk) = region.disk_mut() {
+            disk.remove_lazy(from..to);
+        }
         // Ahead of the guest's touches: each piece's pages in, installed.
         for (offset, len) in installs {
             self.install(index, offset, len)?;
@@ -2225,19 +2559,35 @@ impl Vm {
             return Err(format!("{read} bytes of disk node at {:#x}, of {len}", range.start));
         }
         let base = self.regions[index].described.base_host_virt_addr;
-        for off in (0..len).step_by(ps as usize) {
-            let address = base + from + off as u64;
-            match self.uffd().copy(address, &bytes[off..off + ps as usize], true) {
-                Ok(()) => {}
-                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                Err(err) => return Err(format!("installing disk page {address:#x}: {err}")),
+        // Fast path: install the whole node in one `UFFDIO_COPY` ioctl; fall back to page-by-page
+        // if part of the range was already populated (`EEXIST`), crossed a VMA boundary after a
+        // partial-node resize (`ENOENT`), or made partial progress (`EAGAIN`).
+        match self.uffd().copy(base + from, &bytes, false) {
+            Ok(()) => {}
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EEXIST | libc::ENOENT | libc::EAGAIN)
+                ) =>
+            {
+                for off in (0..len).step_by(ps as usize) {
+                    let address = base + from + off as u64;
+                    match self.uffd().copy(address, &bytes[off..off + ps as usize], false) {
+                        Ok(()) => {}
+                        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
+                        Err(err) => {
+                            return Err(format!("installing disk page {address:#x}: {err}"));
+                        }
+                    }
+                }
             }
+            Err(err) => return Err(format!("installing disk node {:#x}: {err}", base + from)),
         }
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from, from + len as u64);
         if let Some(disk) = region.disk_mut() {
             drop(disk.nodes.insert(node, Placed::default()));
-            disk.note_private_range(node, from..from + len as u64, ps);
+            disk.remove_lazy(from..from + len as u64);
         }
         Ok(())
     }
@@ -2379,6 +2729,14 @@ impl Vm {
     /// changed then; failed with `EIO` if the VM process refuses the map, which ends the backend,
     /// as a map of guest memory refused does.
     fn window(&mut self, request: window::Request) -> Result<(), String> {
+        self.window_with_extra(request, Vec::new())
+    }
+
+    fn window_with_extra(
+        &mut self,
+        request: window::Request,
+        extra_answers: Vec<tokio::sync::oneshot::Sender<Result<u64, Errno>>>,
+    ) -> Result<(), String> {
         let window::Request { device, cell, change, answer } = request;
         let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
         let changed = match change {
@@ -2410,7 +2768,7 @@ impl Vm {
             window::Change::ResizeDisk { new_size } => {
                 unit(self.resize_disk(&device, &cell, new_size))
             }
-            window::Change::Commit => unit(self.commit_disk(&device, &cell)),
+            window::Change::Commit { runs } => unit(self.commit_disk(&device, &cell, runs)),
             window::Change::Discard { at, len } => unit(self.discard_disk(&device, &cell, at, len)),
             window::Change::DetachDisk => unit(self.detach_disk(&device, &cell)),
         };
@@ -2421,6 +2779,9 @@ impl Vm {
         };
         // A stream gone, none waits for the answer.
         let _ = answer.send(answered);
+        for extra in extra_answers {
+            let _ = extra.send(answered);
+        }
         ended
     }
 
@@ -2444,7 +2805,8 @@ impl Vm {
         let mapped_bytes: u64 = window.mapped.values().map(|(len, _)| *len).sum();
         window.gauges.set(Live { mappings, mapped_bytes, pages: mapped_bytes / ps });
         if let Some(report) = window.report.as_ref().and_then(Weak::upgrade) {
-            let installed = region.layout.0.values().filter(|(_, none)| !none).count() as u64;
+            let installed =
+                region.layout.0.values().filter(|(_, kind)| *kind != VmaKind::None).count() as u64;
             report.stage_counted(StageCounts {
                 costs: [window.stage_ops, window.stage_ns, 0, 0],
                 installed,
@@ -2840,6 +3202,52 @@ impl Vm {
         }
     }
 
+    /// Scans all non-lazy spans of disk region `index` via `PAGEMAP_SCAN` to collect every
+    /// present/swapped private anonymous page run (used for snapshot / quiesce commits on
+    /// `guest_dirty` disks).
+    #[cfg(target_os = "linux")]
+    fn scan_materialized_private(
+        &self,
+        index: usize,
+        disk_size: u64,
+    ) -> Result<Vec<Range<u64>>, String> {
+        let Some(disk) = self.regions[index].disk() else {
+            return Ok(Vec::new());
+        };
+        let mut spans: Vec<Range<u64>> = Vec::new();
+        let mut cursor = 0u64;
+        for lazy in &disk.lazy_ranges {
+            let start = lazy.start.min(disk_size);
+            let end = lazy.end.min(disk_size);
+            if cursor < start {
+                spans.push(cursor..start);
+            }
+            cursor = cursor.max(end);
+        }
+        if cursor < disk_size {
+            spans.push(cursor..disk_size);
+        }
+        if spans.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base = self.regions[index].described.base_host_virt_addr;
+        let pagemap = self.peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
+        let mut out: Vec<Range<u64>> = Vec::new();
+        for span in spans {
+            let found = pagemap::private_runs(&pagemap, base + span.start, base + span.end)
+                .map_err(|err| format!("scanning disk private pages: {err}"))?;
+            for r in found {
+                let start = r.start - base;
+                let end = r.end - base;
+                match out.last_mut() {
+                    Some(last) if last.end == start => last.end = end,
+                    _ => out.push(start..end),
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Persists its guest memory, Firecracker having saved its device state, its vCPUs paused,
     /// and answers what came of it: the version made, or why none was. Its private pages written
     /// into the memory cell's image, the image committed, a version made of it (an ephemeral
@@ -3086,7 +3494,7 @@ impl Vm {
         let ps = page_size();
         let region = &self.regions[index];
         let base = region.described.base_host_virt_addr;
-        let disk = region.disk().is_some();
+        let wp = false;
         let mut at = offset;
         while at < offset + len {
             let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
@@ -3116,7 +3524,7 @@ impl Vm {
                         {
                             // In the VM's page tables from now on: punched as it is freed.
                             slab.list();
-                            uffd.continue_(address, ps, disk)
+                            uffd.continue_(address, ps, wp)
                         } else {
                             let mut bytes = vec![0; ps as usize];
                             present
@@ -3127,7 +3535,7 @@ impl Vm {
                                         &mut bytes,
                                     )
                                 })
-                                .and_then(|()| uffd.copy(address, &bytes, disk))
+                                .and_then(|()| uffd.copy(address, &bytes, wp))
                         },
                     );
                 });
@@ -3623,6 +4031,88 @@ fn sparse_data_ranges_in(
     Ok(ranges)
 }
 
+/// Coalesces sorted `(node, start, end, page_count)` items into contiguous `Entry::Lazy` entries
+/// and matching offset ranges.
+#[cfg(target_os = "linux")]
+fn lazy_entries_for(nodes: &[(u64, u64, u64, u64)]) -> (Vec<Entry>, Vec<Range<u64>>) {
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut ranges: Vec<Range<u64>> = Vec::new();
+    for &(_, start, end, _) in nodes {
+        match entries.last_mut() {
+            Some(Entry::Lazy { offset, len }) if *offset + *len == start => {
+                *len += end - start;
+                ranges.last_mut().expect("ranges mirrors entries").end = end;
+            }
+            _ => {
+                entries.push(Entry::Lazy { offset: start, len: end - start });
+                ranges.push(start..end);
+            }
+        }
+    }
+    (entries, ranges)
+}
+
+/// Lists `len` bytes of `blocks` starting at `image_at`: contiguous `Entry::Zeros` for all-hole
+/// top-level spans (so fresh boots, untouched restored RAM, and fresh disks take zero UFFD faults
+/// and avoid per-node VMA fragmentation; board 15224), and `Entry::Lazy` for populated spans.
+///
+/// Every populated span is rounded outward to whole `node_bytes(blocks)` boundaries (clamped to
+/// `image_at..image_at + len`), which are also whole host pages. That guarantees every
+/// `Vm::map_node` unit is either 100% `Entry::Lazy` or 100% `Entry::Zeros`, so a later fault
+/// inside a populated node can never `MAP_FIXED`-overwrite a guest write that landed in an
+/// `Entry::Zeros` part of the same node.
+fn initial_entries_for(
+    blocks: &BlockDevice,
+    image_at: u64,
+    len: u64,
+    max_entries: usize,
+) -> Result<Vec<Entry>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let region_end = image_at + len;
+    let nb = node_bytes(blocks);
+    let ranges = blocks
+        .populated_ranges(image_at, len)
+        .map_err(|err| format!("its image's populated ranges: {err:#}"))?;
+    let mut lazy_spans: Vec<Range<u64>> = Vec::new();
+    for (range, has_data) in ranges {
+        if !has_data || range.is_empty() {
+            continue;
+        }
+        let first_node = range.start / nb;
+        let last_node = (range.end - 1) / nb;
+        let start = first_node.saturating_mul(nb).max(image_at) - image_at;
+        let end = last_node.saturating_add(1).saturating_mul(nb).min(region_end) - image_at;
+        if start >= end {
+            continue;
+        }
+        if let Some(last) = lazy_spans.last_mut()
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+        } else {
+            lazy_spans.push(start..end);
+        }
+    }
+    let mut entries = Vec::with_capacity(lazy_spans.len() * 2 + 1);
+    let mut cursor = 0u64;
+    for span in lazy_spans {
+        if cursor < span.start {
+            entries.push(Entry::Zeros { offset: cursor, len: span.start - cursor });
+        }
+        entries.push(Entry::Lazy { offset: span.start, len: span.end - span.start });
+        cursor = span.end;
+    }
+    if cursor < len {
+        entries.push(Entry::Zeros { offset: cursor, len: len - cursor });
+    }
+    if entries.len() > 1 && entries.len() > max_entries {
+        return Ok(vec![Entry::Lazy { offset: 0, len }]);
+    }
+    Ok(entries)
+}
+
 /// Inserts `add` into sorted, disjoint `ranges`, merging overlapping or adjacent ranges.
 fn add_range(ranges: &mut Vec<Range<u64>>, add: Range<u64>) {
     if add.is_empty() {
@@ -3638,6 +4128,27 @@ fn add_range(ranges: &mut Vec<Range<u64>>, add: Range<u64>) {
         }
     }
     *ranges = merged;
+}
+
+/// Removes `sub` from sorted, disjoint `ranges`, splitting any range that straddles it.
+fn sub_range(ranges: &mut Vec<Range<u64>>, sub: Range<u64>) {
+    if sub.is_empty() || ranges.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    for r in ranges.drain(..) {
+        if r.end <= sub.start || r.start >= sub.end {
+            out.push(r);
+        } else {
+            if r.start < sub.start {
+                out.push(r.start..sub.start);
+            }
+            if r.end > sub.end {
+                out.push(sub.end..r.end);
+            }
+        }
+    }
+    *ranges = out;
 }
 
 /// Overlays sorted, disjoint uncommitted discard ranges `discards` onto `(run, contents)`,
@@ -3885,29 +4396,80 @@ fn commit_runs(
     runs: &[Range<u64>],
     wp_ns: u64,
 ) -> Result<DiskStats, String> {
+    const MAX_IOV: usize = 64;
     let ps = page_size();
-    let max_run = runs.iter().map(|run| (run.end - run.start) as usize).max().unwrap_or(0);
-    let need = max_run.min(PERSIST_CHUNK);
+    let total_bytes: usize =
+        runs.iter().map(|run| (run.end - run.start) as usize).fold(0usize, usize::saturating_add);
+    let need = total_bytes.min(PERSIST_CHUNK);
     if buf.len() < need {
         buf.resize(need, 0);
     }
     let (mut pages, mut read_ns, mut write_ns) = (0u64, 0u64, 0u64);
+    let mut remote: Vec<(u64, usize)> = Vec::with_capacity(runs.len().min(MAX_IOV));
+    let mut slices: Vec<(u64, usize)> = Vec::with_capacity(runs.len().min(MAX_IOV));
+    let mut batch_len = 0usize;
+
+    let flush_batch = |remote: &mut Vec<(u64, usize)>,
+                       slices: &mut Vec<(u64, usize)>,
+                       batch_len: &mut usize,
+                       buf: &mut [u8],
+                       read_ns: &mut u64,
+                       write_ns: &mut u64|
+     -> Result<(), String> {
+        if *batch_len == 0 {
+            return Ok(());
+        }
+        let bytes = &mut buf[..*batch_len];
+        let t = Instant::now();
+        peer.read_vectored(remote, bytes)
+            .map_err(|err| format!("reading its memory ({} runs): {err}", remote.len()))?;
+        *read_ns += t.elapsed().as_nanos() as u64;
+        let t = Instant::now();
+        let mut off = 0usize;
+        for &(at, len) in slices.iter() {
+            write_pages(blocks, at, &bytes[off..off + len], ps)?;
+            off += len;
+        }
+        *write_ns += t.elapsed().as_nanos() as u64;
+        remote.clear();
+        slices.clear();
+        *batch_len = 0;
+        Ok(())
+    };
+
     for run in runs {
         pages += (run.end - run.start) / ps;
         let mut at = run.start;
         while at < run.end {
-            let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
-            let t = Instant::now();
-            let addr = base + at;
-            (peer.read(addr, bytes))
-                .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
-            read_ns += t.elapsed().as_nanos() as u64;
-            let t = Instant::now();
-            write_pages(blocks, at, bytes, ps)?;
-            write_ns += t.elapsed().as_nanos() as u64;
-            at += bytes.len() as u64;
+            let chunk = ((run.end - at) as usize).min(PERSIST_CHUNK - batch_len);
+            if chunk == 0 || remote.len() >= MAX_IOV {
+                flush_batch(
+                    &mut remote,
+                    &mut slices,
+                    &mut batch_len,
+                    buf,
+                    &mut read_ns,
+                    &mut write_ns,
+                )?;
+                continue;
+            }
+            remote.push((base + at, chunk));
+            slices.push((at, chunk));
+            batch_len += chunk;
+            at += chunk as u64;
+            if batch_len == PERSIST_CHUNK || remote.len() == MAX_IOV {
+                flush_batch(
+                    &mut remote,
+                    &mut slices,
+                    &mut batch_len,
+                    buf,
+                    &mut read_ns,
+                    &mut write_ns,
+                )?;
+            }
         }
     }
+    flush_batch(&mut remote, &mut slices, &mut batch_len, buf, &mut read_ns, &mut write_ns)?;
     let t = Instant::now();
     blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
     let flush_ns = t.elapsed().as_nanos() as u64;
@@ -4007,6 +4569,113 @@ fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), String> {
     (blocks.write(range.start, &bytes))
         .and_then(|()| blocks.flush())
         .map_err(|err| format!("writing its image at {:#x} again: {err:#}", range.start))
+}
+
+/// Sorts, coalesces, clamps to `0..disk_size`, and subtracts `lazy_ranges` from `raw_runs` +
+/// `extra_pages` so a hostile guest naming untouched `Entry::Lazy` ranges cannot trigger
+/// page-ins during `commit_disk`.
+#[cfg(target_os = "linux")]
+fn normalize_guest_dirty_runs(
+    mut raw_runs: Vec<Range<u64>>,
+    extra_pages: &BTreeSet<u64>,
+    lazy_ranges: &[Range<u64>],
+    disk_size: u64,
+    ps: u64,
+    out: &mut Vec<Range<u64>>,
+) {
+    raw_runs.sort_unstable_by_key(|r| r.start);
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(raw_runs.len());
+    for r in raw_runs {
+        let end = r.end.min(disk_size);
+        if r.start >= end {
+            continue;
+        }
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end
+        {
+            last.end = last.end.max(end);
+        } else {
+            merged.push(r.start..end);
+        }
+    }
+    let mut combined = Vec::new();
+    merge_dirty_runs(&merged, extra_pages, disk_size, ps, &mut combined);
+    out.clear();
+    let mut li = 0usize;
+    for r in combined {
+        let mut at = r.start;
+        while li < lazy_ranges.len() && lazy_ranges[li].end <= at {
+            li += 1;
+        }
+        let mut j = li;
+        while at < r.end && j < lazy_ranges.len() && lazy_ranges[j].start < r.end {
+            if at < lazy_ranges[j].start {
+                let end = lazy_ranges[j].start.min(r.end);
+                match out.last_mut() {
+                    Some(last) if last.end == at => last.end = end,
+                    _ => out.push(at..end),
+                }
+            }
+            at = at.max(lazy_ranges[j].end);
+            j += 1;
+        }
+        if at < r.end {
+            match out.last_mut() {
+                Some(last) if last.end == at => last.end = r.end,
+                _ => out.push(at..r.end),
+            }
+        }
+    }
+}
+
+/// Merges sorted non-overlapping `runs` and sorted `extra_pages` into coalesced runs clamped
+/// to `0..disk_size`.
+#[cfg(target_os = "linux")]
+fn merge_dirty_runs(
+    runs: &[Range<u64>],
+    extra_pages: &BTreeSet<u64>,
+    disk_size: u64,
+    ps: u64,
+    out: &mut Vec<Range<u64>>,
+) {
+    out.clear();
+    let push = |out: &mut Vec<Range<u64>>, start: u64, end: u64| {
+        let end = end.min(disk_size);
+        if start >= end {
+            return;
+        }
+        if let Some(last) = out.last_mut()
+            && start <= last.end
+        {
+            last.end = last.end.max(end);
+        } else {
+            out.push(start..end);
+        }
+    };
+    let mut ki = runs.iter().peekable();
+    let mut ei = extra_pages.iter().copied().peekable();
+    loop {
+        match (ki.peek(), ei.peek()) {
+            (Some(kr), Some(&ep)) => {
+                if kr.start <= ep {
+                    let kr = ki.next().unwrap();
+                    push(out, kr.start, kr.end);
+                } else {
+                    let ep = ei.next().unwrap();
+                    push(out, ep, ep + ps);
+                }
+            }
+            (Some(_), None) => {
+                let kr = ki.next().unwrap();
+                push(out, kr.start, kr.end);
+            }
+            (None, Some(_)) => {
+                let ep = ei.next().unwrap();
+                push(out, ep, ep + ps);
+            }
+            (None, None) => break,
+        }
+    }
 }
 
 /// Returns true if every byte in `page` is zero, checking 16-byte chunks at a time.
@@ -4111,5 +4780,27 @@ mod commit_worker_tests {
                 Ok(_) => panic!("expected disconnect after panic"),
             }
         }
+    }
+
+    #[test]
+    fn normalize_guest_dirty_runs_sorts_merges_and_filters_unmaterialized_nodes() {
+        let ps = 4096u64;
+        let lazy_ranges = vec![4 * ps..8 * ps];
+        let raw = vec![8 * ps..10 * ps, 2 * ps..6 * ps, 0..ps];
+        let extra: BTreeSet<u64> = [ps, 10 * ps].into_iter().collect();
+        let mut out: Vec<Range<u64>> = Vec::new();
+        normalize_guest_dirty_runs(raw, &extra, &lazy_ranges, 12 * ps, ps, &mut out);
+        // Node 0: [0..4*ps), Node 1 (lazy): filtered out, Node 2: [8*ps..11*ps).
+        assert_eq!(out, vec![0..4 * ps, 8 * ps..11 * ps]);
+    }
+
+    #[test]
+    fn merge_dirty_runs_merges_and_clamps() {
+        let ps = 4096u64;
+        let base = vec![0..2 * ps, 4 * ps..6 * ps, 9 * ps..12 * ps];
+        let extra: BTreeSet<u64> = [2 * ps, 3 * ps, 5 * ps, 8 * ps, 11 * ps].into_iter().collect();
+        let mut out: Vec<Range<u64>> = Vec::new();
+        merge_dirty_runs(&base, &extra, 10 * ps, ps, &mut out);
+        assert_eq!(out, vec![0..6 * ps, 8 * ps..10 * ps]);
     }
 }

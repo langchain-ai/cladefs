@@ -50,6 +50,15 @@ pub trait Backend: Send + Sync {
         root: Option<&[u8]>,
         commit: Commit,
     ) -> impl Future<Output = Result<(), Errno>> + Send;
+    /// `COMMIT` with [`super::protocol::VIRTIO_EXTENT_COMMIT_DIRTY`]: commits the guest-tracked
+    /// dirty byte ranges of an `F_DISK` window. Non-disk backends refuse it (`EINVAL`).
+    fn commit_dirty(
+        &self,
+        _runs: &[std::ops::Range<u64>],
+        _commit: Commit,
+    ) -> impl Future<Output = Result<(), Errno>> + Send {
+        async { Err(Errno::EINVAL) }
+    }
     /// `ROOT`: the root, as last committed.
     fn root(&self) -> impl Future<Output = Result<Vec<u8>, Errno>> + Send;
     /// `INFO`: the cell's capacity, use and sequence numbers.

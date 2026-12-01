@@ -633,8 +633,8 @@ fn of_window(type_: u32) -> bool {
 /// discards (`UNMAP`). Their bounds, the window's if of it.
 fn of_disk(type_: u32) -> Option<bool> {
     match type_ {
-        protocol::VIRTIO_EXTENT_T_INFO | protocol::VIRTIO_EXTENT_T_COMMIT => Some(false),
-        protocol::VIRTIO_EXTENT_T_UNMAP => Some(true),
+        protocol::VIRTIO_EXTENT_T_INFO => Some(false),
+        protocol::VIRTIO_EXTENT_T_COMMIT | protocol::VIRTIO_EXTENT_T_UNMAP => Some(true),
         _ => None,
     }
 }
@@ -1391,10 +1391,13 @@ impl Connection {
                 readable.len() == size_of::<RequestHeader>() + size_of::<protocol::ResizedArgs>()
                     && writable == size_of::<Response>()
             }
-            // An `F_DISK` `COMMIT` carries no payload and on macOS waits on VM-wire `DISK_DIRTY_ACK`
-            // (hotbed review 270 finding 1491).
+            // An `F_DISK` `COMMIT` carries at most `MAX_COMMIT_DIRTY_DATA` bytes of dirty runs and
+            // on macOS waits on VM-wire `DISK_DIRTY_ACK` (hotbed review 270 finding 1491).
             protocol::VIRTIO_EXTENT_T_COMMIT if self.is_disk() => {
-                readable.len() == size_of::<RequestHeader>() + size_of::<protocol::CommitArgs>()
+                readable.len()
+                    <= size_of::<RequestHeader>()
+                        + size_of::<protocol::CommitArgs>()
+                        + protocol::MAX_COMMIT_DIRTY_DATA
                     && writable == size_of::<Response>()
             }
             _ => false,
@@ -1911,6 +1914,18 @@ impl Backend for Connection {
         }
     }
 
+    async fn commit_dirty(
+        &self,
+        runs: &[std::ops::Range<u64>],
+        _commit: Commit,
+    ) -> Result<(), Errno> {
+        let open_cell = self.serving()?;
+        if !self.is_disk() {
+            return Err(Errno::EINVAL);
+        }
+        self.disk_commit_dirty(open_cell.clone(), runs.to_vec()).await
+    }
+
     async fn root(&self) -> Result<Vec<u8>, Errno> {
         self.serving()?.root()
     }
@@ -2026,6 +2041,19 @@ impl Connection {
         window.commit(device, open_cell).await
     }
 
+    /// Commits its guest's disk with guest-reported dirty byte runs
+    /// ([`crate::memory_backend::Window::commit_dirty`]).
+    #[cfg(target_os = "linux")]
+    async fn disk_commit_dirty(
+        &self,
+        open_cell: Arc<OpenCell>,
+        runs: Vec<std::ops::Range<u64>>,
+    ) -> Result<(), Errno> {
+        let (window, _) = self.window()?;
+        let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
+        window.commit_dirty(device, open_cell, runs).await
+    }
+
     /// Detaches an attached pmem-window disk from its VM's memory backend during connection
     /// teardown so no `OpenCell` reference lingers on `release_cell` or close.
     #[cfg(target_os = "linux")]
@@ -2106,11 +2134,13 @@ impl Connection {
         let unit = cladefs_core::dax::map_unit();
         let cell_cap = open_cell.info()?.capacity;
         let initial_len = (cell_cap.min(window_len) / unit) * unit;
-        let opened = cladefs_fs::OpenCellDevice::new(open_cell.clone(), None).and_then(|device| {
+        let opened =
+            cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None).and_then(|device| {
             let blocks = block_device::BlockDevice::open(
                 storage_device::DeviceHolder::new(device),
                 block_device::Options { max_extent_blocks: 512 },
             )?;
+            blocks.set_sparse_denom(4);
             let size = blocks.size()?;
             if size == 0 {
                 anyhow::ensure!(
@@ -2315,6 +2345,15 @@ impl Connection {
         self.pull_and_apply_dirty_disk(disk).await?;
         Self::flush_dax_disk(disk, &open_cell)?;
         Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn disk_commit_dirty(
+        &self,
+        open_cell: Arc<OpenCell>,
+        _runs: Vec<std::ops::Range<u64>>,
+    ) -> Result<(), Errno> {
+        self.disk_commit(open_cell).await
     }
 
     #[cfg(target_os = "macos")]

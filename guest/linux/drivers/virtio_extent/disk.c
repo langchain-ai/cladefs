@@ -20,9 +20,11 @@
  */
 
 #include <linux/bio.h>
+#include <linux/bitops.h>
 #include <linux/blkdev.h>
 #include <linux/dax.h>
 #include <linux/idr.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
@@ -32,6 +34,9 @@
 #include <linux/workqueue.h>
 
 #include "disk.h"
+
+#define VEXT_DISK_MAX_FLUSH_RUNS \
+	(VIRTIO_EXTENT_MAX_COMMIT_DIRTY / sizeof(struct virtio_extent_dirty_run))
 
 struct vext_disk {
 	struct virtio_extent *vext;
@@ -46,6 +51,16 @@ struct vext_disk {
 	u32 map_alignment;
 	/* Held, read, by the bios' copies, and, written, by a flush: none copies while one runs. */
 	struct rw_semaphore copying;
+	/*
+	 * Two-level lock-free atomic dirty page bitmap covering `[0, len)`: writers set page bits
+	 * in `dirty_pages` and summary bits in `dirty_words` (after `smp_wmb()`), and flushes
+	 * drain only set summary words into `flush_buf` for `VIRTIO_EXTENT_COMMIT_DIRTY`.
+	 */
+	unsigned long *dirty_pages;
+	unsigned long *dirty_words;
+	unsigned long nr_pages;
+	unsigned long nr_words;
+	struct virtio_extent_dirty_run *flush_buf;
 	struct work_struct resize_work;
 	int index;
 	/* Flushes, and the time they took, all told. */
@@ -53,6 +68,33 @@ struct vext_disk {
 };
 
 static DEFINE_IDA(vext_disk_ida);
+
+/* Marks `[offset, offset + len)` in `vd`'s DAX window dirty for the next COMMIT_DIRTY. */
+void vext_disk_mark_dirty(struct vext_disk *vd, u64 offset, u64 len)
+{
+	u64 first, last, p;
+	unsigned long word, last_word;
+
+	if (!len || offset >= vd->len)
+		return;
+	if (len > vd->len - offset)
+		len = vd->len - offset;
+	first = offset >> PAGE_SHIFT;
+	last = (offset + len - 1) >> PAGE_SHIFT;
+	/* Stores to window RAM must become visible before their dirty bits. */
+	smp_wmb();
+	for (p = first; p <= last; p++)
+		set_bit(p, vd->dirty_pages);
+	/*
+	 * Pairs with clear_bit(word) + smp_mb__after_atomic() + xchg(&dirty_pages[word], 0)
+	 * in vext_disk_flush_locked (Dekker): no concurrent write can be missed.
+	 */
+	smp_mb__after_atomic();
+	word = first / BITS_PER_LONG;
+	last_word = last / BITS_PER_LONG;
+	for (; word <= last_word; word++)
+		set_bit(word, vd->dirty_words);
+}
 
 /* Sends `req`, a request of no data, and waits for it: 0, or the device's -errno. */
 static int vext_disk_call(struct vext_disk *vd, u32 type, u64 window_offset, u64 len)
@@ -72,6 +114,165 @@ static int vext_disk_call(struct vext_disk *vd, u32 type, u64 window_offset, u64
 	return err;
 }
 
+/* Sends one COMMIT | COMMIT_DIRTY request with `n_runs` entries from `vd->flush_buf`. */
+static int vext_disk_commit_runs(struct vext_disk *vd, unsigned int n_runs)
+{
+	struct vext_request *req;
+	int err;
+
+	req = kzalloc(sizeof(*req), GFP_NOIO);
+	if (!req)
+		return -ENOMEM;
+	req->type = VIRTIO_EXTENT_T_COMMIT;
+	req->flags = VIRTIO_EXTENT_COMMIT_DIRTY;
+	if (n_runs) {
+		req->data = vd->flush_buf;
+		req->data_len = n_runs * sizeof(*vd->flush_buf);
+	}
+	err = virtio_extent_call(vd->vext, req);
+	kfree(req);
+	return err;
+}
+
+/* Re-marks `n_runs` entries from `vd->flush_buf` dirty if a commit RPC fails. */
+static void vext_disk_requeue_runs(struct vext_disk *vd, unsigned int n_runs)
+{
+	unsigned int i;
+
+	for (i = 0; i < n_runs; i++)
+		vext_disk_mark_dirty(vd, le64_to_cpu(vd->flush_buf[i].offset),
+				     le64_to_cpu(vd->flush_buf[i].len));
+}
+
+/* Appends `[start, end)` (aligned to `map_alignment`, clamped to `size`) to `flush_buf`,
+ * flushing a full chunk if needed. Caller holds `vd->copying` for writing.
+ */
+static int vext_disk_push_run(struct vext_disk *vd, unsigned int *n_runs, bool *sent,
+			      u64 start, u64 end)
+{
+	u64 disk_size = READ_ONCE(vd->size);
+	u64 astart = round_down(start, vd->map_alignment);
+	u64 aend = min(round_up(end, vd->map_alignment), disk_size);
+	int err;
+
+	if (astart >= aend)
+		return 0;
+	if (*n_runs > 0) {
+		struct virtio_extent_dirty_run *prev = &vd->flush_buf[*n_runs - 1];
+		u64 pstart = le64_to_cpu(prev->offset);
+		u64 pend = pstart + le64_to_cpu(prev->len);
+
+		if (astart <= pend && aend >= pstart) {
+			u64 mstart = min(pstart, astart);
+			u64 mend = max(pend, aend);
+
+			prev->offset = cpu_to_le64(mstart);
+			prev->len = cpu_to_le64(mend - mstart);
+			return 0;
+		}
+	}
+	if (*n_runs == VEXT_DISK_MAX_FLUSH_RUNS) {
+		err = vext_disk_commit_runs(vd, *n_runs);
+		if (err) {
+			vext_disk_requeue_runs(vd, *n_runs);
+			vext_disk_mark_dirty(vd, astart, aend - astart);
+			*n_runs = 0;
+			return err;
+		}
+		*sent = true;
+		*n_runs = 0;
+	}
+	vd->flush_buf[*n_runs] = (struct virtio_extent_dirty_run) {
+		.offset = cpu_to_le64(astart),
+		.len = cpu_to_le64(aend - astart),
+	};
+	(*n_runs)++;
+	return 0;
+}
+
+/* Re-marks remaining bits of `bits` at summary word `word` on error. */
+static void vext_disk_requeue_word(struct vext_disk *vd, unsigned long word, unsigned long bits)
+{
+	if (!bits)
+		return;
+	atomic_long_or(bits, (atomic_long_t *)&vd->dirty_pages[word]);
+	smp_mb__after_atomic();
+	set_bit(word, vd->dirty_words);
+}
+
+/*
+ * Drains the dirty bitmap into `vd->flush_buf`, committing intermediate full chunks when more than
+ * `VEXT_DISK_MAX_FLUSH_RUNS` runs exist. Caller holds `vd->copying` for writing.
+ */
+static int vext_disk_drain_locked(struct vext_disk *vd, unsigned int *n_runs, bool *sent)
+{
+	u64 run_start = 0, run_end = 0;
+	unsigned long word;
+	int err;
+
+	for_each_set_bit(word, vd->dirty_words, vd->nr_words) {
+		unsigned long bits;
+
+		clear_bit(word, vd->dirty_words);
+		smp_mb__after_atomic();
+		bits = xchg(&vd->dirty_pages[word], 0);
+		while (bits) {
+			unsigned int b = __ffs(bits);
+			unsigned long shifted = bits >> b;
+			unsigned int count = (shifted == ~0UL) ? (BITS_PER_LONG - b) : ffz(shifted);
+			u64 s = ((u64)word * BITS_PER_LONG + b) << PAGE_SHIFT;
+			u64 e = s + ((u64)count << PAGE_SHIFT);
+
+			if (b + count >= BITS_PER_LONG)
+				bits = 0;
+			else
+				bits &= ~(((1UL << count) - 1) << b);
+
+			if (run_end == s) {
+				run_end = e;
+			} else {
+				if (run_end > run_start) {
+					err = vext_disk_push_run(vd, n_runs, sent, run_start,
+								 run_end);
+					if (err) {
+						vext_disk_mark_dirty(vd, s, e - s);
+						vext_disk_requeue_word(vd, word, bits);
+						return err;
+					}
+				}
+				run_start = s;
+				run_end = e;
+			}
+		}
+	}
+	if (run_end > run_start) {
+		err = vext_disk_push_run(vd, n_runs, sent, run_start, run_end);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/* Drains dirty bitmap and commits all dirty runs. Caller holds `vd->copying` for writing. */
+static int vext_disk_flush_locked(struct vext_disk *vd)
+{
+	unsigned int n_runs = 0;
+	bool sent = false;
+	int err;
+
+	err = vext_disk_drain_locked(vd, &n_runs, &sent);
+	if (err)
+		return err;
+	if (n_runs > 0 || !sent) {
+		err = vext_disk_commit_runs(vd, n_runs);
+		if (err) {
+			vext_disk_requeue_runs(vd, n_runs);
+			return err;
+		}
+	}
+	return 0;
+}
+
 /* Commits the disk: what it was written, by bios or stores, in its cell. */
 static int vext_disk_flush(struct vext_disk *vd)
 {
@@ -79,7 +280,7 @@ static int vext_disk_flush(struct vext_disk *vd)
 	int err;
 
 	down_write(&vd->copying);
-	err = vext_disk_call(vd, VIRTIO_EXTENT_T_COMMIT, 0, 0);
+	err = vext_disk_flush_locked(vd);
 	up_write(&vd->copying);
 	atomic64_inc(&vd->flushes);
 	atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
@@ -89,22 +290,30 @@ static int vext_disk_flush(struct vext_disk *vd)
 /*
  * Discards the window's whole pages within `len` bytes from `offset`: they read zeros after, in the
  * window and in the cell. What of a page it covers only part of keeps its bytes, as a discard may.
+ * Do not clear dirty bitmap bits here: a concurrent DAX writer could write to the replacement zero
+ * mapping before UNMAP returns, and letting the next commit read zeros turns unchanged pages into
+ * cheap holes without risking a lost DAX write.
  */
 static int vext_disk_discard(struct vext_disk *vd, u64 offset, u64 len)
 {
 	u64 start = round_up(offset, vd->map_alignment);
 	u64 end = round_down(offset + len, vd->map_alignment);
+	int err;
 
 	if (start >= end)
 		return 0;
-	return vext_disk_call(vd, VIRTIO_EXTENT_T_UNMAP, start, end - start);
+	down_write(&vd->copying);
+	err = vext_disk_call(vd, VIRTIO_EXTENT_T_UNMAP, start, end - start);
+	up_write(&vd->copying);
+	return err;
 }
 
 /*
  * Copies `bvec`, at the disk's byte `offset`, into the window (`write`) or out of it: 0, or a
  * -errno. Its struct pages are made first, if its part has none, which may sleep.
  */
-static int vext_disk_copy(struct vext_disk *vd, struct bio_vec *bvec, u64 offset, bool write)
+static int vext_disk_copy(struct vext_disk *vd, struct bio_vec *bvec, u64 offset, bool write,
+			  bool mark_dirty)
 {
 	pgoff_t pgoff = offset >> PAGE_SHIFT;
 	long pages = DIV_ROUND_UP(offset_in_page(offset) + bvec->bv_len, PAGE_SIZE);
@@ -116,10 +325,13 @@ static int vext_disk_copy(struct vext_disk *vd, struct bio_vec *bvec, u64 offset
 	got = dax_direct_access(vd->dax, pgoff, pages, DAX_ACCESS, &kaddr, NULL);
 	if (got >= pages) {
 		kaddr += offset_in_page(offset);
-		if (write)
+		if (write) {
 			memcpy_from_bvec(kaddr, bvec);
-		else
+			if (mark_dirty)
+				vext_disk_mark_dirty(vd, offset, bvec->bv_len);
+		} else {
 			memcpy_to_bvec(bvec, kaddr);
+		}
 	}
 	dax_read_unlock(id);
 	if (got < 0)
@@ -128,7 +340,7 @@ static int vext_disk_copy(struct vext_disk *vd, struct bio_vec *bvec, u64 offset
 }
 
 /* A read's or write's bytes, copied, as pmem_submit_bio's: caller holds copying. */
-static int vext_disk_rw_locked(struct vext_disk *vd, struct bio *bio)
+static int vext_disk_rw_locked(struct vext_disk *vd, struct bio *bio, bool mark_dirty)
 {
 	bool write = op_is_write(bio_op(bio));
 	struct bvec_iter iter;
@@ -136,7 +348,8 @@ static int vext_disk_rw_locked(struct vext_disk *vd, struct bio *bio)
 	int err = 0;
 
 	bio_for_each_segment(bvec, bio, iter) {
-		err = vext_disk_copy(vd, &bvec, (u64)iter.bi_sector << SECTOR_SHIFT, write);
+		err = vext_disk_copy(vd, &bvec, (u64)iter.bi_sector << SECTOR_SHIFT, write,
+				     mark_dirty);
 		if (err)
 			break;
 	}
@@ -149,7 +362,7 @@ static int vext_disk_rw(struct vext_disk *vd, struct bio *bio)
 	int err;
 
 	down_read(&vd->copying);
-	err = vext_disk_rw_locked(vd, bio);
+	err = vext_disk_rw_locked(vd, bio, true);
 	up_read(&vd->copying);
 	return err;
 }
@@ -162,19 +375,49 @@ static void vext_disk_submit_bio(struct bio *bio)
 	int err = 0;
 
 	/*
-	 * A COMMIT persists every written page of the window atomically in one
-	 * COW root. When a write bio carries both REQ_PREFLUSH and REQ_FUA
-	 * (such as ext4/JBD2's journal commit block), copying it under the
-	 * write lock and committing once makes all prior writes and this bio
-	 * durable together in one root, avoiding a redundant flush.
+	 * A COMMIT persists all reported runs atomically in one COW root. When a write bio carries
+	 * both REQ_PREFLUSH and REQ_FUA (such as ext4/JBD2's or XFS's journal commit block), drain
+	 * prior dirty runs first: if they fit alongside this bio in one chunk, copy and commit both
+	 * in one atomic RPC; if prior dirty runs overflow a chunk, finish publishing all prior data
+	 * before copying the FUA bio so the commit record can never be published ahead of its data.
 	 */
 	if (preflush && fua && bio_op(bio) == REQ_OP_WRITE) {
 		u64 start = ktime_get_ns();
+		u64 bio_start = (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT;
+		u64 bio_len = bio->bi_iter.bi_size;
+		unsigned int n_runs = 0;
+		bool sent = false;
 
 		down_write(&vd->copying);
-		err = vext_disk_rw_locked(vd, bio);
-		if (!err)
-			err = vext_disk_call(vd, VIRTIO_EXTENT_T_COMMIT, 0, 0);
+		err = vext_disk_drain_locked(vd, &n_runs, &sent);
+		if (!err && (sent || n_runs >= VEXT_DISK_MAX_FLUSH_RUNS)) {
+			if (n_runs > 0) {
+				err = vext_disk_commit_runs(vd, n_runs);
+				if (err)
+					vext_disk_requeue_runs(vd, n_runs);
+				n_runs = 0;
+			}
+			sent = false;
+		}
+		if (!err) {
+			err = vext_disk_rw_locked(vd, bio, false);
+			if (err) {
+				vext_disk_requeue_runs(vd, n_runs);
+				vext_disk_mark_dirty(vd, bio_start, bio_len);
+			}
+		}
+		if (!err && bio_len > 0) {
+			/* n_runs < VEXT_DISK_MAX_FLUSH_RUNS, so this never flushes mid-push. */
+			err = vext_disk_push_run(vd, &n_runs, &sent, bio_start,
+						 bio_start + bio_len);
+			if (err)
+				vext_disk_requeue_runs(vd, n_runs);
+		}
+		if (!err && (n_runs > 0 || !sent)) {
+			err = vext_disk_commit_runs(vd, n_runs);
+			if (err)
+				vext_disk_requeue_runs(vd, n_runs);
+		}
 		up_write(&vd->copying);
 		atomic64_inc(&vd->flushes);
 		atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
@@ -278,7 +521,7 @@ static void vext_disk_resize_work(struct work_struct *work)
 	if (err)
 		return;
 	if (size > vd->size) {
-		vd->size = size;
+		WRITE_ONCE(vd->size, size);
 		set_capacity_and_notify(vd->disk, size >> SECTOR_SHIFT);
 		dev_info(vd->dev, "disk %s resized to %llu bytes\n", vd->disk->disk_name, size);
 	}
@@ -320,15 +563,24 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 		dev_err(dev, "a disk with no DAX window of whole pages\n");
 		goto free;
 	}
+	vd->nr_pages = vd->len >> PAGE_SHIFT;
+	vd->nr_words = BITS_TO_LONGS(vd->nr_pages);
+	vd->dirty_pages = kvcalloc(vd->nr_words, sizeof(unsigned long), GFP_KERNEL);
+	vd->dirty_words = kvcalloc(BITS_TO_LONGS(vd->nr_words), sizeof(unsigned long), GFP_KERNEL);
+	vd->flush_buf = kvcalloc(VEXT_DISK_MAX_FLUSH_RUNS, sizeof(*vd->flush_buf), GFP_KERNEL);
+	if (!vd->dirty_pages || !vd->dirty_words || !vd->flush_buf) {
+		err = -ENOMEM;
+		goto free_bitmaps;
+	}
 	/* Asked first, the host serves the window as the cell's image from then on. */
 	err = vext_disk_size(vd, dev, &size);
 	if (err)
-		goto free;
+		goto free_bitmaps;
 	vd->size = size;
 	vd->index = ida_alloc(&vext_disk_ida, GFP_KERNEL);
 	if (vd->index < 0) {
 		err = vd->index;
-		goto free;
+		goto free_bitmaps;
 	}
 	vd->disk = blk_alloc_disk(&lim, dev_to_node(dev));
 	if (IS_ERR(vd->disk)) {
@@ -339,9 +591,10 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	vd->disk->private_data = vd;
 	snprintf(vd->disk->disk_name, DISK_NAME_LEN, "vext%d", vd->index);
 	set_capacity(vd->disk, size >> SECTOR_SHIFT);
+	virtio_extent_set_disk(vext, vd);
 	err = dax_add_host(vd->dax, vd->disk);
 	if (err)
-		goto put_disk;
+		goto clear_disk;
 	err = device_add_disk(dev, vd->disk, vext_disk_attr_groups);
 	if (err)
 		goto remove_host;
@@ -354,10 +607,15 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 
 remove_host:
 	dax_remove_host(vd->disk);
-put_disk:
+clear_disk:
+	virtio_extent_set_disk(vext, NULL);
 	put_disk(vd->disk);
 free_index:
 	ida_free(&vext_disk_ida, vd->index);
+free_bitmaps:
+	kvfree(vd->flush_buf);
+	kvfree(vd->dirty_words);
+	kvfree(vd->dirty_pages);
 free:
 	kfree(vd);
 	return ERR_PTR(err);
@@ -371,7 +629,11 @@ void vext_disk_remove(struct vext_disk *vd)
 	cancel_work_sync(&vd->resize_work);
 	del_gendisk(vd->disk);
 	dax_remove_host(vd->disk);
+	virtio_extent_set_disk(vd->vext, NULL);
 	put_disk(vd->disk);
 	ida_free(&vext_disk_ida, vd->index);
+	kvfree(vd->flush_buf);
+	kvfree(vd->dirty_words);
+	kvfree(vd->dirty_pages);
 	kfree(vd);
 }

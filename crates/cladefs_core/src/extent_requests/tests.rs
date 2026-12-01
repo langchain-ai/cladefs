@@ -93,6 +93,7 @@ struct FakeState {
     extents: BTreeMap<ExtentId, (Vec<u8>, bool)>,
     root: Vec<u8>,
     commits: Vec<Commit>,
+    dirty_commits: Vec<Vec<std::ops::Range<u64>>>,
     maps: Vec<Map>,
     prefaulted: Vec<(u64, u64)>,
     unmapped: Vec<(u64, u64)>,
@@ -279,6 +280,20 @@ impl Backend for FakeBackend {
         if let Some(root) = root {
             state.root = root.to_vec();
         }
+        Ok(())
+    }
+
+    async fn commit_dirty(
+        &self,
+        runs: &[std::ops::Range<u64>],
+        commit: Commit,
+    ) -> Result<(), Errno> {
+        let mut state = self.state();
+        for r in runs {
+            state.window_range("COMMIT_DIRTY", r.start, r.end - r.start)?;
+        }
+        state.commits.push(commit);
+        state.dirty_commits.push(runs.to_vec());
         Ok(())
     }
 
@@ -1052,4 +1067,74 @@ fn ranges_are_refused_exactly_past_their_bounds() {
             Ok(())
         })
         .unwrap();
+}
+
+#[test]
+fn commit_dirty_decodes_runs_and_rejects_hostile_inputs() {
+    let cell = FakeBackend::default();
+    let run = |offset: u64, len: u64| DirtyRun { offset: offset.to_le(), len: len.to_le() };
+    let encode = |runs: &[DirtyRun]| -> Vec<u8> {
+        runs.iter().flat_map(|r| r.as_bytes().to_vec()).collect()
+    };
+    let args = CommitArgs { root_len: 0, reserved: 0 };
+
+    // Valid empty and non-empty COMMIT_DIRTY requests.
+    let empty = bytes(VIRTIO_EXTENT_T_COMMIT, VIRTIO_EXTENT_COMMIT_DIRTY, Some(args), &[]);
+    assert_eq!(request(&cell, &empty, RESPONSE), (vec![], 0));
+    let payload = encode(&[run(0, BLOCK), run(4 * BLOCK, 2 * BLOCK), run(WINDOW - BLOCK, BLOCK)]);
+    let valid = bytes(VIRTIO_EXTENT_T_COMMIT, VIRTIO_EXTENT_COMMIT_DIRTY, Some(args), &payload);
+    assert_eq!(request(&cell, &valid, RESPONSE), (vec![], 0));
+    assert_eq!(
+        cell.state().dirty_commits,
+        vec![vec![], vec![0..BLOCK, 4 * BLOCK..6 * BLOCK, WINDOW - BLOCK..WINDOW]]
+    );
+
+    // Hostile edge cases: COMMIT_ROOT / COMMIT_UPLOADED combined, nonzero root_len, truncated
+    // entry, oversized, zero len, unaligned offset/len, u64 overflow, past window.
+    let mut bad_requests = vec![
+        bytes(
+            VIRTIO_EXTENT_T_COMMIT,
+            VIRTIO_EXTENT_COMMIT_DIRTY | VIRTIO_EXTENT_COMMIT_ROOT,
+            Some(args),
+            &[],
+        ),
+        bytes(
+            VIRTIO_EXTENT_T_COMMIT,
+            VIRTIO_EXTENT_COMMIT_DIRTY | VIRTIO_EXTENT_COMMIT_UPLOADED,
+            Some(args),
+            &[],
+        ),
+        bytes(
+            VIRTIO_EXTENT_T_COMMIT,
+            VIRTIO_EXTENT_COMMIT_DIRTY,
+            Some(CommitArgs { root_len: 1u32.to_le(), reserved: 0 }),
+            &[],
+        ),
+        bytes(VIRTIO_EXTENT_T_COMMIT, VIRTIO_EXTENT_COMMIT_DIRTY, Some(args), &[0u8; 8]),
+        bytes(
+            VIRTIO_EXTENT_T_COMMIT,
+            VIRTIO_EXTENT_COMMIT_DIRTY,
+            Some(args),
+            &vec![0u8; MAX_COMMIT_DIRTY_DATA + size_of::<DirtyRun>()],
+        ),
+    ];
+    for bad_run in [
+        run(0, 0),
+        run(1, BLOCK),
+        run(0, BLOCK + 1),
+        run(u64::MAX - BLOCK + 1, BLOCK),
+        run(WINDOW, BLOCK),
+        run(WINDOW - BLOCK, 2 * BLOCK),
+    ] {
+        bad_requests.push(bytes(
+            VIRTIO_EXTENT_T_COMMIT,
+            VIRTIO_EXTENT_COMMIT_DIRTY,
+            Some(args),
+            &encode(&[bad_run]),
+        ));
+    }
+    for bad in bad_requests {
+        assert_eq!(request(&cell, &bad, RESPONSE).1, errno(Errno::EINVAL));
+    }
+    assert!(cell.state().out_of_range.is_empty());
 }

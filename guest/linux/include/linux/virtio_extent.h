@@ -27,9 +27,10 @@
  * (hotbed review 210); 5 F_PMEM_WINDOW and the configuration's window_start and window_len (boards
  * 14666, 14804), and F_STREAM_WINDOW; 6 F_GRANT and RESERVE (board 14982); 7 F_DISK (board 14870);
  * 8 deleted the request queues so every request goes over the stream, retiring F_STREAM (12),
- * F_STREAM_WINDOW (14), num_request_queues and max_segments (board 15014).
+ * F_STREAM_WINDOW (14), num_request_queues and max_segments (board 15014); 9 added
+ * VIRTIO_EXTENT_COMMIT_DIRTY for F_DISK guest-tracked dirty runs.
  */
-#define VIRTIO_EXTENT_VERSION 8
+#define VIRTIO_EXTENT_VERSION 9
 
 /* cladefs: the bytes of the configuration's stream_token. */
 #define VIRTIO_EXTENT_STREAM_TOKEN_LEN 16
@@ -138,6 +139,8 @@
 
 /* F_STATS: the most bytes of the guest's stats a STATS carries. */
 #define VIRTIO_EXTENT_MAX_STATS (64 << 10)
+/* F_DISK: the most bytes of struct virtio_extent_dirty_run entries a COMMIT_DIRTY carries. */
+#define VIRTIO_EXTENT_MAX_COMMIT_DIRTY (64 << 10)
 
 /*
  * WRITE: a barrier precedes it; a COMMIT follows it (F_WRITE_COMMIT); that commit is uploaded; it
@@ -147,9 +150,10 @@
 #define VIRTIO_EXTENT_WRITE_COMMIT (1 << 1)
 #define VIRTIO_EXTENT_WRITE_UPLOADED (1 << 2)
 #define VIRTIO_EXTENT_WRITE_ROOT (1 << 3)
-/* COMMIT: it completes once uploaded; it sets the root. */
+/* COMMIT: it completes once uploaded; it sets the root; F_DISK carries dirty byte runs. */
 #define VIRTIO_EXTENT_COMMIT_UPLOADED (1 << 0)
 #define VIRTIO_EXTENT_COMMIT_ROOT (1 << 1)
+#define VIRTIO_EXTENT_COMMIT_DIRTY (1 << 2)
 /*
  * MAP: its data holds more maps (F_MAP_MANY); accessed next (F_MAP_PREFAULT); cladefs: zeros, its
  * extent ignored, which a store makes a private page of zeros. Bit 0, writable DAX's MAP_WRITE, is
@@ -272,6 +276,12 @@ struct virtio_extent_private {
 struct virtio_extent_commit {
 	__le32 root_len;
 	__le32 reserved;
+};
+
+/* COMMIT with VIRTIO_EXTENT_COMMIT_DIRTY: one dirty byte range in the F_DISK window. */
+struct virtio_extent_dirty_run {
+	__le64 offset;
+	__le64 len;
 };
 
 struct virtio_extent_root_len {

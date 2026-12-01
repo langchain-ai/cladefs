@@ -1,0 +1,99 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+dax: add optional dax_operations->flush hook for dirty tracking
+
+Allow a DAX device driver (such as virtio_extent F_DISK) to supply an
+optional flush callback invoked by dax_flush() and after
+dax_copy_from_iter(), so the guest tracks dirty DAX byte ranges directly
+instead of relying on host-side UFFD write-protection faults. Also flush
+the destination range after copy-around and unshare copies in fs/dax.c.
+
+diff --git a/drivers/dax/super.c b/drivers/dax/super.c
+--- a/drivers/dax/super.c
++++ b/drivers/dax/super.c
+@@ -171,6 +171,8 @@ EXPORT_SYMBOL_GPL(dax_direct_access);
+ size_t dax_copy_from_iter(struct dax_device *dax_dev, pgoff_t pgoff, void *addr,
+ 		size_t bytes, struct iov_iter *i)
+ {
++	size_t xfer;
++
+ 	if (!dax_alive(dax_dev))
+ 		return 0;
+ 
+@@ -180,8 +182,12 @@ size_t dax_copy_from_iter(struct dax_device *dax_dev, pgoff_t pgoff, void *addr,
+ 	 * the HARDENED_USERCOPY overhead.
+ 	 */
+ 	if (test_bit(DAXDEV_NOCACHE, &dax_dev->flags))
+-		return _copy_from_iter_flushcache(addr, bytes, i);
+-	return _copy_from_iter(addr, bytes, i);
++		xfer = _copy_from_iter_flushcache(addr, bytes, i);
++	else
++		xfer = _copy_from_iter(addr, bytes, i);
++	if (xfer && dax_dev->ops->flush)
++		dax_dev->ops->flush(dax_dev, addr, xfer);
++	return xfer;
+ }
+ 
+ size_t dax_copy_to_iter(struct dax_device *dax_dev, pgoff_t pgoff, void *addr,
+@@ -262,18 +268,20 @@ EXPORT_SYMBOL_GPL(dax_holder_notify_failure);
+ 
+ #ifdef CONFIG_ARCH_HAS_PMEM_API
+ void arch_wb_cache_pmem(void *addr, size_t size);
++#endif
+ void dax_flush(struct dax_device *dax_dev, void *addr, size_t size)
+ {
+ 	if (unlikely(!dax_write_cache_enabled(dax_dev)))
+ 		return;
+ 
++	if (dax_dev->ops->flush) {
++		dax_dev->ops->flush(dax_dev, addr, size);
++		return;
++	}
++#ifdef CONFIG_ARCH_HAS_PMEM_API
+ 	arch_wb_cache_pmem(addr, size);
+-}
+-#else
+-void dax_flush(struct dax_device *dax_dev, void *addr, size_t size)
+-{
+-}
+ #endif
++}
+ EXPORT_SYMBOL_GPL(dax_flush);
+ 
+ void dax_write_cache(struct dax_device *dax_dev, bool wc)
+diff --git a/fs/dax.c b/fs/dax.c
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -1366,7 +1366,7 @@ static int dax_iomap_copy_around(loff_t pos, uint64_t length, size_t align_size,
+ 		}
+ 	}
+ out:
+-	if (zero_edge)
++	if (!ret)
+ 		dax_flush(srcmap->dax_dev, daddr, size);
+ 	return ret ? -EIO : 0;
+ }
+@@ -1469,6 +1469,8 @@ static int dax_unshare_iter(struct iomap_iter *iter)
+ 
+ 	if (copy_mc_to_kernel(daddr, saddr, copy_len) != 0)
+ 		ret = -EIO;
++	else
++		dax_flush(iomap->dax_dev, daddr, copy_len);
+ 
+ out_unlock:
+ 	dax_read_unlock(id);
+diff --git a/include/linux/dax.h b/include/linux/dax.h
+--- a/include/linux/dax.h
++++ b/include/linux/dax.h
+@@ -35,6 +35,11 @@ struct dax_operations {
+ 	 */
+ 	size_t (*recovery_write)(struct dax_device *dax_dev, pgoff_t pgoff,
+ 			void *addr, size_t bytes, struct iov_iter *iter);
++	/*
++	 * flush: optional driver hook called by dax_flush() and after
++	 * dax_copy_from_iter() to track dirty DAX ranges.
++	 */
++	void (*flush)(struct dax_device *dax_dev, void *addr, size_t size);
+ };
+ 
+ struct dax_holder_operations {

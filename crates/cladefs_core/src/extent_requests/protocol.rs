@@ -27,8 +27,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// version 6 [`VIRTIO_EXTENT_F_GRANT`] and [`VIRTIO_EXTENT_T_RESERVE`] (board 14982); version 7
 /// [`VIRTIO_EXTENT_F_DISK`] (board 14870); version 8 dropped the request queues altogether (every
 /// request travels over the vsock stream), retiring `F_STREAM` (12), `F_STREAM_WINDOW` (14),
-/// `num_request_queues` and `max_segments` (board 15014).
-pub const VIRTIO_EXTENT_VERSION: u32 = 8;
+/// `num_request_queues` and `max_segments` (board 15014); version 9 added
+/// [`VIRTIO_EXTENT_COMMIT_DIRTY`] for `F_DISK` guest-tracked dirty byte runs.
+pub const VIRTIO_EXTENT_VERSION: u32 = 9;
 
 /// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
 pub const STREAM_TOKEN_LEN: usize = 16;
@@ -141,9 +142,12 @@ pub const VIRTIO_EXTENT_WRITE_ROOT: u32 = crate::protocol::WRITE_ROOT;
 /// (`F_FREE_MANY`), of [`MAX_MANY_DATA`] bytes at most.
 pub const VIRTIO_EXTENT_FREE_MANY: u32 = 1 << 0;
 
-/// A `COMMIT`'s flags: it completes once uploaded; it sets the root.
+/// A `COMMIT`'s flags: it completes once uploaded; it sets the root; `F_DISK` carries packed
+/// [`DirtyRun`] entries in the request's data (`COMMIT_DIRTY`, mutually exclusive with
+/// `COMMIT_ROOT`).
 pub const VIRTIO_EXTENT_COMMIT_UPLOADED: u32 = crate::protocol::COMMIT_UPLOADED;
 pub const VIRTIO_EXTENT_COMMIT_ROOT: u32 = crate::protocol::COMMIT_ROOT;
+pub const VIRTIO_EXTENT_COMMIT_DIRTY: u32 = 1 << 2;
 /// A `MAP`'s flags, cladefs: its data holds more maps (`F_MAP_MANY`), of [`MAX_MANY_DATA`] bytes at
 /// most; and the guest accesses the pages next (`F_MAP_PREFAULT`); and zeros, its extent and offset
 /// ignored, of a writer's window, as each of a `MAP_MANY`'s maps may be. Every map is read-only:
@@ -188,6 +192,8 @@ pub const MAX_EXTENT: u64 = crate::protocol::MAX_EXTENT;
 pub const MAX_MANY_DATA: usize = crate::protocol::MAX_MANY_DATA;
 /// cladefs: the most bytes of text a `STATS` carries (TASK-111.4): the extent daemon's.
 pub const MAX_STATS: usize = crate::protocol::MAX_STATS;
+/// cladefs: the most bytes of [`DirtyRun`] entries a `COMMIT_DIRTY` carries (`F_DISK`).
+pub const MAX_COMMIT_DIRTY_DATA: usize = 64 << 10;
 
 /// cladefs TASK-470: the ranges a request's offsets and lengths keep to (doc-4), as the device's
 /// configuration and window say: a request out of them is refused, `EINVAL`, before its cell sees
@@ -256,7 +262,9 @@ pub fn known_flags(type_: u32) -> Option<u32> {
         VIRTIO_EXTENT_T_MAP => {
             VIRTIO_EXTENT_MAP_MANY | VIRTIO_EXTENT_MAP_PREFAULT | VIRTIO_EXTENT_MAP_ZEROS
         }
-        VIRTIO_EXTENT_T_COMMIT => VIRTIO_EXTENT_COMMIT_UPLOADED | VIRTIO_EXTENT_COMMIT_ROOT,
+        VIRTIO_EXTENT_T_COMMIT => {
+            VIRTIO_EXTENT_COMMIT_UPLOADED | VIRTIO_EXTENT_COMMIT_ROOT | VIRTIO_EXTENT_COMMIT_DIRTY
+        }
         VIRTIO_EXTENT_T_RESIZED => VIRTIO_EXTENT_RESIZED_TOOK,
         VIRTIO_EXTENT_T_FREEZE => VIRTIO_EXTENT_FREEZE_FROZEN,
         VIRTIO_EXTENT_T_READ
@@ -449,6 +457,16 @@ pub struct UnmapArgs {
 pub struct CommitArgs {
     pub root_len: u32,
     pub reserved: u32,
+}
+
+/// One dirty byte run in a `COMMIT` with [`VIRTIO_EXTENT_COMMIT_DIRTY`] (`F_DISK`).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct DirtyRun {
+    pub offset: u64,
+    pub len: u64,
 }
 
 /// What follows the root `ROOT` writes.

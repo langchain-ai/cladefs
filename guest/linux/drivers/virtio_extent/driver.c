@@ -25,6 +25,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/net.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/slab.h>
@@ -62,6 +63,8 @@ struct vext_window {
 	/* Its memory, mapped in the kernel, where each part's making maps it (the direct map). */
 	void *kaddr;
 	struct dax_device *dax;
+	/* Attached F_DISK instance for dirty tracking from dax_operations->flush, or NULL. */
+	struct vext_disk __rcu *disk;
 	/* Its parts' pages, the first's section the window's first; their node's. */
 	struct dev_pagemap *parts;
 	unsigned int nr_parts;
@@ -385,10 +388,12 @@ static u32 vext_args_private(struct vext_request *req, u32 data_len, u32 root_le
 	return sizeof(req->args.private);
 }
 
-/* A COMMIT's data is the root it sets. */
+/* A COMMIT's data is the root it sets, or F_DISK dirty runs with COMMIT_DIRTY. */
 static u32 vext_args_commit(struct vext_request *req, u32 data_len, u32 root_len)
 {
-	req->args.commit = (struct virtio_extent_commit) { .root_len = cpu_to_le32(data_len) };
+	u32 len = (req->flags & VIRTIO_EXTENT_COMMIT_ROOT) ? data_len : 0;
+
+	req->args.commit = (struct virtio_extent_commit) { .root_len = cpu_to_le32(len) };
 	return sizeof(req->args.commit);
 }
 
@@ -436,7 +441,7 @@ static const struct vext_type {
 	[VIRTIO_EXTENT_T_MAP] = { "map", vext_args_map, VEXT_OUT, VIRTIO_EXTENT_MAP_MANY },
 	[VIRTIO_EXTENT_T_UNMAP] = { "unmap", vext_args_unmap },
 	[VIRTIO_EXTENT_T_COMMIT] = { "commit", vext_args_commit, VEXT_OUT,
-				     VIRTIO_EXTENT_COMMIT_ROOT },
+				     VIRTIO_EXTENT_COMMIT_ROOT | VIRTIO_EXTENT_COMMIT_DIRTY },
 	[VIRTIO_EXTENT_T_ROOT] = { "root", NULL, VEXT_IN },
 	[VIRTIO_EXTENT_T_INFO] = { "info", NULL, VEXT_IN },
 	[VIRTIO_EXTENT_T_RESIZED] = { "resized", vext_args_resized },
@@ -1670,10 +1675,36 @@ static int vext_dax_zero_page_range(struct dax_device *dax_dev, pgoff_t pgoff, s
 	return 0;
 }
 
+static void vext_dax_flush(struct dax_device *dax_dev, void *addr, size_t size)
+{
+	struct vext_window *window = dax_get_private(dax_dev);
+	struct vext_disk *vd;
+	u64 off;
+
+	if (!window || !size)
+		return;
+	rcu_read_lock();
+	vd = rcu_dereference(window->disk);
+	if (vd && !WARN_ON_ONCE(addr < window->kaddr ||
+			(u64)((const char *)addr - (const char *)window->kaddr) > window->len)) {
+		off = (const char *)addr - (const char *)window->kaddr;
+		vext_disk_mark_dirty(vd, off, min_t(u64, size, window->len - off));
+	}
+	rcu_read_unlock();
+}
+
 static const struct dax_operations vext_dax_ops = {
 	.direct_access = vext_dax_direct_access,
 	.zero_page_range = vext_dax_zero_page_range,
+	.flush = vext_dax_flush,
 };
+
+void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd)
+{
+	rcu_assign_pointer(vext->window.disk, vd);
+	if (!vd)
+		synchronize_rcu();
+}
 
 static void vext_put_dax(void *data)
 {
@@ -1779,7 +1810,14 @@ static int vext_map_window(struct virtio_extent *vext)
 			", as virtio_pmem's: is it on the command line (virtio_extent.windows)?" : "");
 		return -EBUSY;
 	}
-	return vext_map_window_dax(&vdev->dev, &vext->window, &region);
+	err = vext_map_window_dax(&vdev->dev, &vext->window, &region);
+	if (!err && virtio_has_feature(vdev, VIRTIO_EXTENT_F_DISK))
+		dax_write_cache(vext->window.dax, true);
+	return err;
+}
+#else
+void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd)
+{
 }
 #endif
 

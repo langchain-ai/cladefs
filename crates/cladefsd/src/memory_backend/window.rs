@@ -88,8 +88,8 @@ pub(super) enum Change {
     Disk,
     /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
     ResizeDisk { new_size: u64 },
-    /// Commits its disk ([`Window::commit`]).
-    Commit,
+    /// Commits its disk ([`Window::commit`] or [`Window::commit_dirty`]).
+    Commit { runs: Option<Vec<std::ops::Range<u64>>> },
     /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
     Discard { at: u64, len: u64 },
     /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
@@ -234,7 +234,18 @@ impl Window {
     /// guest wrote in its window since the last, written into its image, which is committed.
     /// `EINVAL` if the window is no disk.
     pub async fn commit(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Commit).await
+        self.ask(device, cell, Change::Commit { runs: None }).await
+    }
+
+    /// Commits the disk of extent device `device`, serving `cell`, persisting the guest-reported
+    /// dirty byte ranges `runs` (and any pending discards).
+    pub async fn commit_dirty(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        runs: Vec<std::ops::Range<u64>>,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Commit { runs: Some(runs) }).await
     }
 
     /// Discards `len` bytes at `at` of the disk of extent device `device`, serving `cell`, whole

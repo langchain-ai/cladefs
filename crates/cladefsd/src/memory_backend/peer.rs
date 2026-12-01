@@ -92,17 +92,47 @@ mod linux {
 
         /// Reads its memory at `addr` into `buf`, all of it, checked to be its own.
         pub fn read(&self, addr: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            self.read_vectored(&[(addr, buf.len())], buf)
+        }
+
+        /// Gathers multiple remote `(addr, len)` ranges into contiguous `buf` in a single
+        /// `process_vm_readv` call (plus one `pidfd` liveness check). `buf.len()` must equal the
+        /// sum of `len`s and `ranges.len()` must be within `IOV_MAX`.
+        pub fn read_vectored(
+            &self,
+            ranges: &[(u64, usize)],
+            buf: &mut [u8],
+        ) -> std::io::Result<()> {
+            if ranges.is_empty() {
+                return Ok(());
+            }
             let local = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
-            let remote = libc::iovec { iov_base: addr as *mut libc::c_void, iov_len: buf.len() };
+            let remote: Vec<libc::iovec> = ranges
+                .iter()
+                .map(|&(addr, len)| libc::iovec {
+                    iov_base: addr as *mut libc::c_void,
+                    iov_len: len,
+                })
+                .collect();
             // SAFETY: Reads into `buf`, which outlives the call, from the process's memory.
-            let read = unsafe { libc::process_vm_readv(self.pid, &local, 1, &remote, 1, 0) };
+            let read = unsafe {
+                libc::process_vm_readv(
+                    self.pid,
+                    &local,
+                    1,
+                    remote.as_ptr(),
+                    remote.len() as libc::c_ulong,
+                    0,
+                )
+            };
             if read < 0 {
                 return Err(std::io::Error::last_os_error());
             }
             if read as usize != buf.len() {
                 return Err(std::io::Error::other(format!(
-                    "{read} bytes of {} read at {addr:#x}",
-                    buf.len()
+                    "{read} bytes of {} read across {} ranges",
+                    buf.len(),
+                    ranges.len(),
                 )));
             }
             self.check()

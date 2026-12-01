@@ -17,10 +17,14 @@ const fn ioc(dir: u64, nr: u64, size: usize) -> u64 {
 }
 const IOC_READ: u64 = 2;
 const IOC_READ_WRITE: u64 = 3;
+const UFFDIO_REGISTER: u64 = ioc(IOC_READ_WRITE, 0x00, size_of::<Register>());
+const UFFDIO_UNREGISTER: u64 = ioc(IOC_READ, 0x01, size_of::<Range>());
 const UFFDIO_WAKE: u64 = ioc(IOC_READ, 0x02, size_of::<Range>());
 const UFFDIO_COPY: u64 = ioc(IOC_READ_WRITE, 0x03, size_of::<Copy>());
 const UFFDIO_WRITEPROTECT: u64 = ioc(IOC_READ_WRITE, 0x06, size_of::<WriteProtect>());
 const UFFDIO_CONTINUE: u64 = ioc(IOC_READ_WRITE, 0x07, size_of::<Continue>());
+/// `UFFDIO_REGISTER_MODE_WP`.
+const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
 /// `UFFDIO_COPY_MODE_WP`: the page installed write-protected.
 const UFFDIO_COPY_MODE_WP: u64 = 1 << 1;
 /// `UFFDIO_CONTINUE_MODE_WP`: the file page installed write-protected.
@@ -33,6 +37,13 @@ const UFFDIO_WRITEPROTECT_MODE_WP: u64 = 1 << 0;
 struct Range {
     start: u64,
     len: u64,
+}
+
+#[repr(C)]
+struct Register {
+    range: Range,
+    mode: u64,
+    ioctls: u64,
 }
 
 #[repr(C)]
@@ -169,6 +180,22 @@ impl Uffd {
             mapped: 0,
         };
         self.ioctl(UFFDIO_CONTINUE, (&mut arg as *mut Continue).cast())
+    }
+
+    /// Registers `[start, start + len)` in the VM's address space for `UFFDIO_REGISTER_MODE_WP`
+    /// (used temporarily when freezing an unregistered `Entry::Zeros` range for cold-node reclaim
+    /// or over-budget discard collapse).
+    pub fn register_wp(&self, start: u64, len: u64) -> std::io::Result<()> {
+        let mut arg =
+            Register { range: Range { start, len }, mode: UFFDIO_REGISTER_MODE_WP, ioctls: 0 };
+        self.ioctl(UFFDIO_REGISTER, (&mut arg as *mut Register).cast())
+    }
+
+    /// Unregisters `[start, start + len)` from userfaultfd so skipped `Entry::Zeros` ranges
+    /// regain full THP eligibility.
+    pub fn unregister(&self, start: u64, len: u64) -> std::io::Result<()> {
+        let mut arg = Range { start, len };
+        self.ioctl(UFFDIO_UNREGISTER, (&mut arg as *mut Range).cast())
     }
 
     /// Sets (`protected`) or clears write-protection on the `len` bytes at `start`, waking what

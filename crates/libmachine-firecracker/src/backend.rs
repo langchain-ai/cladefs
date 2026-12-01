@@ -394,7 +394,7 @@ fn apply(
                 let file = fds.get(fd).ok_or_else(|| format!("no descriptor {fd}"))?;
                 (offset, len, Backing::File { fd: file.as_fd(), offset: file_offset }, true)
             }
-            Entry::Zeros { offset, len } => (offset, len, Backing::Zeros, false),
+            Entry::Zeros { offset, len, .. } => (offset, len, Backing::Zeros, false),
             Entry::None { offset, len } => (offset, len, Backing::None, false),
             Entry::Lazy { .. } => {
                 return Err("a lazy entry, of a VM process with no userfaultfd".into());

@@ -279,9 +279,7 @@ impl FakeVmm {
                     Some(MISSING | MINOR | tracked),
                     true,
                 ),
-                Entry::Zeros { offset, len } => {
-                    (offset, len, -1, 0, (tracked != 0).then_some(tracked), true)
-                }
+                Entry::Zeros { offset, len } => (offset, len, -1, 0, None, true),
                 Entry::None { offset, len } => (offset, len, -1, 0, None, false),
                 Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING | tracked), true),
             };
@@ -299,9 +297,8 @@ impl FakeVmm {
                 && open
                 && let Some(mode) = mode
             {
-                // Match Firecracker's `apply_atomic_uffd`: stage, register, arm WP (for Zeros),
-                // and swap over `addr` via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` with no
-                // `PROT_NONE` window.
+                // Match Firecracker's `apply_atomic_uffd`: stage, register, and swap over `addr`
+                // via `mremap(MREMAP_MAYMOVE | MREMAP_FIXED)` with no `PROT_NONE` window.
                 // SAFETY: Maps a private staging range unreachable by any other thread.
                 let tmp = unsafe {
                     libc::mmap(
@@ -327,23 +324,6 @@ impl FakeVmm {
                 let done =
                     unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut register) };
                 assert_eq!(done, 0, "registering {entry:?}: {}", std::io::Error::last_os_error());
-                if matches!(entry, Entry::Zeros { .. }) {
-                    #[repr(C)]
-                    struct WriteProtect {
-                        start: u64,
-                        len: u64,
-                        mode: u64,
-                    }
-                    let mut wp_arg = WriteProtect { start: tmp as u64, len, mode: 1 };
-                    let request = (3u64 << 30)
-                        | ((size_of::<WriteProtect>() as u64) << 16)
-                        | (0xaa << 8)
-                        | 0x06;
-                    // SAFETY: UFFDIO_WRITEPROTECT on the unreachable staging range.
-                    let done =
-                        unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut wp_arg) };
-                    assert_eq!(done, 0, "wp {entry:?}: {}", std::io::Error::last_os_error());
-                }
                 // SAFETY: Atomically replaces `[addr, addr + len)` inside the test's reservation.
                 let moved = unsafe {
                     libc::mremap(
@@ -362,12 +342,17 @@ impl FakeVmm {
                 );
                 continue;
             }
+            let prot = if open && mode.is_none() {
+                libc::PROT_READ | libc::PROT_WRITE
+            } else {
+                libc::PROT_NONE
+            };
             // SAFETY: Replaces the test's own reservation.
             let mapped = unsafe {
                 libc::mmap(
                     addr as *mut libc::c_void,
                     len as usize,
-                    libc::PROT_NONE,
+                    prot,
                     libc::MAP_PRIVATE | libc::MAP_FIXED | libc::MAP_NORESERVE | anonymous,
                     fd,
                     file_offset as libc::off_t,
@@ -389,22 +374,7 @@ impl FakeVmm {
                     unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut register) };
                 assert_eq!(done, 0, "registering {entry:?}: {}", std::io::Error::last_os_error());
             }
-            if tracked != 0 && matches!(entry, Entry::Zeros { .. }) {
-                #[repr(C)]
-                struct WriteProtect {
-                    start: u64,
-                    len: u64,
-                    mode: u64,
-                }
-                let mut wp_arg = WriteProtect { start: addr, len, mode: 1 };
-                let request =
-                    (3u64 << 30) | ((size_of::<WriteProtect>() as u64) << 16) | (0xaa << 8) | 0x06;
-                // SAFETY: UFFDIO_WRITEPROTECT on the range just registered for WP while PROT_NONE.
-                let done =
-                    unsafe { libc::ioctl(self.uffd().as_raw_fd(), request as _, &mut wp_arg) };
-                assert_eq!(done, 0, "wp {entry:?}: {}", std::io::Error::last_os_error());
-            }
-            if open {
+            if open && mode.is_some() {
                 let prot = libc::PROT_READ | libc::PROT_WRITE;
                 // SAFETY: Opens the range just mapped.
                 let opened =
@@ -3881,7 +3851,9 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     let tenant = default_tenant().unwrap();
     let runtime = tenant.daemon().runtime().handle().clone();
     let disk_path = versions.dir.path().join("f-disk-detach-fault");
-    create_disk_cell(&runtime, &disk_path, disk_size);
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &vec![0x5Au8; ps as usize]).unwrap();
+    });
     let disk_embedded = runtime
         .block_on(crate::embedded::embed_at(
             tenant.daemon(),
@@ -3900,7 +3872,7 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
     let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
 
-    // Step 1: Attach disk and handle its initial `Entry::Lazy` map.
+    // Step 1: Attach disk and handle its initial map (populated node 0 is `Entry::Lazy`).
     let vmm_map = vmm.clone();
     let (attach_tx, attach_rx) = std::sync::mpsc::channel();
     let rt_attach = runtime.clone();
@@ -3914,19 +3886,9 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     vmm_map.apply(id, region, &entries, &fds);
     assert_eq!(attach_rx.recv().unwrap(), Ok(disk_size));
 
-    // Step 2: Write page 0 (materializes node 0) and commit (re-arms UFFD-WP on page 0).
     let base_addr = vmm.window_addr(0, 0);
-    let writer1 = std::thread::spawn(move || {
-        // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
-        unsafe { std::ptr::write_volatile(base_addr as *mut u8, 0x5A) };
-    });
-    let (msg, fds) = protocol::recv::<ToVmm>(&vmm_map.stream).unwrap();
-    let ToVmm::Map { id, region, entries } = msg else { panic!("expected node 0 map: {msg:?}") };
-    vmm_map.apply(id, region, &entries, &fds);
-    writer1.join().unwrap();
-    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
 
-    // Step 3: Start `detach_disk` and pause right when `ToVmm::Map(Entry::None)` arrives.
+    // Step 2: Start `detach_disk` and pause right when `ToVmm::Map(Entry::None)` arrives.
     let (detach_tx, detach_rx) = std::sync::mpsc::channel();
     let rt_detach = runtime.clone();
     let win_detach = window.clone();
@@ -3939,14 +3901,14 @@ fn disk_detach_with_inflight_wp_fault_must_not_kill_memory_backend() {
     assert_eq!(region, 1);
     assert!(matches!(entries.as_slice(), [Entry::None { .. }]), "unexpected entries: {entries:?}");
 
-    // Step 4: While `Vm::answered()` is waiting for `Mapped { id }`, trigger a UFFD-WP fault on
-    // page 0 so `Vm::answered()` drains it into `Vm::pending_faults`.
+    // Step 3: While `Vm::answered()` is waiting for `Mapped { id }`, trigger a UFFD fault on
+    // lazy page 0 so `Vm::answered()` drains it into `Vm::pending_faults`.
     let faulting = std::sync::Arc::new(AtomicBool::new(false));
     let faulting_t = faulting.clone();
     let fault_thread = std::thread::spawn(move || {
         faulting_t.store(true, Ordering::Release);
-        // SAFETY: Page 0 is currently UFFD-WP mapped and owned by `FakeVmm`.
-        unsafe { std::ptr::write_volatile(base_addr as *mut u8, 0x99) };
+        // SAFETY: Page 0 is currently `Entry::Lazy` and owned by `FakeVmm`.
+        unsafe { std::ptr::read_volatile(base_addr as *const u8) };
     });
     while !faulting.load(Ordering::Acquire) {
         std::thread::yield_now();
@@ -4196,4 +4158,167 @@ fn windows_snapshot_release_and_restore_entries() {
         Err(Errno::EINVAL)
     );
     assert!(inaccessible(vmm.window_addr(0, 0)), "failed restore_entries must clear the window");
+}
+
+/// Guest-tracked dirty runs (`Window::disk` + `Window::commit_dirty`):
+/// 1. `commit_dirty` persists guest-reported runs without initial UFFD-WP write protection.
+/// 2. Reclaim under a tiny private budget reclaims clean committed nodes back to `Entry::Lazy`
+///    while skipping any node holding uncommitted (e.g. un-msynced `mmap`) bytes so nothing is
+///    lost.
+/// 3. A snapshot/quiesce commit (`Window::commit`, `runs = None`) captures uncommitted private
+///    pages via `PAGEMAP_SCAN` so live snapshots and migrations stay complete.
+#[test]
+fn guest_dirty_commit_snapshot_and_reclaim_preserves_uncommitted() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(5, (16 * ps) as usize), 0..0);
+    let disk_size = 4 << 20;
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let store = versions.dir.path().join("guest_dirty_disk");
+    drop(
+        runtime
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+                &store,
+                disk_size,
+                cladefs_core::host_cell::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT),
+                bucket_cell::cell::Kind::Disk,
+            ))
+            .unwrap(),
+    );
+    let embedded = runtime
+        .block_on(crate::embedded::embed_at(tenant.daemon(), &store, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = embedded.open_cell().clone();
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 0,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "guest-dirty-vm", limits, versions.size);
+    let windows = [("disk", disk_size)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(disk_size));
+
+    // Write node 0 (page 0), node 1 (page 0 + uncommitted page 1), and node 2 (unreported page 0),
+    // reporting only node 0 page 0 and node 1 page 0 in `commit_dirty`.
+    let node0_off = 0u64;
+    let node1_off = 1 << 20;
+    let node2_off = 2 << 20;
+    let p0 = pattern(0x41, ps as usize);
+    let p1a = pattern(0x52, ps as usize);
+    let p1b = pattern(0x63, ps as usize);
+    let p1c = pattern(0x74, ps as usize);
+    let p2 = pattern(0x92, ps as usize);
+    // SAFETY: `FakeVmm` owns the window mapping and serves UFFD faults.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            p0.as_ptr(),
+            vmm.window_addr(0, node0_off) as *mut u8,
+            ps as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            p1a.as_ptr(),
+            vmm.window_addr(0, node1_off) as *mut u8,
+            ps as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            p1b.as_ptr(),
+            vmm.window_addr(0, node1_off + ps) as *mut u8,
+            ps as usize,
+        );
+        std::ptr::copy_nonoverlapping(
+            p2.as_ptr(),
+            vmm.window_addr(0, node2_off) as *mut u8,
+            ps as usize,
+        );
+    }
+    assert_eq!(
+        runtime.block_on(window.commit_dirty(
+            "disk",
+            disk_cell.clone(),
+            vec![node0_off..node0_off + ps, node1_off..node1_off + ps],
+        )),
+        Ok(())
+    );
+    // Verify published root IMMEDIATELY after `commit_dirty` (before any snapshot scan!):
+    // - reported pages (`node0_off`, `node1_off`) MUST already be durable in the BlockDevice root
+    // - unreported pages (`node1_off + ps`, `node2_off`) MUST still read zeros in the root
+    let zeros = vec![0u8; ps as usize];
+    {
+        let dev = storage_device::DeviceHolder::new(
+            cladefs_fs::OpenCellDevice::new(disk_cell.clone(), None).unwrap(),
+        );
+        let mid = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        let mut got = vec![0u8; ps as usize];
+        for (off, expected) in
+            [(node0_off, &p0), (node1_off, &p1a), (node1_off + ps, &zeros), (node2_off, &zeros)]
+        {
+            assert_eq!(mid.read(off, &mut got).unwrap(), ps as usize);
+            assert_eq!(&got, expected, "post-commit_dirty root mismatch at {off:#x}");
+        }
+    }
+    // Reclaim ran with `disk_private_bytes = 0`:
+    // - node 0 is clean and reclaimed back to `Entry::Lazy` (not resident until re-read)
+    // - node 1 has uncommitted page 1, so reclaim MUST skip it (stays resident), unprotect &
+    //   unregister WP, and preserve both page 0 and page 1
+    // - node 2's uncommitted write stays intact
+    assert!(
+        !installed(vmm.window_addr(0, node0_off)),
+        "clean node 0 should be reclaimed back to Entry::Lazy after commit_dirty"
+    );
+    assert!(
+        installed(vmm.window_addr(0, node1_off + ps)),
+        "dirty node 1 should stay resident (skipped by reclaim)"
+    );
+    assert_eq!(vmm.read_window(0, node0_off, node0_off + ps), p0);
+    assert_eq!(vmm.read_window(0, node1_off, node1_off + ps), p1a);
+    assert_eq!(
+        vmm.read_window(0, node1_off + ps, node1_off + 2 * ps),
+        p1b,
+        "reclaim clobbered uncommitted page in skipped node 1"
+    );
+    assert_eq!(
+        vmm.read_window(0, node2_off, node2_off + ps),
+        p2,
+        "reclaim clobbered uncommitted bytes in node 2"
+    );
+    // Verify skipped node 1 remains freely writable after reclaim unregistered WP.
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            p1c.as_ptr(),
+            vmm.window_addr(0, node1_off + 2 * ps) as *mut u8,
+            ps as usize,
+        );
+    }
+
+    // Now run a snapshot/quiesce commit (`runs = None`): it must scan via PAGEMAP_SCAN and persist
+    // node 1's uncommitted pages and node 2's uncommitted bytes into the BlockDevice image too.
+    assert_eq!(runtime.block_on(window.commit("disk", disk_cell.clone())), Ok(()));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    // Reopen the BlockDevice directly and verify all pages were durably persisted.
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(disk_cell.clone(), None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    let mut got = vec![0u8; ps as usize];
+    for (off, expected) in [
+        (node0_off, &p0),
+        (node1_off, &p1a),
+        (node1_off + ps, &p1b),
+        (node1_off + 2 * ps, &p1c),
+        (node2_off, &p2),
+    ] {
+        assert_eq!(reopened.read(off, &mut got).unwrap(), ps as usize);
+        assert_eq!(&got, expected, "mismatch at {off:#x}");
+    }
 }

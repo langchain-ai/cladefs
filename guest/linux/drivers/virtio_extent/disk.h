@@ -15,5 +15,9 @@ struct vext_disk;
 struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev);
 /* Removes it, as its device unbinds, or nothing if NULL. */
 void vext_disk_remove(struct vext_disk *vd);
+/* Marks `[offset, offset + len)` in `vd`'s DAX window dirty for the next COMMIT_DIRTY. */
+void vext_disk_mark_dirty(struct vext_disk *vd, u64 offset, u64 len);
+/* Attaches or detaches `vd` on `vext`'s DAX window so `dax_operations->flush` reaches it. */
+void virtio_extent_set_disk(struct virtio_extent *vext, struct vext_disk *vd);
 
 #endif

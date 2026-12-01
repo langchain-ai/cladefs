@@ -297,6 +297,18 @@ async fn serve<S: Backend, D: Dialect<S>>(
         }
         VIRTIO_EXTENT_T_COMMIT => {
             let args: CommitArgs = reader.obj()?;
+            if flags & VIRTIO_EXTENT_COMMIT_DIRTY != 0 {
+                if flags & (VIRTIO_EXTENT_COMMIT_ROOT | VIRTIO_EXTENT_COMMIT_UPLOADED) != 0
+                    || u32::from_le(args.root_len) != 0
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let (commit, _) =
+                    crate::protocol::decode_commit_flags(flags & !VIRTIO_EXTENT_COMMIT_DIRTY)?;
+                let runs = decode_dirty_runs(reader, bounds)?;
+                cell.commit_dirty(&runs, commit).await?;
+                return Ok(0);
+            }
             let (commit, has_root) = crate::protocol::decode_commit_flags(flags)?;
             let mut root = None;
             if has_root {
@@ -339,4 +351,32 @@ async fn serve<S: Backend, D: Dialect<S>>(
         }
         _ => dialect.serve_own(cell, type_, flags, bounds, reader, writer, room).await,
     }
+}
+
+/// Decodes and validates a `COMMIT_DIRTY` payload of packed [`DirtyRun`] entries against `bounds`
+/// at the trust boundary: bounded byte count, whole [`DirtyRun`] records, non-empty aligned runs
+/// within the disk window.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_dirty_runs(
+    reader: &mut Reader<'_>,
+    bounds: Bounds,
+) -> Result<Vec<std::ops::Range<u64>>, Errno> {
+    let available = reader.available();
+    if available > MAX_COMMIT_DIRTY_DATA || !available.is_multiple_of(size_of::<DirtyRun>()) {
+        return Err(Errno::EINVAL);
+    }
+    let count = available.checked_div(size_of::<DirtyRun>()).unwrap_or(0);
+    let mut runs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let entry: DirtyRun = reader.obj()?;
+        let offset = u64::from_le(entry.offset);
+        let len = u64::from_le(entry.len);
+        if len == 0 {
+            return Err(Errno::EINVAL);
+        }
+        bounds.window(offset, len)?;
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        runs.push(offset..end);
+    }
+    Ok(runs)
 }
