@@ -818,13 +818,15 @@ impl ExtentCache {
             gone
         });
         drop(extents);
-        // Freed past the cache's lock. Revoke trimmed idle extents before dropping so a concurrent
-        // trim racing with an events-gap spare sweep cannot park unpunched slabs in arena spares
-        // after the sweep finishes (review 293 finding 1704).
+        // Freed past the cache's lock. Mark trimmed idle extents' slabs as `listed` before
+        // dropping so a concurrent trim racing with an events-gap spare sweep cannot park
+        // unpunched slabs in arena spares, without revoking or evicting any live `Promoted::from`
+        // tenant source still pinned by a VM (review 293 #1704, review 294 #1713).
         if let Some(gone) = gone {
-            for cached in gone {
-                cached.extent.revoke();
+            for cached in &gone {
+                cached.extent.mark_slabs_for_punch();
             }
+            drop(gone);
         }
         if let Some(from) = &moved {
             // The tenant's windows map it from here from now on, and nothing of the copy: a fault on
@@ -1211,6 +1213,10 @@ pub trait Contents: Send + Sync {
     fn revoke(&self) -> u64 {
         0
     }
+
+    /// cladefs: marks any auxiliary cached source extent's slabs to punch on eventual release
+    /// without revoking or evicting live mappings (review 294 finding 1713).
+    fn mark_slabs_for_punch(&self) {}
 }
 
 /// The buffers page-ins read parts into before writing them into their slabs: a few kept, the
@@ -1480,6 +1486,13 @@ impl Contents for Promoted {
     fn revoke(&self) -> u64 {
         let from = self.from.with(Mutex::lock).take();
         from.map_or(0, |from| from.revoke())
+    }
+
+    fn mark_slabs_for_punch(&self) {
+        let from = self.from.with(Mutex::lock).clone();
+        if let Some(from) = from {
+            from.mark_slabs_for_punch();
+        }
     }
 }
 
@@ -2015,6 +2028,24 @@ impl CachedExtent {
 
     fn evict_with_cause(&self, by_governor: bool) -> u64 {
         self.evict_pages_with_cause(0..u64::MAX, by_governor)
+    }
+
+    /// cladefs: marks every slab currently held by this extent (and any auxiliary promoted source)
+    /// as `listed` so it is punched on eventual release rather than parked in arena spares,
+    /// without revoking the extent or disrupting live pinned VM mappings (review 294 finding 1713).
+    fn mark_slabs_for_punch(&self) {
+        {
+            let parts = self.parts.with(Mutex::lock);
+            for slot in &parts.slots {
+                if let PartSlot::Present(slab) = slot {
+                    slab.list();
+                }
+            }
+            for slab in parts.homes.iter().flatten() {
+                slab.list();
+            }
+        }
+        self.contents.mark_slabs_for_punch();
     }
 
     /// cladefs: permanently revokes this cached extent on `cache::forget`, evicting all present

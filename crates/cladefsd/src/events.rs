@@ -119,13 +119,7 @@ impl EventsRunner {
         let mut authority_ok = true;
         if self.resolved.as_ref().is_none_or(|(_, number)| *number == 0) {
             let was_zero = self.resolved.as_ref().is_some_and(|(_, number)| *number == 0);
-            match tokio::time::timeout(ROOT_POLL_TIMEOUT, async {
-                let auth = events::authority(bucket).await?;
-                let number = events::bucket_number(bucket).await?;
-                Ok::<_, bucket_cell::Error>((auth, number))
-            })
-            .await
-            {
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, events::resolve_authority(bucket)).await {
                 Ok(Ok((auth, number))) => {
                     if was_zero && number != 0 {
                         self.poller = Poller::new();

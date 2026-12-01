@@ -398,11 +398,13 @@ impl ArenaState {
         std::iter::from_fn(|| self.release_spare()).collect()
     }
 
-    /// Reclaims `run` from in-progress punching back to held state when both `punch` and
-    /// `zero_range` fail so the caller can retain ownership in `pending_scrub` without leaving
-    /// `punching` inflated or abandoning uncleared bytes (review 291 findings 1683 & 1685).
-    pub(super) fn reclaim_punching(&mut self, run: Run) {
-        self.punching -= u64::from(run.pages);
+    /// Reclaims `run` from in-progress punching back to held state when `punch` fails so the
+    /// caller can retain ownership in `pending_scrub` without leaving `punching` inflated,
+    /// abandoning uncleared bytes, or leaking the slot (review 291 #1683/#1685, review 294 #1719).
+    pub(super) fn reclaim_punching(&mut self, run: Run, populated: bool) {
+        if populated {
+            self.punching -= u64::from(run.pages);
+        }
         if run.pages == self.pps {
             let slot = &mut self.slots[run.slab as usize];
             assert!(matches!(slot, Slot::Punching), "slab {} reclaimed, not punching", run.slab);
@@ -618,7 +620,7 @@ mod tests {
         let spares = arena.release_spares();
         assert_eq!(spares, vec![whole]);
         assert_eq!(arena.punching, u64::from(PPS));
-        arena.reclaim_punching(whole);
+        arena.reclaim_punching(whole, true);
         assert_eq!(arena.punching, 0);
         assert_eq!(arena.is_free(whole.slab, 0), Some(false));
         assert_eq!(arena.populated, u64::from(PPS));
@@ -629,7 +631,7 @@ mod tests {
         let small = take(&mut arena, 4);
         assert_eq!(arena.free(small, false, true), Freed::Punch);
         assert_eq!(arena.punching, 4);
-        arena.reclaim_punching(small);
+        arena.reclaim_punching(small, true);
         assert_eq!(arena.punching, 0);
         assert_eq!(arena.is_free(small.slab, 0), Some(false));
         assert_eq!(arena.free(small, false, true), Freed::Punch);

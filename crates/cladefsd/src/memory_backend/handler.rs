@@ -141,27 +141,29 @@ pub fn serve_with_diffs(
         .expect("a thread for a VM's memory")
 }
 
-/// Test helper identical to [`serve`] that records `Instant::now()` inside the serving thread
-/// immediately when `Vm::connect` / `Vm::run` returns, eliminating observer-thread scheduling
-/// noise from deadline assertions (review 291 finding 1686).
+/// Test helper identical to [`serve`] that records both `started_at` and `finished_at` inside
+/// the serving thread immediately around `Vm::connect` / `Vm::run`, eliminating client-vs-server
+/// and observer-thread scheduling skew from deadline assertions (review 291 #1686, review 294
+/// #1716).
 #[cfg(all(test, target_os = "linux"))]
 pub(super) fn serve_timed(
     listening: Listening,
     tenant: Arc<Tenant>,
     cell: Arc<EmbeddedCell>,
     limits: Limits,
-) -> std::thread::JoinHandle<(Result<(), String>, Instant)> {
+) -> std::thread::JoinHandle<(Result<(), String>, Instant, Instant)> {
     std::thread::Builder::new()
         .name("cladefsd memory".into())
         .spawn(move || {
             let id = cell.id();
+            let started_at = Instant::now();
             let connected = Vm::connect(listening, tenant, cell, limits, None);
             let served = connected.and_then(|vm| vm.run());
             let finished_at = Instant::now();
             if let Err(err) = &served {
                 log::error!("cladefsd: serving the memory of cell {id}: {err}");
             }
-            (served, finished_at)
+            (served, started_at, finished_at)
         })
         .expect("a thread for a VM's memory")
 }

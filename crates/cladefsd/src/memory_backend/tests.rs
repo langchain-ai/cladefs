@@ -2159,14 +2159,14 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
         super::Limits { connect: connect_limit, ..super::Limits::default() },
     );
     let mut s1 = UnixStream::connect(&sock1).unwrap();
-    let connected_at = std::time::Instant::now();
     // Send the 4-byte frame header synchronously, then continuously trickle 1 byte every 25 ms for
     // up to 5 s (200 bytes << 1024 claimed) on a peer thread while waiting for `serving1` to time
     // out within 2 s. Checking `sent >= 3`, `sent < 200`, `max_gap < connect_limit`,
-    // `final_gap < connect_limit`, and `server_elapsed` near `connect_limit` (using the timestamp
-    // captured inside the serving thread right when `Vm::connect` returns) proves the peer stayed
-    // actively sending with sub-deadline gaps while `serving1` enforced the configured absolute
-    // connect deadline (review 283 #1640, review 286 #1647, review 291 #1686, review 293 #1712).
+    // `final_gap < connect_limit`, and `server_elapsed` near `connect_limit` (using both start and
+    // end timestamps captured inside the serving thread around `Vm::connect`) proves the peer
+    // stayed actively sending with sub-deadline gaps while `serving1` enforced the configured
+    // absolute connect deadline (review 283 #1640, review 286 #1647, review 291 #1686, review 293
+    // #1712, review 294 #1716).
     s1.write_all(&1024u32.to_le_bytes()).unwrap();
     let stop_trickle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_trickle_peer = stop_trickle.clone();
@@ -2202,10 +2202,10 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
     std::thread::spawn(move || {
         let _ = joined_tx.send(serving1.join().unwrap());
     });
-    let (ended1, finished_at) = joined_rx
+    let (ended1, server_started_at, finished_at) = joined_rx
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("the memory backend didn't end");
-    let server_elapsed = finished_at.saturating_duration_since(connected_at);
+    let server_elapsed = finished_at.saturating_duration_since(server_started_at);
     stop_trickle.store(true, std::sync::atomic::Ordering::Release);
     let (sent, max_gap, last_write) = trickler.join().unwrap();
     let final_gap = finished_at.saturating_duration_since(last_write);
@@ -2217,7 +2217,7 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
         (3..200).contains(&sent)
             && max_gap < connect_limit
             && final_gap < connect_limit
-            && server_elapsed >= connect_limit.saturating_sub(std::time::Duration::from_millis(50))
+            && server_elapsed >= connect_limit.saturating_sub(std::time::Duration::from_millis(10))
             && server_elapsed < connect_limit * 2,
         "expected timeout near configured absolute deadline ({connect_limit:?}) during active \
          sub-deadline trickle (3 <= sent < 200, max_gap < {connect_limit:?}, final_gap < \
