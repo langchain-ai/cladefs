@@ -49,8 +49,10 @@ const SLAB_LAYOUT: Layout = match Layout::from_size_align(SLAB, SLAB) {
 /// A page's memory, [`PAGE`] bytes, its frames' own until dropped, when they have it back.
 pub struct Frame {
     bytes: NonNull<[u8; PAGE as usize]>,
-    frames: Arc<Frames>,
+    frames: Option<Arc<Frames>>,
 }
+
+const _: () = assert!(std::mem::size_of::<Frame>() == 2 * std::mem::size_of::<usize>());
 
 // SAFETY: A frame is the one owner of its bytes, which it hands out as `&` and `&mut` as a box
 // does; its frames' slabs are behind a lock.
@@ -77,7 +79,9 @@ impl std::ops::DerefMut for Frame {
 
 impl Drop for Frame {
     fn drop(&mut self) {
-        self.frames.put(self.bytes);
+        if let Some(frames) = self.frames.take() {
+            frames.put(self.bytes);
+        }
     }
 }
 
@@ -95,7 +99,6 @@ pub struct Frames {
     slabs: std::sync::Mutex<Slabs>,
 }
 
-#[derive(Default)]
 struct Slabs {
     /// Each slab by its address.
     slabs: BTreeMap<usize, Slab>,
@@ -103,6 +106,19 @@ struct Slabs {
     with_free: BTreeSet<usize>,
     /// The slabs whose every frame is free.
     idle: BTreeSet<usize>,
+    /// Maximum idle slabs kept allocated before freeing back to the allocator.
+    spare_cap: usize,
+}
+
+impl Default for Slabs {
+    fn default() -> Self {
+        Self {
+            slabs: BTreeMap::new(),
+            with_free: BTreeSet::new(),
+            idle: BTreeSet::new(),
+            spare_cap: SPARE_SLABS,
+        }
+    }
 }
 
 /// A slab's frames: those it handed out, the first `handed` of it, some of them free again.
@@ -131,59 +147,233 @@ impl Frames {
         Arc::default()
     }
 
+    /// Sets the number of idle slabs retained before returning memory to the allocator, freeing
+    /// any excess idle slabs outside the slab lock (board 15436).
+    pub(crate) fn set_spare_cap(&self, cap: usize) {
+        let to_free = {
+            let mut slabs = self.lock();
+            slabs.spare_cap = cap;
+            slabs.take_excess_idle()
+        };
+        for base in to_free {
+            free_slab(base);
+        }
+    }
+
     /// A frame holding `bytes`, [`PAGE`] of them.
     pub fn copied(self: &Arc<Self>, bytes: &[u8]) -> Frame {
-        let mut frame = self.take();
-        frame.copy_from_slice(bytes);
-        frame
+        assert_eq!(bytes.len(), PAGE as usize, "a frame holds one page");
+        let raw = self.take_raw();
+        // SAFETY: `raw` points to an exclusively owned `PAGE`-byte slab slot and `bytes` is
+        // `PAGE` bytes long; initializing through raw pointers avoids forming `&mut [u8]` over
+        // uninitialized memory from a fresh slab (review 299 #3).
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.as_ptr().cast::<u8>(), PAGE as usize);
+        }
+        Frame { bytes: raw, frames: Some(self.clone()) }
+    }
+
+    /// Allocates one frame per [`PAGE`] slice in `bytes` under a single slab lock and copies each
+    /// page in after releasing the lock (board 15436).
+    pub fn copied_many(self: &Arc<Self>, bytes: &[u8]) -> Vec<Frame> {
+        assert!(bytes.len().is_multiple_of(PAGE as usize), "copied_many requires whole pages");
+        let count = bytes.len() / PAGE as usize;
+        let raws = self.take_many_raw(count);
+        let mut frames = Vec::with_capacity(count);
+        for (raw, chunk) in raws.into_iter().zip(bytes.chunks_exact(PAGE as usize)) {
+            // SAFETY: each `raw` points to an exclusively owned `PAGE`-byte slab slot and `chunk`
+            // is `PAGE` bytes long; writing through raw pointers initializes fresh slabs before
+            // constructing `Frame` (review 299 #3).
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    chunk.as_ptr(),
+                    raw.as_ptr().cast::<u8>(),
+                    PAGE as usize,
+                );
+            }
+            frames.push(Frame { bytes: raw, frames: Some(self.clone()) });
+        }
+        frames
     }
 
     /// A frame of zeros.
     pub fn zeroed(self: &Arc<Self>) -> Frame {
-        let mut frame = self.take();
-        frame.fill(0);
-        frame
+        let raw = self.take_raw();
+        // SAFETY: `raw` points to an exclusively owned `PAGE`-byte slab slot; zeroing through raw
+        // pointers initializes fresh slabs before constructing `Frame` (review 299 #3).
+        unsafe {
+            std::ptr::write_bytes(raw.as_ptr().cast::<u8>(), 0, PAGE as usize);
+        }
+        Frame { bytes: raw, frames: Some(self.clone()) }
     }
 
-    /// A frame holding what it held, any frame's bytes of before: its caller's to fill whole.
-    fn take(self: &Arc<Self>) -> Frame {
-        let mut slabs = self.lock();
-        let base = match slabs.with_free.first() {
-            Some(&base) => base,
-            None => {
-                let base = allocate_slab();
-                slabs.slabs.insert(base, Slab::default());
-                slabs.with_free.insert(base);
-                base
+    /// Allocates one uninitialized frame slot; caller must initialize all [`PAGE`] bytes through
+    /// raw pointers before constructing a [`Frame`].
+    fn take_raw(&self) -> NonNull<[u8; PAGE as usize]> {
+        let mut redundant = None;
+        let raw = {
+            let mut slabs = self.lock();
+            let base = match slabs.with_free.first() {
+                Some(&base) => base,
+                None => {
+                    drop(slabs);
+                    let fresh = allocate_slab();
+                    slabs = self.lock();
+                    if let Some(&existing) = slabs.with_free.first() {
+                        // Another thread allocated or returned frames while unlocked; drop the
+                        // redundant slab outside the lock to avoid stranding nearly empty slabs
+                        // (review 299).
+                        redundant = Some(fresh);
+                        existing
+                    } else {
+                        slabs.slabs.insert(fresh, Slab::default());
+                        slabs.with_free.insert(fresh);
+                        fresh
+                    }
+                }
+            };
+            slabs.idle.remove(&base);
+            let slab = slabs.slabs.get_mut(&base).expect("a slab with a free frame");
+            let at = slab.free.pop().unwrap_or_else(|| {
+                slab.handed += 1;
+                slab.handed - 1
+            });
+            if !slab.has_free() {
+                slabs.with_free.remove(&base);
             }
+            frame_at(base, at)
         };
-        slabs.idle.remove(&base);
-        let slab = slabs.slabs.get_mut(&base).expect("a slab with a free frame");
-        let at = slab.free.pop().unwrap_or_else(|| {
-            slab.handed += 1;
-            slab.handed - 1
-        });
-        if !slab.has_free() {
-            slabs.with_free.remove(&base);
+        if let Some(base) = redundant {
+            free_slab(base);
         }
-        Frame { bytes: frame_at(base, at), frames: self.clone() }
+        raw
+    }
+
+    /// Allocates `count` uninitialized frame slots under a single slab lock, performing any OS
+    /// slab allocation outside the lock (board 15436).
+    fn take_many_raw(&self, count: usize) -> Vec<NonNull<[u8; PAGE as usize]>> {
+        let mut out = Vec::with_capacity(count);
+        if count == 0 {
+            return out;
+        }
+        let mut redundant = Vec::new();
+        {
+            let mut slabs = self.lock();
+            while out.len() < count {
+                let base = match slabs.with_free.first() {
+                    Some(&base) => base,
+                    None => {
+                        drop(slabs);
+                        let fresh = allocate_slab();
+                        slabs = self.lock();
+                        if let Some(&existing) = slabs.with_free.first() {
+                            redundant.push(fresh);
+                            existing
+                        } else {
+                            slabs.slabs.insert(fresh, Slab::default());
+                            slabs.with_free.insert(fresh);
+                            fresh
+                        }
+                    }
+                };
+                slabs.idle.remove(&base);
+                let slab = slabs.slabs.get_mut(&base).expect("a slab with a free frame");
+                while out.len() < count {
+                    let at = match slab.free.pop() {
+                        Some(at) => at,
+                        None if slab.handed < PER_SLAB => {
+                            let at = slab.handed;
+                            slab.handed += 1;
+                            at
+                        }
+                        None => break,
+                    };
+                    out.push(frame_at(base, at));
+                }
+                if !slab.has_free() {
+                    slabs.with_free.remove(&base);
+                }
+            }
+        }
+        for base in redundant {
+            free_slab(base);
+        }
+        out
     }
 
     fn put(&self, bytes: NonNull<[u8; PAGE as usize]>) {
-        let mut slabs = self.lock();
-        let address = bytes.as_ptr() as usize;
-        let base = address & !(SLAB - 1);
-        let slab = slabs.slabs.get_mut(&base).expect("a frame's slab");
-        slab.free.push((address - base) / PAGE as usize);
-        let idle = slab.idle();
-        slabs.with_free.insert(base);
-        if idle {
-            slabs.idle.insert(base);
-            // Past the spares, those highest in memory go.
-            while slabs.idle.len() > SPARE_SLABS {
-                let highest = slabs.idle.pop_last().expect("an idle slab");
-                slabs.free(highest);
+        let to_free = {
+            let mut slabs = self.lock();
+            let address = bytes.as_ptr() as usize;
+            let base = address & !(SLAB - 1);
+            let slab = slabs.slabs.get_mut(&base).expect("a frame's slab");
+            slab.free.push((address - base) / PAGE as usize);
+            let idle = slab.idle();
+            slabs.with_free.insert(base);
+            if idle {
+                slabs.idle.insert(base);
+                slabs.take_excess_idle()
+            } else {
+                Vec::new()
             }
+        };
+        for base in to_free {
+            free_slab(base);
+        }
+    }
+
+    /// Returns all frames in `iter` belonging to `self` under a single slab lock, batching
+    /// consecutive frames from the same slab and freeing excess idle slabs outside the lock
+    /// (board 15436).
+    pub(crate) fn put_many(&self, iter: impl IntoIterator<Item = Frame>) {
+        let mut iter = iter.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
+        let to_free = {
+            let mut slabs = self.lock();
+            let mut touched_idle = false;
+            let mut cur_base: Option<usize> = None;
+            let mut batch = [0usize; 64];
+            let mut batch_len = 0usize;
+            let flush_batch =
+                |slabs: &mut Slabs, base: usize, offsets: &[usize], touched_idle: &mut bool| {
+                    let slab = slabs.slabs.get_mut(&base).expect("a frame's slab");
+                    slab.free.extend_from_slice(offsets);
+                    let idle = slab.idle();
+                    slabs.with_free.insert(base);
+                    if idle {
+                        slabs.idle.insert(base);
+                        *touched_idle = true;
+                    }
+                };
+            for mut frame in iter {
+                debug_assert!(frame.frames.as_ref().is_some_and(|f| std::ptr::eq(&**f, self)));
+                let _ = frame.frames.take();
+                let address = frame.bytes.as_ptr() as usize;
+                let base = address & !(SLAB - 1);
+                let offset = (address - base) / PAGE as usize;
+                if cur_base != Some(base) || batch_len == batch.len() {
+                    if let Some(prev) = cur_base
+                        && batch_len > 0
+                    {
+                        flush_batch(&mut slabs, prev, &batch[..batch_len], &mut touched_idle);
+                        batch_len = 0;
+                    }
+                    cur_base = Some(base);
+                }
+                batch[batch_len] = offset;
+                batch_len += 1;
+            }
+            if let Some(prev) = cur_base
+                && batch_len > 0
+            {
+                flush_batch(&mut slabs, prev, &batch[..batch_len], &mut touched_idle);
+            }
+            if touched_idle { slabs.take_excess_idle() } else { Vec::new() }
+        };
+        for base in to_free {
+            free_slab(base);
         }
     }
 
@@ -199,14 +389,25 @@ impl Frames {
 }
 
 impl Slabs {
-    fn free(&mut self, base: usize) {
-        let slab = self.slabs.remove(&base).expect("a slab to free");
-        debug_assert!(slab.idle());
-        self.with_free.remove(&base);
-        // SAFETY: a slab these frames allocated, whose every frame is free: no frame holds a
-        // pointer into it.
-        unsafe { std::alloc::dealloc(base as *mut u8, SLAB_LAYOUT) };
+    /// Detaches idle slabs past `spare_cap`, highest in memory first, returning their base
+    /// addresses so the caller can deallocate them after dropping the lock.
+    fn take_excess_idle(&mut self) -> Vec<usize> {
+        let mut out = Vec::new();
+        while self.idle.len() > self.spare_cap {
+            let highest = self.idle.pop_last().expect("an idle slab");
+            let slab = self.slabs.remove(&highest).expect("a slab to free");
+            debug_assert!(slab.idle());
+            self.with_free.remove(&highest);
+            out.push(highest);
+        }
+        out
     }
+}
+
+fn free_slab(base: usize) {
+    // SAFETY: a slab these frames allocated, whose every frame is free: no frame holds a
+    // pointer into it.
+    unsafe { std::alloc::dealloc(base as *mut u8, SLAB_LAYOUT) };
 }
 
 impl Drop for Frames {
@@ -302,5 +503,28 @@ mod tests {
         assert_eq!(frames.slabs(), SPARE_SLABS);
         let next = frames.zeroed();
         assert!((next.as_ptr() as usize) < lowest + SLAB, "the lowest slab kept, used first");
+    }
+
+    #[test]
+    fn copied_many_and_put_many_span_slabs_and_reclaim_spares() {
+        let frames = Frames::new();
+        let count = (SPARE_SLABS + 2) * PER_SLAB + 17;
+        let mut data = vec![0u8; count * PAGE as usize];
+        for i in 0..count {
+            data[i * PAGE as usize..(i + 1) * PAGE as usize].fill((i % 251) as u8);
+        }
+        let batch = frames.copied_many(&data);
+        assert_eq!(batch.len(), count);
+        for (i, frame) in batch.iter().enumerate() {
+            assert_eq!(&frame[..], &data[i * PAGE as usize..(i + 1) * PAGE as usize]);
+        }
+        assert_eq!(frames.slabs(), SPARE_SLABS + 3);
+        frames.put_many(batch);
+        assert_eq!(frames.slabs(), SPARE_SLABS);
+        // Subsequent allocation reuses the kept spare slabs.
+        let again = frames.copied_many(&data[..8 * PAGE as usize]);
+        assert_eq!(again.len(), 8);
+        assert_eq!(frames.slabs(), SPARE_SLABS);
+        frames.put_many(again);
     }
 }
