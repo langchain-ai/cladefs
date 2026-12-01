@@ -1633,7 +1633,8 @@ impl Cache {
     fn ranked_shards(&self, key: &str, online_only: bool) -> Vec<usize> {
         if self.shards.len() == 1 {
             let s = &self.shards[0];
-            let ok = if online_only { !s.health.is_offline() } else { true };
+            let ok = s.is_initialized()
+                && if online_only { s.health.is_online() } else { !s.health.is_offline() };
             return if ok { vec![0] } else { Vec::new() };
         }
         let mut scored: Vec<(usize, f64)> = self
@@ -1827,7 +1828,11 @@ impl Cache {
     /// that fails is dropped, its object with it.
     pub fn tail(&self, key: &str) -> io::Result<Option<object::Tail>> {
         if self.shards.len() == 1 {
-            return self.shards[0].tail(key);
+            let s = &self.shards[0];
+            if !s.is_initialized() || s.health.is_offline() {
+                return Ok(None);
+            }
+            return s.tail(key);
         }
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
@@ -1852,16 +1857,23 @@ impl Cache {
     /// index has it: reading nothing of its file, nor counting it read, as [`Cache::part`] does.
     pub fn holds(&self, key: &str, part: u64) -> bool {
         if self.shards.len() == 1 {
-            return self.shards[0].holds(key, part);
+            let s = &self.shards[0];
+            return s.is_initialized() && !s.health.is_offline() && s.holds(key, part);
         }
-        self.shards.iter().any(|s| !s.health.is_offline() && s.holds(key, part))
+        self.shards
+            .iter()
+            .any(|s| s.is_initialized() && !s.health.is_offline() && s.holds(key, part))
     }
 
     /// The stored bytes of part `part` of the object at `key`, if it is kept, and they pass the CRC
     /// its tail, kept with it, gives: one that fails is dropped.
     pub fn part(&self, key: &str, part: u64) -> io::Result<Option<Vec<u8>>> {
         if self.shards.len() == 1 {
-            return self.shards[0].part(key, part);
+            let s = &self.shards[0];
+            if !s.is_initialized() || s.health.is_offline() {
+                return Ok(None);
+            }
+            return s.part(key, part);
         }
         let ranked = self.ranked_shards(key, false);
         let mut last_err = None;
@@ -1945,7 +1957,11 @@ impl Cache {
     /// room. If another shard held an earlier copy of `key`, it is forgotten there.
     pub fn adopt(&self, key: &str, from: &Path) -> io::Result<bool> {
         if self.shards.len() == 1 {
-            return self.shards[0].adopt(key, from);
+            let s = &self.shards[0];
+            if !s.is_initialized() || s.health.is_offline() {
+                return Ok(false);
+            }
+            return s.adopt(key, from);
         }
         use host_fs::MetadataExt as _;
         let from_dev = host_fs::metadata(from)?.dev();
@@ -3795,7 +3811,6 @@ mod tests {
     /// disk and returning I/O errors, which `Fetcher` surfaces as `Error::Read` instead of falling
     /// back to the bucket.
     #[test]
-    #[ignore = "board 15093: single-shard Cache::tail/part/holds bypass is_offline() and break Fetcher reads"]
     fn single_shard_offline_cache_bypasses_health_and_breaks_reads() {
         use crate::fetch::{Budget, Fetcher, Limits, Memory, PartMemory, Priority};
         use crate::testing::{Direct, SimBucket};

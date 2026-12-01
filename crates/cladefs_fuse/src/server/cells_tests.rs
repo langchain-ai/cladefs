@@ -678,7 +678,6 @@ fn cells_attached_as_cells_are_forgotten_are_halted_if_forgotten_alone() {
 /// are forgotten, `Server::reserve` reuses the same slot for a different tenant while the old
 /// `OpenDir` handle still points at that slot.
 #[test]
-#[ignore = "board 15090: force-detaching a shredded cell un-halts open directory handles and leaks buffered entries"]
 fn force_detach_after_shred_does_not_leak_buffered_entries_or_reuse_slot() {
     let dir = tempfile::tempdir().unwrap();
     let storage = block_on(Storage::create(&dir.path().join("cell"), STORAGE_SIZE)).unwrap();

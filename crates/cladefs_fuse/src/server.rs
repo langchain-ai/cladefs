@@ -44,7 +44,7 @@ use event_listener::Event;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zerocopy::{FromBytes, IntoBytes};
@@ -83,7 +83,7 @@ pub struct Server {
     /// The nodes the kernel holds.
     nodes: Arc<Mutex<Nodes>>,
     /// The directories open, by handle.
-    dirs: Mutex<OpenDirs>,
+    dirs: Arc<Mutex<OpenDirs>>,
     /// Notified as the kernel forgets a node: for detaches waiting for it to forget a cell's.
     forgotten: Event,
     /// cladefs: what it did, for the extent daemon's metrics of its mount (board 8565).
@@ -99,6 +99,7 @@ struct ServerHandle {
     notify: Arc<Notifier>,
     cells: Arc<Mutex<Cells>>,
     nodes: Arc<Mutex<Nodes>>,
+    dirs: Arc<Mutex<OpenDirs>>,
 }
 
 /// cladefs: live FUSE servers in this process (outside the simulation: FUSE mounts do not run under
@@ -170,7 +171,7 @@ fn forget_in(scope: &dyn Fn(cladefs_core::CellId) -> bool, opening: &dyn Fn() ->
         live.iter().filter_map(Weak::upgrade).collect()
     };
     for server in servers {
-        let (inodes, names) = {
+        let (inodes, names, dropped_dirs) = {
             let mut cells = server.cells.lock().unwrap();
             // Those opening, their cells unknown yet, are asked as they attach (board 14794).
             for slot in cells.slots.values_mut() {
@@ -192,10 +193,18 @@ fn forget_in(scope: &dyn Fn(cladefs_core::CellId) -> bool, opening: &dyn Fn() ->
                 continue;
             }
             let mut nodes = server.nodes.lock().unwrap();
+            let mut dirs = server.dirs.lock().unwrap();
             let mut inodes = Vec::new();
             let mut names = Vec::new();
+            let mut dropped_dirs = Vec::new();
             for (slot, root_name) in matching {
                 nodes.halted.insert(slot);
+                // Invalidate and drop any live open directory handles for the halted slot so
+                // their buffered entries are discarded immediately and remain `EACCES` even after
+                // a subsequent force-detach (board 15090).
+                dropped_dirs.extend(invalidate_slot_dirs(&mut dirs, slot, DIR_HALTED, || {
+                    DirHandle::Halted
+                }));
                 if !server.many {
                     inodes.push(ROOT_ID);
                 }
@@ -210,8 +219,9 @@ fn forget_in(scope: &dyn Fn(cladefs_core::CellId) -> bool, opening: &dyn Fn() ->
                     }
                 }
             }
-            (inodes, names)
+            (inodes, names, dropped_dirs)
         };
+        drop(dropped_dirs);
         for ino in inodes {
             if let Err(err) = (server.notify)(&inval_inode_pages(ino))
                 && err.raw_os_error() != Some(libc::ENOENT)
@@ -518,11 +528,45 @@ enum Found {
     Cells(u64),
 }
 
+const DIR_LIVE: u8 = 0;
+const DIR_HALTED: u8 = 1;
+const DIR_DETACHED: u8 = 2;
+
+/// Entry in [`OpenDirs::open`]: either a live open directory or a tombstone left by shredding or
+/// force-detaching its cell so subsequent `READDIR`s fail with `EACCES`/`ENOTCONN` until the
+/// kernel calls `RELEASEDIR` (board 15090).
+enum DirHandle {
+    Live(Arc<OpenDir>),
+    Halted,
+    Detached,
+}
+
 #[derive(Default)]
 struct OpenDirs {
     /// The handle the next directory opened takes.
     next: u64,
-    open: HashMap<u64, Arc<OpenDir>>,
+    open: HashMap<u64, DirHandle>,
+}
+
+fn invalidate_slot_dirs(
+    dirs: &mut OpenDirs,
+    slot: u16,
+    state: u8,
+    tombstone: impl Fn() -> DirHandle,
+) -> Vec<Arc<OpenDir>> {
+    let mut dropped = Vec::new();
+    for handle in dirs.open.values_mut() {
+        if let DirHandle::Live(open) = handle
+            && open.slot() == Some(slot)
+        {
+            open.state.store(state, Ordering::Release);
+            let prev = std::mem::replace(handle, tombstone());
+            if let DirHandle::Live(open) = prev {
+                dropped.push(open);
+            }
+        }
+    }
+    dropped
 }
 
 /// Bounded read-ahead entries fetched beyond one FUSE `READDIR` reply's worst-case capacity
@@ -600,7 +644,27 @@ struct OpenDir {
     inode: u64,
     /// `..`'s inode.
     parent: u64,
+    /// Live / halted / detached state updated synchronously when its cell is shredded or detached
+    /// so in-flight `READDIR`s stop immediately without leaking buffered entries (board 15090).
+    state: AtomicU8,
     listing: DirListing,
+}
+
+impl OpenDir {
+    fn slot(&self) -> Option<u16> {
+        match self.dir {
+            Target::Node(slot, _) => Some(slot),
+            Target::Cells(_) => None,
+        }
+    }
+
+    fn check_live(&self) -> Result<()> {
+        match self.state.load(Ordering::Acquire) {
+            DIR_LIVE => Ok(()),
+            DIR_HALTED => Err(Errno::EACCES),
+            _ => Err(Errno::ENOTCONN),
+        }
+    }
 }
 
 impl Server {
@@ -630,11 +694,13 @@ impl Server {
         let notify = Arc::new(notify);
         let cells = Arc::new(Mutex::new(cells));
         let nodes = Arc::new(Mutex::default());
+        let dirs = Arc::new(Mutex::default());
         let registered = Arc::new(ServerHandle {
             many,
             notify: Arc::clone(&notify),
             cells: Arc::clone(&cells),
             nodes: Arc::clone(&nodes),
+            dirs: Arc::clone(&dirs),
         });
         {
             static REGISTER_FORGET: std::sync::Once = std::sync::Once::new();
@@ -650,7 +716,7 @@ impl Server {
             notify,
             cells,
             nodes,
-            dirs: Mutex::default(),
+            dirs,
             forgotten: Event::new(),
             counters: Counters::default(),
             _registered: registered,
@@ -693,6 +759,9 @@ impl Server {
     pub fn into_filesystem(self) -> Filesystem {
         assert!(matches!(self.shape, Shape::One { .. }), "a server of many cells");
         let slots = std::mem::take(&mut self.cells.lock().unwrap().slots);
+        self.nodes.lock().unwrap().looked.clear();
+        self.dirs.lock().unwrap().open.clear();
+        drop(self._registered);
         drop(self.nodes);
         drop(self.dirs);
         match slots.into_values().next().map(|slot| slot.state) {
@@ -751,7 +820,17 @@ impl Server {
             });
         }
         let nodes = self.nodes.lock().unwrap();
-        let held: HashSet<u16> = nodes.looked.keys().map(|&nodeid| self.slot_of(nodeid)).collect();
+        let dirs = self.dirs.lock().unwrap();
+        let mut held: HashSet<u16> =
+            nodes.looked.keys().map(|&nodeid| self.slot_of(nodeid)).collect();
+        for handle in dirs.open.values() {
+            if let DirHandle::Live(open) = handle
+                && let Some(slot) = open.slot()
+            {
+                held.insert(slot);
+            }
+        }
+        drop(dirs);
         drop(nodes);
         let slot = (1..=u16::MAX)
             .find(|slot| !cells.slots.contains_key(slot) && !held.contains(slot))
@@ -822,11 +901,18 @@ impl Server {
         }
         let unmounted = fs.unmount().await;
         drop(fs);
-        self.cells.lock().unwrap().remove(slot);
-        let mut nodes = self.nodes.lock().unwrap();
-        nodes.detaching.remove(&slot);
-        nodes.halted.remove(&slot);
-        drop(nodes);
+        let dropped_dirs = {
+            let mut cells = self.cells.lock().unwrap();
+            let mut nodes = self.nodes.lock().unwrap();
+            let mut dirs = self.dirs.lock().unwrap();
+            cells.remove(slot);
+            nodes.detaching.remove(&slot);
+            nodes.halted.remove(&slot);
+            // Invalidate any live directory handles for `slot` (leaving already-halted handles
+            // as `Halted` so shredded cells stay `EACCES` after force-detach, board 15090).
+            invalidate_slot_dirs(&mut dirs, slot, DIR_DETACHED, || DirHandle::Detached)
+        };
+        drop(dropped_dirs);
         self.counters.detaches.fetch_add(1, Ordering::Relaxed);
         unmounted
     }
@@ -1719,10 +1805,29 @@ impl Server {
                 (open, FOPEN_KEEP_CACHE | FOPEN_CACHE_DIR)
             }
         };
-        let mut dirs = self.dirs.lock().unwrap();
-        let fh = dirs.next;
-        dirs.next += 1;
-        dirs.open.insert(fh, Arc::new(open));
+        let fh = if let Some(slot) = open.slot() {
+            // Take locks in `cells -> nodes -> dirs` order so `opendir` cannot register a `Live`
+            // handle after a concurrent `forget_in` or `detach` already swept `dirs` (board 15090).
+            let cells = self.cells.lock().unwrap();
+            let nodes = self.nodes.lock().unwrap();
+            if nodes.halted.contains(&slot) {
+                return Err(Errno::EACCES);
+            }
+            if !cells.slots.contains_key(&slot) {
+                return Err(Errno::ENOTCONN);
+            }
+            let mut dirs = self.dirs.lock().unwrap();
+            let fh = dirs.next;
+            dirs.next += 1;
+            dirs.open.insert(fh, DirHandle::Live(Arc::new(open)));
+            fh
+        } else {
+            let mut dirs = self.dirs.lock().unwrap();
+            let fh = dirs.next;
+            dirs.next += 1;
+            dirs.open.insert(fh, DirHandle::Live(Arc::new(open)));
+            fh
+        };
         Ok(OpenOut { fh, open_flags, padding: 0 }.as_bytes().to_vec())
     }
 
@@ -1752,6 +1857,7 @@ impl Server {
             nodeid: dir,
             inode: dir,
             parent: of.parent,
+            state: AtomicU8::new(DIR_LIVE),
             listing: DirListing::Cells(entries),
         })
     }
@@ -1773,6 +1879,7 @@ impl Server {
             nodeid,
             inode,
             parent,
+            state: AtomicU8::new(DIR_LIVE),
             listing: DirListing::Node(futures::lock::Mutex::new(DirCursor::new())),
         })
     }
@@ -1800,17 +1907,17 @@ impl Server {
         }
     }
 
-    /// The directory open at the handle `fh`: `EBADF` for none, and `EACCES` for one of a cell
-    /// forgotten since it was opened ([`forget_cells`]), as every request naming the cell's nodes
-    /// is: a handle names its node too, and serving it would list the shredded cell's names and
-    /// give lookups of its children back to the kernel (board 14734).
+    /// The directory open at the handle `fh`: `EBADF` for none, `EACCES` for one of a cell
+    /// forgotten since it was opened ([`forget_cells`]), and `ENOTCONN` for one whose cell was
+    /// force-detached (board 14734, board 15090).
     fn open_dir_handle(&self, fh: u64) -> Result<Arc<OpenDir>> {
-        let open = self.dirs.lock().unwrap().open.get(&fh).cloned().ok_or(Errno::EBADF)?;
-        if let Target::Node(slot, _) = &open.dir
-            && self.nodes.lock().unwrap().halted.contains(slot)
-        {
-            return Err(Errno::EACCES);
-        }
+        let open = match self.dirs.lock().unwrap().open.get(&fh) {
+            Some(DirHandle::Live(open)) => Arc::clone(open),
+            Some(DirHandle::Halted) => return Err(Errno::EACCES),
+            Some(DirHandle::Detached) => return Err(Errno::ENOTCONN),
+            None => return Err(Errno::EBADF),
+        };
+        open.check_live()?;
         Ok(open)
     }
 
@@ -1826,8 +1933,8 @@ impl Server {
             let Target::Cells(dir) = open.dir else { unreachable!() };
             let fresh = Arc::new(self.open_cells(dir)?);
             let mut dirs = self.dirs.lock().unwrap();
-            if let Some(slot) = dirs.open.get_mut(&fh) {
-                *slot = Arc::clone(&fresh);
+            if let Some(slot @ DirHandle::Live(_)) = dirs.open.get_mut(&fh) {
+                *slot = DirHandle::Live(Arc::clone(&fresh));
             }
             fresh
         } else {
@@ -1893,6 +2000,10 @@ impl Server {
         plus: bool,
     ) -> Result<Vec<u8>> {
         let mut cursor = cursor.lock().await;
+        if let Err(errno) = open.check_live() {
+            cursor.buffered.clear();
+            return Err(errno);
+        }
         if offset == 0 {
             *cursor = DirCursor::new();
         }
@@ -1955,6 +2066,13 @@ impl Server {
 
         let min_entry_len = MIN_DIRENT_LEN + extra;
         while reply.len() + min_entry_len <= size as usize {
+            if let Err(errno) = open.check_live() {
+                cursor.buffered.clear();
+                if plus && !reply.is_empty() {
+                    break;
+                }
+                return Err(errno);
+            }
             if cursor.buffered.is_empty() {
                 if cursor.eof {
                     break;

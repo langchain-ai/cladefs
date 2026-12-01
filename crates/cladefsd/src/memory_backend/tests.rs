@@ -2528,7 +2528,6 @@ fn restore_window_with_multipart_extents_must_not_exceed_to_vmm_max() {
 }
 
 #[test]
-#[ignore = "board 15132: Window::prefault unbounded channel starves Persist in Vm::run()"]
 fn window_prefault_flood_must_not_starve_persist() {
     use std::os::fd::AsFd;
     use std::sync::Arc;

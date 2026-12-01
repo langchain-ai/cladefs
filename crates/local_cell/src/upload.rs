@@ -1182,8 +1182,10 @@ enum Waiting {
 
 #[derive(Default)]
 struct Progress {
-    /// The last epoch uploaded.
+    /// The last epoch uploaded and acknowledged locally.
     uploaded: u64,
+    /// The last epoch durably acknowledged in the cold bucket head (`>= uploaded`, board 15110).
+    head_acknowledged: u64,
     /// Why uploading stopped, if it did.
     failed: Option<Failure>,
     /// Whether a commit waits to be uploaded: the next batch goes now.
@@ -1247,8 +1249,14 @@ pub struct UploadStatus {
 }
 
 impl Progress {
+    /// Notes the cell's commits through `epoch` acknowledged in the bucket head.
+    fn head_acknowledged_through(&mut self, epoch: u64) {
+        self.head_acknowledged = self.head_acknowledged.max(epoch);
+    }
+
     /// Notes the cell's commits through `epoch` uploaded.
     fn uploaded_through(&mut self, epoch: u64) {
+        self.head_acknowledged_through(epoch);
         self.uploaded = self.uploaded.max(epoch);
         while self.seen.front().is_some_and(|(seen, _)| *seen <= self.uploaded) {
             self.seen.pop_front();
@@ -1584,7 +1592,7 @@ impl<D: Dir> Uploader<D> {
 
     /// The versions the head names, `uploaded`, with those its commits cut that it names not yet.
     fn with_local(&self, uploaded: Vec<bucket_cell::layout::Version>) -> Versions {
-        let local = self.cell().local_versions(self.last_uploaded());
+        let local = self.cell().local_versions(self.shared.head_acknowledged());
         let local = (local.into_iter())
             .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
             .collect();
@@ -1610,7 +1618,7 @@ impl<D: Dir> Uploader<D> {
         let writer = self.shared.writer().ok_or_else(|| Failure::msg("no writer: no versions"))?;
         let named: BTreeSet<u64> =
             writer.versions().await.iter().map(|version| version.id).collect();
-        let local = (self.cell().local_versions(self.last_uploaded()).into_iter())
+        let local = (self.cell().local_versions(self.shared.head_acknowledged()).into_iter())
             .filter(|(_, cut)| ids.contains(&cut.id))
             .map(|(commit, _)| commit)
             .max();
@@ -1622,12 +1630,15 @@ impl<D: Dir> Uploader<D> {
             None if unknown => Some(self.cell().last_commit()?),
             None => None,
         };
-        self.cell().forget_versions(ids);
+        // Record the drop on the bucket writer and wait for any local version's segment to be
+        // uploaded and acknowledged before forgetting it from local memory so a failed drop never
+        // diverges from what a reopened daemon computes from disk (board 15110).
         writer.drop_versions(ids).await?;
-        match through {
-            Some(commit) => self.uploaded(commit).await,
-            None => Ok(()),
+        if let Some(commit) = through {
+            self.uploaded(commit).await?;
         }
+        self.cell().forget_versions(ids);
+        Ok(())
     }
 
     /// cladefs: shares the uploaded version `id`, if `shared`, or no longer: other tenants' cells
@@ -1829,6 +1840,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// The epoch of the cell's latest commit uploaded and acknowledged.
     pub(crate) fn last_uploaded(&self) -> u64 {
         self.progress().uploaded
+    }
+
+    /// The epoch of the cell's latest commit acknowledged in the bucket head.
+    pub(crate) fn head_acknowledged(&self) -> u64 {
+        self.progress().head_acknowledged
     }
 
     /// The lowest sequence number the cell's guest may mint extents' IDs from.
@@ -3117,12 +3133,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     ) -> Result<AckOutcome, Failure> {
         failing!("upload::acknowledged");
         let acked = in_flight.acknowledged(through);
-        // Notify Fast WAL immediately once the cold head CAS succeeds, without blocking degraded
-        // fallback or oversized-batch spill waiters on local WAL start-file sync.
-        if let Some(last_epoch) = acked.last().map(|segment| segment.epoch())
-            && let Some(sink) = self.fast_wal_sink.get()
-        {
-            sink.head_acknowledged(last_epoch);
+        // Record cold-head acknowledgement immediately once the cold head CAS succeeds so local
+        // version reporting matches the bucket head even if local WAL acknowledgement later fails
+        // (board 15110), and notify Fast WAL without blocking on local WAL start-file sync.
+        if let Some(last_epoch) = acked.last().map(|segment| segment.epoch()) {
+            self.progress().head_acknowledged_through(last_epoch);
+            if let Some(sink) = self.fast_wal_sink.get() {
+                sink.head_acknowledged(last_epoch);
+            }
         }
         in_flight.acknowledging.extend(acked);
         if retry_waiting {

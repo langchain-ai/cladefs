@@ -1041,6 +1041,10 @@ struct Vm {
     events: Receiver<Event>,
     /// Changes to its windows, from its extent devices' streams ([`window::Window::map`]).
     windows: Receiver<window::Request>,
+    /// Window requests already pulled ahead of a coalesced `Commit` batch, served in FIFO order.
+    pending_windows: std::collections::VecDeque<window::Request>,
+    /// Bounded low-priority queue of fire-and-forget `Window::prefault` hints (board 15132).
+    prefaults: window::PrefaultQueue,
     /// Its windows, registered for its streams to find, while it serves them.
     registered: Option<window::Registered>,
     /// What the reader rings as it passes one on.
@@ -1219,6 +1223,8 @@ impl Vm {
                 .collect(),
             events: mpsc::sync_channel(0).1,
             windows,
+            pending_windows: std::collections::VecDeque::new(),
+            prefaults: Arc::default(),
             registered: None,
             bell,
             persist_due: None,
@@ -1288,7 +1294,7 @@ impl Vm {
         if !lens.is_empty() {
             let identity = (vm.peer.identity())
                 .map_err(|err| format!("the VM process of its windows: {err}"))?;
-            let window = window::Window::new(lens, requests, vm.bell.clone());
+            let window = window::Window::new(lens, requests, vm.prefaults.clone(), vm.bell.clone());
             let registered = vm
                 .tenant
                 .memory_windows()
@@ -2539,64 +2545,104 @@ impl Vm {
                 self.persist(asked)?;
                 continue;
             }
-            // Always check events and window requests even after serving a fault so heavy
-            // vCPU faulting never starves pending `COMMIT` / `Persist` requests.
-            let _ = self.wait()?;
-            if let Ok(req) = self.swaps.try_recv() {
-                self.handle_swap(req)?;
-                continue;
-            }
             match self.events.try_recv() {
-                Ok(Event::Persist(asked)) => self.persist(asked)?,
+                Ok(Event::Persist(asked)) => {
+                    self.persist(asked)?;
+                    continue;
+                }
                 // Between maps, no answer is due.
                 Ok(Event::Answer(id, _)) => {
                     return Err(format!("an answer to map {id}, which none waited for"));
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
             }
-            // Every change waiting: one ring may be of several. Coalesce consecutive `Commit`
-            // requests for the same `(device, cell)` into one `commit_disk` barrier, merging any
-            // guest-reported dirty runs so none are dropped.
-            let mut deferred = std::collections::VecDeque::new();
-            while let Some(mut request) =
-                deferred.pop_front().or_else(|| self.windows.try_recv().ok())
+            // Serve one synchronous window request (coalescing consecutive `Commit`s for the same
+            // `(device, cell)` into one barrier), then loop back so swaps, faults, and `Persist`
+            // events are never starved by bursts of window requests (board 15132).
+            if let Some(request) =
+                self.pending_windows.pop_front().or_else(|| self.windows.try_recv().ok())
             {
-                if matches!(request.change, window::Change::Commit { .. })
-                    && deferred.iter().all(|r| r.device != request.device)
-                {
-                    let mut extra_answers = Vec::new();
-                    while let Ok(next) = self.windows.try_recv() {
-                        if matches!(next.change, window::Change::Commit { .. })
-                            && next.device == request.device
-                            && Arc::ptr_eq(&next.cell, &request.cell)
-                        {
-                            if let (
-                                window::Change::Commit { runs: base_runs },
-                                window::Change::Commit { runs: next_runs },
-                            ) = (&mut request.change, next.change)
-                            {
-                                match (base_runs.as_mut(), next_runs) {
-                                    (Some(a), Some(b)) => a.extend(b),
-                                    // Either request asks for a full snapshot/quiesce commit.
-                                    _ => *base_runs = None,
-                                }
-                            }
-                            extra_answers.push(next.answer);
-                        } else {
-                            let same_device = next.device == request.device;
-                            deferred.push_back(next);
-                            if same_device {
-                                break;
-                            }
-                        }
-                    }
-                    self.window_with_extra(request, extra_answers)?;
-                } else {
-                    self.window(request)?;
+                self.serve_window(request)?;
+                continue;
+            }
+            // Poll `uffd` non-blockingly when low-priority prefault hints are queued so a prefault
+            // flood never starves vCPU faults; otherwise block until a fault or bell arrives.
+            let has_prefault = !self.prefaults.lock().unwrap().is_empty();
+            let timeout_ms = if has_prefault { 0 } else { 100 };
+            if self.wait_timeout(timeout_ms)? || !has_prefault {
+                continue;
+            }
+            // Re-check higher-priority work before spending a turn on a prefault hint.
+            if self.gone.load(Ordering::Acquire)
+                || crate::drain::draining(self.tenant.daemon())
+                || self.persist_due.is_some()
+            {
+                continue;
+            }
+            if let Ok(req) = self.swaps.try_recv() {
+                self.handle_swap(req)?;
+                continue;
+            }
+            match self.events.try_recv() {
+                Ok(Event::Persist(asked)) => {
+                    self.persist(asked)?;
+                    continue;
                 }
+                Ok(Event::Answer(id, _)) => {
+                    return Err(format!("an answer to map {id}, which none waited for"));
+                }
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+            }
+            if let Some(request) =
+                self.pending_windows.pop_front().or_else(|| self.windows.try_recv().ok())
+            {
+                self.serve_window(request)?;
+                continue;
+            }
+            let hint = self.prefaults.lock().unwrap().pop_front();
+            if let Some(hint) = hint {
+                let _ = self.prefault(&hint.device, hint.at, hint.len);
             }
         }
         Ok(())
+    }
+
+    /// Serves one synchronous window request, coalescing consecutive `Commit` requests for the
+    /// same `(device, cell)` into one `commit_disk` barrier while preserving per-device ordering.
+    fn serve_window(&mut self, mut request: window::Request) -> Result<(), String> {
+        if matches!(request.change, window::Change::Commit { .. })
+            && self.pending_windows.iter().all(|r| r.device != request.device)
+        {
+            let mut extra_answers = Vec::new();
+            while let Ok(next) = self.windows.try_recv() {
+                if matches!(next.change, window::Change::Commit { .. })
+                    && next.device == request.device
+                    && Arc::ptr_eq(&next.cell, &request.cell)
+                {
+                    if let (
+                        window::Change::Commit { runs: base_runs },
+                        window::Change::Commit { runs: next_runs },
+                    ) = (&mut request.change, next.change)
+                    {
+                        match (base_runs.as_mut(), next_runs) {
+                            (Some(a), Some(b)) => a.extend(b),
+                            // Either request asks for a full snapshot/quiesce commit.
+                            _ => *base_runs = None,
+                        }
+                    }
+                    extra_answers.push(next.answer);
+                } else {
+                    let same_device = next.device == request.device;
+                    self.pending_windows.push_back(next);
+                    if same_device {
+                        break;
+                    }
+                }
+            }
+            self.window_with_extra(request, extra_answers)
+        } else {
+            self.window(request)
+        }
     }
 
     /// Temporarily releases this handler's memory cell handles so `PromoteEphemeralCell` can cut
@@ -2705,12 +2751,12 @@ impl Vm {
 
     /// Waits a while for a fault, which it serves, or the reader's bell, which it silences: whether
     /// it served a fault.
-    fn wait(&mut self) -> Result<bool, String> {
+    fn wait_timeout(&mut self, timeout_ms: i32) -> Result<bool, String> {
         match &self.filling {
             #[cfg(target_os = "linux")]
             Filling::Faults(uffd) => {
                 match uffd
-                    .next(100, Some(self.bell.fd()))
+                    .next(timeout_ms, Some(self.bell.fd()))
                     .map_err(|e| format!("its faults: {e}"))?
                 {
                     Next::Fault(fault) => {
@@ -2723,7 +2769,9 @@ impl Vm {
                 }
             }
             // Nothing faults: what it waits for is the reader's.
-            Filling::Eager => self.bell.wait(100).map_err(|err| format!("its bell: {err}"))?,
+            Filling::Eager => {
+                self.bell.wait(timeout_ms).map_err(|err| format!("its bell: {err}"))?;
+            }
         }
         Ok(false)
     }
@@ -3199,7 +3247,6 @@ impl Vm {
                 })
             }
             window::Change::Reset => unit(self.reset_window(&device)),
-            window::Change::Prefault { at, len } => unit(Ok(self.prefault(&device, at, len))),
             window::Change::Disk => self.attach_disk(&device, &cell),
             window::Change::ResizeDisk { new_size } => {
                 unit(self.resize_disk(&device, &cell, new_size))

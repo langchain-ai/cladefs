@@ -278,9 +278,20 @@ type Of = (CellId, u64);
 /// of one version made one after another, so that one asked for later finds the version marked
 /// rather than another mirror under way. Shared by its clones; a process's own, which its death
 /// takes with it.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct Mirrors {
     known: std::sync::Arc<std::sync::Mutex<Known>>,
+    /// Host-wide cap on concurrent full-object copies across all versions (board 15097).
+    copies: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for Mirrors {
+    fn default() -> Self {
+        Self {
+            known: std::sync::Arc::default(),
+            copies: std::sync::Arc::new(tokio::sync::Semaphore::new(COPIES_AT_ONCE)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -342,7 +353,8 @@ impl Turn {
         {
             self.held = Some(one.clone().lock_owned().await);
         }
-        let mirrored = wanted(bucket, own, number, child, origin).await?;
+        let mirrored =
+            wanted_with(bucket, own, number, child, origin, Some(&self.mirrors.copies)).await?;
         if mirrored == Some(Mirrored::Unnamed) {
             self.mirrors.known.lock().unwrap().unnamed.insert(self.version);
         }
@@ -375,6 +387,17 @@ pub async fn wanted(
     child: CellId,
     origin: layout::Origin,
 ) -> Result<Option<Mirrored>, Error> {
+    wanted_with(bucket, own, number, child, origin, None).await
+}
+
+async fn wanted_with(
+    bucket: &impl Bucket,
+    own: &impl Bucket,
+    number: u16,
+    child: CellId,
+    origin: layout::Origin,
+    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+) -> Result<Option<Mirrored>, Error> {
     let layout::Origin { parent, at, .. } = origin;
     let ours = layout::routed_to(&child.prefix()) == Some(number);
     let theirs = layout::routed_to(&parent.prefix()).is_some_and(|of| of != number);
@@ -382,7 +405,7 @@ pub async fn wanted(
     if here.marked(parent, at).await? {
         return Ok(None);
     }
-    mirror(bucket, own, number, parent, at).await.map(Some)
+    mirror_with(bucket, own, number, parent, at, copies).await.map(Some)
 }
 
 /// Mirrors `parent`'s version at `at` into this bucket, whose own bucket is `own` and number
@@ -394,6 +417,17 @@ pub async fn mirror(
     number: u16,
     parent: CellId,
     at: u64,
+) -> Result<Mirrored, Error> {
+    mirror_with(bucket, own, number, parent, at, None).await
+}
+
+async fn mirror_with(
+    bucket: &impl Bucket,
+    own: &impl Bucket,
+    number: u16,
+    parent: CellId,
+    at: u64,
+    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<Mirrored, Error> {
     let Some(mut pin) = Pin::take(own, parent, at).await? else {
         return Ok(Mirrored::UnderWay);
@@ -415,7 +449,7 @@ pub async fn mirror(
         Ok(Claimed::Marked) => 0,
         // Its hold in the parent's bucket, before it reads the head there (`mirrorHolds`).
         Ok(Claimed::Copying(marker_version)) => {
-            match hold_then_copy(bucket, own, &mut pin, (parent, at), &hold).await {
+            match hold_then_copy(bucket, own, &mut pin, (parent, at), &hold, copies).await {
                 Ok(Copied::Whole { count }) => {
                     if !pin.refresh(own, true).await? {
                         let_go(bucket, own, pin, &hold).await?;
@@ -482,10 +516,11 @@ async fn hold_then_copy(
     pin: &mut Pin,
     (parent, at): (CellId, u64),
     hold: &str,
+    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<Copied, Error> {
     write_hold(bucket, hold, pin).await?;
     failpoint!("mirror::held");
-    copy(bucket, own, pin, parent, at).await
+    copy(bucket, own, pin, parent, at, copies).await
 }
 
 /// Creates this run's write-once `hold` (`PutMode::Create`, board 11699): disjoint per run, never
@@ -540,6 +575,7 @@ async fn copy(
     pin: &mut Pin,
     parent: CellId,
     at: u64,
+    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<Copied, Error> {
     let head = head::get(bucket, parent).await?;
     let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| {
@@ -560,17 +596,19 @@ async fn copy(
     needed.insert(layout::checkpoint(parent, at, epoch));
     needed.extend(state.extents.values().map(|location| location.key.clone()).filter(ours));
     let keys: Vec<String> = needed.into_iter().collect();
-    copy_objects(bucket, own, pin, &keys).await
+    copy_objects(bucket, own, pin, &keys, copies).await
 }
 
-/// Copies the objects at `keys` into `own`, [`COPIES_AT_ONCE`] at once, refreshing `pin` as each
-/// copy ends. Short of the first found gone, as each copy says so of its own key (board 8439): what
-/// it comes to never depends on the order the copies end in.
+/// Copies the objects at `keys` into `own`, [`COPIES_AT_ONCE`] at once (bounded globally by
+/// `copies` when running under [`Mirrors`]), refreshing `pin` as each copy ends. Short of the
+/// first found gone, as each copy says so of its own key (board 8439): what it comes to never
+/// depends on the order the copies end in.
 async fn copy_objects(
     bucket: &impl Bucket,
     own: &impl Bucket,
     pin: &mut Pin,
     keys: &[String],
+    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<Copied, Error> {
     use futures::StreamExt as _;
     if !pin.refresh(own, false).await? {
@@ -578,7 +616,7 @@ async fn copy_objects(
     }
     // The copies' futures made first: a stream mapping them in holds the closure in its type,
     // which a future awaiting this one is then not seen to be `Send` with.
-    let copies: Vec<_> = keys.iter().map(|key| copy_one(bucket, own, key)).collect();
+    let copies: Vec<_> = keys.iter().map(|key| copy_one(bucket, own, key, copies)).collect();
     let mut copies = futures::stream::iter(copies).buffer_unordered(COPIES_AT_ONCE);
     let mut count = 0;
     while let Some(copied) = copies.next().await {
@@ -611,14 +649,20 @@ async fn copy_one<'a>(
     bucket: &impl Bucket,
     own: &impl Bucket,
     key: &'a str,
+    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
 ) -> Result<One<'a>, Refused> {
     if bucket::head(own, key).await?.is_some() {
         return Ok(One::Copied);
     }
+    let _permit = match copies {
+        Some(sem) => Some(sem.acquire().await.expect("mirror copy semaphore never closes")),
+        None => None,
+    };
     let Some(object) = bucket::get(bucket, key).await? else {
         return Ok(One::Gone(key));
     };
     bucket::create(own, key, object.bytes).await?;
+    drop(_permit);
     // A crash with some objects copied, others not (a test's).
     fail::fail_point!("mirror::copying");
     Ok(One::Copied)
@@ -746,7 +790,7 @@ mod tests {
                 let Some(gone) = &gone else { return 0 };
                 (waiting.iter().position(|asked| asked.contains(gone) == first)).unwrap_or(0)
             };
-            let copying = copy_objects(&*bucket, &*own, &mut pin, &keys);
+            let copying = copy_objects(&*bucket, &*own, &mut pin, &keys, None);
             let (copied, _) = driven(&sim, copying, order);
             if let Some(gone) = &gone {
                 let case =
@@ -760,7 +804,7 @@ mod tests {
             let stored = sim.stored();
             assert!(copies.iter().all(|copy| stored.contains(copy)), "{stored:?}");
 
-            let again = copy_objects(&*bucket, &*own, &mut pin, &keys);
+            let again = copy_objects(&*bucket, &*own, &mut pin, &keys, None);
             let (copied, mut asked) = driven(&sim, again, |_| 0);
             assert_eq!(copied.unwrap(), Copied::Whole { count: 3 }, "again");
             asked.sort();
@@ -804,7 +848,8 @@ mod tests {
             }
             0
         };
-        let (copied, asked) = driven(&sim, copy_objects(&*bucket, &*own, &mut pin, &keys), order);
+        let (copied, asked) =
+            driven(&sim, copy_objects(&*bucket, &*own, &mut pin, &keys, None), order);
         assert_eq!(copied.unwrap(), Copied::Whole { count: 3 });
         let refreshed = asked.iter().filter(|asked| **asked == written).count();
         assert_eq!(refreshed, 1, "{asked:?}");
@@ -1142,7 +1187,6 @@ mod tests {
     /// budget, allowing `K` distinct versions to hold `K * COPIES_AT_ONCE` full objects in heap
     /// simultaneously.
     #[test]
-    #[ignore = "board 15097: concurrent mirrors of distinct versions have no global concurrency or memory cap"]
     fn concurrent_mirrors_of_distinct_versions_bound_inflight_object_gets() {
         let runtime = paused();
         let _entered = runtime.enter();

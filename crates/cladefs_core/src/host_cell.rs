@@ -1439,7 +1439,28 @@ pub async fn open_ephemeral_on(
 > {
     closed_on(host, path).await?;
     let recovering = upload::blocking(|| -> Result<_, Failure> {
-        Ok(LocalCell::recover(host_dir_on(host, path)?)?)
+        let dir = host_dir_on(host, path)?;
+        // cladefs (board 15089): refuse opening an ephemeral cell whose host journal entry is
+        // still migrating (`Receiving` before `host.accept` + `noted_taken`, or `HandedOver`)
+        // before claiming or settling the directory. Fail closed on journal or description I/O
+        // errors (board 14722).
+        if let Ok(eph) = crate::ephemeral_host::host_on(host) {
+            match LocalCell::peek_bucket(&dir) {
+                Ok((cell, _)) => {
+                    if eph.entry(cell)?.is_some_and(|entry| entry.migrating.is_some()) {
+                        return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                    }
+                }
+                Err(err)
+                    if err.chain().any(|cause| {
+                        cause
+                            .downcast_ref::<std::io::Error>()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                    }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(LocalCell::recover(dir)?)
     })?;
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, recovering.cell());
     let url = recovering.bucket().map(str::to_owned);

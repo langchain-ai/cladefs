@@ -11,4 +11,3 @@
 # BOARD TEST                                            PANIC
 14556 ephemeral_cells_survive_disk_faults                  the faults healed, the cell's migration from host \d+ failed: Errno\(EEXIST\)
 14617 regions::versions_forked_across_regions_are_mirrored_and_read_there non-determinism detected
-15110 reopen::reopened_daemons_compute_what_live_ones_hold check \d+, after [^:]+: cell \S+'s versions: \{[^}]*\} here, \{[^}]*\} on a fresh daemon

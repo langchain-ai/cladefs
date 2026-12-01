@@ -178,7 +178,6 @@ fn part_cache_empty_directories_do_not_leak_until_restart() {
 /// recording WAL ack), the live daemon forgets the local version in memory while its cut remains
 /// in the unacknowledged local segment footer on disk, so a fresh daemon resurrects it.
 #[test]
-#[ignore = "board 15110: Uploader::drop_versions forgets local versions in memory before upload succeeds"]
 fn failed_local_version_drops_do_not_forget_versions_in_memory() {
     replays(139, "'s versions: ");
 }

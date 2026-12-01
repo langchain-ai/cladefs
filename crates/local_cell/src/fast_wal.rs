@@ -844,20 +844,31 @@ impl FastWalSink {
         if commits.is_empty() {
             return;
         }
+        let mut pushed = false;
+        let mut skipped = Vec::new();
         {
             let mut state = self.state.lock().unwrap();
+            let acked = self.head_acked.load(Ordering::Acquire);
             for commit in commits {
+                if commit.epoch <= acked {
+                    skipped.push(commit);
+                    continue;
+                }
                 let mut holding = Holding::on(self.hot_budget.clone());
                 holding.hold(commit.staged_heap_bytes());
                 state.queued_bytes =
                     state.queued_bytes.saturating_add(commit.estimated_wal_bytes());
                 state.queue.push_back((commit, holding));
+                pushed = true;
             }
         }
-        if self.degraded.load(Ordering::Acquire) {
-            (self.urge_cold)();
+        drop(skipped);
+        if pushed {
+            if self.degraded.load(Ordering::Acquire) {
+                (self.urge_cold)();
+            }
+            self.wake_writer.notify_one();
         }
-        self.wake_writer.notify_one();
     }
 
     /// Last commit epoch acknowledged as durable in the fast WAL (or head-acknowledged in cold).
@@ -896,10 +907,28 @@ impl FastWalSink {
     }
 
     /// Notified by the cold uploader whenever the cold bucket head advances to `epoch`.
-    /// Lets the fast WAL writer reclaim rolled WAL segments (`rolledTombstoneOnDelete`) and drop
-    /// queued commits already covered by the cold head during fast-bucket outages.
+    /// Lets the fast WAL writer reclaim rolled WAL segments (`rolledTombstoneOnDelete`) and drops
+    /// queued commits already covered by the cold head immediately (even while the writer task is
+    /// blocked retrying a degraded fast bucket, board 15094).
     pub fn head_acknowledged(&self, epoch: u64) {
         let prev = self.head_acked.fetch_max(epoch, Ordering::AcqRel);
+        let mut dropped = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap();
+            let acked = self.head_acked.load(Ordering::Acquire);
+            while let Some((front, _)) = state.queue.front() {
+                if front.epoch <= acked {
+                    if let Some((commit, holding)) = state.queue.pop_front() {
+                        state.queued_bytes =
+                            state.queued_bytes.saturating_sub(commit.estimated_wal_bytes());
+                        dropped.push((commit, holding));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        drop(dropped);
         if epoch > prev {
             self.durable.fetch_max(epoch, Ordering::AcqRel);
             self.wake_writer.notify_one();
@@ -1228,8 +1257,10 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                 && open.offset.saturating_add(approx_record_len).saturating_add(64)
                     > self.max_segment_bytes;
             if hit_parts || hit_bytes {
-                self.roll_current_segment().await?;
-                if self.halted {
+                if !self.roll_current_segment(last_epoch).await? || self.halted {
+                    // Cold head already acknowledged `last_epoch` (or writer halted) before the
+                    // roll landed: drop this covered batch and its `Holding`s without opening the
+                    // next segment (`rollBeforeNext`, board 15094).
                     return Ok(());
                 }
             }
@@ -1261,19 +1292,22 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
 
     /// Appends `WalRecord::Rolled` to the active segment (`rollBeforeNext`), then queues it for
     /// tombstone reclamation once the cold bucket head acknowledges `max_commit_epoch`.
-    async fn roll_current_segment(&mut self) -> Result<(), Failure> {
-        let Some(open) = &self.open else { return Ok(()) };
+    /// Returns `Ok(true)` if the segment was rolled, or `Ok(false)` if the cold bucket already
+    /// acknowledged `batch_last_epoch` (or the sink stopped) during a fast-bucket outage so the
+    /// caller can drop its covered batch without opening the next segment (board 15094).
+    async fn roll_current_segment(&mut self, batch_last_epoch: u64) -> Result<bool, Failure> {
+        let Some(open) = &self.open else { return Ok(true) };
         let seg_num = open.segment;
         let max_epoch = open.max_commit_epoch;
         let rolled = match rules().wal_rolls_before_next {
-            true => self.append_record(&WalRecord::Rolled, max_epoch).await?,
+            true => self.append_record(&WalRecord::Rolled, batch_last_epoch).await?,
             false => true,
         };
         if rolled {
             self.open = None;
             self.rolled.push_back((seg_num, max_epoch));
         }
-        Ok(())
+        Ok(rolled)
     }
 
     /// Appends `record` to `self.open`, retrying transient fast-bucket failures while urging the
@@ -1410,13 +1444,19 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                     transient_failures = transient_failures.saturating_add(1);
                     self.sink.set_degraded(true);
                     (self.sink.urge_cold)();
-                    // If the cold bucket already acknowledged these commits (and this isn't a
-                    // `Rolled` marker we need to land), stop waiting on the degraded fast bucket
-                    // for this batch (`walContiguous`: we drop the whole batch only if covered).
-                    if !matches!(record, WalRecord::Rolled)
-                        && (!rules().wal_contiguous
-                            || self.sink.head_acked.load(Ordering::Acquire) >= last_epoch)
-                    {
+                    // If the cold bucket already acknowledged through `last_epoch`, stop waiting
+                    // on the degraded fast bucket (`walContiguous`: drop the batch only if
+                    // covered; for `WalRecord::Rolled`, `roll_current_segment` abandons the
+                    // covered batch without opening the next segment, board 15094).
+                    let covered = || {
+                        let acked = self.sink.head_acked.load(Ordering::Acquire) >= last_epoch;
+                        if matches!(record, WalRecord::Rolled) {
+                            acked
+                        } else {
+                            !rules().wal_contiguous || acked
+                        }
+                    };
+                    if covered() {
                         return Ok(false);
                     }
                     if self.sink.state.lock().unwrap().stopped {
@@ -1424,7 +1464,23 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                         self.halted = true;
                         return Ok(false);
                     }
-                    self.fast_bucket.pause(transient_failures).await;
+                    let mut pause = std::pin::pin!(self.fast_bucket.pause(transient_failures));
+                    loop {
+                        let wake = self.sink.wake_writer.notified();
+                        tokio::pin!(wake);
+                        wake.as_mut().enable();
+                        if covered() {
+                            return Ok(false);
+                        }
+                        if self.sink.state.lock().unwrap().stopped {
+                            self.halted = true;
+                            return Ok(false);
+                        }
+                        match futures::future::select(wake, pause.as_mut()).await {
+                            Either::Left(_) => continue,
+                            Either::Right(_) => break,
+                        }
+                    }
                 }
             }
         }
@@ -3292,7 +3348,6 @@ mod tests {
     /// uploads continue acknowledging commits via `FastWalSink::head_acknowledged`, which never
     /// drains `state.queue`, causing unbounded RAM and `HotBudget` growth for every subsequent commit.
     #[test]
-    #[ignore = "board 15094: FastWalWriter stuck rolling during fast-bucket outage leaks FastWalSink queue and HotBudget unboundedly"]
     fn roll_blocked_during_outage_must_not_grow_sink_queue_unboundedly() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {

@@ -81,9 +81,6 @@ pub(super) enum Change {
     /// Resets the window to unmapped (`Entry::None`) and clears pending restore entries
     /// ([`Window::reset`]).
     Reset,
-    /// Installs the pages its window maps at `at`, `len` bytes, ahead of the guest's touches
-    /// ([`Window::prefault`]).
-    Prefault { at: u64, len: u64 },
     /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
     Disk,
     /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
@@ -97,12 +94,29 @@ pub(super) enum Change {
     DetachDisk,
 }
 
+/// Maximum queued fire-and-forget prefault hints per VM ([`Window::prefault`], board 15132).
+/// Excess hints are dropped when full so a prefault flood stays bounded in memory and cannot
+/// starve synchronous window requests or `Persist`.
+const MAX_PREFAULT_HINTS: usize = 64;
+
+/// A fire-and-forget prefault hint queued by [`Window::prefault`].
+pub(super) struct PrefaultHint {
+    pub(super) device: String,
+    pub(super) at: u64,
+    pub(super) len: u64,
+}
+
+/// Bounded FIFO queue of fire-and-forget prefault hints shared between [`Window`] and `Vm`.
+pub(super) type PrefaultQueue = Arc<Mutex<std::collections::VecDeque<PrefaultHint>>>;
+
 /// A VM's windows, as its extent devices' streams change them: its memory backend, reached.
 #[derive(Clone)]
 pub struct Window {
     /// Each window's length, by its extent device's ID: its pmem region's size.
     lens: Arc<HashMap<String, u64>>,
     requests: mpsc::Sender<Request>,
+    /// Bounded low-priority queue for fire-and-forget `prefault` hints (board 15132).
+    prefaults: PrefaultQueue,
     /// What its memory backend's fault thread waits on with its faults, rung as a request comes.
     bell: Arc<Bell>,
 }
@@ -111,9 +125,10 @@ impl Window {
     pub(super) fn new(
         lens: HashMap<String, u64>,
         requests: mpsc::Sender<Request>,
+        prefaults: PrefaultQueue,
         bell: Arc<Bell>,
     ) -> Self {
-        Self { lens: Arc::new(lens), requests, bell }
+        Self { lens: Arc::new(lens), requests, prefaults, bell }
     }
 
     /// The length of extent device `device`'s window, in bytes, whole host pages: none if the VM
@@ -196,13 +211,19 @@ impl Window {
 
     /// Has the pages extent device `device`'s window maps from `at`, `len` bytes, installed ahead
     /// of the guest's touches, which then fault on nothing: its `MAP_PREFAULT`. Asked, not waited
-    /// for, as a hint is.
-    pub fn prefault(&self, device: &str, cell: Arc<OpenCell>, at: u64, len: u64) {
-        let (answer, _) = tokio::sync::oneshot::channel();
-        let change = Change::Prefault { at, len };
-        let request = Request { device: device.to_owned(), cell, change, answer };
-        // Its memory backend gone, none is installed, as none is needed.
-        if self.requests.send(request).is_ok() {
+    /// for, as a hint is; bounded to [`MAX_PREFAULT_HINTS`] queued hints so floods drop excess
+    /// hints without growing memory or starving higher-priority backend events (board 15132).
+    pub fn prefault(&self, device: &str, _cell: Arc<OpenCell>, at: u64, len: u64) {
+        let queued = {
+            let mut queue = self.prefaults.lock().unwrap();
+            if queue.len() < MAX_PREFAULT_HINTS {
+                queue.push_back(PrefaultHint { device: device.to_owned(), at, len });
+                true
+            } else {
+                false
+            }
+        };
+        if queued {
             self.bell.ring();
         }
     }
@@ -642,8 +663,9 @@ mod tests {
 
     fn make_window(tag: &str, len: u64) -> Window {
         let (tx, _rx) = mpsc::channel();
+        let prefaults = Arc::default();
         let bell = Arc::new(Bell::new().expect("bell pipe"));
-        Window::new(HashMap::from([(tag.to_owned(), len)]), tx, bell)
+        Window::new(HashMap::from([(tag.to_owned(), len)]), tx, prefaults, bell)
     }
 
     #[test]
