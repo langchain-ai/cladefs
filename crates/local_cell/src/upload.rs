@@ -1572,27 +1572,45 @@ impl<D: Dir> Uploader<D> {
     /// not yet, local, each by its commit's number, which [`Remote::uploaded`] waits for. None of a
     /// version's or a cell at a version, which has no writer.
     pub async fn versions(&self) -> Versions {
-        let uploaded = match self.shared.writer() {
-            Some(writer) => writer.versions().await,
-            None => Vec::new(),
-        };
-        self.with_local(uploaded)
+        loop {
+            let before = self.shared.head_acknowledged();
+            let uploaded = match self.shared.writer() {
+                Some(writer) => writer.versions().await,
+                None => Vec::new(),
+            };
+            // Retry if a cold-head acknowledgement advanced while sampling `writer.versions()` so
+            // `with_local` never prunes a local version that was absent from the older head
+            // snapshot (review 318 #1839).
+            let after = self.shared.head_acknowledged();
+            if before == after {
+                return self.with_local(uploaded, after);
+            }
+        }
     }
 
     /// cladefs: [`Uploader::versions`], unless its writer's head is busy this instant: what a test
     /// reads without awaiting, its daemon's state taken at one instant (board 15001).
     #[cfg(madsim)]
     pub fn try_versions(&self) -> Option<Versions> {
+        let before = self.shared.head_acknowledged();
         let uploaded = match self.shared.writer() {
             Some(writer) => writer.try_versions()?,
             None => Vec::new(),
         };
-        Some(self.with_local(uploaded))
+        let after = self.shared.head_acknowledged();
+        if before != after {
+            return None;
+        }
+        Some(self.with_local(uploaded, after))
     }
 
     /// The versions the head names, `uploaded`, with those its commits cut that it names not yet.
-    fn with_local(&self, uploaded: Vec<bucket_cell::layout::Version>) -> Versions {
-        let local = self.cell().local_versions(self.shared.head_acknowledged());
+    fn with_local(
+        &self,
+        uploaded: Vec<bucket_cell::layout::Version>,
+        head_acknowledged: u64,
+    ) -> Versions {
+        let local = self.cell().local_versions(head_acknowledged);
         let local = (local.into_iter())
             .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
             .collect();

@@ -78,6 +78,13 @@ impl<B: Bucket> RoutedBucket<B> {
         }
     }
 
+    /// Attaches a host-wide mirror copy limiter shared across all routed buckets on the host
+    /// (board 15097, review 318 #1840).
+    pub fn with_mirror_limiter(mut self, limiter: crate::mirror::MirrorLimiter) -> Self {
+        self.mirrors = crate::mirror::Mirrors::with_limiter(limiter);
+        self
+    }
+
     /// Its own unrouted home bucket: shared directly with zero shadow clone (board 6023).
     pub fn own(&self) -> Arc<B> {
         self.home.clone()
@@ -634,6 +641,10 @@ impl<B: Bucket> crate::mirror::Here for RoutedBucket<B> {
             }
             Ok(retired)
         })
+    }
+
+    fn limiter(&self) -> Option<&crate::mirror::MirrorLimiter> {
+        Some(self.mirrors.limiter())
     }
 }
 

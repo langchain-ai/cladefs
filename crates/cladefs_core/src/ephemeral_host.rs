@@ -402,7 +402,20 @@ impl Host {
         };
         if accepted {
             let taken = Entry { migrating: None, ..entry };
-            local_cell::upload::blocking(|| self.note(&taken))?;
+            // Clear the target-side `migrating` busy marker written before `rename` if the host
+            // crashed between `host.accept` and `host.note(&taken)` (board 15089, review 318 #1838).
+            local_cell::upload::blocking(|| -> Result<(), Error> {
+                let marker = taken.path.join("migrating");
+                match host_fs::remove_file(&marker) {
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    removed => {
+                        removed.with_context(|| format!("removing {}", marker.display()))?;
+                        host_fs::sync_dir(&taken.path)
+                            .with_context(|| format!("syncing {}", taken.path.display()))?;
+                    }
+                }
+                self.note(&taken)
+            })?;
             if self.holds(&taken)? {
                 return Ok(false);
             }

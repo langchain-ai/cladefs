@@ -2525,6 +2525,11 @@ impl Vm {
         self.next_id
     }
 
+    /// Maximum host pages installed by one low-priority prefault turn so a large prefault hint
+    /// yields promptly to `Persist`, swaps, vCPU faults, and synchronous window requests
+    /// (review 318 #1843).
+    const PREFAULT_CHUNK_PAGES: u64 = 16;
+
     /// Serves its faults, and its persists, until the VM process goes, or the daemon drains, which
     /// lets its memory cell go: its socket shut as it goes, the VM process goes too.
     fn run(mut self) -> Result<(), String> {
@@ -2534,11 +2539,6 @@ impl Vm {
             }
             if let Ok(req) = self.swaps.try_recv() {
                 self.handle_swap(req)?;
-                continue;
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(fault) = self.pending_faults.pop_front() {
-                self.fault(fault)?;
                 continue;
             }
             if let Some(asked) = self.persist_due.take() {
@@ -2556,6 +2556,40 @@ impl Vm {
                 }
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
             }
+            // Serve at most one pending or newly arrived vCPU fault per turn so sustained
+            // synchronous window traffic cannot starve vCPU faults (review 318 #1842), then
+            // re-check swaps/`Persist` and serve at most one synchronous window request before
+            // looping so heavy faulting cannot starve control or window work either.
+            let mut did_work = false;
+            #[cfg(target_os = "linux")]
+            if let Some(fault) = self.pending_faults.pop_front() {
+                self.fault(fault)?;
+                did_work = true;
+            } else if self.poll_fault()? {
+                did_work = true;
+            }
+            if did_work {
+                if self.gone.load(Ordering::Acquire)
+                    || crate::drain::draining(self.tenant.daemon())
+                    || self.persist_due.is_some()
+                {
+                    continue;
+                }
+                if let Ok(req) = self.swaps.try_recv() {
+                    self.handle_swap(req)?;
+                    continue;
+                }
+                match self.events.try_recv() {
+                    Ok(Event::Persist(asked)) => {
+                        self.persist(asked)?;
+                        continue;
+                    }
+                    Ok(Event::Answer(id, _)) => {
+                        return Err(format!("an answer to map {id}, which none waited for"));
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+                }
+            }
             // Serve one synchronous window request (coalescing consecutive `Commit`s for the same
             // `(device, cell)` into one barrier), then loop back so swaps, faults, and `Persist`
             // events are never starved by bursts of window requests (board 15132).
@@ -2563,46 +2597,41 @@ impl Vm {
                 self.pending_windows.pop_front().or_else(|| self.windows.try_recv().ok())
             {
                 self.serve_window(request)?;
+                did_work = true;
+            }
+            if did_work {
                 continue;
             }
-            // Poll `uffd` non-blockingly when low-priority prefault hints are queued so a prefault
-            // flood never starves vCPU faults; otherwise block until a fault or bell arrives.
-            let has_prefault = !self.prefaults.lock().unwrap().is_empty();
-            let timeout_ms = if has_prefault { 0 } else { 100 };
-            if self.wait_timeout(timeout_ms)? || !has_prefault {
-                continue;
-            }
-            // Re-check higher-priority work before spending a turn on a prefault hint.
-            if self.gone.load(Ordering::Acquire)
-                || crate::drain::draining(self.tenant.daemon())
-                || self.persist_due.is_some()
-            {
-                continue;
-            }
-            if let Ok(req) = self.swaps.try_recv() {
-                self.handle_swap(req)?;
-                continue;
-            }
-            match self.events.try_recv() {
-                Ok(Event::Persist(asked)) => {
-                    self.persist(asked)?;
-                    continue;
-                }
-                Ok(Event::Answer(id, _)) => {
-                    return Err(format!("an answer to map {id}, which none waited for"));
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
-            }
-            if let Some(request) =
-                self.pending_windows.pop_front().or_else(|| self.windows.try_recv().ok())
-            {
-                self.serve_window(request)?;
-                continue;
-            }
+            // No higher-priority work pending: run at most one bounded chunk of one prefault hint
+            // and requeue any remaining tail within the bounded queue so even a large prefault
+            // range yields promptly to `Persist`, swaps, faults, and sync window requests
+            // (review 318 #1843).
             let hint = self.prefaults.lock().unwrap().pop_front();
             if let Some(hint) = hint {
-                let _ = self.prefault(&hint.device, hint.at, hint.len);
+                let ps = page_size();
+                let chunk = Self::PREFAULT_CHUNK_PAGES.saturating_mul(ps).max(ps);
+                let step = if hint.len > chunk
+                    && hint.at.is_multiple_of(ps)
+                    && hint.len.is_multiple_of(ps)
+                {
+                    chunk
+                } else {
+                    hint.len
+                };
+                if self.prefault(&hint.device, hint.at, step).is_ok() && hint.len > step {
+                    let mut queue = self.prefaults.lock().unwrap();
+                    if queue.len() < window::MAX_PREFAULT_HINTS {
+                        queue.push_front(window::PrefaultHint {
+                            device: hint.device,
+                            at: hint.at + step,
+                            len: hint.len - step,
+                        });
+                    }
+                }
+                continue;
             }
+            // All queues empty: block until a fault or bell wakeup arrives.
+            let _ = self.wait_timeout(100)?;
         }
         Ok(())
     }
@@ -2751,6 +2780,24 @@ impl Vm {
 
     /// Waits a while for a fault, which it serves, or the reader's bell, which it silences: whether
     /// it served a fault.
+    /// Polls `uffd` non-blockingly for one ready vCPU fault without draining the bell (review 318
+    /// #1842).
+    #[cfg(target_os = "linux")]
+    fn poll_fault(&mut self) -> Result<bool, String> {
+        match &self.filling {
+            Filling::Faults(uffd) => {
+                match uffd.next(0, None).map_err(|e| format!("its faults: {e}"))? {
+                    Next::Fault(fault) => {
+                        self.fault(fault)?;
+                        Ok(true)
+                    }
+                    Next::Also | Next::Nothing => Ok(false),
+                }
+            }
+            Filling::Eager => Ok(false),
+        }
+    }
+
     fn wait_timeout(&mut self, timeout_ms: i32) -> Result<bool, String> {
         match &self.filling {
             #[cfg(target_os = "linux")]

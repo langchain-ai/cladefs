@@ -978,6 +978,11 @@ struct OpenSegment {
     appends: u32,
     next_record_seq: u64,
     max_commit_epoch: u64,
+    /// Sequence number minted for an in-flight `WalRecord::Rolled` append that was abandoned on a
+    /// transient error after cold-head acknowledgement; reused on the next roll attempt so a
+    /// lost-reply landed `Rolled` marker reconciles instead of falsely fencing the writer
+    /// (review 318 #1837).
+    pending_roll_seq: Option<u64>,
     header_bytes: [u8; HEADER_LEN],
     aead: Aead,
 }
@@ -1005,6 +1010,7 @@ impl OpenSegment {
             appends: 0,
             next_record_seq: 0,
             max_commit_epoch: 0,
+            pending_roll_seq: None,
             header_bytes,
             aead,
         })
@@ -1249,14 +1255,17 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             }
         }
 
-        // Step 2: check if the current WAL segment must proactively roll (`rollBeforeLimit`).
+        // Step 2: check if the current WAL segment must proactively roll (`rollBeforeLimit`), or
+        // finish/reconcile an earlier abandoned roll whose reply may have been lost (review 318
+        // #1837).
         if let Some(open) = &self.open {
             let hit_parts =
                 rules().wal_rolls_before_limit && open.appends >= self.max_writer_appends;
             let hit_bytes = open.offset > 0
                 && open.offset.saturating_add(approx_record_len).saturating_add(64)
                     > self.max_segment_bytes;
-            if hit_parts || hit_bytes {
+            let hit_pending_roll = open.pending_roll_seq.is_some();
+            if hit_parts || hit_bytes || hit_pending_roll {
                 if !self.roll_current_segment(last_epoch).await? || self.halted {
                     // Cold head already acknowledged `last_epoch` (or writer halted) before the
                     // roll landed: drop this covered batch and its `Holding`s without opening the
@@ -1326,9 +1335,25 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
 
         // Mint a strictly monotonic `seq` BEFORE sealing so a timed-out append abandoned after
         // cold-head acknowledgement can NEVER share an AES-GCM nonce or sequence with a later
-        // batch.
-        let mut seq = open.next_record_seq;
-        open.next_record_seq = open.next_record_seq.saturating_add(1);
+        // batch. For `WalRecord::Rolled`, reuse `pending_roll_seq` if an earlier roll attempt was
+        // abandoned after a lost reply (same deterministic `(seq, WalRecord::Rolled)` ciphertext)
+        // so reconciliation recognizes our own landed marker instead of falsely fencing the writer
+        // (review 318 #1837).
+        let is_roll = matches!(record, WalRecord::Rolled);
+        let mut seq = if is_roll {
+            if let Some(prev) = open.pending_roll_seq {
+                prev
+            } else {
+                let s = open.next_record_seq;
+                open.next_record_seq = open.next_record_seq.saturating_add(1);
+                open.pending_roll_seq = Some(s);
+                s
+            }
+        } else {
+            let s = open.next_record_seq;
+            open.next_record_seq = open.next_record_seq.saturating_add(1);
+            s
+        };
         let mut offset = open.offset;
         let encoded_record = wire::encode_record(&open.header_bytes, &open.aead, seq, record)?;
         let mut payload = if offset == 0 {
@@ -1345,7 +1370,11 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                 Ok(new_len) => {
                     open.offset = new_len;
                     open.appends = open.appends.saturating_add(1);
-                    open.max_commit_epoch = open.max_commit_epoch.max(last_epoch);
+                    if is_roll {
+                        open.pending_roll_seq = None;
+                    } else {
+                        open.max_commit_epoch = open.max_commit_epoch.max(last_epoch);
+                    }
                     return Ok(true);
                 }
                 Err(bucket::Error::Precondition | bucket::Error::AlreadyExists)
@@ -1384,7 +1413,12 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                                 if recs.iter().any(|(r_seq, r)| *r_seq == seq && r == record) {
                                     open.offset = obj.bytes.len() as u64;
                                     open.appends = open.appends.max(recs.len() as u32);
-                                    open.max_commit_epoch = open.max_commit_epoch.max(last_epoch);
+                                    if is_roll {
+                                        open.pending_roll_seq = None;
+                                    } else {
+                                        open.max_commit_epoch =
+                                            open.max_commit_epoch.max(last_epoch);
+                                    }
                                     return Ok(true);
                                 }
                                 let rolled =
@@ -1411,6 +1445,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                                         open.next_record_seq.max(max_seen.saturating_add(1));
                                     seq = open.next_record_seq;
                                     open.next_record_seq = open.next_record_seq.saturating_add(1);
+                                    if is_roll {
+                                        open.pending_roll_seq = Some(seq);
+                                    }
                                     offset = open.offset;
                                     payload = Bytes::from(wire::encode_record(
                                         &open.header_bytes,
@@ -3269,6 +3306,7 @@ mod tests {
     struct SwitchableBucket {
         inner: Arc<ObjectBucket>,
         unavailable: Arc<AtomicBool>,
+        lose_next_append_reply: Arc<AtomicBool>,
     }
 
     impl Bucket for SwitchableBucket {
@@ -3319,6 +3357,10 @@ mod tests {
         }
 
         async fn append(&self, key: &str, offset: u64, bytes: Bytes) -> Result<u64, bucket::Error> {
+            if self.lose_next_append_reply.swap(false, Ordering::AcqRel) {
+                let _ = self.inner.append(key, offset, bytes).await?;
+                return Err(bucket::Error::Unavailable);
+            }
             if self.unavailable.load(Ordering::Acquire) {
                 return Err(bucket::Error::Unavailable);
             }
@@ -3354,8 +3396,11 @@ mod tests {
             let cold = memory_bucket();
             let inner_fast = memory_bucket();
             let unavailable = Arc::new(AtomicBool::new(false));
-            let fast =
-                Arc::new(SwitchableBucket { inner: inner_fast, unavailable: unavailable.clone() });
+            let fast = Arc::new(SwitchableBucket {
+                inner: inner_fast,
+                unavailable: unavailable.clone(),
+                lose_next_append_reply: Arc::new(AtomicBool::new(false)),
+            });
             let cell = layout::test_cell(20);
             lifecycle::create(&*cold, cell, 1).await.unwrap();
             let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
@@ -3433,6 +3478,108 @@ mod tests {
                 (0, 0),
                 "cold-acknowledged commits must be drained from FastWalSink queue and HotBudget \
                  during fast-bucket outage, observed queued={queued}, held_bytes={held_bytes}"
+            );
+        });
+    }
+
+    /// Review 318 #1837: if a `WalRecord::Rolled` append lands on the fast bucket while its reply
+    /// is lost (`Unavailable`), and cold-head acknowledgement then abandons the roll attempt, a
+    /// subsequent commit after the fast bucket recovers must reconcile our own landed `Rolled`
+    /// marker via `pending_roll_seq` instead of falsely fencing the writer.
+    #[test]
+    fn lost_reply_on_abandoned_roll_reconciles_without_fencing() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let cold = memory_bucket();
+            let inner_fast = memory_bucket();
+            let unavailable = Arc::new(AtomicBool::new(false));
+            let lose_next_append_reply = Arc::new(AtomicBool::new(false));
+            let fast = Arc::new(SwitchableBucket {
+                inner: inner_fast,
+                unavailable: unavailable.clone(),
+                lose_next_append_reply: lose_next_append_reply.clone(),
+            });
+            let cell = layout::test_cell(21);
+            lifecycle::create(&*cold, cell, 1).await.unwrap();
+            let w1 = Arc::new(Writer::open(cold.clone(), cell, 10, 1).await.unwrap());
+            let changed = Arc::new(Event::new());
+            let sink = FastWalSink::new("memory:///fast".into(), 0, changed, Arc::new(|| {}), None);
+
+            let writer_task = tokio::spawn(
+                FastWalWriter::new(
+                    w1.clone(),
+                    fast,
+                    sink.clone(),
+                    1,
+                    DEFAULT_MAX_SEGMENT_BYTES,
+                    tokio_clock(),
+                )
+                .run(),
+            );
+
+            let base_seq = w1.chain().next_sequence();
+            let make_commit = |epoch: u64| {
+                let seq = base_seq + epoch - 1;
+                StagedCommit {
+                    epoch,
+                    tag: layout::tag(w1.epoch(), epoch),
+                    inline_extents: vec![(ExtentId::new(cell.id, seq), vec![0x33u8; 4096])],
+                    large_extents: Vec::new(),
+                    frees: Vec::new(),
+                    root: Some(format!("root-{epoch}").into_bytes()),
+                    capacity: None,
+                    next_sequence: seq + 1,
+                    versions: Vec::new(),
+                }
+            };
+
+            // Commit 1 lands in segment 0 (`max_writer_appends = 1`).
+            sink.push(vec![make_commit(1)], 1);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sink.durable() < 1 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("commit 1 should land in fast WAL");
+            sink.head_acknowledged(1);
+
+            // Next append (`WalRecord::Rolled` for segment 0) lands in `inner_fast` but returns
+            // `Unavailable`, and subsequent retries stay `Unavailable` until cold ack abandons it.
+            unavailable.store(true, Ordering::Release);
+            lose_next_append_reply.store(true, Ordering::Release);
+            sink.push(vec![make_commit(2)], 2);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while lose_next_append_reply.load(Ordering::Acquire) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("roll append should have landed with lost reply");
+            sink.head_acknowledged(2);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            // Fast bucket recovers; commit 3 must reconcile the landed `Rolled` marker and land
+            // cleanly in segment 1 without fencing the writer.
+            unavailable.store(false, Ordering::Release);
+            sink.push(vec![make_commit(3)], 3);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while sink.durable() < 3 && sink.failed().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("commit 3 should land after recovery");
+
+            let failed = sink.failed();
+            let durable = sink.durable();
+            sink.stop();
+            let _ = tokio::time::timeout(Duration::from_secs(5), writer_task).await;
+
+            assert!(
+                failed.is_none() && durable >= 3,
+                "lost reply on abandoned roll must reconcile without fencing: failed={failed:?}, \
+                 durable={durable}"
             );
         });
     }

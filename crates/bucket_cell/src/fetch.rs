@@ -1758,11 +1758,25 @@ impl<B: Bucket> Fetching<B> {
     }
 
     /// The stored bytes of part `part` of the object at `key`, if the cache has them: checked,
-    /// those that fail dropped from the cache ([`Cache::part`]).
+    /// those that fail dropped from the cache ([`Cache::part`]). Hardware disk I/O errors
+    /// (`EIO`/`ENODEV`/`ENXIO`/`EROFS`/`ESTALE`) already recorded against shard health are treated
+    /// as cache misses so the discovering read falls back to the bucket instead of failing
+    /// (board 15093, review 318 #1845), while unexpected non-disk local errors (e.g. `EISDIR`)
+    /// fail hard so bugs do not silently turn into bucket traffic (TASK-528).
     fn kept(&self, key: &str, part: u64) -> Result<Option<Vec<u8>>, Error> {
-        self.cached(|cache| cache.part(key, part))
-            .unwrap_or(Ok(None))
-            .map_err(|err| Error::Read(format!("part {part} of {key} from the part cache: {err}")))
+        match self.cached(|cache| cache.part(key, part)).unwrap_or(Ok(None)) {
+            Ok(bytes) => Ok(bytes),
+            Err(err) if crate::cache::is_disk_io_error(&err) => {
+                log::warn!(
+                    "cladefs: part {part} of {key} from the part cache hit disk I/O error ({err}); \
+                     falling back to bucket"
+                );
+                Ok(None)
+            }
+            Err(err) => {
+                Err(Error::Read(format!("part {part} of {key} from the part cache: {err}")))
+            }
+        }
     }
 
     /// Keeps `bytes`, part `part`'s stored bytes, checked, in the cache.
@@ -1842,11 +1856,21 @@ impl<B: Bucket> Fetching<B> {
     }
 
     /// The tail of the object at `key`, if the cache has it: checked, one that fails dropped from
-    /// the cache ([`Cache::tail`]).
+    /// the cache ([`Cache::tail`]). Hardware disk I/O errors already recorded against shard health
+    /// fall back to the bucket (board 15093, review 318 #1845); unexpected non-disk local errors
+    /// fail hard (TASK-528).
     fn kept_tail(&self, key: &str) -> Result<Option<object::Tail>, Error> {
-        self.cached(|cache| cache.tail(key))
-            .unwrap_or(Ok(None))
-            .map_err(|err| Error::Read(format!("the tail of {key} from the part cache: {err}")))
+        match self.cached(|cache| cache.tail(key)).unwrap_or(Ok(None)) {
+            Ok(tail) => Ok(tail),
+            Err(err) if crate::cache::is_disk_io_error(&err) => {
+                log::warn!(
+                    "cladefs: tail of {key} from the part cache hit disk I/O error ({err}); \
+                     falling back to bucket"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(Error::Read(format!("the tail of {key} from the part cache: {err}"))),
+        }
     }
 
     /// Keeps `tail`, the tail of the object at `key`, as read, in the cache.

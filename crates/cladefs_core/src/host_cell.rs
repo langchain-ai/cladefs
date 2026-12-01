@@ -156,6 +156,9 @@ pub struct State {
     /// cladefs: shared per-host storage-version ratchet attached to the host's home bucket
     /// (doc-28).
     ratchet: Arc<formats::Ratchet>,
+    /// cladefs: shared per-host concurrency limiter across all routed buckets' mirror copies
+    /// (board 15097, review 318 #1840).
+    mirror_limiter: bucket_cell::mirror::MirrorLimiter,
 }
 
 impl State {
@@ -165,6 +168,7 @@ impl State {
             registered: std::sync::OnceLock::new(),
             versions_made: Mutex::new(BTreeMap::new()),
             ratchet,
+            mirror_limiter: bucket_cell::mirror::MirrorLimiter::default(),
         }
     }
 
@@ -349,7 +353,7 @@ async fn bucket_loaded_in(
         }
         bucket = bucket.with_ratchet(state.ratchet.clone());
     }
-    let routed = Arc::new(bucket.routed(resolve));
+    let routed = Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone()));
     guard.buckets.insert(url.to_owned(), routed.clone());
     guard.gates_loaded.insert(url.to_owned());
     Ok(routed)
@@ -382,7 +386,8 @@ fn bucket_opened_in(
         if host_bucket_url().as_deref() == Some(url) {
             bucket = bucket.with_ratchet(state.ratchet.clone());
         }
-        let routed = Arc::new(bucket.routed(resolve));
+        let routed =
+            Arc::new(bucket.routed(resolve).with_mirror_limiter(state.mirror_limiter.clone()));
         let mut guard = state.buckets.lock().unwrap();
         Ok(guard.buckets.entry(url.to_owned()).or_insert(routed).clone())
     }

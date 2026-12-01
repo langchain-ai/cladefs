@@ -125,6 +125,12 @@ pub trait Here: Send + Sync {
     /// wrote here, their cells dead. Others it leaves. How many it retired, whether there or not,
     /// as a pass counts its retirements ([`crate::collector::Report::retired`]).
     fn retire<'a>(&'a self, keys: &'a [&'a str]) -> BoxFuture<'a, Result<usize, Refused>>;
+
+    /// Shared host-wide concurrency limiter for full-object mirror reads/copies (board 15097,
+    /// review 318 #1840).
+    fn limiter(&self) -> Option<&MirrorLimiter> {
+        None
+    }
 }
 
 /// A mirror run's write-once pin, held: its disjoint `run` ID, key, bytes, and the version of its
@@ -273,25 +279,37 @@ const COPIES_AT_ONCE: usize = 8;
 /// A version, by its cell and the segment it ends.
 type Of = (CellId, u64);
 
+/// Host-wide concurrency cap shared across all [`Mirrors`] / [`crate::routed::RoutedBucket`]s on a
+/// host so concurrent mirrors of distinct versions (and across multiple buckets or collector
+/// resumes) bound total full-object checkpoint and segment downloads to [`COPIES_AT_ONCE`]
+/// (board 15097, review 318 #1840/#1841).
+#[derive(Clone)]
+pub struct MirrorLimiter {
+    permits: std::sync::Arc<tokio::sync::Semaphore>,
+}
+
+impl Default for MirrorLimiter {
+    fn default() -> Self {
+        Self { permits: std::sync::Arc::new(tokio::sync::Semaphore::new(COPIES_AT_ONCE)) }
+    }
+}
+
+impl MirrorLimiter {
+    async fn acquire(&self) -> tokio::sync::SemaphorePermit<'_> {
+        self.permits.acquire().await.expect("mirror copy semaphore never closes")
+    }
+}
+
 /// What a process knows of the mirrors into its bucket (doc-23, Mirrors): the versions marked
 /// here, or found named no more, of which it wants no mirror, and its mirrors' turns, its mirrors
 /// of one version made one after another, so that one asked for later finds the version marked
 /// rather than another mirror under way. Shared by its clones; a process's own, which its death
 /// takes with it.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Mirrors {
     known: std::sync::Arc<std::sync::Mutex<Known>>,
-    /// Host-wide cap on concurrent full-object copies across all versions (board 15097).
-    copies: std::sync::Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for Mirrors {
-    fn default() -> Self {
-        Self {
-            known: std::sync::Arc::default(),
-            copies: std::sync::Arc::new(tokio::sync::Semaphore::new(COPIES_AT_ONCE)),
-        }
-    }
+    /// Host-wide cap on concurrent full-object reads/copies across all versions (board 15097).
+    limiter: MirrorLimiter,
 }
 
 #[derive(Default)]
@@ -303,6 +321,15 @@ struct Known {
 }
 
 impl Mirrors {
+    /// Creates a mirror coordinator sharing the host-wide copy `limiter` (review 318 #1840).
+    pub fn with_limiter(limiter: MirrorLimiter) -> Self {
+        Self { known: std::sync::Arc::default(), limiter }
+    }
+
+    /// Returns this coordinator's shared copy limiter.
+    pub fn limiter(&self) -> &MirrorLimiter {
+        &self.limiter
+    }
     /// Notes `parent`'s version at `at` marked here, as a read of its marker found it.
     pub fn marked(&self, parent: CellId, at: u64) {
         self.known.lock().unwrap().marked.insert((parent, at));
@@ -354,7 +381,7 @@ impl Turn {
             self.held = Some(one.clone().lock_owned().await);
         }
         let mirrored =
-            wanted_with(bucket, own, number, child, origin, Some(&self.mirrors.copies)).await?;
+            wanted_with(bucket, own, number, child, origin, Some(&self.mirrors.limiter)).await?;
         if mirrored == Some(Mirrored::Unnamed) {
             self.mirrors.known.lock().unwrap().unnamed.insert(self.version);
         }
@@ -396,7 +423,7 @@ async fn wanted_with(
     number: u16,
     child: CellId,
     origin: layout::Origin,
-    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+    copies: Option<&MirrorLimiter>,
 ) -> Result<Option<Mirrored>, Error> {
     let layout::Origin { parent, at, .. } = origin;
     let ours = layout::routed_to(&child.prefix()) == Some(number);
@@ -427,8 +454,11 @@ async fn mirror_with(
     number: u16,
     parent: CellId,
     at: u64,
-    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+    copies: Option<&MirrorLimiter>,
 ) -> Result<Mirrored, Error> {
+    // Fall back to the routed bucket's host-wide mirror limiter when invoked directly (e.g.
+    // collector stale-pin resume, review 318 #1840).
+    let copies = copies.or_else(|| bucket.mirrors().and_then(|here| here.limiter()));
     let Some(mut pin) = Pin::take(own, parent, at).await? else {
         return Ok(Mirrored::UnderWay);
     };
@@ -516,7 +546,7 @@ async fn hold_then_copy(
     pin: &mut Pin,
     (parent, at): (CellId, u64),
     hold: &str,
-    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+    copies: Option<&MirrorLimiter>,
 ) -> Result<Copied, Error> {
     write_hold(bucket, hold, pin).await?;
     failpoint!("mirror::held");
@@ -575,7 +605,7 @@ async fn copy(
     pin: &mut Pin,
     parent: CellId,
     at: u64,
-    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+    copies: Option<&MirrorLimiter>,
 ) -> Result<Copied, Error> {
     let head = head::get(bucket, parent).await?;
     let named = head.as_ref().filter(|head| !head.deleted()).and_then(|head| {
@@ -584,12 +614,21 @@ async fn copy(
     let Some(epoch) = named else { return Ok(Copied::Unnamed) };
     failpoint!("mirror::checked");
     let checkpoints = Checkpoints::new(bucket, 1);
-    let (state, touched) = match recovery::recover_at(&checkpoints, parent, at).await {
-        Ok(recovered) => recovered,
-        Err(Error::Lost(lost)) => {
-            return Ok(Copied::Short(format!("{lost}: gone from its bucket")));
+    // Budget the checkpoint recovery download under the same host-wide limiter so concurrent
+    // mirrors with cold checkpoint caches cannot fetch unbounded full checkpoints in parallel
+    // (review 318 #1841). Release the permit before `copy_objects` acquires per-object permits.
+    let (state, touched) = {
+        let _permit = match copies {
+            Some(limiter) => Some(limiter.acquire().await),
+            None => None,
+        };
+        match recovery::recover_at(&checkpoints, parent, at).await {
+            Ok(recovered) => recovered,
+            Err(Error::Lost(lost)) => {
+                return Ok(Copied::Short(format!("{lost}: gone from its bucket")));
+            }
+            Err(error) => return Err(error),
         }
-        Err(error) => return Err(error),
     };
     let ours = |key: &String| layout::owner(key) == Some(parent);
     let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
@@ -608,7 +647,7 @@ async fn copy_objects(
     own: &impl Bucket,
     pin: &mut Pin,
     keys: &[String],
-    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+    copies: Option<&MirrorLimiter>,
 ) -> Result<Copied, Error> {
     use futures::StreamExt as _;
     if !pin.refresh(own, false).await? {
@@ -649,13 +688,13 @@ async fn copy_one<'a>(
     bucket: &impl Bucket,
     own: &impl Bucket,
     key: &'a str,
-    copies: Option<&std::sync::Arc<tokio::sync::Semaphore>>,
+    copies: Option<&MirrorLimiter>,
 ) -> Result<One<'a>, Refused> {
     if bucket::head(own, key).await?.is_some() {
         return Ok(One::Copied);
     }
     let _permit = match copies {
-        Some(sem) => Some(sem.acquire().await.expect("mirror copy semaphore never closes")),
+        Some(limiter) => Some(limiter.acquire().await),
         None => None,
     };
     let Some(object) = bucket::get(bucket, key).await? else {

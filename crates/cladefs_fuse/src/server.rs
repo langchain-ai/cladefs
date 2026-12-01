@@ -1343,14 +1343,30 @@ impl Server {
     /// The entry of a node of the cell in `slot` found or made at `name` in the directory
     /// `dir`, which the kernel holds a lookup of from the reply on.
     fn entry(&self, slot: u16, (dir, name): (u64, &[u8]), found: (Node, Attr)) -> Result<EntryOut> {
+        self.entry_with_dir(slot, (dir, name), found, None)
+    }
+
+    /// Like [`Self::entry`], also revalidating an open directory handle `open` atomically under
+    /// `self.nodes` so an in-flight `READDIRPLUS` cannot register a lookup after `forget_in` or
+    /// `detach(force = true)` invalidated the handle and cleared `nodes.halted` (review 318 #1844).
+    fn entry_with_dir(
+        &self,
+        slot: u16,
+        (dir, name): (u64, &[u8]),
+        found: (Node, Attr),
+        open: Option<&OpenDir>,
+    ) -> Result<EntryOut> {
         let (node, attr) = found;
         let inode = self.inode(slot, attr.inode.0)?;
         let nodeid = self.swap(inode);
         let mut valid = TIMEOUT_SECS;
         if nodeid != ROOT_ID {
             let mut nodes = self.nodes.lock().unwrap();
-            // Its cell forgotten as the node was found: no lookup of it given the kernel, which
-            // `forget_cells` invalidated what it held of (board 14734).
+            // Its cell forgotten or detached as the node was found: no lookup of it given the
+            // kernel (board 14734, board 15090, review 318 #1844).
+            if let Some(open) = open {
+                open.check_live()?;
+            }
             if nodes.halted.contains(&slot) {
                 return Err(Errno::EACCES);
             }
@@ -1362,6 +1378,8 @@ impl Server {
                     false => nodes.named(nodeid, (dir, name.into())),
                 }
             }
+        } else if let Some(open) = open {
+            open.check_live()?;
         }
         Ok(entry_out(nodeid, inode, valid, &attr))
     }
@@ -2065,14 +2083,21 @@ impl Server {
         }
 
         let min_entry_len = MIN_DIRENT_LEN + extra;
-        while reply.len() + min_entry_len <= size as usize {
+        // Node IDs that received a `READDIRPLUS` lookup increment in this reply, unwound if the
+        // handle is invalidated before the reply is published (review 318 #1844).
+        let mut taken_lookups = Vec::new();
+        let unwind_if_invalid = |cursor: &mut DirCursor, taken: &mut Vec<u64>| -> Result<()> {
             if let Err(errno) = open.check_live() {
                 cursor.buffered.clear();
-                if plus && !reply.is_empty() {
-                    break;
+                for nodeid in taken.drain(..) {
+                    self.forget(nodeid, 1);
                 }
                 return Err(errno);
             }
+            Ok(())
+        };
+        while reply.len() + min_entry_len <= size as usize {
+            unwind_if_invalid(&mut cursor, &mut taken_lookups)?;
             if cursor.buffered.is_empty() {
                 if cursor.eof {
                     break;
@@ -2096,6 +2121,9 @@ impl Server {
                     Err(_) if !reply.is_empty() => break,
                     Err(errno) => return Err(errno),
                 };
+                // Revalidate immediately after `entries_page().await` before caching or emitting
+                // any entry from a handle invalidated while awaiting (review 318 #1844).
+                unwind_if_invalid(&mut cursor, &mut taken_lookups)?;
                 let mut map_err = None;
                 for entry in &mut page {
                     match self.inode(slot, entry.inode.0) {
@@ -2131,12 +2159,28 @@ impl Server {
             }
             if plus {
                 let found = match self.lookup_in(&open.dir, &entry.name).await {
-                    Ok(Found::Cells(sub)) => entry_out(sub, sub, 0, &self.cells_attr(sub)),
+                    Ok(Found::Cells(sub)) => {
+                        unwind_if_invalid(&mut cursor, &mut taken_lookups)?;
+                        entry_out(sub, sub, 0, &self.cells_attr(sub))
+                    }
                     Ok(Found::Node(slot, found)) => {
-                        match self.entry(slot, (open.nodeid, &entry.name), found) {
+                        match self.entry_with_dir(
+                            slot,
+                            (open.nodeid, &entry.name),
+                            found,
+                            Some(open),
+                        ) {
                             Ok(found) => {
+                                if found.nodeid != ROOT_ID {
+                                    taken_lookups.push(found.nodeid);
+                                }
                                 entry.inode = Inode(found.attr.ino);
                                 found
+                            }
+                            Err(_) if open.check_live().is_err() => {
+                                return Err(
+                                    unwind_if_invalid(&mut cursor, &mut taken_lookups).unwrap_err()
+                                );
                             }
                             // Failing past entries already in the reply: those go, and the next
                             // read asks again from there.
@@ -2155,9 +2199,13 @@ impl Server {
                     // `d.off` still hits the sequential fast path and skips past this vanished
                     // entry (hotbed review 109).
                     Err(Errno::ENOENT) => {
+                        unwind_if_invalid(&mut cursor, &mut taken_lookups)?;
                         cursor.record_bookmark(cur_offset, Some(entry.name.clone()));
                         cursor.last_name = Some(entry.name);
                         continue;
+                    }
+                    Err(_) if open.check_live().is_err() => {
+                        return Err(unwind_if_invalid(&mut cursor, &mut taken_lookups).unwrap_err());
                     }
                     // The entries so far took lookups, which the kernel forgets only if it gets
                     // them.
@@ -2178,6 +2226,9 @@ impl Server {
             cursor.last_name = Some(entry.name);
             cursor.next_offset = cur_offset;
         }
+        // Final publication check: if invalidated during the loop (including on the entry that
+        // filled `size`), discard the reply and unwind any `READDIRPLUS` lookups (review 318 #1844).
+        unwind_if_invalid(&mut cursor, &mut taken_lookups)?;
         Ok(reply)
     }
 

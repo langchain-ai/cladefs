@@ -97,7 +97,7 @@ pub(super) enum Change {
 /// Maximum queued fire-and-forget prefault hints per VM ([`Window::prefault`], board 15132).
 /// Excess hints are dropped when full so a prefault flood stays bounded in memory and cannot
 /// starve synchronous window requests or `Persist`.
-const MAX_PREFAULT_HINTS: usize = 64;
+pub(super) const MAX_PREFAULT_HINTS: usize = 64;
 
 /// A fire-and-forget prefault hint queued by [`Window::prefault`].
 pub(super) struct PrefaultHint {

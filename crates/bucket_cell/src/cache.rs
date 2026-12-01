@@ -249,7 +249,7 @@ impl ShardHealthState {
 }
 
 /// Whether `err` indicates a failing storage device (rather than missing/corrupt entry).
-fn is_disk_io_error(err: &io::Error) -> bool {
+pub(crate) fn is_disk_io_error(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
         Some(libc::EIO | libc::ENODEV | libc::ENXIO | libc::EROFS | libc::ESTALE)
