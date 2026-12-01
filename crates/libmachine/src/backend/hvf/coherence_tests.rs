@@ -268,10 +268,15 @@ fn read_only_pmem_must_map_and_enforce_read_only() {
                         );
                         saw_initial_read = true;
                     }
-                    Ok(Exit::MmioWrite { addr, .. }) if addr == PMEM_ADDR => {
+                    Ok(Exit::MmioWrite { addr, data, .. }) if addr == PMEM_ADDR => {
                         assert!(
                             saw_initial_read,
                             "expected initial read report before write trap at PMEM_ADDR"
+                        );
+                        assert_eq!(
+                            data,
+                            &[0xBB],
+                            "write trap at PMEM_ADDR must carry our guest store byte 0xBB, got {data:x?}"
                         );
                         let on_disk = std::fs::read(&path).unwrap();
                         assert_eq!(
@@ -289,13 +294,10 @@ fn read_only_pmem_must_map_and_enforce_read_only() {
                     }
                     Ok(Exit::Handled(_)) => handled += 1,
                     Err(e) => {
-                        assert!(
-                            saw_initial_read,
-                            "failed before initial read from read-only pmem succeeded: {e}"
+                        panic!(
+                            "unexpected vCPU error instead of stage-2 write trap at PMEM_ADDR \
+                             (saw_initial_read={saw_initial_read}): {e}"
                         );
-                        let on_disk = std::fs::read(&path).unwrap();
-                        assert_eq!(on_disk[0], 0xAA);
-                        return;
                     }
                     Ok(Exit::Done(reason)) => {
                         panic!(

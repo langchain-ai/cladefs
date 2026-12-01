@@ -2037,32 +2037,37 @@ impl CachedExtent {
             // - Staged parts that are NOT revoked: never depopulate or keep as a home (they go
             //   through quarantine on drop; any newly-arrived pin waiting in `home_of` will
             //   allocate a fresh unstaged home once `Evicting` completes; review 281 finding 1607).
-            // - Staged parts that ARE revoked AND pinned: keep in `homes` WITHOUT depopulating
-            //   prematurely so a staged VM never reads a hole before acknowledging unmap while the
-            //   pinned eager VM's arena offset stays reserved until `unplace_pinned` drops `pins`
-            //   to 0 (at which point `PartSlab::drop` quarantines and punches it).
-            let homing: Vec<(bool, bool)> = {
+            // - Staged parts that ARE revoked AND pinned: schedule post-quarantine depopulation via
+            //   `depopulate_after_quarantine()` while keeping the `PartSlab` in `homes` so plaintext
+            //   is punched as soon as staged VMs acknowledge unmap yet the pinned eager VM's arena
+            //   offset stays reserved until `unplace_pinned` drops `pins` to 0 (board 15260,
+            //   review 283 finding 1632).
+            let homing: Vec<(bool, bool, bool)> = {
                 let parts = self.parts.with(Mutex::lock);
                 (evictions.iter())
                     .map(|eviction| {
                         let staged = eviction.slab.is_staged();
-                        let depopulate = !staged
+                        let depopulate_now = !staged
                             && ((parts.placements[eviction.part] > 0 && !parts.revoked)
                                 || parts.pins[eviction.part] > 0);
-                        let keep_home = depopulate
-                            || (staged && parts.revoked && parts.pins[eviction.part] > 0);
-                        (depopulate, keep_home)
+                        let depopulate_staged =
+                            staged && parts.revoked && parts.pins[eviction.part] > 0;
+                        let keep_home = depopulate_now || depopulate_staged;
+                        (depopulate_now, depopulate_staged, keep_home)
                     })
                     .collect()
             };
-            for (eviction, &(depopulate, _)) in evictions.iter().zip(&homing) {
-                if depopulate {
+            for (eviction, &(depopulate_now, depopulate_staged, _)) in evictions.iter().zip(&homing)
+            {
+                if depopulate_now {
                     eviction.slab.depopulate();
+                } else if depopulate_staged {
+                    eviction.slab.depopulate_after_quarantine();
                 }
             }
             let mut parts = self.parts.with(Mutex::lock);
             let mut freed = Vec::with_capacity(evictions.len());
-            for (eviction, &(_, keep_home)) in evictions.into_iter().zip(&homing) {
+            for (eviction, &(_, _, keep_home)) in evictions.into_iter().zip(&homing) {
                 let slot = &mut parts.slots[eviction.part];
                 assert!(
                     matches!(slot, PartSlot::Evicting(token) if *token == eviction.token),

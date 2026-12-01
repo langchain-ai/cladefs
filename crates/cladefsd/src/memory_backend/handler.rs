@@ -348,6 +348,17 @@ impl Layout {
         self.enclosing_unregistered_zeros(offset).is_some()
     }
 
+    /// Returns true if `offset` is not covered by any mapped span or lies inside a `VmaKind::None`
+    /// span (for example, a detached disk window or unmapped window tail; board 15292, review 283
+    /// finding 1634).
+    #[cfg(target_os = "linux")]
+    fn is_unmapped(&self, offset: u64) -> bool {
+        self.0
+            .range(..=offset)
+            .next_back()
+            .is_none_or(|(&start, &(len, kind))| offset >= start + len || kind == VmaKind::None)
+    }
+
     /// Returns the enclosing `VmaKind::UnregisteredZeros` span if `offset` lies inside one.
     #[cfg(target_os = "linux")]
     fn enclosing_unregistered_zeros(&self, offset: u64) -> Option<Range<u64>> {
@@ -2459,12 +2470,12 @@ impl Vm {
             })
             .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
-        // A late-arriving stale fault on a detached window region whose entire layout is
-        // `Entry::None` (unregistered from userfaultfd) has no VMA left to unprotect; wake any
-        // thread parked in `handle_userfault` and drop the fault rather than failing with `ENOENT`
-        // and killing the VM memory backend (board 15292).
-        if matches!(self.regions[index].kind, RegionKind::Window(_))
-            && self.regions[index].layout.0.is_empty()
+        // A late-arriving stale fault on a detached window or unmapped `VmaKind::None` span
+        // (unregistered from userfaultfd) has no VMA left to unprotect; wake any thread parked in
+        // `handle_userfault` and drop the fault rather than failing with `ENOENT` and killing the
+        // VM memory backend (board 15292, review 283 finding 1634).
+        if self.regions[index].layout.is_unmapped(offset)
+            || self.regions[index].disk().is_some_and(|disk| offset >= disk.size)
         {
             let _ = self.uffd().wake(address, ps);
             return Ok(());
@@ -2588,6 +2599,11 @@ impl Vm {
         };
         let start = (node * node_bytes).max(image_start);
         let end = ((node + 1) * node_bytes).min(region_end);
+        if start >= end {
+            return Err(format!(
+                "node {node} range {start:#x}..{end:#x} lies outside region {index} ({image_start:#x}..{region_end:#x})"
+            ));
+        }
         let (from, to) = (start - image_start, end - image_start);
         let mut listing = Listing::default();
         self.list_image(&mut listing, index, from..to, None)?;
@@ -3300,7 +3316,11 @@ impl Vm {
                                     "too many pending faults ({MAX_PENDING_FAULTS}) while waiting for map {id}"
                                 ));
                             }
+                            #[cfg(test)]
+                            let fault_addr = fault.address & !(page_size() - 1);
                             self.pending_faults.push_back(fault);
+                            #[cfg(test)]
+                            test_hooks::notify_pending_fault_queued(fault_addr);
                         }
                         Next::Also => self.bell.answer(),
                         Next::Nothing => {}
@@ -3469,6 +3489,7 @@ impl Vm {
     #[cfg(target_os = "linux")]
     fn resolve_persist_fault(
         &self,
+        uffd: &Uffd,
         fault: Fault,
         clean_ram_blocks: &mut Option<Arc<BlockDevice>>,
         materialized_nodes: &mut Vec<(usize, u64, Range<u64>)>,
@@ -3483,17 +3504,18 @@ impl Vm {
             })
             .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
-        // Stale fault on a detached window (`Entry::None`): ignore and wake, just like `Vm::fault`
-        // (board 15292, review 281 finding 1615).
-        if matches!(self.regions[index].kind, RegionKind::Window(_))
-            && self.regions[index].layout.0.is_empty()
+        // Stale fault on a detached window, `VmaKind::None` span, or beyond an attached disk's
+        // size: ignore and wake, just like `Vm::fault` (board 15292, review 281 #1615, review 283
+        // #1633 & #1634).
+        if self.regions[index].layout.is_unmapped(offset)
+            || self.regions[index].disk().is_some_and(|disk| offset >= disk.size)
         {
-            let _ = self.uffd().wake(address, ps);
+            let _ = uffd.wake(address, ps);
             return Ok(false);
         }
         if fault.wp {
             if self.regions[index].layout.is_unregistered_zeros(offset) {
-                let _ = self.uffd().wake(address, ps);
+                let _ = uffd.wake(address, ps);
                 return Ok(false);
             }
             if let Some(disk) = self.regions[index].disk() {
@@ -3501,15 +3523,13 @@ impl Vm {
                 let already_materialized =
                     materialized_nodes.iter().any(|&(idx, n, _)| idx == index && n == node);
                 if disk.is_lazy(offset) && !already_materialized {
-                    self.uffd()
-                        .wake(address, ps)
+                    uffd.wake(address, ps)
                         .map_err(|err| format!("waking stale wp fault at {address:#x}: {err}"))?;
                     return Ok(false);
                 }
                 disk_dirty.push((index, offset, node));
             }
-            self.uffd()
-                .writeprotect(address, ps, false)
+            uffd.writeprotect(address, ps, false)
                 .map_err(|err| format!("unprotecting {address:#x}: {err}"))?;
             return Ok(false);
         }
@@ -3520,8 +3540,8 @@ impl Vm {
             .next_back()
             .is_some_and(|(&piece_off, piece)| offset < piece_off + piece.len);
         if has_piece {
-            self.install(index, offset, ps)?;
-            self.uffd().wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
+            self.install_with(uffd, index, offset, ps)?;
+            uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
             return Ok(!is_disk);
         }
         if self.regions[index].of_an_image() {
@@ -3559,7 +3579,7 @@ impl Vm {
                             image_start + offset
                         ));
                     }
-                    match self.uffd().copy(address, &page, false) {
+                    match uffd.copy(address, &page, false) {
                         Ok(()) => {}
                         Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                         Err(err) => {
@@ -3567,9 +3587,7 @@ impl Vm {
                         }
                     }
                 }
-                self.uffd()
-                    .wake(address, ps)
-                    .map_err(|err| format!("waking persist fault: {err}"))?;
+                uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
                 return Ok(!is_disk);
             }
             // Materialize the entire lazy node coherently and record it in `materialized_nodes` so
@@ -3578,8 +3596,14 @@ impl Vm {
             // (review 281 finding 1611).
             let start = (node * nb).max(image_start);
             let end = ((node + 1) * nb).min(region_end);
+            let Some(len_u64) = end.checked_sub(start).filter(|&n| n > 0) else {
+                return Err(format!(
+                    "persist fault node {node} range {start:#x}..{end:#x} lies outside region \
+                     {index}"
+                ));
+            };
             let (from, to) = (start - image_start, end - image_start);
-            let len = (end - start) as usize;
+            let len = len_u64 as usize;
             let mut bytes = vec![0u8; len];
             let read = blocks
                 .read(start, &mut bytes)
@@ -3588,7 +3612,7 @@ impl Vm {
                 return Err(format!("short read ({read} of {len}) for backing node at {start:#x}"));
             }
             let base = self.regions[index].described.base_host_virt_addr;
-            match self.uffd().copy(base + from, &bytes, false) {
+            match uffd.copy(base + from, &bytes, false) {
                 Ok(()) => {}
                 Err(err)
                     if matches!(
@@ -3598,7 +3622,7 @@ impl Vm {
                 {
                     for off in (0..len).step_by(ps as usize) {
                         let page_addr = base + from + off as u64;
-                        match self.uffd().copy(page_addr, &bytes[off..off + ps as usize], false) {
+                        match uffd.copy(page_addr, &bytes[off..off + ps as usize], false) {
                             Ok(()) => {}
                             Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                             Err(err) => {
@@ -3614,8 +3638,7 @@ impl Vm {
                 }
             }
             materialized_nodes.push((index, node, from..to));
-            self.uffd()
-                .wake(base + from, len as u64)
+            uffd.wake(base + from, len as u64)
                 .map_err(|err| format!("waking persist fault: {err}"))?;
             return Ok(!is_disk);
         }
@@ -3626,14 +3649,17 @@ impl Vm {
     /// meet meanwhile: none, its vCPUs paused, unless the VM process discarded a page it had since
     /// its scan (`MADV_DONTNEED`) or a thread faulted concurrently, whose read would wait on the
     /// userfaultfd that only this thread serves. Each fault is resolved with its real pre-persist
-    /// backing node so live VM RAM is never corrupted with zeros (board 15170); if a fault cannot
-    /// be resolved cleanly or UFFD fails, the remote VM process is killed (if external) so the
-    /// worker's remote read unblocks before `join`, and the backend terminates fatally rather than
-    /// resuming the VM with fabricated zero memory (review 281 finding 1614).
+    /// backing node so live VM RAM is never corrupted with zeros (board 15170); on any fatal UFFD
+    /// error or unresolvable fault, the userfaultfd descriptor is closed before `join` so Linux
+    /// `userfaultfd_release()` immediately unblocks any `process_vm_readv` in `keeping` for both
+    /// external and same-process peers (review 281 #1614, review 283 #1635).
     #[cfg(target_os = "linux")]
     fn keep_private_pages_serving_faults(&mut self) -> Result<Kept, PersistError> {
         let ps = page_size();
-        let zeros = vec![0u8; ps as usize];
+        let mut uffd = match std::mem::replace(&mut self.filling, Filling::Eager) {
+            Filling::Faults(uffd) => Some(uffd),
+            Filling::Eager => unreachable!("keep_private_pages_serving_faults requires UFFD"),
+        };
         let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
         let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
         let result = std::thread::scope(|scope| {
@@ -3644,14 +3670,16 @@ impl Vm {
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             // No return while it runs: the scope would wait for it.
             while !keeping.is_finished() {
-                let fault = match self.uffd().next(10, None) {
+                let Some(active_uffd) = uffd.as_ref() else { break };
+                let fault = match active_uffd.next(10, None) {
                     Ok(Next::Fault(fault)) => fault,
                     Ok(Next::Nothing | Next::Also) => continue,
                     Err(err) => {
-                        // Made blocking or unreadable: kill an external VM process before joining
-                        // `keeping` so any in-flight `process_vm_readv` immediately returns instead
-                        // of wedging `join` (review 281 finding 1614).
+                        // Drop the UFFD fd immediately so `userfaultfd_release()` wakes any
+                        // `process_vm_readv` waiting in `keeping` regardless of whether
+                        // `peer.kill()` succeeds or `peer.is_self()` (review 283 finding 1635).
                         fatal.get_or_insert_with(|| format!("its faults: {err}"));
+                        drop(uffd.take());
                         if !self.peer.is_self() {
                             let _ = self.peer.kill();
                         }
@@ -3661,6 +3689,7 @@ impl Vm {
                 let address = fault.address & !(ps - 1);
                 let at = format!("a fault at {address:#x} as its memory was persisted");
                 match self.resolve_persist_fault(
+                    active_uffd,
                     fault,
                     &mut clean_ram_blocks,
                     &mut materialized_nodes,
@@ -3672,18 +3701,14 @@ impl Vm {
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        // Unblock `keeping` if it is waiting on `address`, then terminate the
-                        // backend fatally so the VM can never resume with fabricated zero bytes.
-                        let copy_err = self
-                            .uffd()
-                            .copy(address, &zeros, false)
-                            .err()
-                            .filter(|e| e.raw_os_error() != Some(libc::EEXIST));
-                        let wake_err = self.uffd().wake(address, ps).err();
+                        // Close the UFFD fd so `keeping`'s remote read unblocks with EFAULT rather
+                        // than fabricating zeros or hanging in `join` (review 283 finding 1635).
                         fatal.get_or_insert_with(|| format!("{at}, unresolvable: {err}"));
-                        if (copy_err.is_some() || wake_err.is_some()) && !self.peer.is_self() {
+                        drop(uffd.take());
+                        if !self.peer.is_self() {
                             let _ = self.peer.kill();
                         }
+                        break;
                     }
                 }
             }
@@ -3695,6 +3720,9 @@ impl Vm {
             }
             faulted.and(kept).map_err(PersistError::Recoverable)
         });
+        if let Some(active_uffd) = uffd {
+            self.filling = Filling::Faults(active_uffd);
+        }
         for (index, node, range) in materialized_nodes {
             let region = &mut self.regions[index];
             cut(&mut region.pieces, range.start, range.end);
@@ -4002,6 +4030,10 @@ fn keep_private_pages(
     regions: &[Region],
     blocks: &BlockDevice,
 ) -> Result<Kept, String> {
+    #[cfg(test)]
+    if let Some(first) = regions.first() {
+        test_hooks::notify_persist_scan_started(first.described.base_host_virt_addr);
+    }
     let ps = page_size();
     let pagemap = peer.pagemap().map_err(|err| format!("its pagemap: {err}"))?;
     let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
@@ -4937,7 +4969,7 @@ fn check_within(deadline: Instant, within: Duration, daemon: &crate::Daemon) -> 
 }
 
 /// Waits until `stream` is ready for `events`, aborting promptly if `deadline` expires or the
-/// daemon begins draining (board 15085, review 281 finding 1609).
+/// daemon begins draining (board 15085, review 281 #1609, review 283 #1636).
 fn poll_stream_within(
     stream: &UnixStream,
     events: libc::c_short,
@@ -4953,6 +4985,7 @@ fn poll_stream_within(
         // SAFETY: Polls `stream`'s descriptor, which it owns for the duration of the call.
         let rc = unsafe { libc::poll(&mut poll, 1, wait) };
         if rc > 0 {
+            check_within(deadline, within, daemon)?;
             return Ok(());
         }
         if rc < 0 {
@@ -4965,23 +4998,26 @@ fn poll_stream_within(
 }
 
 /// Receives a framed message from `stream` before `deadline`, preserving partial progress across
-/// `WouldBlock` via `MSG_DONTWAIT` while strictly enforcing `deadline` and daemon drain checks
-/// (board 15085, review 281 finding 1609).
+/// `WouldBlock` via `MSG_DONTWAIT` while strictly enforcing `deadline` and daemon drain checks on
+/// every syscall step (board 15085, review 281 #1609, review 283 #1636).
 fn recv_within<T: serde::de::DeserializeOwned + protocol::Message>(
     stream: &UnixStream,
     deadline: Instant,
     within: Duration,
     daemon: &crate::Daemon,
 ) -> Result<(T, Vec<File>), String> {
-    check_within(deadline, within, daemon)?;
-    protocol::recv_nonblocking::<T>(stream, || {
-        poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
+    protocol::recv_nonblocking::<T>(stream, |need_poll| {
+        if need_poll {
+            poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
+        } else {
+            check_within(deadline, within, daemon)
+        }
     })
 }
 
 /// Sends a framed message on `stream` before `deadline`, preserving partial progress across
-/// `WouldBlock` via `MSG_DONTWAIT` while strictly enforcing `deadline` and daemon drain checks
-/// (board 15085, review 281 findings 1609 & 1610).
+/// `WouldBlock` via `MSG_DONTWAIT` while strictly enforcing `deadline` and daemon drain checks on
+/// every syscall step (board 15085, review 281 #1609 & #1610, review 283 #1636).
 fn send_within<T: serde::Serialize + protocol::Message>(
     stream: &UnixStream,
     msg: &T,
@@ -4990,9 +5026,12 @@ fn send_within<T: serde::Serialize + protocol::Message>(
     within: Duration,
     daemon: &crate::Daemon,
 ) -> Result<(), String> {
-    check_within(deadline, within, daemon)?;
-    protocol::send_nonblocking(stream, msg, fds, || {
-        poll_stream_within(stream, libc::POLLOUT, deadline, within, daemon)
+    protocol::send_nonblocking(stream, msg, fds, |need_poll| {
+        if need_poll {
+            poll_stream_within(stream, libc::POLLOUT, deadline, within, daemon)
+        } else {
+            check_within(deadline, within, daemon)
+        }
     })
 }
 
@@ -5151,6 +5190,63 @@ fn write_pages(blocks: &BlockDevice, offset: u64, bytes: &[u8], ps: u64) -> Resu
         page = end;
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+pub(super) mod test_hooks {
+    use std::collections::HashMap;
+    use std::sync::{LazyLock, Mutex};
+
+    type OnceHook = Box<dyn FnOnce() + Send>;
+
+    static PENDING_FAULT_HOOKS: LazyLock<Mutex<HashMap<u64, OnceHook>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static PERSIST_SCAN_HOOKS: LazyLock<Mutex<HashMap<u64, OnceHook>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+
+    pub(in crate::memory_backend) struct ClearPendingFaultHook(u64);
+    impl Drop for ClearPendingFaultHook {
+        fn drop(&mut self) {
+            PENDING_FAULT_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub(in crate::memory_backend) fn on_pending_fault_queued(
+        address: u64,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> ClearPendingFaultHook {
+        PENDING_FAULT_HOOKS.lock().unwrap().insert(address, Box::new(hook));
+        ClearPendingFaultHook(address)
+    }
+
+    pub(super) fn notify_pending_fault_queued(address: u64) {
+        let hook = PENDING_FAULT_HOOKS.lock().unwrap().remove(&address);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(in crate::memory_backend) struct ClearPersistScanHook(u64);
+    impl Drop for ClearPersistScanHook {
+        fn drop(&mut self) {
+            PERSIST_SCAN_HOOKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub(in crate::memory_backend) fn on_persist_scan_started(
+        base: u64,
+        hook: impl FnOnce() + Send + 'static,
+    ) -> ClearPersistScanHook {
+        PERSIST_SCAN_HOOKS.lock().unwrap().insert(base, Box::new(hook));
+        ClearPersistScanHook(base)
+    }
+
+    pub(super) fn notify_persist_scan_started(base: u64) {
+        let hook = PERSIST_SCAN_HOOKS.lock().unwrap().remove(&base);
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

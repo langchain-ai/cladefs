@@ -717,8 +717,9 @@ impl Arena {
 /// ([`quarantine_with`]), once they have made the changes taking it away. Its contents are not
 /// zeroed as it is allocated.
 pub struct PartSlab {
-    /// Its run, freed as it is dropped (taken as it is: always there until then).
-    held: Option<Held>,
+    /// Its run, freed once every reference drops (its `PartSlab` and any quarantine entry
+    /// waiting to depopulate it after staged unmap acknowledgement, review 283 finding 1632).
+    held: Option<Arc<Held>>,
     /// The VM processes it was staged to since it was allocated, each once: its own, not its
     /// slab's, as a small slab holds several parts' runs (doc-26). A lock of its own, taken under
     /// any other, holding none.
@@ -736,6 +737,14 @@ struct Held {
     /// cladefs: whether a VM process's memory backend installed its pages in the VM's page tables
     /// ([`PartSlab::list`], board 14630): freed, it is punched, which takes them out of those.
     listed: AtomicBool,
+}
+
+impl Held {
+    fn depopulate(&self) {
+        if self.run_populated.swap(false, Ordering::AcqRel) {
+            self.arena.depopulate(self.run);
+        }
+    }
 }
 
 impl Drop for Held {
@@ -757,12 +766,12 @@ impl std::fmt::Debug for PartSlab {
 
 impl PartSlab {
     fn new(arena: Arc<Arena>, run: Run, populated: bool) -> Self {
-        let held = Held {
+        let held = Arc::new(Held {
             arena,
             run,
             run_populated: AtomicBool::new(populated),
             listed: AtomicBool::new(false),
-        };
+        });
         Self { held: Some(held), staged: Default::default() }
     }
 
@@ -790,10 +799,16 @@ impl PartSlab {
     /// populated. Its holder makes sure nothing maps it shared meanwhile that would read the
     /// hole: no VM process it was staged to.
     pub fn depopulate(&self) {
-        let held = self.held();
-        if held.run_populated.swap(false, Ordering::AcqRel) {
-            held.arena.depopulate(held.run);
-        }
+        self.held().depopulate();
+    }
+
+    /// cladefs: punches this slab's plaintext out once every staged VM process has acknowledged
+    /// unmapping it (via quarantine), while keeping the arena offset reserved by `self` until
+    /// `self` is dropped (board 15260, review 283 finding 1632).
+    pub fn depopulate_after_quarantine(&self) {
+        let staged =
+            std::mem::take(&mut *self.staged.lock().unwrap_or_else(|err| err.into_inner()));
+        quarantine::depopulate(Arc::clone(self.held()), staged);
     }
 
     /// cladefs: a VM process's memory backend installs its pages in the VM's page tables, a
@@ -805,7 +820,7 @@ impl PartSlab {
         self.held().listed.store(true, Ordering::Release);
     }
 
-    fn held(&self) -> &Held {
+    fn held(&self) -> &Arc<Held> {
         self.held.as_ref().expect("a slab held until dropped")
     }
 

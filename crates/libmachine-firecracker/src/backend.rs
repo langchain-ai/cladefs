@@ -20,7 +20,7 @@
 //! pages to holes), makes a version, and maps the RAM there anew from it, shared again, before it
 //! answers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::net::Shutdown;
 use std::ops::Range;
@@ -37,6 +37,70 @@ use cladefs::memory_backend::{
 use libmachine::{Backing, GuestRam};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+/// Disjoint, coalesced `[start, end)` interval set backed by a `BTreeMap` for O(log N) coverage
+/// tracking across initial `ToVmm::Map` frames (review 283 finding 1642).
+#[derive(Default)]
+struct IntervalSet(BTreeMap<u64, u64>);
+
+impl IntervalSet {
+    fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_start, &prev_end)) = self.0.range(..=start).next_back()
+            && prev_end >= start
+        {
+            self.0.remove(&prev_start);
+            start = prev_start;
+            end = end.max(prev_end);
+        }
+        let overlapping: Vec<u64> = self.0.range(start..=end).map(|(&k, _)| k).collect();
+        for k in overlapping {
+            let v = self.0.remove(&k).expect("key found in range");
+            end = end.max(v);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_start, &prev_end)) = self.0.range(..start).next_back()
+            && prev_end > start
+        {
+            self.0.insert(prev_start, start);
+            if prev_end > end {
+                self.0.insert(end, prev_end);
+                return;
+            }
+        }
+        let overlapping: Vec<(u64, u64)> =
+            self.0.range(start..end).map(|(&k, &v)| (k, v)).collect();
+        for (k, v) in overlapping {
+            self.0.remove(&k);
+            if v > end {
+                self.0.insert(end, v);
+            }
+        }
+    }
+
+    fn covers_all(&self, size: u64) -> bool {
+        self.0.len() == 1 && self.0.first_key_value() == Some((&0, &size))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn first_gap(&self, size: u64) -> u64 {
+        match self.0.first_key_value() {
+            Some((&0, &end)) => end.min(size),
+            _ => 0,
+        }
+    }
+}
 
 /// Tracks which ranges of guest RAM are currently backed by arena files (`Entry::File`) and which
 /// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265).
@@ -101,9 +165,9 @@ impl BackendMemory {
         let handshake = FromVmm::Handshake { regions: vec![region] };
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
         // Track usable mapped ranges (`Entry::File` and `Entry::Zeros`) across all initial
-        // `ToVmm::Map` frames so `Ready` is rejected unless region 0 is completely covered
-        // (board 15106, review 282 finding 1622).
-        let mut covered: Vec<Range<u64>> = Vec::new();
+        // `ToVmm::Map` frames in O(log N) per entry so `Ready` is rejected unless region 0 is
+        // completely covered (board 15106, review 282 #1622, review 283 #1642).
+        let mut covered = IntervalSet::default();
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&stream).map_err(|e| e.to_string())?;
             match message {
@@ -118,20 +182,22 @@ impl BackendMemory {
                     for entry in &entries {
                         match *entry {
                             Entry::File { offset, len, .. } | Entry::Zeros { offset, len } => {
-                                add_range(&mut covered, offset..offset + len);
+                                covered.insert(offset, offset + len);
                             }
                             Entry::None { offset, len } => {
-                                remove_range(&mut covered, offset..offset + len);
+                                covered.remove(offset, offset + len);
                             }
                             Entry::Lazy { .. } => {}
                         }
                     }
                 }
                 ToVmm::Ready => {
-                    if size > 0 && (covered.len() != 1 || covered[0] != (0..size as u64)) {
+                    if size > 0 && !covered.covers_all(size as u64) {
+                        let gap = covered.first_gap(size as u64);
                         return Err(format!(
                             "the memory backend sent Ready before covering all {size} bytes of \
-                             guest RAM (covered {covered:#x?})"
+                             guest RAM ({} mapped span(s), first gap at {gap:#x})",
+                            covered.len()
                         ));
                     }
                     break;

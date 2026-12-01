@@ -839,13 +839,20 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                     other => return Err(format!("no memory backend {other:?}")),
                 },
             };
+            let opt_string = |o: &Value, field: &str| -> Result<Option<String>, String> {
+                match &o[field] {
+                    Value::Null => Ok(None),
+                    Value::String(s) => Ok(Some(s.clone())),
+                    _ => Err(format!("expected {field:?} to be a string")),
+                }
+            };
             let overrides = array(&body, "cladefs_overrides")?
                 .iter()
                 .map(|o| {
                     Ok(Override {
                         id: string(o, "id")?,
-                        path_on_host: o["path_on_host"].as_str().map(str::to_owned),
-                        cladefsd_socket: o["cladefsd_socket"].as_str().map(str::to_owned),
+                        path_on_host: opt_string(o, "path_on_host")?,
+                        cladefsd_socket: opt_string(o, "cladefsd_socket")?,
                     })
                 })
                 .collect::<Result<_, String>>()?;
@@ -1045,6 +1052,21 @@ mod tests {
             }
             _ => panic!("expected Action::Load"),
         }
+
+        // Mistyped `path_on_host` must be rejected instead of silently treated as omitted
+        // (review 283 finding 1637).
+        let bad_body = serde_json::to_vec(&serde_json::json!({
+            "snapshot_path": "/tmp/snap",
+            "mem_file_path": "/tmp/mem",
+            "cladefs_overrides": [
+                { "id": "dev0", "path_on_host": 123, "cladefsd_socket": "/new/cladefsd.sock" }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            action("PUT", "/snapshot/load", &bad_body).is_err(),
+            "mistyped path_on_host must be rejected"
+        );
     }
 
     #[test]
