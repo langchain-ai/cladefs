@@ -1256,9 +1256,29 @@ impl<F> Uncommitted<F> {
         }
     }
 
-    /// Splits `start..end` of an open `Packing::Own` extent into initialized sub-ranges (`true`,
-    /// backed by encrypted ciphertext in the raw file) and uninitialized holes (`false`, returned
-    /// as zeros without XTS-decrypting unwritten disk blocks; board 15198).
+    /// Returns whether any active in-flight write on an open `Packing::Own` extent overlaps
+    /// `start..end` (review 353 #2076). Used to serialize overlapping in-place writes so an
+    /// abandoned writer cannot overwrite and leave behind bytes in a sector another writer
+    /// finished.
+    pub fn has_overlapping_own_in_flight(&self, extent: ExtentId, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let Some(open) = self.open.get(&extent) else {
+            return false;
+        };
+        if !matches!(open.packing, Packing::Own(_)) {
+            return false;
+        }
+        open.in_flight.iter().any(|&(s, e)| s < end && start < e)
+    }
+
+    /// Splits `start..end` of an open `Packing::Own` extent into logically written sub-ranges
+    /// (`true`, backed by finished guest writes in the raw file) and logical zero holes (`false`,
+    /// emitted as `Located::Zeros` without touching the raw file; board 15198, review 353 #2075).
+    /// Using `open.written` rather than `open.initialized` ensures a paused read that located a
+    /// hole before a concurrent write began and abandoned into that hole can never read the
+    /// abandoned bytes.
     pub fn own_read_ranges(&self, extent: ExtentId, start: u64, end: u64) -> Vec<(u64, u64, bool)> {
         if start >= end {
             return Vec::new();
@@ -1266,19 +1286,19 @@ impl<F> Uncommitted<F> {
         let Some(open) = self.open.get(&extent) else {
             return vec![(start, end, true)];
         };
-        if open.initialized.get(&0).is_some_and(|&e| e >= end) {
+        if open.written.get(&0).is_some_and(|&e| e >= end) {
             return vec![(start, end, true)];
         }
         let mut out = Vec::new();
         let mut cursor = start;
-        if let Some((&prev_s, &prev_e)) = open.initialized.range(..=start).next_back()
+        if let Some((&prev_s, &prev_e)) = open.written.range(..=start).next_back()
             && prev_e > start
         {
             let seg_end = prev_e.min(end);
             out.push((start.max(prev_s), seg_end, true));
             cursor = seg_end;
         }
-        for (&s, &e) in open.initialized.range(cursor..end) {
+        for (&s, &e) in open.written.range(cursor..end) {
             if s > cursor {
                 out.push((cursor, s, false));
             }

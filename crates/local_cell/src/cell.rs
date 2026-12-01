@@ -2305,14 +2305,15 @@ impl<D: Dir> LocalCell<D> {
             {
                 return Ok(write);
             }
-            self.wait_until_writes_resume().await;
+            self.wait_until_write_ready(extent, offset, offset + len).await;
         }
     }
 
-    /// cladefs: begins a write as [`LocalCell::begin_write`] does, or, while a commit, or a closing
-    /// between commits, holds writes back, returns `None` at once: what `begin_write` awaits the
-    /// end of ([`LocalCell::wait_until_writes_resume`]), holding no thread, as the writes in
-    /// progress that the commit waits for may need the thread to end (board 820, 2944).
+    /// cladefs: begins a write as [`LocalCell::begin_write`] does, or, while a commit, a closing
+    /// between commits, or an overlapping in-flight `Packing::Own` write holds writes back,
+    /// returns `None` at once: what `begin_write` awaits the end of
+    /// ([`LocalCell::wait_until_writes_resume`]), holding no thread, as the writes in progress
+    /// that the commit waits for may need the thread to end (board 820, 2944; review 353 #2076).
     pub fn try_begin_write(
         &self,
         extent: ExtentId,
@@ -2327,7 +2328,9 @@ impl<D: Dir> LocalCell<D> {
             bail!(LastSequence(extent));
         }
         let state = self.writable()?;
-        if state.gate.is_held() {
+        if state.gate.is_held()
+            || state.uncommitted.has_overlapping_own_in_flight(extent, offset, offset + len)
+        {
             return Ok(None);
         }
         self.begin_write_locked(state, extent, offset, len).map(Some)
@@ -2337,6 +2340,18 @@ impl<D: Dir> LocalCell<D> {
     /// writes back ([`LocalCell::try_begin_write`]).
     pub async fn wait_until_writes_resume(&self) {
         drop(self.lock_when(|state| !(state.gate.is_held())).await);
+    }
+
+    /// Awaits until neither the write gate nor an overlapping in-flight `Packing::Own` write on
+    /// `extent` blocks `offset..end` (review 353 #2076).
+    async fn wait_until_write_ready(&self, extent: ExtentId, offset: u64, end: u64) {
+        drop(
+            self.lock_when(|state| {
+                !state.gate.is_held()
+                    && !state.uncommitted.has_overlapping_own_in_flight(extent, offset, end)
+            })
+            .await,
+        );
     }
 
     /// cladefs: fails unless `extent`, the cell's, whose life in `state` is `life`, may be opened,
@@ -2617,6 +2632,7 @@ impl<D: Dir> LocalCell<D> {
             (None, Data::Own) => {
                 state.uncommitted.end_own_write(extent, write.extent_offset, end, true);
                 state.uncommitted.push(Change::WriteOwn { extent, len: entry.len });
+                self.idle.notify(usize::MAX);
             }
             _ => unreachable!("an extent's data is in segments or its own file"),
         }
@@ -2661,6 +2677,7 @@ impl<D: Dir> LocalCell<D> {
                 write.extent_offset + write.len,
                 false,
             );
+            self.idle.notify(usize::MAX);
         }
         if let Some(number) = write.segment {
             state.uncommitted.let_go(write.len);
@@ -2910,6 +2927,9 @@ impl<D: Dir> LocalCell<D> {
             }
         }
         let was_open = state.uncommitted.remove(extent).is_some();
+        if was_open {
+            self.idle.notify(usize::MAX);
+        }
         if let Some(path) = defer_unlink {
             state.unreferenced.doomed.push(path);
         }
@@ -6461,5 +6481,93 @@ mod tests {
             "post-reopen read exposed abandoned bytes in sparse hole"
         );
         reopened.close().await.unwrap();
+    }
+
+    /// Review 353 #2075: locating a read over an encrypted-zero sparse hole of an open
+    /// `Packing::Own` extent must emit `Located::Zeros` (backed by logical `written` coverage) so
+    /// a read that pauses between `locate` and `read_parts` cannot observe bytes written and
+    /// abandoned into that hole in the meantime.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pending_sparse_read_ignores_concurrent_abandoned_write_into_hole() {
+        let dir = crate::MemDir::new();
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let options = Options { large_extent: 4096, ..Options::default() };
+        let cell = LocalCell::create(dir, description, options).unwrap();
+        let ext = ExtentId::new(cell_id.id, 1);
+
+        let tail = vec![0xA5u8; 4096];
+        cell.write(ext, 8192, &tail).await.unwrap();
+
+        // Locate the read covering the hole + tail and pause before `read_parts`.
+        let parts = cell.locate(ext, 0, 12288).unwrap();
+        assert!(
+            matches!(parts.first(), Some(Located::Zeros(8192))),
+            "logical sparse hole must locate as Located::Zeros"
+        );
+
+        // Concurrently write nonzero bytes into the hole and abandon the write.
+        {
+            let write = cell.begin_write(ext, 0, 8192).await.unwrap();
+            write.file.write_at(&vec![0xCCu8; 4096], write.offset).unwrap();
+        }
+
+        // Resuming the paused read must still return zeros across `0..8192`.
+        let mut expected = vec![0u8; 12288];
+        expected[8192..12288].copy_from_slice(&tail);
+        let mut out = vec![0xFFu8; expected.len()];
+        cell.read_parts(parts, &mut out).unwrap();
+        assert_eq!(out, expected, "paused sparse read observed abandoned bytes");
+        cell.close().await.unwrap();
+    }
+
+    /// Review 353 #2076: overlapping writes to the same range of an open `Packing::Own` extent must
+    /// serialize while non-overlapping writes continue in parallel, so an abandoned overlapping
+    /// writer cannot clobber a concurrently finished sector.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn overlapping_own_writes_serialize_until_first_completes() {
+        let dir = crate::MemDir::new();
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let options = Options { large_extent: 4096, ..Options::default() };
+        let cell = Arc::new(LocalCell::create(dir, description, options).unwrap());
+        let ext = ExtentId::new(cell_id.id, 1);
+
+        // Open `ext` as `Packing::Own` with a sparse hole `0..8192`.
+        cell.write(ext, 8192, &vec![0xA5u8; 4096]).await.unwrap();
+
+        let first = cell.begin_write(ext, 0, 4096).await.unwrap();
+        // Overlapping write into `0..4096` must be held back, while disjoint `4096..8192` proceeds.
+        assert!(
+            cell.try_begin_write(ext, 0, 4096).unwrap().is_none(),
+            "overlapping in-flight own write must serialize"
+        );
+        let disjoint = cell.try_begin_write(ext, 4096, 4096).unwrap();
+        assert!(disjoint.is_some(), "disjoint in-flight own write must not block");
+
+        let cell2 = Arc::clone(&cell);
+        let waiter = tokio::spawn(async move {
+            let second = cell2.begin_write(ext, 0, 4096).await.unwrap();
+            second.write(&vec![0xBBu8; 4096], 0).unwrap();
+            second.finish();
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "second overlapping writer must wait for first");
+
+        first.write(&vec![0xAAu8; 4096], 0).unwrap();
+        first.finish();
+        // `waiter` wakes promptly even while `disjoint` is still in flight.
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("overlapping writer timed out after first finished")
+            .unwrap();
+        drop(disjoint);
+
+        let mut got = vec![0u8; 4096];
+        cell.read(ext, 0, &mut got).unwrap();
+        assert_eq!(got, vec![0xBBu8; 4096]);
+        cell.close().await.unwrap();
     }
 }

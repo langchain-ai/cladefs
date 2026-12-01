@@ -224,11 +224,14 @@ enum IncomingOutcome {
 /// Maximum number of recent terminal incoming-migration outcomes kept in memory per daemon.
 const INCOMING_OUTCOMES_CAP: usize = 4096;
 
-/// Target-side incoming migration tracking for `WaitHandOver`: active migrations by cell ID
-/// and bounded recent terminal outcomes by cell ID and by migration ID.
+/// Target-side incoming migration tracking for `WaitHandOver`: active migrations by cell ID,
+/// latest incoming migration ID per cell (preventing historical retries from replacing a newer
+/// migration's cell-wide outcome, review 353 #2079), and bounded recent terminal outcomes by cell
+/// ID and by migration ID.
 #[derive(Default)]
 struct IncomingEvents {
     active: HashMap<CellId, u64>,
+    latest: HashMap<CellId, (tokio::time::Instant, u64)>,
     outcomes: HashMap<CellId, (tokio::time::Instant, IncomingOutcome)>,
     outcomes_by_id: HashMap<u64, (CellId, tokio::time::Instant, IncomingOutcome)>,
 }
@@ -243,6 +246,20 @@ impl IncomingEvents {
             };
             self.outcomes.remove(&oldest);
         }
+        while self.latest.len() > INCOMING_OUTCOMES_CAP {
+            let Some(oldest) = self
+                .latest
+                .iter()
+                .filter(|(cell, _)| {
+                    !self.active.contains_key(cell) && !self.outcomes.contains_key(cell)
+                })
+                .min_by_key(|(_, (at, _))| *at)
+                .map(|(cell, _)| *cell)
+            else {
+                break;
+            };
+            self.latest.remove(&oldest);
+        }
         while self.outcomes_by_id.len() > INCOMING_OUTCOMES_CAP {
             let Some(oldest) =
                 self.outcomes_by_id.iter().min_by_key(|(_, (_, at, _))| *at).map(|(id, _)| *id)
@@ -254,8 +271,11 @@ impl IncomingEvents {
     }
 
     fn note_preparing(&mut self, migration: u64, cell: CellId) {
+        let now = tokio::time::Instant::now();
         self.active.insert(cell, migration);
+        self.latest.insert(cell, (now, migration));
         self.outcomes.remove(&cell);
+        self.trim_cap();
     }
 
     fn note_accepted(&mut self, migration: u64, cell: CellId, update_cell_outcome: bool) {
@@ -264,7 +284,9 @@ impl IncomingEvents {
         }
         let now = tokio::time::Instant::now();
         let outcome = IncomingOutcome::Accepted(HandedOver { migration, cell });
-        if update_cell_outcome && !self.active.contains_key(&cell) {
+        let is_current = self.latest.get(&cell).is_none_or(|&(_, latest)| latest == migration);
+        if update_cell_outcome && !self.active.contains_key(&cell) && is_current {
+            self.latest.insert(cell, (now, migration));
             self.outcomes.insert(cell, (now, outcome.clone()));
         }
         self.outcomes_by_id.insert(migration, (cell, now, outcome));
@@ -278,7 +300,9 @@ impl IncomingEvents {
         }
         let now = tokio::time::Instant::now();
         let outcome = IncomingOutcome::Failed { errno, reason };
-        if !self.active.contains_key(&cell) {
+        let is_current = self.latest.get(&cell).is_none_or(|&(_, latest)| latest == migration);
+        if !self.active.contains_key(&cell) && is_current {
+            self.latest.insert(cell, (now, migration));
             self.outcomes.insert(cell, (now, outcome.clone()));
         }
         self.outcomes_by_id.insert(migration, (cell, now, outcome));
@@ -300,6 +324,9 @@ impl IncomingEvents {
 
     fn prune(&mut self, ttl: Duration) {
         self.outcomes.retain(|_, (at, _)| at.elapsed() < ttl);
+        self.latest.retain(|cell, (at, _)| {
+            self.active.contains_key(cell) || self.outcomes.contains_key(cell) || at.elapsed() < ttl
+        });
         self.outcomes_by_id.retain(|_, (_, at, _)| at.elapsed() < ttl);
     }
 }
@@ -2764,7 +2791,15 @@ pub(super) mod target {
                     )));
                 }
             }
-            complete_accepted(daemon, migration, taken.child, Some(taken.path));
+            // Re-verify under the per-cell `taking` lock that the cell is still owned here at
+            // `taken.path` before registering in `DiskPool` or publishing a cell-wide acceptance:
+            // a departure or newer migration while awaiting bucket I/O must not be overwritten
+            // (review 353 #2079).
+            let _taking = taking(daemon, taken.child).await;
+            let still_owned = local_cell::upload::blocking(|| host.entry(taken.child))
+                .map_err(journal)?
+                .is_some_and(|entry| entry.migrating.is_none() && entry.path == taken.path);
+            complete_accepted(daemon, migration, taken.child, still_owned.then_some(taken.path));
         } else if let Some(child) = accepted_child {
             complete_accepted(daemon, migration, child, None);
         }
@@ -4804,6 +4839,71 @@ pub(super) mod target {
             assert!(
                 matches!(waited_any, Ok(Err(_))),
                 "WaitEphemeralHandOver(cell, 0) must preserve newer migration failure, got {waited_any:?}"
+            );
+        }
+
+        /// Review 353 #2079: when migration A was accepted, the cell left and returned through
+        /// newer migration B (`entry.migrating == None`, cell-wide outcome is B), retrying A via
+        /// `finish_accepted` must preserve B as the `WaitEphemeralHandOver(cell, 0)` outcome while
+        /// still reporting A accepted for explicit `WaitEphemeralHandOver(cell, A)`.
+        #[test]
+        fn historical_retry_does_not_overwrite_newer_acceptance() {
+            let daemon = Daemon::new();
+            daemon.serving.send_replace(true);
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            let old_migration = 0x81;
+            let new_migration = 0x82;
+            let cell = root.join("vm-reaccepted");
+            let prepared = prepare_of(old_migration, &cell);
+            let child = CellId { tenant: prepared.tenant, id: prepared.cell };
+
+            // Migration A was accepted earlier.
+            daemon.migrations.note_incoming_preparing(old_migration, child);
+            host.accept(old_migration, child).unwrap();
+            daemon.migrations.note_incoming_accepted(old_migration, child, true);
+
+            // Cell later returns through newer migration B with an owned journal entry.
+            runtime.block_on(prepare(&daemon, prepare_of(new_migration, &cell))).unwrap();
+            host.accept(new_migration, child).unwrap();
+            let entry_b = Entry { migrating: None, ..host.entry(child).unwrap().unwrap() };
+            host.note(&entry_b).unwrap();
+            complete_accepted(&daemon, new_migration, child, Some(cell.clone()));
+
+            // Retrying historical migration A sees `entry.migrating == None`, completes promotion
+            // transfer, and must NOT overwrite B's cell-wide outcome.
+            runtime.block_on(finish_accepted(&daemon, &host, old_migration)).unwrap();
+
+            let waited_old = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, child, old_migration),
+                )
+                .await
+            });
+            assert!(
+                matches!(
+                    waited_old,
+                    Ok(Ok(HandedOver { migration: m, cell: c })) if m == old_migration && c == child
+                ),
+                "explicit WaitEphemeralHandOver(old_migration) should succeed: {waited_old:?}"
+            );
+
+            let waited_any = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, child, 0),
+                )
+                .await
+            });
+            assert!(
+                matches!(
+                    waited_any,
+                    Ok(Ok(HandedOver { migration: m, cell: c })) if m == new_migration && c == child
+                ),
+                "WaitEphemeralHandOver(cell, 0) must stay at newer migration {new_migration:#x}, got {waited_any:?}"
             );
         }
 
