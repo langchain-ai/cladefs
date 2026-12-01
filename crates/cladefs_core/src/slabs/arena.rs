@@ -159,6 +159,9 @@ pub(super) struct ArenaState {
     pub wedged: u64,
     /// Whether it was removed: it gives no run from then on.
     pub retired: bool,
+    /// Per-arena monotonic generation bumped under `arena.state` when `sweep_spares` drains
+    /// spares on shred/gap, linearizing spare checkouts, sweeps, and releases (review 295 #1723).
+    pub sweep_gen: u64,
 }
 
 /// A run taken ([`ArenaState::take`]): the run; the size its object grows to, in slabs, if it
@@ -197,6 +200,7 @@ impl ArenaState {
             quarantined: 0,
             wedged: 0,
             retired: false,
+            sweep_gen: 0,
         }
     }
 

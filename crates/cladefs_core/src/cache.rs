@@ -1009,9 +1009,11 @@ fn let_go_least_used(
     extents: &mut HashMap<(ArenaId, ExtentId), Cached>,
     most: usize,
 ) -> Vec<Cached> {
-    // Those no cell open reads first, which none asks for but to cache them anew.
+    // Those no cell open reads first, which none asks for but to cache them anew. Keep a public
+    // wrapper indexed while its `Promoted::from` tenant source still has external owners so later
+    // `forget()` calls can still reach and revoke it (review 295 finding 1720).
     let mut idle: Vec<((bool, u64), (ArenaId, ExtentId))> = (extents.iter())
-        .filter(|(_, cached)| Arc::strong_count(&cached.extent) == 1)
+        .filter(|(_, cached)| cached.extent.is_trim_idle())
         .map(|(key, cached)| {
             let open = cached.holders.any_open();
             ((open, cached.extent.used.load(Ordering::Relaxed)), *key)
@@ -1217,6 +1219,13 @@ pub trait Contents: Send + Sync {
     /// cladefs: marks any auxiliary cached source extent's slabs to punch on eventual release
     /// without revoking or evicting live mappings (review 294 finding 1713).
     fn mark_slabs_for_punch(&self) {}
+
+    /// cladefs: whether any auxiliary cached source extent held by these contents is idle enough
+    /// for cache trimming (`false` while an external placement still holds `Promoted::from`, so
+    /// `forget()` can still reach and revoke it; review 295 finding 1720).
+    fn is_trim_idle(&self) -> bool {
+        true
+    }
 }
 
 /// The buffers page-ins read parts into before writing them into their slabs: a few kept, the
@@ -1493,6 +1502,11 @@ impl Contents for Promoted {
         if let Some(from) = from {
             from.mark_slabs_for_punch();
         }
+    }
+
+    fn is_trim_idle(&self) -> bool {
+        let from = self.from.with(Mutex::lock);
+        from.as_ref().is_none_or(|ext| Arc::strong_count(ext) == 1)
     }
 }
 
@@ -2028,6 +2042,12 @@ impl CachedExtent {
 
     fn evict_with_cause(&self, by_governor: bool) -> u64 {
         self.evict_pages_with_cause(0..u64::MAX, by_governor)
+    }
+
+    /// Whether this cached extent (and any auxiliary `Promoted::from` tenant source) has no
+    /// external owners and may be removed by cache trimming (review 295 finding 1720).
+    fn is_trim_idle(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1 && self.contents.is_trim_idle()
     }
 
     /// cladefs: marks every slab currently held by this extent (and any auxiliary promoted source)

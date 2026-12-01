@@ -309,13 +309,9 @@ pub(super) struct Node {
     /// punched, a cap changed, relief's pass for an arena done, relief gone (TASK-50.3). Every
     /// waiter wakes, as the waiters of one arena's may not be those of the next's.
     room: Pulse,
-    /// Monotonic generation bumped on every [`HostSlabs::release_all_spares`] sweep so slabs
-    /// populated before a shred/gap sweep (including delayed quarantine drops) are punched on
-    /// release rather than parked in arena spares (review 294 finding 1718).
-    spare_sweep_gen: AtomicU64,
     /// Runs whose punch failed, serialized with active retry count, backoff deadlines, and worker
     /// liveness so failed scrubs/releases are retried without spinning or starvation (review 289
-    /// #1661, review 290 #1668-#1671, review 294 #1714/#1715/#1719).
+    /// #1661, review 290 #1668-#1671, review 294 #1714/#1715/#1719, review 295 #1721/#1722).
     pending_scrub: Mutex<PendingScrubs>,
 }
 
@@ -335,6 +331,11 @@ struct PendingScrubs {
     next_spawn: Option<std::time::Instant>,
     #[cfg(not(any(feature = "shuttle", madsim)))]
     spawn_delay: std::time::Duration,
+    /// Persistent obligation to wake the eviction thread once if worker spawning is backed off or
+    /// fails after an empty -> non-empty transition, stored inside `pending_scrub` so concurrent
+    /// enqueues cannot lose the wakeup (review 295 finding 1721).
+    #[cfg(not(any(feature = "shuttle", madsim)))]
+    reliever_wake_needed: bool,
 }
 
 impl Default for PendingScrubs {
@@ -350,6 +351,8 @@ impl Default for PendingScrubs {
             next_spawn: None,
             #[cfg(not(any(feature = "shuttle", madsim)))]
             spawn_delay: SCRUB_RETRY_INITIAL,
+            #[cfg(not(any(feature = "shuttle", madsim)))]
+            reliever_wake_needed: false,
         }
     }
 }
@@ -413,6 +416,7 @@ impl Drop for ScrubWorkerGuard {
         let wake_reliever = {
             let mut state = node.pending_scrub.lock().unwrap_or_else(|e| e.into_inner());
             state.worker_active = false;
+            state.reliever_wake_needed = false;
             if !state.slabs.is_empty() && state.next_retry.is_none() {
                 state.next_retry = Some(std::time::Instant::now() + state.retry_delay);
             }
@@ -463,23 +467,22 @@ impl Node {
             keep_spares: AtomicBool::new(true),
             alloc_failed_no_mem: AtomicBool::new(false),
             room: Pulse::new(),
-            spare_sweep_gen: AtomicU64::new(0),
             pending_scrub: Mutex::new(PendingScrubs::default()),
         }
     }
 
     /// Ensures the background scrub retry thread is running whenever `pending_scrub.slabs` is
     /// non-empty, applying exponential backoff to failed thread spawns (review 290 #1670, review
-    /// 293 #1707, review 294 #1714/#1715). When `signal_reliever` is `true` and no worker is
-    /// active, wakes the eviction thread once (on empty -> non-empty transition) so it arms its
-    /// backoff timer without spinning.
-    fn ensure_scrub_worker(self: &Arc<Self>, signal_reliever: bool) {
+    /// 293 #1707, review 294 #1714/#1715, review 295 #1721). Couples the fallback reliever wake
+    /// obligation (`reliever_wake_needed`) to `pending_scrub` state so concurrent enqueues never
+    /// lose the wakeup while sustained arrivals cannot spam signals or spin the eviction thread.
+    fn ensure_scrub_worker(self: &Arc<Self>) {
         #[cfg(not(any(feature = "shuttle", madsim)))]
         {
             let now = std::time::Instant::now();
             enum SpawnAction {
                 Skip,
-                BackedOff,
+                BackedOff(bool),
                 Spawn,
             }
             let action = {
@@ -487,7 +490,8 @@ impl Node {
                 if state.slabs.is_empty() || state.worker_active {
                     SpawnAction::Skip
                 } else if state.next_spawn.is_some_and(|at| now < at) {
-                    SpawnAction::BackedOff
+                    let wake = std::mem::take(&mut state.reliever_wake_needed);
+                    SpawnAction::BackedOff(wake)
                 } else {
                     state.worker_active = true;
                     SpawnAction::Spawn
@@ -495,8 +499,8 @@ impl Node {
             };
             match action {
                 SpawnAction::Skip => return,
-                SpawnAction::BackedOff => {
-                    if signal_reliever && let Some(reliever) = self.reliever() {
+                SpawnAction::BackedOff(wake) => {
+                    if wake && let Some(reliever) = self.reliever() {
                         reliever.signal();
                     }
                     return;
@@ -530,23 +534,23 @@ impl Node {
                     let mut state = self.pending_scrub.lock().unwrap();
                     state.next_spawn = None;
                     state.spawn_delay = SCRUB_RETRY_INITIAL;
+                    state.reliever_wake_needed = false;
                 }
                 Err(_) => {
-                    {
+                    let wake = {
                         let mut state = self.pending_scrub.lock().unwrap();
                         state.worker_active = false;
                         let delay = state.spawn_delay;
                         state.next_spawn = Some(now + delay);
                         state.spawn_delay = (delay * 2).min(SCRUB_RETRY_MAX);
-                    }
-                    if signal_reliever && let Some(reliever) = self.reliever() {
+                        std::mem::take(&mut state.reliever_wake_needed)
+                    };
+                    if wake && let Some(reliever) = self.reliever() {
                         reliever.signal();
                     }
                 }
             }
         }
-        #[cfg(any(feature = "shuttle", madsim))]
-        let _ = signal_reliever;
     }
 
     /// How long the eviction thread should wait before running a fallback scrub retry when no
@@ -610,15 +614,21 @@ impl Node {
             pending
         };
         let mut guard = ScrubInFlightGuard::new(&self.pending_scrub, pending);
-        while let Some(mut held) = guard.remaining.pop_front() {
-            if let Some(owned) = Arc::get_mut(&mut held) {
+        // Keep the active item owned inside `guard.remaining` across `try_final_punch` /
+        // `depopulate` so if processing unwinds, `ScrubInFlightGuard` re-queues it safely after
+        // `PunchingGuard` / `PopulatedRestoreGuard` restore slot/populated invariants (review 295
+        // finding 1722).
+        while let Some(held) = guard.remaining.front_mut() {
+            let done = if let Some(owned) = Arc::get_mut(held) {
                 // Sole owner (no remaining `PartSlab` or `Quarantined` reference): complete the
                 // punch and free the arena slot in one single syscall so a second punch on drop
                 // cannot strand the slot (review 294 finding 1719).
-                if !owned.try_final_punch() {
-                    guard.still_unpunched.push(held);
-                }
-            } else if held.depopulate() != DepopulateOutcome::Punched {
+                owned.try_final_punch()
+            } else {
+                held.depopulate() == DepopulateOutcome::Punched
+            };
+            let held = guard.remaining.pop_front().expect("front item remained queued");
+            if !done {
                 guard.still_unpunched.push(held);
             }
         }
@@ -630,12 +640,20 @@ impl Node {
             if state.slabs.is_empty() {
                 state.next_retry = None;
                 state.retry_delay = SCRUB_RETRY_INITIAL;
+                #[cfg(not(any(feature = "shuttle", madsim)))]
+                {
+                    state.reliever_wake_needed = false;
+                }
                 false
             } else {
                 if from_reliever {
                     let delay = state.retry_delay;
                     state.next_retry = Some(std::time::Instant::now() + delay);
                     state.retry_delay = (delay * 2).min(SCRUB_RETRY_MAX);
+                    #[cfg(not(any(feature = "shuttle", madsim)))]
+                    {
+                        state.reliever_wake_needed = false;
+                    }
                 } else if state.next_retry.is_none() {
                     let delay = state.retry_delay;
                     state.next_retry = Some(std::time::Instant::now() + delay);
@@ -644,26 +662,28 @@ impl Node {
             }
         };
         if need_worker {
-            self.ensure_scrub_worker(false);
+            self.ensure_scrub_worker();
         }
     }
 
     /// Enqueues a run whose punch failed so scrubbing and capacity/slot reclamation are retried
     /// until `Punched` succeeds (review 289 #1661, review 290 #1670, review 293 #1706/#1707,
-    /// review 294 #1714). Preserves any existing queue deadline and backoff so sustained arrivals
-    /// cannot starve older queued entries.
+    /// review 294 #1714, review 295 #1721). Preserves any existing queue deadline and backoff so
+    /// sustained arrivals cannot starve older queued entries.
     fn defer_failed_scrub(self: &Arc<Self>, held: Arc<Held>) {
-        let was_empty = {
+        {
             let mut state = self.pending_scrub.lock().unwrap();
-            let was_empty = state.slabs.is_empty();
+            #[cfg(not(any(feature = "shuttle", madsim)))]
+            if state.slabs.is_empty() {
+                state.reliever_wake_needed = true;
+            }
             state.slabs.push(held);
             if state.next_retry.is_none() {
                 state.retry_delay = SCRUB_RETRY_INITIAL;
                 state.next_retry = Some(std::time::Instant::now() + SCRUB_RETRY_INITIAL);
             }
-            was_empty
-        };
-        self.ensure_scrub_worker(was_empty);
+        }
+        self.ensure_scrub_worker();
     }
 
     fn reliever(&self) -> Option<&relief::Reliever> {
@@ -810,15 +830,17 @@ impl Arena {
     /// being punched that would make it room, whatever `wait` says, as they are as good as free.
     fn alloc(self: &Arc<Self>, pages: u16, wait: Wait) -> Result<PartSlab, NoMemory> {
         let node = &self.node;
-        let (Taken { run, spare, .. }, grew) = self.with_room(pages, wait, |state, waits| {
-            let taken = state.take(pages, waits, |need| node.reserve(need))?;
-            let grew = self.grow_for(&taken);
-            Ok((taken, grew))
-        })?;
+        let (Taken { run, spare, .. }, grew, sweep_gen) =
+            self.with_room(pages, wait, |state, waits| {
+                let taken = state.take(pages, waits, |need| node.reserve(need))?;
+                let sweep_gen = state.sweep_gen;
+                let grew = self.grow_for(&taken);
+                Ok((taken, grew, sweep_gen))
+            })?;
         if spare {
             node.spares.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
         }
-        let slab = PartSlab::new(self.clone(), run, true);
+        let slab = PartSlab::new(self.clone(), run, true, sweep_gen);
         if let Err(err) = grew {
             log::error!("cladefs: growing {:?}'s memory object: {err}", self.id);
             return Err(NoMemory);
@@ -830,13 +852,14 @@ impl Arena {
     /// memory, which neither cap counts, until it is populated ([`PartSlab::populate`]). Fails
     /// only of an arena removed, or an object that can't grow.
     fn place(self: &Arc<Self>, pages: u16) -> Result<PartSlab, NoMemory> {
-        let (taken, grew) = {
+        let (taken, grew, sweep_gen) = {
             let mut state = self.state.lock().unwrap();
             let taken = state.place(pages).map_err(|_| NoMemory)?;
+            let sweep_gen = state.sweep_gen;
             let grew = self.grow_for(&taken);
-            (taken, grew)
+            (taken, grew, sweep_gen)
         };
-        let slab = PartSlab::new(self.clone(), taken.run, false);
+        let slab = PartSlab::new(self.clone(), taken.run, false, sweep_gen);
         if let Err(err) = grew {
             log::error!("cladefs: growing {:?}'s memory object: {err}", self.id);
             return Err(NoMemory);
@@ -856,11 +879,13 @@ impl Arena {
     }
 
     /// cladefs: populates `run`, placed, as a part is to be paged in there: as [`Arena::alloc`]
-    /// waits for room for a run, waiting for room for its pages.
-    fn populate(self: &Arc<Self>, run: Run, wait: Wait) -> Result<(), NoMemory> {
+    /// waits for room for a run, waiting for room for its pages, returning the arena's `sweep_gen`
+    /// observed under its state lock (review 295 finding 1723).
+    fn populate(self: &Arc<Self>, run: Run, wait: Wait) -> Result<u64, NoMemory> {
         let node = &self.node;
         self.with_room(run.pages, wait, |state, waits| {
-            state.populate(run, waits, |need| node.reserve(need))
+            state.populate(run, waits, |need| node.reserve(need))?;
+            Ok(state.sweep_gen)
         })
     }
 
@@ -1011,11 +1036,11 @@ impl Arena {
         }
     }
 
-    /// Frees `run`, which it gave: kept as a spare if it `may_spare` and no `release_all_spares`
-    /// sweep occurred since `populated_sweep_gen`, or punched, here and now, outside its lock.
-    /// Checking `spare_sweep_gen` under `self.state` linearizes spare insertion against
-    /// `release_all_spares` (which bumps `spare_sweep_gen` before locking `self.state`; review
-    /// 294 finding 1718). cladefs: one not `populated` makes no room (board 14629).
+    /// Frees `run`, which it gave: kept as a spare if it `may_spare` and no `sweep_spares`
+    /// occurred on this arena since `populated_sweep_gen`, or punched, here and now, outside its
+    /// lock. Checking per-arena `state.sweep_gen` under `self.state` linearizes spare checkouts,
+    /// sweeps, and releases on a single mutex (review 294 #1718, review 295 #1723). cladefs: one
+    /// not `populated` makes no room (board 14629).
     fn free(
         self: &Arc<Self>,
         run: Run,
@@ -1028,7 +1053,7 @@ impl Arena {
         node.clear_total_backoff();
         let freed = {
             let mut state = self.state.lock().unwrap();
-            let swept = node.spare_sweep_gen.load(Ordering::Acquire) != populated_sweep_gen;
+            let swept = state.sweep_gen != populated_sweep_gen;
             let keep = may_spare
                 && !swept
                 && node.keep_spares.load(Ordering::Relaxed)
@@ -1121,8 +1146,35 @@ impl Arena {
 
     /// Attempts a single-syscall final release (`free` + `punch` + `punched`) for an exclusively
     /// owned queued [`Held`], avoiding a redundant second punch on drop that could strand the slot
-    /// (review 294 finding 1719). Returns `true` iff the slot was punched free.
+    /// (review 294 #1719) and reclaiming `Slot::Punching` on unwind via an RAII guard so `Held`
+    /// remains valid if logging or I/O panics (review 295 #1722). Returns `true` iff the slot was
+    /// punched free.
     fn try_free_punch(&self, run: Run, populated: bool, zeroed: &AtomicBool) -> bool {
+        struct PunchingGuard<'a> {
+            arena: &'a Arena,
+            run: Run,
+            populated: bool,
+            active: bool,
+        }
+        impl Drop for PunchingGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.arena
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reclaim_punching(self.run, self.populated);
+                    if self.populated {
+                        self.arena
+                            .node
+                            .punching
+                            .fetch_sub(u64::from(self.run.pages), Ordering::Relaxed);
+                    }
+                    self.arena.node.pulse();
+                }
+            }
+        }
+
         let node = &self.node;
         {
             let mut state = self.state.lock().unwrap();
@@ -1132,6 +1184,7 @@ impl Arena {
                 node.punching.fetch_add(u64::from(run.pages), Ordering::Relaxed);
             }
         }
+        let mut punching_guard = PunchingGuard { arena: self, run, populated, active: true };
         let ps = page_size();
         let offset = Self::offset(run);
         let len = u64::from(run.pages) * ps;
@@ -1159,15 +1212,12 @@ impl Arena {
             } else {
                 log::warn!("cladefs: retrying final punch of {run:?} of {:?}: {err}", self.id);
             }
-            self.state.lock().unwrap().reclaim_punching(run, populated);
-            if populated {
-                node.punching.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
-            }
-            node.pulse();
+            drop(punching_guard);
             return false;
         }
         zeroed.store(false, Ordering::Release);
         let released = self.state.lock().unwrap().punched(run, true, populated);
+        punching_guard.active = false;
         node.released(released);
         if populated {
             node.punching.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
@@ -1183,8 +1233,22 @@ impl Arena {
     /// transient failure (review 290 #1668, review 291 #1683/#1685). Returns how many spares were
     /// punched free.
     fn release_spares(self: &Arc<Self>) -> usize {
+        self.drain_spares(false)
+    }
+
+    /// Like [`Arena::release_spares`], and advances this arena's `sweep_gen` under `self.state`
+    /// atomically with draining spares so no spare checked out before the sweep or delayed in
+    /// quarantine can return to `spares` after the sweep (review 294 #1718, review 295 #1723).
+    fn sweep_spares(self: &Arc<Self>) -> usize {
+        self.drain_spares(true)
+    }
+
+    fn drain_spares(self: &Arc<Self>, advance_sweep_gen: bool) -> usize {
         let spares = {
             let mut state = self.state.lock().unwrap();
+            if advance_sweep_gen {
+                state.sweep_gen = state.sweep_gen.saturating_add(1);
+            }
             let spares = state.release_spares();
             let pages = spares.len() as u64 * u64::from(slab_pages());
             self.node.spares.fetch_sub(pages, Ordering::Relaxed);
@@ -1243,9 +1307,9 @@ struct Held {
     /// per slab so a repeated `CachedExtent::revoke()` cannot bypass an in-flight quarantine wait
     /// (review 293 finding 1705).
     revoked_depopulate_claimed: AtomicBool,
-    /// `Node::spare_sweep_gen` observed when this run was populated: if a shred or events-gap
-    /// spare sweep ran afterward, `Held::drop` forces a punch instead of parking in spares
-    /// (review 294 finding 1718).
+    /// `ArenaState::sweep_gen` observed under `arena.state` when this run was allocated/populated:
+    /// if a shred or events-gap spare sweep ran afterward, `Arena::free` forces a punch instead of
+    /// parking in spares (review 294 #1718, review 295 #1723).
     populated_sweep_gen: AtomicU64,
     /// Set by [`Held::try_final_punch`] once the arena slot is already punched free so `Drop`
     /// does not issue a redundant second punch (review 294 finding 1719).
@@ -1275,14 +1339,25 @@ enum DepopulateOutcome {
 
 impl Held {
     fn depopulate(&self) -> DepopulateOutcome {
+        struct PopulatedRestoreGuard<'a>(&'a AtomicBool, bool);
+        impl Drop for PopulatedRestoreGuard<'_> {
+            fn drop(&mut self) {
+                if self.1 {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+        }
+
         if self
             .run_populated
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
+            // Restore `run_populated = true` even if `arena.depopulate` unwinds (review 295 #1722).
+            let mut restore = PopulatedRestoreGuard(&self.run_populated, true);
             let outcome = self.arena.depopulate(self.run, &self.zeroed);
-            if outcome != DepopulateOutcome::Punched {
-                self.run_populated.store(true, Ordering::Release);
+            if outcome == DepopulateOutcome::Punched {
+                restore.1 = false;
             }
             return outcome;
         }
@@ -1327,8 +1402,7 @@ impl std::fmt::Debug for PartSlab {
 }
 
 impl PartSlab {
-    fn new(arena: Arc<Arena>, run: Run, populated: bool) -> Self {
-        let sweep_gen = arena.node.spare_sweep_gen.load(Ordering::Acquire);
+    fn new(arena: Arc<Arena>, run: Run, populated: bool, sweep_gen: u64) -> Self {
         let held = Arc::new(Held {
             arena,
             run,
@@ -1357,9 +1431,8 @@ impl PartSlab {
             held.zeroed.store(false, Ordering::Release);
             return Ok(());
         }
-        held.arena.populate(held.run, wait)?;
-        held.populated_sweep_gen
-            .store(held.arena.node.spare_sweep_gen.load(Ordering::Acquire), Ordering::Release);
+        let sweep_gen = held.arena.populate(held.run, wait)?;
+        held.populated_sweep_gen.store(sweep_gen, Ordering::Release);
         held.zeroed.store(false, Ordering::Release);
         held.run_populated.store(true, Ordering::Release);
         Ok(())
@@ -1603,17 +1676,17 @@ impl HostSlabs {
     }
 
     /// cladefs: punches every spare slab across all arenas of this host (board 15087, review 288
-    /// finding 1656), bumps `spare_sweep_gen` so in-flight quarantined slabs populated before this
-    /// sweep also punch on release (review 294 finding 1718), and retries any deferred failed
-    /// scrubs so no unpunched plaintext can survive cell shred or key revocation.
+    /// finding 1656), advances each arena's `sweep_gen` under its mutex while draining spares so
+    /// checked-out or quarantined pre-sweep slabs also punch on release (review 294 #1718, review
+    /// 295 #1723), and retries any deferred failed scrubs so no unpunched plaintext can survive
+    /// cell shred or key revocation.
     pub fn release_all_spares(&self) -> usize {
         let Some(node) = self.node.get() else {
             return 0;
         };
-        node.spare_sweep_gen.fetch_add(1, Ordering::AcqRel);
         node.retry_pending_scrubs();
         let arenas: Vec<Arc<Arena>> = node.arenas.lock().unwrap().0.values().cloned().collect();
-        arenas.into_iter().map(|arena| arena.release_spares()).sum()
+        arenas.into_iter().map(|arena| arena.sweep_spares()).sum()
     }
 
     pub fn arena_fd(&self, arena: ArenaId) -> Option<Arc<OwnedFd>> {
