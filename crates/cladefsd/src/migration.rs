@@ -258,13 +258,15 @@ impl IncomingEvents {
         self.outcomes.remove(&cell);
     }
 
-    fn note_accepted(&mut self, migration: u64, cell: CellId) {
+    fn note_accepted(&mut self, migration: u64, cell: CellId, update_cell_outcome: bool) {
         if self.active.get(&cell).is_some_and(|&m| m == migration) {
             self.active.remove(&cell);
         }
         let now = tokio::time::Instant::now();
         let outcome = IncomingOutcome::Accepted(HandedOver { migration, cell });
-        self.outcomes.insert(cell, (now, outcome.clone()));
+        if update_cell_outcome && !self.active.contains_key(&cell) {
+            self.outcomes.insert(cell, (now, outcome.clone()));
+        }
         self.outcomes_by_id.insert(migration, (cell, now, outcome));
         self.trim_cap();
     }
@@ -368,8 +370,8 @@ impl State {
         self.bump_incoming();
     }
 
-    fn note_incoming_accepted(&self, migration: u64, cell: CellId) {
-        self.incoming.lock().unwrap().note_accepted(migration, cell);
+    fn note_incoming_accepted(&self, migration: u64, cell: CellId, update_cell_outcome: bool) {
+        self.incoming.lock().unwrap().note_accepted(migration, cell, update_cell_outcome);
         self.bump_incoming();
     }
 
@@ -2695,16 +2697,19 @@ pub(super) mod target {
         Ok(true)
     }
 
-    /// Post-acceptance completion shared by `take_over` and `finish_accepted` (board 15206):
-    /// registers the accepted cell path in the disk pool when present, clears target-side
-    /// migration staging state, and marks the incoming migration accepted so `WaitEphemeralHandOver`
-    /// waiters wake immediately.
+    /// Post-acceptance completion shared by `take_over` and `finish_accepted` (board 15206,
+    /// review 352 #2072): registers the accepted cell path in the disk pool when present, clears
+    /// target-side migration staging state, and records acceptance. Only updates the cell-wide
+    /// `WaitEphemeralHandOver(cell, 0)` outcome when `path.is_some()` (the cell is still owned on
+    /// this host); a late historical retry for a cell that already moved on records acceptance by
+    /// migration ID without overwriting a newer cell-wide outcome.
     fn complete_accepted(daemon: &Daemon, migration: u64, child: CellId, path: Option<PathBuf>) {
+        let update_cell_outcome = path.is_some();
         if let (Some(pool), Some(path)) = (daemon.disk_pool(), path) {
             pool.register_cell(child, path);
         }
         forget(daemon, migration);
-        daemon.migrations.note_incoming_accepted(migration, child);
+        daemon.migrations.note_incoming_accepted(migration, child, update_cell_outcome);
     }
 
     /// Removes any files in `staged` not named in `files`: segments pre-copied in an earlier round
@@ -2855,8 +2860,7 @@ pub(super) mod target {
                     let taken = Entry { migrating: None, ..entry.clone() };
                     host.note(&taken).map_err(|err| status("noting the cell", err))
                 })?;
-                forget(daemon, migration);
-                daemon.migrations.note_incoming_accepted(migration, entry.child);
+                complete_accepted(daemon, migration, entry.child, Some(entry.path.clone()));
                 return Ok(());
             }
         }
@@ -4734,6 +4738,72 @@ pub(super) mod target {
             assert!(
                 matches!(waited_any, Ok(Ok(HandedOver { cell: c, .. })) if c == child),
                 "WaitEphemeralHandOver(migration=0) hung or failed after accepted retry: {waited_any:?}"
+            );
+        }
+
+        /// Review 352 #2072: when a late hand-over retry arrives for an older accepted migration
+        /// whose cell has already moved on (`noted_taken` returns `None`), it must record
+        /// acceptance by migration ID without overwriting a newer migration's cell-wide outcome
+        /// for `WaitEphemeralHandOver(cell, 0)`.
+        #[test]
+        fn late_historical_accepted_retry_does_not_overwrite_newer_migration_failure() {
+            let daemon = Daemon::new();
+            daemon.serving.send_replace(true);
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            let old_migration = 0x71;
+            let new_migration = 0x72;
+            let cell = root.join("vm-late-retry");
+            let prepared = prepare_of(old_migration, &cell);
+            let child = CellId { tenant: prepared.tenant, id: prepared.cell };
+
+            // Historical acceptance record for `old_migration`, while the cell itself has already
+            // left this host (no journal entry for `child`).
+            host.accept(old_migration, child).unwrap();
+            assert!(host.entry(child).unwrap().is_none());
+
+            // A newer migration for `child` subsequently fails on this host.
+            daemon.migrations.note_incoming_failed(
+                child,
+                new_migration,
+                Errno::EIO,
+                "newer migration failed".into(),
+            );
+
+            // A late `finish_accepted` retry for `old_migration` runs while `noted_taken == None`.
+            runtime.block_on(finish_accepted(&daemon, &host, old_migration)).unwrap();
+
+            // Explicit `WaitEphemeralHandOver(child, old_migration)` still reports `old_migration`
+            // accepted.
+            let waited_old = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, child, old_migration),
+                )
+                .await
+            });
+            assert!(
+                matches!(
+                    waited_old,
+                    Ok(Ok(HandedOver { migration: m, cell: c })) if m == old_migration && c == child
+                ),
+                "explicit WaitEphemeralHandOver(old_migration) should succeed: {waited_old:?}"
+            );
+
+            // Cell-wide `WaitEphemeralHandOver(child, 0)` must STILL report `new_migration`'s
+            // failure rather than falsely reporting success for the absent cell.
+            let waited_any = runtime.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_millis(300),
+                    super::super::wait_hand_over_on(&daemon, child, 0),
+                )
+                .await
+            });
+            assert!(
+                matches!(waited_any, Ok(Err(_))),
+                "WaitEphemeralHandOver(cell, 0) must preserve newer migration failure, got {waited_any:?}"
             );
         }
 

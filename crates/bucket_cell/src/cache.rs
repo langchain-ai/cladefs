@@ -312,8 +312,9 @@ struct Shard {
     /// The keys of files dropped from the index whose unlinks are pending: superseded copies on an
     /// offline or failing shard (board 14755), or failed-write/corrupt removals that hit `EIO`
     /// (board 15049). Each stays `removing` in its index, so nothing is kept at its key here,
-    /// until a drain unlinks it ([`Shard::drain_superseded`]).
-    pending_forgets: Mutex<Vec<String>>,
+    /// until a drain unlinks it ([`Shard::drain_superseded`]). Stored as a `HashSet` for O(1)
+    /// membership checks during cold shard recovery (review 352 #2074).
+    pending_forgets: Mutex<HashSet<String>>,
     /// The directory, locked, so that no other cache opens it while this one has it (`None` while
     /// an offline-at-boot shard awaits initialization).
     lock: Mutex<Option<host_fs::Flock>>,
@@ -805,7 +806,7 @@ impl Shard {
             versions,
             superseding,
             health: ShardHealthState::new(),
-            pending_forgets: Mutex::new(Vec::new()),
+            pending_forgets: Mutex::new(HashSet::new()),
             lock: Mutex::new(Some(flock)),
         };
         shard.set_limit(u64::MAX)?;
@@ -835,7 +836,7 @@ impl Shard {
             versions,
             superseding,
             health: ShardHealthState::offline(),
-            pending_forgets: Mutex::new(Vec::new()),
+            pending_forgets: Mutex::new(HashSet::new()),
             lock: Mutex::new(None),
         }
     }
@@ -869,26 +870,34 @@ impl Shard {
         let mut found = Vec::new();
         self.files.walk(Path::new(""), &mut found)?;
         found.sort_by_key(|(_, found)| found.modified);
-        self.files.set_disk(disk.clone());
+        // Snapshot `pending_forgets` and build the new `Index` off-lock with O(1) `HashSet`
+        // lookups so healthy-shard adoptions never stall on a linear scan during recovery
+        // (board 15150, review 352 #2074).
+        let pending_snap: HashSet<String> = self.pending_forgets.lock().unwrap().clone();
+        let mut built = Index::new(disk.clone());
+        for (key, found) in found {
+            if pending_snap.contains(&key) {
+                built.removing.insert(key);
+            } else {
+                built.take(found.bytes());
+                built.insert(&key, found);
+            }
+        }
+        self.files.set_disk(disk);
         self.disk_id.store(disk_id, Ordering::Relaxed);
         self.disk_size.store(sample_size, Ordering::Relaxed);
         *lock_slot = Some(flock);
         {
-            // Exclude any keys already queued in `pending_forgets` while offline so stale
-            // superseded copies are never indexed into `kept.objects` (board 15150). Keep lock
-            // order `kept -> pending_forgets` and publish `initialized` while holding both locks
-            // so concurrent `drop_superseded` calls either queue before this scan or observe
-            // `initialized == true` and forget from `kept`.
+            // Keep lock order `kept -> pending_forgets`, apply any forgets queued after
+            // `pending_snap`, and publish `initialized` while holding both locks so concurrent
+            // `drop_superseded` calls either queue before this check or observe `initialized` and
+            // forget directly from `kept`.
             let mut kept = self.kept.lock().unwrap();
             let pending = self.pending_forgets.lock().unwrap();
-            kept.disk = disk;
-            for (key, found) in found {
-                if pending.iter().any(|p| p == &key) {
-                    kept.removing.insert(key);
-                } else {
-                    kept.take(found.bytes());
-                    kept.insert(&key, found);
-                }
+            *kept = built;
+            for key in pending.difference(&pending_snap) {
+                kept.forget(key);
+                kept.removing.insert(key.clone());
             }
             self.initialized.store(true, Ordering::Release);
         }
@@ -996,9 +1005,16 @@ impl Shard {
     }
 
     fn queue_pending_forget(&self, key: &str) {
-        let mut pending = self.pending_forgets.lock().unwrap();
-        if !pending.iter().any(|existing| existing == key) {
-            pending.push(key.to_owned());
+        self.pending_forgets.lock().unwrap().insert(key.to_owned());
+    }
+
+    /// Drops every currently indexed key on this shard and unlinks its file (queuing into
+    /// `pending_forgets` if unlink fails), used when a shard boots or recovers while another
+    /// shard's `superseding/` directory is unreadable (review 352 #2071).
+    fn invalidate_all(&self) {
+        let keys: Vec<String> = self.kept.lock().unwrap().objects.keys().cloned().collect();
+        for key in keys {
+            self.drop_superseded(&key, false);
         }
     }
 
@@ -1071,17 +1087,13 @@ impl Shard {
             }
         }
         let mut pending = self.pending_forgets.lock().unwrap();
-        for key in left {
-            if !pending.iter().any(|existing| existing == &key) {
-                pending.push(key);
-            }
-        }
+        pending.extend(left);
         gone
     }
 
     /// Whether the superseded copy at `key` is pending here.
     fn pending(&self, key: &str) -> bool {
-        self.pending_forgets.lock().unwrap().iter().any(|pending| pending == key)
+        self.pending_forgets.lock().unwrap().contains(key)
     }
 
     /// Marks, durably, that the object it is adopting at `key` supersedes other shards' copies.
@@ -1584,6 +1596,14 @@ impl Cache {
         let budgets = apportion(budget, &weights);
         let cache = Self { shards, total_budget: budget, versions_rr: AtomicUsize::new(0) };
         cache.drop_superseded_found()?;
+        // If any shard booted offline, its `superseding/` directory could not be scanned at
+        // startup; drop pre-boot cached objects on the online shards rather than risk serving
+        // stale entries superseded while the offline shard was last healthy (review 352 #2071).
+        if cache.shards.iter().any(|s| !s.is_initialized()) {
+            for shard in cache.shards.iter().filter(|s| s.is_initialized()) {
+                shard.invalidate_all();
+            }
+        }
         for (shard, shard_budget) in cache.shards.iter().zip(budgets) {
             if shard.is_initialized() {
                 shard.set_budget(shard_budget)?;
@@ -1598,14 +1618,20 @@ impl Cache {
     /// cache put off or failed to remove: its restart finds their files, indexed anew, beside the
     /// adopted objects (board 14755).
     fn drop_superseded_found(&self) -> io::Result<()> {
-        self.drop_superseded_found_including(None)
+        self.drop_superseded_found_including(None).map(|_| ())
     }
 
     /// Reconciles superseding markers across initialized non-offline shards (plus an optional
     /// newly initialized shard `include_offline` that is still held `Offline` until reconciliation
-    /// completes; board 15150). Queues superseded keys onto uninitialized shards via `may_hold`.
-    fn drop_superseded_found_including(&self, include_offline: Option<usize>) -> io::Result<()> {
+    /// completes; board 15150). Queues superseded keys onto uninitialized shards via `may_hold`,
+    /// and returns every marker key processed so callers can settle markers once `include_offline`
+    /// transitions out of `Offline` (review 352 #2073).
+    fn drop_superseded_found_including(
+        &self,
+        include_offline: Option<usize>,
+    ) -> io::Result<Vec<String>> {
         let mut first_err: Option<io::Error> = None;
+        let mut processed = Vec::new();
         for (at, shard) in self.shards.iter().enumerate() {
             if !shard.is_initialized() || (shard.health.is_offline() && include_offline != Some(at))
             {
@@ -1628,11 +1654,12 @@ impl Cache {
                     }
                 }
                 self.settle_superseding(&key);
+                processed.push(key);
             }
         }
         match first_err {
             Some(err) => Err(err),
-            None => Ok(()),
+            None => Ok(processed),
         }
     }
 
@@ -1662,16 +1689,28 @@ impl Cache {
     }
 
     /// Post-probe recovery hook: if `at` just completed cold initialization from an offline boot,
-    /// reconciles superseding markers across shards, enforces its budget, and drains deferred
-    /// forgets BEFORE transitioning shard `at` out of `Offline` so concurrent reads never observe
-    /// stale superseded copies (board 15150).
+    /// reconciles superseding markers across shards, invalidates unverified cold-walked entries if
+    /// any peer shard's markers could not be read (review 352 #2071), enforces its budget, drains
+    /// deferred forgets, transitions shard `at` out of `Offline`, and settles processed markers
+    /// (board 15150, review 352 #2073).
     fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
         if initialized_now {
-            if let Err(err) = self.drop_superseded_found_including(Some(at)) {
-                log::warn!(
-                    "cladefs: reconciling superseded copies after shard {at} recovery: {err}"
-                );
-                return;
+            let processed = match self.drop_superseded_found_including(Some(at)) {
+                Ok(keys) => keys,
+                Err(err) => {
+                    log::warn!(
+                        "cladefs: reconciling superseded copies after shard {at} recovery: {err}"
+                    );
+                    return;
+                }
+            };
+            let any_peer_unscanned = self
+                .shards
+                .iter()
+                .enumerate()
+                .any(|(i, s)| i != at && (!s.is_initialized() || s.health.is_offline()));
+            if any_peer_unscanned {
+                self.shards[at].invalidate_all();
             }
             let budget = self.shards[at].budget.load(Ordering::Relaxed);
             if let Err(err) = self.shards[at].set_budget(budget) {
@@ -1680,9 +1719,17 @@ impl Cache {
             self.shards[at].reconciled.store(true, Ordering::Release);
             self.drain(at);
             self.shards[at].health.on_io_success();
+            for key in processed {
+                self.settle_superseding(&key);
+            }
             return;
         }
         self.drain(at);
+        if let Ok(keys) = self.shards[at].superseding() {
+            for key in keys {
+                self.settle_superseding(&key);
+            }
+        }
     }
 
     /// Ranks shard indices for `key` by weighted rendezvous score (highest first), skipping
@@ -4039,5 +4086,83 @@ mod tests {
             served_tail.as_ref().is_some_and(|t| t.parts.frame == old.tail.parts.frame),
             served_part.as_deref() == Some(old.part(0)),
         );
+    }
+
+    /// Review 352 #2071 & #2073:
+    /// - #2071: When shard B recovers from an offline boot while shard A (holding a superseding
+    ///   marker for B's old copy) is still offline/uninitialized, B must invalidate its unverified
+    ///   cold-walked entries instead of serving stale bytes.
+    /// - #2073: When shard A subsequently recovers while all peers are online/reconciled, A's
+    ///   superseding marker is settled after unlinking any stale peer copies so it does not linger
+    ///   on disk.
+    #[test]
+    fn jbod_recovery_invalidates_unverified_cold_shard_and_settles_markers() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let dir_c = tempfile::tempdir().unwrap();
+        let wal = tempfile::tempdir().unwrap();
+        let dirs =
+            [dir_a.path().to_path_buf(), dir_b.path().to_path_buf(), dir_c.path().to_path_buf()];
+        let eio = io::Error::from_raw_os_error(libc::EIO);
+
+        // 1. Populate shard B with old V1 while A and C are offline, then shut down.
+        let old = Object::noise(OTHER, PART, 3);
+        let new = Object::noise(OTHER, PART, 4);
+        {
+            let initial = Cache::open_all(&dirs, 12 * PART).unwrap();
+            for idx in [0usize, 2usize] {
+                for _ in 0..OFFLINE_ERRORS {
+                    initial.shards[idx].health.on_io_error(dirs[idx].as_path(), &eio);
+                }
+            }
+            old.keep(&initial);
+            assert!(initial.shards[1].has_key(OTHER));
+        }
+
+        // 2. While B is offline, A adopts V2 (writing a durable superseding marker on A).
+        {
+            let host = crate::host::Host::new();
+            let shard_a = Shard::open_on(&host, &dirs[0], 4 * PART).unwrap();
+            let shard_b = Shard::open_offline(host.disks.clone(), &dirs[1], 4 * PART);
+            let shard_c = Shard::open_offline(host.disks.clone(), &dirs[2], 4 * PART);
+            let cache = Cache {
+                shards: vec![shard_a, shard_b, shard_c],
+                total_budget: 12 * PART,
+                versions_rr: AtomicUsize::new(0),
+            };
+            assert!(cache.adopt(OTHER, &new.write_to(wal.path())).unwrap());
+            assert!(cache.shards[0].has_key(OTHER));
+            assert!(!cache.shards[0].superseding().unwrap().is_empty());
+        }
+
+        // 3. Restart with only C online (A and B both start offline/uninitialized), then let B
+        //    recover ahead of A (#2071). B must not serve stale V1 while A is unreadable.
+        let host = crate::host::Host::new();
+        let shard_a = Shard::open_offline(host.disks.clone(), &dirs[0], 4 * PART);
+        let shard_b = Shard::open_offline(host.disks.clone(), &dirs[1], 4 * PART);
+        let shard_c = Shard::open_on(&host, &dirs[2], 4 * PART).unwrap();
+        let cache = Cache {
+            shards: vec![shard_a, shard_b, shard_c],
+            total_budget: 12 * PART,
+            versions_rr: AtomicUsize::new(0),
+        };
+        let init_b = cache.shards[1].probe().expect("shard B probe must succeed");
+        assert!(init_b);
+        cache.on_shard_recovered(1, init_b);
+        assert!(
+            cache.tail(OTHER).unwrap().is_none() && cache.part(OTHER, 0).unwrap().is_none(),
+            "recovering shard B must not serve stale V1 while shard A's markers are offline"
+        );
+
+        // 4. Now let shard A recover while B and C are online (#2073): A's superseding marker must
+        //    be settled once all shards are initialized and reconciled.
+        let init_a = cache.shards[0].probe().expect("shard A probe must succeed");
+        assert!(init_a);
+        cache.on_shard_recovered(0, init_a);
+        assert!(
+            cache.shards[0].superseding().unwrap().is_empty(),
+            "superseding marker on recovered shard A must be settled after full reconciliation"
+        );
+        assert_eq!(cache.part(OTHER, 0).unwrap().as_deref(), Some(new.part(0)));
     }
 }

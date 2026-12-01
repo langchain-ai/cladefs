@@ -912,6 +912,7 @@ pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate:
 /// Publishes `PeersUpdated` for `bucket` using a single identity/authority resolution
 /// (`bucket_cell::events::resolve_authority`, board 15441) so concurrent bucket formatting cannot
 /// pair provisional number `0` with a formatted root authority.
+#[cfg(any(not(madsim), test))]
 async fn publish_peers_on(
     bucket: &bucket_cell::object_bucket::RoutedBucket,
     addresses: Vec<String>,

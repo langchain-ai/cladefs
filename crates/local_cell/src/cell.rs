@@ -6411,4 +6411,55 @@ mod tests {
         assert_eq!(after_reopen, expected, "post-reopen read of sparse Packing::Own extent");
         reopened.close().await.unwrap();
     }
+
+    /// Review 352 #2070: abandoning a `Write` that wrote nonzero bytes into a sparse hole of an
+    /// open `Packing::Own` extent must not expose those bytes before commit, after commit, or
+    /// after reopen.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn abandoned_write_into_sparse_own_hole_reads_as_zeros_before_and_after_seal() {
+        let dir = crate::MemDir::new();
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let options = Options { large_extent: 4096, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let ext = ExtentId::new(cell_id.id, 1);
+
+        // 1. Finish a sparse own-extent write at offset 8192 (creating an 8192-byte sparse hole).
+        let tail = vec![0xA5u8; 4096];
+        cell.write(ext, 8192, &tail).await.unwrap();
+
+        // 2. Start a write covering `0..8192`, write nonzero bytes into the first sector, then
+        //    drop the `Write` handle without calling `finish` (abandoned write).
+        {
+            let write = cell.begin_write(ext, 0, 8192).await.unwrap();
+            let abandoned = vec![0xCCu8; 4096];
+            write.file.write_at(&abandoned, write.offset).unwrap();
+            drop(write);
+        }
+
+        let mut expected = vec![0u8; 12288];
+        expected[8192..12288].copy_from_slice(&tail);
+
+        // Pre-seal read must see exact zeros across `0..8192`.
+        let mut pre_seal = vec![0xFFu8; expected.len()];
+        cell.read(ext, 0, &mut pre_seal).unwrap();
+        assert_eq!(pre_seal, expected, "pre-seal read exposed abandoned bytes in sparse hole");
+
+        // Post-seal and post-reopen reads must also see exact zeros across `0..8192`.
+        cell.commit(None).await.unwrap();
+        let mut post_seal = vec![0xFFu8; expected.len()];
+        cell.read(ext, 0, &mut post_seal).unwrap();
+        assert_eq!(post_seal, expected, "post-seal read exposed abandoned bytes in sparse hole");
+        cell.close().await.unwrap();
+
+        let reopened = LocalCell::open(dir, options).unwrap();
+        let mut after_reopen = vec![0xFFu8; expected.len()];
+        reopened.read(ext, 0, &mut after_reopen).unwrap();
+        assert_eq!(
+            after_reopen, expected,
+            "post-reopen read exposed abandoned bytes in sparse hole"
+        );
+        reopened.close().await.unwrap();
+    }
 }

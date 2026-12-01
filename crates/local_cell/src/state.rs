@@ -1033,6 +1033,11 @@ struct Open<F> {
     /// Disjoint, coalesced `[start..end)` ranges in a `Packing::Own` raw file guaranteed to hold
     /// valid encrypted ciphertext on disk (board 15198).
     initialized: BTreeMap<u64, u64>,
+    /// Disjoint, coalesced `[start..end)` ranges in a `Packing::Own` raw file logically written by
+    /// finished guest writes, distinct from encrypted-zero sparse holes so abandoning a write into
+    /// a hole clears `initialized` on those hole sectors instead of publishing abandoned bytes
+    /// (review 352 #2070).
+    written: BTreeMap<u64, u64>,
     /// Active in-flight write ranges `[start..end)` on a `Packing::Own` raw file so concurrent
     /// sparse extensions never overwrite an in-progress write with zeros (board 15198).
     in_flight: Vec<(u64, u64)>,
@@ -1135,6 +1140,7 @@ impl<F> Uncommitted<F> {
                 overwritten: 0,
                 dirty_tail: None,
                 initialized: BTreeMap::new(),
+                written: BTreeMap::new(),
                 in_flight: Vec::new(),
             },
         );
@@ -1156,21 +1162,7 @@ impl<F> Uncommitted<F> {
             });
             // Any tail range past the extent end is no longer valid encrypted plaintext.
             let tail_end = offset.saturating_add(len);
-            let affected: Vec<(u64, u64)> = open
-                .initialized
-                .iter()
-                .filter(|&(&s, &e)| e > offset && s < tail_end)
-                .map(|(&s, &e)| (s, e))
-                .collect();
-            for (s, e) in affected {
-                open.initialized.remove(&s);
-                if s < offset {
-                    open.initialized.insert(s, offset);
-                }
-                if e > tail_end {
-                    open.initialized.insert(tail_end, e);
-                }
-            }
+            remove_interval(&mut open.initialized, offset, tail_end);
         }
     }
 
@@ -1225,52 +1217,42 @@ impl<F> Uncommitted<F> {
     /// Records that `start..end` in an open `Packing::Own` raw file now holds valid encrypted
     /// ciphertext on disk, coalescing adjacent or overlapping intervals (board 15198).
     pub fn mark_own_initialized(&mut self, extent: ExtentId, start: u64, end: u64) {
-        if start >= end {
-            return;
+        if let Some(open) = self.open.get_mut(&extent) {
+            insert_coalesced(&mut open.initialized, start, end);
         }
-        let Some(open) = self.open.get_mut(&extent) else {
-            return;
-        };
-        let mut merged_start = start;
-        let mut merged_end = end;
-        let mut to_remove = Vec::new();
-        if let Some((&prev_s, &prev_e)) = open.initialized.range(..=start).next_back()
-            && prev_e >= merged_start
-        {
-            merged_start = prev_s;
-            merged_end = merged_end.max(prev_e);
-            to_remove.push(prev_s);
-        }
-        for (&s, &e) in open.initialized.range(start..) {
-            if s > merged_end {
-                break;
-            }
-            merged_end = merged_end.max(e);
-            to_remove.push(s);
-        }
-        for s in to_remove {
-            open.initialized.remove(&s);
-        }
-        open.initialized.insert(merged_start, merged_end);
     }
 
     /// Registers an active in-flight write range on an open `Packing::Own` extent (board 15198).
+    /// Removes any sub-range of `start..end` that is not logically covered by a prior finished
+    /// guest write (`open.written`) from `open.initialized`, so neither concurrent reads nor a
+    /// subsequent seal after write abandonment can observe partially written bytes in a sparse
+    /// hole (review 352 #2070).
     pub fn begin_own_write(&mut self, extent: ExtentId, start: u64, end: u64) {
         if let Some(open) = self.open.get_mut(&extent) {
+            for (hole_s, hole_e) in uncovered_in(&open.written, start, end) {
+                remove_interval(&mut open.initialized, hole_s, hole_e);
+            }
             open.in_flight.push((start, end));
         }
     }
 
     /// Completes or abandons an in-flight write range on an open `Packing::Own` extent
-    /// (board 15198). Only a finished write is marked initialized.
+    /// (board 15198, review 352 #2070). Only a finished write is recorded in `written` and
+    /// `initialized`; abandoning a write clears any hole sub-range in `start..end` from
+    /// `initialized` so subsequent reads return zeros and sealing re-zeros those sectors on disk.
     pub fn end_own_write(&mut self, extent: ExtentId, start: u64, end: u64, succeeded: bool) {
-        if let Some(open) = self.open.get_mut(&extent)
-            && let Some(idx) = open.in_flight.iter().position(|&r| r == (start, end))
-        {
-            open.in_flight.swap_remove(idx);
-        }
-        if succeeded {
-            self.mark_own_initialized(extent, start, end);
+        if let Some(open) = self.open.get_mut(&extent) {
+            if let Some(idx) = open.in_flight.iter().position(|&r| r == (start, end)) {
+                open.in_flight.swap_remove(idx);
+            }
+            if succeeded {
+                insert_coalesced(&mut open.written, start, end);
+                insert_coalesced(&mut open.initialized, start, end);
+            } else {
+                for (hole_s, hole_e) in uncovered_in(&open.written, start, end) {
+                    remove_interval(&mut open.initialized, hole_s, hole_e);
+                }
+            }
         }
     }
 
@@ -1619,6 +1601,88 @@ impl Unreferenced {
     pub fn take(&mut self) -> Self {
         std::mem::take(self)
     }
+}
+
+/// Inserts `start..end` into a disjoint coalesced interval map, merging overlapping or touching
+/// neighbors.
+fn insert_coalesced(map: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut merged_start = start;
+    let mut merged_end = end;
+    let mut to_remove = Vec::new();
+    if let Some((&prev_s, &prev_e)) = map.range(..=start).next_back()
+        && prev_e >= merged_start
+    {
+        merged_start = prev_s;
+        merged_end = merged_end.max(prev_e);
+        to_remove.push(prev_s);
+    }
+    for (&s, &e) in map.range(start..) {
+        if s > merged_end {
+            break;
+        }
+        merged_end = merged_end.max(e);
+        to_remove.push(s);
+    }
+    for s in to_remove {
+        map.remove(&s);
+    }
+    map.insert(merged_start, merged_end);
+}
+
+/// Removes `start..end` from a disjoint coalesced interval map, splitting any interval that spans
+/// across it.
+fn remove_interval(map: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
+    if start >= end {
+        return;
+    }
+    let mut affected = Vec::new();
+    if let Some((&prev_s, &prev_e)) = map.range(..start).next_back()
+        && prev_e > start
+    {
+        affected.push((prev_s, prev_e));
+    }
+    for (&s, &e) in map.range(start..end) {
+        affected.push((s, e));
+    }
+    for (s, e) in affected {
+        map.remove(&s);
+        if s < start {
+            map.insert(s, start);
+        }
+        if e > end {
+            map.insert(end, e);
+        }
+    }
+}
+
+/// Returns the sub-ranges of `start..end` not covered by `map`.
+fn uncovered_in(map: &BTreeMap<u64, u64>, start: u64, end: u64) -> Vec<(u64, u64)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let mut cursor = start;
+    if let Some((_, &prev_e)) = map.range(..=start).next_back()
+        && prev_e > cursor
+    {
+        cursor = prev_e.min(end);
+    }
+    let mut gaps = Vec::new();
+    for (&s, &e) in map.range(cursor..end) {
+        if s > cursor {
+            gaps.push((cursor, s));
+        }
+        cursor = cursor.max(e.min(end));
+        if cursor >= end {
+            break;
+        }
+    }
+    if cursor < end {
+        gaps.push((cursor, end));
+    }
+    gaps
 }
 
 #[cfg(test)]
