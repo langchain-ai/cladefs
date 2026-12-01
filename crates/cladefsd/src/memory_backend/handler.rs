@@ -2603,6 +2603,12 @@ impl Vm {
     /// over the closed cell directory (ephemeral -> bucket-backed), then reattaches the reopened
     /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
     fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
+        // Hold placement-aware cache identity for this cell BEFORE closing `self.memory` so an
+        // unrelated closed cell's `forget()` cannot revoke our still-mapped `CachedExtent`s during
+        // the pause, while a shred of this cell still revokes them and is caught on resume
+        // (review 300 finding 1751).
+        let placed = self.placed_memory_extents();
+        let swap_hold = self.cell().hold_for_swap(&placed);
         // Drop `blocks`, `cell`, then `embedded` (in field order) so `EmbeddedCell::drop` stops
         // `flush_behind`, flushes and closes `OpenCell`, and releases `daemon.table`.
         drop(self.memory.take());
@@ -2627,26 +2633,32 @@ impl Vm {
             }
         };
         self.memory = Some(MemoryHandle { blocks, cell, embedded });
-        let rebound = self.rebind_memory_extents();
+        let rebound = self.rebind_memory_extents(&placed);
+        drop(swap_hold);
         let _ = ack.send(rebound.clone());
         rebound
     }
 
-    /// Re-registers `self.cell()` on every `CachedExtent` still referenced by guest RAM or
-    /// restored `Mapped::Image` window pieces so parts evicted after a live promotion swap page
-    /// back in through the new bucket-backed `OpenCell` rather than the dropped ephemeral one.
-    fn rebind_memory_extents(&self) -> Result<(), String> {
-        let mut extents: BTreeSet<ExtentId> = BTreeSet::new();
+    /// Collects every distinct [`CachedExtent`] currently referenced by guest RAM or restored
+    /// `Mapped::Image` window pieces, deduplicated by `Arc` identity.
+    fn placed_memory_extents(&self) -> Vec<Arc<CachedExtent>> {
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let mut placed: Vec<Arc<CachedExtent>> = Vec::new();
+        let mut push = |cached: &Arc<CachedExtent>| {
+            if seen.insert(Arc::as_ptr(cached) as usize) {
+                placed.push(Arc::clone(cached));
+            }
+        };
         for region in &self.regions {
             match &region.kind {
                 RegionKind::GuestRam { nodes } => {
                     for piece in region.pieces.values() {
-                        extents.insert(piece.cached.extent());
+                        push(&piece.cached);
                     }
-                    for placed in nodes.values() {
-                        let items = placed.0.lock().unwrap_or_else(PoisonError::into_inner);
+                    for node in nodes.values() {
+                        let items = node.0.lock().unwrap_or_else(PoisonError::into_inner);
                         for (cached, _, _) in items.iter() {
-                            extents.insert(cached.extent());
+                            push(cached);
                         }
                     }
                 }
@@ -2658,19 +2670,35 @@ impl Vm {
                             },
                         );
                         if is_image {
-                            extents.insert(piece.cached.extent());
+                            push(&piece.cached);
                         }
                     }
                 }
                 RegionKind::Disk(_) => {}
             }
         }
+        placed
+    }
+
+    /// Re-registers `self.cell()` on every `CachedExtent` still referenced by guest RAM or
+    /// restored `Mapped::Image` window pieces so parts evicted after a live promotion swap page
+    /// back in through the new bucket-backed `OpenCell` rather than the dropped ephemeral one,
+    /// and verifies that none of those placed entries was revoked or replaced during the pause
+    /// (review 300 finding 1751).
+    fn rebind_memory_extents(&self, placed: &[Arc<CachedExtent>]) -> Result<(), String> {
         let cell = self.cell();
-        for extent in extents {
+        for cached in placed {
+            let extent = cached.extent();
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
-            self.runtime
+            let current = self
+                .runtime
                 .block_on(cell.rebind_cached(extent))
                 .map_err(|errno| format!("rebinding cached memory extent {extent:?}: {errno:?}"))?;
+            if !Arc::ptr_eq(&current, cached) || cached.is_revoked() {
+                return Err(format!(
+                    "cached memory extent {extent:?} was revoked or replaced during live promotion"
+                ));
+            }
         }
         Ok(())
     }
@@ -3821,13 +3849,14 @@ impl Vm {
             let (blocks, image_start, region_end) = match self.regions[index].disk() {
                 Some(disk) => (disk.blocks.clone(), 0u64, disk.size),
                 None => {
-                    // Open a clean pre-persist `BlockDevice` handle so we never read uncommitted
-                    // writes being staged onto `self.blocks` by `keep_private_pages` (review 281
-                    // finding 1612).
+                    // Open a clean read-only view of the pre-persist committed root so we never
+                    // read uncommitted writes staged onto `self.blocks` by `keep_private_pages`
+                    // AND never run `BlockDevice::open` orphan recovery, which would free extents
+                    // already staged by `keep_private_pages` (review 281 #1612, review 300 #1752).
                     let blocks = match clean_ram_blocks {
                         Some(b) => b.clone(),
                         None => {
-                            let opened = open_blocks(&self.memory().embedded)?;
+                            let opened = open_blocks_read_only(&self.memory().embedded)?;
                             clean_ram_blocks.insert(opened).clone()
                         }
                     };
@@ -4939,6 +4968,20 @@ pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevic
         embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
     BlockDevice::open(storage_device::DeviceHolder::new(device), block_device::Options::default())
         .map_err(|err| format!("its memory cell's image: {err:#}"))
+}
+
+/// Opens a read-only [`BlockDevice`] view of `embedded`'s last committed root without running
+/// orphan recovery or flushing the cell, safe alongside active `BlockDevice::stage()` batches
+/// (review 300 finding 1752).
+#[cfg(target_os = "linux")]
+fn open_blocks_read_only(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
+    let device =
+        embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
+    BlockDevice::open_read_only(
+        storage_device::DeviceHolder::new(device),
+        block_device::Options::default(),
+    )
+    .map_err(|err| format!("its memory cell's committed image: {err:#}"))
 }
 
 /// Writes the private pages a VM process with no userfaultfd sent with its persist, `pages` runs

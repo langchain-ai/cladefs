@@ -582,16 +582,26 @@ impl OpenCell {
         &self.path
     }
 
+    /// cladefs: holds this open cell's identity as an active cache holder on `placed` across a
+    /// brief live-promotion swap so an unrelated cell's `forget()` cannot revoke a still-mapped
+    /// extent while this `OpenCell` is closed, while shredding this cell still revokes it
+    /// (review 300 finding 1751).
+    pub fn hold_for_swap(
+        &self,
+        placed: &[Arc<crate::cache::CachedExtent>],
+    ) -> crate::cache::SwapHold {
+        self.host.cache().hold_for_swap(self.cell(), placed)
+    }
+
     /// cladefs: registers this open cell (`local` and `fetcher`) as an active holder of `extent`
-    /// in the host's extent cache if `extent` is held sealed here. Used after a live `ServeMemory`
-    /// handler swaps an ephemeral memory cell for its promoted bucket-backed cell so already-placed
-    /// `CachedExtent`s continue paging in after eviction.
-    pub async fn rebind_cached(&self, extent: ExtentId) -> Result<()> {
+    /// in the host's extent cache if `extent` is held sealed here, returning the live cache entry
+    /// so callers can verify identity against already-placed `CachedExtent` handles (review 300
+    /// finding 1751). Used after a live `ServeMemory` handler swaps an ephemeral memory cell for
+    /// its promoted bucket-backed cell so already-placed `CachedExtent`s continue paging in after
+    /// eviction.
+    pub async fn rebind_cached(&self, extent: ExtentId) -> Result<Arc<crate::cache::CachedExtent>> {
         match self.local.extent(extent).map_err(errno)? {
-            Some((len, false)) => {
-                let _ = self.cached(extent, len).await?;
-                Ok(())
-            }
+            Some((len, false)) => self.cached(extent, len).await,
             Some((_, true)) => Err(Errno::EPERM),
             None => Err(Errno::ENOENT),
         }

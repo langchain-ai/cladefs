@@ -388,6 +388,36 @@ struct Holder {
     cell: crate::CellId,
     local: Weak<LocalCell<HostDir>>,
     fetcher: Option<Weak<crate::bucket::HostFetcher>>,
+    /// Live hold registered while a handler temporarily closes its `LocalCell` during a live
+    /// promotion swap so an unrelated cell's `forget` cannot revoke an extent still placed by this
+    /// cell, while a `forget` matching `cell` still removes and revokes it (review 300 #1751).
+    swap_hold: Option<Weak<()>>,
+}
+
+impl Holder {
+    fn is_open(&self) -> bool {
+        self.local.strong_count() > 0
+            || self.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
+    }
+}
+
+/// Active hold keeping a paused handler's cell registered as an open holder on its placed
+/// [`CachedExtent`]s across a live promotion swap ([`ExtentCache::hold_for_swap`], review 300
+/// finding 1751).
+pub struct SwapHold {
+    token: Option<Arc<()>>,
+    holders: Vec<Weak<Holders>>,
+}
+
+impl Drop for SwapHold {
+    fn drop(&mut self) {
+        drop(self.token.take());
+        for holders in &self.holders {
+            if let Some(holders) = holders.upgrade() {
+                holders.drop_dead_swap_holds();
+            }
+        }
+    }
 }
 
 /// A [`Holder`] open still.
@@ -405,12 +435,20 @@ impl Holders {
     ) {
         let cell = local.description().cell;
         let mut state = self.0.with(Mutex::lock);
-        state.list.retain(|holder| holder.local.strong_count() > 0 || holder.cell != cell);
-        let closed = state.list.iter().filter(|h| h.local.strong_count() == 0).count();
+        state.list.retain(|holder| {
+            if holder.swap_hold.is_some() {
+                // Drop dead swap holds and supersede any active swap hold for the same cell now
+                // that its real `LocalCell` is open again (review 300 finding 1751).
+                holder.is_open() && holder.cell != cell
+            } else {
+                holder.is_open() || holder.cell != cell
+            }
+        });
+        let closed = state.list.iter().filter(|h| !h.is_open()).count();
         if closed > MAX_CLOSED_HOLDERS {
             let mut to_drop = closed - MAX_CLOSED_HOLDERS;
             state.list.retain(|holder| {
-                if to_drop > 0 && holder.local.strong_count() == 0 {
+                if to_drop > 0 && !holder.is_open() {
                     to_drop -= 1;
                     return false;
                 }
@@ -421,8 +459,24 @@ impl Holders {
         if !state.list.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local)))
         {
             let (local, fetcher) = (Arc::downgrade(local), fetcher.map(Arc::downgrade));
-            state.list.push(Holder { cell, local, fetcher });
+            state.list.push(Holder { cell, local, fetcher, swap_hold: None });
         }
+    }
+
+    fn add_swap_hold(&self, cell: crate::CellId, token: &Arc<()>) {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
+        state.list.push(Holder {
+            cell,
+            local: Weak::new(),
+            fetcher: None,
+            swap_hold: Some(Arc::downgrade(token)),
+        });
+    }
+
+    fn drop_dead_swap_holds(&self) {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
     }
 
     /// Adds those of `other` open still, as [`Holders::add`] does.
@@ -459,10 +513,7 @@ impl Holders {
             }
             true
         });
-        if !forgot
-            && state.closed_overflow
-            && !state.list.iter().any(|holder| holder.local.strong_count() > 0)
-        {
+        if !forgot && state.closed_overflow && !state.list.iter().any(Holder::is_open) {
             state.closed_overflow = false;
             forgot = true;
         }
@@ -473,8 +524,7 @@ impl Holders {
     /// [`MAX_CLOSED_HOLDERS`] and has no remaining open holders (review 290 finding 1667).
     fn take_idle_overflow(&self) -> bool {
         let mut state = self.0.with(Mutex::lock);
-        if state.closed_overflow && !state.list.iter().any(|holder| holder.local.strong_count() > 0)
-        {
+        if state.closed_overflow && !state.list.iter().any(Holder::is_open) {
             state.closed_overflow = false;
             return true;
         }
@@ -483,7 +533,7 @@ impl Holders {
 
     /// Whether one is open still.
     fn any_open(&self) -> bool {
-        self.0.with(Mutex::lock).list.iter().any(|holder| holder.local.strong_count() > 0)
+        self.0.with(Mutex::lock).list.iter().any(Holder::is_open)
     }
 
     /// Whether one open still, but `local`, holds `extent`.
@@ -745,6 +795,28 @@ impl ExtentCache {
         let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
         let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
+    }
+
+    /// cladefs: registers a temporary open-holder token for `cell` on every live cache entry
+    /// matching `placed` by identity (`Arc::ptr_eq`), protecting those entries against an unrelated
+    /// cell's `forget()` while `cell`'s `LocalCell` is briefly closed during a live promotion swap
+    /// while still allowing a `forget()` matching `cell` to remove and revoke them (review 300
+    /// finding 1751).
+    pub fn hold_for_swap(&self, cell: crate::CellId, placed: &[Arc<CachedExtent>]) -> SwapHold {
+        let token = Arc::new(());
+        let mut held = Vec::new();
+        let candidates: Vec<&Arc<CachedExtent>> =
+            placed.iter().filter(|cached| !cached.is_revoked()).collect();
+        let extents = self.extents.with(Mutex::lock);
+        for cached in candidates {
+            if let Some(entry) = extents.get(&(cached.arena, cached.extent))
+                && Arc::ptr_eq(&entry.extent, cached)
+            {
+                entry.holders.add_swap_hold(cell, &token);
+                held.push(Arc::downgrade(&entry.holders));
+            }
+        }
+        SwapHold { token: Some(token), holders: held }
     }
 
     /// The sealed `extent`, of `len` bytes, in this cache, of `cached_in`'s arena, cached from
@@ -1720,6 +1792,11 @@ impl CachedExtent {
     /// The extent this cached entry holds.
     pub fn extent(&self) -> ExtentId {
         self.extent
+    }
+
+    /// Whether this cached entry has been revoked by [`ExtentCache::forget`].
+    pub fn is_revoked(&self) -> bool {
+        self.parts.with(Mutex::lock).revoked
     }
 
     /// Notes that it is in use now: asked for, or faulted on, as a guest keeping its mapping asks
@@ -3399,6 +3476,7 @@ mod full_host {
             cell,
             local: Weak::new(),
             fetcher: None,
+            swap_hold: None,
         });
         let cache = crate::Host::process().cache();
         cache.extents.with(Mutex::lock).insert((ArenaId::DEFAULT, extent), entry);
@@ -3473,6 +3551,7 @@ mod full_host {
             cell,
             local: Weak::new(),
             fetcher: None,
+            swap_hold: None,
         });
         cache.extents.with(Mutex::lock).insert((tenant_id, extent), entry);
 
@@ -3788,6 +3867,61 @@ mod full_host {
             // Clean up before next iteration.
             cache.evict_least_used(None, |_| false);
         }
+    }
+
+    /// Review 300 finding 1751: a live promotion `SwapHold` keeps a paused cell's placed extent
+    /// alive across an unrelated closed cell's `forget()`, while a `forget()` matching the paused
+    /// cell itself still removes the swap hold and revokes the extent immediately.
+    #[test]
+    fn swap_hold_protects_against_unrelated_forget_but_allows_own_cell_shred() {
+        struct Zero;
+        impl Contents for Zero {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                buf.fill(0);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let host = crate::Host::process();
+        let cache = host.cache();
+        let ps = page_size();
+        let cell_a = crate::CellId { tenant: 1, id: 300_1751_1 };
+        let cell_b = crate::CellId { tenant: 1, id: 300_1751_2 };
+        let extent_id = ExtentId { cell: cell_a.id, sequence: 1 };
+        let holders = Arc::new(Holders::default());
+        let cached =
+            Arc::new(CachedExtent::new_on(cache, ArenaId::DEFAULT, extent_id, Box::new(Zero), ps));
+        cache.extents.with(Mutex::lock).insert(
+            (ArenaId::DEFAULT, extent_id),
+            Cached { extent: cached.clone(), holders: holders.clone() },
+        );
+
+        // Simulate closed holder for another cell (`cell_b`) plus an active SwapHold for `cell_a`.
+        holders.0.with(Mutex::lock).list.push(Holder {
+            cell: cell_b,
+            local: Weak::new(),
+            fetcher: None,
+            swap_hold: None,
+        });
+        let swap_hold = cache.hold_for_swap(cell_a, std::slice::from_ref(&cached));
+
+        // Forgetting unrelated closed `cell_b` must NOT revoke while `cell_a` holds its SwapHold.
+        let (_, forgotten) = cache.forget(|c| c == cell_b);
+        assert_eq!(forgotten, 0, "unrelated cell forget must not revoke swap-held extent");
+        assert!(!cached.is_revoked());
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_some_and(|e| Arc::ptr_eq(&e, &cached)));
+
+        // Forgetting `cell_a` itself MUST remove its SwapHold and revoke the extent immediately.
+        let (_, forgotten) = cache.forget(|c| c == cell_a);
+        assert_eq!(forgotten, 1, "forgetting the swap-held cell itself must revoke the extent");
+        assert!(cached.is_revoked());
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_none());
+
+        drop(swap_hold);
     }
 }
 

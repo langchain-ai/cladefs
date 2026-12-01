@@ -136,6 +136,9 @@ pub struct BlockDevice {
     /// Dropped before the window, as [`Window`] promises its windows.
     device: DeviceHolder,
     options: Options,
+    /// When `true`, opened over the committed root only without running orphan recovery or
+    /// permitting mutations (review 300 finding 1752).
+    read_only: bool,
     inner: Mutex<Inner>,
     /// The window, if any, and the bytes of it the contents are mapped into: whole blocks.
     window: Option<(Box<dyn Window>, u64)>,
@@ -173,18 +176,29 @@ impl BlockDevice {
     pub fn open(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
         assert!(options.max_extent_blocks > 0, "extents of no blocks");
         let inner = block_on(Self::recover(&**device))?;
-        Ok(Self::made(device, options, inner, None))
+        Ok(Self::made(device, options, false, inner, None))
+    }
+
+    /// Opens a read-only view of the last committed root on `device` without creating a root,
+    /// running orphan/dying extent recovery, or flushing the underlying device. Safe to open
+    /// concurrently with an active writer that has staged uncommitted extents via
+    /// [`BlockDevice::stage`] (review 300 finding 1752).
+    pub fn open_read_only(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
+        assert!(options.max_extent_blocks > 0, "extents of no blocks");
+        let inner = block_on(Self::open_committed(&**device))?;
+        Ok(Self::made(device, options, true, inner, None))
     }
 
     fn made(
         device: DeviceHolder,
         options: Options,
+        read_only: bool,
         inner: Inner,
         window: Option<(Box<dyn Window>, u64)>,
     ) -> Arc<Self> {
         let (fetched, map_failures) = (AtomicU64::new(0), AtomicU64::new(0));
         let inner = Mutex::new(inner);
-        Arc::new(Self { device, options, inner, window, fetched, map_failures })
+        Arc::new(Self { device, options, read_only, inner, window, fetched, map_failures })
     }
 
     /// The block device on `device`, as [`BlockDevice::open`] opens it, its contents mapped into
@@ -214,7 +228,29 @@ impl BlockDevice {
             }
         };
         inner.pages.set_region(Some((base, bytes)));
-        Ok(Self::made(device, options, inner, Some((window, bytes))))
+        Ok(Self::made(device, options, false, inner, Some((window, bytes))))
+    }
+
+    /// Opens the last committed root on `device` for reading without mutating `device` or freeing
+    /// any dying/orphan extents.
+    async fn open_committed(device: &dyn Device) -> Result<Inner, Error> {
+        let block_size = device.block_size() as usize;
+        format::check_block_size(block_size)?;
+        let root = Root::decode(&device.root().await.context("reading the root")?)?;
+        let pages = match root {
+            Some(root) => Pages::open(block_size, &root.tree).context("opening the tree")?,
+            None => Pages::new(block_size),
+        };
+        Ok(Inner {
+            pages,
+            mint: 0,
+            dying: Vec::new(),
+            list: None,
+            staged: None,
+            failed: None,
+            fetches: 0,
+            flush_stats: FlushStats::default(),
+        })
     }
 
     /// What `device` holds, its root's dying extents and what a crash left freed, and the root
@@ -268,6 +304,9 @@ impl BlockDevice {
     /// them elsewhere too, as an image uploads them to its bucket, which closing it waits for.
     /// What was written since the last flush is lost.
     pub fn close(&self) -> Result<(), Error> {
+        if self.read_only {
+            return Ok(());
+        }
         let mut inner = self.lock()?;
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
@@ -439,6 +478,7 @@ impl BlockDevice {
 
     /// Writes `data` at `offset`, growing the contents if it ends past them.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         block_on(inner.pages.write(&**self.device, offset, data))
     }
@@ -495,6 +535,7 @@ impl BlockDevice {
     /// Discards the `len` bytes at `offset`, whole blocks: they read as zeros, and the next flush
     /// stores nothing for them (TASK-456.2).
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let block_size = self.block_size();
         if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
             bail!("discarding {len} bytes at {offset}, not whole blocks of {block_size}");
@@ -507,6 +548,7 @@ impl BlockDevice {
     /// Makes the contents `size` bytes: what was past it, if they were longer, is gone, and reads
     /// as zeros if they grow again.
     pub fn resize(&self, size: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         block_on(inner.pages.resize(&**self.device, size))
     }
@@ -537,6 +579,7 @@ impl BlockDevice {
     /// `flush()`, reopening leaves the previously committed root intact and frees staged extents as
     /// orphans.
     pub fn stage(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         ensure!(self.window.is_none(), "cannot stage changes on a mapped block device");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
@@ -601,6 +644,7 @@ impl BlockDevice {
     /// written by staged batches and restoring the in-memory view to the last committed root
     /// (board 15220). Refused if a root commit already failed with uncertain durability.
     pub fn abort_staged(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         ensure!(self.window.is_none(), "cannot abort staged changes on a mapped block device");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
@@ -626,6 +670,7 @@ impl BlockDevice {
     /// Commits what changed since the last flush (including any batches written via
     /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
     pub fn flush(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         let changed = inner.pages.changed();
@@ -1239,5 +1284,44 @@ mod tests {
                 "expected flush() on a root with minted == u64::MAX to return Err rather than wrap or succeed: {res:?}"
             );
         }
+    }
+
+    /// Review 300 finding 1752: opening a read-only view while a writer has staged uncommitted
+    /// batches via `stage()` must read the prior committed root without freeing the writer's
+    /// staged extents or flushing the underlying device.
+    #[test]
+    fn open_read_only_during_staged_writes_preserves_staged_extents() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let writer = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+
+        let base = vec![0x33u8; 4 * BLOCK];
+        writer.write(0, &base).unwrap();
+        writer.flush().unwrap();
+
+        // Stage new writes without committing a new root.
+        let staged_bytes = vec![0x77u8; 4 * BLOCK];
+        writer.write(0, &staged_bytes).unwrap();
+        writer.stage().unwrap();
+
+        let snap = writer.device().snapshot().unwrap();
+        let staged_extents = snap.extents();
+        let ro = BlockDevice::open_read_only(snap, Options::default()).unwrap();
+
+        let mut got = vec![0u8; base.len()];
+        assert_eq!(ro.read(0, &mut got).unwrap(), base.len());
+        assert_eq!(got, base, "read-only view must observe pre-stage committed data");
+        assert_eq!(
+            ro.device().extents(),
+            staged_extents,
+            "open_read_only must not free active writer's staged extents"
+        );
+        assert!(ro.write(0, &base).is_err());
+        assert!(ro.discard(0, BLOCK as u64).is_err());
+        assert!(ro.resize(0).is_err());
+        assert!(ro.stage().is_err());
+        assert!(ro.abort_staged().is_err());
+        assert!(ro.flush().is_err());
+        ro.close().unwrap();
+        assert_eq!(ro.device().extents(), staged_extents);
     }
 }
