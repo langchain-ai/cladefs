@@ -548,7 +548,7 @@ class PgbenchGate(unittest.TestCase):
              one_vm],
             capture_output=True, text=True)
         self.assertNotEqual(proc_1806.returncode, 0, proc_1806.stdout + proc_1806.stderr)
-        self.assertIn("missing required performance gates", proc_1806.stderr)
+        self.assertIn("at least 2 VMs", proc_1806.stderr)
 
         # #1807: Repeat 1 has 2 VMs + memory, Repeat 2 has 3 VMs TPS-only; with --require-vms 3
         # (and no required memory gate), memory from Repeat 1 must NOT leak into the report.
@@ -594,6 +594,66 @@ class PgbenchGate(unittest.TestCase):
              mixed],
             capture_output=True, text=True)
         self.assertEqual(proc_1809.returncode, 0, proc_1809.stdout + proc_1809.stderr)
+
+    def test_review_311_repeat_selection_invariants(self):
+        """Hotbed review 311 #1814-#1816: mismatched memory VM count rejected, no-dax-density
+        baseline preserved for density-memory ratio, and 1-VM repeat does not mask a later
+        multi-VM repeat."""
+        # #1814: 3 complete TPS VMs with only 2 memory-sampled VMs (0, 1, 2) must fail
+        # --require-vms even without --require-gate density-memory-mib.
+        console_3, stdout_3 = density_log(300, tps=(100, 95, 95))
+        trimmed_mem = "\n".join(
+            line for line in console_3.splitlines() if "vm=3 " not in line
+        ) + "\n"
+        mismatched = self.results({"pgbench-xfs-dax-disk-density": (trimmed_mem, stdout_3)})
+        proc_1814 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             mismatched],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc_1814.returncode, 0, proc_1814.stdout + proc_1814.stderr)
+
+        # #1815: no-dax-density has Repeat 1 (TPS-only) and Repeat 2 (TPS + memory); requiring
+        # density-memory must pick Repeat 2 for no-dax-density and evaluate the ratio gate.
+        ratio_run = self.results({
+            "fxfs-guest-pgbench-density": [
+                log([100], [95], [95]),
+                density_log(1000, tps=(100, 95, 95)),
+            ],
+            "fxfs-guest-pgbench-dax-density": [
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1815 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "no-dax-density:3",
+             "--require-vms", "dax-density:3",
+             "--require-gate", "density-memory",
+             ratio_run],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1815.returncode, 0, proc_1815.stdout + proc_1815.stderr)
+        gates_1815 = {g["gate"] for g in json.loads(proc_1815.stdout)["gates"]}
+        self.assertIn("density-memory", gates_1815)
+
+        # #1816: Repeat 1 (1 VM with 1-VM memory, per_added_vm_mib=None) followed by Repeat 2
+        # (3 VMs with memory) must select Repeat 2 for required density and memory gates even
+        # when --require-vms specifies :1.
+        masked = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                density_log(300, tps=(100,)),
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1816 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:1",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "density-memory-mib",
+             masked],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1816.returncode, 0, proc_1816.stdout + proc_1816.stderr)
+        gates_1816 = {g["gate"] for g in json.loads(proc_1816.stdout)["gates"]}
+        self.assertTrue({"density", "density-memory-mib"} <= gates_1816, gates_1816)
 
     def test_measured_json_record_renders_in_bench_report(self):
         """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
