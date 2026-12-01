@@ -495,6 +495,33 @@ pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
     host_fs::exists(path.join(DELETED))
 }
 
+/// Persists durable deletion intent for `cell_dir` by renaming `DESCRIPTION` to `DELETED` and
+/// syncing `cell_dir` before retiring external references (review 331 #1956/#1958).
+pub fn mark_deleting_host(cell_dir: &Path) -> std::io::Result<()> {
+    let deleted = cell_dir.join(DELETED);
+    match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
+        Ok(()) => removals::sync_dir(cell_dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+/// If `cell_dir` holds a renamed `DELETED` description of an ephemeral cell, returns its `CellId`
+/// so an interrupted deletion retry can finish retiring its journal entry and bucket reference
+/// before removing the directory (review 331 #1952).
+pub fn host_deleted_ephemeral_cell(cell_dir: &Path) -> Result<Option<CellId>, Error> {
+    let text = match host_fs::read_to_string(cell_dir.join(DELETED)) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("reading {}'s deleted description", cell_dir.display()));
+        }
+    };
+    let parsed = CellFile::parse(&text)?;
+    Ok(parsed.ephemeral.then_some(parsed.cell))
+}
+
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;

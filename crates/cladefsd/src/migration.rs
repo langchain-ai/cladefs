@@ -1739,15 +1739,17 @@ pub(super) mod target {
 
     /// A cell a migration is taking here, held while one request of its migrations is served, so
     /// that each sees the journal entry and staging directory as the one before left them (board
-    /// 5732).
-    struct Taking {
+    /// 5732). Also acquired by `cells::delete_alone` (before `hold_alone`) to serialize ephemeral
+    /// deletion and retirement against `target::prepare` for the same child ID (review 331
+    /// #1953/#1957).
+    pub(crate) struct Taking {
         daemon: Arc<Daemon>,
         child: CellId,
         held: Option<tokio::sync::OwnedMutexGuard<()>>,
     }
 
     /// Holds `child` ([`Taking`]), once no other request of its migrations is served.
-    async fn taking(daemon: &Arc<Daemon>, child: CellId) -> Taking {
+    pub(crate) async fn taking(daemon: &Arc<Daemon>, child: CellId) -> Taking {
         let lock = daemon.migrations.taking.lock().unwrap().entry(child).or_default().clone();
         Taking { daemon: Arc::clone(daemon), child, held: Some(lock.lock_owned().await) }
     }
@@ -2764,24 +2766,29 @@ pub(super) mod target {
         errno: Errno,
         reason: &str,
     ) -> Result<(), Status> {
-        if let Some((migration, _)) = entry.receiving()
-            && local_cell::upload::blocking(|| host.accepted(migration))
+        if let Some((migration, _)) = entry.receiving() {
+            // Mark retiring at the common refusal boundary so no concurrent `renew` can
+            // acknowledge a migration once refusal starts (from `prepare`, `held`, `take_over`,
+            // `abort`, or `reap_idle`, review 330 #1955, review 331 #1963).
+            mark_retiring(daemon, migration);
+            if local_cell::upload::blocking(|| host.accepted(migration))
                 .map_err(|err| status("reading its acceptance", err))?
-        {
-            log::warn!("cladefsd: migration {migration:x} accepted: noted taken, not given up");
-            // Its acceptance made durable again first, as a hand-over asked again makes it: its
-            // writing may have failed past its rename, before its directory's sync, which a crash
-            // then undid, the cell noted taken here while its source, refused, served it again
-            // (Codex's review, hotbed review 86).
-            local_cell::upload::blocking(|| -> Result<(), Status> {
-                host.accept(migration, entry.child)
-                    .map_err(|err| status("remembering it accepted", err))?;
-                let taken = Entry { migrating: None, ..entry.clone() };
-                host.note(&taken).map_err(|err| status("noting the cell", err))
-            })?;
-            forget(daemon, migration);
-            daemon.migrations.note_incoming_accepted(migration, entry.child);
-            return Ok(());
+            {
+                log::warn!("cladefsd: migration {migration:x} accepted: noted taken, not given up");
+                // Its acceptance made durable again first, as a hand-over asked again makes it: its
+                // writing may have failed past its rename, before its directory's sync, which a crash
+                // then undid, the cell noted taken here while its source, refused, served it again
+                // (Codex's review, hotbed review 86).
+                local_cell::upload::blocking(|| -> Result<(), Status> {
+                    host.accept(migration, entry.child)
+                        .map_err(|err| status("remembering it accepted", err))?;
+                    let taken = Entry { migrating: None, ..entry.clone() };
+                    host.note(&taken).map_err(|err| status("noting the cell", err))
+                })?;
+                forget(daemon, migration);
+                daemon.migrations.note_incoming_accepted(migration, entry.child);
+                return Ok(());
+            }
         }
         host.drop_moved(entry).map_err(journal)?;
         retire(host, entry).await?;
@@ -2903,12 +2910,13 @@ pub(super) mod target {
                 super::Heard::Retiring => all_taken.contains(migration),
             });
             let now = tokio::time::Instant::now();
-            let mut quiet = |migration: &u64| match heard.entry(*migration).or_insert_with(|| {
-                let seq = next_prep_seq(daemon);
-                super::Heard::Active { seq, at: now }
-            }) {
-                super::Heard::Active { at, .. } => now - *at >= idle,
-                super::Heard::Retiring => true,
+            // Do not insert `Active` for IDs missing from `heard`: every live migration prepared
+            // by this daemon already has an entry in `heard`, whereas an absent ID from the
+            // snapshot was either already aborted/completed (must not be resurrected as renewable,
+            // review 331 #1962) or left over from a prior daemon instance (`held` refuses it).
+            let quiet = |migration: &u64| match heard.get(migration) {
+                Some(super::Heard::Active { at, .. }) => now - *at >= idle,
+                Some(super::Heard::Retiring) | None => true,
             };
             ephemeral_taken.into_iter().filter(|m| quiet(m)).collect()
         };
@@ -4373,9 +4381,8 @@ pub(super) mod target {
             );
             assert!(cell.exists(), "refused DropCell must leave Receiving cell directory intact");
             // A daemon restarted with a fresh ephemeral journal (missing the fork's ownership
-            // entry) must also refuse `PrepareEphemeralPromotion` and `PlaceCell` with `EBUSY`
-            // (review 323 #1894; `DropCell` allows absent entries so deletion retries after
-            // `delete::cell` do not strand the local directory, review 326 #1920).
+            // entry) must refuse `PrepareEphemeralPromotion`, `DropCell`, and `PlaceCell` with
+            // `EBUSY` for an intact fork (review 323 #1894, review 331 #1956).
             let fresh_daemon = Daemon::new();
             let fresh_journal_dir = dir.path().join("fresh-ephemeral");
             let _fresh_eph =
@@ -4386,6 +4393,11 @@ pub(super) mod target {
                 prep_fresh.err().and_then(|s| crate::control::errno(&s)),
                 Some(Errno::EBUSY),
                 "PrepareEphemeralPromotion must refuse a fork with no journal entry with EBUSY"
+            );
+            assert_eq!(
+                runtime.block_on(crate::cells::drop_here(&fresh_daemon, cell.clone())),
+                Err(Errno::EBUSY),
+                "DropCell must refuse an intact fork with no journal entry"
             );
             assert_eq!(
                 runtime.block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99)),
