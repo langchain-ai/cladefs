@@ -300,7 +300,6 @@ fn cells_open_elsewhere_are_left_alone_through_the_daemon() {
 /// bucket to add (`EEXIST`), and a bucket not the root adds none (`EINVAL`).
 #[test]
 fn buckets_are_added_in_turn_and_recorded_in_every_root() {
-    use cladefs::import::testing::{Entry, Kind, layer};
     let dir = tempfile::tempdir().unwrap();
     let url = |name: &str| {
         std::fs::create_dir(dir.path().join(name)).unwrap();
@@ -346,11 +345,11 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
     let with_socket = Cladefsctl::with_env(&[("CLADEFSD_GRPC", socket.to_str().unwrap())]);
     assert_eq!(with_socket.run(&[Path::new("buckets"), Path::new(&root)]), Ok(expected));
     // A cell imported into `east`, through a daemon whose bucket it is, carries bucket 2 in its
-    // ID's high bits.
+    // ID's high bits. Use a small 64 KiB raw image (`--fs raw`, aligned to 4 KiB / 16 KiB / 64 KiB
+    // host page sizes) so this test runs on both Linux and macOS (hotbed review 301 finding 1763).
     {
-        let image = dir.path().join("layer.tar");
-        std::fs::write(&image, layer(&[Entry::new("hello", Kind::File(b"hi\n"))]).unwrap())
-            .unwrap();
+        let image = dir.path().join("raw.img");
+        std::fs::write(&image, vec![0x5Au8; 64 << 10]).unwrap();
         let host = dir.path().join("host");
         std::fs::create_dir(&host).unwrap();
         let daemon = Cladefsctl::through_daemon(&host, &[("CLADEFSD_BUCKET", &east)]);
@@ -358,7 +357,7 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
             .run(&[
                 Path::new("import"),
                 Path::new("--fs"),
-                Path::new("ext4"),
+                Path::new("raw"),
                 Path::new("67108864"),
                 &image,
             ])

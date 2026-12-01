@@ -36,18 +36,16 @@ trap 'rm -f "$blob"' EXIT
     rm "$work/failed"
     LIBMACHINE_GUEST_DIR=$guest crates/libmachine/scripts/build-test-guest.sh >&2
     cp "$image" "$guest/Image"
-    # Build a sparse 320 MiB XFS rootfs image from initramfs.cpio so macOS machined tests can
-    # ingest it via DiskFs::Raw without running Linux-only mkfs.xfs (hotbed review 292 finding 1687).
-    staging=$(mktemp -d)
-    trap "rm -rf \"$staging\"" EXIT
-    (cd "$staging" && cpio -idmu --no-absolute-filenames < "$guest/initramfs.cpio") >&2
-    rm -f "$guest/rootfs.img"
-    truncate -s 320M "$guest/rootfs.img"
-    metadir=()
-    if mkfs.xfs --help 2>&1 | grep -q metadir; then
-        metadir=(-m metadir=0)
-    fi
-    mkfs.xfs -f "${metadir[@]}" -p "$staging" "$guest/rootfs.img" >&2
+    # Build a sparse 320 MiB DAX-compatible XFS rootfs image directly from initramfs.cpio via a
+    # textual mkfs.xfs protofile (no mknod/CAP_MKNOD needed for /dev/console; works on Bookworm
+    # xfsprogs; macOS machined tests ingest it via DiskFs::Raw).
+    python3 scripts/xfs-image.py \
+        --cpio "$guest/initramfs.cpio" \
+        --size 320M \
+        --verify init \
+        --verify sbin/libmachine-agent \
+        --verify dev/console \
+        "$guest/rootfs.img" >&2
     echo "--- arm64 guest ---"
     tar -C "$guest" -S -czf - Image initramfs.cpio rootfs.img | base64 -w 0
     echo

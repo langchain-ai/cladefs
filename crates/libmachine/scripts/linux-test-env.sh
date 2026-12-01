@@ -40,20 +40,16 @@ docker build --platform linux/arm64 -f "$root/crates/libmachine/linux-test-env/D
 container=$(docker create --platform linux/arm64 "$image")
 trap 'docker rm -f "$container" >/dev/null' EXIT
 docker export "$container" > "$out/rootfs.tar.part"
-# Format a sparse 32 GiB XFS image inside the Linux arm64 container (mkfs.xfs is Linux-only;
-# macOS ingests the resulting raw image with DiskFs::Raw).
-docker run --rm --platform linux/arm64 -v "$out:/out" "$image" bash -c '
-    set -euo pipefail
-    staging=$(mktemp -d)
-    trap "rm -rf \"$staging\"" EXIT
-    tar -C "$staging" -xf /out/rootfs.tar.part
-    truncate -s 32G /out/rootfs.img.part
-    metadir=()
-    if mkfs.xfs --help 2>&1 | grep -q metadir; then
-        metadir=(-m metadir=0)
-    fi
-    mkfs.xfs -f "${metadir[@]}" -p "$staging" /out/rootfs.img.part
-'
+# Format a sparse 32 GiB DAX-compatible XFS image inside the Linux arm64 container via a
+# Bookworm-compatible mkfs.xfs protofile (mkfs.xfs is Linux-only; macOS ingests the resulting
+# raw image with DiskFs::Raw).
+docker run --rm --platform linux/arm64 -v "$out:/out" "$image" \
+    python3 /work/scripts/xfs-image.py \
+        --tar /out/rootfs.tar.part \
+        --size 32G \
+        --verify sbin/libmachine-init \
+        --verify sbin/libmachine-agent \
+        /out/rootfs.img.part
 rm -f "$out/rootfs.tar.part"
 mv "$out/rootfs.img.part" "$out/rootfs.img"
 rm -rf "$context"

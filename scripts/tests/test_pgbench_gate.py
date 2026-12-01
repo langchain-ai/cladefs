@@ -392,8 +392,9 @@ class PgbenchGate(unittest.TestCase):
         self.assertEqual(json.loads(passed.stdout)["tps"], {})
 
     def test_xfs_dax_disk_regression_fails_and_missing_xfs_results_fail(self):
-        """Hotbed review 292 finding 1693: XFS DAX-disk cases must be measured and gated against
-        ext4 baselines, and an ext4-only directory with zero evaluated gates must fail non-zero."""
+        """Hotbed review 292 #1693 & review 301 #1766: XFS DAX-disk cases must be measured and
+        gated against ext4 baselines; ext4-only (including ext4-dax-disk alone) or missing
+        --require cases must fail non-zero."""
         regressed = self.results({
             "pgbench-ext4-dax-pmem": log([100, 100, 100]),
             "pgbench-xfs-dax-disk": log([1, 1, 1]),
@@ -406,9 +407,58 @@ class PgbenchGate(unittest.TestCase):
         self.assertIn("xfs-dax-disk", report["tps"])
         self.assertIn("failed: xfs-static-dax of xfs-dax-disk: 0.01 under 0.5", failed.stderr)
 
-        ext4_only = self.results({"pgbench-ext4-dax-pmem": log([100, 100, 100])})
+        ext4_pmem_only = self.results({"pgbench-ext4-dax-pmem": log([100, 100, 100])})
         missing = subprocess.run(
-            [sys.executable, script.SCRIPTS / "pgbench-gate.py", ext4_only],
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", ext4_pmem_only],
             capture_output=True, text=True)
         self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
-        self.assertIn("no cladefs performance gates evaluated", missing.stderr)
+        self.assertIn("no XFS/cladefs pgbench measurements", missing.stderr)
+
+        # Review 301 #1766: ext4-dax-disk alone produces a decay gate, yet must still fail when
+        # XFS measurements are absent unless --allow-partial is explicitly requested.
+        ext4_disk_only = self.results({"pgbench-ext4-dax-disk": log([100, 100])})
+        missing_xfs = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", ext4_disk_only],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_xfs.returncode, 0, missing_xfs.stdout + missing_xfs.stderr)
+        self.assertIn("no XFS/cladefs pgbench measurements", missing_xfs.stderr)
+
+        # --require fails when an expected comparison input (e.g. ext4-dax-pmem) is missing.
+        xfs_only = self.results({"pgbench-xfs-dax-disk": log([100, 100])})
+        missing_req = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk", "--require", "ext4-dax-pmem", xfs_only],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_req.returncode, 0, missing_req.stdout + missing_req.stderr)
+        self.assertIn("missing required pgbench cases", missing_req.stderr)
+        self.assertIn("ext4-dax-pmem", missing_req.stderr)
+
+    def test_measured_json_record_renders_in_bench_report(self):
+        """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
+        scripts/bench-report.py."""
+        results = Path(tempfile.mkdtemp())
+        for case, vals in [
+            ("pgbench-ext4-dax-pmem", [1200.0, 1210.0, 1190.0]),
+            ("pgbench-xfs-dax-disk", [1100.0, 1120.0, 1080.0]),
+        ]:
+            (results / f"bench-{case}.json").write_text(json.dumps({
+                "case": case,
+                "backend": case,
+                "host_os": "linux",
+                "vmm": "firecracker",
+                "iterations": len(vals),
+                "results": [{
+                    "workload": "pgbench.tps",
+                    "unit": "tps",
+                    "higher_is_better": True,
+                    "values": vals,
+                }],
+                "failures": {},
+                "failed": [],
+            }))
+        proc = subprocess.run(
+            [sys.executable, script.SCRIPTS / "bench-report.py", str(results)],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("pgbench.tps", proc.stdout)
+        self.assertIn("pgbench-xfs-dax-disk", proc.stdout)

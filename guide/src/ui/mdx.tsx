@@ -223,7 +223,7 @@ export function CatchLab({ spec: specName }: { spec: string }) {
           {traceState === "none" ? (
             <p className="muted">
               No recorded counterexample trace fixture is bundled for <code>{mutation.name}</code>. Run{" "}
-              <code>scripts/check-tla.sh specs/{specName}</code> to reproduce this violation with TLC.
+              <code>scripts/check-tla.sh {specName}/{mutation.name}</code> to reproduce this violation with TLC.
             </p>
           ) : traceState === "loading" ? (
             <p className="muted">Loading the trace…</p>

@@ -2646,6 +2646,17 @@ fn stream_sparse_image_to_block_device(
     blocks.resize(disk_size).context("sizing block device")?;
 
     let fd = file.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        // Bypass the macOS page cache so streaming large raw images stays within the daemon's
+        // host memory budget (matching `bucket_cell::direct` / `local_cell::dir`, review 301 #1770).
+        // SAFETY: `fd` is an open regular file descriptor owned by `file`.
+        if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(anyhow::Error::new(err)
+                .context(format!("setting F_NOCACHE on disk image {}", image_path.display())));
+        }
+    }
     let mut buf = vec![0u8; STREAM_CHUNK];
     let mut pos = 0u64;
     while pos < file_len {

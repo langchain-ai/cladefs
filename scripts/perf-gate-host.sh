@@ -64,6 +64,8 @@ for phase in "${phases[@]}"; do
             ;;
         gate)
             "$repo/scripts/pgbench-gate.py" --host "$kind" --json "$results/gate.json" \
+                --require xfs-dax-disk --require xfs-dax-disk-forked \
+                --require xfs-dax-disk-density --require ext4-dax-pmem \
                 "$results/single" "$results/density" || status=$?
             # Each case's runs step by step, as the sandbox team's harness reports them (TASK-91.8).
             "$repo/scripts/pgbench-steps.py" --json "$results/steps.json" "$results/single" \

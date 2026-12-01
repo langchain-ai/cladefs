@@ -269,12 +269,12 @@ type MachineSpec struct {
 	Boot *Boot `protobuf:"bytes,3,opt,name=boot,proto3" json:"boot,omitempty"`
 	// Its network: none (no network card at all) if absent.
 	Network *Network `protobuf:"bytes,4,opt,name=network,proto3" json:"network,omitempty"`
-	// The cell its root filesystem, Fxfs, is on, a cell of machined's embedded cladefs daemon
-	// (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and ForkCell
-	// make one), on the machine's extent store device tagged "root": its kernel mounts it as its
-	// root (`root=root rootfstype=cladefs rw`, put before `boot.command_line`). Required: every
-	// machine boots from a cell. One machine at a time has a cell open: a second start of one on
-	// it fails.
+	// The `Kind::Disk` cell holding its XFS root filesystem, a cell of machined's embedded cladefs
+	// daemon (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and
+	// ForkCell make one), attached as the machine's `F_DISK` extent store device tagged "root": its
+	// kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always
+	// rw rootwait`, put before `boot.command_line`). Required: every machine boots from a cell. One
+	// machine at a time has a cell open: a second start of one on it fails.
 	Root *Cell `protobuf:"bytes,5,opt,name=root,proto3" json:"root,omitempty"`
 	// Guest ports whose connections from the guest machined passes to the Unix socket
 	// "<vsock_socket>_<port>" (Firecracker's convention), each at most 2^32 - 1, at most 16 of

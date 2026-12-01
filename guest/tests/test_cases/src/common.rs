@@ -256,6 +256,9 @@ pub fn resident(pid: u32) -> u64 {
 pub struct Measured {
     case: String,
     backend: String,
+    host_os: &'static str,
+    vmm: &'static str,
+    iterations: usize,
     results: Vec<Measure>,
     failures: std::collections::BTreeMap<String, u32>,
     failed: Vec<String>,
@@ -274,24 +277,48 @@ impl Measured {
         Self {
             case: case.to_owned(),
             backend: case.to_owned(),
+            host_os: std::env::consts::OS,
+            vmm: "firecracker",
+            iterations: 1,
             results: Vec::new(),
             failures: Default::default(),
             failed: Vec::new(),
         }
     }
 
+    /// Sets the number of measured iterations recorded in this report.
+    pub fn set_iterations(&mut self, iterations: usize) {
+        self.iterations = iterations;
+    }
+
     /// Records `workload`'s `value`, in `unit`, lower better.
     pub fn lower(&mut self, workload: impl Into<String>, unit: &'static str, value: f64) {
-        self.record(workload.into(), unit, false, value);
+        self.record(workload.into(), unit, false, vec![value]);
     }
 
     /// Records `workload`'s `value`, in `unit`, higher better.
     pub fn higher(&mut self, workload: impl Into<String>, unit: &'static str, value: f64) {
-        self.record(workload.into(), unit, true, value);
+        self.record(workload.into(), unit, true, vec![value]);
     }
 
-    fn record(&mut self, workload: String, unit: &'static str, higher_is_better: bool, value: f64) {
-        self.results.push(Measure { workload, unit, higher_is_better, values: vec![value] });
+    /// Records all `values` for `workload`, in `unit`, higher better.
+    pub fn higher_values(
+        &mut self,
+        workload: impl Into<String>,
+        unit: &'static str,
+        values: Vec<f64>,
+    ) {
+        self.record(workload.into(), unit, true, values);
+    }
+
+    fn record(
+        &mut self,
+        workload: String,
+        unit: &'static str,
+        higher_is_better: bool,
+        values: Vec<f64>,
+    ) {
+        self.results.push(Measure { workload, unit, higher_is_better, values });
     }
 
     /// Records a check failed, of `kind`, saying `said`.

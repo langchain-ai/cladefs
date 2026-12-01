@@ -433,16 +433,51 @@ def thresholds():
             for name, default in DEFAULTS.items()}
 
 
+PRIMARY_CASES = (
+    "xfs-dax-disk",
+    "xfs-dax-disk-forked",
+    "xfs-dax-disk-density",
+    "xfs-dax-disk-cold",
+    # Historical Fxfs cases kept for old result directories.
+    "dax",
+    "no-dax",
+    "forked-dax",
+    "dax-forked",
+    "no-dax-forked",
+    "dax-density",
+    "no-dax-density",
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--host", choices=["nested", "bare-metal"], default="nested")
     parser.add_argument("--json")
+    parser.add_argument(
+        "--require", action="append", default=[],
+        help="Require short case name to be present in measured TPS results (repeatable)",
+    )
+    parser.add_argument(
+        "--allow-partial", action="store_true",
+        help="Allow non-XFS-only or partial result directories when no --require is given",
+    )
     parser.add_argument("results", nargs="+")
     args = parser.parse_args()
     measured = measure(*args.results)
     density, bigmap = measure_memory(*args.results)
     if not measured and not bigmap:
         raise SystemExit(f"no pgbench runs in {' '.join(args.results)}")
+    missing_required = [case for case in args.require if case not in measured]
+    if missing_required:
+        raise SystemExit(
+            f"missing required pgbench cases in {' '.join(args.results)}: "
+            + ", ".join(missing_required)
+        )
+    if measured and not args.allow_partial and not any(c in measured for c in PRIMARY_CASES):
+        raise SystemExit(
+            f"no XFS/cladefs pgbench measurements in {' '.join(args.results)} "
+            f"(only found: {', '.join(sorted(measured))})"
+        )
     found = gates(measured, thresholds(), density, bigmap)
     if not found:
         raise SystemExit(

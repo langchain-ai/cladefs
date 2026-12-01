@@ -854,42 +854,62 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             }
             // Record pgbench TPS into `bench-<case>.json` when `CLADEFS_BENCH_RESULTS` is set so
             // `scripts/bench.sh`, `scripts/bench-report.py`, and `scripts/qualify.sh` can report
-            // and compare XFS/ext4 pgbench runs (hotbed review 292 finding 1694).
+            // and compare XFS/ext4 pgbench runs (hotbed review 292 #1694, review 301 #1764/#1765).
             if std::env::var_os("CLADEFS_BENCH_RESULTS").is_some() {
+                let mut measured = crate::common::Measured::new(&test_setup.test_case);
                 let mut tps_values = Vec::new();
-                if let Ok(entries) = std::fs::read_dir(&test_setup.tmp_dir) {
-                    let mut paths: Vec<PathBuf> = entries
-                        .flatten()
-                        .map(|e| e.path())
-                        .filter(|p| {
-                            p.file_name().and_then(OsStr::to_str).is_some_and(|name| {
-                                name.ends_with(".txt")
-                                    && (name.starts_with("run") || name.starts_with("load"))
-                            })
-                        })
-                        .collect();
-                    paths.sort();
-                    for path in paths {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
+                let mut problem: Option<String> = None;
+                let expected_vms = vms();
+                let expected_runs = runs();
+                let logs: Vec<PathBuf> = (0..expected_vms)
+                    .map(|vm| {
+                        let name = match self.database {
+                            Database::Made => nth("load", vm),
+                            Database::Forked | Database::Density => nth("run", vm),
+                        };
+                        test_setup.tmp_dir.join(format!("{name}.txt"))
+                    })
+                    .collect();
+                for path in logs {
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => {
+                            let before = tps_values.len();
                             for line in text.lines() {
                                 if let Some(rest) = line.strip_prefix("tps = ")
                                     && let Some(num) = rest.split_whitespace().next()
                                     && let Ok(val) = num.parse::<f64>()
+                                    && val.is_finite()
                                 {
                                     tps_values.push(val);
                                 }
                             }
+                            let got = tps_values.len() - before;
+                            if got < expected_runs {
+                                problem = Some(format!(
+                                    "{}: expected {expected_runs} pgbench tps lines, found {got}",
+                                    path.display()
+                                ));
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            problem = Some(format!("reading {}: {err}", path.display()));
+                            break;
                         }
                     }
                 }
-                let mut measured = crate::common::Measured::new(&test_setup.test_case);
-                if tps_values.is_empty() {
-                    measured.failed("pgbench", "no pgbench tps lines found in VM console logs");
-                } else {
-                    tps_values.sort_by(f64::total_cmp);
-                    let median = tps_values[tps_values.len() / 2];
-                    measured.higher("pgbench.tps", "tps", median);
+                if let Some(reason) = problem {
+                    measured.set_iterations(0);
+                    measured.failed("pgbench", reason.clone());
+                    if let Err(err) = measured.save() {
+                        return TestOutcome::Fail(format!(
+                            "{reason}; also failed saving bench results: {err:#}"
+                        ));
+                    }
+                    return TestOutcome::Fail(reason);
                 }
+                measured.set_iterations(tps_values.len());
+                measured.higher_values("pgbench.tps", "tps", tps_values);
                 if let Err(err) = measured.save() {
                     return TestOutcome::Fail(format!("saving bench results: {err:#}"));
                 }
