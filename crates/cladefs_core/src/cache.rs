@@ -796,8 +796,9 @@ impl ExtentCache {
                 if let Some(other) = other {
                     holders.adopt(&other.holders);
                     moved = Some(other.extent.clone());
+                    let revoke_from = Arc::downgrade(&other.extent);
                     let from = SharedLock::new("promoted extent", Mutex::new(Some(other.extent)));
-                    contents = Box::new(Promoted { from, stored: contents });
+                    contents = Box::new(Promoted { from, revoke_from, stored: contents });
                 }
             } else if key.0 != ArenaId::DEFAULT {
                 self.arenas.with(Mutex::lock).insert(key.0);
@@ -890,7 +891,7 @@ impl ExtentCache {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn entries(&self) -> Entries {
         let extents = self.extents.with(Mutex::lock);
-        let idle = extents.values().filter(|cached| Arc::strong_count(&cached.extent) == 1).count();
+        let idle = extents.values().filter(|cached| cached.extent.is_trim_idle()).count();
         Entries { pinned: (extents.len() - idle) as u64, idle: idle as u64 }
     }
 
@@ -1447,6 +1448,10 @@ pub async fn fetched(
 /// parts go, and the copy once none is left.
 struct Promoted {
     from: SharedLock<Mutex<Option<Arc<CachedExtent>>>>,
+    /// Weak revocation link retained even after `Promoted::fill` clears `from` once its resident
+    /// parts migrate, so any external placement still holding `from` remains revocable and
+    /// prevents trimming (review 296 finding 1726).
+    revoke_from: Weak<CachedExtent>,
     stored: Box<dyn Contents>,
 }
 
@@ -1493,12 +1498,12 @@ impl Contents for Promoted {
     }
 
     fn revoke(&self) -> u64 {
-        let from = self.from.with(Mutex::lock).take();
+        let from = self.from.with(Mutex::lock).take().or_else(|| self.revoke_from.upgrade());
         from.map_or(0, |from| from.revoke())
     }
 
     fn mark_slabs_for_punch(&self) {
-        let from = self.from.with(Mutex::lock).clone();
+        let from = self.from.with(Mutex::lock).clone().or_else(|| self.revoke_from.upgrade());
         if let Some(from) = from {
             from.mark_slabs_for_punch();
         }
@@ -1506,7 +1511,8 @@ impl Contents for Promoted {
 
     fn is_trim_idle(&self) -> bool {
         let from = self.from.with(Mutex::lock);
-        from.as_ref().is_none_or(|ext| Arc::strong_count(ext) == 1)
+        let expected = usize::from(from.is_some());
+        self.revoke_from.strong_count() <= expected
     }
 }
 
