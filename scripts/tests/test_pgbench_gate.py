@@ -655,6 +655,48 @@ class PgbenchGate(unittest.TestCase):
         gates_1816 = {g["gate"] for g in json.loads(proc_1816.stdout)["gates"]}
         self.assertTrue({"density", "density-memory-mib"} <= gates_1816, gates_1816)
 
+    def test_review_313_malformed_later_repeat_and_zero_baseline(self):
+        """Hotbed review 313 #1817 & #1818: a malformed memory line in another repeat does not
+        crash the gate, and a zero per-added-VM baseline does not mask a later usable baseline."""
+        # #1817: Repeat 1 is a valid 3-VM repeat; Repeat 2 has malformed host_used=bad.
+        bad_console, bad_stdout = density_log(300, tps=(100, 95, 95))
+        bad_console = bad_console.replace(f"host_used={1300 * MIB}", "host_used=bad", 1)
+        with_corrupt_later = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                density_log(300, tps=(100, 95, 95)),
+                (bad_console, bad_stdout),
+            ],
+        }, repeats=True)
+        proc_1817 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             with_corrupt_later],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1817.returncode, 0, proc_1817.stdout + proc_1817.stderr)
+
+        # #1818: no-dax-density Repeat 1 has 0 MiB/VM, Repeat 2 has 1000 MiB/VM; ratio against
+        # 300 MiB/VM dax-density must evaluate to 0.3 and pass.
+        zero_then_real = self.results({
+            "fxfs-guest-pgbench-density": [
+                density_log(0, tps=(100, 95, 95)),
+                density_log(1000, tps=(100, 95, 95)),
+            ],
+            "fxfs-guest-pgbench-dax-density": [
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1818 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "no-dax-density:3",
+             "--require-vms", "dax-density:3",
+             "--require-gate", "density-memory",
+             zero_then_real],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1818.returncode, 0, proc_1818.stdout + proc_1818.stderr)
+        gates_1818 = {g["gate"]: g["value"] for g in json.loads(proc_1818.stdout)["gates"]}
+        self.assertEqual(gates_1818["density-memory"], 0.3)
+
     def test_measured_json_record_renders_in_bench_report(self):
         """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
         scripts/bench-report.py."""

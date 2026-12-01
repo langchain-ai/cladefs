@@ -394,12 +394,20 @@ def measure_memory(*directories):
     density, bigmap = {}, {}
     for case, name in CASES.items():
         for lines in repeats_of(directories, case):
-            if summary := density_memory(samples(lines)):
+            try:
+                parsed = samples(lines)
+            except ValueError:
+                continue
+            if summary := density_memory(parsed):
                 density[name] = summary
                 break
     for case, name in BIGMAP.items():
         for lines in repeats_of(directories, case):
-            if summary := bigmap_summary(results(lines), samples(lines)):
+            try:
+                parsed = samples(lines)
+            except ValueError:
+                continue
+            if summary := bigmap_summary(results(lines), parsed):
                 bigmap[name] = summary
                 break
     return density, bigmap
@@ -569,7 +577,15 @@ def main():
         )
         prefer_multi_vm = prefer_mem or (require_any_density_gate and case in FXFS)
 
+        def usable_mem(mem):
+            if mem is None or mem["per_added_vm_mib"] is None:
+                return False
+            if case == "no-dax-density" and require_any_memory_ratio_gate:
+                return mem["per_added_vm_mib"] > 0
+            return True
+
         candidates = []
+        matched = None
         for lines in repeats_of(args.results, raw_case):
             found_runs, per_vm = records(lines)
             if not found_runs:
@@ -577,8 +593,14 @@ def main():
             vms = by_vm([tps for tps, _ in found_runs], per_vm)
             if not complete_tps_vms(vms, per_vm) or len(vms) < eff_need:
                 continue
-            mem_lines = samples(lines)
-            if mem_lines:
+            has_mem_lines = any(MEMORY.match(line.strip()) for line in lines)
+            if has_mem_lines:
+                try:
+                    mem_lines = samples(lines)
+                except ValueError:
+                    # Malformed memory line on this repeat: skip it rather than aborting a valid
+                    # repeat (hotbed review 313 #1817).
+                    continue
                 mem = density_memory(mem_lines)
                 # Reject repeats whose memory log is malformed or disagrees with the TPS VM count
                 # (hotbed review 311 #1814).
@@ -586,17 +608,24 @@ def main():
                     continue
             else:
                 mem = None
-            if need_mem and (mem is None or mem["per_added_vm_mib"] is None):
+            if need_mem and not usable_mem(mem):
                 continue
-            candidates.append((vms, mem))
+            pair = (vms, mem)
+            candidates.append(pair)
+            # Short-circuit as soon as a repeat satisfies the top preference so malformed later
+            # repeats are never even parsed (hotbed review 313 #1817 & #1818).
+            if prefer_mem:
+                if usable_mem(mem):
+                    matched = pair
+                    break
+            elif prefer_multi_vm:
+                if len(vms) >= 2:
+                    matched = pair
+                    break
+            else:
+                matched = pair
+                break
 
-        matched = None
-        if prefer_mem:
-            matched = next(
-                (pair for pair in candidates
-                 if pair[1] is not None and pair[1]["per_added_vm_mib"] is not None),
-                None,
-            )
         if matched is None and prefer_multi_vm:
             matched = next((pair for pair in candidates if len(pair[0]) >= 2), None)
         if matched is None and candidates:
@@ -616,6 +645,22 @@ def main():
             density[case] = matched_mem
         else:
             density.pop(case, None)
+
+    # If a density-memory ratio gate is requested and no-dax-density was not constrained via
+    # --require-vms, ensure a 0 MiB/VM first repeat does not mask a later usable baseline
+    # (hotbed review 313 #1818).
+    if require_any_memory_ratio_gate and "no-dax-density" not in min_vms:
+        cur_base = (density.get("no-dax-density") or {}).get("per_added_vm_mib")
+        if cur_base is None or cur_base <= 0:
+            for lines in repeats_of(args.results, "fxfs-guest-pgbench-density"):
+                try:
+                    parsed = samples(lines)
+                except ValueError:
+                    continue
+                summary = density_memory(parsed)
+                if summary and (summary["per_added_vm_mib"] or 0) > 0:
+                    density["no-dax-density"] = summary
+                    break
 
     if measured and not args.allow_partial and not any(c in measured for c in PRIMARY_CASES):
         raise SystemExit(
