@@ -527,7 +527,9 @@ impl BlockDevice {
                 }
                 let (at, len) = (range.start * block_size, (range.end - range.start) * block_size);
                 if window.unmap(at, len).is_err() {
-                    insert_coalesced(&mut inner.stale_phys, range);
+                    // `pending` is already sorted and non-overlapping, so appending preserves
+                    // ordering and coalescing in O(N) time (review 310 finding 1811).
+                    inner.stale_phys.push(range);
                 } else {
                     unmapped_ok.push((range, false));
                 }
@@ -911,7 +913,12 @@ impl BlockDevice {
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
         if dying.len() > DYING_KEPT {
-            let next_mint = inner.mint.checked_add(1).context("extent sequence space exhausted")?;
+            let Some(next_mint) = inner.mint.checked_add(1) else {
+                // Restore pending reclamation state before failing on sequence exhaustion
+                // (review 310 finding 1813).
+                (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
+                bail!("extent sequence space exhausted");
+            };
             let extent = ExtentId::new(device.cell(), inner.mint);
             inner.mint = next_mint;
             (root.dying, root.dying_list) = (Vec::new(), Some((extent, dying.len() as u64)));
@@ -946,7 +953,6 @@ impl BlockDevice {
                 return Err(error);
             }
         }
-        let mut dying = dying;
         inner.list = list.map(|(extent, _)| extent);
         if self.window.is_none() {
             inner.dying = dying;
@@ -954,18 +960,18 @@ impl BlockDevice {
         } else {
             // Superseded dying-list metadata extents are never mapped in the DAX window; reclaim
             // both the previous list and any prior failed list frees as soon as the replacement
-            // root is durable, keeping any still-failing metadata frees in `inner.dying_lists` so
-            // subsequent commits retry them independently of held fetches (review 306 #1787,
-            // review 308 #1803).
+            // root is durable, keeping any still-failing metadata frees in `inner.dying_lists` and
+            // rebuilding `inner.dying` directly from `carried` + `plan.dead` in O(D + L) time
+            // (review 306 #1787, review 308 #1803, review 310 #1812).
             let lists_to_free: Vec<ExtentId> = carried_lists.into_iter().chain(named).collect();
             if !lists_to_free.is_empty() {
                 let t_free = std::time::Instant::now();
-                let failed_lists = block_on(free(device, &lists_to_free));
+                inner.dying_lists = block_on(free(device, &lists_to_free));
                 inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
-                dying.retain(|ext| !lists_to_free.contains(ext));
-                inner.dying_lists = failed_lists;
             }
-            inner.dying = dying;
+            let mut data_dying = carried;
+            data_dying.extend(plan.dead.iter().copied());
+            inner.dying = data_dying;
         }
         Ok(())
     }
