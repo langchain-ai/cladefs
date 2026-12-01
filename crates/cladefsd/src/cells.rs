@@ -1774,7 +1774,7 @@ pub(super) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(),
 /// interrupted ephemeral deletion), returning `Ok(None)` if absent or non-ephemeral. Used to
 /// acquire `migration::target::taking(child)` before `hold_alone(path)` without inverting lock
 /// order (review 331 #1953/#1957, review 337 #2005/#2006).
-async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, Errno> {
+pub(super) async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, Errno> {
     let peek = path.to_owned();
     blocking(move || {
         let not_found = |err: &anyhow::Error| {
