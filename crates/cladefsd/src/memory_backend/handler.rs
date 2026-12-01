@@ -3662,12 +3662,42 @@ impl Vm {
         };
         let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
         let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
+        let abort = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
             let (peer, regions, blocks) = (&self.peer, &self.regions[..], &*self.blocks);
-            let keeping = scope.spawn(move || keep_private_pages(peer, regions, blocks));
+            let abort_ref = &abort;
+            let keeping = scope.spawn(move || keep_private_pages(peer, regions, blocks, abort_ref));
             let mut faulted: Result<(), String> = Ok(());
             let mut fatal: Option<String> = None;
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
+            let abort_scan = |uffd: &mut Option<Uffd>, fault_addr: Option<u64>| {
+                abort.store(true, Ordering::Release);
+                // Unregister all UFFD ranges BEFORE closing our duplicate fd so the kernel wakes
+                // any `process_vm_readv` sleeping in `handle_userfault` even when the VM process
+                // retains its own original userfaultfd descriptor (which prevents
+                // `userfaultfd_release()` on daemon close) or is a same-process test peer where
+                // `peer.kill()` is skipped (review 283 #1635, review 286 #1644).
+                if let Some(active) = uffd.take() {
+                    for region in &self.regions {
+                        let base = region.described.base_host_virt_addr;
+                        let size = region.described.size as u64;
+                        if active.unregister(base, size).is_err() {
+                            for (&start, &(end, _)) in &region.layout.0 {
+                                if end > start {
+                                    let _ = active.unregister(base + start, end - start);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(addr) = fault_addr {
+                        let _ = active.unregister(addr, ps);
+                    }
+                    drop(active);
+                }
+                if !self.peer.is_self() {
+                    let _ = self.peer.kill();
+                }
+            };
             // No return while it runs: the scope would wait for it.
             while !keeping.is_finished() {
                 let Some(active_uffd) = uffd.as_ref() else { break };
@@ -3675,14 +3705,8 @@ impl Vm {
                     Ok(Next::Fault(fault)) => fault,
                     Ok(Next::Nothing | Next::Also) => continue,
                     Err(err) => {
-                        // Drop the UFFD fd immediately so `userfaultfd_release()` wakes any
-                        // `process_vm_readv` waiting in `keeping` regardless of whether
-                        // `peer.kill()` succeeds or `peer.is_self()` (review 283 finding 1635).
                         fatal.get_or_insert_with(|| format!("its faults: {err}"));
-                        drop(uffd.take());
-                        if !self.peer.is_self() {
-                            let _ = self.peer.kill();
-                        }
+                        abort_scan(&mut uffd, None);
                         break;
                     }
                 };
@@ -3701,13 +3725,8 @@ impl Vm {
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        // Close the UFFD fd so `keeping`'s remote read unblocks with EFAULT rather
-                        // than fabricating zeros or hanging in `join` (review 283 finding 1635).
                         fatal.get_or_insert_with(|| format!("{at}, unresolvable: {err}"));
-                        drop(uffd.take());
-                        if !self.peer.is_self() {
-                            let _ = self.peer.kill();
-                        }
+                        abort_scan(&mut uffd, Some(address));
                         break;
                     }
                 }
@@ -4029,6 +4048,7 @@ fn keep_private_pages(
     peer: &Peer,
     regions: &[Region],
     blocks: &BlockDevice,
+    abort: &AtomicBool,
 ) -> Result<Kept, String> {
     #[cfg(test)]
     if let Some(first) = regions.first() {
@@ -4039,6 +4059,9 @@ fn keep_private_pages(
     let mut kept = Kept { nodes: BTreeSet::new(), windows: Vec::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
     for (index, region) in regions.iter().enumerate() {
+        if abort.load(Ordering::Acquire) {
+            return Err("persist scan aborted".into());
+        }
         // A disk's are its cell's, which its own commits write (board 14870).
         if region.disk().is_some() {
             continue;
@@ -4052,9 +4075,15 @@ fn keep_private_pages(
         for run in runs {
             let mut at = run.start;
             while at < run.end {
+                if abort.load(Ordering::Acquire) {
+                    return Err("persist scan aborted".into());
+                }
                 let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
                 (peer.read(at, bytes))
                     .map_err(|err| format!("reading its memory at {at:#x}: {err}"))?;
+                if abort.load(Ordering::Acquire) {
+                    return Err("persist scan aborted".into());
+                }
                 write_pages(blocks, region.image_at + (at - base), bytes, ps)?;
                 at += bytes.len() as u64;
             }

@@ -86,6 +86,35 @@ impl IntervalSet {
         }
     }
 
+    fn intersect(&self, start: u64, end: u64) -> Vec<Range<u64>> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((&_prev_start, &prev_end)) = self.0.range(..start).next_back()
+            && prev_end > start
+        {
+            out.push(start..prev_end.min(end));
+        }
+        for (&k, &v) in self.0.range(start..end) {
+            out.push(k..v.min(end));
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn to_vec(&self) -> Vec<Range<u64>> {
+        self.0.iter().map(|(&k, &v)| k..v).collect()
+    }
+
     fn covers_all(&self, size: u64) -> bool {
         self.0.len() == 1 && self.0.first_key_value() == Some((&0, &size))
     }
@@ -103,29 +132,30 @@ impl IntervalSet {
 }
 
 /// Tracks which ranges of guest RAM are currently backed by arena files (`Entry::File`) and which
-/// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265).
+/// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265,
+/// review 286 finding 1646).
 #[derive(Default)]
 struct Tracked {
-    file_backed: Vec<Range<u64>>,
-    given_back: Vec<Range<u64>>,
+    file_backed: IntervalSet,
+    given_back: IntervalSet,
 }
 
 impl Tracked {
     fn map_file(&mut self, range: Range<u64>) {
-        add_range(&mut self.file_backed, range.clone());
-        remove_range(&mut self.given_back, range);
+        self.file_backed.insert(range.start, range.end);
+        self.given_back.remove(range.start, range.end);
     }
 
     fn map_non_file(&mut self, range: Range<u64>) {
-        remove_range(&mut self.file_backed, range.clone());
-        remove_range(&mut self.given_back, range);
+        self.file_backed.remove(range.start, range.end);
+        self.given_back.remove(range.start, range.end);
     }
 
     fn give_back(&mut self, range: Range<u64>) {
-        for overlap in intersect_ranges(&self.file_backed, range.clone()) {
-            add_range(&mut self.given_back, overlap);
+        for overlap in self.file_backed.intersect(range.start, range.end) {
+            self.given_back.insert(overlap.start, overlap.end);
         }
-        remove_range(&mut self.file_backed, range);
+        self.file_backed.remove(range.start, range.end);
     }
 }
 
@@ -286,7 +316,7 @@ impl BackendMemory {
     /// Runs of private pages merged with any previously file-backed ranges discarded by the
     /// balloon since the last remap.
     fn modified_runs(&self) -> Vec<Range<u64>> {
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
+        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec();
         merge_ranges(self.ram.private_runs(), given_back)
     }
 
@@ -513,50 +543,6 @@ fn apply(
     Ok(())
 }
 
-/// Inserts `range` into a sorted, coalesced list of non-overlapping ranges.
-fn add_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
-    if range.start >= range.end {
-        return;
-    }
-    list.push(range);
-    coalesce(list);
-}
-
-/// Removes `range` from a sorted, coalesced list of non-overlapping ranges.
-fn remove_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
-    if range.start >= range.end {
-        return;
-    }
-    let mut out = Vec::with_capacity(list.len() + 1);
-    for r in list.drain(..) {
-        if r.end <= range.start || r.start >= range.end {
-            out.push(r);
-        } else {
-            if r.start < range.start {
-                out.push(r.start..range.start);
-            }
-            if r.end > range.end {
-                out.push(range.end..r.end);
-            }
-        }
-    }
-    *list = out;
-}
-
-/// Returns the overlapping sub-ranges between a sorted list and `range`.
-fn intersect_ranges(list: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
-    if range.start >= range.end {
-        return Vec::new();
-    }
-    list.iter()
-        .filter_map(|r| {
-            let start = r.start.max(range.start);
-            let end = r.end.min(range.end);
-            (start < end).then_some(start..end)
-        })
-        .collect()
-}
-
 /// Merges two lists of ranges into sorted, non-overlapping coalesced runs.
 fn merge_ranges(mut a: Vec<Range<u64>>, b: Vec<Range<u64>>) -> Vec<Range<u64>> {
     a.extend(b);
@@ -592,11 +578,12 @@ mod tests {
         tracked.map_file(0x4000..0xc000);
         // Ballooning across a hole + file range records only the file-backed overlap.
         tracked.give_back(0x0000..0x8000);
-        assert_eq!(tracked.file_backed, vec![0x8000..0xc000]);
-        assert_eq!(tracked.given_back, vec![0x4000..0x8000]);
+        assert_eq!(tracked.file_backed.to_vec(), vec![0x8000..0xc000]);
+        assert_eq!(tracked.given_back.to_vec(), vec![0x4000..0x8000]);
 
         // Merging with private_runs coalesces adjacent/overlapping ranges cleanly.
-        let merged = merge_ranges(vec![0x0000..0x4000, 0x6000..0xa000], tracked.given_back.clone());
+        let merged =
+            merge_ranges(vec![0x0000..0x4000, 0x6000..0xa000], tracked.given_back.to_vec());
         assert_eq!(merged, vec![0x0000..0xa000]);
 
         // Remapping zeros clears given_back over the remapped range.

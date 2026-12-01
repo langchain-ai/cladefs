@@ -171,7 +171,7 @@ impl Drop for Quarantined {
             }
         }
         if self.depopulate_only {
-            held.depopulate();
+            let _ = held.depopulate();
         }
         drop(held);
     }
@@ -234,7 +234,9 @@ pub(super) fn depopulate(held: Arc<Held>, staged: SmallVec<[VmProcessId; 4]>) {
     let quarantine = QUARANTINE.get().filter(|_| rules().staged_runs_wait_for_their_stages);
     match quarantine {
         Some(quarantine) if !staged.is_empty() => quarantine(Quarantined::new(held, staged, true)),
-        _ => held.depopulate(),
+        _ => {
+            let _ = held.depopulate();
+        }
     }
 }
 

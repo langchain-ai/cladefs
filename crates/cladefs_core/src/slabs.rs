@@ -550,25 +550,64 @@ impl Arena {
         })
     }
 
+    /// Overwrites `[offset, offset + len)` in this arena's object with zeros in place (fallback
+    /// when `punch` fails so revoked bytes are cleared even if hole-punching returns an error,
+    /// review 286 finding 1645).
+    fn zero_range(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        static ZEROS: [u8; 64 << 10] = [0; 64 << 10];
+        let mut at = 0u64;
+        while at < len {
+            let chunk = (len - at).min(ZEROS.len() as u64);
+            match self.object.write_at(offset + at, &ZEROS[..chunk as usize]) {
+                Ok(()) => at += chunk,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
     /// cladefs: punches `run`, held still, out of its object, its pages populating it no more and
-    /// its place kept (board 14629): a punch that fails leaks them, counted still.
-    fn depopulate(&self, run: Run) {
+    /// its place kept (board 14629). Returns `true` if the punch succeeded and released the pages;
+    /// if the punch fails, overwrites the run with zeros in place so clean mappings cannot read
+    /// stale plaintext and leaves `run` populated so later depopulate/free retries punching
+    /// (review 286 finding 1645).
+    fn depopulate(&self, run: Run) -> bool {
         let ps = page_size();
-        let punched = self.object.punch(Self::offset(run), u64::from(run.pages) * ps);
+        let offset = Self::offset(run);
+        let len = u64::from(run.pages) * ps;
+        let punched = loop {
+            match self.object.punch(offset, len) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        };
         if let Err(err) = &punched {
-            log::error!("cladefs: punching {run:?} of {:?} out: {err}: its memory leaked", self.id);
+            log::error!(
+                "cladefs: punching {run:?} of {:?} out: {err}: zeroing in place and retaining \
+                 populated state for retry",
+                self.id
+            );
+            if let Err(zero_err) = self.zero_range(offset, len) {
+                log::error!(
+                    "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}",
+                    self.id
+                );
+            }
+            return false;
         }
         // Room made, as a free makes it: relief's verdicts of before stand no more.
         let released = {
             let mut state = self.state.lock().unwrap();
             state.relief.exhausted = false;
             state.relief.backoff.clear();
-            state.depopulated(run, punched.is_ok())
+            state.depopulated(run, true)
         };
         self.node.released(released);
         self.node.total_exhausted.store(false, Ordering::Release);
         self.node.clear_total_backoff();
         self.node.pulse();
+        true
     }
 
     /// Does what `under_lock` does under its lock, which may find it starved for `pages`: one
@@ -740,10 +779,18 @@ struct Held {
 }
 
 impl Held {
-    fn depopulate(&self) {
-        if self.run_populated.swap(false, Ordering::AcqRel) {
-            self.arena.depopulate(self.run);
+    fn depopulate(&self) -> bool {
+        if self
+            .run_populated
+            .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if !self.arena.depopulate(self.run) {
+                self.run_populated.store(true, Ordering::Release);
+                return false;
+            }
         }
+        true
     }
 }
 
@@ -799,7 +846,7 @@ impl PartSlab {
     /// populated. Its holder makes sure nothing maps it shared meanwhile that would read the
     /// hole: no VM process it was staged to.
     pub fn depopulate(&self) {
-        self.held().depopulate();
+        let _ = self.held().depopulate();
     }
 
     /// cladefs: punches this slab's plaintext out once every staged VM process has acknowledged

@@ -2151,49 +2151,63 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
         .block_on(crate::embedded::embed_at(&daemon, &path1, arena.clone()))
         .unwrap();
     let sock1 = versions.dir.path().join("trickle.sock");
+    let connect_limit = std::time::Duration::from_millis(400);
     let serving1 = super::serve(
         super::Listening { listener: UnixListener::bind(&sock1).unwrap(), socket: sock1.clone() },
         tenant.clone(),
         embedded1,
-        super::Limits {
-            connect: std::time::Duration::from_millis(200),
-            ..super::Limits::default()
-        },
+        super::Limits { connect: connect_limit, ..super::Limits::default() },
     );
     let mut s1 = UnixStream::connect(&sock1).unwrap();
     let started = std::time::Instant::now();
-    // Continuously trickle 1 byte every 25 ms for up to 5 s (200 bytes << 1024 claimed) on a
-    // peer thread while waiting for `serving1` to time out within 1 s. A sliding 200 ms timeout
-    // reset on each byte would keep reading for all 5 s and fail `joined_within(1s)` (review 283
-    // finding 1640).
+    // Send the 4-byte frame header synchronously, then continuously trickle 1 byte every 25 ms for
+    // up to 5 s (200 bytes << 1024 claimed) on a peer thread while waiting for `serving1` to time
+    // out within 2 s. Checking `sent >= 3`, `sent < 200`, and `max_gap < connect_limit` proves
+    // the peer stayed actively sending with sub-deadline gaps while `serving1` still enforced the
+    // absolute connect deadline (review 283 #1640, review 286 #1647).
+    s1.write_all(&1024u32.to_le_bytes()).unwrap();
     let stop_trickle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_trickle_peer = stop_trickle.clone();
+    let (first_sent_tx, first_sent_rx) = std::sync::mpsc::channel();
     let trickler = std::thread::spawn(move || {
-        let _ = s1.write_all(&1024u32.to_le_bytes());
+        let mut last = std::time::Instant::now();
+        let mut max_gap = std::time::Duration::ZERO;
         let mut sent = 0usize;
         for _ in 0..200 {
             if stop_trickle_peer.load(std::sync::atomic::Ordering::Acquire) {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(25));
+            if sent > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
             if s1.write_all(&[b'{']).is_err() {
                 break;
             }
+            let now = std::time::Instant::now();
+            max_gap = max_gap.max(now.saturating_duration_since(last));
+            last = now;
             sent += 1;
+            if sent == 1 {
+                let _ = first_sent_tx.send(());
+            }
         }
-        sent
+        (sent, max_gap)
     });
-    let ended1 = joined_within(serving1, std::time::Duration::from_secs(1));
+    first_sent_rx
+        .recv_timeout(std::time::Duration::from_secs(1))
+        .expect("trickler failed to write first body byte");
+    let ended1 = joined_within(serving1, std::time::Duration::from_secs(2));
     let elapsed = started.elapsed();
     stop_trickle.store(true, std::sync::atomic::Ordering::Release);
-    let sent = trickler.join().unwrap();
+    let (sent, max_gap) = trickler.join().unwrap();
     assert!(
         ended1.as_ref().is_err_and(|e| e.contains("timed out")),
         "trickled partial handshake must time out at limits.connect, got {ended1:?} in {elapsed:?}"
     );
     assert!(
-        sent < 200,
-        "serving1 timed out only after peer finished all {sent} trickled writes ({elapsed:?})"
+        (3..200).contains(&sent) && max_gap < connect_limit,
+        "expected timeout during active sub-deadline trickle (3 <= sent < 200 and max_gap < \
+         {connect_limit:?}), got sent={sent}, max_gap={max_gap:?}, elapsed={elapsed:?}"
     );
 
     // Case 2: Valid handshake frame split by a 250 ms gap inside a 2 s `limits.connect` must succeed.
