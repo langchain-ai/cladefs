@@ -730,8 +730,9 @@ impl ExtentCache {
     }
 
     /// cladefs: conservatively evicts idle cached extents whose closed-holder history overflowed
-    /// [`MAX_CLOSED_HOLDERS`] so an events-tail gap cannot leave a discarded closed holder's
-    /// cached data resident without checking its head (review 290 finding 1667).
+    /// [`MAX_CLOSED_HOLDERS`] and drains arena spare slabs on events-tail gaps so neither a
+    /// discarded closed holder nor a trimmed extent's parked spare slab can survive a missed shred
+    /// (review 290 #1667, review 291 #1682).
     pub fn forget_closed_overflow(&self) -> (u64, u64) {
         let gone: Vec<Cached> = {
             let mut extents = self.extents.with(Mutex::lock);
@@ -741,9 +742,6 @@ impl ExtentCache {
                 .collect();
             doomed.iter().filter_map(|key| extents.remove(key)).collect()
         };
-        if gone.is_empty() {
-            return (0, 0);
-        }
         let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
         let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
@@ -2018,13 +2016,16 @@ impl CachedExtent {
     /// already evicted, and ensuring any in-flight `Filling` page-in drops its slab without
     /// installing it (TASK-630, board 2658, board 5544, board 2704; review 102 finding 351).
     pub fn revoke(&self) -> u64 {
-        let (windows, homes) = {
+        let (windows, homes, pinned_scrubs) = {
             let mut parts = self.parts.with(Mutex::lock);
             let parts = &mut *parts;
             parts.revoked = true;
             // Keep already-depopulated homes for pinned parts (board 15260): live eager VMs still
             // map those arena offsets directly, so freeing their slab slots before `unplace_pinned`
-            // would allow subsequent allocations to reuse the offsets and leak plaintext.
+            // would allow subsequent allocations to reuse the offsets and leak plaintext. If a
+            // retained pinned home is still populated (e.g. a prior non-revoked depopulate failed
+            // to punch), schedule revoked depopulation outside the lock (review 291 finding 1677).
+            let mut pinned_scrubs = Vec::new();
             let homes: Vec<PartSlab> = parts
                 .homes
                 .iter_mut()
@@ -2033,14 +2034,26 @@ impl CachedExtent {
                     if let Some(slab) = home.as_ref() {
                         // Force punch on drop instead of parking in arena spares (board 15087).
                         slab.list();
+                        if pins > 0
+                            && let Some(scrub) = slab.prepare_revoked_depopulate()
+                        {
+                            pinned_scrubs.push(scrub);
+                        }
                     }
                     (pins == 0).then(|| home.take()).flatten()
                 })
                 .collect();
             parts.windows.retain(|_, window| window.strong_count() > 0);
-            (parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>(), homes)
+            (
+                parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>(),
+                homes,
+                pinned_scrubs,
+            )
         };
         drop(homes);
+        for scrub in pinned_scrubs {
+            scrub.run();
+        }
         self.changed.notify(usize::MAX);
         // Revoke any auxiliary source extent (e.g. `Promoted::from`, board 15177) outside the
         // `parts` lock so unmigrated plaintext in a tenant arena is evicted and punched too.
@@ -2165,7 +2178,10 @@ impl CachedExtent {
             }
             let mut parts = self.parts.with(Mutex::lock);
             let mut freed = Vec::with_capacity(evictions.len());
-            for (eviction, &(_, _, keep_home)) in evictions.into_iter().zip(&homing) {
+            let mut late_revoked_scrubs = Vec::new();
+            for (eviction, &(_, depopulate_revoked_pinned, keep_home)) in
+                evictions.into_iter().zip(&homing)
+            {
                 if parts.revoked {
                     eviction.slab.list();
                 }
@@ -2182,10 +2198,20 @@ impl CachedExtent {
                     || parts.pins[eviction.part] > 0)
                     && parts.homes[eviction.part].is_none();
                 if keep_home && still {
+                    if parts.revoked
+                        && !depopulate_revoked_pinned
+                        && let Some(scrub) = eviction.slab.prepare_revoked_depopulate()
+                    {
+                        late_revoked_scrubs.push(scrub);
+                    }
                     parts.homes[eviction.part] = Some(eviction.slab);
                 } else {
                     freed.push(eviction);
                 }
+            }
+            drop(parts);
+            for scrub in late_revoked_scrubs {
+                scrub.run();
             }
             freed
         };
@@ -2296,7 +2322,7 @@ impl CachedExtent {
         drop(table);
         drop(revoked_drop_slab);
         if let Some(slab) = revoked_pinned_slab {
-            self.home_again(part, slab);
+            self.home_again(part, slab, true);
         }
         drop(entered);
         drop(span);
@@ -2312,8 +2338,16 @@ impl CachedExtent {
                 .upgrade()
                 .is_some_and(|cache| cache.total_is_the_hosts.load(Ordering::Relaxed))
         };
-        // cladefs: a part placed is paged in at its home, populated (board 14629).
-        let home = self.parts.with(Mutex::lock).homes[part].take();
+        // cladefs: a part placed is paged in at its home, populated (board 14629). Never take a
+        // home once revoked so a deferred scrub on a revoked pinned home cannot race with refill
+        // (review 291 finding 1677).
+        let home = {
+            let mut parts = self.parts.with(Mutex::lock);
+            if parts.revoked {
+                return Err(anyhow::anyhow!("extent revoked"));
+            }
+            parts.homes[part].take()
+        };
         // cladefs: with no memory for it, relief having found none to free, the host's memory
         // full, it waits for some rather than fail the guest's fault, which killed its VM (board
         // 5662), the governor telling the VM manager by refusing cells
@@ -2324,7 +2358,7 @@ impl CachedExtent {
                 let (populated, home) =
                     populate_with_retry(&self.slabs, total_is_the_hosts, self.arena, home).await;
                 if populated.is_err() {
-                    self.home_again(part, home);
+                    self.home_again(part, home, false);
                     return Err(anyhow::Error::new(NoPages));
                 }
                 home
@@ -2342,28 +2376,47 @@ impl CachedExtent {
         // What of it the extent holds; past it, zeros.
         let len = self.len.saturating_sub(offset).min(slab.len());
         if let Err(err) = self.contents.fill(offset, len, &slab).await {
-            self.home_again(part, slab);
+            self.home_again(part, slab, false);
             return Err(err);
         }
         Ok(slab)
     }
 
-    /// cladefs: `slab`, of part `part`, a page-in having failed, made its home again, depopulated,
-    /// if lists still place the part and it isn't revoked; else freed (board 14629).
-    fn home_again(&self, part: usize, slab: PartSlab) {
-        // Punched past the extent's lock, which no one else sees it by yet.
-        slab.depopulate();
-        let freed = {
+    /// cladefs: `slab`, of part `part`, a page-in having failed (or completed after revocation),
+    /// made its home again, depopulated, if lists still place the part and it isn't revoked, or
+    /// if pinned; else freed (board 14629, board 15260, review 291 finding 1677).
+    fn home_again(&self, part: usize, slab: PartSlab, revoked: bool) {
+        // Punched past the extent's lock, which no one else sees it by yet. Only revoked extents
+        // enqueue deferred scrub retries so an unrevoked placed home can never be punched after
+        // a later refill (review 291 finding 1677).
+        if revoked {
+            slab.depopulate_after_quarantine();
+        } else {
+            slab.depopulate();
+        }
+        let (freed, late_scrub) = {
             let mut table = self.parts.with(Mutex::lock);
             let keep = (table.placements[part] > 0 && !table.revoked) || table.pins[part] > 0;
             if keep && table.homes[part].is_none() {
+                let late_scrub = if table.revoked && !revoked {
+                    slab.list();
+                    slab.prepare_revoked_depopulate()
+                } else {
+                    None
+                };
                 table.homes[part] = Some(slab);
-                None
+                (None, late_scrub)
             } else {
-                Some(slab)
+                if table.revoked {
+                    slab.list();
+                }
+                (Some(slab), None)
             }
         };
         drop(freed);
+        if let Some(scrub) = late_scrub {
+            scrub.run();
+        }
     }
 
     /// cladefs: places the parts holding its pages `pages` (board 14629), for a list naming where

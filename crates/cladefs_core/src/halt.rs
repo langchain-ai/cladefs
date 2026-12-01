@@ -211,6 +211,14 @@ pub struct EphemeralOpening<'a> {
 impl Drop for EphemeralOpening<'_> {
     fn drop(&mut self) {
         let mut inner = self.host.halts.0.lock().unwrap();
+        // Stamp completion under the registry lock before releasing in-flight protection so any
+        // concurrent prune whose `snapshot_gen` was captured before the ephemeral ring/cache/halt
+        // became visible cannot erase the marker (review 291 finding 1678).
+        if inner.ephemeral.contains_key(&self.cell) {
+            inner.ephemeral_gen = inner.ephemeral_gen.saturating_add(1);
+            let noted_gen = inner.ephemeral_gen;
+            inner.ephemeral.insert(self.cell, noted_gen);
+        }
         if let Some(count) = inner.in_flight_ephemeral.get_mut(&self.cell) {
             if *count <= 1 {
                 inner.in_flight_ephemeral.remove(&self.cell);
@@ -411,5 +419,28 @@ pub mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(futures::executor::block_on(rw.write(&halt)).err(), Some(Errno::EIO));
+    }
+
+    /// Dropping `EphemeralOpening` advances `ephemeral_gen` so a concurrent prune whose
+    /// `snapshot_gen` was captured before completion cannot erase the newly published cell's
+    /// ephemeral provenance marker (review 291 finding 1678).
+    #[cfg(test)]
+    #[test]
+    fn ephemeral_opening_drop_advances_generation_against_stale_prune() {
+        let host = crate::Host::new();
+        let cell = crate::host_cell::new_alone();
+        let guard = begin_ephemeral_on(&host, cell);
+        let stale_gen = ephemeral_generation_on(&host).expect("marker recorded");
+        drop(guard);
+        let empty = std::collections::BTreeSet::new();
+        prune_ephemeral_on(&host, &empty, stale_gen);
+        assert!(
+            is_ephemeral_on(&host, cell),
+            "stale snapshot_gen from before EphemeralOpening::drop must not erase marker"
+        );
+        let fresh_gen = ephemeral_generation_on(&host).expect("marker still present");
+        assert!(fresh_gen > stale_gen);
+        prune_ephemeral_on(&host, &empty, fresh_gen);
+        assert!(!is_ephemeral_on(&host, cell), "fresh snapshot_gen should prune dead marker");
     }
 }

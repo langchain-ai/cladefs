@@ -404,6 +404,11 @@ impl Node {
                 });
             if spawned.is_err() {
                 self.pending_scrub.lock().unwrap().worker_active = false;
+                // Wake the already-running eviction thread if present so queued scrubs are still
+                // retried periodically without needing a new OS thread (review 291 finding 1684).
+                if let Some(reliever) = self.reliever() {
+                    reliever.signal();
+                }
             }
         }
     }
@@ -411,7 +416,7 @@ impl Node {
     /// Retries any revoked runs whose prior `depopulate` failed both `punch` and `zero_range`.
     /// Always runs `held.depopulate()` before dropping even the last reference so failed punches
     /// never abandon uncleared bytes (review 290 findings 1669 & 1670).
-    fn retry_pending_scrubs(self: &Arc<Self>) {
+    pub(super) fn retry_pending_scrubs(self: &Arc<Self>) {
         let pending = {
             let mut state = self.pending_scrub.lock().unwrap();
             let pending = std::mem::take(&mut state.slabs);
@@ -535,8 +540,9 @@ impl Node {
                     spare
                 };
                 let Some(spare) = spare else { break };
-                arena.punch(spare, true);
-                released = true;
+                if arena.punch(spare, true) {
+                    released = true;
+                }
             }
         }
         released
@@ -778,7 +784,7 @@ impl Arena {
 
     /// Frees `run`, which it gave: kept as a spare if it `may_spare`, or punched, here and now,
     /// outside its lock. cladefs: one not `populated` makes no room (board 14629).
-    fn free(&self, run: Run, populated: bool, may_spare: bool) {
+    fn free(self: &Arc<Self>, run: Run, populated: bool, may_spare: bool) {
         let node = &self.node;
         node.total_exhausted.store(false, Ordering::Release);
         node.clear_total_backoff();
@@ -799,18 +805,58 @@ impl Arena {
         };
         match freed {
             Freed::Spare => node.pulse(),
-            Freed::Punch => self.punch(run, populated),
+            Freed::Punch => {
+                let _ = self.punch(run, populated);
+            }
         }
     }
 
-    /// Punches `run`, which its state has being punched, out of its object, and tells its state;
-    /// a punch that fails leaks the run, counted still, and says so (doc-26, Failure modes).
-    /// cladefs: a run not `populated` was counted by nothing (board 14629).
-    fn punch(&self, run: Run, populated: bool) {
+    /// Punches `run`, which its state has being punched, out of its object, and tells its state.
+    /// When `populated` is `true` and hole-punching fails, falls back to overwriting the range
+    /// with zeros in place; if both punch and zero-overwrite fail, reclaims the slot back to held
+    /// state and enqueues it in [`Node::pending_scrub`] so uncleared bytes are never abandoned
+    /// (doc-26, Failure modes; review 291 findings 1683 & 1685). cladefs: a run not `populated`
+    /// was counted by nothing (board 14629). Returns `true` iff the punch freed the pages.
+    fn punch(self: &Arc<Self>, run: Run, populated: bool) -> bool {
         let ps = page_size();
-        let punched = self.object.punch(Self::offset(run), u64::from(run.pages) * ps);
+        let offset = Self::offset(run);
+        let len = u64::from(run.pages) * ps;
+        let punched = loop {
+            match self.object.punch(offset, len) {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                other => break other,
+            }
+        };
         if let Err(err) = &punched {
-            log::error!("cladefs: punching {run:?} of {:?} out: {err}: its memory leaked", self.id);
+            if populated {
+                log::error!(
+                    "cladefs: punching {run:?} of {:?} out: {err}: zeroing in place",
+                    self.id
+                );
+                if let Err(zero_err) = self.zero_range(offset, len) {
+                    log::error!(
+                        "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}: \
+                         retaining run for deferred scrub retry",
+                        self.id
+                    );
+                    self.state.lock().unwrap().reclaim_punching(run);
+                    self.node.punching.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
+                    self.node.pulse();
+                    let held = Arc::new(Held {
+                        arena: Arc::clone(self),
+                        run,
+                        run_populated: AtomicBool::new(true),
+                        listed: AtomicBool::new(true),
+                    });
+                    Arc::clone(&self.node).defer_failed_scrub(held);
+                    return false;
+                }
+            } else {
+                log::error!(
+                    "cladefs: punching {run:?} of {:?} out: {err}: its memory leaked",
+                    self.id
+                );
+            }
         }
         let released = self.state.lock().unwrap().punched(run, punched.is_ok(), populated);
         self.node.released(released);
@@ -818,37 +864,26 @@ impl Arena {
             self.node.punching.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
         }
         self.node.pulse();
+        punched.is_ok()
     }
 
-    /// Gives its spares back by punching (with zero-overwrite fallback and deferred scrub retry on
-    /// transient failure, review 290 finding 1668): returns how many spares were punched free.
+    /// Gives its spares back, tracking in-progress punches so concurrent allocations wait for the
+    /// room being released, while falling back to zero-overwrite and deferred scrub retry on
+    /// transient failure (review 290 #1668, review 291 #1683/#1685). Returns how many spares were
+    /// punched free.
     fn release_spares(self: &Arc<Self>) -> usize {
         let spares = {
             let mut state = self.state.lock().unwrap();
-            let spares = state.take_all_spares();
-            let pages: u64 = spares.iter().map(|run| u64::from(run.pages)).sum();
+            let spares = state.release_spares();
+            let pages = spares.len() as u64 * u64::from(slab_pages());
             self.node.spares.fetch_sub(pages, Ordering::Relaxed);
+            self.node.punching.fetch_add(pages, Ordering::Relaxed);
             spares
         };
         let mut punched = 0;
         for spare in spares {
-            let held = Arc::new(Held {
-                arena: Arc::clone(self),
-                run: spare,
-                run_populated: AtomicBool::new(true),
-                listed: AtomicBool::new(true),
-            });
-            match held.depopulate() {
-                DepopulateOutcome::Punched => {
-                    punched += 1;
-                    drop(held);
-                }
-                DepopulateOutcome::Zeroed => {
-                    drop(held);
-                }
-                DepopulateOutcome::Failed => {
-                    self.node.defer_failed_scrub(held);
-                }
+            if self.punch(spare, true) {
+                punched += 1;
             }
         }
         punched
@@ -889,6 +924,20 @@ struct Held {
     /// cladefs: whether a VM process's memory backend installed its pages in the VM's page tables
     /// ([`PartSlab::list`], board 14630): freed, it is punched, which takes them out of those.
     listed: AtomicBool,
+}
+
+/// Deferred depopulation handle captured under an extent lock via
+/// [`PartSlab::prepare_revoked_depopulate`] and executed outside the lock via
+/// [`PendingDepopulate::run`] (review 291 finding 1677).
+pub struct PendingDepopulate {
+    held: Arc<Held>,
+    staged: SmallVec<[VmProcessId; 4]>,
+}
+
+impl PendingDepopulate {
+    pub fn run(self) {
+        quarantine::depopulate(self.held, self.staged);
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -965,21 +1014,34 @@ impl PartSlab {
     /// cladefs: punches its memory out, keeping its place (board 14629): what a part placed by a
     /// list leaves as it is evicted, so that it is paged in here again. Nothing to do of one not
     /// populated. Its holder makes sure nothing maps it shared meanwhile that would read the
-    /// hole: no VM process it was staged to.
+    /// hole: no VM process it was staged to. Does NOT enqueue into `pending_scrub`, because an
+    /// unrevoked placed home may be refilled by a later page-in (review 291 finding 1677).
     pub fn depopulate(&self) {
-        let held = self.held();
-        if held.depopulate() == DepopulateOutcome::Failed {
-            Arc::clone(&held.arena.node).defer_failed_scrub(Arc::clone(held));
-        }
+        let _ = self.held().depopulate();
     }
 
-    /// cladefs: punches this slab's plaintext out once every staged VM process has acknowledged
-    /// unmapping it (via quarantine), while keeping the arena offset reserved by `self` until
-    /// `self` is dropped (board 15260, review 283 finding 1632).
+    /// cladefs: punches this revoked slab's memory out once every staged VM process has
+    /// acknowledged unmapping it (via quarantine), retrying via `pending_scrub` if both punch and
+    /// zero-overwrite fail, while keeping the arena offset reserved by `self` until `self` is
+    /// dropped. Caller must guarantee this slab belongs to a permanently revoked extent that can
+    /// never be populated or refilled again (board 15260, review 283 #1632, review 291 #1677).
     pub fn depopulate_after_quarantine(&self) {
         let staged =
             std::mem::take(&mut *self.staged.lock().unwrap_or_else(|err| err.into_inner()));
         quarantine::depopulate(Arc::clone(self.held()), staged);
+    }
+
+    /// Captures the `(Held, staged)` pair of a still-populated revoked slab under a lock so the
+    /// caller can execute [`PendingDepopulate::run`] outside the lock without risking concurrent
+    /// refill (review 291 finding 1677). Returns `None` if already depopulated.
+    pub fn prepare_revoked_depopulate(&self) -> Option<PendingDepopulate> {
+        let held = self.held();
+        if !held.run_populated.load(Ordering::Acquire) {
+            return None;
+        }
+        let staged =
+            std::mem::take(&mut *self.staged.lock().unwrap_or_else(|err| err.into_inner()));
+        Some(PendingDepopulate { held: Arc::clone(held), staged })
     }
 
     /// cladefs: a VM process's memory backend installs its pages in the VM's page tables, a
@@ -1155,6 +1217,18 @@ impl HostSlabs {
         removed.release_spares();
         // Its allocations waiting for room fail now.
         node.pulse();
+    }
+
+    /// Whether any deferred failed slab scrubs are currently queued for retry (review 291 #1684).
+    pub fn has_pending_scrubs(&self) -> bool {
+        self.node.get().is_some_and(|node| !node.pending_scrub.lock().unwrap().slabs.is_empty())
+    }
+
+    /// Retries any deferred failed slab scrubs on this host (review 291 finding 1684).
+    pub fn retry_pending_scrubs(&self) {
+        if let Some(node) = self.node.get() {
+            node.retry_pending_scrubs();
+        }
     }
 
     /// cladefs: punches every spare slab across all arenas of this host (board 15087, review 288

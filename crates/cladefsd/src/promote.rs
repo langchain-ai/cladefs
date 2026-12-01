@@ -830,12 +830,15 @@ async fn promote_inner(
             })
             .await
             .map_err(control_errno)?;
+            cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
             retire_if_noted(&daemon, meta.cell).await?;
             return Ok(PromoteResult::empty(meta.cell));
         }
         // Always attempt ephemeral reference + journal cleanup before returning `Ok` so a retry
         // after a transient retirement failure completes cleanup instead of short-circuiting on
-        // `meta.promoted` (review 236 finding 1221).
+        // `meta.promoted` (review 236 finding 1221). Clear ephemeral provenance on recovery too
+        // since the cell is already durably bucket-backed (review 291 finding 1680).
+        cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
         let retired = retire_if_noted(&daemon, meta.cell).await?;
         if meta.promoted || retired {
             return Ok(PromoteResult::empty(meta.cell));
@@ -1181,6 +1184,11 @@ async fn promote_inner(
         }
     };
 
+    // Clear host-local ephemeral provenance once the bucket Head is durably published (even if
+    // the local directory flip below fails partway through), so post-gap reconciliation does not
+    // exempt a promoted cell from missing-head fencing (review 290 #1664, review 291 #1680).
+    cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
+
     // Crash-safe local cell directory conversion from ephemeral to bucket-backed.
     let flip_path = path.clone();
     let local = Arc::clone(daemon.host.local());
@@ -1199,11 +1207,6 @@ async fn promote_inner(
     })
     .await
     .map_err(control_errno)?;
-
-    // Clear host-local ephemeral provenance now that the cell is durably bucket-backed, so a
-    // subsequent post-gap reconciliation does not exempt it from missing-head fencing (review
-    // 290 finding 1664).
-    cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
 
     // Retire the ephemeral reference & journal entry now that the bucket Head + clone ref + local
     // bucket-backed directory are all durably in place.

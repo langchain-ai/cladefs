@@ -2152,7 +2152,7 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
         .unwrap();
     let sock1 = versions.dir.path().join("trickle.sock");
     let connect_limit = std::time::Duration::from_millis(400);
-    let serving1 = super::serve(
+    let serving1 = super::handler::serve_timed(
         super::Listening { listener: UnixListener::bind(&sock1).unwrap(), socket: sock1.clone() },
         tenant.clone(),
         embedded1,
@@ -2162,9 +2162,11 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
     let started = std::time::Instant::now();
     // Send the 4-byte frame header synchronously, then continuously trickle 1 byte every 25 ms for
     // up to 5 s (200 bytes << 1024 claimed) on a peer thread while waiting for `serving1` to time
-    // out within 2 s. Checking `sent >= 3`, `sent < 200`, and `max_gap < connect_limit` proves
-    // the peer stayed actively sending with sub-deadline gaps while `serving1` still enforced the
-    // absolute connect deadline (review 283 #1640, review 286 #1647).
+    // out within 2 s. Checking `sent >= 3`, `sent < 200`, `max_gap < connect_limit`, and
+    // `final_gap < connect_limit` (using the timestamp captured inside the serving thread right
+    // when `Vm::connect` returns) proves the peer stayed actively sending with sub-deadline gaps
+    // while `serving1` still enforced the absolute connect deadline (review 283 #1640, review 286
+    // #1647, review 291 #1686).
     s1.write_all(&1024u32.to_le_bytes()).unwrap();
     let stop_trickle = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop_trickle_peer = stop_trickle.clone();
@@ -2173,7 +2175,6 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
         let mut last = std::time::Instant::now();
         let mut max_gap = std::time::Duration::ZERO;
         let mut sent = 0usize;
-        let mut peer_closed_at = None;
         for _ in 0..200 {
             if stop_trickle_peer.load(std::sync::atomic::Ordering::Acquire) {
                 break;
@@ -2182,7 +2183,6 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             if s1.write_all(&[b'{']).is_err() {
-                peer_closed_at = Some(std::time::Instant::now());
                 break;
             }
             let now = std::time::Instant::now();
@@ -2193,27 +2193,21 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
                 let _ = first_sent_tx.send(());
             }
         }
-        (sent, max_gap, last, peer_closed_at)
+        (sent, max_gap, last)
     });
     first_sent_rx
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("trickler failed to write first body byte");
-    // Sample server completion timestamp inside the joiner thread immediately upon `join()`
-    // returning (and prefer the peer's write-error timestamp if earlier) so test-thread wakeup
-    // scheduling delay cannot inflate `final_gap` (review 290 finding 1676).
     let (joined_tx, joined_rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let res = serving1.join().unwrap();
-        let finished_at = std::time::Instant::now();
-        let _ = joined_tx.send((res, finished_at));
+        let _ = joined_tx.send(serving1.join().unwrap());
     });
-    let (ended1, joined_at) = joined_rx
+    let (ended1, finished_at) = joined_rx
         .recv_timeout(std::time::Duration::from_secs(2))
         .expect("the memory backend didn't end");
     let elapsed = started.elapsed();
     stop_trickle.store(true, std::sync::atomic::Ordering::Release);
-    let (sent, max_gap, last_write, peer_closed_at) = trickler.join().unwrap();
-    let finished_at = peer_closed_at.map_or(joined_at, |t| t.min(joined_at));
+    let (sent, max_gap, last_write) = trickler.join().unwrap();
     let final_gap = finished_at.saturating_duration_since(last_write);
     assert!(
         ended1.as_ref().is_err_and(|e| e.contains("timed out")),

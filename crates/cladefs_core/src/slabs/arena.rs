@@ -394,22 +394,20 @@ impl ArenaState {
     }
 
     /// Its spares, given back, as [`ArenaState::release_spare`] gives one.
-    #[allow(dead_code)]
     pub(super) fn release_spares(&mut self) -> Vec<Run> {
         std::iter::from_fn(|| self.release_spare()).collect()
     }
 
-    /// Takes all spares back as `Slot::Whole` runs so callers can punch, zero-fallback, or retain
-    /// them in `pending_scrub` on transient failure (review 290 finding 1668).
-    pub(super) fn take_all_spares(&mut self) -> Vec<Run> {
-        let pps = self.pps;
-        self.spares
-            .drain(..)
-            .map(|slab| {
-                self.slots[slab as usize] = Slot::Whole;
-                Run { slab, first: 0, pages: pps }
-            })
-            .collect()
+    /// Reclaims `run` from in-progress punching back to held state when both `punch` and
+    /// `zero_range` fail so the caller can retain ownership in `pending_scrub` without leaving
+    /// `punching` inflated or abandoning uncleared bytes (review 291 findings 1683 & 1685).
+    pub(super) fn reclaim_punching(&mut self, run: Run) {
+        self.punching -= u64::from(run.pages);
+        if run.pages == self.pps {
+            let slot = &mut self.slots[run.slab as usize];
+            assert!(matches!(slot, Slot::Punching), "slab {} reclaimed, not punching", run.slab);
+            *slot = Slot::Whole;
+        }
     }
 
     /// `run`, being punched, was, if `done`: its pages no one's, and populated no more; or its
@@ -607,5 +605,35 @@ mod tests {
         assert_eq!(arena.refusal(PPS, true), None);
         arena.retired = true;
         assert_eq!(arena.refusal(1, true), Some(Refused::Starved(Starved::Removed)));
+    }
+
+    /// Reclaiming a spare or whole slab after both punch and zero-overwrite fail restores the slot
+    /// to held (`Slot::Whole`) and drops `punching` back to zero so ownership can stay queued for
+    /// deferred scrub retry without inflating `punching` (review 291 findings 1683 & 1685).
+    #[test]
+    fn reclaim_punching_restores_whole_and_small_runs() {
+        let mut arena = ArenaState::new(PPS);
+        let whole = take(&mut arena, PPS);
+        assert_eq!(arena.free(whole, true, true), Freed::Spare);
+        let spares = arena.release_spares();
+        assert_eq!(spares, vec![whole]);
+        assert_eq!(arena.punching, u64::from(PPS));
+        arena.reclaim_punching(whole);
+        assert_eq!(arena.punching, 0);
+        assert_eq!(arena.is_free(whole.slab, 0), Some(false));
+        assert_eq!(arena.populated, u64::from(PPS));
+        assert_eq!(arena.free(whole, false, true), Freed::Punch);
+        assert_eq!(arena.punched(whole, true, true), u64::from(PPS));
+        assert_eq!(arena.populated, 0);
+
+        let small = take(&mut arena, 4);
+        assert_eq!(arena.free(small, false, true), Freed::Punch);
+        assert_eq!(arena.punching, 4);
+        arena.reclaim_punching(small);
+        assert_eq!(arena.punching, 0);
+        assert_eq!(arena.is_free(small.slab, 0), Some(false));
+        assert_eq!(arena.free(small, false, true), Freed::Punch);
+        assert_eq!(arena.punched(small, true, true), 4);
+        assert_eq!(arena.populated, 0);
     }
 }

@@ -139,6 +139,7 @@ struct BucketsState {
     gates_loaded: BTreeSet<String>,
     home_gates_initialized: bool,
     pollers: BTreeMap<String, bucket_cell::gates::Poller>,
+    foreign_poll_cursor: Option<String>,
 }
 
 /// Explicit per-host bucket registry and versions-made map (board 10962), replacing `BUCKETS` and
@@ -397,21 +398,41 @@ pub fn mark_home_gates_loaded_on(host: &crate::Host, url: &str) {
     guard.gates_loaded.insert(url.to_owned());
 }
 
-/// Per-bucket timeout for single-shot foreign `formats` polling so a slow or hung foreign endpoint
-/// cannot stall the root `events` poller (review 290 finding 1663).
+/// Shared wall-clock budget for single-shot foreign `formats` polling so stalled foreign endpoints
+/// cannot accumulate delays ahead of root `events` polling (review 290 #1663, review 291 #1681).
 const FOREIGN_GATES_POLL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// cladefs: polls every non-home cached bucket's `formats` object via single-shot `If-None-Match`
-/// with a bounded per-bucket timeout and advances its independent [`formats::Ratchet`] so live
-/// operator ratchets take effect on cached foreign URLs without daemon restarts or stalling root
-/// `events` on foreign outages (review 288 #1653, review 290 #1663).
+/// Maximum foreign buckets polled concurrently per tick, rotated fairly via `foreign_poll_cursor`
+/// so stalled endpoints cannot starve healthy URLs behind them (review 291 finding 1681).
+const FOREIGN_GATES_POLL_BATCH: usize = 16;
+
+/// cladefs: polls non-home cached buckets' `formats` objects concurrently within one shared
+/// bounded time budget (rotating fairly when more than [`FOREIGN_GATES_POLL_BATCH`] foreign URLs
+/// are cached) and advances each bucket's independent [`formats::Ratchet`] so live operator
+/// ratchets take effect without daemon restarts or stalling root `events` (review 288 #1653,
+/// review 290 #1663, review 291 #1681).
 pub async fn poll_cached_gates_on(host: &crate::Host) {
     let home = host_bucket_url();
     let targets: Vec<(String, Arc<RoutedBucket>, bucket_cell::gates::Poller)> = {
         let mut guard = host.host_cells().buckets.lock().unwrap();
         let urls: Vec<String> =
             guard.buckets.keys().filter(|u| home.as_deref() != Some(u.as_str())).cloned().collect();
-        urls.into_iter()
+        if urls.is_empty() {
+            guard.foreign_poll_cursor = None;
+            return;
+        }
+        let batch_len = urls.len().min(FOREIGN_GATES_POLL_BATCH);
+        let start = guard
+            .foreign_poll_cursor
+            .as_deref()
+            .and_then(|cursor| urls.iter().position(|u| u.as_str() > cursor))
+            .unwrap_or(0);
+        let selected: Vec<String> =
+            urls.iter().cycle().skip(start).take(batch_len).cloned().collect();
+        guard.foreign_poll_cursor =
+            if urls.len() > FOREIGN_GATES_POLL_BATCH { selected.last().cloned() } else { None };
+        selected
+            .into_iter()
             .filter_map(|url| {
                 let bucket = guard.buckets.get(&url)?.clone();
                 let poller = guard.pollers.remove(&url).unwrap_or_default();
@@ -419,11 +440,9 @@ pub async fn poll_cached_gates_on(host: &crate::Host) {
             })
             .collect()
     };
-    for (url, bucket, mut poller) in targets {
-        match tokio::time::timeout(FOREIGN_GATES_POLL_TIMEOUT, poller.poll_once(&*bucket.own()))
-            .await
-        {
-            Ok(Ok(Some(gates))) => match bucket.ratchet().advance(gates) {
+    let polls = targets.into_iter().map(|(url, bucket, mut poller)| async move {
+        match poller.poll_once(&*bucket.own()).await {
+            Ok(Some(gates)) => match bucket.ratchet().advance(gates) {
                 Ok(true) => {
                     log::info!(
                         "cladefs: advanced format gates for {url} (storage={}, fxfs={})",
@@ -436,15 +455,20 @@ pub async fn poll_cached_gates_on(host: &crate::Host) {
                     log::error!("cladefs: format gates for {url} incompatible with build: {err}");
                 }
             },
-            Ok(Ok(None)) => {}
-            Ok(Err(err)) => {
+            Ok(None) => {}
+            Err(err) => {
                 log::warn!("cladefs: polling format gates for {url}: {err}");
-            }
-            Err(_) => {
-                log::warn!("cladefs: polling format gates for {url}: timed out");
             }
         }
         host.host_cells().buckets.lock().unwrap().pollers.insert(url, poller);
+    });
+    if tokio::time::timeout(FOREIGN_GATES_POLL_TIMEOUT, futures::future::join_all(polls))
+        .await
+        .is_err()
+    {
+        log::warn!(
+            "cladefs: polling foreign format gates timed out after {FOREIGN_GATES_POLL_TIMEOUT:?}"
+        );
     }
 }
 

@@ -295,12 +295,20 @@ fn relieve(
 ) {
     let _gone = Gone(reliever, &slabs);
     loop {
-        let wait_for = reliever
+        let gov_wait = reliever
             .governor
             .lock()
             .unwrap()
             .as_ref()
             .map(|gov| gov.next.saturating_duration_since(Instant::now()));
+        let scrub_wait = slabs
+            .upgrade()
+            .is_some_and(|s| s.has_pending_scrubs())
+            .then_some(Duration::from_millis(200));
+        let wait_for = match (gov_wait, scrub_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match wait_for {
             Some(dur) if dur.is_zero() => {}
             Some(dur) => reliever.wanted.wait_timeout(dur),
@@ -311,6 +319,9 @@ fn relieve(
         }
         let Some(slabs) = slabs.upgrade() else { break };
         let node = slabs.node();
+        // Drain any deferred failed slab scrubs on the already-running eviction thread so a
+        // transient thread-spawn failure can never strand queued scrubs (review 291 finding 1684).
+        node.retry_pending_scrubs();
         // Once a memory governor is attached, supervise every relief and governor pass under
         // `Holding::work("memory governor")` so any panic on the unified eviction thread aborts
         // the daemon naming `"memory governor"` rather than silently halting both relief and
