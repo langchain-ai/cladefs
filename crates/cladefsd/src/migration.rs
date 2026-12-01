@@ -2882,7 +2882,11 @@ pub(super) mod target {
         };
         for migration in ephemeral_idle {
             let Some((_taking, entry)) = held(daemon, &host, migration).await? else { continue };
-            // Heard of while this waited its turn.
+            let _cell_hold = crate::cells::hold_cell_alone(daemon, &entry.path)
+                .await
+                .map_err(|errno| status("holding the cell directory", errno))?;
+            // Heard of while this waited its turn on `taking` or `hold_cell_alone` (review 326
+            // #1921).
             let last = daemon.migrations.heard.lock().unwrap().get(&migration).map(|(_, t)| *t);
             if last.is_some_and(|last| last.elapsed() < idle) {
                 continue;
@@ -2891,9 +2895,6 @@ pub(super) mod target {
                 "cladefsd: migration {migration:x} of {} idle {idle:?}: given up",
                 entry.child
             );
-            let _cell_hold = crate::cells::hold_cell_alone(daemon, &entry.path)
-                .await
-                .map_err(|errno| status("holding the cell directory", errno))?;
             refuse(
                 daemon,
                 &host,

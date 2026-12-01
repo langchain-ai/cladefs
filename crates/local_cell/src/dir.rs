@@ -407,11 +407,18 @@ impl Dir for DiskDir {
     }
 
     fn open(&self, path: &str, _data: bool) -> io::Result<DiskFile> {
+        let full = self.path.join(path);
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_CLOEXEC)
-            .open(self.path.join(path))?;
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(&full)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} is not a regular file", full.display()),
+            ));
+        }
         self.file(path, file)
     }
 

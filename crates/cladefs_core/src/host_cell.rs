@@ -1502,23 +1502,12 @@ pub async fn open_ephemeral_on(
 }
 
 /// Whether the ephemeral cell directory `dir` was forked from a parent version
-/// (`local-checkpoint` names a parent origin), read through `HostDir`'s direct-I/O path so large
-/// checkpoints stay within the daemon's memory policy (board 15089, review 323 #1896). Fails
-/// closed on I/O, size, or decode errors.
+/// (`local-checkpoint` names a parent origin), read through `HostDir`'s direct-I/O, no-follow
+/// regular-file path so large checkpoints stay within the daemon's memory policy and symlinks or
+/// missing checkpoints cannot be classified as standalone (board 15089, review 323 #1896, review
+/// 326 #1922/#1923).
 fn is_forked_ephemeral(dir: &HostDir) -> anyhow::Result<bool> {
-    match local_cell::LocalCheckpoint::read(dir) {
-        Ok(checkpoint) => Ok(checkpoint.parent().is_some()),
-        Err(err)
-            if err.chain().any(|cause| {
-                cause
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-            }) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(err),
-    }
+    Ok(local_cell::LocalCheckpoint::read(dir)?.parent().is_some())
 }
 
 /// cladefs: whether the cell directory at `path` is an ephemeral cell's (doc-25, TASK-698.3): no
@@ -1589,7 +1578,8 @@ pub async fn delete_on(
     // `PROMOTING_MARKER`), end any unpromoted bucket `Head` (`end == 0`) first so `cladefs-gc`
     // reclaims its pre-copied segments and clone reference (board 14975).
     if upload::blocking(|| is_ephemeral(path))? {
-        return delete_with_on(host_ctx, path, async |dir, cell| {
+        let retire_after = std::sync::Mutex::new(None);
+        delete_with_on(host_ctx, path, async |dir, cell| {
             let checkpoint =
                 upload::blocking(|| local_cell::host_local_checkpoint_on(host_ctx.local(), dir))?;
             let checkpoint = checkpoint
@@ -1674,9 +1664,20 @@ pub async fn delete_on(
                 epoch: 0,
                 migrating: None,
             };
-            host.retire(&entry).await.map_err(|err| Failure::msg(format!("{err:#}")))
+            // Retire the bucket reference and journal entry ONLY AFTER `delete_with_on` removes
+            // the local directory (matching `migration::let_go` and `retire_if_stale`), so a
+            // crash at `delete::cell` or a transient rename failure never strands an intact fork
+            // without a journal entry (review 326 #1920). If a crash happens after local removal
+            // and before `retire`, `ephemeral_host::retire_stale` cleans up the reference and
+            // journal entry on restart.
+            *retire_after.lock().unwrap() = Some((host, entry));
+            Ok(())
         })
-        .await;
+        .await?;
+        if let Some((host, entry)) = retire_after.into_inner().unwrap() {
+            host.retire(&entry).await.map_err(Error::new)?;
+        }
+        return Ok(());
     }
     // As this copy's placement, or this host's, deletes it: not from under a later one (`ESTALE`).
     // A cell at a version deletes nothing in the bucket: the version is its cell's.

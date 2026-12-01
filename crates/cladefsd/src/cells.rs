@@ -1830,7 +1830,7 @@ async fn delete_alone(
     let check = path.clone();
     let host = daemon.host.clone();
     if blocking(move || {
-        check_ephemeral_owned(&host, &check)?;
+        check_ephemeral_owned(&host, &check, true)?;
         Ok(exists(&check.join(crate::migration::MARKER))?
             || (exists(&check.join(local_cell::PROMOTING_MARKER))?
                 && !local_cell::host_ephemeral(&check).unwrap_or(false)))
@@ -1892,8 +1892,14 @@ pub(super) async fn resize(
 
 /// Refuses mutating or deleting an ephemeral cell directory whose host journal entry is still
 /// migrating (`Receiving` or `HandedOver`) or missing for a forked ephemeral cell (board 15089,
-/// review 323 #1893). Fails closed on description, checkpoint, or journal I/O errors.
-fn check_ephemeral_owned(host: &cladefs_core::Host, path: &Path) -> Result<(), Errno> {
+/// review 323 #1893, review 326 #1922/#1923). Fails closed on description, checkpoint (including
+/// missing checkpoints), or journal I/O errors; when `allow_unmade` is true (deletion cleanup),
+/// incomplete unmade directories are allowed through.
+fn check_ephemeral_owned(
+    host: &cladefs_core::Host,
+    path: &Path,
+    allow_unmade: bool,
+) -> Result<(), Errno> {
     let not_found = |err: &anyhow::Error| {
         err.chain().any(|cause| {
             cause
@@ -1901,6 +1907,13 @@ fn check_ephemeral_owned(host: &cladefs_core::Host, path: &Path) -> Result<(), E
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
         })
     };
+    if allow_unmade {
+        match local_cell::unmade_host_on(host.local(), path) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(err) => return Err(stat_failed(path, err)),
+        }
+    }
     let ephemeral = match local_cell::host_ephemeral(path) {
         Ok(ephemeral) => ephemeral,
         Err(err) if not_found(&err) => return Ok(()),
@@ -1927,7 +1940,10 @@ fn check_ephemeral_owned(host: &cladefs_core::Host, path: &Path) -> Result<(), E
         })?;
         match local_cell::LocalCheckpoint::read(&dir) {
             Ok(checkpoint) => Ok(checkpoint.parent().is_some()),
-            Err(err) if not_found(&err) => Ok(false),
+            Err(err) if not_found(&err) => {
+                log::warn!("cladefsd: {} missing local-checkpoint: {err:#}", path.display());
+                Err(Errno::ENOENT)
+            }
             Err(err) => {
                 log::warn!("cladefsd: reading {} local-checkpoint: {err:#}", path.display());
                 Err(Errno::EIO)
@@ -1969,7 +1985,7 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
         if exists(&path.join(crate::migration::MARKER))? {
             return Err(Errno::EBUSY);
         }
-        check_ephemeral_owned(&host, &path)?;
+        check_ephemeral_owned(&host, &path, false)?;
         OpenCell::place_on(&host, &path, token)
             .map_err(|err| errno_of(format_args!("placing {}", path.display()), err))
     })
