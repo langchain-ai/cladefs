@@ -508,11 +508,19 @@ pub fn mark_deleting_host(cell_dir: &Path) -> std::io::Result<()> {
 
 /// If `cell_dir` holds a renamed `DELETED` description of an ephemeral cell, returns its `CellId`
 /// so an interrupted deletion retry can finish retiring its journal entry and bucket reference
-/// before removing the directory (review 331 #1952).
+/// before removing the directory (review 331 #1952, review 333 #1980).
 pub fn host_deleted_ephemeral_cell(cell_dir: &Path) -> Result<Option<CellId>, Error> {
-    let text = match host_fs::read_to_string(cell_dir.join(DELETED)) {
+    let text = match read_bounded_description(&cell_dir.join(DELETED)) {
         Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err)
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            return Ok(None);
+        }
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("reading {}'s deleted description", cell_dir.display()));
@@ -719,9 +727,43 @@ pub fn create_host_ephemeral(
     )
 }
 
+/// Reads a cell description (`store` or `store.deleted`) without following symlinks, refusing
+/// non-regular files and files exceeding [`crate::MAX_DESCRIPTION_BYTES`] before allocating or
+/// parsing (review 333 #1980).
+fn read_bounded_description(path: &Path) -> Result<String, Error> {
+    use host_fs::OpenOptionsExt as _;
+    use std::io::Read as _;
+    let file = host_fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("{} is not a regular file", path.display());
+    }
+    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
+        anyhow::bail!(
+            "{} exceeds {} byte description limit ({} bytes)",
+            path.display(),
+            crate::MAX_DESCRIPTION_BYTES,
+            meta.len()
+        );
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
+        anyhow::bail!(
+            "{} grew past {} byte description limit",
+            path.display(),
+            crate::MAX_DESCRIPTION_BYTES
+        );
+    }
+    String::from_utf8(bytes).with_context(|| format!("decoding {} as UTF-8", path.display()))
+}
+
 /// The description of the cell whose directory is `cell_dir`.
 pub(crate) fn cell_file(cell_dir: &Path) -> Result<CellFile, Error> {
-    let text = host_fs::read_to_string(cell_dir.join(DESCRIPTION))
+    let text = read_bounded_description(&cell_dir.join(DESCRIPTION))
         .with_context(|| format!("reading {}'s description", cell_dir.display()))?;
     CellFile::parse(&text)
 }

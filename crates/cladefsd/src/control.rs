@@ -749,16 +749,26 @@ impl Control {
         drop_only: bool,
         response: R,
     ) -> Result<Response<R>, Status> {
-        let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let done = if drop_only {
-            cells::drop_here(&self.daemon, cell_dir).await
-        } else {
-            cells::delete(&self.daemon, cell_dir).await
+        let id = cell_id(tenant, cell)?;
+        let pool = Arc::clone(self.disk_pool()?);
+        // Reconcile any pending deletion tombstone (`store.deleted`) across all managed disks
+        // BEFORE resolving the live `index` path so retrying `DropCell`/`DeleteCell` after a
+        // replacement migration is accepted on another disk cleans up the tombstone instead of
+        // deleting the live replacement (review 333 #1978).
+        let pool_check = Arc::clone(&pool);
+        let deleting =
+            cells::blocking(move || pool_check.find_deleting_cell(id)).await.map_err(status)?;
+        let cell_dir = match deleting {
+            Some(tombstone) => tombstone,
+            None => self.resolve_cell(tenant, cell).await?.1,
         };
-        if done.is_ok()
-            && let Some(pool) = self.daemon.disk_pool()
-        {
-            pool.forget_cell(id);
+        let done = if drop_only {
+            cells::drop_here(&self.daemon, cell_dir.clone()).await
+        } else {
+            cells::delete(&self.daemon, cell_dir.clone()).await
+        };
+        if done.is_ok() {
+            pool.forget_cell_at(id, &cell_dir);
         }
         reply(done.map(|()| response))
     }

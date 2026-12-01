@@ -442,6 +442,21 @@ impl DiskPool {
         Ok(None)
     }
 
+    /// Finds a pending deletion tombstone (`store.deleted` present, `store` absent) for `cell`
+    /// across all managed disks, independent of the live `index` cache (review 333 #1978).
+    pub(crate) fn find_deleting_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        for disk in &self.disks {
+            let candidate = Self::cell_path(disk, cell);
+            if !crate::cells::exists(&candidate.join(local_cell::DESCRIPTION))?
+                && local_cell::deleting_host(&candidate)
+                    .map_err(|err| crate::cells::stat_failed(&candidate, err))?
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
+    }
+
     /// Records `cell` at `path` in the in-memory index.
     pub(crate) fn register_cell(&self, cell: CellId, path: PathBuf) {
         self.index.lock().unwrap().insert(cell, path);
@@ -450,6 +465,15 @@ impl DiskPool {
     /// Removes `cell` from the in-memory index (e.g. after delete, drop, or migration hand-over).
     pub(crate) fn forget_cell(&self, cell: CellId) {
         self.index.lock().unwrap().remove(&cell);
+    }
+
+    /// Removes `cell` from the in-memory index only if the cached path matches `path`, so cleaning
+    /// up a stale tombstone on another disk never evicts a live replacement (review 333 #1978).
+    pub(crate) fn forget_cell_at(&self, cell: CellId, path: &Path) {
+        let mut index = self.index.lock().unwrap();
+        if index.get(&cell).is_some_and(|cached| cached == path) {
+            index.remove(&cell);
+        }
     }
 
     /// Returns the managed disk ID whose `cells_dir` contains `path`, if any.

@@ -1608,15 +1608,49 @@ pub async fn delete_on(
     })
     .map_err(Error::new)?;
     if let Some(deleted_ephemeral) = deleting_retry {
-        if let Some(cell) = deleted_ephemeral
-            && let Ok(eph) = crate::ephemeral_host::host_on(host_ctx)
-        {
-            let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
-            if let Some(existing) = existing
-                && upload::blocking(|| same_dir(&existing.path, path)).map_err(Error::new)?
-                && existing.migrating.is_none()
-            {
-                eph.retire(&existing).await.map_err(Error::new)?;
+        if let Some(cell) = deleted_ephemeral {
+            match crate::ephemeral_host::host_on(host_ctx) {
+                Ok(eph) => {
+                    let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
+                    if let Some(existing) = existing
+                        && upload::blocking(|| same_dir(&existing.path, path))
+                            .map_err(Error::new)?
+                        && existing.migrating.is_none()
+                    {
+                        // Re-sync `path` before resuming retirement in case the earlier attempt
+                        // failed after renaming `store` -> `store.deleted` and before its
+                        // `sync_dir` finished (review 333 #1975).
+                        upload::blocking(|| host_fs::sync_dir(path)).map_err(Error::new)?;
+                        eph.retire(&existing).await.map_err(Error::new)?;
+                    }
+                }
+                Err(errno) => {
+                    // Without `CLADEFSD_EPHEMERAL`, refuse deleting a forked tombstone whose
+                    // bucket reference may still be unretired (review 333 #1981).
+                    let dir =
+                        upload::blocking(|| host_dir_on(host_ctx, path)).map_err(Error::new)?;
+                    let needs_journal =
+                        match upload::blocking(|| local_cell::LocalCheckpoint::read(&dir)) {
+                            Ok(checkpoint) => checkpoint.parent().is_some(),
+                            Err(err)
+                                if err.chain().any(|cause| {
+                                    cause
+                                        .downcast_ref::<std::io::Error>()
+                                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                                }) =>
+                            {
+                                false
+                            }
+                            Err(err) => return Err(Error::new(err)),
+                        };
+                    if needs_journal {
+                        return Err(Error::new(anyhow::Error::new(errno).context(format!(
+                            "finishing deletion of forked ephemeral cell {cell} at {}: \
+                                 no CLADEFSD_EPHEMERAL",
+                            path.display()
+                        ))));
+                    }
+                }
             }
         }
         return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;

@@ -1832,8 +1832,19 @@ pub(super) mod target {
         })
     }
 
-    /// Notes migration `migration` heard of now (board 5734, board 11653).
+    /// Notes migration `migration` heard of now (board 5734, board 11653). Never revives a
+    /// migration already marked `Retiring` (review 333 #1979).
     fn heard(daemon: &Daemon, migration: u64) {
+        let mut heard = daemon.migrations.heard.lock().unwrap();
+        if matches!(heard.get(&migration), Some(super::Heard::Retiring)) {
+            return;
+        }
+        let seq = next_prep_seq(daemon);
+        heard.insert(migration, super::Heard::Active { seq, at: Instant::now() });
+    }
+
+    /// Marks `migration` active when prepared (fresh or re-prepared) on this daemon.
+    fn heard_prepared(daemon: &Daemon, migration: u64) {
         let seq = next_prep_seq(daemon);
         daemon
             .migrations
@@ -1843,9 +1854,11 @@ pub(super) mod target {
             .insert(migration, super::Heard::Active { seq, at: Instant::now() });
     }
 
-    /// Marks `migration` committed to refusal/retirement under `heard` so concurrent `renew` calls
-    /// immediately return `NOT_FOUND` instead of acknowledging during retirement (review 330 #1955).
+    /// Marks `migration` committed to refusal/retirement under `heard` and removes it from
+    /// `prepared` so concurrent `renew`, `file`, and retry requests cannot revive or acknowledge
+    /// it during retirement (review 330 #1955, review 333 #1979).
     fn mark_retiring(daemon: &Daemon, migration: u64) {
+        daemon.migrations.prepared.lock().unwrap().remove(&migration);
         daemon.migrations.heard.lock().unwrap().insert(migration, super::Heard::Retiring);
     }
 
@@ -2147,12 +2160,38 @@ pub(super) mod target {
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
         }
+        // Sweep any already-retired `store.deleted` tombstones for `child` on other managed disks
+        // before publishing the replacement migration entry (review 333 #1978).
+        if token.is_none()
+            && let Some(pool) = daemon.disk_pool().cloned()
+        {
+            let target_path = path.clone();
+            let local = Arc::clone(daemon.host.local());
+            local_cell::upload::blocking(move || {
+                while let Some(tombstone) = pool
+                    .find_deleting_cell(child)
+                    .map_err(|errno| status("probing deleting cell", errno))?
+                {
+                    if tombstone == target_path {
+                        break;
+                    }
+                    local_cell::remove_cell_dir_on(&local, &tombstone).map_err(|err| {
+                        status(
+                            format_args!("removing stale tombstone {}", tombstone.display()),
+                            err,
+                        )
+                    })?;
+                    pool.forget_cell_at(child, &tombstone);
+                }
+                Ok::<(), Status>(())
+            })?;
+        }
         let token = token.unwrap_or_else(|| rand::random::<u64>() | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
         let entry = Entry { child, origin, path, bucket, epoch, migrating };
         local_cell::upload::blocking(|| host.note(&entry))
             .map_err(|err| status("noting the cell", err))?;
-        heard(&daemon, migration);
+        heard_prepared(&daemon, migration);
         // The older migration's files dropped once no entry names it: dropped part way, a staging
         // an entry names is one a retry of its migration may take for whole (board 5721).
         if let Some((older_id, _older_path, older)) = superseded {
