@@ -65,6 +65,16 @@ const HAND_OVER_MOST: usize = MESSAGE_MOST;
 #[cfg(not(madsim))]
 const STREAMS_MOST: u32 = 8192;
 
+/// cladefs: HTTP/2 flow-control windows for peer links (board 15486). Hyper's 64 KiB default
+/// stalls 1 MiB `GetPart` responses for multiple RTTs and lets concurrent read-ahead streams
+/// starve demand reads on the pooled HTTP/2 connection. Set explicitly (without
+/// `http2_adaptive_window`, which overrides initial windows back to 64 KiB during cold start) so
+/// the first cold-boot burst runs at full bandwidth from byte 1.
+#[cfg(not(madsim))]
+const PEER_H2_STREAM_WINDOW: u32 = 4 << 20;
+#[cfg(not(madsim))]
+const PEER_H2_CONN_WINDOW: u32 = 16 << 20;
+
 /// cladefs: the most connections the peer service holds of one peer's address, and of all (board
 /// 8437).
 #[cfg(not(madsim))]
@@ -399,6 +409,9 @@ fn router(server: Server) -> std::io::Result<tonic::transport::server::Router> {
     let mut builder = tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(KEEPALIVE))
         .http2_keepalive_timeout(Some(CONNECT))
+        .initial_connection_window_size(Some(PEER_H2_CONN_WINDOW))
+        .initial_stream_window_size(Some(PEER_H2_STREAM_WINDOW))
+        .tcp_nodelay(true)
         .max_concurrent_streams(Some(STREAMS_MOST))
         .tls_config(credentials.server)
         .map_err(std::io::Error::other)?;
@@ -899,6 +912,10 @@ fn channel(
         .keep_alive_timeout(CONNECT)
         .keep_alive_while_idle(true)
         .tcp_nodelay(true);
+    #[cfg(not(madsim))]
+    let endpoint = endpoint
+        .initial_connection_window_size(Some(PEER_H2_CONN_WINDOW))
+        .initial_stream_window_size(Some(PEER_H2_STREAM_WINDOW));
     Ok(endpoint.connect_lazy())
 }
 

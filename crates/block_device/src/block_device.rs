@@ -101,7 +101,7 @@ struct Staged {
 }
 
 /// Cumulative phase timings of [`BlockDevice::flush`].
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FlushStats {
     pub flushes: u64,
     pub sparse_chunks: u64,
@@ -110,6 +110,21 @@ pub struct FlushStats {
     pub write_commit_ns: u64,
     pub free_ns: u64,
     pub apply_ns: u64,
+}
+
+impl FlushStats {
+    /// Returns the non-negative delta from `earlier` to `self`.
+    pub fn saturating_sub(self, earlier: Self) -> Self {
+        Self {
+            flushes: self.flushes.saturating_sub(earlier.flushes),
+            sparse_chunks: self.sparse_chunks.saturating_sub(earlier.sparse_chunks),
+            plan_sparse_ns: self.plan_sparse_ns.saturating_sub(earlier.plan_sparse_ns),
+            plan_rest_ns: self.plan_rest_ns.saturating_sub(earlier.plan_rest_ns),
+            write_commit_ns: self.write_commit_ns.saturating_sub(earlier.write_commit_ns),
+            free_ns: self.free_ns.saturating_sub(earlier.free_ns),
+            apply_ns: self.apply_ns.saturating_sub(earlier.apply_ns),
+        }
+    }
 }
 
 /// What a block device holds, under its lock.
