@@ -279,15 +279,57 @@ pub fn send<M: Message>(stream: &UnixStream, message: &M, fds: &[RawFd]) -> Resu
     let mut frame = Vec::with_capacity(4 + body.len());
     frame.extend_from_slice(&header.to_le_bytes());
     frame.extend_from_slice(&body);
-    let sent = send_with_fds(stream, &frame, fds).map_err(FrameError::Io)?;
+    let sent = send_with_fds(stream, &frame, fds, 0).map_err(FrameError::Io)?;
     // The descriptors went with the first bytes: the rest go as a stream's do.
     (&*stream).write_all(&frame[sent..]).map_err(FrameError::Io)
+}
+
+/// Sends `message` as a frame with `fds` attached using per-syscall `MSG_DONTWAIT`, invoking
+/// `on_step(need_poll)` on every iteration (short transfer, `Interrupted`, or `WouldBlock`) so
+/// callers strictly enforce an absolute deadline and drain checks while preserving partial
+/// progress without mutating socket flags or timeouts (board 15085, review 281 findings 1609 &
+/// 1610, review 283 finding 1636).
+pub fn send_nonblocking<M: Message>(
+    stream: &UnixStream,
+    message: &M,
+    fds: &[RawFd],
+    mut on_step: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(), String> {
+    let body = serde_json::to_vec(message).map_err(|e| FrameError::Message(e).to_string())?;
+    if body.len() > M::MAX {
+        return Err(FrameError::Size(body.len()).to_string());
+    }
+    let header = body.len() as u32;
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&header.to_le_bytes());
+    frame.extend_from_slice(&body);
+    let mut sent = loop {
+        on_step(false)?;
+        match send_with_fds(stream, &frame, fds, libc::MSG_DONTWAIT) {
+            Ok(0) => return Err(FrameError::Gone.to_string()),
+            Ok(n) => break n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => on_step(true)?,
+            Err(err) => return Err(FrameError::Io(err).to_string()),
+        }
+    };
+    while sent < frame.len() {
+        on_step(false)?;
+        match send_with_fds(stream, &frame[sent..], &[], libc::MSG_DONTWAIT) {
+            Ok(0) => return Err(FrameError::Gone.to_string()),
+            Ok(n) => sent += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => on_step(true)?,
+            Err(err) => return Err(FrameError::Io(err).to_string()),
+        }
+    }
+    Ok(())
 }
 
 /// Receives a frame: its message, and the descriptors attached to it.
 pub fn recv<M: Message>(stream: &UnixStream) -> Result<(M, Vec<File>), FrameError> {
     let mut header = [0u8; 4];
-    let (read, fds) = recv_with_fds(stream, &mut header).map_err(FrameError::Io)?;
+    let (read, fds) = recv_with_fds(stream, &mut header, 0).map_err(FrameError::Io)?;
     if read == 0 {
         return Err(FrameError::Gone);
     }
@@ -302,6 +344,72 @@ pub fn recv<M: Message>(stream: &UnixStream) -> Result<(M, Vec<File>), FrameErro
     Ok((message, fds))
 }
 
+/// Receives a frame using per-syscall `MSG_DONTWAIT`, invoking `on_step(need_poll)` on every
+/// iteration (short read, `Interrupted`, or `WouldBlock`) so callers strictly enforce an absolute
+/// deadline and drain checks while preserving partial progress across slow or split frames
+/// (board 15085, review 281 finding 1609, review 283 finding 1636).
+pub fn recv_nonblocking<M: Message>(
+    stream: &UnixStream,
+    mut on_step: impl FnMut(bool) -> Result<(), String>,
+) -> Result<(M, Vec<File>), String> {
+    let mut header = [0u8; 4];
+    let (mut got, fds) = loop {
+        on_step(false)?;
+        match recv_with_fds(stream, &mut header, libc::MSG_DONTWAIT) {
+            Ok((0, _)) => return Err(FrameError::Gone.to_string()),
+            Ok(res) => break res,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => on_step(true)?,
+            Err(err) => return Err(FrameError::Io(err).to_string()),
+        }
+    };
+    let mut read_all = |buf: &mut [u8]| -> Result<(), String> {
+        let mut pos = 0;
+        while pos < buf.len() {
+            on_step(false)?;
+            // SAFETY: Plain `recv(MSG_DONTWAIT)` into `buf[pos..]` on the valid `stream` fd.
+            let n = unsafe {
+                libc::recv(
+                    stream.as_raw_fd(),
+                    buf[pos..].as_mut_ptr().cast(),
+                    buf.len() - pos,
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if n == 0 {
+                return Err(FrameError::Gone.to_string());
+            }
+            if n > 0 {
+                pos += n as usize;
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                on_step(true)?;
+                continue;
+            }
+            return Err(FrameError::Io(err).to_string());
+        }
+        Ok(())
+    };
+    if got < header.len() {
+        read_all(&mut header[got..])?;
+        got = header.len();
+    }
+    debug_assert_eq!(got, 4);
+    let len = u32::from_le_bytes(header) as usize;
+    if len > M::MAX {
+        return Err(FrameError::Size(len).to_string());
+    }
+    let mut body = vec![0u8; len];
+    read_all(&mut body)?;
+    let message = serde_json::from_slice(&body).map_err(|e| FrameError::Message(e).to_string())?;
+    Ok((message, fds))
+}
+
 fn eof_gone(err: std::io::Error) -> FrameError {
     match err.kind() {
         std::io::ErrorKind::UnexpectedEof => FrameError::Gone,
@@ -310,7 +418,12 @@ fn eof_gone(err: std::io::Error) -> FrameError {
 }
 
 /// `sendmsg` of `bytes` with `fds` attached: how many bytes went.
-fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> std::io::Result<usize> {
+fn send_with_fds(
+    stream: &UnixStream,
+    bytes: &[u8],
+    fds: &[RawFd],
+    extra_flags: libc::c_int,
+) -> std::io::Result<usize> {
     assert!(fds.len() <= MAX_FDS, "{} descriptors in a frame", fds.len());
     let mut iov =
         libc::iovec { iov_base: bytes.as_ptr() as *mut libc::c_void, iov_len: bytes.len() };
@@ -350,10 +463,10 @@ fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> std::io::R
         if set < 0 {
             return Err(std::io::Error::last_os_error());
         }
-        0
+        extra_flags
     };
     #[cfg(not(target_os = "macos"))]
-    let flags = libc::MSG_NOSIGNAL;
+    let flags = libc::MSG_NOSIGNAL | extra_flags;
     // SAFETY: Sends the message built above on the stream's socket.
     let sent = unsafe { libc::sendmsg(stream.as_raw_fd(), &msg, flags) };
     if sent < 0 {
@@ -363,7 +476,11 @@ fn send_with_fds(stream: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> std::io::R
 }
 
 /// `recvmsg` into `buf`: how many bytes came, and the descriptors attached, each this process's.
-fn recv_with_fds(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize, Vec<File>)> {
+fn recv_with_fds(
+    stream: &UnixStream,
+    buf: &mut [u8],
+    extra_flags: libc::c_int,
+) -> std::io::Result<(usize, Vec<File>)> {
     let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
     // SAFETY: The size of a control message of MAX_FDS descriptors, computed by the C macro.
     let space = unsafe { libc::CMSG_SPACE((MAX_FDS * size_of::<RawFd>()) as u32) } as usize;
@@ -376,9 +493,9 @@ fn recv_with_fds(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<(usize,
     msg.msg_controllen = space as _;
     // macOS has no MSG_CMSG_CLOEXEC: each descriptor is made to close on exec as it comes.
     #[cfg(target_os = "macos")]
-    let flags = 0;
+    let flags = extra_flags;
     #[cfg(not(target_os = "macos"))]
-    let flags = libc::MSG_CMSG_CLOEXEC;
+    let flags = libc::MSG_CMSG_CLOEXEC | extra_flags;
     // SAFETY: Receives into the buffers above; descriptors close on exec (below, on macOS).
     let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut msg, flags) };
     if read < 0 {

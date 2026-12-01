@@ -40,15 +40,16 @@ impl Error {
         errno
             .or_else(|| self.0.chain().find_map(|cause| cause.downcast_ref::<Errno>()).copied())
             .or_else(|| {
+                self.0.chain().find_map(|cause| {
+                    cause
+                        .downcast_ref::<bucket_cell::Error>()
+                        .and_then(crate::bucket::bucket_error_errno)
+                })
+            })
+            .or_else(|| {
                 self.0
                     .chain()
-                    .any(|cause| {
-                        cause.is::<local_cell::Format>()
-                            || matches!(
-                                cause.downcast_ref::<bucket_cell::Error>(),
-                                Some(bucket_cell::Error::FormatGated { .. })
-                            )
-                    })
+                    .any(|cause| cause.is::<local_cell::Format>())
                     .then_some(Errno::ENOTSUP)
             })
             .or_else(|| {

@@ -1153,6 +1153,9 @@ async fn mirrored(plan: Plan) -> Result<Reached, String> {
                 madsim::time::sleep(Duration::from_millis(100)).await;
             }
             fail::remove(step);
+            // Re-read after removing the failpoint so a node paused during the final sleep is
+            // always resumed or killed instead of staying frozen forever.
+            stopped = *at.lock().unwrap();
             log::info!("round {round}: stopped at {step}: {stopped:?}");
         }
         // What the forks made so far: one whose host is stopped in it waits for its host.

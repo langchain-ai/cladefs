@@ -340,6 +340,15 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
     .await
     {
         Ok(Some(gates)) => {
+            // Sync `home_bucket.ratchet()` too if a test/simulation injected a handle carrying an
+            // independent `Ratchet` via `use_bucket_on` (review 290 finding 1673).
+            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
+            if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
+                bucket_ratchet.load(gates)?;
+            }
+            if let Some(url) = cladefs_core::host_cell::host_bucket_url() {
+                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
+            }
             log::info!(
                 "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
                 gates.storage,
@@ -349,6 +358,13 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
         }
         Ok(None) => {
             let gates = daemon.host.bucket_host().ratchet().snapshot();
+            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*home_bucket);
+            if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
+                bucket_ratchet.load(gates)?;
+            }
+            if let Some(url) = cladefs_core::host_cell::host_bucket_url() {
+                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
+            }
             if gates.storage < formats::gates::CURRENT_STORAGE {
                 log::warn!(
                     "cladefsd: home bucket has no `formats` object; pinning format gates to \

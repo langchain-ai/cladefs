@@ -289,12 +289,25 @@ impl Tail {
         let footer = tail.footer();
         let (extents, table) = match layout::kind(key) {
             // cladefs: and those of the commit it goes on with, sealed in it too (TASK-92.41).
-            Kind::Segment { .. } => (
-                (Footer::decode(footer, layout::FORMAT)?.contents.runs())
-                    .map(|&(extent, offset, len)| (extent, (offset, len)))
-                    .collect(),
-                None,
-            ),
+            Kind::Segment { .. } => {
+                let decoded = Footer::decode(footer, layout::FORMAT)?;
+                let mut extents = HashMap::new();
+                for &(extent, offset, len) in decoded.contents.runs() {
+                    let end = offset.checked_add(len).ok_or_else(|| {
+                        Error::Corrupt(format!(
+                            "{key} extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
+                        ))
+                    })?;
+                    if end > parts.frame.data_len {
+                        return Err(Error::Corrupt(format!(
+                            "{key} extent {extent:?} range {offset:#x}..{end:#x} past data_len {:#x}",
+                            parts.frame.data_len
+                        )));
+                    }
+                    extents.insert(extent, (offset, len));
+                }
+                (extents, None)
+            }
             Kind::Extent { cell, sequence, .. } => {
                 let extent = ExtentId::new(cell.id, sequence);
                 let named = layout::decode_own_extent_footer(footer)?;
@@ -1213,7 +1226,19 @@ impl<B: Bucket> Fetcher<B> {
         let Some(&(at, held)) = tail.extents.get(&extent) else {
             return Err(Error::Corrupt(format!("{key} holds no {extent:?}, named there")));
         };
-        let held = at + range.start.min(held)..at + range.end.min(held);
+        let start = at.checked_add(range.start.min(held)).ok_or_else(|| {
+            Error::Corrupt(format!("{key} extent {extent:?} start overflows u64"))
+        })?;
+        let end = at
+            .checked_add(range.end.min(held))
+            .ok_or_else(|| Error::Corrupt(format!("{key} extent {extent:?} end overflows u64")))?;
+        if start > end || end > tail.parts().frame.data_len {
+            return Err(Error::Corrupt(format!(
+                "{key} extent {extent:?} range {start:#x}..{end:#x} past data_len {:#x}",
+                tail.parts().frame.data_len
+            )));
+        }
+        let held = start..end;
         found(key.clone(), tail, held).await?.ok_or_else(lost)
     }
 

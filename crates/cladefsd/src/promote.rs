@@ -366,10 +366,11 @@ fn read_meta(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
     })
 }
 
-fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> {
-    cladefs_core::host_cell::bucket_on(&daemon.host, url).map_err(|err| {
+async fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> {
+    cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url).await.map_err(|err| {
         log::warn!("cladefsd: opening bucket {url}: {err:#}");
-        control_errno(Errno::EIO)
+        let errno = cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO);
+        control_errno(errno)
     })
 }
 
@@ -500,7 +501,7 @@ async fn prepare_inner(
         return Err(control_errno(Errno::EBUSY));
     }
 
-    let bucket = open_bucket(daemon, &meta.bucket_url)?;
+    let bucket = open_bucket(daemon, &meta.bucket_url).await?;
     check_storage_gate(&bucket, meta.cell, &format!("preparing promotion of {}", meta.cell))
         .await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
@@ -992,7 +993,7 @@ async fn finish_cutover(
                     ));
                 }
                 crossed_barrier = true;
-                recover_already_uploaded(bucket, runtime, meta, head).await?
+                recover_already_uploaded(daemon, bucket, runtime, meta, head).await?
             }
             Promoted::Ready(_) => {
                 let StagedWriter {
@@ -1232,7 +1233,7 @@ async fn finish_cutover(
                             && head.end > 0
                             && head.promoting.is_none()
                         {
-                            recover_already_uploaded(bucket, runtime, meta, head).await?
+                            recover_already_uploaded(daemon, bucket, runtime, meta, head).await?
                         } else {
                             return Err(bucket_err_status(
                                 &format!("acknowledging promotion of {}", meta.cell),
@@ -1243,6 +1244,12 @@ async fn finish_cutover(
                 }
             }
         };
+
+        // Clear host-local ephemeral provenance once the bucket Head is durably published (even if
+        // the local directory flip below fails partway through), so post-gap reconciliation does
+        // not exempt a promoted cell from missing-head fencing (review 290 #1664, review 291
+        // #1680).
+        cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
 
         // Crash-safe local cell directory conversion from ephemeral to bucket-backed.
         let flip_path = path.to_owned();
@@ -1278,11 +1285,15 @@ async fn finish_cutover(
 }
 
 async fn recover_already_uploaded(
+    daemon: &Daemon,
     bucket: &Arc<RoutedBucket>,
     runtime: &upload::Runtime,
     meta: &EphemeralMeta,
     head: bucket_cell::layout::Head,
 ) -> Result<(Option<u64>, Option<u64>, u64, Progress), Status> {
+    // Durable bucket ownership is confirmed for this committed head; clear stale ephemeral
+    // provenance before fallible key-unwrap / recovery steps (review 293 finding 1710).
+    cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
     // Authoritative token already committed in the bucket head (board 15048, review 241 #1250).
     let committed_token = head.token;
     let ring =
@@ -1322,6 +1333,7 @@ async fn promote_live_memory_inner(
     // Already bucket-backed while live: idempotent retry if previously promoted, else ENOTSUP,
     // without disturbing the running VM.
     if !meta.ephemeral {
+        cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
         let retired = retire_if_noted(&daemon, meta.cell).await?;
         if meta.promoted || retired {
             return Ok(PromoteResult::empty(meta.cell));
@@ -1337,7 +1349,7 @@ async fn promote_live_memory_inner(
         .await
         .map_err(control_errno)??;
 
-    let bucket = open_bucket(&daemon, &meta.bucket_url)?;
+    let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
     check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
@@ -1489,6 +1501,10 @@ async fn promote_inner(
     // Crash recovery or idempotent lost-reply retry after `store` flipped to `ephemeral: false`
     // (review 231 finding 1176, review 236 finding 1221):
     if !meta.ephemeral {
+        // Clear any stale host-local ephemeral provenance immediately before fallible recovery
+        // steps now that durable bucket-backed state is confirmed (review 291 #1680, review 293
+        // #1710).
+        cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
         if meta.promoting {
             let flip_path = path.clone();
             let local = Arc::clone(daemon.host.local());
@@ -1523,7 +1539,7 @@ async fn promote_inner(
         .await
         .map_err(control_errno)??;
 
-    let bucket = open_bucket(&daemon, &meta.bucket_url)?;
+    let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
     check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)

@@ -66,6 +66,7 @@ pub(crate) struct PmemDevice {
     /// Where the guest finds it, and its size: its configuration.
     start: u64,
     size: u64,
+    read_only: bool,
 }
 
 impl PmemDevice {
@@ -87,6 +88,7 @@ impl PmemDevice {
         let len = usize::try_from(size).map_err(|e| invalid(e.to_string()))?;
         let file_len = usize::try_from(file_len).map_err(|e| invalid(e.to_string()))?;
         let prot = libc::PROT_READ | if pmem.read_only { 0 } else { libc::PROT_WRITE };
+        let file_flags = if pmem.read_only { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
         // SAFETY: A new anonymous mapping of the device's size, whose result is checked; then the
         // file over its first bytes (MAP_FIXED, within it), the rest left zeros.
         let addr = unsafe {
@@ -105,7 +107,7 @@ impl PmemDevice {
                 whole,
                 file_len,
                 prot,
-                libc::MAP_SHARED | libc::MAP_FIXED,
+                file_flags | libc::MAP_FIXED,
                 file.as_raw_fd(),
                 0,
             );
@@ -118,8 +120,8 @@ impl PmemDevice {
         };
         let mapping = Mapping { addr, len, file };
         // SAFETY: The mapping stays until after the VM goes (see `Mapping`).
-        unsafe { vm.map_memory(start, mapping.addr.as_ptr(), size) }?;
-        Ok(Self { mapping, start, size })
+        unsafe { vm.map_memory(start, mapping.addr.as_ptr(), size, !pmem.read_only) }?;
+        Ok(Self { mapping, start, size, read_only: pmem.read_only })
     }
 
     /// Its size in bytes, a multiple of [`ALIGNMENT`].
@@ -128,8 +130,11 @@ impl PmemDevice {
     }
 
     /// Writes what the guest wrote back to the file: `msync` of the file's part of the mapping,
-    /// as Firecracker's flush is.
+    /// as Firecracker's flush is. A read-only device maps privately and has nothing to write back.
     fn flush(&self) -> bool {
+        if self.read_only {
+            return true;
+        }
         let file_len = self.mapping.file.metadata().map(|m| m.len() as usize).unwrap_or(0);
         // SAFETY: Syncs a range of the device's own mapping.
         let synced = unsafe {

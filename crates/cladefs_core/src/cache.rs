@@ -315,7 +315,7 @@ impl ExtentCache {
         let mut cells = Vec::new();
         for cached in extents.values() {
             let holders = cached.holders.0.with(Mutex::lock);
-            for holder in holders.iter() {
+            for holder in holders.list.iter() {
                 cells.push(holder.cell);
             }
         }
@@ -360,7 +360,19 @@ pub struct Cached {
 /// keeps it, freed, for its uploader: a cell that frees an extent its siblings map, or closes,
 /// leaves them reading it through theirs. Each holds the same data by its ID, which its cell
 /// writes once (TASK-79.6).
-struct Holders(SharedLock<Mutex<Vec<Holder>>>);
+/// Upper bound on distinct closed-cell [`Holder`] entries retained per cached extent so shared
+/// extents accessed by many short-lived forks cannot grow metadata unboundedly (review 288
+/// finding 1657). Once exceeded, `closed_overflow` triggers conservative eviction on any
+/// subsequent `forget` once no live holders remain.
+const MAX_CLOSED_HOLDERS: usize = 64;
+
+#[derive(Default)]
+struct HoldersState {
+    list: Vec<Holder>,
+    closed_overflow: bool,
+}
+
+struct Holders(SharedLock<Mutex<HoldersState>>);
 
 impl Default for Holders {
     fn default() -> Self {
@@ -376,25 +388,95 @@ struct Holder {
     cell: crate::CellId,
     local: Weak<LocalCell<HostDir>>,
     fetcher: Option<Weak<crate::bucket::HostFetcher>>,
+    /// Live hold registered while a handler temporarily closes its `LocalCell` during a live
+    /// promotion swap so an unrelated cell's `forget` cannot revoke an extent still placed by this
+    /// cell, while a `forget` matching `cell` still removes and revokes it (review 300 #1751).
+    swap_hold: Option<Weak<()>>,
+}
+
+impl Holder {
+    fn is_open(&self) -> bool {
+        self.local.strong_count() > 0
+            || self.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
+    }
+}
+
+/// Active hold keeping a paused handler's cell registered as an open holder on its placed
+/// [`CachedExtent`]s across a live promotion swap ([`ExtentCache::hold_for_swap`], review 300
+/// finding 1751).
+pub struct SwapHold {
+    token: Option<Arc<()>>,
+    holders: Vec<Weak<Holders>>,
+}
+
+impl Drop for SwapHold {
+    fn drop(&mut self) {
+        drop(self.token.take());
+        for holders in &self.holders {
+            if let Some(holders) = holders.upgrade() {
+                holders.drop_dead_swap_holds();
+            }
+        }
+    }
 }
 
 /// A [`Holder`] open still.
 type OpenHolder = (Arc<LocalCell<HostDir>>, Option<Arc<crate::bucket::HostFetcher>>);
 
 impl Holders {
-    /// Adds `local`, reading through `fetcher`, unless it is there, letting go of those closed.
+    /// Adds `local`, reading through `fetcher`, unless it is there, letting go of closed entries
+    /// for the same cell while preserving up to [`MAX_CLOSED_HOLDERS`] closed holders of other
+    /// cells so later shreds still find and revoke this cached extent (board 15155, review 288
+    /// finding 1657).
     fn add(
         &self,
         local: &Arc<LocalCell<HostDir>>,
         fetcher: Option<&Arc<crate::bucket::HostFetcher>>,
     ) {
-        let mut holders = self.0.with(Mutex::lock);
-        holders.retain(|holder| holder.local.strong_count() > 0);
-        if !holders.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local))) {
-            let cell = local.description().cell;
-            let (local, fetcher) = (Arc::downgrade(local), fetcher.map(Arc::downgrade));
-            holders.push(Holder { cell, local, fetcher });
+        let cell = local.description().cell;
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| {
+            if holder.swap_hold.is_some() {
+                // Drop dead swap holds and supersede any active swap hold for the same cell now
+                // that its real `LocalCell` is open again (review 300 finding 1751).
+                holder.is_open() && holder.cell != cell
+            } else {
+                holder.is_open() || holder.cell != cell
+            }
+        });
+        let closed = state.list.iter().filter(|h| !h.is_open()).count();
+        if closed > MAX_CLOSED_HOLDERS {
+            let mut to_drop = closed - MAX_CLOSED_HOLDERS;
+            state.list.retain(|holder| {
+                if to_drop > 0 && !holder.is_open() {
+                    to_drop -= 1;
+                    return false;
+                }
+                true
+            });
+            state.closed_overflow = true;
         }
+        if !state.list.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local)))
+        {
+            let (local, fetcher) = (Arc::downgrade(local), fetcher.map(Arc::downgrade));
+            state.list.push(Holder { cell, local, fetcher, swap_hold: None });
+        }
+    }
+
+    fn add_swap_hold(&self, cell: crate::CellId, token: &Arc<()>) {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
+        state.list.push(Holder {
+            cell,
+            local: Weak::new(),
+            fetcher: None,
+            swap_hold: Some(Arc::downgrade(token)),
+        });
+    }
+
+    fn drop_dead_swap_holds(&self) {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
     }
 
     /// Adds those of `other` open still, as [`Holders::add`] does.
@@ -406,40 +488,66 @@ impl Holders {
 
     /// Those open still, in the order they asked, with their object storage.
     fn open(&self) -> Vec<OpenHolder> {
-        let holders = self.0.with(Mutex::lock);
-        (holders.iter())
+        let state = self.0.with(Mutex::lock);
+        (state.list.iter())
             .filter_map(|holder| {
                 Some((holder.local.upgrade()?, holder.fetcher.as_ref().and_then(Weak::upgrade)))
             })
             .collect()
     }
 
-    /// cladefs: lets go of those whose cells `scope` says are of it, open or closed, and of any
-    /// other closed holder: no page-in reads through them again, and closed stores' cached
-    /// extents are still evicted on forget (TASK-411.7, TASK-601, board 2598, board 2704).
-    /// Returns whether it let go of one of `scope`.
+    /// cladefs: lets go of those whose cells `scope` says are of it, open or closed: no page-in
+    /// reads through them again, and closed stores' cached extents are still evicted on forget
+    /// (TASK-411.7, TASK-601, board 2598, board 2704). Closed holders outside `scope` are kept so
+    /// an unrelated forget never hides another cell's cached plaintext from a subsequent shred
+    /// (board 15155). If the closed-holder history previously overflowed [`MAX_CLOSED_HOLDERS`] and
+    /// no open holder remains, conservatively reports a match so the idle extent is evicted
+    /// (review 288 finding 1657). Returns whether it let go of one of `scope`.
     fn forget(&self, scope: &dyn Fn(crate::CellId) -> bool) -> bool {
         let mut forgot = false;
-        self.0.with(Mutex::lock).retain(|holder| {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| {
             if scope(holder.cell) {
                 forgot = true;
                 return false;
             }
-            holder.local.strong_count() > 0
+            true
         });
+        if !forgot && state.closed_overflow && !state.list.iter().any(Holder::is_open) {
+            state.closed_overflow = false;
+            forgot = true;
+        }
         forgot
+    }
+
+    /// Returns `true` and clears `closed_overflow` if this extent previously overflowed
+    /// [`MAX_CLOSED_HOLDERS`] and has no remaining open holders (review 290 finding 1667).
+    fn take_idle_overflow(&self) -> bool {
+        let mut state = self.0.with(Mutex::lock);
+        if state.closed_overflow && !state.list.iter().any(Holder::is_open) {
+            state.closed_overflow = false;
+            return true;
+        }
+        false
     }
 
     /// Whether one is open still.
     fn any_open(&self) -> bool {
-        self.0.with(Mutex::lock).iter().any(|holder| holder.local.strong_count() > 0)
+        self.0.with(Mutex::lock).list.iter().any(Holder::is_open)
     }
 
-    /// Whether one open still, but `local`, holds `extent`.
+    /// Whether one open still, but `local`, holds `extent` (including another cell paused under a
+    /// live promotion [`SwapHold`], review 303 finding 1774).
     fn another_holds(&self, local: &Arc<LocalCell<HostDir>>, extent: ExtentId) -> bool {
-        (self.open().into_iter())
-            .filter(|(holder, _)| !Arc::ptr_eq(holder, local))
-            .any(|(holder, _)| holder.extent(extent).is_ok_and(|held| held.is_some()))
+        let cell = local.description().cell;
+        let has_other_swap_hold = self.0.with(Mutex::lock).list.iter().any(|holder| {
+            holder.cell != cell
+                && holder.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
+        });
+        has_other_swap_hold
+            || (self.open().into_iter())
+                .filter(|(holder, _)| !Arc::ptr_eq(holder, local))
+                .any(|(holder, _)| holder.extent(extent).is_ok_and(|held| held.is_some()))
     }
 }
 
@@ -672,7 +780,50 @@ impl ExtentCache {
             doomed.iter().filter_map(|key| extents.remove(key)).collect()
         };
         let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
+        // Also punch any full slabs already parked in `ArenaState::spares` by an earlier normal
+        // eviction before this forget/shred ran (board 15087, review 288 finding 1656).
+        let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
+    }
+
+    /// cladefs: conservatively evicts idle cached extents whose closed-holder history overflowed
+    /// [`MAX_CLOSED_HOLDERS`] and drains arena spare slabs on events-tail gaps so neither a
+    /// discarded closed holder nor a trimmed extent's parked spare slab can survive a missed shred
+    /// (review 290 #1667, review 291 #1682).
+    pub fn forget_closed_overflow(&self) -> (u64, u64) {
+        let gone: Vec<Cached> = {
+            let mut extents = self.extents.with(Mutex::lock);
+            let doomed: Vec<(ArenaId, ExtentId)> = (extents.iter())
+                .filter(|(_, cached)| cached.holders.take_idle_overflow())
+                .map(|(key, _)| *key)
+                .collect();
+            doomed.iter().filter_map(|key| extents.remove(key)).collect()
+        };
+        let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
+        let _ = self.slabs.release_all_spares();
+        (evicted, gone.len() as u64)
+    }
+
+    /// cladefs: registers a temporary open-holder token for `cell` on every live cache entry
+    /// matching `placed` by identity (`Arc::ptr_eq`), protecting those entries against an unrelated
+    /// cell's `forget()` while `cell`'s `LocalCell` is briefly closed during a live promotion swap
+    /// while still allowing a `forget()` matching `cell` to remove and revoke them (review 300
+    /// finding 1751).
+    pub fn hold_for_swap(&self, cell: crate::CellId, placed: &[Arc<CachedExtent>]) -> SwapHold {
+        let token = Arc::new(());
+        let mut held = Vec::new();
+        let candidates: Vec<&Arc<CachedExtent>> =
+            placed.iter().filter(|cached| !cached.is_revoked()).collect();
+        let extents = self.extents.with(Mutex::lock);
+        for cached in candidates {
+            if let Some(entry) = extents.get(&(cached.arena, cached.extent))
+                && Arc::ptr_eq(&entry.extent, cached)
+            {
+                entry.holders.add_swap_hold(cell, &token);
+                held.push(Arc::downgrade(&entry.holders));
+            }
+        }
+        SwapHold { token: Some(token), holders: held }
     }
 
     /// The sealed `extent`, of `len` bytes, in this cache, of `cached_in`'s arena, cached from
@@ -724,8 +875,9 @@ impl ExtentCache {
                 if let Some(other) = other {
                     holders.adopt(&other.holders);
                     moved = Some(other.extent.clone());
+                    let revoke_from = Arc::downgrade(&other.extent);
                     let from = SharedLock::new("promoted extent", Mutex::new(Some(other.extent)));
-                    contents = Box::new(Promoted { from, stored: contents });
+                    contents = Box::new(Promoted { from, revoke_from, stored: contents });
                 }
             } else if key.0 != ArenaId::DEFAULT {
                 self.arenas.with(Mutex::lock).insert(key.0);
@@ -746,8 +898,16 @@ impl ExtentCache {
             gone
         });
         drop(extents);
-        // Freed past the cache's lock.
-        drop(gone);
+        // Freed past the cache's lock. Mark trimmed idle extents' slabs as `listed` before
+        // dropping so a concurrent trim racing with an events-gap spare sweep cannot park
+        // unpunched slabs in arena spares, without revoking or evicting any live `Promoted::from`
+        // tenant source still pinned by a VM (review 293 #1704, review 294 #1713).
+        if let Some(gone) = gone {
+            for cached in &gone {
+                cached.extent.mark_slabs_for_punch();
+            }
+            drop(gone);
+        }
         if let Some(from) = &moved {
             // The tenant's windows map it from here from now on, and nothing of the copy: a fault on
             // it would read it in again. Past the cache's lock, which no window's is taken under.
@@ -810,7 +970,7 @@ impl ExtentCache {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn entries(&self) -> Entries {
         let extents = self.extents.with(Mutex::lock);
-        let idle = extents.values().filter(|cached| Arc::strong_count(&cached.extent) == 1).count();
+        let idle = extents.values().filter(|cached| cached.extent.is_trim_idle()).count();
         Entries { pinned: (extents.len() - idle) as u64, idle: idle as u64 }
     }
 
@@ -929,9 +1089,11 @@ fn let_go_least_used(
     extents: &mut HashMap<(ArenaId, ExtentId), Cached>,
     most: usize,
 ) -> Vec<Cached> {
-    // Those no cell open reads first, which none asks for but to cache them anew.
+    // Those no cell open reads first, which none asks for but to cache them anew. Keep a public
+    // wrapper indexed while its `Promoted::from` tenant source still has external owners so later
+    // `forget()` calls can still reach and revoke it (review 295 finding 1720).
     let mut idle: Vec<((bool, u64), (ArenaId, ExtentId))> = (extents.iter())
-        .filter(|(_, cached)| Arc::strong_count(&cached.extent) == 1)
+        .filter(|(_, cached)| cached.extent.is_trim_idle())
         .map(|(key, cached)| {
             let open = cached.holders.any_open();
             ((open, cached.extent.used.load(Ordering::Relaxed)), *key)
@@ -1126,6 +1288,23 @@ pub trait Contents: Send + Sync {
     /// much.
     fn phase(&self) -> u64 {
         0
+    }
+
+    /// cladefs: revokes any auxiliary cached source extent held by these contents (e.g.
+    /// [`Promoted::from`], board 15177), returning bytes evicted from it.
+    fn revoke(&self) -> u64 {
+        0
+    }
+
+    /// cladefs: marks any auxiliary cached source extent's slabs to punch on eventual release
+    /// without revoking or evicting live mappings (review 294 finding 1713).
+    fn mark_slabs_for_punch(&self) {}
+
+    /// cladefs: whether any auxiliary cached source extent held by these contents is idle enough
+    /// for cache trimming (`false` while an external placement still holds `Promoted::from`, so
+    /// `forget()` can still reach and revoke it; review 295 finding 1720).
+    fn is_trim_idle(&self) -> bool {
+        true
     }
 }
 
@@ -1348,6 +1527,10 @@ pub async fn fetched(
 /// parts go, and the copy once none is left.
 struct Promoted {
     from: SharedLock<Mutex<Option<Arc<CachedExtent>>>>,
+    /// Weak revocation link retained even after `Promoted::fill` clears `from` once its resident
+    /// parts migrate, so any external placement still holding `from` remains revocable and
+    /// prevents trimming (review 296 finding 1726).
+    revoke_from: Weak<CachedExtent>,
     stored: Box<dyn Contents>,
 }
 
@@ -1391,6 +1574,24 @@ impl Contents for Promoted {
 
     fn phase(&self) -> u64 {
         self.stored.phase()
+    }
+
+    fn revoke(&self) -> u64 {
+        let from = self.from.with(Mutex::lock).take().or_else(|| self.revoke_from.upgrade());
+        from.map_or(0, |from| from.revoke())
+    }
+
+    fn mark_slabs_for_punch(&self) {
+        let from = self.from.with(Mutex::lock).clone().or_else(|| self.revoke_from.upgrade());
+        if let Some(from) = from {
+            from.mark_slabs_for_punch();
+        }
+    }
+
+    fn is_trim_idle(&self) -> bool {
+        let from = self.from.with(Mutex::lock);
+        let expected = usize::from(from.is_some());
+        self.revoke_from.strong_count() <= expected
     }
 }
 
@@ -1598,6 +1799,11 @@ impl CachedExtent {
     /// The extent this cached entry holds.
     pub fn extent(&self) -> ExtentId {
         self.extent
+    }
+
+    /// Whether this cached entry has been revoked by [`ExtentCache::forget`].
+    pub fn is_revoked(&self) -> bool {
+        self.parts.with(Mutex::lock).revoked
     }
 
     /// Notes that it is in use now: asked for, or faulted on, as a guest keeping its mapping asks
@@ -1933,21 +2139,77 @@ impl CachedExtent {
         self.evict_pages_with_cause(0..u64::MAX, by_governor)
     }
 
+    /// Whether this cached extent (and any auxiliary `Promoted::from` tenant source) has no
+    /// external owners and may be removed by cache trimming (review 295 finding 1720).
+    fn is_trim_idle(self: &Arc<Self>) -> bool {
+        Arc::strong_count(self) == 1 && self.contents.is_trim_idle()
+    }
+
+    /// cladefs: marks every slab currently held by this extent (and any auxiliary promoted source)
+    /// as `listed` so it is punched on eventual release rather than parked in arena spares,
+    /// without revoking the extent or disrupting live pinned VM mappings (review 294 finding 1713).
+    fn mark_slabs_for_punch(&self) {
+        {
+            let parts = self.parts.with(Mutex::lock);
+            for slot in &parts.slots {
+                if let PartSlot::Present(slab) = slot {
+                    slab.list();
+                }
+            }
+            for slab in parts.homes.iter().flatten() {
+                slab.list();
+            }
+        }
+        self.contents.mark_slabs_for_punch();
+    }
+
     /// cladefs: permanently revokes this cached extent on `cache::forget`, evicting all present
     /// pages, unmapping any composed DAX pages derived from this extent even if its parts were
     /// already evicted, and ensuring any in-flight `Filling` page-in drops its slab without
     /// installing it (TASK-630, board 2658, board 5544, board 2704; review 102 finding 351).
     pub fn revoke(&self) -> u64 {
-        let (windows, homes) = {
+        let (windows, homes, pinned_scrubs) = {
             let mut parts = self.parts.with(Mutex::lock);
+            let parts = &mut *parts;
             parts.revoked = true;
-            let homes: Vec<PartSlab> = parts.homes.iter_mut().filter_map(Option::take).collect();
+            // Keep already-depopulated homes for pinned parts (board 15260): live eager VMs still
+            // map those arena offsets directly, so freeing their slab slots before `unplace_pinned`
+            // would allow subsequent allocations to reuse the offsets and leak plaintext. If a
+            // retained pinned home is still populated (e.g. a prior non-revoked depopulate failed
+            // to punch), schedule revoked depopulation outside the lock (review 291 finding 1677).
+            let mut pinned_scrubs = Vec::new();
+            let homes: Vec<PartSlab> = parts
+                .homes
+                .iter_mut()
+                .zip(&parts.pins)
+                .filter_map(|(home, &pins)| {
+                    if let Some(slab) = home.as_ref() {
+                        // Force punch on drop instead of parking in arena spares (board 15087).
+                        slab.list();
+                        if pins > 0
+                            && let Some(scrub) = slab.prepare_revoked_depopulate()
+                        {
+                            pinned_scrubs.push(scrub);
+                        }
+                    }
+                    (pins == 0).then(|| home.take()).flatten()
+                })
+                .collect();
             parts.windows.retain(|_, window| window.strong_count() > 0);
-            (parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>(), homes)
+            (
+                parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>(),
+                homes,
+                pinned_scrubs,
+            )
         };
         drop(homes);
+        for scrub in pinned_scrubs {
+            scrub.run();
+        }
         self.changed.notify(usize::MAX);
-        let evicted = self.evict();
+        // Revoke any auxiliary source extent (e.g. `Promoted::from`, board 15177) outside the
+        // `parts` lock so unmigrated plaintext in a tenant arena is evicted and punched too.
+        let evicted = self.evict() + self.contents.revoke();
         let identity = self as *const Self as *const () as usize;
         for window in windows {
             window.unmap_pages_of(identity, &|_| true);
@@ -2027,24 +2289,54 @@ impl CachedExtent {
             // it has made what took it away, waits for that in quarantine, as any: a refill goes
             // elsewhere, and the lists' handler copies; and, listed ([`PartSlab::list`]), it is
             // punched as it comes out, which takes it out of the lists' VMs too.
-            let homing: Vec<bool> = {
+            // Decide per eviction whether to depopulate and/or keep the slab as a home:
+            // - Unstaged placed parts (not revoked) or unstaged revoked pinned parts: depopulate
+            //   (punching plaintext immediately) and retain as a home.
+            // - Staged parts that are NOT revoked: never depopulate or keep as a home (they go
+            //   through quarantine on drop; any newly-arrived pin waiting in `home_of` will
+            //   allocate a fresh unstaged home once `Evicting` completes; review 281 finding 1607).
+            // - Staged parts that ARE revoked AND pinned: schedule post-quarantine depopulation via
+            //   `depopulate_after_quarantine()` while keeping the `PartSlab` in `homes` so plaintext
+            //   is punched as soon as staged VMs acknowledge unmap yet the pinned eager VM's arena
+            //   offset stays reserved until `unplace_pinned` drops `pins` to 0 (board 15260,
+            //   review 283 finding 1632).
+            let homing: Vec<(bool, bool, bool)> = {
                 let parts = self.parts.with(Mutex::lock);
                 (evictions.iter())
                     .map(|eviction| {
-                        parts.placements[eviction.part] > 0
-                            && !parts.revoked
-                            && !eviction.slab.is_staged()
+                        if parts.revoked {
+                            // Revoked slabs must always be punched on drop, never parked unpunched
+                            // in `ArenaState::spares` (board 15087).
+                            eviction.slab.list();
+                        }
+                        let staged = eviction.slab.is_staged();
+                        let depopulate_non_revoked =
+                            !staged && parts.placements[eviction.part] > 0 && !parts.revoked;
+                        let depopulate_revoked_pinned =
+                            parts.revoked && parts.pins[eviction.part] > 0;
+                        let keep_home = depopulate_non_revoked || depopulate_revoked_pinned;
+                        (depopulate_non_revoked, depopulate_revoked_pinned, keep_home)
                     })
                     .collect()
             };
-            for (eviction, home) in evictions.iter().zip(&homing) {
-                if *home {
+            for (eviction, &(depopulate_non_revoked, depopulate_revoked_pinned, _)) in
+                evictions.iter().zip(&homing)
+            {
+                if depopulate_non_revoked {
                     eviction.slab.depopulate();
+                } else if depopulate_revoked_pinned {
+                    eviction.slab.depopulate_after_quarantine();
                 }
             }
             let mut parts = self.parts.with(Mutex::lock);
             let mut freed = Vec::with_capacity(evictions.len());
-            for (eviction, home) in evictions.into_iter().zip(homing) {
+            let mut late_revoked_scrubs = Vec::new();
+            for (eviction, &(_, depopulate_revoked_pinned, keep_home)) in
+                evictions.into_iter().zip(&homing)
+            {
+                if parts.revoked {
+                    eviction.slab.list();
+                }
                 let slot = &mut parts.slots[eviction.part];
                 assert!(
                     matches!(slot, PartSlot::Evicting(token) if *token == eviction.token),
@@ -2053,15 +2345,25 @@ impl CachedExtent {
                     self.extent
                 );
                 *slot = PartSlot::Evicted { at_ms, by_governor };
-                // Placed by none since, or revoked: freed after all, punched already.
-                let still = parts.placements[eviction.part] > 0
-                    && !parts.revoked
+                // Placed by none since, or revoked and unpinned: freed after all, punched already.
+                let still = ((parts.placements[eviction.part] > 0 && !parts.revoked)
+                    || parts.pins[eviction.part] > 0)
                     && parts.homes[eviction.part].is_none();
-                if home && still {
+                if keep_home && still {
+                    if parts.revoked
+                        && !depopulate_revoked_pinned
+                        && let Some(scrub) = eviction.slab.prepare_revoked_depopulate()
+                    {
+                        late_revoked_scrubs.push(scrub);
+                    }
                     parts.homes[eviction.part] = Some(eviction.slab);
                 } else {
                     freed.push(eviction);
                 }
+            }
+            drop(parts);
+            for scrub in late_revoked_scrubs {
+                scrub.run();
             }
             freed
         };
@@ -2100,18 +2402,38 @@ impl CachedExtent {
             landed.set(source).expect("a page-in lands once");
         }
         let entered = span.enter();
+        let mut revoked_pinned_slab: Option<PartSlab> = None;
+        let mut revoked_drop_slab: Option<PartSlab> = None;
         let mut table = self.parts.with(Mutex::lock);
         let revoked = table.revoked;
+        let pinned = table.pins[part] > 0;
+        let has_home = table.homes[part].is_some();
         let slot = &mut table.slots[part];
         assert!(matches!(slot, PartSlot::Filling), "part {part} of {:?} not filling", self.extent);
         if revoked {
-            // Forgotten while this page-in was in flight: drop any filled slab rather than
-            // publishing plaintext (TASK-630, board 5544, board 2704).
-            drop(read);
+            // Forgotten while this page-in was in flight: punch and drop any filled slab rather
+            // than publishing plaintext or parking it in arena spares (TASK-630, board 5544,
+            // board 2704, board 15087). If a live eager VM still holds a pin on this part,
+            // depopulate and reserve its home until unpinned so its arena offset cannot be reused
+            // while mapped (board 15260).
+            if let Ok(slab) = read {
+                slab.list();
+                if pinned && !has_home {
+                    revoked_pinned_slab = Some(slab);
+                } else {
+                    revoked_drop_slab = Some(slab);
+                }
+            }
             *slot = PartSlot::Failed(Errno::EACCES);
         } else {
             match read {
                 Ok(slab) => {
+                    if pinned {
+                        // A pinned part's arena offset is directly mapped by an eager VM process:
+                        // mark it listed so freeing it always punches it instead of keeping it as
+                        // an unpunched spare (board 15086).
+                        slab.list();
+                    }
                     *slot = PartSlot::Present(slab);
                     let upgraded = self.cache.upgrade();
                     if let Some(cache) = &upgraded {
@@ -2150,6 +2472,10 @@ impl CachedExtent {
             }
         }
         drop(table);
+        drop(revoked_drop_slab);
+        if let Some(slab) = revoked_pinned_slab {
+            self.home_again(part, slab, true);
+        }
         drop(entered);
         drop(span);
         self.changed.notify(usize::MAX);
@@ -2164,8 +2490,16 @@ impl CachedExtent {
                 .upgrade()
                 .is_some_and(|cache| cache.total_is_the_hosts.load(Ordering::Relaxed))
         };
-        // cladefs: a part placed is paged in at its home, populated (board 14629).
-        let home = self.parts.with(Mutex::lock).homes[part].take();
+        // cladefs: a part placed is paged in at its home, populated (board 14629). Never take a
+        // home once revoked so a deferred scrub on a revoked pinned home cannot race with refill
+        // (review 291 finding 1677).
+        let home = {
+            let mut parts = self.parts.with(Mutex::lock);
+            if parts.revoked {
+                return Err(anyhow::anyhow!("extent revoked"));
+            }
+            parts.homes[part].take()
+        };
         // cladefs: with no memory for it, relief having found none to free, the host's memory
         // full, it waits for some rather than fail the guest's fault, which killed its VM (board
         // 5662), the governor telling the VM manager by refusing cells
@@ -2176,7 +2510,7 @@ impl CachedExtent {
                 let (populated, home) =
                     populate_with_retry(&self.slabs, total_is_the_hosts, self.arena, home).await;
                 if populated.is_err() {
-                    self.home_again(part, home);
+                    self.home_again(part, home, false);
                     return Err(anyhow::Error::new(NoPages));
                 }
                 home
@@ -2194,27 +2528,47 @@ impl CachedExtent {
         // What of it the extent holds; past it, zeros.
         let len = self.len.saturating_sub(offset).min(slab.len());
         if let Err(err) = self.contents.fill(offset, len, &slab).await {
-            self.home_again(part, slab);
+            self.home_again(part, slab, false);
             return Err(err);
         }
         Ok(slab)
     }
 
-    /// cladefs: `slab`, of part `part`, a page-in having failed, made its home again, depopulated,
-    /// if lists still place the part and it isn't revoked; else freed (board 14629).
-    fn home_again(&self, part: usize, slab: PartSlab) {
-        // Punched past the extent's lock, which no one else sees it by yet.
-        slab.depopulate();
-        let freed = {
+    /// cladefs: `slab`, of part `part`, a page-in having failed (or completed after revocation),
+    /// made its home again, depopulated, if lists still place the part and it isn't revoked, or
+    /// if pinned; else freed (board 14629, board 15260, review 291 finding 1677).
+    fn home_again(&self, part: usize, slab: PartSlab, revoked: bool) {
+        // Punched past the extent's lock, which no one else sees it by yet. Only revoked extents
+        // enqueue deferred scrub retries so an unrevoked placed home can never be punched after
+        // a later refill (review 291 finding 1677).
+        if revoked {
+            slab.depopulate_after_quarantine();
+        } else {
+            slab.depopulate();
+        }
+        let (freed, late_scrub) = {
             let mut table = self.parts.with(Mutex::lock);
-            if table.placements[part] > 0 && !table.revoked && table.homes[part].is_none() {
+            let keep = (table.placements[part] > 0 && !table.revoked) || table.pins[part] > 0;
+            if keep && table.homes[part].is_none() {
+                let late_scrub = if table.revoked && !revoked {
+                    slab.list();
+                    slab.prepare_revoked_depopulate()
+                } else {
+                    None
+                };
                 table.homes[part] = Some(slab);
-                None
+                (None, late_scrub)
             } else {
-                Some(slab)
+                if table.revoked {
+                    slab.list();
+                }
+                (Some(slab), None)
             }
         };
         drop(freed);
+        if let Some(scrub) = late_scrub {
+            scrub.run();
+        }
     }
 
     /// cladefs: places the parts holding its pages `pages` (board 14629), for a list naming where
@@ -2224,33 +2578,67 @@ impl CachedExtent {
     /// slab's; one not, its home, placed now if it had none, holding no memory until paged in.
     /// Each call to be matched by an [`CachedExtent::unplace`] of the same pages.
     pub async fn place(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
+        self.place_parts(pages, false).await
+    }
+
+    /// cladefs: shared cancellation-safe implementation of [`CachedExtent::place`] and
+    /// [`CachedExtent::place_pinned`] (board 15135, board 15274, board 15086). When `pin` is
+    /// true, increments `pins` atomically under the `parts` lock alongside `placements` so no
+    /// already-present staged slab can be evicted while awaiting later parts, and marks every
+    /// resolved slab listed so freeing it always punches it out of the arena.
+    async fn place_parts(self: &Arc<Self>, pages: Range<u64>, pin: bool) -> Result<Vec<Placement>> {
+        struct Guard<'a> {
+            extent: &'a Arc<CachedExtent>,
+            parts: Range<usize>,
+            pin: bool,
+            armed: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.extent.unpin_and_unplace_parts(self.parts.clone(), self.pin);
+                }
+            }
+        }
+
         let parts = self.parts_of(pages);
         {
             let mut table = self.parts.with(Mutex::lock);
             if table.revoked {
                 return Err(Errno::EACCES);
             }
+            let was_evictable = table.evictable;
             for part in parts.clone() {
                 table.placements[part] += 1;
-            }
-        }
-        let mut placed = Vec::with_capacity(parts.len());
-        for part in parts.clone() {
-            match self.home_of(part).await {
-                Ok(at) => placed.push(Placement { pages: self.part_pages(part), at }),
-                Err(errno) => {
-                    self.unplace_parts(parts);
-                    return Err(errno);
+                if pin {
+                    if table.pins[part] == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
+                        table.evictable -= 1;
+                    }
+                    table.pins[part] += 1;
                 }
             }
+            if pin
+                && was_evictable > 0
+                && table.evictable == 0
+                && let Some(cache) = self.cache.upgrade()
+            {
+                cache.eviction_remove(self.eviction_id);
+            }
         }
+        let mut guard = Guard { extent: self, parts: parts.clone(), pin, armed: true };
+        let mut placed = Vec::with_capacity(parts.len());
+        for part in parts {
+            let at = self.home_of(part, pin).await?;
+            placed.push(Placement { pages: self.part_pages(part), at });
+        }
+        guard.armed = false;
         Ok(placed)
     }
 
     /// cladefs: where part `part`, which a list places, is paged in: its slab's place, present;
     /// its home's, placed if it had none, past the extent's lock, as the slabs are called nowhere
     /// under it; once it is no longer being read in or evicted.
-    async fn home_of(&self, part: usize) -> Result<PhysLocation> {
+    async fn home_of(&self, part: usize, pin: bool) -> Result<PhysLocation> {
         let mut placed: Option<PartSlab> = None;
         loop {
             let listener = {
@@ -2259,7 +2647,12 @@ impl CachedExtent {
                     return Err(Errno::EACCES);
                 }
                 match &table.slots[part] {
-                    PartSlot::Present(slab) => return Ok(slab.location()),
+                    PartSlot::Present(slab) => {
+                        if pin {
+                            slab.list();
+                        }
+                        return Ok(slab.location());
+                    }
                     PartSlot::Filling | PartSlot::Evicting(_) => {}
                     PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_) => {
                         if table.homes[part].is_none()
@@ -2268,6 +2661,9 @@ impl CachedExtent {
                             table.homes[part] = Some(home);
                         }
                         if let Some(home) = &table.homes[part] {
+                            if pin {
+                                home.list();
+                            }
                             let at = home.location();
                             drop(table);
                             // One placed while another took its place first: freed.
@@ -2293,36 +2689,39 @@ impl CachedExtent {
     /// userfaultfd, which maps them with nothing to fault them in again. Each call to be matched by
     /// an [`CachedExtent::unplace_pinned`] of the same pages.
     pub async fn place_pinned(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
-        let placed = self.place(pages.clone()).await?;
-        let mut table = self.parts.with(Mutex::lock);
-        let was_evictable = table.evictable;
-        for part in self.parts_of(pages) {
-            if table.pins[part] == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
-                table.evictable -= 1;
-            }
-            table.pins[part] += 1;
-        }
-        if was_evictable > 0
-            && table.evictable == 0
-            && let Some(cache) = self.cache.upgrade()
-        {
-            cache.eviction_remove(self.eviction_id);
-        }
-        Ok(placed)
+        self.place_parts(pages, true).await
     }
 
     /// cladefs: ends a [`CachedExtent::place_pinned`] of its pages `pages`: unpinned, then
     /// unplaced ([`CachedExtent::unplace`]). Restores the extent in the eviction index whenever
     /// its evictable part count rises from zero.
     pub fn unplace_pinned(self: &Arc<Self>, pages: Range<u64>) {
-        {
+        self.unpin_and_unplace_parts(self.parts_of(pages), true);
+    }
+
+    fn unpin_and_unplace_parts(self: &Arc<Self>, parts: Range<usize>, pin: bool) {
+        if !pin {
+            self.unplace_parts(parts);
+            return;
+        }
+        let freed: Vec<PartSlab> = {
             let mut table = self.parts.with(Mutex::lock);
             let was_evictable = table.evictable;
-            for part in self.parts_of(pages.clone()) {
+            let mut freed = Vec::new();
+            for part in parts {
                 let pins = &mut table.pins[part];
                 *pins = pins.checked_sub(1).expect("a part unpinned, not pinned");
                 if *pins == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
                     table.evictable += 1;
+                }
+                let placements = &mut table.placements[part];
+                *placements = placements.checked_sub(1).expect("a part unplaced, not placed");
+                // Free the reserved home when unplaced completely, or when a revoked extent loses
+                // its last eager-VM pin (board 15260).
+                if (*placements == 0 || (table.revoked && table.pins[part] == 0))
+                    && let Some(home) = table.homes[part].take()
+                {
+                    freed.push(home);
                 }
             }
             if was_evictable == 0
@@ -2341,8 +2740,10 @@ impl CachedExtent {
                     Arc::downgrade(self),
                 );
             }
-        }
-        self.unplace(pages);
+            freed
+        };
+        // Freed past the extent's lock.
+        drop(freed);
     }
 
     /// cladefs: ends a [`CachedExtent::place`] of its pages `pages` (board 14629): a part no list
@@ -2358,7 +2759,9 @@ impl CachedExtent {
             (parts.filter_map(|part| {
                 let placements = &mut table.placements[part];
                 *placements = placements.checked_sub(1).expect("a part unplaced, not placed");
-                (*placements == 0).then(|| table.homes[part].take()).flatten()
+                (*placements == 0 && table.pins[part] == 0)
+                    .then(|| table.homes[part].take())
+                    .flatten()
             }))
             .collect()
         };
@@ -2627,7 +3030,6 @@ mod placement {
     }
 
     #[test]
-    #[ignore = "board 15135: CachedExtent::place cancellation leaks placements[part] and permanently pins slab homes"]
     fn cancelled_place_future_must_not_leak_placements_or_pin_homes() {
         use std::task::{Context, Poll};
 
@@ -2675,7 +3077,6 @@ mod placement {
     /// `pins[0] == 0` and `is_staged() == true`, clearing `homes[0]`), and `place_pinned` returns
     /// the dead/freed `Placement` location to non-UFFD `list_extent` callers.
     #[test]
-    #[ignore = "board 15274: CachedExtent::place_pinned pins after place() drops parts lock, returning freed slab on eviction"]
     fn place_pinned_must_not_return_evicted_staged_slab() {
         use std::sync::atomic::AtomicBool;
         use std::task::{Context, Poll};
@@ -2756,10 +3157,10 @@ mod placement {
                 "expected place_pinned() to suspend while part 1 is Filling"
             );
 
-            // Relief evicts part 0 while place_pinned is suspended (pins[0] == 0 and slab 0 is
-            // staged, so eviction frees slab 0 and drops homes[0]).
+            // Relief attempts to evict part 0 while place_pinned is suspended; because part 0 was
+            // pinned atomically under the parts lock before yielding, it must not be evicted.
             let evicted = evict_least_used(Some(arena), |_| false);
-            assert!(evicted > 0, "expected staged part 0 to be evicted");
+            assert_eq!(evicted, 0, "pinned staged part 0 must not be evicted");
 
             // Release part 1 so place_pinned completes.
             released.store(true, Ordering::Release);
@@ -2840,8 +3241,9 @@ mod placement {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let _ = cached.place_pinned(0..part_pages).await.unwrap();
-            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            // Load part 1 before part 0 so part 0's read-ahead cannot race `bring_in(part_pages)`.
             assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
             assert!(present_at(&cached, 0).is_some());
             assert!(present_at(&cached, part_pages).is_some());
 
@@ -2876,7 +3278,6 @@ mod placement {
     /// plaintext bytes readable in the tenant's arena memfd.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "board 15087: CachedExtent::revoke leaves full-slab plaintext unpunched in arena spares"]
     fn revoked_full_slab_extent_must_be_punched_not_left_in_arena_spares() {
         use std::os::unix::fs::FileExt as _;
 
@@ -2910,6 +3311,41 @@ mod placement {
                 page.iter().all(|&b| b == 0),
                 "shredded plaintext bytes (first byte {:#04x}) survived unpunched in the arena \
                  memfd after CachedExtent::revoke()",
+                page[0]
+            );
+        });
+    }
+
+    /// Review 288 finding 1656: normal eviction before `ExtentCache::forget` can park a populated
+    /// full slab in `ArenaState::spares`; `forget` must punch prior spares too so old bytes do not
+    /// survive in the arena memfd after cell/tenant shred.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evicted_spare_slab_must_be_punched_on_cache_forget() {
+        use std::os::unix::fs::FileExt as _;
+
+        let (arena, cached) = two_parts();
+        let ps = page_size() as usize;
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            let loc = present_at(&cached, part_pages).expect("part 1 present in arena");
+            // Normal eviction parks the unlisted full slab as an arena spare.
+            assert_eq!(cached.evict(), extent_frame::PART);
+            assert_eq!(slabs::arena_bytes(arena), extent_frame::PART);
+
+            // Subsequent forget must punch already-parked spares.
+            let _ = crate::Host::process().cache().forget(|_| false);
+
+            let fd = slabs::arena_fd(arena).expect("arena memfd");
+            let file = std::fs::File::from(fd.try_clone().unwrap());
+            let mut page = vec![0u8; ps];
+            file.read_exact_at(&mut page, loc.offset).unwrap();
+            assert_eq!(slabs::arena_bytes(arena), 0, "spare slab remained populated after forget");
+            assert!(
+                page.iter().all(|&b| b == 0),
+                "prior spare slab plaintext (first byte {:#04x}) survived after forget",
                 page[0]
             );
         });
@@ -3043,7 +3479,12 @@ mod full_host {
             extent_frame::PART,
         ));
         let entry = Cached { extent: cached.clone(), holders: Arc::default() };
-        entry.holders.0.with(Mutex::lock).push(Holder { cell, local: Weak::new(), fetcher: None });
+        entry.holders.0.with(Mutex::lock).list.push(Holder {
+            cell,
+            local: Weak::new(),
+            fetcher: None,
+            swap_hold: None,
+        });
         let cache = crate::Host::process().cache();
         cache.extents.with(Mutex::lock).insert((ArenaId::DEFAULT, extent), entry);
 
@@ -3113,7 +3554,12 @@ mod full_host {
             extent_frame::PART,
         ));
         let entry = Cached { extent: cached.clone(), holders: Arc::default() };
-        entry.holders.0.with(Mutex::lock).push(Holder { cell, local: Weak::new(), fetcher: None });
+        entry.holders.0.with(Mutex::lock).list.push(Holder {
+            cell,
+            local: Weak::new(),
+            fetcher: None,
+            swap_hold: None,
+        });
         cache.extents.with(Mutex::lock).insert((tenant_id, extent), entry);
 
         let source: Arc<dyn Source> = cached.clone();
@@ -3428,6 +3874,136 @@ mod full_host {
             // Clean up before next iteration.
             cache.evict_least_used(None, |_| false);
         }
+    }
+
+    /// Review 300 finding 1751: a live promotion `SwapHold` keeps a paused cell's placed extent
+    /// alive across an unrelated closed cell's `forget()`, while a `forget()` matching the paused
+    /// cell itself still removes the swap hold and revokes the extent immediately.
+    #[test]
+    fn swap_hold_protects_against_unrelated_forget_but_allows_own_cell_shred() {
+        struct Zero;
+        impl Contents for Zero {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                buf.fill(0);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let host = crate::Host::process();
+        let cache = host.cache();
+        let ps = page_size();
+        let cell_a = crate::CellId { tenant: 1, id: 300_1751_1 };
+        let cell_b = crate::CellId { tenant: 1, id: 300_1751_2 };
+        let extent_id = ExtentId { cell: cell_a.id, sequence: 1 };
+        let holders = Arc::new(Holders::default());
+        let cached =
+            Arc::new(CachedExtent::new_on(cache, ArenaId::DEFAULT, extent_id, Box::new(Zero), ps));
+        cache.extents.with(Mutex::lock).insert(
+            (ArenaId::DEFAULT, extent_id),
+            Cached { extent: cached.clone(), holders: holders.clone() },
+        );
+
+        // Simulate closed holder for another cell (`cell_b`) plus an active SwapHold for `cell_a`.
+        holders.0.with(Mutex::lock).list.push(Holder {
+            cell: cell_b,
+            local: Weak::new(),
+            fetcher: None,
+            swap_hold: None,
+        });
+        let swap_hold = cache.hold_for_swap(cell_a, std::slice::from_ref(&cached));
+
+        // Forgetting unrelated closed `cell_b` must NOT revoke while `cell_a` holds its SwapHold.
+        let (_, forgotten) = cache.forget(|c| c == cell_b);
+        assert_eq!(forgotten, 0, "unrelated cell forget must not revoke swap-held extent");
+        assert!(!cached.is_revoked());
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_some_and(|e| Arc::ptr_eq(&e, &cached)));
+
+        // Forgetting `cell_a` itself MUST remove its SwapHold and revoke the extent immediately.
+        let (_, forgotten) = cache.forget(|c| c == cell_a);
+        assert_eq!(forgotten, 1, "forgetting the swap-held cell itself must revoke the extent");
+        assert!(cached.is_revoked());
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_none());
+
+        drop(swap_hold);
+    }
+
+    /// Review 303 finding 1774: a sibling cell calling `ExtentCache::freed` while another cell
+    /// holds a live promotion `SwapHold` on the shared extent must not retire or remove it.
+    #[test]
+    fn swap_hold_blocks_sibling_freed_retirement() {
+        struct Zero;
+        impl Contents for Zero {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                buf.fill(0);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let host = crate::Host::process();
+        let cache = host.cache();
+        let ps = page_size();
+        let dir = tempfile::tempdir().unwrap();
+        let cell_a = crate::CellId { tenant: 1, id: 303_1774_1 };
+        let cell_b = crate::CellId { tenant: 1, id: 303_1774_2 };
+        let host_dir = local_cell::HostDir::new(dir.path()).unwrap();
+        let desc = local_cell::Description { block_size: 4096, capacity: 1 << 20, cell: cell_b };
+        local_cell::LocalCell::make(&host_dir, desc, None, None).unwrap();
+        let state = bucket_cell::State::new(cell_b);
+        let chain = extent_frame::segment::Chain::new(cell_b, 0, 0, 0);
+        let taken = bucket_cell::TakenCell::of(Default::default(), &state, chain);
+        let keys = bucket_cell::keys::Ring::writing_under(
+            cell_b,
+            extent_frame::Secret::from_bytes(&[0x7e; 32]),
+        );
+        let opening = local_cell::Opening {
+            state,
+            layer: None,
+            taken: Some(taken),
+            cache: None,
+            keys,
+            held: None,
+        };
+        let store = local_cell::LocalCell::recover_unmade(host_dir)
+            .unwrap()
+            .open(local_cell::Options::default(), opening)
+            .unwrap();
+        let local_b = Arc::new(store);
+        let extent_id = ExtentId { cell: cell_a.id, sequence: 77 };
+
+        let holders = Arc::new(Holders::default());
+        holders.add(&local_b, None);
+        let cached =
+            Arc::new(CachedExtent::new_on(cache, ArenaId::DEFAULT, extent_id, Box::new(Zero), ps));
+        cache
+            .extents
+            .with(Mutex::lock)
+            .insert((ArenaId::DEFAULT, extent_id), Cached { extent: cached.clone(), holders });
+
+        let swap_hold = cache.hold_for_swap(cell_a, std::slice::from_ref(&cached));
+
+        // Sibling `local_b` freeing the shared extent must keep it live while `cell_a` holds
+        // `SwapHold`.
+        let _ = cache.freed(&local_b, ArenaId::DEFAULT, extent_id);
+        assert!(
+            !cached.is_retired(),
+            "sibling freed() must not retire an extent with another cell's live SwapHold"
+        );
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_some_and(|e| Arc::ptr_eq(&e, &cached)));
+
+        // Once `SwapHold` drops (and no other cell holds the extent), `freed` retires and removes
+        // it normally.
+        drop(swap_hold);
+        let _ = cache.freed(&local_b, ArenaId::DEFAULT, extent_id);
+        assert!(cached.is_retired());
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_none());
     }
 }
 

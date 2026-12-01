@@ -397,6 +397,27 @@ pub async fn bucket_number<B: Bucket>(home: &RoutedBucket<B>) -> Result<u32, cra
     Ok(crate::identity::get(&*home.own()).await?.map_or(0, |id| u32::from(id.number)))
 }
 
+/// Resolves both the authoritative `events` bucket (root bucket #1 when `home` is formatted and
+/// routed, else `home.own()`) and `home`'s bucket number (`0` if unformatted) from a single
+/// identity read so concurrent formatting cannot pair a provisional `home` authority with a newly
+/// assigned member number (review 294 finding 1717).
+#[cfg(feature = "full")]
+pub async fn resolve_authority<B: Bucket>(
+    home: &RoutedBucket<B>,
+) -> Result<(Arc<B>, u32), crate::Error> {
+    let own = crate::identity::get(&*home.own()).await?;
+    let number = own.as_ref().map_or(0, |id| u32::from(id.number));
+    let auth = if home.is_routed()
+        && let Some(id) = own
+        && id.number != crate::identity::ROOT
+    {
+        home.numbered(crate::identity::ROOT).await?
+    } else {
+        home.own()
+    };
+    Ok((auth, number))
+}
+
 /// Reads and decodes [`layout::EVENTS`] from `bucket`, or `Ok(None)` if not yet created.
 pub async fn get(bucket: &impl Bucket) -> Result<Option<EventLog>, crate::Error> {
     let Some(object) = bucket::get(bucket, layout::EVENTS).await? else {

@@ -2182,114 +2182,125 @@ async fn openings_are_refused_when_the_migrating_markers_stat_fails() {
     assert!(format!("{refused:#}").contains("Too many levels of symbolic links"), "{refused:#}");
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15153: OpenCell::assemble TOCTOU after forget_on returns unhalted cell"]
-async fn open_cell_assemble_after_concurrent_forget_must_not_return_unhalted_cell() {
+#[test]
+fn open_cell_assemble_after_concurrent_forget_must_not_return_unhalted_cell() {
     use bucket_cell::keys::Scope;
     use bucket_cell::object_bucket::ObjectBucket;
 
     let host = crate::Host::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cell");
-    let bucket = Arc::new(
-        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "assemble-toctou")
-            .unrouted(),
-    );
-    let url = format!("memory:///assemble-toctou-{:p}", Arc::as_ptr(&bucket));
-    crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
-
-    let tenant = 7u64;
-    let cell_id = CellId { tenant, id: bucket_cell::objectid::named() };
-    let created = Opening::here_on(host.clone())
-        .unwrap()
-        .create_kept(&path, 1 << 20, CellOf::Named(cell_id), &url)
-        .await
-        .unwrap();
-    let ext = ExtentId::new(cell_id.id, 1);
-    let data = vec![0x5Au8; BLOCK];
-    created.write(ext, 0, &[VolatileSlice::from(data.as_slice())]).await.unwrap();
-    created.commit(Some(b"secret-superblock")).await.unwrap();
-    created.close().await;
-
-    // Step 1 of `Opening::open`: open local cell and unwrap keys before `OpenCell::assemble`.
-    let keeping = host_cell::keeping_on(&host).unwrap();
-    let opened = host_cell::open_on(&host, &path, keeping.clone()).await.unwrap();
-
-    // Concurrent `ForgetTenantKeys` / `ShredTenant` / `events.rs` revocation runs before
-    // `OpenCell::assemble` registers `Halt::new_on(&host, path, cell)`.
-    crate::bucket::forget_on(&host, Scope::Tenant(tenant), "tenant 7 shredded during open");
-
-    // Step 2 of `Opening::open`: `OpenCell::new` -> `OpenCell::assemble`.
-    let res = OpenCell::new(&path, opened, Opening::keeping_on(host.clone(), keeping)).await;
-    if let Ok(open_cell) = res {
-        let halted = open_cell.is_halted();
-        let root = open_cell.root();
-        let freed = open_cell.free(ext);
-        let committed = open_cell.commit_ordered(Some(b"mutated-after-shred")).await;
-        open_cell.close().await;
-        assert!(
-            halted
-                && root == Err(Errno::EACCES)
-                && freed == Err(Errno::EACCES)
-                && committed == Err(Errno::EACCES),
-            "OpenCell::assemble returned an unhalted cell after concurrent forget_on: \
-             is_halted={halted}, root={root:?}, free={freed:?}, commit_ordered={committed:?}"
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell");
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "assemble-toctou")
+                .unrouted(),
         );
-    }
+        let url = format!("memory:///assemble-toctou-{:p}", Arc::as_ptr(&bucket));
+        crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
+
+        let tenant = 7u64;
+        let cell_id = CellId { tenant, id: bucket_cell::objectid::named() };
+        let created = Opening::here_on(host.clone())
+            .unwrap()
+            .create_kept(&path, 1 << 20, CellOf::Named(cell_id), &url)
+            .await
+            .unwrap();
+        let ext = ExtentId::new(cell_id.id, 1);
+        let data = vec![0x5Au8; BLOCK];
+        created.write(ext, 0, &[VolatileSlice::from(data.as_slice())]).await.unwrap();
+        created.commit(Some(b"secret-superblock")).await.unwrap();
+        created.close().await;
+
+        // Step 1 of `Opening::open`: open local cell and unwrap keys before `OpenCell::assemble`.
+        let keeping = host_cell::keeping_on(&host).unwrap();
+        let opened = host_cell::open_on(&host, &path, keeping.clone()).await.unwrap();
+
+        // Concurrent `ForgetTenantKeys` / `ShredTenant` / `events.rs` revocation runs before
+        // `OpenCell::assemble` registers `Halt::new_on(&host, path, cell)`.
+        crate::bucket::forget_on(&host, Scope::Tenant(tenant), "tenant 7 shredded during open");
+
+        // Step 2 of `Opening::open`: `OpenCell::new` -> `OpenCell::assemble`.
+        let res = OpenCell::new(&path, opened, Opening::keeping_on(host.clone(), keeping)).await;
+        match res {
+            Ok(open_cell) => {
+                let halted = open_cell.is_halted();
+                let root = open_cell.root();
+                let freed = open_cell.free(ext);
+                let committed = open_cell.commit_ordered(Some(b"mutated-after-shred")).await;
+                open_cell.close().await;
+                assert!(
+                    halted
+                        && root == Err(Errno::EACCES)
+                        && freed == Err(Errno::EACCES)
+                        && committed == Err(Errno::EACCES),
+                    "OpenCell::assemble returned an unhalted cell after concurrent forget_on: \
+                     is_halted={halted}, root={root:?}, free={freed:?}, \
+                     commit_ordered={committed:?}"
+                );
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.errno(),
+                    Some(Errno::EACCES),
+                    "expected EACCES refusing open after concurrent forget_on, got {err:#}"
+                );
+            }
+        }
+    });
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15154: halted/shredded OpenCell still serves root(), info(), grant(), extent_for_list()"]
-async fn halted_and_shredded_open_cell_refuses_root_info_grant_and_extent_for_list() {
+#[test]
+fn halted_and_shredded_open_cell_refuses_root_info_grant_and_extent_for_list() {
     use bucket_cell::keys::Scope;
     use bucket_cell::object_bucket::ObjectBucket;
 
     let host = crate::Host::new();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("cell");
-    let bucket = Arc::new(
-        ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "halted-bypass")
-            .unrouted(),
-    );
-    let url = format!("memory:///halted-bypass-{:p}", Arc::as_ptr(&bucket));
-    crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cell");
+        let bucket = Arc::new(
+            ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "halted-bypass")
+                .unrouted(),
+        );
+        let url = format!("memory:///halted-bypass-{:p}", Arc::as_ptr(&bucket));
+        crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
 
-    let tenant = 9u64;
-    let cell_id = CellId { tenant, id: bucket_cell::objectid::named() };
-    let open_cell = Opening::here_on(host.clone())
-        .unwrap()
-        .create_kept(&path, 1 << 20, CellOf::Named(cell_id), &url)
-        .await
-        .unwrap();
-    let ext = ExtentId::new(cell_id.id, 1);
-    let data = vec![0x77u8; BLOCK];
-    open_cell.write(ext, 0, &[VolatileSlice::from(data.as_slice())]).await.unwrap();
-    open_cell.commit(Some(b"confidential-root-payload")).await.unwrap();
+        let tenant = 9u64;
+        let cell_id = CellId { tenant, id: bucket_cell::objectid::named() };
+        let open_cell = Opening::here_on(host.clone())
+            .unwrap()
+            .create_kept(&path, 1 << 20, CellOf::Named(cell_id), &url)
+            .await
+            .unwrap();
+        let ext = ExtentId::new(cell_id.id, 1);
+        let data = vec![0x77u8; BLOCK];
+        open_cell.write(ext, 0, &[VolatileSlice::from(data.as_slice())]).await.unwrap();
+        open_cell.commit(Some(b"confidential-root-payload")).await.unwrap();
 
-    // Shred / forget tenant 9: `open_cell` is halted with `Errno::EACCES`.
-    let forgotten = crate::bucket::forget_on(&host, Scope::Tenant(tenant), "tenant 9 shredded");
-    assert_eq!(forgotten.stores, 1);
-    assert_eq!(open_cell.halted(), Some(Errno::EACCES));
+        // Shred / forget tenant 9: `open_cell` is halted with `Errno::EACCES`.
+        let forgotten = crate::bucket::forget_on(&host, Scope::Tenant(tenant), "tenant 9 shredded");
+        assert_eq!(forgotten.stores, 1);
+        assert_eq!(open_cell.halted(), Some(Errno::EACCES));
 
-    let root = open_cell.root();
-    let info = open_cell.info();
-    let grant = open_cell.grant(BLOCK as u64);
-    let list_ext = open_cell.extent_for_list(ext, 0, BLOCK as u64).await;
-    open_cell.close().await;
+        let root = open_cell.root();
+        let info = open_cell.info();
+        let grant = open_cell.grant(BLOCK as u64);
+        let list_ext = open_cell.extent_for_list(ext, 0, BLOCK as u64).await;
+        open_cell.close().await;
 
-    assert!(
-        root == Err(Errno::EACCES)
-            && info == Err(Errno::EACCES)
-            && grant == Err(Errno::EACCES)
-            && list_ext.as_ref().err() == Some(&Errno::EACCES),
-        "halted/shredded OpenCell bypassed halt checks: root={root:?}, info={info:?}, \
-         grant={grant:?}, extent_for_list={:?}",
-        list_ext.as_ref().map(|(_, n)| *n)
-    );
+        assert!(
+            root == Err(Errno::EACCES)
+                && info == Err(Errno::EACCES)
+                && grant == Err(Errno::EACCES)
+                && list_ext.as_ref().err() == Some(&Errno::EACCES),
+            "halted/shredded OpenCell bypassed halt checks: root={root:?}, info={info:?}, \
+             grant={grant:?}, extent_for_list={:?}",
+            list_ext.as_ref().map(|(_, n)| *n)
+        );
+    });
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15177: ExtentCache::forget leaves promoted source extent plaintext resident in tenant arena"]
 async fn forget_revokes_promoted_source_extent_still_in_tenant_arena() {
     use crate::slabs;
     struct ResetCap;

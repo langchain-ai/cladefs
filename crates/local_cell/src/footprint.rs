@@ -45,8 +45,8 @@ use bucket_cell::host_disk::{self, HostDisk, Tally};
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// What a cell's files take of its disk. See the module docs.
 pub struct Footprint {
@@ -658,7 +658,9 @@ pub const STORE_MADE: u64 = 64 << 10;
 /// tenant with an expanded or contracted directory set rebinds existing allotments to a fresh
 /// [`Group`] with zero tally-migration drift.
 pub struct Group {
-    members: Mutex<Vec<Arc<Allotment>>>,
+    /// Weak member references break the `Group <-> Allotment` `Arc` cycle while each live
+    /// `Disk` (or open cell `Footprint`) owns the strong `Arc<Allotment>` (board 15126).
+    members: Mutex<Vec<Weak<Allotment>>>,
     limit: AtomicU64,
 }
 
@@ -666,8 +668,9 @@ impl Group {
     /// A new tenant group binding `members` under one aggregate limit (clearing each member's
     /// individual allotment limit so the group limit is the single source of truth).
     pub fn for_allotments(members: Vec<Arc<Allotment>>) -> Arc<Self> {
+        let weak_members: Vec<Weak<Allotment>> = members.iter().map(Arc::downgrade).collect();
         let group =
-            Arc::new(Self { members: Mutex::new(members.clone()), limit: AtomicU64::new(NONE) });
+            Arc::new(Self { members: Mutex::new(weak_members), limit: AtomicU64::new(NONE) });
         for member in &members {
             member.set_limit(None);
             member.set_group(Some(group.clone()));
@@ -675,29 +678,42 @@ impl Group {
         group
     }
 
+    fn live_members(&self) -> Vec<Arc<Allotment>> {
+        let mut members = self.members.lock().unwrap();
+        let mut live = Vec::with_capacity(members.len());
+        members.retain(|member| match member.upgrade() {
+            Some(allotment) => {
+                live.push(allotment);
+                true
+            }
+            None => false,
+        });
+        live
+    }
+
     /// What all allotments in this group take together, counted.
     pub fn bytes(&self) -> u64 {
-        self.members.lock().unwrap().iter().map(|m| m.bytes()).sum()
+        self.live_members().iter().map(|m| m.bytes()).sum()
     }
 
     /// Of those, unframed files'.
     pub fn unframed(&self) -> u64 {
-        self.members.lock().unwrap().iter().map(|m| m.unframed()).sum()
+        self.live_members().iter().map(|m| m.unframed()).sum()
     }
 
     /// What writes admitted and not yet landed hold across the group.
     pub fn pledged(&self) -> u64 {
-        self.members.lock().unwrap().iter().map(|m| m.pledged()).sum()
+        self.live_members().iter().map(|m| m.pledged()).sum()
     }
 
     /// What all cells in the group are charged: what they take, reserve and hold admitted.
     pub fn charged(&self) -> u64 {
-        self.members.lock().unwrap().iter().map(|m| m.charged()).sum()
+        self.live_members().iter().map(|m| m.charged()).sum()
     }
 
     /// What all cells' own work may still add, and writes admitted hold.
     pub fn reserved(&self) -> u64 {
-        self.members.lock().unwrap().iter().map(|m| m.reserved()).sum()
+        self.live_members().iter().map(|m| m.reserved()).sum()
     }
 
     /// Its aggregate limit, if set.
@@ -748,7 +764,9 @@ struct Total {
 /// [`crate::Host`].
 pub(crate) struct State {
     total: Arc<Total>,
-    allotments: std::sync::Mutex<Vec<Arc<Allotment>>>,
+    /// Weak registry of allotments so revoked tenants' allotments are reclaimed once no tenant
+    /// `Disk` or live `Footprint` references them (board 15125).
+    allotments: std::sync::Mutex<Vec<Weak<Allotment>>>,
     ledger: std::sync::Mutex<Option<HashMap<DirId, Arc<Footprint>>>>,
 }
 
@@ -769,8 +787,18 @@ pub fn allotment_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<Arc<Allot
     let dir = host_fs::canonicalize(dir)?;
     let made = {
         let mut allotments = host.footprints.allotments.lock().unwrap();
-        if let Some(made) = allotments.iter().find(|allotment| allotment.dir == dir) {
-            return Ok(made.clone());
+        let mut existing = None;
+        allotments.retain(|weak| match weak.upgrade() {
+            Some(allotment) => {
+                if existing.is_none() && allotment.dir == dir {
+                    existing = Some(allotment);
+                }
+                true
+            }
+            None => false,
+        });
+        if let Some(made) = existing {
+            return Ok(made);
         }
         let disk = HostDisk::of_on(host.bucket(), &dir)?;
         let made = Arc::new(Allotment {
@@ -784,7 +812,7 @@ pub fn allotment_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<Arc<Allot
             share: AtomicU64::new(NONE),
             total: Arc::clone(&host.footprints.total),
         });
-        allotments.push(made.clone());
+        allotments.push(Arc::downgrade(&made));
         made
     };
     let counted: Vec<_> = {
@@ -839,9 +867,22 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
 /// Counts `footprint` in the allotment on `host` whose directory holds it, the nearest, if any does.
 fn allot_nearest_on(host: &crate::Host, footprint: &Footprint) {
     let nearest = {
-        let allotments = host.footprints.allotments.lock().unwrap();
-        let holding = allotments.iter().filter(|allotment| allotment.holds(footprint));
-        holding.max_by_key(|allotment| allotment.dir.as_os_str().len()).cloned()
+        let mut allotments = host.footprints.allotments.lock().unwrap();
+        let mut best: Option<Arc<Allotment>> = None;
+        allotments.retain(|weak| match weak.upgrade() {
+            Some(allotment) => {
+                if allotment.holds(footprint)
+                    && best.as_ref().is_none_or(|cur| {
+                        allotment.dir.as_os_str().len() > cur.dir.as_os_str().len()
+                    })
+                {
+                    best = Some(allotment);
+                }
+                true
+            }
+            None => false,
+        });
+        best
     };
     let Some(nearest) = nearest else { return };
     if footprint.allotment().is_none_or(|was| !Arc::ptr_eq(&was, &nearest)) {
@@ -1027,9 +1068,19 @@ impl Drop for Pledge {
     }
 }
 
-/// Every allotment made on `host`.
+/// Every live allotment on `host` (pruning revoked allotments with no remaining holders;
+/// board 15125).
 pub fn allotments_on(host: &crate::Host) -> Vec<Arc<Allotment>> {
-    host.footprints.allotments.lock().unwrap().clone()
+    let mut allotments = host.footprints.allotments.lock().unwrap();
+    let mut live = Vec::with_capacity(allotments.len());
+    allotments.retain(|weak| match weak.upgrade() {
+        Some(allotment) => {
+            live.push(allotment);
+            true
+        }
+        None => false,
+    });
+    live
 }
 
 /// Every allotment made on the process's default host outside `madsim`.

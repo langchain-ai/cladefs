@@ -159,6 +159,9 @@ pub(super) struct ArenaState {
     pub wedged: u64,
     /// Whether it was removed: it gives no run from then on.
     pub retired: bool,
+    /// Per-arena monotonic generation bumped under `arena.state` when `sweep_spares` drains
+    /// spares on shred/gap, linearizing spare checkouts, sweeps, and releases (review 295 #1723).
+    pub sweep_gen: u64,
 }
 
 /// A run taken ([`ArenaState::take`]): the run; the size its object grows to, in slabs, if it
@@ -197,6 +200,7 @@ impl ArenaState {
             quarantined: 0,
             wedged: 0,
             retired: false,
+            sweep_gen: 0,
         }
     }
 
@@ -398,6 +402,20 @@ impl ArenaState {
         std::iter::from_fn(|| self.release_spare()).collect()
     }
 
+    /// Reclaims `run` from in-progress punching back to held state when `punch` fails so the
+    /// caller can retain ownership in `pending_scrub` without leaving `punching` inflated,
+    /// abandoning uncleared bytes, or leaking the slot (review 291 #1683/#1685, review 294 #1719).
+    pub(super) fn reclaim_punching(&mut self, run: Run, populated: bool) {
+        if populated {
+            self.punching -= u64::from(run.pages);
+        }
+        if run.pages == self.pps {
+            let slot = &mut self.slots[run.slab as usize];
+            assert!(matches!(slot, Slot::Punching), "slab {} reclaimed, not punching", run.slab);
+            *slot = Slot::Whole;
+        }
+    }
+
     /// `run`, being punched, was, if `done`: its pages no one's, and populated no more; or its
     /// punch failed, and they are leaked, kept as used and counted (doc-26, Failure modes).
     /// Returns the pages it populates no more. cladefs: of a run freed not `populated`
@@ -593,5 +611,35 @@ mod tests {
         assert_eq!(arena.refusal(PPS, true), None);
         arena.retired = true;
         assert_eq!(arena.refusal(1, true), Some(Refused::Starved(Starved::Removed)));
+    }
+
+    /// Reclaiming a spare or whole slab after both punch and zero-overwrite fail restores the slot
+    /// to held (`Slot::Whole`) and drops `punching` back to zero so ownership can stay queued for
+    /// deferred scrub retry without inflating `punching` (review 291 findings 1683 & 1685).
+    #[test]
+    fn reclaim_punching_restores_whole_and_small_runs() {
+        let mut arena = ArenaState::new(PPS);
+        let whole = take(&mut arena, PPS);
+        assert_eq!(arena.free(whole, true, true), Freed::Spare);
+        let spares = arena.release_spares();
+        assert_eq!(spares, vec![whole]);
+        assert_eq!(arena.punching, u64::from(PPS));
+        arena.reclaim_punching(whole, true);
+        assert_eq!(arena.punching, 0);
+        assert_eq!(arena.is_free(whole.slab, 0), Some(false));
+        assert_eq!(arena.populated, u64::from(PPS));
+        assert_eq!(arena.free(whole, false, true), Freed::Punch);
+        assert_eq!(arena.punched(whole, true, true), u64::from(PPS));
+        assert_eq!(arena.populated, 0);
+
+        let small = take(&mut arena, 4);
+        assert_eq!(arena.free(small, false, true), Freed::Punch);
+        assert_eq!(arena.punching, 4);
+        arena.reclaim_punching(small, true);
+        assert_eq!(arena.punching, 0);
+        assert_eq!(arena.is_free(small.slab, 0), Some(false));
+        assert_eq!(arena.free(small, false, true), Freed::Punch);
+        assert_eq!(arena.punched(small, true, true), 4);
+        assert_eq!(arena.populated, 0);
     }
 }

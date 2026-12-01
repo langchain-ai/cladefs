@@ -28,10 +28,14 @@ enum RelievingTarget {
     Total,
 }
 
-/// A run freed that VM processes were staged, which goes back to its arena once dropped.
+/// A run freed that VM processes were staged, which goes back to its arena once dropped (or is
+/// depopulated in place while a pinned eager VM still reserves its offset, review 283 #1632).
 pub struct Quarantined {
-    /// The run, freed as this is dropped.
-    held: Option<Held>,
+    /// The run, freed or depopulated as this is dropped.
+    held: Option<Arc<Held>>,
+    /// When `true`, `Drop` depopulates the run without freeing its offset (the `PartSlab` kept in
+    /// `parts.homes` still reserves the offset until `unplace_pinned` drops the last `Arc<Held>`).
+    depopulate_only: bool,
     /// The VM processes it was staged to, each once.
     staged: SmallVec<[VmProcessId; 4]>,
     /// The cap relief's pass evicted it for, freed on its thread, which is owed it until it comes
@@ -42,9 +46,10 @@ pub struct Quarantined {
 }
 
 impl Quarantined {
-    /// `held`, freed, quarantined for `staged`: counted by its arena until it comes back
-    /// (TASK-106), and owed to the cap relief evicts it for, if it does (TASK-161, board 12315).
-    fn new(held: Held, staged: SmallVec<[VmProcessId; 4]>) -> Self {
+    /// `held`, freed or scheduled for post-acknowledgement depopulation, quarantined for `staged`:
+    /// counted by its arena until it comes back (TASK-106), and owed to the cap relief evicts it
+    /// for, if it does (TASK-161, board 12315).
+    fn new(held: Arc<Held>, staged: SmallVec<[VmProcessId; 4]>, depopulate_only: bool) -> Self {
         let pages = u64::from(held.run.pages);
         held.arena.state.lock().unwrap().quarantined += pages;
         held.arena.node.quarantined.fetch_add(pages, Ordering::Release);
@@ -59,7 +64,13 @@ impl Quarantined {
             }
             None => None,
         };
-        Self { held: Some(held), staged, relieving, wedged: AtomicBool::new(false) }
+        Self {
+            held: Some(held),
+            depopulate_only,
+            staged,
+            relieving,
+            wedged: AtomicBool::new(false),
+        }
     }
 
     /// cladefs: it is held for a wedged VM process (board 8535): one the daemon killed that has not
@@ -159,6 +170,13 @@ impl Drop for Quarantined {
                 None => {}
             }
         }
+        if self.depopulate_only {
+            if held.depopulate() != super::DepopulateOutcome::Punched {
+                let node = Arc::clone(&held.arena.node);
+                node.defer_failed_scrub(held);
+                return;
+            }
+        }
         drop(held);
     }
 }
@@ -206,11 +224,26 @@ pub fn quarantine_with(quarantine: impl Fn(Quarantined) + Send + Sync + 'static)
 
 /// Frees `held`, staged to `staged`: at once, if to none, or with no quarantine given; else into
 /// quarantine.
-pub(super) fn free(held: Held, staged: SmallVec<[VmProcessId; 4]>) {
+pub(super) fn free(held: Arc<Held>, staged: SmallVec<[VmProcessId; 4]>) {
     let quarantine = QUARANTINE.get().filter(|_| rules().staged_runs_wait_for_their_stages);
     match quarantine {
-        Some(quarantine) if !staged.is_empty() => quarantine(Quarantined::new(held, staged)),
+        Some(quarantine) if !staged.is_empty() => quarantine(Quarantined::new(held, staged, false)),
         _ => drop(held),
+    }
+}
+
+/// Depopulates `held` once every VM in `staged` acknowledges unmapping it, while keeping its arena
+/// offset reserved by any remaining `Arc<Held>` owner (review 283 finding 1632).
+pub(super) fn depopulate(held: Arc<Held>, staged: SmallVec<[VmProcessId; 4]>) {
+    let quarantine = QUARANTINE.get().filter(|_| rules().staged_runs_wait_for_their_stages);
+    match quarantine {
+        Some(quarantine) if !staged.is_empty() => quarantine(Quarantined::new(held, staged, true)),
+        _ => {
+            if held.depopulate() != super::DepopulateOutcome::Punched {
+                let node = Arc::clone(&held.arena.node);
+                node.defer_failed_scrub(held);
+            }
+        }
     }
 }
 

@@ -978,7 +978,10 @@ impl Pages {
                             page.anon_vma = true;
                             page.wp_partial = false;
                             keep_stale.push(at);
-                        } else if page.anon_vma {
+                        } else if page.anon_vma || page.wp_partial {
+                            // Preserve existing `PrivateMemory` + `UFFDIO_REGISTER_MODE_WP` VMAs
+                            // when `leave_out_emptying` runs on neighbouring installed pages
+                            // (board 15175).
                             keep_stale.push(at);
                         }
                     }
@@ -991,7 +994,7 @@ impl Pages {
                         page.anon_vma = true;
                         page.wp_partial = false;
                         keep_stale.push(at);
-                    } else if page.anon_vma {
+                    } else if page.anon_vma || page.wp_partial {
                         keep_stale.push(at);
                     }
                 } else if page.anon_vma {
@@ -3161,6 +3164,20 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
             let mut at = range.start;
             while at < range.end {
                 if kept[at - range.start] {
+                    // Even when a host page's installed backing stays in place, a `Private::End`
+                    // remap must clear `mapped_mask` over the remapped byte range so unmapped
+                    // sub-pages are not retained in `mapped_mask` after `Anew::Mapped` runs
+                    // (board 15176).
+                    if matches!(private, Private::End) {
+                        let mask = self.subpage_mask(
+                            at,
+                            start_off.max(at * page_size),
+                            end_off.min((at + 1) * page_size),
+                        );
+                        // `mapped_mask` is not indexed by `Pages::runs`, so mutate directly under
+                        // the lock without rebuilding run ranges per page (review 282 finding 1627).
+                        pages.pages[at].mapped_mask &= !mask;
+                    }
                     at += 1;
                     continue;
                 }
@@ -3223,6 +3240,15 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                         let (m_addr, m_len) = self.addr(m_off, m_len);
                         let mapping = self.page_range(m_addr, m_len);
                         if kept[mapping.start - range.start] {
+                            // Direct callers that pass `Anew::Map` without `Anew::Mapped` still
+                            // mark the full host page present in `mapped_mask`.
+                            pages.update(mapping, |slice| {
+                                for page in slice {
+                                    if page.mapped_mask == 0 {
+                                        page.mapped_mask = all_mask;
+                                    }
+                                }
+                            });
                             continue;
                         }
                         pages.update(mapping.clone(), |slice| {
@@ -5816,7 +5842,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15175: UffdSecondStage::map strips UFFDIO_WRITEPROTECT on wp_partial page alongside installed page"]
     fn sub_host_page_map_preserves_wp_partial_alongside_installed_page() {
         let ps = page_size() as usize;
         let unit = ps / 4;
@@ -5886,7 +5911,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15176: UffdSecondStage::remap skips take_away_bytes on kept sub-host-page mapping"]
     fn sub_host_page_remap_kept_page_clears_unmapped_slots() {
         let ps = page_size() as usize;
         let unit = ps / 4;

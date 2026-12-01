@@ -582,16 +582,26 @@ impl OpenCell {
         &self.path
     }
 
+    /// cladefs: holds this open cell's identity as an active cache holder on `placed` across a
+    /// brief live-promotion swap so an unrelated cell's `forget()` cannot revoke a still-mapped
+    /// extent while this `OpenCell` is closed, while shredding this cell still revokes it
+    /// (review 300 finding 1751).
+    pub fn hold_for_swap(
+        &self,
+        placed: &[Arc<crate::cache::CachedExtent>],
+    ) -> crate::cache::SwapHold {
+        self.host.cache().hold_for_swap(self.cell(), placed)
+    }
+
     /// cladefs: registers this open cell (`local` and `fetcher`) as an active holder of `extent`
-    /// in the host's extent cache if `extent` is held sealed here. Used after a live `ServeMemory`
-    /// handler swaps an ephemeral memory cell for its promoted bucket-backed cell so already-placed
-    /// `CachedExtent`s continue paging in after eviction.
-    pub async fn rebind_cached(&self, extent: ExtentId) -> Result<()> {
+    /// in the host's extent cache if `extent` is held sealed here, returning the live cache entry
+    /// so callers can verify identity against already-placed `CachedExtent` handles (review 300
+    /// finding 1751). Used after a live `ServeMemory` handler swaps an ephemeral memory cell for
+    /// its promoted bucket-backed cell so already-placed `CachedExtent`s continue paging in after
+    /// eviction.
+    pub async fn rebind_cached(&self, extent: ExtentId) -> Result<Arc<crate::cache::CachedExtent>> {
         match self.local.extent(extent).map_err(errno)? {
-            Some((len, false)) => {
-                let _ = self.cached(extent, len).await?;
-                Ok(())
-            }
+            Some((len, false)) => self.cached(extent, len).await,
             Some((_, true)) => Err(Errno::EPERM),
             None => Err(Errno::ENOENT),
         }
@@ -635,6 +645,12 @@ impl OpenCell {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn is_halted(&self) -> bool {
         self.halt.is_halted()
+    }
+
+    /// cladefs: whether the underlying [`LocalCell`] has entered a permanent failed state
+    /// (review 288 finding 1655).
+    pub fn is_failed(&self) -> bool {
+        self.local.is_failed()
     }
 
     /// cladefs: the errno the open cell's requests fail with, if it is halted
@@ -1003,16 +1019,19 @@ impl OpenCell {
     /// `ENOSPC` if the cell's disk, or its tenant's limits, have no room for it, the grant as it
     /// was; none at 0.
     pub fn grant(&self, ceiling: u64) -> Result<()> {
+        let _admitted = self.admit(Changing::Contents)?;
         self.local.grant(ceiling).map_err(errno)
     }
 
     /// cladefs: what the cell's guest was granted to hold, if anything (board 14982).
     pub fn granted(&self) -> Result<Option<u64>> {
+        self.halt.check()?;
         self.local.granted().map_err(errno)
     }
 
     /// What the open cell holds (`INFO`).
     pub fn info(&self) -> Result<ExtentInfo> {
+        self.halt.check()?;
         let info = self.local.info().map_err(errno)?;
         // cladefs: from its writer's range, with an uploader (doc-7, The head).
         let floor = self.uploader.as_ref().map_or(0, local_cell::upload::Uploader::next_sequence);
@@ -1029,6 +1048,7 @@ impl OpenCell {
     /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
     /// as [`OpenCell::info`], however many extents it holds.
     pub fn holding(&self) -> Result<CellHolding> {
+        self.halt.check()?;
         let info = self.local.info().map_err(errno)?;
         Ok(CellHolding {
             bytes: Whose { own: info.own, inherited: info.inherited },
@@ -1474,6 +1494,7 @@ impl OpenCell {
 
     /// The root as of the last commit, empty if none set one (`ROOT`).
     pub fn root(&self) -> Result<Vec<u8>> {
+        self.halt.check()?;
         self.local.root().map_err(errno)
     }
 
@@ -1599,6 +1620,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<(Arc<CachedExtent>, u64)> {
+        self.halt.check()?;
         // cladefs: an open extent maps nowhere: a guest's bug, counted, as a tripwire
         // (`open_maps_refused`).
         let extent_len = match self.local.extent(extent).map_err(errno)? {

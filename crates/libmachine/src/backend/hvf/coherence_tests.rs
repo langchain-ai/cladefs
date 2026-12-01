@@ -219,7 +219,6 @@ fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
 /// yet `hvf::Vm::map_memory` always maps device memory with `HV_MEMORY_READ | HV_MEMORY_WRITE`.
 /// Creating the device must succeed and a guest write must not silently corrupt the file or wedge.
 #[test]
-#[ignore = "board 15103: read-only virtio-pmem fails to map on macOS HVF (HV_ERROR 0xfae94001)"]
 fn read_only_pmem_must_map_and_enforce_read_only() {
     use crate::arch::aarch64::layout::PMEM_ADDR;
     use crate::devices::virtio::pmem::{Pmem, PmemDevice};
@@ -233,13 +232,20 @@ fn read_only_pmem_must_map_and_enforce_read_only() {
     let _dev = PmemDevice::new(&pmem, &vm, PMEM_ADDR)
         .expect("creating a read-only virtio-pmem device must succeed");
 
+    // Guest reads byte 0 of read-only pmem (must observe 0xAA), reports it to REPORT, then
+    // attempts to write 0xBB to PMEM_ADDR, reads PMEM_ADDR back, and reports it to REPORT + 8.
+    // With `HV_MEMORY_READ` enforced in stage-2, the store to PMEM_ADDR traps instead of silently
+    // modifying a private copy (board 15103, review 282 finding 1628).
     let mut ops =
         dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
     dynasm!(ops
         ; .arch aarch64
+        ; ldrb w4, [x1]
+        ; str w4, [x0]
         ; movz x5, 0xBB
-        ; str x5, [x1]
-        ; str x5, [x0]
+        ; strb w5, [x1]
+        ; ldrb w6, [x1]
+        ; str w6, [x0, #8]
         ; b 0
     );
     vm.write_memory(RAM_ADDR, &ops.finalize().unwrap()).unwrap();
@@ -251,9 +257,27 @@ fn read_only_pmem_must_map_and_enforce_read_only() {
             let boot = BootCpu { pc: RAM_ADDR, x: [REPORT, PMEM_ADDR, 0, 0] };
             vcpu.set_boot_cpu(&boot).unwrap();
             let mut handled = 0u32;
+            let mut saw_initial_read = false;
             for _ in 0..50 {
                 match vcpu.run_once() {
-                    Ok(Exit::MmioWrite { addr, .. }) if addr == REPORT => {
+                    Ok(Exit::MmioWrite { addr, data, .. }) if addr == REPORT => {
+                        assert_eq!(
+                            data.first().copied(),
+                            Some(0xAA),
+                            "initial guest read from read-only pmem must observe 0xAA, got {data:x?}"
+                        );
+                        saw_initial_read = true;
+                    }
+                    Ok(Exit::MmioWrite { addr, data, .. }) if addr == PMEM_ADDR => {
+                        assert!(
+                            saw_initial_read,
+                            "expected initial read report before write trap at PMEM_ADDR"
+                        );
+                        assert_eq!(
+                            data,
+                            &[0xBB],
+                            "write trap at PMEM_ADDR must carry our guest store byte 0xBB, got {data:x?}"
+                        );
                         let on_disk = std::fs::read(&path).unwrap();
                         assert_eq!(
                             on_disk[0], 0xAA,
@@ -262,18 +286,30 @@ fn read_only_pmem_must_map_and_enforce_read_only() {
                         );
                         return;
                     }
+                    Ok(Exit::MmioWrite { addr, data, .. }) if addr == REPORT + 8 => {
+                        panic!(
+                            "guest store to read-only pmem was NOT trapped by HVF stage-2 \
+                             (read back {data:x?})"
+                        );
+                    }
                     Ok(Exit::Handled(_)) => handled += 1,
                     Err(e) => {
-                        eprintln!("guest write to read-only pmem cleanly faulted: {e}");
-                        return;
+                        panic!(
+                            "unexpected vCPU error instead of stage-2 write trap at PMEM_ADDR \
+                             (saw_initial_read={saw_initial_read}): {e}"
+                        );
                     }
                     Ok(Exit::Done(reason)) => {
-                        eprintln!("exited with Done({reason:?})");
-                        return;
+                        panic!(
+                            "unexpected Exit::Done({reason:?}) during read-only pmem test \
+                             (saw_initial_read={saw_initial_read})"
+                        );
                     }
                     Ok(_) => {
-                        eprintln!("exited with other Ok exit");
-                        return;
+                        panic!(
+                            "unexpected vCPU exit during read-only pmem test \
+                             (saw_initial_read={saw_initial_read})"
+                        );
                     }
                 }
             }

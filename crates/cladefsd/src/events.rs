@@ -42,6 +42,14 @@ const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Bounded timeout for root authority resolution and root `events` polling so an unavailable root
+/// bucket cannot block home/foreign `formats` polling, ephemeral pruning, or deferred scrub
+/// retries (review 293 finding 1708).
+#[cfg(not(test))]
+const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Maximum concurrent head GETs during post-gap reconciliation.
 const RECONCILE_CONCURRENCY: usize = 16;
 
@@ -100,58 +108,108 @@ impl EventsRunner {
     }
 
     async fn tick(&mut self, daemon: &Daemon, bucket: &bucket_cell::object_bucket::RoutedBucket) {
-        // cladefs: poll the home bucket's `formats` ratchet via `If-None-Match` so live ratchets
-        // take effect without daemon restarts (doc-28).
-        match self.gates_poller.poll(&*bucket.own()).await {
-            Ok(Some(gates)) => match daemon.host.bucket_host().ratchet().advance(gates) {
-                Ok(true) => {
-                    log::info!(
-                        "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
-                        gates.storage,
-                        gates.fxfs
-                    );
-                }
-                Ok(false) => {}
-                Err(err) => {
-                    log::error!(
-                        "cladefsd: home bucket format gates incompatible with this build: {err}"
-                    );
-                }
-            },
-            Ok(None) => {}
-            Err(err) => {
-                log::warn!("cladefsd: polling home bucket format gates: {err}");
-            }
-        }
+        // Poll root `events` FIRST with bounded timeouts so a root outage cannot block home/foreign
+        // `formats` polling, ephemeral pruning, or deferred scrub retries, and a failed authority
+        // refresh never falls through to a stale provisional `(home, 0)` log (review 291 #1681,
+        // review 293 #1708/#1709).
         // board 11661: an unformatted bucket reports `my_bucket == 0`. Never permanently cache
         // `0`; re-resolve until the bucket has a formatted non-zero identity number, and reset the
         // conditional poller on the `0 -> non-zero` transition so `PeersUpdated` entries already
         // present in `events` are not skipped via 304 Not Modified.
+        let mut authority_ok = true;
         if self.resolved.as_ref().is_none_or(|(_, number)| *number == 0) {
             let was_zero = self.resolved.as_ref().is_some_and(|(_, number)| *number == 0);
-            match (events::authority(bucket).await, events::bucket_number(bucket).await) {
-                (Ok(auth), Ok(number)) => {
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, events::resolve_authority(bucket)).await {
+                Ok(Ok((auth, number))) => {
                     if was_zero && number != 0 {
                         self.poller = Poller::new();
                     }
                     self.resolved = Some((auth, number));
                 }
-                (Err(err), _) | (_, Err(err)) => {
+                Ok(Err(err)) => {
+                    authority_ok = false;
                     log::warn!("cladefsd: resolving events authority bucket: {err}");
-                    return;
+                }
+                Err(_) => {
+                    authority_ok = false;
+                    log::warn!("cladefsd: resolving events authority bucket: timed out");
                 }
             }
         }
-        if let Some((auth, my_bucket)) = &self.resolved {
-            match self.poller.poll(&**auth).await {
-                Ok(Some(update)) => self.state.apply(daemon, bucket, update, *my_bucket).await,
-                Ok(None) if !self.state.reconcile_pending.is_empty() => {
+        if authority_ok && let Some((auth, my_bucket)) = &self.resolved {
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, self.poller.poll(&**auth)).await {
+                Ok(Ok(Some(update))) => self.state.apply(daemon, bucket, update, *my_bucket).await,
+                Ok(Ok(None)) if !self.state.reconcile_pending.is_empty() => {
                     self.state.reconcile(daemon, bucket).await;
                 }
-                Ok(None) => {}
-                Err(err) => {
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
                     log::warn!("cladefsd: polling events: {err}");
                 }
+                Err(_) => {
+                    log::warn!("cladefsd: polling events: timed out");
+                }
+            }
+        }
+        // cladefs: poll the home bucket's `formats` ratchet via single-shot `If-None-Match` with a
+        // bounded timeout so live ratchets take effect without daemon restarts and a home/foreign
+        // bucket outage cannot stall root `events` polling (doc-28, review 290 #1663/#1673,
+        // review 291 #1681).
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            self.gates_poller.poll_once(&*bucket.own()),
+        )
+        .await
+        {
+            Ok(Ok(Some(gates))) => {
+                let host_ratchet = daemon.host.bucket_host().ratchet();
+                match host_ratchet.advance(gates) {
+                    Ok(true) => {
+                        log::info!(
+                            "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
+                            gates.storage,
+                            gates.fxfs
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        log::error!(
+                            "cladefsd: home bucket format gates incompatible with this build: {err}"
+                        );
+                    }
+                }
+                let bucket_ratchet = bucket_cell::Bucket::ratchet(bucket);
+                if !std::ptr::eq(bucket_ratchet, host_ratchet.as_ref()) {
+                    let _ = bucket_ratchet.advance(gates);
+                }
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
+                log::warn!("cladefsd: polling home bucket format gates: {err}");
+            }
+            Err(_) => {
+                log::warn!("cladefsd: polling home bucket format gates: timed out");
+            }
+        }
+        // Also poll cached non-home URL buckets concurrently within a shared bounded budget so
+        // live operator ratchets advance their independent ratchets without stalling root `events`
+        // (review 288 #1653, review 290 #1663, review 291 #1681).
+        cladefs_core::host_cell::poll_cached_gates_on(&daemon.host).await;
+        // Periodically prune stale ephemeral provenance markers even between event gaps so
+        // short-lived ephemeral cells never accumulate unboundedly (review 290 #1665/#1666).
+        if let Some(snapshot_gen) = cladefs_core::halt::ephemeral_generation_on(&daemon.host) {
+            let live = Applied::live_and_cached_cells(daemon);
+            cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live, snapshot_gen);
+        }
+        // Periodic fallback consumer for deferred slab scrubs in case spawning the dedicated retry
+        // thread failed transiently. Propagate panics into `cladefsd events` service supervision
+        // rather than discarding them (review 291 #1684, review 293 #1711).
+        if daemon.host.slabs().has_pending_scrubs() {
+            let slabs = Arc::clone(daemon.host.slabs());
+            if let Err(err) =
+                crate::run::off_the_runtime(move || slabs.retry_pending_scrubs()).await
+            {
+                panic!("cladefsd: deferred slab scrub retry panicked: {err}");
             }
         }
     }
@@ -241,6 +299,10 @@ impl Applied {
         // cell for bounded-timeout reconciliation against its authoritative bucket head
         // (board 11665, hotbed review 140 finding 519).
         if update.skipped || trimmed_before_start {
+            // Conservatively evict idle cached extents whose closed-holder set previously
+            // overflowed `MAX_CLOSED_HOLDERS`, since discarded closed holder IDs are not returned
+            // by `cached_cells()` and cannot be head-checked individually (review 290 #1667).
+            let _ = daemon.host.cache().forget_closed_overflow();
             self.reconcile_pending.extend(Self::live_and_cached_cells(daemon));
         }
         if !self.reconcile_pending.is_empty() {
@@ -258,45 +320,108 @@ impl Applied {
         daemon: &Daemon,
         bucket: &bucket_cell::object_bucket::RoutedBucket,
     ) {
+        let snapshot_gen = cladefs_core::halt::ephemeral_generation_on(&daemon.host);
         let live = Self::live_and_cached_cells(daemon);
+        if let Some(snapshot_gen) = snapshot_gen {
+            cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live, snapshot_gen);
+        }
         self.reconcile_pending.retain(|cell| live.contains(cell));
         if self.reconcile_pending.is_empty() {
             return;
         }
         let pending: Vec<cladefs_core::CellId> = self.reconcile_pending.iter().copied().collect();
+        let mut recheck = Vec::new();
         for chunk in pending.chunks(RECONCILE_CONCURRENCY) {
-            let checks = chunk.iter().map(|&cell| async move {
-                let res = tokio::time::timeout(
-                    RECONCILE_CELL_TIMEOUT,
-                    bucket_cell::head::get(bucket, cell),
-                )
-                .await;
-                (cell, res)
-            });
-            for (cell, res) in futures::future::join_all(checks).await {
-                match res {
-                    Ok(Ok(Some(head))) if head.shredded => {
-                        let why = bucket_cell::keys::shredded(cell).to_string();
-                        cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
-                        self.reconcile_pending.remove(&cell);
-                    }
-                    Ok(Ok(_)) | Ok(Err(bucket_cell::Error::NoBucket(_))) => {
-                        self.reconcile_pending.remove(&cell);
-                    }
-                    Ok(Err(err)) => {
-                        log::warn!(
-                            "cladefsd: reconciling shredded state of cell {cell} after events gap: {err}"
-                        );
-                    }
-                    // Transient timeout on an unavailable member bucket: keep cell queued in
-                    // `reconcile_pending` so the next poll retries without stalling healthy buckets.
-                    Err(_elapsed) => {
-                        log::warn!(
-                            "cladefsd: timed out reconciling shredded state of cell {cell} after \
-                             events gap; will retry on next poll"
-                        );
-                    }
+            let checks = chunk.iter().map(|&cell| {
+                // Capture ephemeral provenance BEFORE starting `head::get`: if `cell` was
+                // ephemeral when the lookup started and is promoted before `join_all` processes
+                // the `None` result, we must recheck the head rather than fencing a healthy
+                // newly promoted cell (review 291 finding 1679).
+                let was_ephemeral = cladefs_core::halt::is_ephemeral_on(&daemon.host, cell);
+                async move {
+                    let res = tokio::time::timeout(
+                        RECONCILE_CELL_TIMEOUT,
+                        bucket_cell::head::get(bucket, cell),
+                    )
+                    .await;
+                    (cell, was_ephemeral, res)
                 }
+            });
+            for (cell, was_ephemeral, res) in futures::future::join_all(checks).await {
+                self.handle_reconcile_result(daemon, cell, was_ephemeral, res, Some(&mut recheck));
+            }
+        }
+        for chunk in recheck.chunks(RECONCILE_CONCURRENCY) {
+            let checks = chunk.iter().map(|&cell| {
+                let was_ephemeral = cladefs_core::halt::is_ephemeral_on(&daemon.host, cell);
+                async move {
+                    let res = tokio::time::timeout(
+                        RECONCILE_CELL_TIMEOUT,
+                        bucket_cell::head::get(bucket, cell),
+                    )
+                    .await;
+                    (cell, was_ephemeral, res)
+                }
+            });
+            for (cell, was_ephemeral, res) in futures::future::join_all(checks).await {
+                self.handle_reconcile_result(daemon, cell, was_ephemeral, res, None);
+            }
+        }
+    }
+
+    fn handle_reconcile_result(
+        &mut self,
+        daemon: &Daemon,
+        cell: cladefs_core::CellId,
+        was_ephemeral: bool,
+        res: Result<
+            Result<Option<bucket_cell::layout::Head>, bucket_cell::Error>,
+            tokio::time::error::Elapsed,
+        >,
+        recheck: Option<&mut Vec<cladefs_core::CellId>>,
+    ) {
+        match res {
+            Ok(Ok(Some(head))) if head.shredded => {
+                let why = bucket_cell::keys::shredded(cell).to_string();
+                cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
+                self.reconcile_pending.remove(&cell);
+            }
+            // A bucket-backed cell whose `Head` is gone was deleted and collected (and possibly
+            // shredded before GC removed its head, board 15202): fence it locally so a missed
+            // `CellShredded` event cannot leave its handles/keys alive.
+            // Host-local ephemeral cells (live, opening, or closed with cached extents or rings,
+            // review 288 #1649) legitimately have no bucket `Head`. If `cell` transitioned from
+            // ephemeral to promoted while `head::get` was in flight (`was_ephemeral` was true,
+            // `is_ephemeral_on` is now false), recheck its head before deciding (review 291 #1679).
+            Ok(Ok(None)) => {
+                let now_ephemeral = cladefs_core::halt::is_ephemeral_on(&daemon.host, cell);
+                if !was_ephemeral && !now_ephemeral {
+                    let why = format!("cell {cell}: head removed (events gap reconcile)");
+                    cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
+                    self.reconcile_pending.remove(&cell);
+                } else if was_ephemeral && !now_ephemeral {
+                    if let Some(recheck) = recheck {
+                        recheck.push(cell);
+                    }
+                } else {
+                    self.reconcile_pending.remove(&cell);
+                }
+            }
+            Ok(Ok(_)) | Ok(Err(bucket_cell::Error::NoBucket(_))) => {
+                self.reconcile_pending.remove(&cell);
+            }
+            Ok(Err(err)) => {
+                log::warn!(
+                    "cladefsd: reconciling shredded state of cell {cell} after events gap: {err}"
+                );
+            }
+            // Transient timeout on an unavailable member bucket: keep cell queued in
+            // `reconcile_pending` so the next poll retries without stalling healthy buckets.
+            Err(_elapsed) => {
+                log::warn!(
+                    "cladefsd: timed out reconciling shredded state of cell {cell} after \
+                     events gap; will retry on next poll"
+                );
             }
         }
     }
@@ -375,6 +500,9 @@ mod tests {
             // healthy member rather than keeping `cell1` on `home`.
             let cell1 = cladefs_core::CellId { tenant: 0, id: (2u64 << 48) | 1 };
             let cell2 = cladefs_core::CellId { tenant: 0, id: (3u64 << 48) | 2 };
+            // Seed a healthy live head for `cell2` in member 2 so gap reconciliation leaves it
+            // unhalted until the follow-up `CellShredded` event arrives (review 288 finding 1658).
+            bucket_cell::lifecycle::create(&*member2, cell2, 0).await.unwrap();
             let _halt1 = cladefs_core::halt::Halt::new_on(
                 &daemon.host,
                 std::path::Path::new("/tmp/c1"),
@@ -402,6 +530,10 @@ mod tests {
             assert!(
                 !state.reconcile_pending.contains(&cell2),
                 "reachable member cell should have completed reconciliation"
+            );
+            assert!(
+                !halt2.is_halted(),
+                "healthy member cell with live head must stay unhalted before CellShredded"
             );
 
             // A subsequent `CellShredded` event for the healthy member must still fence `cell2`
@@ -537,7 +669,6 @@ mod tests {
     /// `head::get == Ok(None)`, clears `reconcile_pending` without calling `forget_on`, and leaves
     /// the shredded cell unfenced with its live handles and DEKs intact.
     #[test]
-    #[ignore = "board 15202: post-gap reconcile fails to fence shredded cell once GC removes its Head"]
     fn post_gap_reconcile_forgets_shredded_cell_after_gc_removes_head() {
         let daemon = Daemon::new();
         daemon.block_on(async {

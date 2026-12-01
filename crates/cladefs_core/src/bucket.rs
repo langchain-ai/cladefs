@@ -169,6 +169,8 @@ pub fn ratchet_bucket(
 ) -> Result<(formats::Gates, bool), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     let (gates, changed) = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, fxfs))?;
+    // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
+    let _ = bucket_cell::Bucket::ratchet(&*bucket).advance(gates);
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
         for entry in &registry.buckets {
             if let Some(member_url) = &entry.details.url
@@ -177,6 +179,7 @@ pub fn ratchet_bucket(
                 let member = crate::host_cell::bucket_of(member_url, entry.number)
                     .map_err(crate::Error::new)?;
                 on_buckets(bucket_cell::gates::spread(gates, &*member))?;
+                let _ = bucket_cell::Bucket::ratchet(&*member).advance(gates);
             }
         }
     }
@@ -204,22 +207,22 @@ pub async fn bucket_numbered(number: u16) -> Result<Arc<ObjectBucket>, crate::Er
 /// (TASK-395.7). None for
 /// what the open cell failed to read or write, here or in object storage, which is the caller's
 /// `EIO`, logged.
-pub fn errno(failure: &Failure) -> Option<crate::Errno> {
+/// Maps a [`bucket_cell::Error`] to its POSIX [`crate::Errno`], if any.
+pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errno> {
     use crate::Errno;
     use bucket_cell::Error;
-    match failure {
-        Failure::Bucket(Error::Fenced | Error::Deleted) => Some(Errno::EROFS),
-        Failure::Bucket(Error::Stale | Error::Diverged) => Some(Errno::ESTALE),
-        Failure::Bucket(Error::NoCell) | Failure::VersionDropped => Some(Errno::ENOENT),
-        Failure::Cancelled => Some(Errno::ECONNABORTED),
-        Failure::Bucket(Error::IdTaken(_) | Error::OtherKind(_)) => Some(Errno::EEXIST),
-        Failure::Bucket(Error::NotShared(_)) => Some(Errno::EACCES),
+    match err {
+        Error::Fenced | Error::Deleted => Some(Errno::EROFS),
+        Error::Stale | Error::Diverged => Some(Errno::ESTALE),
+        Error::NoCell => Some(Errno::ENOENT),
+        Error::IdTaken(_) | Error::OtherKind(_) => Some(Errno::EEXIST),
+        Error::NotShared(_) => Some(Errno::EACCES),
         // cladefs: an ephemeral fork of a host decommissioned, its incarnation's references
         // retired, which forks no more until started of a new one (board 8519).
-        Failure::Bucket(Error::Decommissioned(_)) => Some(Errno::ESTALE),
+        Error::Decommissioned(_) => Some(Errno::ESTALE),
         // cladefs: a bucket refusing the host's credentials, for good, or a request of its own, or
         // answering what this build can't read: never retried (boards 5861, 5534).
-        Failure::Bucket(Error::Refused(refused)) => Some(match refused.refusal {
+        Error::Refused(refused) => Some(match refused.refusal {
             bucket_cell::bucket::Refusal::Denied => Errno::EACCES,
             bucket_cell::bucket::Refusal::Request | bucket_cell::bucket::Refusal::Unreadable => {
                 Errno::EIO
@@ -227,19 +230,17 @@ pub fn errno(failure: &Failure) -> Option<crate::Errno> {
         }),
         // cladefs: a tenant's KEK the KMS refused, revoked, destroyed, or unreached: its open cells
         // open no more until it is given back (TASK-411.3).
-        Failure::Bucket(Error::Kms(_)) => Some(Errno::EACCES),
+        Error::Kms(_) => Some(Errno::EACCES),
         // cladefs: an encrypted cell inherited by one whose record holds not its keys (TASK-411.4).
-        Failure::Bucket(Error::Inherited { .. }) => Some(Errno::ENOTSUP),
+        Error::Inherited { .. } => Some(Errno::ENOTSUP),
         // A cell, or a bucket, of a newer format than this host reads, until it is upgraded
         // (doc-11).
         // cladefs: read evidence of another format, which its reader skips (TASK-702.2).
-        Failure::Bucket(
-            Error::Format { .. }
-            | Error::BucketFormat(_)
-            | Error::EvidenceFormat(_)
-            | Error::FormatGated { .. },
-        ) => Some(Errno::ENOTSUP),
-        Failure::Bucket(Error::Gates(err)) => Some(match err {
+        Error::Format { .. }
+        | Error::BucketFormat(_)
+        | Error::EvidenceFormat(_)
+        | Error::FormatGated { .. } => Some(Errno::ENOTSUP),
+        Error::Gates(err) => Some(match err {
             formats::GateError::UnsupportedHeader(_)
             | formats::GateError::IncompatibleGate { .. }
             | formats::GateError::BeyondBuild { .. } => Errno::ENOTSUP,
@@ -249,24 +250,33 @@ pub fn errno(failure: &Failure) -> Option<crate::Errno> {
         }),
         // cladefs: a bucket to add that is a bucket already, buckets added to one not the root,
         // and no bucket number left (TASK-633.9).
-        Failure::Bucket(Error::Formatted(_)) => Some(Errno::EEXIST),
-        Failure::Bucket(Error::NotRoot(_)) => Some(Errno::EINVAL),
-        Failure::Bucket(Error::NoNumbers) => Some(Errno::ENOSPC),
+        Error::Formatted(_) => Some(Errno::EEXIST),
+        Error::NotRoot(_) => Some(Errno::EINVAL),
+        Error::NoNumbers => Some(Errno::ENOSPC),
         // cladefs: a bucket no registry records, or one other than the registry says (TASK-633.3).
-        Failure::Bucket(Error::NoBucket(_)) => Some(Errno::ENOENT),
-        Failure::Bucket(Error::Mismatched { .. }) => Some(Errno::ESTALE),
+        Error::NoBucket(_) => Some(Errno::ENOENT),
+        Error::Mismatched { .. } => Some(Errno::ESTALE),
         // The collector's alone (TASK-395.5). cladefs: data encrypted under a key the host doesn't
         // hold is unread, as data it failed to read is (TASK-411.2); and a taking's race for the
         // cell's keys, which it takes again (`bucket_cell::keys::taking`).
-        Failure::Bucket(
-            Error::Lost(_)
-            | Error::Corrupt(_)
-            | Error::Read(_)
-            | Error::Left(_)
-            | Error::NoKey(_)
-            | Error::Raced,
-        )
-        | Failure::Local(_) => None,
+        Error::Lost(_)
+        | Error::Corrupt(_)
+        | Error::Read(_)
+        | Error::Left(_)
+        | Error::NoKey(_)
+        | Error::Raced => None,
+    }
+}
+
+pub fn errno(failure: &Failure) -> Option<crate::Errno> {
+    use crate::Errno;
+    match failure {
+        Failure::Bucket(err) => bucket_error_errno(err),
+        Failure::VersionDropped => Some(Errno::ENOENT),
+        Failure::Cancelled => Some(Errno::ECONNABORTED),
+        Failure::Local(err) => err.chain().find_map(|cause| {
+            cause.downcast_ref::<bucket_cell::Error>().and_then(bucket_error_errno)
+        }),
     }
 }
 
@@ -280,6 +290,10 @@ impl From<crate::faults::Failpoint> for Failure {
 /// replacing the 8 `node_local!` statics previously in `crate::bucket`.
 pub struct HostState {
     pooled: std::sync::OnceLock<Arc<keys::CachingKms>>,
+    /// Tenant/cell revocations observed via `forget_on` before `pooled` (`CachingKms`) was
+    /// initialized: replayed atomically on first `kms_on` initialization so early startup shreds
+    /// are never dropped (board 15152). `None` once `pooled` is initialized and replayed.
+    early_forgets: std::sync::Mutex<Option<Vec<(keys::Scope, String)>>>,
     kms: std::sync::OnceLock<Result<HostKeys, String>>,
     budget: fetch::Budgets,
     memory: Arc<fetch::Memory>,
@@ -292,6 +306,7 @@ impl HostState {
     pub fn new(parts: Arc<bucket_cell::fetch::PartMemory>) -> Self {
         Self {
             pooled: std::sync::OnceLock::new(),
+            early_forgets: std::sync::Mutex::new(Some(Vec::new())),
             kms: std::sync::OnceLock::new(),
             budget: fetch::Budgets::per_bucket(Limits { requests: 64, bytes: 64 << 20 }),
             memory: fetch::Memory::with_parts(parts),
@@ -349,18 +364,43 @@ pub fn made_kms_on(host: &crate::Host) -> Option<Arc<keys::CachingKms>> {
     host.bucket_state().pooled.get().cloned()
 }
 
-/// cladefs: `host`'s KMS, initialized on first use.
+/// cladefs: `host`'s KMS, initialized on first use. Replays any revocations recorded by
+/// [`forget_on`] before `CachingKms` existed so early `TenantShredded` / `CellShredded` /
+/// `ForgetTenantKeys` calls are never lost (board 15152).
 pub fn kms_on(host: &crate::Host) -> Result<Arc<keys::CachingKms>, Failure> {
     let state = host.bucket_state();
-    if let Some(kms) = state.pooled.get() {
-        return Ok(kms.clone());
+    let kms = if let Some(kms) = state.pooled.get() {
+        kms.clone()
+    } else {
+        let runtime = bucket_runtime_on(host)?;
+        state
+            .pooled
+            .get_or_init(|| match host_keys_on(host) {
+                Ok(keys) => host_kms(host, keys.kmses.clone(), runtime),
+                Err(why) => host_kms(host, one(Arc::new(Unreached(why.clone()))), runtime),
+            })
+            .clone()
+    };
+    let mut pending = state.early_forgets.lock().unwrap();
+    if let Some(list) = pending.take() {
+        for (scope, why) in list {
+            kms.forget(scope, &why);
+        }
     }
-    let runtime = bucket_runtime_on(host)?;
-    let kms = state.pooled.get_or_init(|| match host_keys_on(host) {
-        Ok(keys) => host_kms(host, keys.kmses.clone(), runtime),
-        Err(why) => host_kms(host, one(Arc::new(Unreached(why.clone()))), runtime),
-    });
-    Ok(kms.clone())
+    Ok(kms)
+}
+
+/// Returns whether `cell` or its tenant has been forgotten/shredded on `host`, checking both the
+/// initialized `CachingKms` and any pre-init `early_forgets` (board 15152, board 15153).
+pub(crate) fn is_forgotten_on(host: &crate::Host, cell: crate::CellId) -> bool {
+    let state = host.bucket_state();
+    {
+        let pending = state.early_forgets.lock().unwrap();
+        if let Some(list) = pending.as_ref() {
+            return list.iter().any(|(scope, _)| scope.covers(cell));
+        }
+    }
+    state.pooled.get().is_some_and(|kms| kms.refuses(cell).is_some() || kms.is_shredded(cell))
 }
 
 /// cladefs: the host's KMS, as its environment chooses it the first time it is asked for
@@ -514,14 +554,15 @@ fn on_kms_revoked_on(
         cell.tenant == tenant
             && (all_buckets || buckets.contains(&bucket_cell::objectid::bucket_of(cell.id)))
     };
-    let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
-    let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
-    let (bytes, extents) = host.cache().forget(matches.clone());
     let state = host.bucket_state();
     let (rings, kept) = (
         state.memory.keys().forget_where(matches.clone()),
-        state.memory.forget_kept_where(matches),
+        state.memory.forget_kept_where(matches.clone()),
     );
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
+    let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
+    let (bytes, extents) = host.cache().forget(matches);
     if stores > 0 || bytes > 0 || rings > 0 || kept > 0 {
         log::warn!(
             "cladefs: tenant {tenant}'s KMS revoked keys ({why}): halted {stores} stores, \
@@ -595,19 +636,34 @@ pub struct Forgotten {
 
 /// cladefs: has `host` forget what it holds of `scope`'s keys (doc-16, Shredding; TASK-411.7).
 pub fn forget_on(host: &crate::Host, scope: keys::Scope, why: &str) -> Forgotten {
+    let state = host.bucket_state();
+    // Publish the revocation into `CachingKms` / `early_forgets` and revoke live `HostRing` keys
+    // BEFORE scanning `host.halts` (paired with a `SeqCst` fence against `OpenCell::assemble`,
+    // which registers `Halt` first and then checks revocation; board 15152, board 15153, review
+    // 288 finding 1648).
+    let kms = {
+        let mut pending = state.early_forgets.lock().unwrap();
+        match pending.as_mut() {
+            Some(list) => {
+                list.push((scope, why.to_owned()));
+                None
+            }
+            None => state.pooled.get().cloned(),
+        }
+    };
+    if let Some(kms) = kms {
+        kms.forget(scope, why);
+    }
+    // Forget keys before bumping `forget_kept`'s generation so no concurrent read can re-open or
+    // re-insert plaintext after `forget_kept` runs (board 6026).
+    let rings = state.memory.keys().forget(scope);
+    let kept = state.memory.forget_kept(scope);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+
     let halted = format!("as {scope}'s keys are forgotten: {why}");
     let stores =
         crate::halt::halt_cells_on(host, |cell| scope.covers(cell), Errno::EACCES, &halted);
     let (bytes, extents) = host.cache().forget(|cell| scope.covers(cell));
-    // Forget keys before bumping `forget_kept`'s generation so no concurrent read can re-open or
-    // re-insert plaintext after `forget_kept` runs (board 6026).
-    let state = host.bucket_state();
-    let rings = state.memory.keys().forget(scope);
-    let kept = state.memory.forget_kept(scope);
-    // Its KMS, if it made it: one not made yet unwrapped nothing.
-    if let Some(kms) = state.pooled.get() {
-        kms.forget(scope, why);
-    }
     let forgotten = Forgotten { stores, rings, kept, extents, bytes };
     log::warn!("cladefs: {scope}'s keys forgotten, {why}: {forgotten:?}");
     forgotten
@@ -621,6 +677,7 @@ pub fn forget(scope: keys::Scope, why: &str) -> Forgotten {
 
 /// cladefs: strips wrapped KEKs from `cell`'s head in `bucket` and publishes `CellShredded` to the
 /// root bucket's `events` object so every host forgets its keys without fan-out (board 11711).
+#[cfg(not(madsim))]
 async fn shred_cell_in_bucket(
     bucket: &RoutedBucket,
     cell: crate::CellId,
@@ -654,9 +711,14 @@ pub async fn shred_cell_on(
     bucket: &RoutedBucket,
     cell: crate::CellId,
 ) -> Result<(usize, Forgotten), bucket_cell::Error> {
-    let removed = shred_cell_in_bucket(bucket, cell).await?;
+    let removed = bucket_cell::keys::shred(bucket, cell).await?;
     let why = bucket_cell::keys::shredded(cell).to_string();
-    Ok((removed, forget_on(host, keys::Scope::Cell(cell), &why)))
+    // Forget locally as soon as the cell's wrapped KEKs are stripped from its head, even if
+    // publishing `CellShredded` to the root bucket's `events` object fails (board 15156).
+    let forgotten = forget_on(host, keys::Scope::Cell(cell), &why);
+    let auth = bucket_cell::events::authority(bucket).await?;
+    bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::CellShredded(cell)).await?;
+    Ok((removed, forgotten))
 }
 
 /// cladefs: shreds `cell` in `bucket` ([`bucket_cell::keys::shred`]): its wrapped KEKs taken out of
@@ -4825,9 +4887,8 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 15152: forget_on before CachingKms init drops tenant/cell revocations"]
-    async fn forget_on_before_kms_init_drops_tenant_and_cell_revocations() {
+    #[test]
+    fn forget_on_before_kms_init_drops_tenant_and_cell_revocations() {
         use bucket_cell::keys::Scope;
         use bucket_cell::layout::CellId;
 
@@ -4862,74 +4923,75 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 15155: unrelated forget_on strips closed holder so shred misses ExtentCache"]
-    async fn unrelated_tenant_forget_strips_closed_holder_and_hides_cached_plaintext_from_shred() {
+    #[test]
+    fn unrelated_tenant_forget_strips_closed_holder_and_hides_cached_plaintext_from_shred() {
         use crate::VolatileSliceMut;
         use bucket_cell::keys::Scope;
         use bucket_cell::layout::CellId;
 
         let host = crate::Host::new();
-        let dir = tempfile::tempdir().unwrap();
-        let bucket =
-            Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "forget-strip-test").unrouted());
-        let url = format!("memory:///forget-strip-{:p}", Arc::as_ptr(&bucket));
-        crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let bucket = Arc::new(
+                ObjectBucket::new(Arc::new(InMemory::new()), "forget-strip-test").unrouted(),
+            );
+            let url = format!("memory:///forget-strip-{:p}", Arc::as_ptr(&bucket));
+            crate::host_cell::use_bucket_on(&host, &url, bucket.clone());
 
-        let tenant_a = 11u64;
-        let tenant_b = 22u64;
-        let cell_a = CellId { tenant: tenant_a, id: bucket_cell::objectid::named() };
-        let open_cell = crate::open_cell::Opening::here_on(host.clone())
-            .unwrap()
-            .create_kept(dir.path().join("cell_a"), 1 << 20, crate::CellOf::Named(cell_a), &url)
-            .await
-            .unwrap();
-        let arena = open_cell.arena();
-        let ext = ExtentId::new(cell_a.id, 1);
-        let secret = vec![0xABu8; BLOCK];
-        open_cell.write(ext, 0, &[VolatileSlice::from(secret.as_slice())]).await.unwrap();
-        open_cell.commit(None).await.unwrap();
+            let tenant_a = 11u64;
+            let tenant_b = 22u64;
+            let cell_a = CellId { tenant: tenant_a, id: bucket_cell::objectid::named() };
+            let open_cell = crate::open_cell::Opening::here_on(host.clone())
+                .unwrap()
+                .create_kept(dir.path().join("cell_a"), 1 << 20, crate::CellOf::Named(cell_a), &url)
+                .await
+                .unwrap();
+            let arena = open_cell.arena();
+            let ext = ExtentId::new(cell_a.id, 1);
+            let secret = vec![0xABu8; BLOCK];
+            open_cell.write(ext, 0, &[VolatileSlice::from(secret.as_slice())]).await.unwrap();
+            open_cell.commit(None).await.unwrap();
 
-        let mut read_back = vec![0u8; BLOCK];
-        open_cell
-            .read(ext, 0, &mut [VolatileSliceMut::from(read_back.as_mut_slice())])
-            .await
-            .unwrap();
-        assert_eq!(read_back, secret);
-        assert!(host.cache().cached_cells().contains(&cell_a));
+            let mut read_back = vec![0u8; BLOCK];
+            open_cell
+                .read(ext, 0, &mut [VolatileSliceMut::from(read_back.as_mut_slice())])
+                .await
+                .unwrap();
+            assert_eq!(read_back, secret);
+            assert!(host.cache().cached_cells().contains(&cell_a));
 
-        // Close tenant A's cell; its sealed extent remains cached in `ExtentCache` with a closed
-        // holder so a future shred of tenant A can evict it.
-        open_cell.close().await;
-        assert!(host.cache().cached_cells().contains(&cell_a));
-        assert!(host.cache().find(arena, ext).is_some());
+            // Close tenant A's cell; its sealed extent remains cached in `ExtentCache` with a closed
+            // holder so a future shred of tenant A can evict it.
+            open_cell.close().await;
+            assert!(host.cache().cached_cells().contains(&cell_a));
+            assert!(host.cache().find(arena, ext).is_some());
 
-        // Forgetting an UNRELATED tenant B must not strip tenant A's closed holder from the cache.
-        let unrelated =
-            super::forget_on(&host, Scope::Tenant(tenant_b), "unrelated tenant B forgotten");
-        assert_eq!(unrelated.extents, 0);
+            // Forgetting an UNRELATED tenant B must not strip tenant A's closed holder from the cache.
+            let unrelated =
+                super::forget_on(&host, Scope::Tenant(tenant_b), "unrelated tenant B forgotten");
+            assert_eq!(unrelated.extents, 0);
 
-        // Now shred/forget tenant A: its cached plaintext extent MUST be evicted.
-        let forgotten = super::forget_on(&host, Scope::Tenant(tenant_a), "tenant A shredded");
-        let leaked = host.cache().find(arena, ext);
-        let mut leaked_bytes = vec![0u8; BLOCK];
-        let leaked_readable = match &leaked {
-            Some(cached) => cached.read(0, &mut leaked_bytes).await.is_ok(),
-            None => false,
-        };
-        assert!(
-            forgotten.extents >= 1 && leaked.is_none(),
-            "tenant A's cached extent survived forget_on(Scope::Tenant(A)) after unrelated tenant \
-             B forget: forgotten={forgotten:?}, still_in_cache={}, leaked_readable={leaked_readable}, \
-             first_byte={:#x}",
-            leaked.is_some(),
-            leaked_bytes[0],
-        );
+            // Now shred/forget tenant A: its cached plaintext extent MUST be evicted.
+            let forgotten = super::forget_on(&host, Scope::Tenant(tenant_a), "tenant A shredded");
+            let leaked = host.cache().find(arena, ext);
+            let mut leaked_bytes = vec![0u8; BLOCK];
+            let leaked_readable = match &leaked {
+                Some(cached) => cached.read(0, &mut leaked_bytes).await.is_ok(),
+                None => false,
+            };
+            assert!(
+                forgotten.extents >= 1 && leaked.is_none(),
+                "tenant A's cached extent survived forget_on(Scope::Tenant(A)) after unrelated tenant \
+                 B forget: forgotten={forgotten:?}, still_in_cache={}, leaked_readable={leaked_readable}, \
+                 first_byte={:#x}",
+                leaked.is_some(),
+                leaked_bytes[0],
+            );
+        });
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 15156: shred_cell_on skips local forget_on when events publish fails"]
-    async fn shred_cell_on_forgets_local_host_even_when_events_publish_fails() {
+    #[test]
+    fn shred_cell_on_forgets_local_host_even_when_events_publish_fails() {
         use crate::VolatileSliceMut;
         use bucket_cell::faults::{Failing, Fault, Faults, Faulty};
         use bucket_cell::layout::CellId;
@@ -4954,59 +5016,64 @@ mod tests {
         }
 
         let host = crate::Host::new();
-        let dir = tempfile::tempdir().unwrap();
-        let home_faults = Faults::new(Duration::ZERO, None);
-        let home = Arc::new(ObjectBucket::new(
-            Arc::new(Faulty::new(Arc::new(InMemory::new()), home_faults.clone())),
-            "shred-events-fail-home",
-        ));
-        let member2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "shred-member2"));
-        bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
-            .await
-            .unwrap();
-        let routed = Arc::new(RoutedBucket::new(
-            Arc::clone(&home),
-            Arc::new(Member2Resolve(Arc::clone(&member2))),
-        ));
-        let url = format!("memory:///shred-events-fail-{:p}", Arc::as_ptr(&routed));
-        crate::host_cell::use_bucket_on(&host, &url, routed.clone());
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let home_faults = Faults::new(Duration::ZERO, None);
+            let home = Arc::new(ObjectBucket::new(
+                Arc::new(Faulty::new(Arc::new(InMemory::new()), home_faults.clone())),
+                "shred-events-fail-home",
+            ));
+            let member2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "shred-member2"));
+            bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+            let routed = Arc::new(RoutedBucket::new(
+                Arc::clone(&home),
+                Arc::new(Member2Resolve(Arc::clone(&member2))),
+            ));
+            let url = format!("memory:///shred-events-fail-{:p}", Arc::as_ptr(&routed));
+            crate::host_cell::use_bucket_on(&host, &url, routed.clone());
 
-        let cell = CellId { tenant: 7, id: (2u64 << 48) | 1 };
-        let open_cell = crate::open_cell::Opening::here_on(host.clone())
-            .unwrap()
-            .create_kept(dir.path().join("cell"), 1 << 20, crate::CellOf::Named(cell), &url)
-            .await
-            .unwrap();
-        let ext = ExtentId::new(cell.id, 1);
-        let payload = vec![0xCDu8; BLOCK];
-        open_cell.write(ext, 0, &[VolatileSlice::from(payload.as_slice())]).await.unwrap();
-        open_cell.commit(None).await.unwrap();
+            let cell = CellId { tenant: 7, id: (2u64 << 48) | 1 };
+            let open_cell = crate::open_cell::Opening::here_on(host.clone())
+                .unwrap()
+                .create_kept(dir.path().join("cell"), 1 << 20, crate::CellOf::Named(cell), &url)
+                .await
+                .unwrap();
+            let ext = ExtentId::new(cell.id, 1);
+            let payload = vec![0xCDu8; BLOCK];
+            open_cell.write(ext, 0, &[VolatileSlice::from(payload.as_slice())]).await.unwrap();
+            open_cell.commit(None).await.unwrap();
 
-        let mut buf = vec![0u8; BLOCK];
-        open_cell.read(ext, 0, &mut [VolatileSliceMut::from(buf.as_mut_slice())]).await.unwrap();
-        assert_eq!(buf, payload);
+            let mut buf = vec![0u8; BLOCK];
+            open_cell
+                .read(ext, 0, &mut [VolatileSliceMut::from(buf.as_mut_slice())])
+                .await
+                .unwrap();
+            assert_eq!(buf, payload);
 
-        // Fail the root authority bucket (`home`) where `events` lives while member bucket 2
-        // (holding `cell`'s head) remains healthy.
-        home_faults.set(Fault { failing: Failing::Forbidden, ..Default::default() });
-        let shred_res = super::shred_cell_on(&host, &routed, cell).await;
-        assert!(shred_res.is_err(), "expected events publish failure to return Err");
+            // Fail the root authority bucket (`home`) where `events` lives while member bucket 2
+            // (holding `cell`'s head) remains healthy.
+            home_faults.set(Fault { failing: Failing::Forbidden, ..Default::default() });
+            let shred_res = super::shred_cell_on(&host, &routed, cell).await;
+            assert!(shred_res.is_err(), "expected events publish failure to return Err");
 
-        // `cell`'s KEKs were already permanently stripped in member bucket 2.
-        let head = bucket_cell::head::get(&*member2, cell).await.unwrap().unwrap();
-        assert!(head.shredded, "cell head must be shredded in member bucket 2");
+            // `cell`'s KEKs were already permanently stripped in member bucket 2.
+            let head = bucket_cell::head::get(&*member2, cell).await.unwrap().unwrap();
+            assert!(head.shredded, "cell head must be shredded in member bucket 2");
 
-        // Local host MUST have forgotten `cell` immediately once its bucket head was shredded.
-        let mut after = vec![0u8; BLOCK];
-        let read_after =
-            open_cell.read(ext, 0, &mut [VolatileSliceMut::from(after.as_mut_slice())]).await;
-        let halted = open_cell.is_halted();
-        open_cell.close().await;
-        assert!(
-            halted && read_after == Err(crate::Errno::EACCES),
-            "open cell remained unhalted and readable after bucket head was shredded and events \
-             publish failed: is_halted={halted}, read_after={read_after:?}, first_byte={:#x}",
-            after[0],
-        );
+            // Local host MUST have forgotten `cell` immediately once its bucket head was shredded.
+            let mut after = vec![0u8; BLOCK];
+            let read_after =
+                open_cell.read(ext, 0, &mut [VolatileSliceMut::from(after.as_mut_slice())]).await;
+            let halted = open_cell.is_halted();
+            open_cell.close().await;
+            assert!(
+                halted && read_after == Err(crate::Errno::EACCES),
+                "open cell remained unhalted and readable after bucket head was shredded and events \
+                 publish failed: is_halted={halted}, read_after={read_after:?}, first_byte={:#x}",
+                after[0],
+            );
+        });
     }
 }

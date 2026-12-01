@@ -772,7 +772,6 @@ fn endless_replies_and_redirects_are_refused() {
 /// panicked `Shared` future stuck in `Tokens::slots.fetching` forever (permanently bricking
 /// `AzureKms` for all tenants in that audience).
 #[test]
-#[ignore = "board 15095: untrusted expires_in panics Held::new and permanently poisons Tokens::slots.fetching"]
 fn overflowing_expires_in_must_not_panic_or_poison_token_slot() {
     let token_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls_for_server = token_calls.clone();

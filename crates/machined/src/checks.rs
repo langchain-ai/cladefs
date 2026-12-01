@@ -111,13 +111,21 @@ pub(crate) fn labels(labels: &HashMap<String, String>) -> Result<(), Status> {
     Ok(())
 }
 
-/// A machine's vsock listen ports: at most [`MAX_VSOCK_PORTS`], none twice.
+/// A machine's vsock listen ports: at most [`MAX_VSOCK_PORTS`], none twice, and never
+/// `VMADDR_PORT_ANY` (`u32::MAX`, board 15120, review 282 finding 1631).
 pub(crate) fn vsock_ports(ports: &[u32]) -> Result<(), Status> {
-    let distinct: BTreeSet<_> = ports.iter().collect();
-    if ports.len() > MAX_VSOCK_PORTS || distinct.len() != ports.len() {
+    if ports.len() > MAX_VSOCK_PORTS {
         return Err(invalid(format!(
-            "vsock_listen_ports: at most {MAX_VSOCK_PORTS}, none twice; got {ports:?}"
+            "vsock_listen_ports: at most {MAX_VSOCK_PORTS}; got {}",
+            ports.len()
         )));
+    }
+    if ports.contains(&u32::MAX) {
+        return Err(invalid("vsock_listen_ports: u32::MAX (VMADDR_PORT_ANY) is reserved"));
+    }
+    let distinct: BTreeSet<_> = ports.iter().collect();
+    if distinct.len() != ports.len() {
+        return Err(invalid(format!("vsock_listen_ports: duplicate port in {ports:?}")));
     }
     Ok(())
 }
@@ -224,11 +232,18 @@ fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
     }
     let dax_window_size = match spec.root_dax_window_bytes {
         0 => Some(DEFAULT_ROOT_DAX_WINDOW),
-        n if n <= MAX_ROOT_DAX_WINDOW && n.is_multiple_of(DAX_ALIGN) => Some(n),
+        n if n <= MAX_ROOT_DAX_WINDOW
+            && n.is_multiple_of(DAX_ALIGN)
+            && n.checked_next_power_of_two()
+                .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
+        {
+            Some(n)
+        }
         n => {
             return Err(invalid(format!(
-                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to {MAX_ROOT_DAX_WINDOW}, \
-                 or 0 for default"
+                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to {MAX_ROOT_DAX_WINDOW} \
+                 whose BAR fits in {} bytes, or 0 for default",
+                ExtentStore::MAX_DAX_WINDOW_SIZE
             )));
         }
     };
@@ -329,7 +344,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15120: vsock_ports accepts u32::MAX (PORT_ANY), bypassing port allowlist"]
     fn vsock_ports_rejects_port_any() {
         let err = vsock_ports(&[u32::MAX]).unwrap_err();
         assert_eq!(err.code(), tonic::Code::InvalidArgument);
@@ -341,13 +355,19 @@ mod tests {
         let images = dir.path().join("images");
         std::fs::create_dir(&images).unwrap();
         std::fs::write(images.join("vmlinux"), b"k").unwrap();
-        let spec = proto::MachineSpec {
-            boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
-            root: Some(proto::Cell { tenant: 1, cell: 1 }),
-            root_dax_window_bytes: (1u64 << 63) + (2 << 20),
-            ..Default::default()
-        };
-        let err = plan(&images, &spec).unwrap_err();
-        assert_eq!(err.code(), tonic::Code::InvalidArgument);
+        for bad in [
+            (1u64 << 63) + (2 << 20),
+            ExtentStore::MAX_DAX_WINDOW_SIZE + (2 << 20),
+            ExtentStore::MAX_DAX_WINDOW_SIZE * 2,
+        ] {
+            let spec = proto::MachineSpec {
+                boot: Some(proto::Boot { kernel: "vmlinux".into(), ..Default::default() }),
+                root: Some(proto::Cell { tenant: 1, cell: 1 }),
+                root_dax_window_bytes: bad,
+                ..Default::default()
+            };
+            let err = plan(&images, &spec).unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument, "bad={bad:#x}");
+        }
     }
 }

@@ -1595,6 +1595,12 @@ impl Window {
     /// staying. cladefs: a tenant's copy of an extent moved to the default arena, which every VM
     /// process may read, so that the window faults on nothing of the copy, which goes (TASK-234).
     pub fn rebind(self: &Arc<Self>, from: &Arc<dyn Source>, to: Arc<dyn Source>) {
+        // Same-source rebind is a no-op; running `to.mapped(self)` followed by `from.unmapped(self)`
+        // on identical sources would unregister this window while `by_source` kept the mapping
+        // (review 282 finding 1624).
+        if source_identity(from) == source_identity(&to) {
+            return;
+        }
         let ps = page_size();
         let dropped = {
             let mut state = self.state.with(Mutex::lock);
@@ -1612,11 +1618,14 @@ impl Window {
             let gone = coalesce_ranges(gone);
             self.kept_ranges(&mut state, &gone);
             state.by_source.entry(source_identity(&to)).or_default().extend(starts);
+            // Register `to` and unregister `from` while holding `self.state` (matching `place` and
+            // `unmapped` lock order `Window -> Source`) so no concurrent fault can stage `to`'s
+            // slabs before `to` knows about this window (board 15068).
+            to.mapped(self);
+            from.unmapped(self);
             dropped
         };
         drop(dropped);
-        from.unmapped(self);
-        to.mapped(self);
     }
 
     /// Unmaps the pages the window has mapped of `source`, by its identity, that `evicted` says
@@ -3247,7 +3256,6 @@ pub mod tests {
     /// `to.mapped(self)` registers the window; if `to` is then evicted, it has no record of the
     /// window and frees its slab without unmapping it from the window or VM second stage.
     #[test]
-    #[ignore = "board 15068: Window::rebind drops state lock before calling to.mapped, allowing eviction to free a staged slab"]
     fn rebind_registers_new_source_before_faults_can_stage_it() {
         use std::sync::{Weak, mpsc};
 

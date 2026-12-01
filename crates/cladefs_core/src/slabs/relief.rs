@@ -295,12 +295,18 @@ fn relieve(
 ) {
     let _gone = Gone(reliever, &slabs);
     loop {
-        let wait_for = reliever
+        let now = Instant::now();
+        let gov_wait = reliever
             .governor
             .lock()
             .unwrap()
             .as_ref()
-            .map(|gov| gov.next.saturating_duration_since(Instant::now()));
+            .map(|gov| gov.next.saturating_duration_since(now));
+        let scrub_wait = slabs.upgrade().and_then(|s| s.pending_scrub_wait(now));
+        let wait_for = match (gov_wait, scrub_wait) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         match wait_for {
             Some(dur) if dur.is_zero() => {}
             Some(dur) => reliever.wanted.wait_timeout(dur),
@@ -311,12 +317,16 @@ fn relieve(
         }
         let Some(slabs) = slabs.upgrade() else { break };
         let node = slabs.node();
-        // Once a memory governor is attached, supervise every relief and governor pass under
-        // `Holding::work("memory governor")` so any panic on the unified eviction thread aborts
-        // the daemon naming `"memory governor"` rather than silently halting both relief and
-        // governance (hotbed review 140 finding 521).
+        // Once a memory governor is attached, supervise every relief, scrub-retry, and governor
+        // pass under `Holding::work("memory governor")` so any panic on the unified eviction
+        // thread aborts the daemon naming `"memory governor"` rather than silently halting relief
+        // and governance (hotbed review 140 #521, review 293 #1711).
         let supervised = reliever.governor.lock().unwrap().is_some();
         let _supervised = supervised.then(|| local_cell::shared::Holding::work("memory governor"));
+        // Drain any due deferred failed slab scrubs on the already-running eviction thread with
+        // bounded exponential backoff when no dedicated retry thread is active (review 291 #1684,
+        // review 293 #1707/#1711).
+        node.retry_pending_scrubs_if_due(Instant::now());
         relieve_pass(node, &mut evict);
         let due = {
             let mut slot = reliever.governor.lock().unwrap();
@@ -440,10 +450,10 @@ fn relieved_total(node: &Node, asks: &[(Arc<Arena>, u16)], freed: u64) -> bool {
     let now = Instant::now();
     if !coming_back() {
         node.record_total_empty_backoff(now);
+        // Node-level total exhaustion is tracked exclusively by `node.total_exhausted`; never set
+        // per-arena `relief.exhausted` here, or another arena freeing slabs clears only
+        // `total_exhausted` and leaves this arena permanently poisoned at its own cap (board 15069).
         node.total_exhausted.store(true, Ordering::Release);
-        for (arena, _) in asks {
-            arena.state.lock().unwrap().relief.exhausted = true;
-        }
         return true;
     }
     node.record_total_empty_backoff(now);
@@ -451,9 +461,6 @@ fn relieved_total(node: &Node, asks: &[(Arc<Arena>, u16)], freed: u64) -> bool {
     if !coming_back() {
         node.clear_total_backoff();
         node.total_exhausted.store(true, Ordering::Release);
-        for (arena, _) in asks {
-            arena.state.lock().unwrap().relief.exhausted = true;
-        }
         return true;
     }
     false
@@ -505,8 +512,7 @@ pub(super) fn starved(arena: &Arena, starved: Starved, pages: u16, wait: Wait) -
             if should_signal {
                 state.relief.asked = Some((starved, pages));
             }
-            let exhausted =
-                state.relief.exhausted || arena.node.total_exhausted.load(Ordering::Acquire);
+            let exhausted = arena.node.total_exhausted.load(Ordering::Acquire);
             (exhausted, should_signal)
         }
         Starved::Removed => return Asked::Fail,
@@ -577,6 +583,7 @@ mod tests {
         // One of the two wedged: the other is on its way still.
         PARKED.lock().unwrap()[0].wedged();
         assert!(!relieved_total(node(), &[(default.clone(), whole)], 0));
+        assert!(!node().total_exhausted.load(Ordering::Acquire), "exhausted, a run on its way");
         assert!(!default.state.lock().unwrap().relief.exhausted, "exhausted, a run on its way");
         // Both, told twice: none is, nor owed to relief, whose passes waited for them.
         PARKED.lock().unwrap().iter().for_each(Quarantined::wedged);
@@ -585,7 +592,11 @@ mod tests {
         assert_eq!(node().total_owed.load(Ordering::Acquire), 0, "owed what never comes");
         assert!(wants_relief(&default, Starved::Total, whole), "no pass for what never comes");
         assert!(relieved_total(node(), &[(default.clone(), whole)], 0));
-        assert!(default.state.lock().unwrap().relief.exhausted, "waits for runs that never come");
+        assert!(node().total_exhausted.load(Ordering::Acquire), "waits for runs that never come");
+        assert!(
+            !default.state.lock().unwrap().relief.exhausted,
+            "total exhaustion must not poison per-arena relief.exhausted (board 15069)"
+        );
         // Its arena gone, the runs, as they come back, are punched, not kept spare.
         remove_arena(arena);
         PARKED.lock().unwrap().clear();
@@ -824,7 +835,6 @@ mod tests {
     /// calls on arena A that hit arena A's own cap immediately fail with `NoMemory` without ever
     /// invoking relief, even though arena A holds evictable slabs.
     #[test]
-    #[ignore = "board 15069: relieved_total permanently poisons per-arena relief.exhausted when another arena frees slabs"]
     fn total_exhaustion_in_other_arena_does_not_poison_arena_relief() {
         let whole = (SLAB / page_size()) as u16;
         let slabs = HostSlabs::new();

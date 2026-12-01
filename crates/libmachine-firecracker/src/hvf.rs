@@ -188,7 +188,7 @@ enum MemoryFrom {
 /// An extent store device's cell in the loaded machine, and its daemon's socket.
 struct Override {
     id: String,
-    path_on_host: String,
+    path_on_host: Option<String>,
     cladefsd_socket: Option<String>,
 }
 
@@ -344,25 +344,45 @@ impl Vmm {
             format!("{} is no snapshot of libmachine-firecracker's: {e}", load.snapshot.display())
         })?;
         let mut config = snapshot.config();
+        // Resolve the final post-override socket per device (applying repeated overrides in order,
+        // matching Firecracker) so multi-device snapshots can move all devices onto one new daemon
+        // socket while still rejecting genuine mixed-daemon configurations (board 15190, review
+        // 282 findings 1625 & 1626).
+        let mut device_sockets: std::collections::HashMap<String, Option<String>> = config
+            .extent_stores
+            .iter()
+            .map(|store| (store.id.clone(), kept.cladefsd_socket.clone()))
+            .collect();
         for o in &load.overrides {
             let store = (config.extent_stores.iter_mut())
                 .find(|store| store.id == o.id)
                 .ok_or_else(|| format!("the snapshot has no extent store device {:?}", o.id))?;
-            store.cell = ExtentCell::from_path_on_host(&o.path_on_host);
+            if let Some(path) = &o.path_on_host {
+                store.cell = ExtentCell::from_path_on_host(path);
+            }
             if let Some(socket) = &o.cladefsd_socket {
-                match &kept.cladefsd_socket {
-                    Some(set) if set != socket && config.extent_stores.len() > 1 => {
-                        return Err(format!(
-                            "extent devices on two daemons ({set}, {socket}) aren't supported"
-                        )
-                        .into());
-                    }
-                    _ => kept.cladefsd_socket = Some(socket.clone()),
-                }
+                *device_sockets.get_mut(&o.id).expect("device tracked above") =
+                    Some(socket.clone());
             }
         }
         if !config.extent_stores.is_empty() {
-            let socket = kept.cladefsd_socket.clone().ok_or("the snapshot names no daemon")?;
+            let mut target_socket: Option<String> = None;
+            for store in &config.extent_stores {
+                if let Some(socket) = device_sockets.get(&store.id).and_then(|s| s.as_ref()) {
+                    match &target_socket {
+                        Some(first) if first != socket => {
+                            return Err(format!(
+                                "extent devices on two daemons ({first}, {socket}) aren't supported"
+                            )
+                            .into());
+                        }
+                        None => target_socket = Some(socket.clone()),
+                        Some(_) => {}
+                    }
+                }
+            }
+            let socket = target_socket.ok_or("the snapshot names no daemon")?;
+            kept.cladefsd_socket = Some(socket.clone());
             config.extent_daemon = Some(Arc::new(ExtentDaemon::at_socket(socket)));
         }
         if let Some(vsock) = load.vsock {
@@ -819,13 +839,20 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                     other => return Err(format!("no memory backend {other:?}")),
                 },
             };
+            let opt_string = |o: &Value, field: &str| -> Result<Option<String>, String> {
+                match &o[field] {
+                    Value::Null => Ok(None),
+                    Value::String(s) => Ok(Some(s.clone())),
+                    _ => Err(format!("expected {field:?} to be a string")),
+                }
+            };
             let overrides = array(&body, "cladefs_overrides")?
                 .iter()
                 .map(|o| {
                     Ok(Override {
                         id: string(o, "id")?,
-                        path_on_host: string(o, "path_on_host")?,
-                        cladefsd_socket: o["cladefsd_socket"].as_str().map(str::to_owned),
+                        path_on_host: opt_string(o, "path_on_host")?,
+                        cladefsd_socket: opt_string(o, "cladefsd_socket")?,
                     })
                 })
                 .collect::<Result<_, String>>()?;
@@ -932,28 +959,36 @@ mod tests {
     /// override validation instead of falsely claiming "extent devices on two daemons" because
     /// `kept.cladefsd_socket` still held the snapshot's old socket.
     #[test]
-    #[ignore = "board 15190: Vmm::load rejects multi-device snapshot restore onto a new cladefsd_socket"]
     fn load_allows_multi_device_socket_override() {
         let dir = tempfile::tempdir().unwrap();
         let snap = dir.path().join("vm.snap");
         write_two_device_snapshot(&snap, "/old/cladefsd.sock");
+        let missing_backend = dir.path().join("missing-backend.sock");
 
         let new_sock = "/new/cladefsd.sock".to_owned();
         let load = Load {
-            snapshot: snap,
-            memory: MemoryFrom::Backend(dir.path().join("missing-backend.sock")),
+            snapshot: snap.clone(),
+            memory: MemoryFrom::Backend(missing_backend.clone()),
             resume: false,
             vsock: None,
             overrides: vec![
                 Override {
                     id: "dev0".into(),
-                    path_on_host: "cell:1:10".into(),
+                    path_on_host: Some("cell:1:10".into()),
+                    cladefsd_socket: Some("/intermediate/cladefsd.sock".into()),
+                },
+                // Repeated override on the same device: final socket matches dev1 (review 282
+                // finding 1625).
+                Override {
+                    id: "dev0".into(),
+                    path_on_host: None,
                     cladefsd_socket: Some(new_sock.clone()),
                 },
+                // Socket-only override with `path_on_host: None` (review 282 finding 1626).
                 Override {
                     id: "dev1".into(),
-                    path_on_host: "cell:1:11".into(),
-                    cladefsd_socket: Some(new_sock),
+                    path_on_host: None,
+                    cladefsd_socket: Some(new_sock.clone()),
                 },
             ],
         };
@@ -962,8 +997,75 @@ mod tests {
             Err(Ending::Failed(why) | Ending::DaemonLost(why)) => why,
         };
         assert!(
-            !err.contains("two daemons"),
-            "override validation falsely rejected single new socket across 2 devices: {err}"
+            err.contains("connecting to the memory backend")
+                && err.contains("missing-backend.sock"),
+            "override validation did not reach backend connect (review 282 finding 1630): {err}"
+        );
+
+        // Genuinely mixed final sockets across two devices must still be rejected.
+        let mixed = Load {
+            snapshot: snap,
+            memory: MemoryFrom::Backend(missing_backend),
+            resume: false,
+            vsock: None,
+            overrides: vec![
+                Override {
+                    id: "dev0".into(),
+                    path_on_host: Some("cell:1:10".into()),
+                    cladefsd_socket: Some(new_sock),
+                },
+                Override {
+                    id: "dev1".into(),
+                    path_on_host: Some("cell:1:11".into()),
+                    cladefsd_socket: Some("/other/cladefsd.sock".into()),
+                },
+            ],
+        };
+        let mixed_err = match Vmm::load(mixed, &Interrupt(Arc::default())) {
+            Ok(_) => panic!("mixed sockets must be rejected"),
+            Err(Ending::Failed(why) | Ending::DaemonLost(why)) => why,
+        };
+        assert!(
+            mixed_err.contains("two daemons"),
+            "expected two-daemons refusal for mixed final sockets, got: {mixed_err}"
+        );
+
+        // Verify HTTP decoder accepts socket-only `cladefs_overrides` without `path_on_host`.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "snapshot_path": "/tmp/snap",
+            "mem_file_path": "/tmp/mem",
+            "cladefs_overrides": [
+                { "id": "dev0", "cladefsd_socket": "/new/cladefsd.sock" }
+            ]
+        }))
+        .unwrap();
+        let parsed =
+            action("PUT", "/snapshot/load", &body).expect("socket-only override must parse");
+        match parsed {
+            Action::Load(parsed) => {
+                assert_eq!(parsed.overrides.len(), 1);
+                assert_eq!(parsed.overrides[0].path_on_host, None);
+                assert_eq!(
+                    parsed.overrides[0].cladefsd_socket.as_deref(),
+                    Some("/new/cladefsd.sock")
+                );
+            }
+            _ => panic!("expected Action::Load"),
+        }
+
+        // Mistyped `path_on_host` must be rejected instead of silently treated as omitted
+        // (review 283 finding 1637).
+        let bad_body = serde_json::to_vec(&serde_json::json!({
+            "snapshot_path": "/tmp/snap",
+            "mem_file_path": "/tmp/mem",
+            "cladefs_overrides": [
+                { "id": "dev0", "path_on_host": 123, "cladefsd_socket": "/new/cladefsd.sock" }
+            ]
+        }))
+        .unwrap();
+        assert!(
+            action("PUT", "/snapshot/load", &bad_body).is_err(),
+            "mistyped path_on_host must be rejected"
         );
     }
 

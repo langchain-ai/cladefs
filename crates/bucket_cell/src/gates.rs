@@ -170,6 +170,52 @@ pub(crate) async fn load_once_for_host(
     }
 }
 
+/// Single-shot version of [`load_for_host`] for URL-opened buckets (`host_cell::bucket_on`,
+/// board 15226): asks once without retrying forever on unreachable URLs, fails hard on
+/// future-ratcheted or corrupt `formats`, pins non-empty pre-ratchet buckets to
+/// `OLDEST_STORAGE`/`OLDEST_FXFS`, and leaves brand-new empty buckets at `Gates::current()`.
+#[cfg(feature = "full")]
+pub async fn load_once_or_empty(
+    bucket: &impl Bucket,
+    ratchet: &Ratchet,
+) -> Result<Option<Gates>, Error> {
+    match bucket.get(layout::FORMATS).await {
+        Ok(object) => {
+            let gates = Gates::decode(&object.bytes)?;
+            ratchet.load(gates)?;
+            Ok(Some(gates))
+        }
+        Err(bucket::Error::NotFound) => {
+            let mut after: Option<String> = None;
+            loop {
+                let page = bucket::Page { after: after.as_deref(), max: 1 };
+                match bucket.list_delimited("", page).await {
+                    Ok(listed) => {
+                        if !listed.objects.is_empty() || !listed.prefixes.is_empty() {
+                            ratchet.load(pre_ratchet_gates())?;
+                            return Ok(None);
+                        }
+                        match listed.next {
+                            Some(next) => after = Some(next),
+                            None => return Ok(None),
+                        }
+                    }
+                    Err(bucket::Error::Refused(refusal)) => {
+                        return Err(bucket::Refused { key: String::new(), refusal }.into());
+                    }
+                    Err(err) => {
+                        return Err(Error::Read(format!("listing bucket for format gates: {err}")));
+                    }
+                }
+            }
+        }
+        Err(bucket::Error::Refused(refusal)) => {
+            Err(bucket::Refused { key: layout::FORMATS.to_owned(), refusal }.into())
+        }
+        Err(err) => Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
+    }
+}
+
 /// Conditional poller (`If-None-Match` -> 304 Not Modified) for [`layout::FORMATS`] in a host's
 /// home bucket.
 #[derive(Clone, Debug, Default)]
@@ -192,6 +238,34 @@ impl Poller {
                 IfChanged::Missing | IfChanged::Unchanged => return Ok(None),
                 IfChanged::Changed(object) => object,
             };
+        let gates = Gates::decode(&object.bytes)?;
+        gates.validate()?;
+        self.last_version = Some(object.meta.version);
+        Ok(Some(gates))
+    }
+
+    /// Single-shot conditional poll (`If-None-Match` -> 304 Not Modified) for [`layout::FORMATS`]:
+    /// fails fast on transient transport errors instead of retrying indefinitely, so polling an
+    /// unreachable foreign bucket cannot stall root `events` processing (review 290 finding 1663).
+    pub async fn poll_once(&mut self, bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
+        let object = match self.last_version.as_ref() {
+            Some(version) => match bucket.get_if_changed(layout::FORMATS, version).await {
+                Ok(Some(object)) => object,
+                Ok(None) | Err(bucket::Error::NotFound) => return Ok(None),
+                Err(bucket::Error::Refused(refusal)) => {
+                    return Err(bucket::Refused::of(layout::FORMATS, refusal).into());
+                }
+                Err(err) => return Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
+            },
+            None => match bucket.get(layout::FORMATS).await {
+                Ok(object) => object,
+                Err(bucket::Error::NotFound) => return Ok(None),
+                Err(bucket::Error::Refused(refusal)) => {
+                    return Err(bucket::Refused::of(layout::FORMATS, refusal).into());
+                }
+                Err(err) => return Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
+            },
+        };
         let gates = Gates::decode(&object.bytes)?;
         gates.validate()?;
         self.last_version = Some(object.meta.version);

@@ -7,6 +7,7 @@
 
 use std::fs::File;
 use std::os::fd::{AsRawFd, BorrowedFd};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const UFFD_EVENT_PAGEFAULT: u8 = 0x12;
 const UFFD_PAGEFAULT_FLAG_WP: u64 = 1 << 1;
@@ -105,7 +106,14 @@ pub(super) enum Next {
 }
 
 /// A VM process's userfaultfd, handed over.
-pub(super) struct Uffd(File);
+pub(super) struct Uffd {
+    file: File,
+    /// Whether `preadv2(..., RWF_NOWAIT)` is supported on this userfaultfd (Linux 6.10+, where
+    /// `userfaultfd` implements `->read_iter` and sets `FMODE_NOWAIT`). Cleared once `EOPNOTSUPP`
+    /// is observed so older kernels (Linux 6.7–6.9) fall back to `read(2)` using `O_NONBLOCK`
+    /// without paying an extra failing syscall on every event (board 15444).
+    rwf_nowait: AtomicBool,
+}
 
 impl Uffd {
     /// `file`, checked to be a userfaultfd: its anonymous inode's.
@@ -118,18 +126,23 @@ impl Uffd {
                 is.display()
             )));
         }
-        Ok(Self(file))
+        Ok(Self { file, rwf_nowait: AtomicBool::new(true) })
     }
 
     /// The next page fault, waiting up to `timeout_ms` for one, or for `also` to be readable,
-    /// if given. Firecracker requests no events but faults.
+    /// if given. Non-pagefault events (such as `UFFD_EVENT_REMAP`) are drained and reported as
+    /// [`Next::Nothing`].
     ///
     /// The descriptor's file is the VM process's too, which may make it blocking: a poll of it
-    /// fails then, at once, which ends the VM; and the read waits for nothing, whatever its flags
-    /// (`RWF_NOWAIT`), so that no read waits for ever on a VM process gone, holding its memory.
+    /// fails then, at once, which ends the VM. On Linux 6.10+, `preadv2(..., RWF_NOWAIT)` reads
+    /// without waiting regardless of `O_NONBLOCK` so no read waits for ever even if the VM process
+    /// clears `O_NONBLOCK` after `poll`; on older kernels where `RWF_NOWAIT` returns `EOPNOTSUPP`,
+    /// it falls back to `read(2)` after re-checking `O_NONBLOCK` via `fcntl(F_GETFL)` (board
+    /// 15444).
     pub fn next(&self, timeout_ms: i32, also: Option<BorrowedFd<'_>>) -> std::io::Result<Next> {
         let pollfd = |fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
-        let mut polls = [pollfd(self.0.as_raw_fd()), pollfd(also.map_or(-1, |fd| fd.as_raw_fd()))];
+        let mut polls =
+            [pollfd(self.file.as_raw_fd()), pollfd(also.map_or(-1, |fd| fd.as_raw_fd()))];
         // SAFETY: Polls the descriptors it is given; a negative one is passed over.
         match unsafe { libc::poll(polls.as_mut_ptr(), 2, timeout_ms) } {
             0 => return Ok(Next::Nothing),
@@ -149,24 +162,59 @@ impl Uffd {
             return Ok(if polls[1].revents != 0 { Next::Also } else { Next::Nothing });
         }
         let mut msg = Msg::default();
-        let mut iov =
-            libc::iovec { iov_base: (&mut msg as *mut Msg).cast(), iov_len: size_of::<Msg>() };
-        // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
-        let read = unsafe { libc::preadv2(self.0.as_raw_fd(), &mut iov, 1, -1, libc::RWF_NOWAIT) };
-        if read < 0 {
-            let err = std::io::Error::last_os_error();
-            return match err.kind() {
-                // Woken before it was read, or read by the VM process.
-                std::io::ErrorKind::WouldBlock => Ok(Next::Nothing),
-                _ => Err(err),
-            };
-        }
-        if read as usize != size_of::<Msg>() || msg.event != UFFD_EVENT_PAGEFAULT {
+        let read = match self.read_msg(&mut msg) {
+            Ok(read) => read,
+            // Woken before it was read, read by the VM process, or interrupted by a signal.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                return Ok(Next::Nothing);
+            }
+            Err(err) => return Err(err),
+        };
+        if read != size_of::<Msg>() || msg.event != UFFD_EVENT_PAGEFAULT {
             return Ok(Next::Nothing);
         }
         let wp = msg.flags & UFFD_PAGEFAULT_FLAG_WP != 0;
         let minor = msg.flags & UFFD_PAGEFAULT_FLAG_MINOR != 0;
         Ok(Next::Fault(Fault { address: msg.address, wp, minor }))
+    }
+
+    /// Reads one `uffd_msg` without blocking: prefers `preadv2(..., RWF_NOWAIT)` on Linux 6.10+,
+    /// falling back on `EOPNOTSUPP` to `read(2)` after verifying `O_NONBLOCK` is still set.
+    fn read_msg(&self, msg: &mut Msg) -> std::io::Result<usize> {
+        let fd = self.file.as_raw_fd();
+        if self.rwf_nowait.load(Ordering::Relaxed) {
+            let mut iov =
+                libc::iovec { iov_base: (msg as *mut Msg).cast(), iov_len: size_of::<Msg>() };
+            // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
+            let read = unsafe { libc::preadv2(fd, &mut iov, 1, -1, libc::RWF_NOWAIT) };
+            if read >= 0 {
+                return Ok(read as usize);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EOPNOTSUPP) {
+                return Err(err);
+            }
+            self.rwf_nowait.store(false, Ordering::Relaxed);
+        }
+        // SAFETY: Reads the open file description's status flags.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if flags & libc::O_NONBLOCK == 0 {
+            return Err(std::io::Error::other("the userfaultfd was made blocking"));
+        }
+        // SAFETY: Reads one message, plain data, as large as the kernel writes one, at once.
+        let read = unsafe { libc::read(fd, (msg as *mut Msg).cast(), size_of::<Msg>()) };
+        if read < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(read as usize)
     }
 
     /// Installs the file's pages at `start`, `len` bytes, read-only in a private mapping (a store
@@ -230,9 +278,77 @@ impl Uffd {
 
     fn ioctl(&self, request: u64, arg: *mut libc::c_void) -> std::io::Result<()> {
         // SAFETY: An ioctl of the userfaultfd's, with the argument its request takes.
-        if unsafe { libc::ioctl(self.0.as_raw_fd(), request as _, arg) } < 0 {
+        if unsafe { libc::ioctl(self.file.as_raw_fd(), request as _, arg) } < 0 {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::FromRawFd;
+
+    fn test_uffd() -> Uffd {
+        #[repr(C)]
+        struct Api {
+            api: u64,
+            features: u64,
+            ioctls: u64,
+        }
+        let device = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/userfaultfd")
+            .expect("/dev/userfaultfd");
+        // SAFETY: USERFAULTFD_IOC_NEW creates a userfaultfd owned by this process.
+        let fd = unsafe {
+            libc::ioctl(device.as_raw_fd(), ioc(0, 0, 0) as _, libc::O_CLOEXEC | libc::O_NONBLOCK)
+        };
+        assert!(fd >= 0, "a userfaultfd: {}", std::io::Error::last_os_error());
+        // SAFETY: Descriptor just created above.
+        let file = unsafe { File::from_raw_fd(fd) };
+        let mut api = Api { api: 0xaa, features: 0, ioctls: 0 };
+        let request = ioc(IOC_READ_WRITE, 0x3f, size_of::<Api>());
+        // SAFETY: UFFDIO_API with its argument.
+        assert_eq!(
+            unsafe { libc::ioctl(file.as_raw_fd(), request as _, &mut api) },
+            0,
+            "UFFDIO_API: {}",
+            std::io::Error::last_os_error()
+        );
+        Uffd::new(file).unwrap()
+    }
+
+    /// board 15444: on Linux < 6.10, `preadv2(..., RWF_NOWAIT)` on a userfaultfd returns
+    /// `EOPNOTSUPP`. `Uffd::read_msg` caches the fallback to `read(2)` and refuses a descriptor
+    /// whose `O_NONBLOCK` was cleared rather than blocking.
+    #[test]
+    fn rwf_nowait_eopnotsupp_caches_fallback_and_checks_nonblock() {
+        fault_injection::seccomp::refuse_system_call(
+            libc::SYS_preadv2,
+            &[(5, libc::RWF_NOWAIT as u32)],
+            libc::EOPNOTSUPP as u16,
+        );
+        let uffd = test_uffd();
+        assert!(uffd.rwf_nowait.load(Ordering::Relaxed));
+
+        // First read hits seccomp EOPNOTSUPP, switches to read(2), and returns WouldBlock.
+        let mut msg = Msg::default();
+        let err = uffd.read_msg(&mut msg).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+        assert!(!uffd.rwf_nowait.load(Ordering::Relaxed));
+
+        // Subsequent poll/next succeeds cleanly with no pending events.
+        assert_eq!(uffd.next(0, None).unwrap(), Next::Nothing);
+
+        // Clearing O_NONBLOCK is caught both by `read_msg` (post-poll race guard) and by `next`.
+        // SAFETY: Clears O_NONBLOCK on the test's own userfaultfd.
+        assert_eq!(unsafe { libc::fcntl(uffd.file.as_raw_fd(), libc::F_SETFL, 0) }, 0);
+        let err = uffd.read_msg(&mut msg).unwrap_err();
+        assert!(err.to_string().contains("made blocking"), "{err}");
+        let err = uffd.next(0, None).unwrap_err();
+        assert_eq!(err.to_string(), "the userfaultfd polls as an error: made blocking");
     }
 }

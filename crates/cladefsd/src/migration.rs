@@ -2023,7 +2023,8 @@ pub(super) mod target {
         let Prepare { migration, child, origin, bucket, path, epoch } = prepare;
         // The bucket its reference goes in, this host's, opened before anything is noted: a
         // failure after the note left an entry (board 8443).
-        let opened = cladefs_core::host_cell::bucket_on(&daemon.host, &bucket)
+        let opened = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &bucket)
+            .await
             .map_err(|err| status("its bucket", err))?;
         let _taking = taking(&daemon, child).await;
         // Its source has its answer: asked again, late.
@@ -2546,7 +2547,8 @@ pub(super) mod target {
         // Its reference written again before it is accepted (`targetRefersFirst`): a restart since
         // its prepare may have retired it, its entry's removal failing after (board 5721).
         let taken = Entry { migrating: None, ..entry };
-        let bucket = cladefs_core::host_cell::bucket_on(&daemon.host, &taken.bucket)
+        let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &taken.bucket)
+            .await
             .map_err(|err| status("its bucket", err))?;
         let (origin, child) = (taken.origin, taken.child);
         let referring =
@@ -2620,7 +2622,8 @@ pub(super) mod target {
         if let Some(taken) = noted_taken(daemon, host, migration).await? {
             // Complete staged-promotion ownership transfer on retry if an earlier attempt
             // crashed or timed out after `host.accept` (board 15163, review 246 #1318).
-            let bucket = cladefs_core::host_cell::bucket_on(&daemon.host, &taken.bucket)
+            let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &taken.bucket)
+                .await
                 .map_err(|err| status("its bucket", err))?;
             let transferring = bucket_cell::lifecycle::transfer_promotion(
                 &*bucket,

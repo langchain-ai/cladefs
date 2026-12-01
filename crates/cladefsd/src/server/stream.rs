@@ -171,6 +171,7 @@ pub(crate) mod test_hooks {
     pub(crate) struct Probe {
         pub(crate) credit_waits: AtomicUsize,
         pub(crate) readers_exited: AtomicUsize,
+        pub(crate) admitted: AtomicUsize,
     }
 
     static PROBES: LazyLock<Mutex<HashMap<[u8; STREAM_TOKEN_LEN], Arc<Probe>>>> =
@@ -955,27 +956,19 @@ impl Connection {
         }
     }
 
-    /// Serves the stream `reading` holds, read on a thread of its own and answered on another,
-    /// which holds its `slot` until its last reply: shut down, and forgotten, if either can't start.
+    /// Serves the stream `reading` holds on its reader thread; the replies writer thread is only
+    /// spawned once `begins()` authenticates the stream and finishes waiting for prior requests to
+    /// drain, keeping pending reconnects bounded to one thread per `Pending` slot (board 15067).
     fn serve_stream(
         self: Arc<Self>,
         reading: Reading,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) -> std::io::Result<()> {
-        let (sender, queued) = mpsc::channel::<Queued>();
-        let credit = Arc::new(Credit::new(self.streaming.clone()));
-        let writer = Arc::new(Writer { stream: reading.stream.clone(), writing: Mutex::default() });
-        let (writing, giving) = (writer.clone(), credit.clone());
         // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
         std::thread::Builder::new()
-            .name("cladefsd stream replies".into())
-            .spawn(move || write_replies(&writing, &queued, &giving))?;
-        let replies = Replies { sender, credit, writer, slot: Arc::default() };
-        // cladefs: outside the simulation, as the replies' thread is.
-        std::thread::Builder::new()
             .name("cladefsd stream requests".into())
-            .spawn(move || self.read_requests(reading, &replies, ordered_only, token))?;
+            .spawn(move || self.read_requests(reading, ordered_only, token))?;
         Ok(())
     }
 
@@ -983,21 +976,15 @@ impl Connection {
     /// guest's but its kernel, which alone reads it, connecting to the port, is not served. Then
     /// it supersedes the streams before it, which are shut down, and waits for every request they
     /// took to be done: none of theirs, its guest sending it again on this one, is applied after
-    /// it again.
-    fn begins(
-        &self,
-        reading: &mut Reading,
-        replies: &Replies,
-        token: &[u8; STREAM_TOKEN_LEN],
-    ) -> Option<u64> {
+    /// it again. Keeps `reading.pending` held until `wait_idle()` returns so a reconnect storm
+    /// while a request is in flight cannot spawn unbounded OS threads (board 15067).
+    fn begins(&self, reading: &mut Reading, token: &[u8; STREAM_TOKEN_LEN]) -> Option<(u64, Slot)> {
         let mut said = [0u8; STREAM_TOKEN_LEN];
         let stream = &*reading.stream;
         let heard = stream
             .set_read_timeout(Some(TOKEN_WAIT))
             .and_then(|()| (&*stream).read_exact(&mut said))
             .and_then(|()| stream.set_read_timeout(None));
-        // No longer yet to send it, whatever it sent.
-        drop(reading.pending.take());
         if let Err(err) = heard {
             log::info!("cladefsd: a guest's stream ended, or waited, before its token: {err}");
             return None;
@@ -1034,8 +1021,12 @@ impl Connection {
             generation
         };
         let slot = Slot { stream: reading.stream.clone(), streams: reading.streams.clone() };
-        let _ = replies.slot.set(slot);
-        self.streaming.wait_idle(generation).then_some(generation)
+        if !self.streaming.wait_idle(generation) {
+            return None;
+        }
+        // Authenticated and promoted to the sole active stream: release the pending slot now.
+        drop(reading.pending.take());
+        Some((generation, slot))
     }
 
     /// Reads the requests of the stream `reading` holds, admitting each in the connection's turns,
@@ -1043,7 +1034,6 @@ impl Connection {
     fn read_requests(
         self: Arc<Self>,
         reading: Reading,
-        replies: &Replies,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) {
@@ -1062,9 +1052,24 @@ impl Connection {
         #[cfg(test)]
         let _exit_mark = ExitMark(probe.clone());
         let mut reading = reading;
-        let Some(generation) = self.begins(&mut reading, replies, &token) else {
+        let Some((generation, slot)) = self.begins(&mut reading, &token) else {
             return;
         };
+        let (sender, queued) = mpsc::channel::<Queued>();
+        let credit = Arc::new(Credit::new(self.streaming.clone()));
+        let writer = Arc::new(Writer { stream: reading.stream.clone(), writing: Mutex::default() });
+        let (writing, giving) = (writer.clone(), credit.clone());
+        // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
+        if let Err(err) = std::thread::Builder::new()
+            .name("cladefsd stream replies".into())
+            .spawn(move || write_replies(&writing, &queued, &giving))
+        {
+            log::error!("cladefsd: spawning guest stream replies thread: {err}");
+            return;
+        }
+        let replies = Replies { sender, credit, writer, slot: Arc::default() };
+        let _ = replies.slot.set(slot);
+        let replies = &replies;
         let stream = &*reading.stream;
         let mut reading = stream;
         loop {
@@ -1116,6 +1121,10 @@ impl Connection {
             }
             let owed = Owed { tag, bytes: held, replies: Some(replies.clone()), held: None };
             let admitted = Admitted::new(&self.stream_admitted);
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                probe.admitted.fetch_add(1, Ordering::Release);
+            }
             let received = Received { ordered_only, readable: bytes, writable, owed, admitted };
             if let Some(work) = self.admit(Work::Stream(received)) {
                 // Its first poll here: a panic in it, which halted the cell and answered it

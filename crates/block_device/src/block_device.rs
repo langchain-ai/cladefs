@@ -119,6 +119,10 @@ struct Inner {
     mint: u64,
     /// Extents left unreferenced whose frees failed, or have not been made yet.
     dying: Vec<ExtentId>,
+    /// Superseded dying-list metadata extents whose immediate free failed on a mapped device,
+    /// kept separate from `dying` so subsequent commits retry freeing them independently of
+    /// outstanding `fetch()` pointers (review 308 finding 1803).
+    dying_lists: Vec<ExtentId>,
     /// The extent listing the dying extents the last root holds too many of to name itself, which
     /// the next opening reads: dying once a root that names it not is durable, as the next
     /// flush's (TASK-540).
@@ -128,7 +132,60 @@ struct Inner {
     failed: Option<String>,
     /// How many pages are held, fetched ([`BlockDevice::fetch`]).
     fetches: u32,
+    /// Coalesced sorted non-overlapping chunk ranges whose logical `mapped` bits were cleared
+    /// after a failed `remap()` AND whose fallback `window.unmap()` also failed, so old extents
+    /// may still be physically mapped in the window and must not be freed until either a
+    /// subsequent remap or unmap succeeds (review 306 finding 1786, review 308 #1801, #1802).
+    stale_phys: Vec<Range<u64>>,
     flush_stats: FlushStats,
+}
+
+/// Inserts `range` into a sorted, non-overlapping coalesced range list (review 308 finding 1802).
+fn insert_coalesced(ranges: &mut Vec<Range<u64>>, mut range: Range<u64>) {
+    if range.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(ranges.len() + 1);
+    let mut inserted = false;
+    for existing in ranges.drain(..) {
+        if existing.end < range.start {
+            out.push(existing);
+        } else if range.end < existing.start {
+            if !inserted {
+                out.push(range.clone());
+                inserted = true;
+            }
+            out.push(existing);
+        } else {
+            range.start = range.start.min(existing.start);
+            range.end = range.end.max(existing.end);
+        }
+    }
+    if !inserted {
+        out.push(range);
+    }
+    *ranges = out;
+}
+
+/// Removes `cut` from a sorted, non-overlapping coalesced range list (review 308 finding 1801).
+fn remove_coalesced(ranges: &mut Vec<Range<u64>>, cut: Range<u64>) {
+    if cut.is_empty() || ranges.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(ranges.len());
+    for existing in ranges.drain(..) {
+        if existing.end <= cut.start || existing.start >= cut.end {
+            out.push(existing);
+        } else {
+            if existing.start < cut.start {
+                out.push(existing.start..cut.start);
+            }
+            if existing.end > cut.end {
+                out.push(cut.end..existing.end);
+            }
+        }
+    }
+    *ranges = out;
 }
 
 /// A block device on an extent device. See the module docs.
@@ -136,6 +193,9 @@ pub struct BlockDevice {
     /// Dropped before the window, as [`Window`] promises its windows.
     device: DeviceHolder,
     options: Options,
+    /// When `true`, opened over the committed root only without running orphan recovery or
+    /// permitting mutations (review 300 finding 1752).
+    read_only: bool,
     inner: Mutex<Inner>,
     /// The window, if any, and the bytes of it the contents are mapped into: whole blocks.
     window: Option<(Box<dyn Window>, u64)>,
@@ -173,18 +233,29 @@ impl BlockDevice {
     pub fn open(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
         assert!(options.max_extent_blocks > 0, "extents of no blocks");
         let inner = block_on(Self::recover(&**device))?;
-        Ok(Self::made(device, options, inner, None))
+        Ok(Self::made(device, options, false, inner, None))
+    }
+
+    /// Opens a read-only view of the last committed root on `device` without creating a root,
+    /// running orphan/dying extent recovery, or flushing the underlying device. Safe to open
+    /// concurrently with an active writer that has staged uncommitted extents via
+    /// [`BlockDevice::stage`] (review 300 finding 1752).
+    pub fn open_read_only(device: DeviceHolder, options: Options) -> Result<Arc<Self>, Error> {
+        assert!(options.max_extent_blocks > 0, "extents of no blocks");
+        let inner = block_on(Self::open_committed(&**device))?;
+        Ok(Self::made(device, options, true, inner, None))
     }
 
     fn made(
         device: DeviceHolder,
         options: Options,
+        read_only: bool,
         inner: Inner,
         window: Option<(Box<dyn Window>, u64)>,
     ) -> Arc<Self> {
         let (fetched, map_failures) = (AtomicU64::new(0), AtomicU64::new(0));
         let inner = Mutex::new(inner);
-        Arc::new(Self { device, options, inner, window, fetched, map_failures })
+        Arc::new(Self { device, options, read_only, inner, window, fetched, map_failures })
     }
 
     /// The block device on `device`, as [`BlockDevice::open`] opens it, its contents mapped into
@@ -214,7 +285,31 @@ impl BlockDevice {
             }
         };
         inner.pages.set_region(Some((base, bytes)));
-        Ok(Self::made(device, options, inner, Some((window, bytes))))
+        Ok(Self::made(device, options, false, inner, Some((window, bytes))))
+    }
+
+    /// Opens the last committed root on `device` for reading without mutating `device` or freeing
+    /// any dying/orphan extents.
+    async fn open_committed(device: &dyn Device) -> Result<Inner, Error> {
+        let block_size = device.block_size() as usize;
+        format::check_block_size(block_size)?;
+        let root = Root::decode(&device.root().await.context("reading the root")?)?;
+        let pages = match root {
+            Some(root) => Pages::open(block_size, &root.tree).context("opening the tree")?,
+            None => Pages::new(block_size),
+        };
+        Ok(Inner {
+            pages,
+            mint: 0,
+            dying: Vec::new(),
+            dying_lists: Vec::new(),
+            list: None,
+            staged: None,
+            failed: None,
+            fetches: 0,
+            stale_phys: Vec::new(),
+            flush_stats: FlushStats::default(),
+        })
     }
 
     /// What `device` holds, its root's dying extents and what a crash left freed, and the root
@@ -229,10 +324,12 @@ impl BlockDevice {
             pages: Pages::new(block_size),
             mint: next.max(floor),
             dying: Vec::new(),
+            dying_lists: Vec::new(),
             list: None,
             staged: None,
             failed: None,
             fetches: 0,
+            stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
         };
         let Some(root) = root else {
@@ -268,7 +365,17 @@ impl BlockDevice {
     /// them elsewhere too, as an image uploads them to its bucket, which closing it waits for.
     /// What was written since the last flush is lost.
     pub fn close(&self) -> Result<(), Error> {
+        if self.read_only {
+            return Ok(());
+        }
         let mut inner = self.lock()?;
+        // Refuse closing while fetched pointers remain live so we never free extents or close the
+        // device behind active DAX window pointers (review 306 finding 1785).
+        ensure!(
+            inner.fetches == 0,
+            "closing block device while {} fetched page(s) remain held",
+            inner.fetches
+        );
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
@@ -284,11 +391,24 @@ impl BlockDevice {
                 }
             }
         }
+        if self.window.is_some() {
+            self.refresh(&mut inner);
+        }
+        // Superseded dying-list metadata extents are never mapped in the window, so always try to
+        // free any remaining ones on close.
+        let dying_lists = std::mem::take(&mut inner.dying_lists);
+        if !dying_lists.is_empty() {
+            inner.dying_lists = block_on(free(&**self.device, &dying_lists));
+        }
         // What waits to be freed, which the last root names, so that a crash before the extent
         // device's closing seals the frees frees them again; not the list it names, which the
-        // next opening reads.
-        let dying = std::mem::take(&mut inner.dying);
-        inner.dying = block_on(free(&**self.device, &dying));
+        // next opening reads. If physical window unmapping still failed, leave `inner.dying` for
+        // recovery on reopen rather than freeing extents still physically mapped (review 306 #1786).
+        if self.window.is_none() || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
+        {
+            let dying = std::mem::take(&mut inner.dying);
+            inner.dying = block_on(free(&**self.device, &dying));
+        }
         block_on(self.device.close()).context("closing the device")
     }
 
@@ -314,7 +434,8 @@ impl BlockDevice {
     /// it, and those it has yet to free.
     pub fn extents(&self) -> Result<Vec<ExtentId>, Error> {
         let inner = self.lock()?;
-        let mut extents: Vec<_> = inner.dying.iter().chain(&inner.list).copied().collect();
+        let mut extents: Vec<_> =
+            inner.dying.iter().chain(&inner.dying_lists).chain(&inner.list).copied().collect();
         extents.extend(block_on(inner.pages.extents(&**self.device))?);
         extents.sort();
         Ok(extents)
@@ -351,7 +472,15 @@ impl BlockDevice {
             .and_then(|()| window.map(device, &runs))
             .and_then(|()| unmapped.iter().try_for_each(|(at, len)| window.unmap(*at, *len)));
         match made {
-            Ok(()) => inner.pages.mark_mapped(marked),
+            Ok(()) => {
+                // Any range just remapped/unmapped cleanly now holds fresh physical mappings, so
+                // remove it from `stale_phys` lest a later `refresh()` unmap the replacement
+                // mapping (review 308 finding 1801).
+                for range in &changed {
+                    remove_coalesced(&mut inner.stale_phys, range.clone());
+                }
+                inner.pages.mark_mapped(marked);
+            }
             Err(error) => {
                 self.map_failures.fetch_add(1, Ordering::Relaxed);
                 log::error!(
@@ -359,8 +488,22 @@ impl BlockDevice {
                      {error:#}"
                 );
                 // What it was for, and what it mapped of it before it failed, read from the
-                // device: the chunks it took as stale among them, which the window may map as
-                // before the flushes that changed them.
+                // device: attempt to unmap the stale ranges physically, and coalesce any range
+                // whose physical unmap also fails into `inner.stale_phys` so dying extents are not
+                // freed while still physically mapped and repeated failures stay bounded
+                // (review 306 finding 1786, review 308 finding 1802).
+                for range in &changed {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let (at, len) =
+                        (range.start * block_size, (range.end - range.start) * block_size);
+                    if window.unmap(at, len).is_err() {
+                        insert_coalesced(&mut inner.stale_phys, range.clone());
+                    } else {
+                        remove_coalesced(&mut inner.stale_phys, range.clone());
+                    }
+                }
                 inner.pages.mark_mapped(changed.into_iter().map(|range| (range, false)));
             }
         }
@@ -370,7 +513,32 @@ impl BlockDevice {
     /// unless pages are held, fetched, which read as they were until given back, as SQLite's own
     /// unix VFS remaps nothing while pages are out.
     fn refresh(&self, inner: &mut Inner) {
-        if self.window.is_some() && inner.fetches == 0 && inner.pages.stale_chunks() > 0 {
+        let Some((window, _)) = self.window.as_ref() else { return };
+        if inner.fetches > 0 {
+            return;
+        }
+        if !inner.stale_phys.is_empty() {
+            let block_size = self.block_size();
+            let pending = std::mem::take(&mut inner.stale_phys);
+            let mut unmapped_ok = Vec::new();
+            for range in pending {
+                if range.is_empty() {
+                    continue;
+                }
+                let (at, len) = (range.start * block_size, (range.end - range.start) * block_size);
+                if window.unmap(at, len).is_err() {
+                    // `pending` is already sorted and non-overlapping, so appending preserves
+                    // ordering and coalescing in O(N) time (review 310 finding 1811).
+                    inner.stale_phys.push(range);
+                } else {
+                    unmapped_ok.push((range, false));
+                }
+            }
+            if !unmapped_ok.is_empty() {
+                inner.pages.mark_mapped(unmapped_ok);
+            }
+        }
+        if inner.pages.stale_chunks() > 0 {
             let stale = inner.pages.take_stale();
             self.remap(inner, stale);
         }
@@ -427,6 +595,17 @@ impl BlockDevice {
     pub fn unfetch(&self) {
         let mut inner = self.inner.lock().unwrap();
         inner.fetches = inner.fetches.checked_sub(1).expect("a page fetched");
+        // Once the last fetched pointer is released on a mapped device, refresh any stale window
+        // chunks and free deferred dying extents that were held back while `fetches > 0`
+        // (board 15081).
+        if inner.fetches == 0
+            && self.window.is_some()
+            && inner.failed.is_none()
+            && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
+        {
+            self.refresh(&mut inner);
+            self.maybe_free_dying(&mut inner);
+        }
     }
 
     /// Reads into `buf` from `offset`, as far as the contents go: how many bytes it read.
@@ -439,6 +618,7 @@ impl BlockDevice {
 
     /// Writes `data` at `offset`, growing the contents if it ends past them.
     pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         block_on(inner.pages.write(&**self.device, offset, data))
     }
@@ -495,6 +675,7 @@ impl BlockDevice {
     /// Discards the `len` bytes at `offset`, whole blocks: they read as zeros, and the next flush
     /// stores nothing for them (TASK-456.2).
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let block_size = self.block_size();
         if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
             bail!("discarding {len} bytes at {offset}, not whole blocks of {block_size}");
@@ -507,6 +688,7 @@ impl BlockDevice {
     /// Makes the contents `size` bytes: what was past it, if they were longer, is gone, and reads
     /// as zeros if they grow again.
     pub fn resize(&self, size: u64) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         block_on(inner.pages.resize(&**self.device, size))
     }
@@ -537,6 +719,7 @@ impl BlockDevice {
     /// `flush()`, reopening leaves the previously committed root intact and frees staged extents as
     /// orphans.
     pub fn stage(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         ensure!(self.window.is_none(), "cannot stage changes on a mapped block device");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
@@ -601,6 +784,7 @@ impl BlockDevice {
     /// written by staged batches and restoring the in-memory view to the last committed root
     /// (board 15220). Refused if a root commit already failed with uncertain durability.
     pub fn abort_staged(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         ensure!(self.window.is_none(), "cannot abort staged changes on a mapped block device");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
@@ -626,6 +810,7 @@ impl BlockDevice {
     /// Commits what changed since the last flush (including any batches written via
     /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
     pub fn flush(&self) -> Result<(), Error> {
+        ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
         let changed = inner.pages.changed();
@@ -666,11 +851,40 @@ impl BlockDevice {
             inner.pages.apply(plan);
             inner.flush_stats.apply_ns += t_apply.elapsed().as_nanos() as u64;
         }
-        // Mapped again a batch at a time: read from memory or the extent device meanwhile.
-        if inner.pages.stale_chunks() >= REMAP_BATCH {
+        // Mapped again a batch at a time: read from memory or the extent device meanwhile. Also
+        // refresh when dying extents reached the free threshold and no fetched pointers are held,
+        // so stale window mappings are unmapped before freeing those extents (board 15081,
+        // review 306 finding 1786).
+        if inner.pages.stale_chunks() >= REMAP_BATCH
+            || (self.window.is_some()
+                && inner.fetches == 0
+                && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
+                && (inner.pages.stale_chunks() > 0 || !inner.stale_phys.is_empty()))
+        {
             self.refresh(inner);
         }
+        self.maybe_free_dying(inner);
         Ok(())
+    }
+
+    /// Frees `inner.dying` once a full batch (or dying list) has accumulated, provided no DAX
+    /// window can still map those extents or hold active `fetch()` pointers into them
+    /// (board 15081, review 306 finding 1786).
+    fn maybe_free_dying(&self, inner: &mut Inner) {
+        if inner.failed.is_some() || inner.dying.is_empty() {
+            return;
+        }
+        if self.window.is_some()
+            && (inner.fetches > 0 || inner.pages.stale_chunks() > 0 || !inner.stale_phys.is_empty())
+        {
+            return;
+        }
+        if inner.list.is_some() || inner.dying.len() >= DYING_KEPT {
+            let dying = std::mem::take(&mut inner.dying);
+            let t_free = std::time::Instant::now();
+            inner.dying = block_on(free(&**self.device, &dying));
+            inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+        }
     }
 
     /// Commits the root naming `plan`'s tree: the plan's extents written first, the last write
@@ -681,19 +895,30 @@ impl BlockDevice {
         let device = &**self.device;
         // The last root's list among them: the root this commits names it not.
         let carried = std::mem::take(&mut inner.dying);
+        let carried_lists = std::mem::take(&mut inner.dying_lists);
         let named = inner.list.take();
-        let dying: Vec<_> =
-            carried.iter().copied().chain(named).chain(plan.dead.iter().copied()).collect();
+        let dying: Vec<_> = carried
+            .iter()
+            .copied()
+            .chain(carried_lists.iter().copied())
+            .chain(named)
+            .chain(plan.dead.iter().copied())
+            .collect();
         // More than a list holds, which no root read back may name (board 8549): nothing written.
         if dying.len() as u64 > MAX_LISTED {
-            (inner.dying, inner.list) = (carried, named);
+            (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
             bail!("{} extents dying, past the {MAX_LISTED} a list holds", dying.len());
         }
         let mut root = Root { dying: dying.clone(), tree: plan.root.clone(), ..Root::default() };
         // Too many dying extents for the root, listed in an extent of their own, written with it.
         let mut list = None;
         if dying.len() > DYING_KEPT {
-            let next_mint = inner.mint.checked_add(1).context("extent sequence space exhausted")?;
+            let Some(next_mint) = inner.mint.checked_add(1) else {
+                // Restore pending reclamation state before failing on sequence exhaustion
+                // (review 310 finding 1813).
+                (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
+                bail!("extent sequence space exhausted");
+            };
             let extent = ExtentId::new(device.cell(), inner.mint);
             inner.mint = next_mint;
             (root.dying, root.dying_list) = (Vec::new(), Some((extent, dying.len() as u64)));
@@ -718,7 +943,7 @@ impl BlockDevice {
                 // Nothing names what it wrote: freed, or, failing that, dying.
                 let wrote: Vec<_> =
                     list.iter().map(|(extent, _)| *extent).chain(plan.extents()).collect();
-                (inner.dying, inner.list) = (carried, named);
+                (inner.dying, inner.dying_lists, inner.list) = (carried, carried_lists, named);
                 inner.dying.extend(block_on(free(device, &wrote)));
                 return Err(error);
             }
@@ -728,13 +953,26 @@ impl BlockDevice {
                 return Err(error);
             }
         }
-        let t_free = std::time::Instant::now();
-        inner.dying = match list.is_some() || dying.len() >= DYING_KEPT {
-            true => block_on(free(device, &dying)),
-            false => dying,
-        };
-        inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
         inner.list = list.map(|(extent, _)| extent);
+        if self.window.is_none() {
+            inner.dying = dying;
+            self.maybe_free_dying(inner);
+        } else {
+            // Superseded dying-list metadata extents are never mapped in the DAX window; reclaim
+            // both the previous list and any prior failed list frees as soon as the replacement
+            // root is durable, keeping any still-failing metadata frees in `inner.dying_lists` and
+            // rebuilding `inner.dying` directly from `carried` + `plan.dead` in O(D + L) time
+            // (review 306 #1787, review 308 #1803, review 310 #1812).
+            let lists_to_free: Vec<ExtentId> = carried_lists.into_iter().chain(named).collect();
+            if !lists_to_free.is_empty() {
+                let t_free = std::time::Instant::now();
+                inner.dying_lists = block_on(free(device, &lists_to_free));
+                inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+            }
+            let mut data_dying = carried;
+            data_dying.extend(plan.dead.iter().copied());
+            inner.dying = data_dying;
+        }
         Ok(())
     }
 
@@ -1106,7 +1344,6 @@ mod tests {
     /// even while `inner.fetches > 0` prevents `refresh()` from remapping the window — freeing an
     /// extent on the extent device while the window still maps it and a reader holds `fetch()`.
     #[test]
-    #[ignore = "board 15081: commit_root frees dying extents while fetch() still pins them in the DAX window"]
     fn commit_root_does_not_free_extent_while_fetched_in_window() {
         let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
         let window = Box::new(crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32));
@@ -1125,17 +1362,133 @@ mod tests {
         let ptr = blocks.fetch(0, BLOCK as u64).unwrap().expect("page 0 must be fetched");
         assert!(!ptr.is_null());
 
-        // Overwrite page 0 and flush past DYING_KEPT so `commit_root` runs `free(device, &dying)`.
-        for i in 0..=(DYING_KEPT as u8 + 2) {
-            blocks.write(0, &vec![i; BLOCK]).unwrap();
+        // Overwrite page 0 and flush past DYING_KEPT so `commit_root` runs with a dying list.
+        // Record the first dying-list extent and verify that a subsequent flush reclaims it
+        // immediately rather than accumulating superseded lists while fetched (review 306 #1787).
+        let flushes = DYING_KEPT + 10;
+        let mut first_list: Option<ExtentId> = None;
+        for i in 0..flushes {
+            blocks.write(0, &vec![i as u8; BLOCK]).unwrap();
             blocks.flush().unwrap();
+            if first_list.is_none() {
+                first_list = blocks.inner.lock().unwrap().list;
+            }
         }
+        let first_list = first_list.expect("expected flushes past DYING_KEPT to mint a dying list");
 
+        // Closing while a fetch is held must be refused without freeing the fetched extent
+        // (review 306 finding 1785).
+        assert!(
+            blocks.close().is_err(),
+            "close() must refuse while a fetched pointer is still held"
+        );
         let still_present = blocks.device().extents().contains(&fetched_extent);
+        assert!(
+            !blocks.device().extents().contains(&first_list),
+            "superseded dying-list extent {first_list:?} was not reclaimed while page was fetched"
+        );
         blocks.unfetch();
         assert!(
             still_present,
             "extent {fetched_extent:?} was freed on the extent device while still mapped and held by fetch()"
+        );
+        assert!(
+            !blocks.device().extents().contains(&fetched_extent),
+            "extent {fetched_extent:?} should be freed promptly after unfetch()"
+        );
+    }
+
+    /// Review 306 finding 1786: when `remap()` fails and fallback `window.unmap()` also fails,
+    /// dying extents must not be freed until a subsequent refresh successfully unmaps them.
+    #[test]
+    fn failed_remap_and_unmap_defers_dying_free_until_unmap_succeeds() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyWindow {
+            inner: crate::testing::CopyingWindow,
+            fail: Arc<AtomicBool>,
+        }
+        impl Window for FlakyWindow {
+            fn memory(&self) -> (std::ptr::NonNull<u8>, u64) {
+                self.inner.memory()
+            }
+            fn map(&self, device: &dyn Device, runs: &[Run]) -> Result<(), Error> {
+                if self.fail.load(Ordering::Acquire) {
+                    bail!("injected map failure");
+                }
+                self.inner.map(device, runs)
+            }
+            fn unmap(&self, at: u64, len: u64) -> Result<(), Error> {
+                if self.fail.load(Ordering::Acquire) {
+                    bail!("injected unmap failure");
+                }
+                self.inner.unmap(at, len)
+            }
+        }
+
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let fail = Arc::new(AtomicBool::new(false));
+        let window = Box::new(FlakyWindow {
+            inner: crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32),
+            fail: fail.clone(),
+        });
+        let blocks =
+            BlockDevice::open_mapped(DeviceHolder::new(device), window, Options::default())
+                .unwrap();
+
+        blocks.write(0, &vec![0xAA; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(0, BLOCK as u64).unwrap();
+        let Some(Contents::Extent { extent: first_extent, .. }) = runs[0].1 else {
+            panic!("expected an extent for page 0");
+        };
+        let ptr = blocks.fetch(0, BLOCK as u64).unwrap().expect("page 0 must be fetched");
+        assert!(!ptr.is_null());
+
+        for i in 0..=(DYING_KEPT + 2) {
+            blocks.write(0, &vec![i as u8; BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+        // Fail both map and unmap when unfetch triggers refresh().
+        fail.store(true, Ordering::Release);
+        blocks.unfetch();
+        assert!(
+            blocks.device().extents().contains(&first_extent),
+            "extent {first_extent:?} was freed even though both remap and fallback unmap failed"
+        );
+        // Repeated failing reads on the same block must coalesce `stale_phys` without duplicate
+        // entries (review 308 finding 1802).
+        let mut buf = vec![0u8; BLOCK];
+        for _ in 0..5 {
+            assert_eq!(blocks.read(0, &mut buf).unwrap(), BLOCK);
+        }
+        assert_eq!(
+            blocks.inner.lock().unwrap().stale_phys.len(),
+            1,
+            "repeated remap/unmap failures must coalesce stale_phys ranges"
+        );
+
+        // Once mapping recovers, a healthy read remaps block 0 and clears it from `stale_phys` so
+        // the next `fetch()` does not unmap the replacement mapping (review 308 finding 1801).
+        fail.store(false, Ordering::Release);
+        let expected_byte = (DYING_KEPT + 2) as u8;
+        assert_eq!(blocks.read(0, &mut buf).unwrap(), BLOCK);
+        assert!(buf.iter().all(|&b| b == expected_byte));
+        let ptr = blocks.fetch(0, BLOCK as u64).unwrap().expect("page 0 must be fetched");
+        // SAFETY: `ptr` points to `BLOCK` mapped bytes held live until `unfetch()`.
+        let fetched_slice = unsafe { std::slice::from_raw_parts(ptr, BLOCK) };
+        assert!(
+            fetched_slice.iter().all(|&b| b == expected_byte),
+            "deferred unmap must not invalidate replacement mapping"
+        );
+        blocks.unfetch();
+
+        // Next flush sees empty `stale_phys` and frees the dying extents.
+        blocks.write(0, &vec![0xEE; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert!(
+            !blocks.device().extents().contains(&first_extent),
+            "extent {first_extent:?} should be freed once window unmap recovers"
         );
     }
 
@@ -1239,5 +1592,44 @@ mod tests {
                 "expected flush() on a root with minted == u64::MAX to return Err rather than wrap or succeed: {res:?}"
             );
         }
+    }
+
+    /// Review 300 finding 1752: opening a read-only view while a writer has staged uncommitted
+    /// batches via `stage()` must read the prior committed root without freeing the writer's
+    /// staged extents or flushing the underlying device.
+    #[test]
+    fn open_read_only_during_staged_writes_preserves_staged_extents() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let writer = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+
+        let base = vec![0x33u8; 4 * BLOCK];
+        writer.write(0, &base).unwrap();
+        writer.flush().unwrap();
+
+        // Stage new writes without committing a new root.
+        let staged_bytes = vec![0x77u8; 4 * BLOCK];
+        writer.write(0, &staged_bytes).unwrap();
+        writer.stage().unwrap();
+
+        let snap = writer.device().snapshot().unwrap();
+        let staged_extents = snap.extents();
+        let ro = BlockDevice::open_read_only(snap, Options::default()).unwrap();
+
+        let mut got = vec![0u8; base.len()];
+        assert_eq!(ro.read(0, &mut got).unwrap(), base.len());
+        assert_eq!(got, base, "read-only view must observe pre-stage committed data");
+        assert_eq!(
+            ro.device().extents(),
+            staged_extents,
+            "open_read_only must not free active writer's staged extents"
+        );
+        assert!(ro.write(0, &base).is_err());
+        assert!(ro.discard(0, BLOCK as u64).is_err());
+        assert!(ro.resize(0).is_err());
+        assert!(ro.stage().is_err());
+        assert!(ro.abort_staged().is_err());
+        assert!(ro.flush().is_err());
+        ro.close().unwrap();
+        assert_eq!(ro.device().extents(), staged_extents);
     }
 }

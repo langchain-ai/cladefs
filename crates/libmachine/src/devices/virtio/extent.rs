@@ -132,7 +132,11 @@ impl ExtentDevice {
         // The window's BAR, a power of two as BARs are, before any transport's.
         let window = match store.dax_window_size {
             Some(len) => {
-                let bar_size = len.next_power_of_two();
+                let bar_size = len.checked_next_power_of_two().ok_or_else(|| {
+                    Error::InvalidConfig(format!(
+                        "extent store device {id}: dax_window_size {len:#x} overflows BAR alignment"
+                    ))
+                })?;
                 Some((bars.allocate(bar_size, true)?, bar_size))
             }
             None => None,
@@ -367,7 +371,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15121: ExtentDevice::new panics on next_power_of_two for dax_window_size > 1 << 63"]
     fn dax_window_size_past_half_u64_is_rejected_without_panic() {
         let mut store = ExtentStore::new("root", ExtentCell::New { tenant: 1 }, 0);
         store.dax_window_size = Some((1u64 << 63) + (2 << 20));

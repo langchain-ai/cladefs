@@ -507,11 +507,16 @@ impl PciHost for Vm {
         Ok(())
     }
 
-    unsafe fn map_memory(&self, guest_addr: u64, host_addr: *mut u8, len: u64) -> Result<u32> {
+    unsafe fn map_memory(
+        &self,
+        guest_addr: u64,
+        host_addr: *mut u8,
+        len: u64,
+        writable: bool,
+    ) -> Result<u32> {
+        let flags = HV_MEMORY_READ | if writable { HV_MEMORY_WRITE } else { 0 };
         // SAFETY: the caller keeps the host memory mapped until the slot is unmapped.
-        let ret = unsafe {
-            hv_vm_map(host_addr.cast(), guest_addr, len as usize, HV_MEMORY_READ | HV_MEMORY_WRITE)
-        };
+        let ret = unsafe { hv_vm_map(host_addr.cast(), guest_addr, len as usize, flags) };
         check("map device memory", ret)?;
         let slot = self.shared.next_slot.fetch_add(1, Ordering::Relaxed);
         lock(&self.shared.slots).insert(slot, (guest_addr, len));

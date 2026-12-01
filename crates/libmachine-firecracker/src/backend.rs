@@ -20,7 +20,7 @@
 //! pages to holes), makes a version, and maps the RAM there anew from it, shared again, before it
 //! answers.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::net::Shutdown;
 use std::ops::Range;
@@ -38,30 +38,124 @@ use libmachine::{Backing, GuestRam};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
+/// Disjoint, coalesced `[start, end)` interval set backed by a `BTreeMap` for O(log N) coverage
+/// tracking across initial `ToVmm::Map` frames (review 283 finding 1642).
+#[derive(Default)]
+struct IntervalSet(BTreeMap<u64, u64>);
+
+impl IntervalSet {
+    fn insert(&mut self, mut start: u64, mut end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_start, &prev_end)) = self.0.range(..=start).next_back()
+            && prev_end >= start
+        {
+            self.0.remove(&prev_start);
+            start = prev_start;
+            end = end.max(prev_end);
+        }
+        let overlapping: Vec<u64> = self.0.range(start..=end).map(|(&k, _)| k).collect();
+        for k in overlapping {
+            let v = self.0.remove(&k).expect("key found in range");
+            end = end.max(v);
+        }
+        self.0.insert(start, end);
+    }
+
+    fn remove(&mut self, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        if let Some((&prev_start, &prev_end)) = self.0.range(..start).next_back()
+            && prev_end > start
+        {
+            self.0.insert(prev_start, start);
+            if prev_end > end {
+                self.0.insert(end, prev_end);
+                return;
+            }
+        }
+        let overlapping: Vec<(u64, u64)> =
+            self.0.range(start..end).map(|(&k, &v)| (k, v)).collect();
+        for (k, v) in overlapping {
+            self.0.remove(&k);
+            if v > end {
+                self.0.insert(end, v);
+            }
+        }
+    }
+
+    fn intersect(&self, start: u64, end: u64) -> Vec<Range<u64>> {
+        if start >= end {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if let Some((&_prev_start, &prev_end)) = self.0.range(..start).next_back()
+            && prev_end > start
+        {
+            out.push(start..prev_end.min(end));
+        }
+        for (&k, &v) in self.0.range(start..end) {
+            out.push(k..v.min(end));
+        }
+        out
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn to_vec(&self) -> Vec<Range<u64>> {
+        self.0.iter().map(|(&k, &v)| k..v).collect()
+    }
+
+    fn covers_all(&self, size: u64) -> bool {
+        self.0.len() == 1 && self.0.first_key_value() == Some((&0, &size))
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn first_gap(&self, size: u64) -> u64 {
+        match self.0.first_key_value() {
+            Some((&0, &end)) => end.min(size),
+            _ => 0,
+        }
+    }
+}
+
 /// Tracks which ranges of guest RAM are currently backed by arena files (`Entry::File`) and which
-/// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265).
+/// of those ranges the guest balloon has given back since the last remap (review 242 finding 1265,
+/// review 286 finding 1646).
 #[derive(Default)]
 struct Tracked {
-    file_backed: Vec<Range<u64>>,
-    given_back: Vec<Range<u64>>,
+    file_backed: IntervalSet,
+    given_back: IntervalSet,
 }
 
 impl Tracked {
     fn map_file(&mut self, range: Range<u64>) {
-        add_range(&mut self.file_backed, range.clone());
-        remove_range(&mut self.given_back, range);
+        self.file_backed.insert(range.start, range.end);
+        self.given_back.remove(range.start, range.end);
     }
 
     fn map_non_file(&mut self, range: Range<u64>) {
-        remove_range(&mut self.file_backed, range.clone());
-        remove_range(&mut self.given_back, range);
+        self.file_backed.remove(range.start, range.end);
+        self.given_back.remove(range.start, range.end);
     }
 
     fn give_back(&mut self, range: Range<u64>) {
-        for overlap in intersect_ranges(&self.file_backed, range.clone()) {
-            add_range(&mut self.given_back, overlap);
+        for overlap in self.file_backed.intersect(range.start, range.end) {
+            self.given_back.insert(overlap.start, overlap.end);
         }
-        remove_range(&mut self.file_backed, range);
+        self.file_backed.remove(range.start, range.end);
     }
 }
 
@@ -100,17 +194,44 @@ impl BackendMemory {
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
+        // Track usable mapped ranges (`Entry::File` and `Entry::Zeros`) across all initial
+        // `ToVmm::Map` frames in O(log N) per entry so `Ready` is rejected unless region 0 is
+        // completely covered (board 15106, review 282 #1622, review 283 #1642).
+        let mut covered = IntervalSet::default();
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&stream).map_err(|e| e.to_string())?;
             match message {
                 ToVmm::Map { id, region, entries } => {
-                    let answer = match apply(&ram, &tracked, region, &entries, &fds) {
+                    let applied = apply(&ram, &tracked, region, &entries, &fds);
+                    let answer = match &applied {
                         Ok(()) => FromVmm::Mapped { id },
-                        Err(error) => FromVmm::MapRefused { id, error },
+                        Err(error) => FromVmm::MapRefused { id, error: error.clone() },
                     };
                     protocol::send(&stream, &answer, &[]).map_err(|e| e.to_string())?;
+                    applied?;
+                    for entry in &entries {
+                        match *entry {
+                            Entry::File { offset, len, .. } | Entry::Zeros { offset, len } => {
+                                covered.insert(offset, offset + len);
+                            }
+                            Entry::None { offset, len } => {
+                                covered.remove(offset, offset + len);
+                            }
+                            Entry::Lazy { .. } => {}
+                        }
+                    }
                 }
-                ToVmm::Ready => break,
+                ToVmm::Ready => {
+                    if size > 0 && !covered.covers_all(size as u64) {
+                        let gap = covered.first_gap(size as u64);
+                        return Err(format!(
+                            "the memory backend sent Ready before covering all {size} bytes of \
+                             guest RAM ({} mapped span(s), first gap at {gap:#x})",
+                            covered.len()
+                        ));
+                    }
+                    break;
+                }
                 other => {
                     return Err(format!("the memory backend sent {other:?} before it was ready"));
                 }
@@ -195,7 +316,7 @@ impl BackendMemory {
     /// Runs of private pages merged with any previously file-backed ranges discarded by the
     /// balloon since the last remap.
     fn modified_runs(&self) -> Vec<Range<u64>> {
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
+        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec();
         merge_ranges(self.ram.private_runs(), given_back)
     }
 
@@ -392,6 +513,16 @@ fn apply(
         let (offset, len, backing, is_file) = match *entry {
             Entry::File { fd, file_offset, offset, len } => {
                 let file = fds.get(fd).ok_or_else(|| format!("no descriptor {fd}"))?;
+                let file_len =
+                    file.metadata().map_err(|e| format!("stating descriptor {fd}: {e}"))?.len();
+                let end = file_offset.checked_add(len).ok_or_else(|| {
+                    format!("file mapping {file_offset:#x}+{len:#x} overflows u64")
+                })?;
+                if end > file_len {
+                    return Err(format!(
+                        "file mapping {file_offset:#x}..{end:#x} extends past EOF ({file_len:#x})"
+                    ));
+                }
                 (offset, len, Backing::File { fd: file.as_fd(), offset: file_offset }, true)
             }
             Entry::Zeros { offset, len, .. } => (offset, len, Backing::Zeros, false),
@@ -410,50 +541,6 @@ fn apply(
         }
     }
     Ok(())
-}
-
-/// Inserts `range` into a sorted, coalesced list of non-overlapping ranges.
-fn add_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
-    if range.start >= range.end {
-        return;
-    }
-    list.push(range);
-    coalesce(list);
-}
-
-/// Removes `range` from a sorted, coalesced list of non-overlapping ranges.
-fn remove_range(list: &mut Vec<Range<u64>>, range: Range<u64>) {
-    if range.start >= range.end {
-        return;
-    }
-    let mut out = Vec::with_capacity(list.len() + 1);
-    for r in list.drain(..) {
-        if r.end <= range.start || r.start >= range.end {
-            out.push(r);
-        } else {
-            if r.start < range.start {
-                out.push(r.start..range.start);
-            }
-            if r.end > range.end {
-                out.push(range.end..r.end);
-            }
-        }
-    }
-    *list = out;
-}
-
-/// Returns the overlapping sub-ranges between a sorted list and `range`.
-fn intersect_ranges(list: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
-    if range.start >= range.end {
-        return Vec::new();
-    }
-    list.iter()
-        .filter_map(|r| {
-            let start = r.start.max(range.start);
-            let end = r.end.min(range.end);
-            (start < end).then_some(start..end)
-        })
-        .collect()
 }
 
 /// Merges two lists of ranges into sorted, non-overlapping coalesced runs.
@@ -491,11 +578,12 @@ mod tests {
         tracked.map_file(0x4000..0xc000);
         // Ballooning across a hole + file range records only the file-backed overlap.
         tracked.give_back(0x0000..0x8000);
-        assert_eq!(tracked.file_backed, vec![0x8000..0xc000]);
-        assert_eq!(tracked.given_back, vec![0x4000..0x8000]);
+        assert_eq!(tracked.file_backed.to_vec(), vec![0x8000..0xc000]);
+        assert_eq!(tracked.given_back.to_vec(), vec![0x4000..0x8000]);
 
         // Merging with private_runs coalesces adjacent/overlapping ranges cleanly.
-        let merged = merge_ranges(vec![0x0000..0x4000, 0x6000..0xa000], tracked.given_back.clone());
+        let merged =
+            merge_ranges(vec![0x0000..0x4000, 0x6000..0xa000], tracked.given_back.to_vec());
         assert_eq!(merged, vec![0x0000..0xa000]);
 
         // Remapping zeros clears given_back over the remapped range.
@@ -507,7 +595,6 @@ mod tests {
     /// `connect` must fail instead of looping and accepting a subsequent `ToVmm::Ready` with
     /// partially/unmapped guest RAM.
     #[test]
-    #[ignore = "board 15106: BackendMemory::connect ignores MapRefused before Ready and returns Ok with partially mapped RAM"]
     fn connect_must_fail_after_map_refused_before_ready() {
         use std::os::unix::net::UnixListener;
 
@@ -534,26 +621,69 @@ mod tests {
             .unwrap();
             let (reply, _) = protocol::recv::<FromVmm>(&stream).unwrap();
             assert!(matches!(reply, FromVmm::MapRefused { id: 1, .. }), "got {reply:?}");
-            // Backend sends Ready anyway despite the refused Map.
-            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
-            // Keep socket open briefly until client finishes connect.
+            // Backend attempts to send Ready anyway despite the refused Map; client may already
+            // have closed the socket after returning the refusal error (review 282 finding 1629).
+            let _ = protocol::send(&stream, &ToVmm::Ready, &[]);
             let _ = protocol::recv::<FromVmm>(&stream);
         });
 
         let connected = BackendMemory::connect(&sock, size, || {});
         let is_err = connected.is_err();
         drop(connected);
-        let _ = server.join();
+        server.join().unwrap();
         assert!(
             is_err,
             "BackendMemory::connect returned Ok after refusing a ToVmm::Map before Ready"
         );
     }
 
+    /// Regression test (board 15106, review 282 finding 1622): `BackendMemory::connect` must
+    /// refuse `ToVmm::Ready` if the backend omitted any range of guest RAM (or left a gap after an
+    /// `Entry::None`).
+    #[test]
+    fn connect_must_reject_ready_with_incomplete_ram_coverage() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gap.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let page = cladefs::pages::page_size();
+        let size = (4 * page) as usize;
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (msg, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            assert!(matches!(msg, FromVmm::Handshake { .. }));
+            // Map only pages 0..2 and 3..4, leaving page 2..3 uncovered.
+            protocol::send(
+                &stream,
+                &ToVmm::Map {
+                    id: 1,
+                    region: 0,
+                    entries: vec![
+                        Entry::Zeros { offset: 0, len: 2 * page },
+                        Entry::Zeros { offset: 3 * page, len: page },
+                    ],
+                },
+                &[],
+            )
+            .unwrap();
+            let (reply, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            assert!(matches!(reply, FromVmm::Mapped { id: 1 }), "got {reply:?}");
+            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
+            let _ = protocol::recv::<FromVmm>(&stream);
+        });
+
+        let err = BackendMemory::connect(&sock, size, || {})
+            .err()
+            .expect("Ready with uncovered RAM gap must be rejected");
+        server.join().unwrap();
+        assert!(err.contains("before covering all"), "unexpected error: {err}");
+    }
+
     /// `apply` must reject `Entry::File` ranges extending past the backing file's length so
     /// guest or `persist` reads cannot crash the VM process with SIGBUS.
     #[test]
-    #[ignore = "board 15107: BackendMemory::apply maps Entry::File past EOF without bounds check (SIGBUS)"]
     fn apply_must_reject_entry_file_past_eof() {
         let page = cladefs::pages::page_size();
         let ram = GuestRam::reserve((4 * page) as usize).unwrap();
