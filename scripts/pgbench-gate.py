@@ -312,7 +312,7 @@ def density_memory(memory):
     before = [
         sample for sample in memory
         if sample.get("vm") == 0 and "host_used" in sample
-        and sample.get("phase") in (None, "base")
+        and sample.get("phase") == "base"
     ]
     ran = sorted(
         (
@@ -325,7 +325,7 @@ def density_memory(memory):
         return None
     if [sample["vm"] for sample in ran] != list(range(1, len(ran) + 1)):
         return None
-    if any(sample.get("phase") not in (None, "ran") for sample in ran):
+    if any(sample.get("phase") != "ran" for sample in ran):
         return None
     used = [before[0]["host_used"]] + [sample["host_used"] for sample in ran]
     added = [now - then for then, now in zip(used, used[1:])]
@@ -434,7 +434,7 @@ def gates(measured, thresholds, density=None, bigmap=None, selected_density_tps=
                 (vms for vms in measured[case] if len(vms) > 1 and complete_tps_vms(vms)),
                 None,
             )
-        if dense:
+        if dense and len(dense) > 1:
             value = statistics.median(dense[-1]) / statistics.median(dense[0])
             found.append(judge("density", case, value, thresholds))
     for name, (case, other) in AGAINST.items():
@@ -527,16 +527,17 @@ def main():
             raise SystemExit(f"invalid --require-vms {spec!r}: N must be >= 1")
         min_vms[case] = max(min_vms.get(case, 0), need)
 
-    # Identify cases whose density memory gate is explicitly required so TPS and memory are
-    # verified on the exact same repeat meeting `--require-vms` (hotbed review 307 #1793 & #1800).
+    # Identify cases whose density memory gate is explicitly required (`CASE:density-memory*`)
+    # vs unqualified (`density-memory*`, existential over report['gates']; review 309 #1809).
     require_memory_cases = set()
+    require_any_memory_gate = False
     for spec in args.require_gate:
         if ":" in spec:
             case, gname = spec.split(":", 1)
             if gname in ("density-memory", "density-memory-mib"):
                 require_memory_cases.add(case)
         elif spec in ("density-memory", "density-memory-mib"):
-            require_memory_cases.update(min_vms.keys())
+            require_any_memory_gate = True
 
     short_to_raw = {short: raw for raw, short in CASES.items()}
     selected_density_tps = {}
@@ -545,8 +546,10 @@ def main():
         if raw_case is None:
             raise SystemExit(f"unknown case in --require-vms: {case!r}")
         need_mem = case in require_memory_cases
+        prefer_mem = require_any_memory_gate and case in DENSITY_DAX
         matched_tps = None
         matched_mem = None
+        fallback_tps = None
         for lines in repeats_of(args.results, raw_case):
             found_runs, per_vm = records(lines)
             if not found_runs:
@@ -555,14 +558,24 @@ def main():
             if not complete_tps_vms(vms, per_vm) or len(vms) < need:
                 continue
             mem = density_memory(samples(lines))
+            if mem is not None and mem["vms"] != len(vms):
+                mem = None
             if need_mem:
-                if mem is None or mem["vms"] != len(vms):
+                if mem is None:
                     continue
-            elif mem is not None and mem["vms"] != len(vms):
-                continue
-            matched_tps = vms
-            matched_mem = mem
-            break
+                matched_tps, matched_mem = vms, mem
+                break
+            if prefer_mem:
+                if mem is not None:
+                    matched_tps, matched_mem = vms, mem
+                    break
+                if fallback_tps is None:
+                    fallback_tps = vms
+            else:
+                matched_tps, matched_mem = vms, mem
+                break
+        if matched_tps is None and fallback_tps is not None:
+            matched_tps = fallback_tps
         if matched_tps is None:
             detail = "complete TPS and matching memory samples" if need_mem else "complete TPS"
             raise SystemExit(
@@ -570,9 +583,11 @@ def main():
                 f"{need} VMs with {detail}"
             )
         selected_density_tps[case] = matched_tps
+        # Always bind memory strictly to the selected repeat (never leak memory from another
+        # repeat when --require-vms was requested; hotbed review 309 #1807).
         if matched_mem is not None:
             density[case] = matched_mem
-        elif need_mem:
+        else:
             density.pop(case, None)
 
     if measured and not args.allow_partial and not any(c in measured for c in PRIMARY_CASES):

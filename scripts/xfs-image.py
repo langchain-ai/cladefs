@@ -353,7 +353,7 @@ def xfs_m_flag(mkfs_xfs):
     return "reflink=0"
 
 
-_XFS_LS_RE = re.compile(rb"^(\d+)\s+(\d+)\s+(\S+)\s+0x[0-9a-fA-F]+\s+(\d+)\s+(.*)$")
+_XFS_LS_RE = re.compile(rb"^\s*(\d+)\s+(\d+)\s+(\S+)\s+0x[0-9a-fA-F]+\s+(\d+) (.*)$")
 
 
 def _xfs_db_rootino(xfs_db, image_path):
@@ -375,12 +375,13 @@ def _xfs_db_rootino(xfs_db, image_path):
 def _parse_xfs_db_ls(raw_stdout):
     """Parse `xfs_db` `ls` output into {entry_name: inode_number}.
 
-    Uses the explicit byte-length field `<namelen>` from each `ls` line so filenames
-    containing spaces or special characters are parsed verbatim (hotbed review 307 #1799).
+    Matches only the single column-separator space after `<namelen>` and slices exact byte length
+    `<namelen>` so filenames with leading, internal, or trailing whitespace are preserved verbatim
+    (hotbed review 307 #1799, review 309 #1810).
     """
     entries = {}
     for line in raw_stdout.splitlines():
-        match = _XFS_LS_RE.match(line.strip())
+        match = _XFS_LS_RE.match(line.rstrip(b"\r\n"))
         if not match:
             continue
         ino = int(match.group(2))

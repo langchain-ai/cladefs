@@ -536,6 +536,65 @@ class PgbenchGate(unittest.TestCase):
             capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
+    def test_review_309_density_edge_cases(self):
+        """Hotbed review 309 #1806-#1809: single-VM density refused, optional memory stays bound
+        to the selected repeat, missing phases rejected, unqualified memory gate stays existential."""
+        # #1806: --require-vms CASE:1 must never emit a self-compared density=1.0 gate.
+        one_vm = self.results({"pgbench-xfs-dax-disk-density": log([90, 90])})
+        proc_1806 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:1",
+             "--require-gate", "xfs-dax-disk-density:density",
+             one_vm],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc_1806.returncode, 0, proc_1806.stdout + proc_1806.stderr)
+        self.assertIn("missing required performance gates", proc_1806.stderr)
+
+        # #1807: Repeat 1 has 2 VMs + memory, Repeat 2 has 3 VMs TPS-only; with --require-vms 3
+        # (and no required memory gate), memory from Repeat 1 must NOT leak into the report.
+        split_mem = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                density_log(300, tps=(100, 95)),
+                log([100], [95], [95]),
+            ],
+        }, repeats=True)
+        proc_1807 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             split_mem],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1807.returncode, 0, proc_1807.stdout + proc_1807.stderr)
+        report_1807 = json.loads(proc_1807.stdout)
+        self.assertNotIn("memory", report_1807)
+        self.assertNotIn("density-memory-mib", [g["gate"] for g in report_1807["gates"]])
+
+        # #1808: Memory samples missing phase=base / phase=ran must be rejected.
+        console, stdout = density_log(300, tps=(100, 95, 95))
+        no_phase_console = console.replace("phase=base ", "").replace("phase=ran ", "")
+        no_phase = self.results({"pgbench-xfs-dax-disk-density": (no_phase_console, stdout)})
+        proc_1808 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             no_phase],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc_1808.returncode, 0, proc_1808.stdout + proc_1808.stderr)
+
+        # #1809: Unqualified --require-gate density-memory-mib stays existential and must not
+        # fail unrelated throughput-only cases (like xfs-dax-disk) that also use --require-vms.
+        mixed = self.results({
+            "pgbench-xfs-dax-disk": log([100, 100]),
+            "pgbench-xfs-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+        })
+        proc_1809 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk:1",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "density-memory-mib",
+             mixed],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1809.returncode, 0, proc_1809.stdout + proc_1809.stderr)
+
     def test_measured_json_record_renders_in_bench_report(self):
         """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
         scripts/bench-report.py."""
