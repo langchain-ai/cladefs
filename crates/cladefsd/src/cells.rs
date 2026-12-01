@@ -1145,45 +1145,42 @@ pub(super) fn removed_if_unmade_on(host: &cladefs_core::Host, path: &Path) -> Re
     if !unmade_on(host, path)? {
         return Ok(());
     }
-    // Never silently discard a directory with a pending ephemeral deletion (`store.deleted` while
-    // `ephemeral_host` still holds a matching entry awaiting retirement, or without a journal when
-    // a forked checkpoint is still present, review 333 #1977/#1981).
+    // Never silently discard a directory with a pending ephemeral deletion (`store.deleted`
+    // without `store.retired`) unless the directory is provably standalone (`local-checkpoint`
+    // readable with `parent().is_none()`), so `CreateCell` cannot erase pending retirement under
+    // either the original journal, an unset journal, or an empty replacement journal (review 333
+    // #1977/#1981, review 334 #1984/#1985).
     if local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))?
-        && let Some(cell) = local_cell::host_deleted_ephemeral_cell(path).map_err(|err| {
-            log::warn!("cladefsd: reading {} deleted description: {err:#}", path.display());
-            Errno::EIO
-        })?
+        && local_cell::host_deleted_ephemeral_cell(path)
+            .map_err(|err| {
+                log::warn!("cladefsd: reading {} deleted description: {err:#}", path.display());
+                Errno::EIO
+            })?
+            .is_some()
+        && !local_cell::retired_host(path).map_err(|err| stat_failed(path, err))?
     {
-        match cladefs_core::ephemeral_host::host_on(host) {
-            Ok(eph) => {
-                if let Some(entry) = eph.entry(cell).map_err(|err| {
-                    log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
-                    Errno::EIO
-                })? && same_dir_checked(&entry.path, path)?
-                {
-                    return Err(Errno::EBUSY);
-                }
+        let dir = local_cell::HostDir::new_on(host.local(), path).map_err(|err| {
+            log::warn!("cladefsd: opening {} for deletion check: {err:#}", path.display());
+            Errno::EIO
+        })?;
+        let provably_standalone = match local_cell::LocalCheckpoint::read(&dir) {
+            Ok(checkpoint) => checkpoint.parent().is_none(),
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                false
             }
-            Err(_) => {
-                let dir = local_cell::HostDir::new_on(host.local(), path).map_err(|err| {
-                    log::warn!("cladefsd: opening {} for deletion check: {err:#}", path.display());
-                    Errno::EIO
-                })?;
-                match local_cell::LocalCheckpoint::read(&dir) {
-                    Ok(checkpoint) if checkpoint.parent().is_some() => return Err(Errno::EBUSY),
-                    Ok(_) => {}
-                    Err(err)
-                        if err.chain().any(|cause| {
-                            cause
-                                .downcast_ref::<std::io::Error>()
-                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                        }) => {}
-                    Err(err) => {
-                        log::warn!("cladefsd: reading {} checkpoint: {err:#}", path.display());
-                        return Err(Errno::EIO);
-                    }
-                }
+            Err(err) => {
+                log::warn!("cladefsd: reading {} checkpoint: {err:#}", path.display());
+                return Err(Errno::EIO);
             }
+        };
+        if !provably_standalone {
+            return Err(Errno::EBUSY);
         }
     }
     local_cell::remove_cell_dir_on(host.local(), path).map_err(|err| {

@@ -240,9 +240,9 @@ pub use host::{
     Host, create_host_at_version_on, create_host_ephemeral_on, create_host_on, create_host_with_on,
     delete_host_on, deleting_host, host_bucket, host_cell, host_deleted_ephemeral_cell,
     host_ephemeral, host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
-    made_host_on, mark_deleting_host, mark_promote_prepared_on, mark_promoting_on, place,
-    place_host_on, promote_host_dir_on, read_promote_prepared_token_on, remove_cell_dir_on,
-    unmade_host_on,
+    made_host_on, mark_deleting_host, mark_promote_prepared_on, mark_promoting_on,
+    mark_retired_host, place, place_host_on, promote_host_dir_on, read_promote_prepared_token_on,
+    remove_cell_dir_on, retired_host, unmade_host_on,
 };
 #[cfg(not(madsim))]
 pub use host::{

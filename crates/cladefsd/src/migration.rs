@@ -824,7 +824,9 @@ fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if [MARKER, MARKER_STAGED, "store.deleted"].contains(&relative.as_str()) {
+            if [MARKER, MARKER_STAGED, "store.deleted", "store.retired"]
+                .contains(&relative.as_str())
+            {
                 continue;
             }
             let metadata = entry.metadata()?;
@@ -1854,11 +1856,13 @@ pub(super) mod target {
             .insert(migration, super::Heard::Active { seq, at: Instant::now() });
     }
 
-    /// Marks `migration` committed to refusal/retirement under `heard` and removes it from
-    /// `prepared` so concurrent `renew`, `file`, and retry requests cannot revive or acknowledge
-    /// it during retirement (review 330 #1955, review 333 #1979).
+    /// Marks `migration` committed to refusal/retirement under `heard` and clears its `prepared`
+    /// and cached `staging` handles so concurrent `renew`, `file`, and re-prepare requests cannot
+    /// revive it or reuse a forgotten staging footprint (review 330 #1955, review 333 #1979,
+    /// review 334 #1986).
     fn mark_retiring(daemon: &Daemon, migration: u64) {
         daemon.migrations.prepared.lock().unwrap().remove(&migration);
+        daemon.migrations.staging.lock().unwrap().remove(&migration);
         daemon.migrations.heard.lock().unwrap().insert(migration, super::Heard::Retiring);
     }
 
@@ -2141,8 +2145,21 @@ pub(super) mod target {
                 None
             }
             // Noted, but held here no more: its letting go stopped part way, its disk failing
-            // (board 5721). This host holds none of it, as the spec's `Prepare` asks.
+            // (board 5721). Refuse preparing a replacement while `found.path` still carries a
+            // pending `store.deleted` tombstone so retirement never races an unsynced rename and
+            // `DropCell`/`DeleteCell` retries reconcile the tombstone first (review 334
+            // #1982/#1983).
             Some((found, None)) if matches!(host.holds(found), Ok(false)) => {
+                if local_cell::upload::blocking(|| local_cell::deleting_host(&found.path)).map_err(
+                    |err| {
+                        status(format_args!("a stat of {}'s tombstone", found.path.display()), err)
+                    },
+                )? {
+                    return Err(Status::already_exists(format!(
+                        "cell {child} has a pending deletion at {}",
+                        found.path.display()
+                    )));
+                }
                 log::info!("cladefsd: {child} noted here, held not: its entry retired");
                 retire(&host, found).await?;
                 None
@@ -2160,31 +2177,21 @@ pub(super) mod target {
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
         }
-        // Sweep any already-retired `store.deleted` tombstones for `child` on other managed disks
-        // before publishing the replacement migration entry (review 333 #1978).
+        // Refuse preparing a replacement migration while any managed disk still holds a pending
+        // `store.deleted` tombstone for `child` so an in-flight `DropCell`/`DeleteCell` retry
+        // always reconciles the tombstone rather than resolving a replacement on another disk
+        // (review 333 #1978, review 334 #1982).
         if token.is_none()
             && let Some(pool) = daemon.disk_pool().cloned()
+            && let Some(tombstone) = local_cell::upload::blocking(move || {
+                pool.find_deleting_cell(child)
+                    .map_err(|errno| status("probing deleting cell", errno))
+            })?
         {
-            let target_path = path.clone();
-            let local = Arc::clone(daemon.host.local());
-            local_cell::upload::blocking(move || {
-                while let Some(tombstone) = pool
-                    .find_deleting_cell(child)
-                    .map_err(|errno| status("probing deleting cell", errno))?
-                {
-                    if tombstone == target_path {
-                        break;
-                    }
-                    local_cell::remove_cell_dir_on(&local, &tombstone).map_err(|err| {
-                        status(
-                            format_args!("removing stale tombstone {}", tombstone.display()),
-                            err,
-                        )
-                    })?;
-                    pool.forget_cell_at(child, &tombstone);
-                }
-                Ok::<(), Status>(())
-            })?;
+            return Err(Status::already_exists(format!(
+                "cell {child} has a pending deletion at {}",
+                tombstone.display()
+            )));
         }
         let token = token.unwrap_or_else(|| rand::random::<u64>() | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
@@ -2376,11 +2383,9 @@ pub(super) mod target {
         fail::fail_point!("migration::writing");
         let MigrateFileRequest { migration, path, offset, bytes, len, holes } = request;
         let staged = staging.path();
-        if path
-            .split('/')
-            .next()
-            .is_some_and(|first| [MARKER, MARKER_STAGED, "store.deleted"].contains(&first))
-        {
+        if path.split('/').next().is_some_and(|first| {
+            [MARKER, MARKER_STAGED, "store.deleted", "store.retired"].contains(&first)
+        }) {
             return Err(Status::invalid_argument(format!(
                 "{path:?} uses a reserved daemon control name"
             )));

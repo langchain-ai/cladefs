@@ -842,7 +842,12 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
             continue;
         }
         let mut cell = false;
-        for name in [crate::layout::DESCRIPTION, crate::host::DELETED, crate::cell::UNMADE] {
+        for name in [
+            crate::layout::DESCRIPTION,
+            crate::host::DELETED,
+            crate::host::RETIRED,
+            crate::cell::UNMADE,
+        ] {
             cell |= host_fs::exists(path.join(name))?;
         }
         if !cell {

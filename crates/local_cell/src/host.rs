@@ -468,6 +468,10 @@ pub async fn delete_host(
 /// [`DESCRIPTION`]'s, `.deleted` after it.
 pub(crate) const DELETED: &str = "store.deleted";
 
+/// Durable marker written after a forked ephemeral cell's bucket reference is retired and before
+/// its journal entry is forgotten / its directory is removed (review 334 #1984/#1985).
+pub(crate) const RETIRED: &str = "store.retired";
+
 /// Removes the directory of the cell at `cell_dir` on `host`, unless it went already: whole, or so
 /// that removing it again finishes it (TASK-79.77, TASK-539.3).
 pub fn remove_cell_dir_on(host: &Host, cell_dir: &Path) -> Result<(), Error> {
@@ -506,6 +510,27 @@ pub fn mark_deleting_host(cell_dir: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Whether `cell_dir` records durable proof ([`RETIRED`]) that its external ephemeral bucket
+/// reference has already been retired (review 334 #1984/#1985).
+pub fn retired_host(path: &Path) -> std::io::Result<bool> {
+    host_fs::exists(path.join(RETIRED))
+}
+
+/// Persists durable proof ([`RETIRED`]) inside `cell_dir` that its external ephemeral bucket
+/// reference has already been retired (review 334 #1984/#1985).
+pub fn mark_retired_host(cell_dir: &Path) -> std::io::Result<()> {
+    use host_fs::OpenOptionsExt as _;
+    let retired = cell_dir.join(RETIRED);
+    let file = host_fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(&retired)?;
+    file.sync_all()?;
+    removals::sync_dir(cell_dir)
+}
+
 /// If `cell_dir` holds a renamed `DELETED` description of an ephemeral cell, returns its `CellId`
 /// so an interrupted deletion retry can finish retiring its journal entry and bucket reference
 /// before removing the directory (review 331 #1952, review 333 #1980).
@@ -533,7 +558,9 @@ pub fn host_deleted_ephemeral_cell(cell_dir: &Path) -> Result<Option<CellId>, Er
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
+    let retired_name = RETIRED;
     let deleted = cell_dir.join(name);
+    let retired = cell_dir.join(retired_name);
     let removing = || -> std::io::Result<()> {
         match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
             Ok(()) => removals::sync_dir(cell_dir)?,
@@ -545,9 +572,15 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             entries => Some(entries?),
         };
+        let mut has_retired = false;
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
-            if entry.file_name() == *name {
+            let fname = entry.file_name();
+            if fname == *name {
+                continue;
+            }
+            if fname == *retired_name {
+                has_retired = true;
                 continue;
             }
             remove(match entry.file_type()?.is_dir() {
@@ -556,6 +589,9 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
             })?;
         }
         remove(removals::remove_file(&deleted))?;
+        if has_retired {
+            remove(removals::remove_file(&retired))?;
+        }
         remove(removals::remove_dir(cell_dir))?;
         // Gone durably, the directory it was in synced.
         removals::sync_dir(parent(cell_dir))
@@ -735,7 +771,7 @@ fn read_bounded_description(path: &Path) -> Result<String, Error> {
     use std::io::Read as _;
     let file = host_fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
