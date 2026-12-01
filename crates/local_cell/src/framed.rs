@@ -32,10 +32,43 @@ pub struct Aligned {
 }
 
 impl Aligned {
+    pub(crate) const fn empty() -> Self {
+        Self { bytes: Vec::new(), start: 0, len: 0 }
+    }
+
     pub fn new(len: usize) -> Self {
         let bytes = vec![0; len + ALIGNMENT];
         let start = bytes.as_ptr().align_offset(ALIGNMENT);
         Self { bytes, start, len }
+    }
+
+    /// Ensures the aligned slice holds at least `len` bytes, reusing backing storage across
+    /// calls without zero-filling (for write scratch buffers overwritten before I/O, board 15417).
+    pub(crate) fn ensure_capacity(&mut self, len: usize) {
+        if self.len >= len {
+            return;
+        }
+        let need = len + ALIGNMENT;
+        if self.bytes.len() < need {
+            self.bytes.resize(need, 0);
+        }
+        self.start = self.bytes.as_ptr().align_offset(ALIGNMENT);
+        self.len = self.bytes.len() - self.start;
+    }
+
+    /// Zeroes the entire backing buffer, including any alignment prefix/suffix outside the current
+    /// aligned slice, so switching owners cannot leak stale bytes across future reallocations
+    /// (review 302).
+    pub(crate) fn clear(&mut self) {
+        self.bytes.fill(0);
+    }
+
+    /// Releases oversized backing storage past `max_cap` bytes so a large one-off write does not
+    /// pin memory on a thread-local scratch buffer.
+    pub(crate) fn shrink_if_over(&mut self, max_cap: usize) {
+        if self.bytes.capacity() > max_cap {
+            *self = Self::empty();
+        }
     }
 
     pub fn as_slice(&self) -> &[u8] {

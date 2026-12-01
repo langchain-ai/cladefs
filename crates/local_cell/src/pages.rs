@@ -63,7 +63,7 @@ use crate::dir::File;
 use crate::frames::{Frame, Frames};
 #[cfg(not(madsim))]
 use crate::shared::Holding;
-use crate::sync::{Condvar, Mutex, MutexGuard};
+use crate::sync::{Condvar, Mutex};
 #[cfg(feature = "shuttle")]
 use shuttle::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -81,6 +81,14 @@ pub const PAGE: u64 = 4096;
 
 /// The most a write-back writes at once: contiguous dirty pages, one write.
 pub const CHUNK: u64 = 1 << 20;
+
+/// Spare slab cap for a page cache sized to `most` bytes: up to 32 slabs (64 MiB, enough to hold
+/// a closed 32+ MiB segment across reuse without mmap/munmap page-fault churn) while keeping
+/// tight-memory caches bounded (board 15436).
+fn spare_slab_cap(most: u64) -> usize {
+    let quarter = (most / 4) / crate::frames::SLAB as u64;
+    quarter.clamp(crate::frames::SPARE_SLABS as u64, 32) as usize
+}
 
 /// What a [`PageCache`]'s flusher holds for its life, as a lock shared beyond one cell
 /// ([`Holding::work`]): what the extent daemon's log names as it aborts for a panic on it.
@@ -296,6 +304,8 @@ impl PageCache {
     }
 
     fn made(options: Options, flusher: bool) -> Arc<Self> {
+        let frames = Frames::new();
+        frames.set_spare_cap(spare_slab_cap(options.most));
         Arc::new(Self {
             options,
             background: AtomicU64::new(options.background),
@@ -321,7 +331,7 @@ impl PageCache {
             holding: Mutex::new(()),
             stuck: AtomicU64::new(0),
             failing_disks: Mutex::default(),
-            frames: Frames::new(),
+            frames,
         })
     }
 
@@ -416,6 +426,7 @@ impl PageCache {
         self.background.store((room / 10).max(floors.background), Ordering::Relaxed);
         self.hard.store((room / 5).max(floors.hard), Ordering::Relaxed);
         self.most.store(room, Ordering::Relaxed);
+        self.frames.set_spare_cap(spare_slab_cap(room));
         self.drained();
     }
 
@@ -751,6 +762,39 @@ impl Drop for PageCache {
     }
 }
 
+impl DiskFlusher {
+    /// Pops the next queued write-behind range, bounded to at most `CHUNK` (1 MiB) of aligned
+    /// pages. Oversized entries are split in place so `writeback()` lock holds stay bounded, and
+    /// contiguous small entries for the same file are coalesced up to one `CHUNK` write so a
+    /// failed write cannot discard unattempted subsequent chunks (board 15436, reviews 299, 302).
+    fn pop_begun(&self) -> Option<(Weak<dyn Paged>, Range<u64>)> {
+        const MAX_PAGES: u64 = CHUNK / PAGE;
+        let mut begun = self.begun.lock().unwrap();
+        let (file, mut range) = begun.pop_front()?;
+        let start_page = range.start / PAGE;
+        let end_page = range.end.div_ceil(PAGE);
+        if end_page.saturating_sub(start_page) > MAX_PAGES {
+            let cut = start_page.saturating_add(MAX_PAGES).saturating_mul(PAGE).min(range.end);
+            begun.push_front((file.clone(), cut..range.end));
+            range.end = cut;
+            return Some((file, range));
+        }
+        while let Some((peek_file, peek_range)) = begun.front() {
+            let merged_pages = peek_range.end.div_ceil(PAGE).saturating_sub(start_page);
+            if Weak::ptr_eq(&file, peek_file)
+                && peek_range.start == range.end
+                && merged_pages <= MAX_PAGES
+            {
+                range.end = peek_range.end;
+                begun.pop_front();
+            } else {
+                break;
+            }
+        }
+        Some((file, range))
+    }
+}
+
 impl PageCache {
     /// A pass across all disks, as of `now` (used by `madsim` and unit tests).
     #[cfg(any(madsim, test))]
@@ -758,8 +802,7 @@ impl PageCache {
         let flushers: Vec<Arc<DiskFlusher>> =
             self.flushers.lock().unwrap().values().cloned().collect();
         for flusher in flushers {
-            loop {
-                let Some((file, range)) = flusher.begun.lock().unwrap().pop_front() else { break };
+            while let Some((file, range)) = flusher.pop_begun() {
                 let Some(file) = file.upgrade() else { continue };
                 if let Err(err) = file.write_range(range) {
                     log::warn!("extent store: writing back a range of a file's pages: {err}");
@@ -786,8 +829,7 @@ impl PageCache {
     /// turn.
     #[cfg(not(madsim))]
     fn flush_pass_for(&self, disk_key: DiskKey, flusher: &DiskFlusher, now: Instant) {
-        loop {
-            let Some((file, range)) = flusher.begun.lock().unwrap().pop_front() else { break };
+        while let Some((file, range)) = flusher.pop_begun() {
             let Some(file) = file.upgrade() else { continue };
             if let Err(err) = file.write_range(range) {
                 log::warn!("extent store: writing back a range of a file's pages: {err}");
@@ -925,6 +967,9 @@ thread_local! { static WRITE_BACK_VISITS: std::cell::Cell<usize> = const { std::
 /// A file's pages, and what the cache knows of the file.
 struct Pages {
     dirty_pages: u64,
+    /// Conservative lower bound on the smallest page index with `dirty.is_some()` (`u64::MAX` when
+    /// `dirty_pages == 0`, board 15436).
+    first_dirty: u64,
     pages: BTreeMap<u64, Page>,
     /// The file's size: its own, or past it, what was written.
     size: u64,
@@ -954,7 +999,7 @@ pub(crate) struct Shared<F: File> {
     /// Per-disk flusher and dirty/stuck counters for this file's [`DiskKey`] when the cache runs
     /// background flusher threads (`None` on inline caches without flushers; board 11939).
     flusher: Option<Arc<DiskFlusher>>,
-    pages: Mutex<Pages>,
+    pages: RwLock<Pages>,
     /// Keeps the file's bytes stable while readers miss the cache. Write-back, punching and
     /// dropping dirty pages take it exclusively. Taken before the pages' lock: a cache hit, or a
     /// write needing no disk read, need not take it.
@@ -1051,8 +1096,9 @@ impl<F: File> Cached<F> {
             cache: cache.clone(),
             disk,
             flusher,
-            pages: Mutex::new(Pages {
+            pages: RwLock::new(Pages {
                 dirty_pages: 0,
+                first_dirty: u64::MAX,
                 pages: BTreeMap::new(),
                 size,
                 dirtied: None,
@@ -1201,7 +1247,7 @@ impl<F: File> Shared<F> {
     /// Its write-back's failure, if it is failing, or its disk's, if a file of it is: what its
     /// writers held at the cache's bound fail with ([`PageCache::throttle_for`]).
     fn failing(&self) -> Option<io::Error> {
-        if let Some(err) = self.pages().failing.as_ref() {
+        if let Some(err) = self.read_pages().failing.as_ref() {
             return Some(copied(err));
         }
         let disk = self.disk.as_ref()?;
@@ -1218,16 +1264,28 @@ impl<F: File> Shared<F> {
         self.backing.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Its pages, locked, a use of it; as a panic left them, if one did ([`InFlight`]).
-    fn lock(&self) -> MutexGuard<'_, Pages> {
+    /// Its pages, locked for writing, a use of it; as a panic left them, if one did ([`InFlight`]).
+    fn lock(&self) -> RwLockWriteGuard<'_, Pages> {
         self.used.store(self.cache.used(), Ordering::Relaxed);
         self.pages()
     }
 
-    /// Its pages, locked, as the cache's eviction and flusher look at them, no use of it; as a
-    /// panic left them, if one did: a lock a writer's panic poisoned panics no flusher after it.
-    fn pages(&self) -> MutexGuard<'_, Pages> {
-        self.pages.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// Its pages, locked for reading, a use of it (board 15436).
+    fn read_lock(&self) -> RwLockReadGuard<'_, Pages> {
+        self.used.store(self.cache.used(), Ordering::Relaxed);
+        self.read_pages()
+    }
+
+    /// Its pages, locked for writing, as the cache's eviction and flusher look at them, no use of
+    /// it; as a panic left them, if one did: a lock a writer's panic poisoned panics no flusher
+    /// after it.
+    fn pages(&self) -> RwLockWriteGuard<'_, Pages> {
+        self.pages.write().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Its pages, locked for reading, no use of it.
+    fn read_pages(&self) -> RwLockReadGuard<'_, Pages> {
+        self.pages.read().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Drops the pages in `range`, dirty or not, waiting for a write-back in flight to end.
@@ -1238,6 +1296,7 @@ impl<F: File> Shared<F> {
         let last = range.end.div_ceil(PAGE);
         let doomed: Vec<u64> = pages.pages.range(first..last).map(|(&index, _)| index).collect();
         let mut dropped_dirty = 0u64;
+        let mut removed = Vec::with_capacity(doomed.len());
         for index in doomed {
             let page = pages.pages.remove(&index).unwrap();
             self.cache.held.fetch_sub(PAGE, Ordering::Relaxed);
@@ -1245,13 +1304,33 @@ impl<F: File> Shared<F> {
                 pages.dirty_pages -= 1;
                 dropped_dirty += 1;
             }
+            removed.push(page.bytes);
         }
         self.dirty_sub(dropped_dirty * PAGE, pages.failing.is_some());
         if pages.dirty_pages == 0 {
             pages.dirtied = None;
+            pages.first_dirty = u64::MAX;
         }
         drop(pages);
+        self.cache.frames.put_many(removed);
         self.cache.drained();
+    }
+
+    /// Returns whether any page in `range` is dirty (and covered by `through`) or currently being
+    /// written back, without taking the exclusive [`Shared::writeback`] lock (board 15436).
+    fn has_pending_in_range(&self, range: &Range<u64>, through: Option<u64>) -> bool {
+        let pages = self.read_pages();
+        if pages.dirty_pages == 0 {
+            return false;
+        }
+        let first = (range.start / PAGE).max(pages.first_dirty);
+        let last = range.end.div_ceil(PAGE);
+        if first >= last {
+            return false;
+        }
+        pages.pages.range(first..last).any(|(_, page)| {
+            page.writing || page.dirty.is_some_and(|dirty| through.is_none_or(|t| dirty <= t))
+        })
     }
 
     /// Writes back the dirty pages in `range`, those dirtied by writes numbered `through` or
@@ -1274,6 +1353,9 @@ impl<F: File> Shared<F> {
         through: Option<u64>,
         most: Option<u64>,
     ) -> io::Result<()> {
+        if !self.has_pending_in_range(&range, through) {
+            return Ok(());
+        }
         let exclusive = self.writeback();
         self.write_locked_runs(range, through, most, &exclusive)
     }
@@ -1290,12 +1372,17 @@ impl<F: File> Shared<F> {
             |page: &Page| page.dirty.is_some_and(|dirty| through.is_none_or(|t| dirty <= t));
         let mut pages = self.lock();
         loop {
-            if most.is_some_and(|most| most == 0) {
+            if most.is_some_and(|most| most == 0) || pages.dirty_pages == 0 {
                 return Ok(());
             }
+            let scan_start = first.max(pages.first_dirty);
+            if scan_start >= last {
+                break;
+            }
+            let at_floor = through.is_none() && first <= pages.first_dirty;
             // The first run of pages it covers not in flight, contiguous, up to a chunk.
             let mut run: Vec<u64> = Vec::new();
-            for (&index, page) in pages.pages.range(first..last) {
+            for (&index, page) in pages.pages.range(scan_start..last) {
                 #[cfg(test)]
                 WRITE_BACK_VISITS.set(WRITE_BACK_VISITS.get() + 1);
                 let fits = run.last().is_none_or(|&before| index == before + 1)
@@ -1308,18 +1395,28 @@ impl<F: File> Shared<F> {
                 }
             }
             if run.is_empty() {
+                if at_floor {
+                    pages.first_dirty = pages.first_dirty.max(last);
+                }
                 break;
             }
-            first = run[run.len() - 1] + 1;
-            let start = run[0] * PAGE;
-            let end = ((run[run.len() - 1] + 1) * PAGE).min(pages.size.max(start));
+            if at_floor {
+                pages.first_dirty = pages.first_dirty.max(run[0]);
+            }
+            let run_start = run[0];
+            let run_last = run[run.len() - 1];
+            first = run_last + 1;
+            let start = run_start * PAGE;
+            let end = ((run_last + 1) * PAGE).min(pages.size.max(start));
             // Assembled in memory aligned to blocks, which direct I/O writes as it is: whole
             // pages, but at the file's end (TASK-433.8).
             let mut buffer = bucket_cell::direct::Buffer::new(run.len() * PAGE as usize);
             let mut written = Vec::with_capacity(run.len());
-            for (&index, into) in run.iter().zip(buffer.bytes_mut().chunks_exact_mut(PAGE as usize))
+            for ((&index, page), into) in pages
+                .pages
+                .range_mut(run_start..=run_last)
+                .zip(buffer.bytes_mut().chunks_exact_mut(PAGE as usize))
             {
-                let page = pages.pages.get_mut(&index).unwrap();
                 page.writing = true;
                 written.push((index, page.last));
                 into.copy_from_slice(&page.bytes);
@@ -1332,24 +1429,38 @@ impl<F: File> Shared<F> {
             let wrote = self.file.write_at(bytes, start);
             pages = in_flight.end();
             let mut cleaned = 0u64;
-            for &(index, last) in &written {
-                let Some(page) = pages.pages.get_mut(&index) else { continue };
-                if wrote.is_err() {
-                    continue;
+            if wrote.is_ok() {
+                let mut wi = 0usize;
+                for (&index, page) in pages.pages.range_mut(run_start..=run_last) {
+                    while wi < written.len() && written[wi].0 < index {
+                        wi += 1;
+                    }
+                    if wi >= written.len() || written[wi].0 != index {
+                        continue;
+                    }
+                    let last = written[wi].1;
+                    wi += 1;
+                    if page.last == last {
+                        page.dirty = None;
+                        cleaned += 1;
+                    } else {
+                        // Written again while it was written back: what it holds since is the next
+                        // write-back's.
+                        page.dirty = Some(last + 1);
+                    }
                 }
-                if page.last == last {
-                    page.dirty = None;
-                    pages.dirty_pages -= 1;
-                    cleaned += 1;
-                } else {
-                    // Written again while it was written back: what it holds since is the next
-                    // write-back's.
-                    page.dirty = Some(last + 1);
-                }
+                pages.dirty_pages -= cleaned;
             }
             self.dirty_sub(cleaned * PAGE, pages.failing.is_some());
             if pages.dirty_pages == 0 {
                 pages.dirtied = None;
+                pages.first_dirty = u64::MAX;
+            } else if at_floor
+                && wrote.is_ok()
+                && cleaned == written.len() as u64
+                && pages.first_dirty == run[0]
+            {
+                pages.first_dirty = first;
             }
             self.note_failing(&mut pages, wrote.as_ref().err());
             self.cache.drained();
@@ -1389,16 +1500,16 @@ struct InFlight<'a, 'r, F: File> {
 impl<'a, F: File> InFlight<'a, '_, F> {
     /// Its pages in flight no more, the file's lock held, for the caller to say what its write
     /// did.
-    fn end(mut self) -> MutexGuard<'a, Pages> {
+    fn end(mut self) -> RwLockWriteGuard<'a, Pages> {
         self.ended = true;
         self.unmark()
     }
 
-    fn unmark(&self) -> MutexGuard<'a, Pages> {
+    fn unmark(&self) -> RwLockWriteGuard<'a, Pages> {
         let mut pages = self.shared.lock();
         self.shared.cache.writing.fetch_sub(self.len, Ordering::Relaxed);
-        for (index, _) in self.run {
-            if let Some(page) = pages.pages.get_mut(index) {
+        if let (Some(&(first, _)), Some(&(last, _))) = (self.run.first(), self.run.last()) {
+            for (_, page) in pages.pages.range_mut(first..=last) {
                 page.writing = false;
             }
         }
@@ -1442,8 +1553,10 @@ impl<F: File> Drop for Shared<F> {
         let pages = self.pages.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dirty = pages.pages.values().filter(|page| page.dirty.is_some()).count() as u64;
         let failing = pages.failing.is_some();
-        self.cache.held.fetch_sub(pages.pages.len() as u64 * PAGE, Ordering::Relaxed);
+        let removed = std::mem::take(&mut pages.pages);
+        self.cache.held.fetch_sub(removed.len() as u64 * PAGE, Ordering::Relaxed);
         self.dirty_sub(dirty * PAGE, failing);
+        self.cache.frames.put_many(removed.into_values().map(|page| page.bytes));
         // A file gone fails its disk no more.
         if failing {
             self.disk_failing(None);
@@ -1468,11 +1581,11 @@ impl<F: File> Paged for Shared<F> {
     }
 
     fn dirtied(&self) -> Option<Instant> {
-        self.pages().dirtied
+        self.read_pages().dirtied
     }
 
     fn dirtied_or_unlist(&self, unlist: &dyn Fn()) -> Option<Instant> {
-        let pages = self.pages();
+        let pages = self.read_pages();
         if pages.dirtied.is_none() {
             unlist();
         }
@@ -1497,11 +1610,34 @@ impl<F: File> Paged for Shared<F> {
     }
 
     fn evict_clean(&self) {
+        if {
+            let pages = self.read_pages();
+            pages.pages.len() as u64 <= pages.dirty_pages
+        } {
+            return;
+        }
         let mut pages = self.pages();
-        let before = pages.pages.len();
-        pages.pages.retain(|_, page| page.dirty.is_some() || page.writing);
-        let evicted = (before - pages.pages.len()) as u64 * PAGE;
+        if pages.pages.len() as u64 <= pages.dirty_pages {
+            return;
+        }
+        let clean: Vec<u64> = pages
+            .pages
+            .iter()
+            .filter_map(|(&index, page)| (page.dirty.is_none() && !page.writing).then_some(index))
+            .collect();
+        if clean.is_empty() {
+            return;
+        }
+        let mut evicted_frames = Vec::with_capacity(clean.len());
+        for index in clean {
+            if let Some(page) = pages.pages.remove(&index) {
+                evicted_frames.push(page.bytes);
+            }
+        }
+        let evicted = evicted_frames.len() as u64 * PAGE;
         self.cache.held.fetch_sub(evicted, Ordering::Relaxed);
+        drop(pages);
+        self.cache.frames.put_many(evicted_frames);
     }
 }
 
@@ -1509,9 +1645,32 @@ impl<F: File> File for Cached<F> {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let shared = &*self.shared;
         let mut backing = None;
-        let mut pages = shared.lock();
+        let mut pages = shared.read_lock();
         let end = offset + buf.len() as u64;
+        // Fast path for page-aligned cache hits (all look-ahead and WAL CRC readbacks): single
+        // range cursor under a shared read lock (board 15436).
         let mut at = offset;
+        if !buf.is_empty()
+            && offset.is_multiple_of(PAGE)
+            && (buf.len() as u64).is_multiple_of(PAGE)
+            && end <= pages.size
+        {
+            let first = offset / PAGE;
+            let last = end / PAGE;
+            let mut expected = first;
+            for (&index, page) in pages.pages.range(first..last) {
+                if index != expected {
+                    break;
+                }
+                let to = ((index - first) * PAGE) as usize;
+                buf[to..to + PAGE as usize].copy_from_slice(&page.bytes);
+                expected += 1;
+            }
+            if expected == last {
+                return Ok(());
+            }
+            at = expected * PAGE;
+        }
         while at < end {
             let index = at / PAGE;
             let within = (at % PAGE) as usize;
@@ -1523,7 +1682,7 @@ impl<F: File> File for Cached<F> {
                     if backing.is_none() {
                         drop(pages);
                         backing = Some(shared.read_backing());
-                        pages = shared.lock();
+                        pages = shared.read_lock();
                         // The cached prefix could have changed or been written back while waiting.
                         at = offset;
                         continue;
@@ -1536,7 +1695,7 @@ impl<F: File> File for Cached<F> {
                     let to = (at - offset) as usize..(miss_end - offset) as usize;
                     drop(pages);
                     shared.file.read_at(&mut buf[to], at)?;
-                    pages = shared.lock();
+                    pages = shared.read_lock();
                     at = miss_end;
                     continue;
                 }
@@ -1566,6 +1725,74 @@ impl<F: File> File for Cached<F> {
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let shared = &*self.shared;
         shared.cache.throttle_for(shared.flusher.as_deref(), || shared.failing())?;
+        // Fast path for bounded page-aligned whole-page writes (<= CHUNK): reserve `held`/`peak`
+        // before allocating and populating frames in one slab-lock batch outside `shared.pages` so
+        // concurrent writers stay bounded and accounted (board 15436, reviews 299, 302).
+        if !buf.is_empty()
+            && buf.len() as u64 <= CHUNK
+            && offset.is_multiple_of(PAGE)
+            && (buf.len() as u64).is_multiple_of(PAGE)
+        {
+            struct StagedHeld<'a> {
+                cache: &'a PageCache,
+                bytes: u64,
+            }
+            impl Drop for StagedHeld<'_> {
+                fn drop(&mut self) {
+                    if self.bytes > 0 {
+                        self.cache.held.fetch_sub(self.bytes, Ordering::Relaxed);
+                    }
+                }
+            }
+            let staged_bytes = buf.len() as u64;
+            let held = shared.cache.held.fetch_add(staged_bytes, Ordering::Relaxed) + staged_bytes;
+            shared.cache.peak.fetch_max(held, Ordering::Relaxed);
+            let mut staged = StagedHeld { cache: &shared.cache, bytes: staged_bytes };
+            let ready = shared.cache.frames.copied_many(buf);
+            let first_index = offset / PAGE;
+            let end = offset + buf.len() as u64;
+            let mut replaced = Vec::new();
+            let mut pages = shared.lock();
+            let number = shared.cache.writes.fetch_add(1, Ordering::Relaxed) + 1;
+            let mut dirtied = 0u64;
+            for (i, frame) in ready.into_iter().enumerate() {
+                let index = first_index + i as u64;
+                let page = match pages.pages.entry(index) {
+                    std::collections::btree_map::Entry::Occupied(page) => {
+                        let page = page.into_mut();
+                        replaced.push(std::mem::replace(&mut page.bytes, frame));
+                        page
+                    }
+                    std::collections::btree_map::Entry::Vacant(vacant) => {
+                        staged.bytes -= PAGE;
+                        vacant.insert(Page { bytes: frame, dirty: None, last: 0, writing: false })
+                    }
+                };
+                if page.dirty.is_none() {
+                    dirtied += 1;
+                    page.dirty = Some(number);
+                }
+                page.last = number;
+            }
+            pages.size = pages.size.max(end);
+            pages.dirty_pages += dirtied;
+            if dirtied > 0 {
+                pages.first_dirty = pages.first_dirty.min(first_index);
+            }
+            if pages.dirtied.is_none() {
+                pages.dirtied = Some(Instant::now());
+                let paged: Arc<dyn Paged> = self.shared.clone();
+                shared.cache.list_dirty(Arc::downgrade(&paged));
+            }
+            shared.dirty_add(dirtied * PAGE, pages.failing.is_some());
+            drop(pages);
+            if !replaced.is_empty() {
+                shared.cache.frames.put_many(replaced);
+            }
+            drop(staged);
+            shared.cache.dirtied_on(shared.flusher.as_deref());
+            return Ok(());
+        }
         let mut backing = None;
         let mut pages = shared.lock();
         let mut end = offset + buf.len() as u64;
@@ -1646,6 +1873,9 @@ impl<F: File> File for Cached<F> {
         // it holds go uncounted no more, to be taken off the counts as they go (TASK-433.10).
         pages.size = pages.size.max(at);
         pages.dirty_pages += dirtied;
+        if dirtied > 0 {
+            pages.first_dirty = pages.first_dirty.min(offset / PAGE);
+        }
         if at > offset && pages.dirtied.is_none() {
             pages.dirtied = Some(Instant::now());
             let paged: Arc<dyn Paged> = self.shared.clone();
@@ -1685,7 +1915,7 @@ impl<F: File> File for Cached<F> {
     }
 
     fn size(&self) -> io::Result<u64> {
-        let size = self.shared.lock().size;
+        let size = self.shared.read_lock().size;
         Ok(size.max(self.shared.file.size()?))
     }
 
@@ -1716,10 +1946,15 @@ impl<F: File> File for Cached<F> {
             }
             shared.file.punch(offset, len)?;
             let gone: Vec<u64> = pages.pages.range(blocks).map(|(&index, _)| index).collect();
+            let mut removed = Vec::with_capacity(gone.len());
             for index in &gone {
-                pages.pages.remove(index);
+                if let Some(page) = pages.pages.remove(index) {
+                    removed.push(page.bytes);
+                }
             }
-            shared.cache.held.fetch_sub(gone.len() as u64 * PAGE, Ordering::Relaxed);
+            shared.cache.held.fetch_sub(removed.len() as u64 * PAGE, Ordering::Relaxed);
+            drop(pages);
+            shared.cache.frames.put_many(removed);
             return Ok(());
         }
     }
@@ -2614,5 +2849,138 @@ mod tests {
             before + 1,
             "recreating HostDisk on the same st_dev must reuse one flusher"
         );
+    }
+
+    #[cfg(not(madsim))]
+    #[test]
+    fn clean_range_write_back_does_not_block_on_other_range_writeback() {
+        use std::sync::mpsc;
+
+        struct GateFile {
+            inner: crate::mem::MemDiskFile,
+            gate_offset: u64,
+            entered: Mutex<Option<mpsc::Sender<()>>>,
+            release: Mutex<Option<mpsc::Receiver<()>>>,
+        }
+
+        impl File for GateFile {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+                self.inner.read_at(buf, offset)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+                if offset == self.gate_offset {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                }
+                self.inner.write_at(buf, offset)
+            }
+            fn size(&self) -> io::Result<u64> {
+                self.inner.size()
+            }
+            fn sync(&self) -> io::Result<()> {
+                self.inner.sync()
+            }
+        }
+
+        let disk = MemDisk::new();
+        let inner = disk.create("gated", true).unwrap();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cache = PageCache::without_flusher(Options::default());
+        let file = Arc::new(
+            Cached::new(
+                GateFile {
+                    inner,
+                    gate_offset: 4 * PAGE,
+                    entered: Mutex::new(Some(entered_tx)),
+                    release: Mutex::new(Some(release_rx)),
+                },
+                &cache,
+            )
+            .unwrap(),
+        );
+        // Write and flush pages 0..2 so they are clean and `first_dirty` advances past them.
+        file.write_at(&pattern(1, 2 * PAGE as usize), 0).unwrap();
+        file.write_back(0, 2 * PAGE).unwrap();
+        // Dirty page 4 and start a write-back that blocks inside the underlying file.
+        file.write_at(&pattern(2, PAGE as usize), 4 * PAGE).unwrap();
+        let writer = Arc::clone(&file);
+        let handle = std::thread::spawn(move || writer.write_back(4 * PAGE, PAGE).unwrap());
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("write-back entered gate");
+
+        // Waiting for the already-clean range 0..2*PAGE must return immediately without waiting for
+        // the exclusive `writeback()` lock held by page 4's write-back.
+        let (done_tx, done_rx) = mpsc::channel();
+        let clean_waiter = Arc::clone(&file);
+        let clean_handle = std::thread::spawn(move || {
+            clean_waiter.write_back(0, 2 * PAGE).unwrap();
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("clean-range write_back must not block on unrelated active write-back");
+        clean_handle.join().unwrap();
+
+        let _ = release_tx.send(());
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn first_dirty_tracks_redirty_and_out_of_order_writes() {
+        let disk = MemDisk::new();
+        let cache = PageCache::without_flusher(Options::default());
+        let file = Cached::new(disk.create("floor", true).unwrap(), &cache).unwrap();
+
+        // Dirty pages 0..4, flush 0..2 -> first_dirty advances to 2.
+        file.write_at(&pattern(10, 4 * PAGE as usize), 0).unwrap();
+        file.write_back(0, 2 * PAGE).unwrap();
+        assert_eq!(file.shared.pages().first_dirty, 2);
+
+        // Redirty page 0 -> first_dirty drops back to 0.
+        file.write_at(&pattern(20, PAGE as usize), 0).unwrap();
+        assert_eq!(file.shared.pages().first_dirty, 0);
+
+        // Sync flushes both page 0 and pages 2..4 -> first_dirty resets to u64::MAX.
+        file.sync().unwrap();
+        assert_eq!(file.shared.pages().first_dirty, u64::MAX);
+        assert_eq!(cache.usage().dirty, 0);
+
+        // Verify all bytes landed on the backing file.
+        let mut out = vec![0u8; 4 * PAGE as usize];
+        file.file().read_at(&mut out, 0).unwrap();
+        assert_eq!(&out[..PAGE as usize], &pattern(20, PAGE as usize)[..]);
+        assert_eq!(&out[PAGE as usize..], &pattern(10, 4 * PAGE as usize)[PAGE as usize..]);
+    }
+
+    #[test]
+    fn pop_begun_bounds_oversized_entries_and_coalesces_up_to_chunk() {
+        let disk = MemDisk::new();
+        let cache = PageCache::without_flusher(Options::default());
+        let file = Cached::new(disk.create("flusher_bound", true).unwrap(), &cache).unwrap();
+        let paged: Arc<dyn Paged> = file.shared.clone();
+        let flusher = DiskFlusher::default();
+        {
+            let mut begun = flusher.begun.lock().unwrap();
+            // Oversized 2.5 * CHUNK entry must split into CHUNK-sized slices.
+            begun.push_back((Arc::downgrade(&paged), 0..2 * CHUNK + CHUNK / 2));
+            // Adjacent 256 KiB entries must coalesce up to CHUNK, leaving the excess queued.
+            let base = 4 * CHUNK;
+            for i in 0..6u64 {
+                begun.push_back((
+                    Arc::downgrade(&paged),
+                    base + i * (CHUNK / 4)..base + (i + 1) * (CHUNK / 4),
+                ));
+            }
+        }
+        assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(0..CHUNK));
+        assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(CHUNK..2 * CHUNK));
+        assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(2 * CHUNK..2 * CHUNK + CHUNK / 2));
+        assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(4 * CHUNK..5 * CHUNK));
+        assert_eq!(flusher.pop_begun().map(|(_, r)| r), Some(5 * CHUNK..5 * CHUNK + CHUNK / 2));
+        assert!(flusher.pop_begun().is_none());
     }
 }

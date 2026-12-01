@@ -4204,3 +4204,82 @@ fn rwf_nowait_eopnotsupp_falls_back_for_faults_and_disk_attach() {
         Err("its faults: the userfaultfd polls as an error: made blocking".into())
     );
 }
+
+/// board 15485 & board 15486: F_DISK commits update live Prometheus `/metrics` immediately
+/// (commits, committed bytes, flushes, flush phase seconds, sparse chunks), and multi-page node
+/// faults install cleanly through concurrent `prefetch_pieces` + batched `UFFDIO_CONTINUE`.
+#[test]
+fn disk_commits_update_live_metrics_and_batched_faults() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x21, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("live-metrics-disk");
+    let disk_size = 16 * ps;
+    let initial: Vec<u8> = (0..10u8).flat_map(|i| vec![0x30 + i; ps as usize]).collect();
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &initial).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "disk-metrics-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Read all 10 initial pages through `map_node` -> `prefetch_pieces` -> batched `install_with`.
+    assert_eq!(vmm.read_window(0, 0, 10 * ps), initial);
+
+    let parse_counter = |text: &str, name: &str| -> u64 {
+        let prefix = format!("{name} ");
+        text.lines()
+            .find_map(|line| line.strip_prefix(&prefix)?.parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("missing metric {name} in:\n{text}"))
+    };
+    let before = crate::metrics::render_on(daemon);
+    let commits_before = parse_counter(&before, "cladefsd_disk_commits_total");
+    let bytes_before = parse_counter(&before, "cladefsd_disk_committed_bytes_total");
+    let flushes_before = parse_counter(&before, "cladefsd_disk_flushes_total");
+
+    let mut expected = initial.clone();
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    for i in 0..8u64 {
+        let byte = 0xA0 + i as u8;
+        expected[(i * ps) as usize..((i + 1) * ps) as usize].fill(byte);
+        // SAFETY: `FakeVmm` owns the window mapping and serves its UFFD faults.
+        unsafe { std::ptr::write_bytes(base.add((i * ps) as usize), byte, ps as usize) };
+    }
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![0..8 * ps])),
+        Ok(())
+    );
+
+    // Live metrics must reflect the commit immediately while the disk is still attached.
+    let after = crate::metrics::render_on(daemon);
+    assert!(parse_counter(&after, "cladefsd_disk_commits_total") > commits_before);
+    assert!(parse_counter(&after, "cladefsd_disk_committed_bytes_total") >= bytes_before + 8 * ps);
+    assert!(parse_counter(&after, "cladefsd_disk_flushes_total") > flushes_before);
+    assert!(after.contains("cladefsd_disk_flush_phase_seconds_total{phase=\"write_commit\"} "));
+
+    // Detach and re-attach to confirm committed bytes survive cleanly.
+    assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell.clone())), Ok(()));
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell)), Ok(disk_size));
+    assert_eq!(vmm.read_window(0, 0, 10 * ps), expected);
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
+}

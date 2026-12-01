@@ -5214,6 +5214,7 @@ impl<D: Dir> LocalCell<D> {
         runs: Runs,
     ) -> Result<Vec<(SegmentId, LogRecord)>, Error> {
         let mut raw: Option<(SegmentId, Arc<D::File>)> = None;
+        let mut scratch = Vec::new();
         let mut records = Vec::with_capacity(commits.len());
         let spanned = commits.iter().flat_map(|pending| &pending.records);
         for (segment, _, contents) in spanned {
@@ -5228,7 +5229,12 @@ impl<D: Dir> LocalCell<D> {
                             file
                         }
                     };
-                    LogRecord::of(contents.clone(), &*file, matches!(runs, Runs::Held(_)))?
+                    LogRecord::of_with_scratch(
+                        contents.clone(),
+                        &*file,
+                        matches!(runs, Runs::Held(_)),
+                        &mut scratch,
+                    )?
                 }
             };
             records.push((*segment, record));
@@ -5355,14 +5361,43 @@ impl<D: Dir> LocalCell<D> {
         let write = self.begin_write(extent, offset, len).await?;
         let piece = (piece as u64 / SECTOR).max(1) * SECTOR;
         crate::upload::blocking(|| -> Result<(), Error> {
-            let mut aligned = Aligned::new(len.min(piece) as usize);
-            let mut at = 0;
-            while at < len {
-                let buf = &mut aligned.as_mut_slice()[..(len - at).min(piece) as usize];
-                fill(at, buf);
-                write.write_in_place(buf, at)?;
-                at += buf.len() as u64;
+            let need = len.min(piece) as usize;
+            let mut run = |scratch: &mut [u8]| -> Result<(), Error> {
+                let mut at = 0;
+                while at < len {
+                    let buf = &mut scratch[..(len - at).min(piece) as usize];
+                    fill(at, buf);
+                    write.write_in_place(buf, at)?;
+                    at += buf.len() as u64;
+                }
+                Ok(())
+            };
+            thread_local! {
+                static WRITE_SCRATCH: std::cell::RefCell<(Option<u64>, Aligned)> =
+                    const { std::cell::RefCell::new((None, Aligned::empty())) };
             }
+            const MAX_SCRATCH_CAP: usize = (2 << 20) + crate::framed::ALIGNMENT;
+            let cell_id = self.cell.id;
+            WRITE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
+                Ok(mut entry) => {
+                    let (last_cell, aligned) = &mut *entry;
+                    // Zero the entire backing buffer whenever switching cells (before any resize
+                    // that might shift `align_offset`) so no `fill` callback can ever inspect
+                    // bytes left behind by a different cell on the same thread (reviews 299, 302).
+                    if *last_cell != Some(cell_id) {
+                        aligned.clear();
+                        *last_cell = Some(cell_id);
+                    }
+                    aligned.ensure_capacity(need);
+                    let res = run(&mut aligned.as_mut_slice()[..need]);
+                    aligned.shrink_if_over(MAX_SCRATCH_CAP);
+                    res
+                }
+                Err(_) => {
+                    let mut aligned = Aligned::new(need);
+                    run(aligned.as_mut_slice())
+                }
+            })?;
             write.finish();
             Ok(())
         })

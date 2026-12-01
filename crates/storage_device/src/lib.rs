@@ -153,6 +153,30 @@ pub trait Device: Send + Sync {
         write_opts: WriteOptions<'_>,
     ) -> Result<(), Error>;
 
+    /// cladefs: writes the concatenation of `slices` to `extent` at `offset`, avoiding an
+    /// intermediate [`Device::allocate_buffer`] copy on devices that gather slices directly
+    /// (board 15417). Total length must be a multiple of [`Device::block_size`]. Defaults to
+    /// copying into an allocated transfer buffer and calling [`Device::write_with_opts`]; callers
+    /// must not hold live transfer buffers allocated from `self` across this call (reviews 299,
+    /// 302).
+    async fn write_slices_with_opts(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &[&[u8]],
+        write_opts: WriteOptions<'_>,
+    ) -> Result<(), Error> {
+        let len: usize = slices.iter().map(|s| s.len()).sum();
+        let mut buffer = self.allocate_buffer(len).await;
+        let dst = buffer.as_mut_slice();
+        let mut at = 0;
+        for slice in slices {
+            dst[at..at + slice.len()].copy_from_slice(slice);
+            at += slice.len();
+        }
+        self.write_with_opts(extent, offset, buffer.as_ref(), write_opts).await
+    }
+
     /// The cell whose extents the filesystem on the device mints: the first half of their IDs.
     fn cell(&self) -> u64;
 

@@ -75,6 +75,16 @@ impl Device for DaemonDevice {
         buffer: BufferRef<'_>,
         write_opts: WriteOptions<'_>,
     ) -> Result<(), Error> {
+        self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+    }
+
+    async fn write_slices_with_opts(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &[&[u8]],
+        write_opts: WriteOptions<'_>,
+    ) -> Result<(), Error> {
         let flags = write_opts.flags;
         ensure!(
             (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
@@ -85,10 +95,29 @@ impl Device for DaemonDevice {
             after: flags.contains(WriteFlags::POST_BARRIER).then_some(Commit::Ordered),
             root: write_opts.root,
         };
-        let bytes = buffer.as_slice();
-        let slices = [VolatileSlice::from(bytes)];
-        let written = self.client.write_with_barriers_async(extent, offset, &slices, barriers);
-        written.await.map_err(Error::new).with_context(|| format!("writing {extent:?} at {offset}"))
+        let written = match slices {
+            [a] => {
+                self.client
+                    .write_with_barriers_async(extent, offset, &[VolatileSlice::from(*a)], barriers)
+                    .await
+            }
+            [a, b] => {
+                self.client
+                    .write_with_barriers_async(
+                        extent,
+                        offset,
+                        &[VolatileSlice::from(*a), VolatileSlice::from(*b)],
+                        barriers,
+                    )
+                    .await
+            }
+            many => {
+                let v_slices: Vec<VolatileSlice<'_>> =
+                    many.iter().map(|s| VolatileSlice::from(*s)).collect();
+                self.client.write_with_barriers_async(extent, offset, &v_slices, barriers).await
+            }
+        };
+        written.map_err(Error::new).with_context(|| format!("writing {extent:?} at {offset}"))
     }
 
     fn cell(&self) -> u64 {

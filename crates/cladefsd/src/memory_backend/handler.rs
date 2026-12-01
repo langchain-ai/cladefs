@@ -1268,6 +1268,8 @@ impl Vm {
     ) -> Result<(), String> {
         let ps = page_size();
         let (cell, blocks, from) = self.image_of(index);
+        let record_reads = self.regions[index].disk().is_some() && cell.records_reads();
+        let began = record_reads.then(Instant::now);
         let start = from + range.start;
         let runs =
             (blocks.runs(start, range.end - range.start)).map_err(|err| format!("{err:#}"))?;
@@ -1296,6 +1298,9 @@ impl Vm {
                         (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
                     }
                 };
+                if let Some(began) = began {
+                    cell.guest_read(extent, at, len, began);
+                }
                 (self.list_extent(listing, &cell, extent, at, len, offset, placed))
                     .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
             }
@@ -1409,8 +1414,10 @@ impl Vm {
                     block_device::Options { max_extent_blocks: 512 },
                 )?;
                 // F_DISK workloads (e.g. XFS/Postgres) overwrite random blocks in mixed extents;
-                // compacting only below 25% live avoids constant rewrite churn on warm extents.
-                blocks.set_sparse_denom(4);
+                // compact immediately only when < 12.5% live and >= 256 KiB dead (64 blocks),
+                // while letting smaller sparse extents die naturally up to a 256 MiB deferred
+                // dead cap (board 15418).
+                blocks.set_sparse_denom(8);
                 let size = blocks.size()?;
                 if size == 0 {
                     anyhow::ensure!(
@@ -1943,9 +1950,12 @@ impl Vm {
             reclaimed_pages += page_count;
         }
         if let Some(disk) = region.disk_mut() {
-            disk.stats.reclaimed_nodes += clean.len() as u64;
+            let elapsed = t0.elapsed().as_nanos() as u64;
+            let nodes = clean.len() as u64;
+            disk.stats.reclaimed_nodes += nodes;
             disk.stats.reclaimed_pages += reclaimed_pages;
-            disk.stats.reclaim_ns += t0.elapsed().as_nanos() as u64;
+            disk.stats.reclaim_ns += elapsed;
+            crate::metrics::record_disk_reclaim(nodes, reclaimed_pages * ps, elapsed);
         }
         // Any WP fault queued while `send_map` ran for a reclaimed range is stale. `mremap` with
         // `MREMAP_FIXED` does not wake threads sleeping in `ctx->fault_wqh` / `fault_pending_wqh`,
@@ -2558,6 +2568,7 @@ impl Vm {
                         let next_gen = disk.commit_gen.saturating_add(1);
                         disk.note_touched_node(node, next_gen);
                         disk.stats.wp_faults += 1;
+                        crate::metrics::record_disk_wp_fault();
                         false
                     }
                 } else {
@@ -2719,7 +2730,9 @@ impl Vm {
         if let Some(disk) = region.disk_mut() {
             disk.remove_lazy(from..to);
         }
-        // Ahead of the guest's touches: each piece's pages in, installed.
+        // Ahead of the guest's touches: bring in every distinct part of the node concurrently,
+        // then install each piece's pages (batched per contiguous present run; board 15486).
+        self.prefetch_pieces(index, &installs)?;
         for (offset, len) in installs {
             self.install(index, offset, len)?;
         }
@@ -3438,6 +3451,7 @@ impl Vm {
                 let next_gen = disk.commit_gen.saturating_add(1);
                 disk.note_touched_node(node, next_gen);
                 disk.stats.wp_faults += 1;
+                crate::metrics::record_disk_wp_fault();
             }
         }
         result
@@ -3488,25 +3502,77 @@ impl Vm {
         }
     }
 
+    /// Brings in every distinct part spanned by `ranges` in region `index` concurrently so
+    /// multi-extent and multi-part nodes read from local disk cache, peers, or object storage in
+    /// parallel rather than serially page-by-page (board 15486).
+    fn prefetch_pieces(&self, index: usize, ranges: &[(u64, u64)]) -> Result<(), String> {
+        if matches!(self.filling, Filling::Eager) {
+            return Ok(());
+        }
+        let ps = page_size();
+        let region = &self.regions[index];
+        let mut fetches = Vec::new();
+        for &(offset, len) in ranges {
+            let mut at = offset;
+            while at < offset + len {
+                let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
+                    at += ps;
+                    continue;
+                };
+                if at >= piece_offset + piece.len {
+                    at += ps;
+                    continue;
+                }
+                let end = (offset + len).min(piece_offset + piece.len);
+                let mut page = piece.page + (at - piece_offset) / ps;
+                let end_page = piece.page + (end - piece_offset).div_ceil(ps);
+                while page < end_page {
+                    let step = piece.cached.brought_in_with(page);
+                    fetches.push(piece.cached.clone().bring_in(page));
+                    page = page.saturating_add(step);
+                }
+                at = end;
+            }
+        }
+        if fetches.is_empty() {
+            return Ok(());
+        }
+        // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
+        self.runtime
+            .block_on(futures::future::try_join_all(fetches))
+            .map_err(|errno| format!("paging in: {errno:?}"))?;
+        Ok(())
+    }
+
     /// Pages in the parts that `pieces` map, each at its placement, for a VM process with no
     /// userfaultfd, whose kernel faults its pages in from them (board 15017): pinned as they were
     /// placed, they stay. Called before `send_map` so a page-in failure never leaves the VM
     /// partially remapped (review 242 finding 1259).
     fn page_in_pieces(&self, pieces: &[(u64, Piece)]) -> Result<(), String> {
         let ps = page_size();
+        let mut fetches = Vec::new();
         for (_, piece) in pieces {
-            let pages = piece.page..piece.page + piece.len.div_ceil(ps);
-            for page in pages {
-                // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
-                (self.runtime)
-                    .block_on(piece.cached.clone().bring_in(page))
-                    .map_err(|errno| format!("paging in: {errno:?}"))?;
+            let mut page = piece.page;
+            let end_page = piece.page + piece.len.div_ceil(ps);
+            while page < end_page {
+                let step = piece.cached.brought_in_with(page);
+                fetches.push(piece.cached.clone().bring_in(page));
+                page = page.saturating_add(step);
             }
         }
+        if fetches.is_empty() {
+            return Ok(());
+        }
+        // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
+        self.runtime
+            .block_on(futures::future::try_join_all(fetches))
+            .map_err(|errno| format!("paging in: {errno:?}"))?;
         Ok(())
     }
 
-    /// [`Vm::install`] through `uffd`.
+    /// [`Vm::install`] through `uffd`: fast-paths already-present runs and batches contiguous
+    /// pages into one `UFFDIO_CONTINUE` ioctl per run (falling back page-by-page on `EEXIST`)
+    /// rather than issuing one `block_on` and one ioctl per 4 KiB page (board 15486).
     #[cfg(target_os = "linux")]
     fn install_with(&self, uffd: &Uffd, index: usize, offset: u64, len: u64) -> Result<(), String> {
         let ps = page_size();
@@ -3523,26 +3589,51 @@ impl Vm {
                 at += ps;
                 continue;
             }
+            let end = (offset + len).min(piece_offset + piece.len);
+            let pages_left = (end - at) / ps;
             let page = piece.page + (at - piece_offset) / ps;
             let expected = PhysLocation {
                 arena: piece.at.arena,
                 offset: piece.at.offset + (at - piece_offset),
             };
-            loop {
-                // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
-                (self.runtime)
-                    .block_on(piece.cached.clone().bring_in(page))
-                    .map_err(|errno| format!("paging in: {errno:?}"))?;
-                let mut installed = None;
-                piece.cached.each_present(page..page + 1, &mut |present| {
+            let advanced = loop {
+                let mut installed: Option<Result<u64, std::io::Error>> = None;
+                piece.cached.each_present(page..page + pages_left, &mut |present| {
+                    if installed.is_some() || present.page != page {
+                        return;
+                    }
                     let address = base + at;
+                    let run_pages = present.count.min(pages_left);
+                    let run_bytes = run_pages * ps;
                     installed = Some(
                         if let Some(slab) = present.slab
                             && present.at == expected
                         {
                             // In the VM's page tables from now on: punched as it is freed.
                             slab.list();
-                            uffd.continue_(address, ps, wp)
+                            match uffd.continue_(address, run_bytes, wp) {
+                                Ok(()) => Ok(run_bytes),
+                                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
+                                    if run_pages > 1 {
+                                        let mut res = Ok(run_bytes);
+                                        for off in (0..run_bytes).step_by(ps as usize) {
+                                            match uffd.continue_(address + off, ps, wp) {
+                                                Ok(()) => {}
+                                                Err(e)
+                                                    if e.raw_os_error() == Some(libc::EEXIST) => {}
+                                                Err(e) => {
+                                                    res = Err(e);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        res
+                                    } else {
+                                        Ok(ps)
+                                    }
+                                }
+                                Err(err) => Err(err),
+                            }
                         } else {
                             let mut bytes = vec![0; ps as usize];
                             present
@@ -3553,19 +3644,28 @@ impl Vm {
                                         &mut bytes,
                                     )
                                 })
-                                .and_then(|()| uffd.copy(address, &bytes, wp))
+                                .and_then(|()| match uffd.copy(address, &bytes, wp) {
+                                    Ok(()) => Ok(ps),
+                                    Err(err) if err.raw_os_error() == Some(libc::EEXIST) => Ok(ps),
+                                    Err(err) => Err(err),
+                                })
                         },
                     );
                 });
                 match installed {
-                    // Evicted again before the look: paged in again.
-                    None => continue,
-                    Some(Ok(())) => break,
-                    Some(Err(err)) if err.raw_os_error() == Some(libc::EEXIST) => break,
+                    Some(Ok(bytes)) => break bytes,
                     Some(Err(err)) => return Err(format!("installing {:#x}: {err}", base + at)),
+                    // Not yet present or evicted before the look: page it in and retry.
+                    None => {
+                        // cladefs: outside the simulation: a VM memory thread blocks on the
+                        // runtime.
+                        (self.runtime)
+                            .block_on(piece.cached.clone().bring_in(page))
+                            .map_err(|errno| format!("paging in: {errno:?}"))?;
+                    }
                 }
-            }
-            at += ps;
+            };
+            at += advanced;
         }
         Ok(())
     }
@@ -4525,9 +4625,13 @@ fn commit_runs(
         }
     }
     flush_batch(&mut remote, &mut slices, &mut batch_len, buf, &mut read_ns, &mut write_ns)?;
+    let flush_before = blocks.flush_stats();
     let t = Instant::now();
     blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
     let flush_ns = t.elapsed().as_nanos() as u64;
+    let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
+    crate::metrics::record_disk_commit(pages * ps, wp_ns, read_ns, write_ns, flush_ns);
+    crate::metrics::record_disk_flush(flush_delta);
     Ok(DiskStats {
         commits: 1,
         pages,

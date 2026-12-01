@@ -896,9 +896,8 @@ impl<F: File> Segments<F> {
     /// the writes no commit sealed yet, which no upload takes (TASK-165.9); and the first full
     /// one's (TASK-92.41).
     pub fn open_bytes(&self) -> u64 {
-        let full = self.full.first().map(|&first| self.full_window(first));
-        let windows = std::iter::once(&self.window).chain(full);
-        windows.flat_map(|window| window.sealed.values()).map(|(_, len)| len).sum()
+        self.window.sealed_bytes
+            + self.full.first().map_or(0, |&first| self.full_window(first).sealed_bytes)
     }
 
     /// Records commit `epoch`, which changed `changes`, and set its root and the cell's
@@ -2238,6 +2237,9 @@ struct Window {
     /// them: in a run of its segment's data, at an offset, of a length, or on their own, of a
     /// length.
     sealed: BTreeMap<ExtentId, (Option<u64>, u64)>,
+    /// Running sum of lengths across `sealed`, kept in sync by [`Window::fold`] so
+    /// [`Segments::open_bytes`] is O(1) instead of scanning every sealed extent per commit.
+    sealed_bytes: u64,
     /// The extents they freed.
     frees: BTreeSet<ExtentId>,
     /// The root and capacity they set last, if any did.
@@ -2260,7 +2262,9 @@ impl Window {
     /// before, as readers apply its frees after its extents (TASK-79.1).
     fn fold(&mut self, commit: &Contents) {
         for extent in &commit.frees {
-            self.sealed.remove(extent);
+            if let Some((_, len)) = self.sealed.remove(extent) {
+                self.sealed_bytes -= len;
+            }
             self.frees.insert(*extent);
         }
         let own = commit
@@ -2271,7 +2275,10 @@ impl Window {
             commit.extents.iter().map(|&(extent, offset, len)| (extent, (Some(offset), len)));
         for (extent, sealed) in runs.chain(own).collect::<Vec<_>>() {
             self.frees.remove(&extent);
-            self.sealed.insert(extent, sealed);
+            if let Some((_, prev)) = self.sealed.insert(extent, sealed) {
+                self.sealed_bytes -= prev;
+            }
+            self.sealed_bytes += sealed.1;
         }
         if commit.root.is_some() {
             self.root.clone_from(&commit.root);
