@@ -6522,9 +6522,9 @@ mod tests {
         cell.close().await.unwrap();
     }
 
-    /// Review 353 #2076: overlapping writes to the same range of an open `Packing::Own` extent must
-    /// serialize while non-overlapping writes continue in parallel, so an abandoned overlapping
-    /// writer cannot clobber a concurrently finished sector.
+    /// Review 353 #2076: concurrent overlapping writes to the same range of an open `Packing::Own`
+    /// extent serialize while disjoint ranges continue in parallel (sequential overwrite-and-abandon
+    /// on already-written `Packing::Own` sectors is tracked in board 15552).
     #[cfg(not(feature = "shuttle"))]
     #[tokio::test(flavor = "multi_thread")]
     async fn overlapping_own_writes_serialize_until_first_completes() {

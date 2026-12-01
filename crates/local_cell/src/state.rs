@@ -1257,9 +1257,9 @@ impl<F> Uncommitted<F> {
     }
 
     /// Returns whether any active in-flight write on an open `Packing::Own` extent overlaps
-    /// `start..end` (review 353 #2076). Used to serialize overlapping in-place writes so an
-    /// abandoned writer cannot overwrite and leave behind bytes in a sector another writer
-    /// finished.
+    /// `start..end` (review 353 #2076). Serializes concurrent overlapping in-place writes so two
+    /// in-flight handles cannot race in the same raw-file sector (sequential overwrite-and-abandon
+    /// isolation on already-written `Packing::Own` sectors is tracked separately in board 15552).
     pub fn has_overlapping_own_in_flight(&self, extent: ExtentId, start: u64, end: u64) -> bool {
         if start >= end {
             return false;
