@@ -357,18 +357,26 @@ impl Default for PendingScrubs {
     }
 }
 
-/// Panic-safe guard decrementing `PendingScrubs::in_flight` and re-queuing any unprocessed items
-/// if a scrub retry unwinds mid-batch (review 293 #1711, review 294 #1715).
+/// Panic-safe guard decrementing `PendingScrubs::in_flight`, re-queuing any unprocessed items,
+/// and ensuring fallback retry wakeups are armed if a scrub retry unwinds mid-batch (review 293
+/// #1711, review 294 #1715, review 297 #1730).
 struct ScrubInFlightGuard<'a> {
-    lock: &'a Mutex<PendingScrubs>,
+    node: &'a Arc<Node>,
+    from_reliever: bool,
     remaining: std::collections::VecDeque<Arc<Held>>,
     still_unpunched: Vec<Arc<Held>>,
     active: bool,
 }
 
 impl<'a> ScrubInFlightGuard<'a> {
-    fn new(lock: &'a Mutex<PendingScrubs>, pending: Vec<Arc<Held>>) -> Self {
-        Self { lock, remaining: pending.into(), still_unpunched: Vec::new(), active: true }
+    fn new(node: &'a Arc<Node>, from_reliever: bool, pending: Vec<Arc<Held>>) -> Self {
+        Self {
+            node,
+            from_reliever,
+            remaining: pending.into(),
+            still_unpunched: Vec::new(),
+            active: true,
+        }
     }
 
     fn take_unpunched(&mut self) -> Vec<Arc<Held>> {
@@ -379,12 +387,37 @@ impl<'a> ScrubInFlightGuard<'a> {
 
 impl Drop for ScrubInFlightGuard<'_> {
     fn drop(&mut self) {
-        if self.active {
-            let mut state = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.active {
+            return;
+        }
+        let wake_reliever = {
+            let mut state = self.node.pending_scrub.lock().unwrap_or_else(|e| e.into_inner());
             state.in_flight = state.in_flight.saturating_sub(1);
+            let was_empty = state.slabs.is_empty();
             state.slabs.extend(self.still_unpunched.drain(..));
             state.slabs.extend(self.remaining.drain(..));
+            if !state.slabs.is_empty() && state.next_retry.is_none() {
+                state.next_retry = Some(std::time::Instant::now() + state.retry_delay);
+            }
+            #[cfg(not(any(feature = "shuttle", madsim)))]
+            {
+                if !self.from_reliever && was_empty && !state.slabs.is_empty() {
+                    state.reliever_wake_needed = true;
+                }
+                !self.from_reliever && !state.worker_active && !state.slabs.is_empty()
+            }
+            #[cfg(any(feature = "shuttle", madsim))]
+            {
+                let _ = (self.from_reliever, was_empty);
+                false
+            }
+        };
+        #[cfg(not(any(feature = "shuttle", madsim)))]
+        if wake_reliever && let Some(reliever) = self.node.reliever() {
+            reliever.signal();
         }
+        #[cfg(any(feature = "shuttle", madsim))]
+        let _ = wake_reliever;
     }
 }
 
@@ -616,7 +649,7 @@ impl Node {
             state.in_flight += 1;
             pending
         };
-        let mut guard = ScrubInFlightGuard::new(&self.pending_scrub, pending);
+        let mut guard = ScrubInFlightGuard::new(self, from_reliever, pending);
         // Keep the active item owned inside `guard.remaining` across `try_final_punch` /
         // `depopulate` so if processing unwinds, `ScrubInFlightGuard` re-queues it safely after
         // `PunchingGuard` / `PopulatedRestoreGuard` restore slot/populated invariants (review 295
@@ -645,6 +678,7 @@ impl Node {
             let mut state = self.pending_scrub.lock().unwrap();
             state.in_flight = state.in_flight.saturating_sub(1);
             let still_unpunched = guard.take_unpunched();
+            let was_empty = state.slabs.is_empty();
             state.slabs.extend(still_unpunched);
             if state.slabs.is_empty() {
                 state.next_retry = None;
@@ -663,10 +697,21 @@ impl Node {
                     {
                         state.reliever_wake_needed = false;
                     }
-                } else if state.next_retry.is_none() {
-                    let delay = state.retry_delay;
-                    state.next_retry = Some(std::time::Instant::now() + delay);
+                } else {
+                    // Returning failed work from an in-flight manual/worker retry into an empty
+                    // queue is an empty -> non-empty transition: arm `reliever_wake_needed` so if
+                    // worker spawning is currently backed off, the eviction thread is still woken
+                    // (review 297 finding 1730).
+                    #[cfg(not(any(feature = "shuttle", madsim)))]
+                    if was_empty {
+                        state.reliever_wake_needed = true;
+                    }
+                    if state.next_retry.is_none() {
+                        let delay = state.retry_delay;
+                        state.next_retry = Some(std::time::Instant::now() + delay);
+                    }
                 }
+                let _ = was_empty;
                 true
             }
         };
@@ -1277,6 +1322,37 @@ impl Arena {
     }
 
     fn drain_spares(self: &Arc<Self>, advance_sweep_gen: bool) -> usize {
+        // Reclaim any unvisited spares still marked `Slot::Punching` if an earlier spare punch
+        // unwinds so neither their slots nor `node.punching` are stranded (review 297 #1731).
+        struct DrainSparesGuard<'a> {
+            arena: &'a Arc<Arena>,
+            remaining: std::collections::VecDeque<Run>,
+        }
+        impl Drop for DrainSparesGuard<'_> {
+            fn drop(&mut self) {
+                while let Some(spare) = self.remaining.pop_front() {
+                    self.arena
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .reclaim_punching(spare, true);
+                    self.arena.node.punching.fetch_sub(u64::from(spare.pages), Ordering::Relaxed);
+                    self.arena.node.pulse();
+                    let held = Arc::new(Held {
+                        arena: Arc::clone(self.arena),
+                        run: spare,
+                        run_populated: AtomicBool::new(true),
+                        listed: AtomicBool::new(true),
+                        zeroed: AtomicBool::new(false),
+                        revoked_depopulate_claimed: AtomicBool::new(true),
+                        populated_sweep_gen: AtomicU64::new(0),
+                        slot_freed: AtomicBool::new(false),
+                    });
+                    Arc::clone(&self.arena.node).defer_failed_scrub(held);
+                }
+            }
+        }
+
         let spares = {
             let mut state = self.state.lock().unwrap();
             if advance_sweep_gen {
@@ -1288,8 +1364,9 @@ impl Arena {
             self.node.punching.fetch_add(pages, Ordering::Relaxed);
             spares
         };
+        let mut guard = DrainSparesGuard { arena: self, remaining: spares.into() };
         let mut punched = 0;
-        for spare in spares {
+        while let Some(spare) = guard.remaining.pop_front() {
             if self.punch(spare, true) {
                 punched += 1;
             }
