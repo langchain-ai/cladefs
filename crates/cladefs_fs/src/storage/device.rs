@@ -163,6 +163,16 @@ impl Device for OpenCellDevice {
         buffer: BufferRef<'_>,
         write_opts: WriteOptions<'_>,
     ) -> Result<(), Error> {
+        self.write_slices_with_opts(extent, offset, &[buffer.as_slice()], write_opts).await
+    }
+
+    async fn write_slices_with_opts(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &[&[u8]],
+        write_opts: WriteOptions<'_>,
+    ) -> Result<(), Error> {
         let flags = write_opts.flags;
         ensure!(
             (flags - (WriteFlags::PRE_BARRIER | WriteFlags::POST_BARRIER)).is_empty(),
@@ -171,8 +181,20 @@ impl Device for OpenCellDevice {
         if flags.contains(WriteFlags::PRE_BARRIER) {
             self.commit(None, Commit::Ordered).await?;
         }
-        let bytes = buffer.as_slice();
-        let written = match self.cell.write(extent, offset, &[VolatileSlice::from(bytes)]).await {
+        let res = match slices {
+            [a] => self.cell.write(extent, offset, &[VolatileSlice::from(*a)]).await,
+            [a, b] => {
+                self.cell
+                    .write(extent, offset, &[VolatileSlice::from(*a), VolatileSlice::from(*b)])
+                    .await
+            }
+            many => {
+                let v_slices: Vec<VolatileSlice<'_>> =
+                    many.iter().map(|s| VolatileSlice::from(*s)).collect();
+                self.cell.write(extent, offset, &v_slices).await
+            }
+        };
+        let written = match res {
             Ok(()) => Ok(()),
             Err(Errno::EPERM) => Err(Error::new(SealedExtent(extent)).context(Errno::EPERM)),
             Err(errno) => Err(Error::new(errno)),
@@ -628,6 +650,47 @@ mod tests {
         let storage = Storage::open(&path).await.unwrap();
         reads(&**storage.device);
         assert_eq!(in_the_clear(&storage).await, Vec::<String>::new(), "reopened");
+        storage.close().await;
+    }
+
+    /// board 15417: `write_slices_with_opts` gathers 1, 2, and 3+ slices directly without an
+    /// intermediate transfer buffer and commits `POST_BARRIER` roots atomically.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn write_slices_with_opts_gathers_and_commits_root() {
+        let (_dir, storage, _) = image(16 * MIB as u64).await;
+        let device: &dyn Device = &**storage.device;
+        let bs = BLOCK as usize;
+        let a = pattern(0, 2 * bs);
+        let b = pattern(2 * bs, bs);
+        let c = pattern(3 * bs, bs);
+        let e1 = extent(device, 1);
+        let e2 = extent(device, 2);
+        let e3 = extent(device, 3);
+        let root_bytes = b"board-15417-root";
+
+        block_on(async {
+            device.write_slices_with_opts(e1, 0, &[&a], WriteOptions::default()).await.unwrap();
+            device.write_slices_with_opts(e2, 0, &[&a, &b], WriteOptions::default()).await.unwrap();
+            device
+                .write_slices_with_opts(
+                    e3,
+                    0,
+                    &[&a[..bs], &b, &c],
+                    WriteOptions { flags: WriteFlags::POST_BARRIER, root: Some(root_bytes) },
+                )
+                .await
+                .unwrap();
+            assert_eq!(read(device, e1, 0, a.len()).await, a);
+            assert_eq!(
+                read(device, e2, 0, a.len() + b.len()).await,
+                [a.clone(), b.clone()].concat()
+            );
+            assert_eq!(
+                read(device, e3, 0, bs + b.len() + c.len()).await,
+                [a[..bs].to_vec(), b.clone(), c.clone()].concat()
+            );
+            assert_eq!(device.root().await.unwrap(), root_bytes);
+        });
         storage.close().await;
     }
 

@@ -84,6 +84,15 @@ impl Device for Timing {
     ) -> Result<(), Error> {
         timed(1, self.0.write_with_opts(extent, offset, buffer, opts)).await
     }
+    async fn write_slices_with_opts(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        slices: &[&[u8]],
+        opts: WriteOptions<'_>,
+    ) -> Result<(), Error> {
+        timed(1, self.0.write_slices_with_opts(extent, offset, slices, opts)).await
+    }
     fn cell(&self) -> u64 {
         self.0.cell()
     }
