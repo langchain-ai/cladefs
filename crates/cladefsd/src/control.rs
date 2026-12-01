@@ -1022,9 +1022,14 @@ impl Cladefsd for Control {
                 // Serialize unmade classification and cleanup with concurrent `DropCell` /
                 // `DeleteCell` on `existing`, and only remove explicitly marked unmade creations
                 // (never `store.deleted` or an empty unmarked directory left by a failed final
-                // `rmdir`, review 339 #2022/#2023).
-                let _held =
-                    cells::hold_cell_alone(&self.daemon, &existing).await.map_err(status)?;
+                // `rmdir`, review 339 #2022/#2023). If a VM or another operation already holds
+                // `existing` (`EBUSY`), treat it as a live duplicate and return `EEXIST`
+                // (`open_cells_are_their_vms`, review 341 #2027).
+                let _held = match cells::hold_cell_alone(&self.daemon, &existing).await {
+                    Ok(held) => held,
+                    Err(Errno::EBUSY) => return Err(status(Errno::EEXIST)),
+                    Err(errno) => return Err(status(errno)),
+                };
                 let pool_check = Arc::clone(&pool);
                 let host = Arc::clone(&self.daemon.host);
                 let still_exists = cells::blocking(move || {
@@ -1041,24 +1046,26 @@ impl Cladefsd for Control {
                     return Err(status(Errno::EEXIST));
                 }
             }
-            let disk = pool.pick_disk().map_err(status)?;
-            let disk_dir = Arc::clone(&disk);
-            let final_path = cells::blocking(move || {
-                crate::disks::DiskPool::ensure_tenant_dir(&disk_dir, tenant)?;
-                Ok(crate::disks::DiskPool::cell_path(&disk_dir, target_id))
-            })
-            .await
-            .map_err(status)?;
-            let made = cells::create(
+            // Stage explicit-ID creation before publishing the canonical `<TENANT>/<CELL>`
+            // directory so a crash mid-creation never leaves an unmarked partial directory that
+            // blocks retries with `EEXIST` (review 341 #2028).
+            let (disk, staging) = stage_for(&self.daemon, tenant).await?;
+            let made = match cells::create(
                 &self.daemon,
-                final_path.clone(),
+                staging.clone(),
                 capacity,
                 target_id,
                 (token, kind, fast_wal, upload_interval, false),
             )
             .await
-            .map_err(status)?;
-            pool.register_cell(made, final_path);
+            {
+                Ok(made) => made,
+                Err(err) => {
+                    cleanup_staging(&self.daemon, staging).await;
+                    return Err(status(err));
+                }
+            };
+            let _ = commit_staged(&self.daemon, disk, made, staging).await?;
             return Ok(Response::new(CreateCellResponse { tenant: made.tenant, cell: made.id }));
         }
         let (disk, staging) = stage_for(&self.daemon, tenant).await?;

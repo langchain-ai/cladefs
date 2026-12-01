@@ -1800,6 +1800,27 @@ pub(super) mod target {
         Ok(Some((taking, entry)))
     }
 
+    fn note_taken_held(
+        host: &ephemeral_host::Host,
+        child: CellId,
+        migration: u64,
+    ) -> Result<Option<Entry>, Status> {
+        local_cell::upload::blocking(|| -> Result<Option<Entry>, Status> {
+            let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(None) };
+            let its = match entry.migrating {
+                None => true,
+                Some(Migrating::Receiving { id, .. }) => id == migration,
+                Some(Migrating::HandedOver { .. }) => false,
+            };
+            if its {
+                let taken = Entry { migrating: None, ..entry };
+                host.note(&taken).map_err(|err| status("noting the cell", err))?;
+                return Ok(Some(taken));
+            }
+            Ok(None)
+        })
+    }
+
     /// Notes, durably, the cell migration `migration`, accepted, took as taken: its entry written
     /// again, unless the cell went on since. A noting that failed, or whose sync did, is made good
     /// so before the acceptance is answered again or forgotten (boards 5721, 5734): forgotten
@@ -1816,20 +1837,7 @@ pub(super) mod target {
             return Ok(None);
         };
         let _taking = taking(daemon, child).await;
-        local_cell::upload::blocking(|| -> Result<Option<Entry>, Status> {
-            let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(None) };
-            let its = match entry.migrating {
-                None => true,
-                Some(Migrating::Receiving { id, .. }) => id == migration,
-                Some(Migrating::HandedOver { .. }) => false,
-            };
-            if its {
-                let taken = Entry { migrating: None, ..entry };
-                host.note(&taken).map_err(|err| status("noting the cell", err))?;
-                return Ok(Some(taken));
-            }
-            Ok(None)
-        })
+        note_taken_held(host, child, migration)
     }
 
     /// Notes migration `migration` heard of now (board 5734, board 11653). Never revives a
@@ -2892,14 +2900,20 @@ pub(super) mod target {
     /// more (board 5734). The cell noted taken first, durably ([`noted_taken`]).
     pub(crate) async fn release(daemon: &Arc<Daemon>, migration: u64) -> Result<(), Status> {
         let Ok(host) = ephemeral_host::host_on(&daemon.host) else { return Ok(()) };
-        // Only clear in-memory transfer state when `migration` was actually accepted; a premature
-        // `Release` for an active `Receiving` migration remains an idempotent no-op (review 339
-        // #2024).
-        if noted_taken(daemon, &host, migration).await?.is_some()
-            || local_cell::upload::blocking(|| host.accepted(migration)).map_err(journal)?
-        {
-            forget(daemon, migration);
+        // Return immediately when no acceptance record exists so a premature `Release` never
+        // discards an active `Receiving` transfer or races to unlink a concurrent `host.accept`
+        // before `host.note(&taken)` runs (review 339 #2024, review 341 #2026).
+        let Some(child) =
+            local_cell::upload::blocking(|| host.accepted_cell(migration)).map_err(journal)?
+        else {
+            return Ok(());
+        };
+        let _taking = taking(daemon, child).await;
+        if !local_cell::upload::blocking(|| host.accepted(migration)).map_err(journal)? {
+            return Ok(());
         }
+        let _ = note_taken_held(&host, child, migration)?;
+        forget(daemon, migration);
         local_cell::upload::blocking(|| host.release(migration))
             .map_err(|err| status("forgetting it accepted", err))
     }
@@ -4271,7 +4285,9 @@ pub(super) mod target {
                 .await
                 .unwrap()
             });
-            let origin = host.entry(child).unwrap().expect("forked ephemeral entry").origin;
+            let entry = host.entry(child).unwrap().expect("forked ephemeral entry");
+            let origin = entry.origin;
+            let bucket = entry.bucket;
             // Remove the source's journal entry on `host` since this test uses one `host`
             // instance to simulate the target receiving `child` from another host.
             host.forget(child).unwrap();
@@ -4282,6 +4298,7 @@ pub(super) mod target {
                 parent_cell: origin.parent.id,
                 at: origin.at,
                 parent_epoch: origin.epoch,
+                bucket,
                 epoch,
                 ..prepare_of(migration, to)
             };
@@ -4733,6 +4750,17 @@ pub(super) mod target {
                     .unwrap();
             daemon.disk_pool.set(std::sync::Arc::new(pool)).ok().unwrap();
             let (host, root) = target_host(&daemon, dir.path());
+            // Use a shared local `file://` bucket so separate `Daemon::new()` instances
+            // (`no_journal_daemon`, `fresh_daemon`) observe the exact same bucket state and
+            // ephemeral GC references as `daemon`.
+            let bucket_dir = root.join("bucket");
+            std::fs::create_dir_all(&bucket_dir).unwrap();
+            let bucket_url = format!("file://{}", bucket_dir.display());
+            // SAFETY: each test runs in its own nextest/bazel process before spawning worker
+            // threads that read `CLADEFSD_BUCKET`.
+            unsafe {
+                std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+            }
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
 
             let m1 = 0x71;
@@ -4887,6 +4915,7 @@ pub(super) mod target {
                 parent_cell: origin.parent.id,
                 at: origin.at,
                 parent_epoch: origin.epoch,
+                bucket: bucket_url,
                 epoch: 2,
                 ..prepare_of(0x73, Path::new(""))
             };
@@ -4901,6 +4930,17 @@ pub(super) mod target {
             // absent journal entry, removing `canonical_a` completely.
             runtime.block_on(crate::cells::drop_here(&daemon, canonical_a.clone())).unwrap();
             assert!(!canonical_a.exists(), "DropCell retry must finish deleting canonical_a");
+
+            // #2029: Now that the bucket reference for `child` has been retired, `other_copy`
+            // (which still has `store.deleted` and `local-checkpoint`, matching an upgrade from a
+            // pre-fix daemon that stopped between `store` rename and checkpoint removal) must
+            // delete cleanly instead of returning `EBUSY` indefinitely.
+            assert!(
+                other_copy.join(local_cell::LOCAL_CHECKPOINT).exists(),
+                "other_copy still carries local-checkpoint for upgrade-recovery check"
+            );
+            runtime.block_on(crate::cells::drop_here(&daemon, other_copy.clone())).unwrap();
+            assert!(!other_copy.exists(), "already-retired upgraded fork must delete cleanly");
         }
     }
 }

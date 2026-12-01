@@ -544,10 +544,13 @@ pub fn remove_local_checkpoint_host(cell_dir: &Path) -> std::io::Result<()> {
 }
 
 /// cladefs: if `cell_dir` has a `store.deleted` description (a deletion committed by
-/// [`commit_delete_host`] or [`remove_cell_dir_on`]) for an ephemeral cell, returns its `CellId`;
-/// returns `Ok(None)` if `store.deleted` is absent or belongs to a bucket-backed cell. Refuses
-/// symlinks, non-regular files, and oversized descriptions (review 337 #2006/#2007).
-pub fn host_deleted_ephemeral_cell(cell_dir: &Path) -> Result<Option<CellId>, Error> {
+/// [`commit_delete_host`] or [`remove_cell_dir_on`]) for an ephemeral cell, returns its
+/// `(CellId, Option<bucket_url>)`; returns `Ok(None)` if `store.deleted` is absent or belongs to a
+/// bucket-backed cell. Refuses symlinks, non-regular files, and oversized descriptions (review 337
+/// #2006/#2007, review 341 #2029).
+pub fn host_deleted_ephemeral_cell(
+    cell_dir: &Path,
+) -> Result<Option<(CellId, Option<String>)>, Error> {
     let deleted = cell_dir.join(DELETED);
     let text = match read_bounded_description(&deleted) {
         Ok(text) => text,
@@ -567,7 +570,7 @@ pub fn host_deleted_ephemeral_cell(cell_dir: &Path) -> Result<Option<CellId>, Er
         }
     };
     let parsed = CellFile::parse(&text)?;
-    Ok(parsed.ephemeral.then_some(parsed.cell))
+    Ok(parsed.ephemeral.then_some((parsed.cell, parsed.bucket)))
 }
 
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.

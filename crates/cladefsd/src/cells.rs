@@ -1851,7 +1851,7 @@ async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, Errno> {
                 Ok(cell) => Ok(Some(cell)),
                 Err(err) if not_found(&err) => match local_cell::host_deleted_ephemeral_cell(&peek)
                 {
-                    Ok(cell) => Ok(cell),
+                    Ok(found) => Ok(found.map(|(cell, _)| cell)),
                     Err(err) => {
                         log::warn!(
                             "cladefsd: reading {} deleted description: {err:#}",
@@ -1867,7 +1867,7 @@ async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, Errno> {
             },
             Ok(false) => Ok(None),
             Err(err) if not_found(&err) => match local_cell::host_deleted_ephemeral_cell(&peek) {
-                Ok(cell) => Ok(cell),
+                Ok(found) => Ok(found.map(|(cell, _)| cell)),
                 Err(err) => {
                     log::warn!("cladefsd: reading {} deleted description: {err:#}", peek.display());
                     Err(Errno::EIO)
@@ -2045,7 +2045,7 @@ fn check_ephemeral_owned(
         Err(err) if not_found(&err) => {
             if !require_journal {
                 match local_cell::host_deleted_ephemeral_cell(path) {
-                    Ok(Some(cell)) => {
+                    Ok(Some((cell, _))) => {
                         if let Ok(eph) = cladefs_core::ephemeral_host::host_on(host) {
                             match eph.entry(cell) {
                                 Ok(Some(entry)) if same_dir_checked(&entry.path, path)? => {

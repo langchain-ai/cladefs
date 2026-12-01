@@ -1610,16 +1610,20 @@ async fn retire_deleted_ephemeral(
     Ok(())
 }
 
-/// Whether `path` (whose `store` is already absent / renamed to `store.deleted`) still carries a
-/// `local-checkpoint` naming a parent origin, read directly via `HostDir` without requiring
-/// `store` (review 339 #2021).
-fn deleted_ephemeral_has_parent_checkpoint(
+/// Returns the parent [`bucket_cell::layout::Origin`] of `path` (whose `store` is already absent /
+/// renamed to `store.deleted`) if it still carries a `local-checkpoint` naming a parent, read
+/// directly via `HostDir` without requiring `store` (review 339 #2021, review 341 #2029).
+fn deleted_ephemeral_parent_origin(
     host: &crate::Host,
     path: &Path,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Option<bucket_cell::layout::Origin>> {
     let dir = local_cell::HostDir::new_on(host.local(), path)?;
     match local_cell::LocalCheckpoint::read(&dir) {
-        Ok(cp) => Ok(cp.parent().is_some()),
+        Ok(cp) => Ok(cp.parent().map(|parent| bucket_cell::layout::Origin {
+            parent: parent.cell,
+            at: parent.at,
+            epoch: parent.epoch,
+        })),
         Err(err)
             if err.chain().any(|cause| {
                 cause
@@ -1627,7 +1631,7 @@ fn deleted_ephemeral_has_parent_checkpoint(
                     .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
             }) =>
         {
-            Ok(false)
+            Ok(None)
         }
         Err(err) => Err(err),
     }
@@ -1817,49 +1821,72 @@ pub async fn delete_on(
     let described = upload::blocking(|| host_fs::exists(path.join(local_cell::DESCRIPTION)))
         .map_err(Error::new)?;
     if !described
-        && let Some(cell) = upload::blocking(|| local_cell::host_deleted_ephemeral_cell(path))
-            .map_err(Error::new)?
+        && let Some((cell, bucket_url)) =
+            upload::blocking(|| local_cell::host_deleted_ephemeral_cell(path))
+                .map_err(Error::new)?
     {
-        match crate::ephemeral_host::host_on(host_ctx) {
-            Ok(eph) => {
-                let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
-                match existing {
-                    Some(existing)
-                        if upload::blocking(|| same_dir(&existing.path, path))
-                            .map_err(Error::new)? =>
-                    {
-                        if existing.migrating.is_some() {
-                            return Err(Errno::EBUSY.into());
-                        }
-                        retire_deleted_ephemeral(path, &eph, &existing)
-                            .await
-                            .map_err(Error::new)?;
-                    }
-                    _ => {
-                        if upload::blocking(|| {
-                            deleted_ephemeral_has_parent_checkpoint(host_ctx, path)
-                        })
-                        .map_err(Error::new)?
-                        {
-                            return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(
-                                format!(
-                                    "ephemeral fork {cell} at {} has pending retirement with no \
-                                     matching owning journal entry",
-                                    path.display()
-                                ),
-                            )));
-                        }
-                    }
+        let mut owned_incarnation = None;
+        let mut retired_from_journal = false;
+        if let Ok(eph) = crate::ephemeral_host::host_on(host_ctx) {
+            owned_incarnation = Some(eph.incarnation());
+            let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
+            if let Some(existing) = existing
+                && upload::blocking(|| same_dir(&existing.path, path)).map_err(Error::new)?
+            {
+                if existing.migrating.is_some() {
+                    return Err(Errno::EBUSY.into());
                 }
+                retire_deleted_ephemeral(path, &eph, &existing).await.map_err(Error::new)?;
+                retired_from_journal = true;
             }
-            Err(errno) => {
-                if upload::blocking(|| deleted_ephemeral_has_parent_checkpoint(host_ctx, path))
+        }
+        // If no matching owning journal entry retired this directory, check whether
+        // `local-checkpoint` still names a parent. If so, query the bucket:
+        // - If any ephemeral GC reference for `(origin, cell)` still exists in the bucket,
+        //   retirement is genuinely pending on another/original journal -> refuse with `EBUSY`
+        //   (review 339 #2021).
+        // - If no ephemeral GC reference exists in the bucket (e.g. upgraded after an older
+        //   daemon retired the journal entry and renamed `store -> store.deleted` before
+        //   removing `local-checkpoint`), clean up any residual index entry for this incarnation
+        //   and allow directory removal to complete (review 341 #2029).
+        if !retired_from_journal
+            && let Some(origin) =
+                upload::blocking(|| deleted_ephemeral_parent_origin(host_ctx, path))
                     .map_err(Error::new)?
-                {
-                    return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
-                        "deleting ephemeral cell {cell}: no CLADEFSD_EPHEMERAL: {errno}"
-                    ))));
-                }
+        {
+            let opened_bucket = match bucket {
+                Some(_) => None,
+                None => match bucket_url {
+                    Some(url) => Some(
+                        bucket_loaded_on(host_ctx, &url)
+                            .await
+                            .with_context(|| format!("opening bucket {url}"))
+                            .map_err(Error::new)?,
+                    ),
+                    None => {
+                        return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
+                            "ephemeral fork {cell} at {} has pending checkpoint and no bucket URL",
+                            path.display()
+                        ))));
+                    }
+                },
+            };
+            let target_bucket =
+                bucket.or(opened_bucket.as_deref()).expect("bucket or opened_bucket is present");
+            let has_ref =
+                bucket_cell::lifecycle::has_ephemeral_reference(target_bucket, origin, cell)
+                    .await
+                    .map_err(|err| Error::new(bucket_cell::Error::from(err)))?;
+            if has_ref {
+                return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
+                    "ephemeral fork {cell} at {} still has an active bucket reference",
+                    path.display()
+                ))));
+            }
+            if let Some(incarnation) = owned_incarnation {
+                bucket_cell::lifecycle::unrefer_ephemeral(target_bucket, origin, incarnation, cell)
+                    .await
+                    .map_err(|err| Error::new(bucket_cell::Error::from(err)))?;
             }
         }
         return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;

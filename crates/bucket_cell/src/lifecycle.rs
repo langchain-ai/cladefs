@@ -630,6 +630,24 @@ mod full_ops {
         bucket::delete(bucket, &index).await
     }
 
+    /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
+    /// for `child` forked from `origin` (review 341 #2029).
+    pub async fn has_ephemeral_reference(
+        bucket: &impl Bucket,
+        origin: Origin,
+        child: CellId,
+    ) -> Result<bool, bucket::Refused> {
+        let prefix = layout::origin(origin.parent, origin.at);
+        let listed = bucket::list(bucket, &prefix).await?;
+        Ok(listed.iter().any(|meta| {
+            matches!(
+                layout::kind(&meta.key),
+                layout::Kind::Ephemeral { parent, at, child: found, .. }
+                    if parent == origin.parent && at == origin.at && found == child
+            )
+        }))
+    }
+
     /// cladefs: the numbers of the buckets an ephemeral cell's reference may be in, as `bucket`'s
     /// root says (board 8517): every bucket its copy of the registry records, its own, and
     /// [`crate::identity::NAMED`], the number of the cells tests name, which stay in the bucket asked.
@@ -1054,8 +1072,8 @@ mod full_ops {
 pub use full_ops::{
     Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission, delete_unpromoted,
     ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral, fork_version,
-    fork_version_keyed, promote_ephemeral, refer_ephemeral, referenced_at, transfer_promotion,
-    unrefer_ephemeral,
+    fork_version_keyed, has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at,
+    transfer_promotion, unrefer_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so
