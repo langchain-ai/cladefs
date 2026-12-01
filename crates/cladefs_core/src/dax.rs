@@ -1595,6 +1595,12 @@ impl Window {
     /// staying. cladefs: a tenant's copy of an extent moved to the default arena, which every VM
     /// process may read, so that the window faults on nothing of the copy, which goes (TASK-234).
     pub fn rebind(self: &Arc<Self>, from: &Arc<dyn Source>, to: Arc<dyn Source>) {
+        // Same-source rebind is a no-op; running `to.mapped(self)` followed by `from.unmapped(self)`
+        // on identical sources would unregister this window while `by_source` kept the mapping
+        // (review 282 finding 1624).
+        if source_identity(from) == source_identity(&to) {
+            return;
+        }
         let ps = page_size();
         let dropped = {
             let mut state = self.state.with(Mutex::lock);

@@ -219,6 +219,10 @@ pub struct ExtentStore {
 }
 
 impl ExtentStore {
+    /// Maximum DAX window BAR size that fits in the machine's 64-bit PCI MMIO aperture (256 GiB;
+    /// board 15121, review 282 finding 1623).
+    pub const MAX_DAX_WINDOW_SIZE: u64 = crate::arch::layout::PCI_MMIO64_SIZE;
+
     /// A device of tag `tag` on `cell`, made with `capacity` bytes if it is new, its ID its tag,
     /// without a DAX window, its syncs waiting for the bucket.
     pub fn new(tag: impl Into<String>, cell: impl Into<ExtentCell>, capacity: u64) -> Self {

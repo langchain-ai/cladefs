@@ -100,6 +100,10 @@ impl BackendMemory {
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
+        // Track usable mapped ranges (`Entry::File` and `Entry::Zeros`) across all initial
+        // `ToVmm::Map` frames so `Ready` is rejected unless region 0 is completely covered
+        // (board 15106, review 282 finding 1622).
+        let mut covered: Vec<Range<u64>> = Vec::new();
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&stream).map_err(|e| e.to_string())?;
             match message {
@@ -111,8 +115,27 @@ impl BackendMemory {
                     };
                     protocol::send(&stream, &answer, &[]).map_err(|e| e.to_string())?;
                     applied?;
+                    for entry in &entries {
+                        match *entry {
+                            Entry::File { offset, len, .. } | Entry::Zeros { offset, len } => {
+                                add_range(&mut covered, offset..offset + len);
+                            }
+                            Entry::None { offset, len } => {
+                                remove_range(&mut covered, offset..offset + len);
+                            }
+                            Entry::Lazy { .. } => {}
+                        }
+                    }
                 }
-                ToVmm::Ready => break,
+                ToVmm::Ready => {
+                    if size > 0 && (covered.len() != 1 || covered[0] != (0..size as u64)) {
+                        return Err(format!(
+                            "the memory backend sent Ready before covering all {size} bytes of \
+                             guest RAM (covered {covered:#x?})"
+                        ));
+                    }
+                    break;
+                }
                 other => {
                     return Err(format!("the memory backend sent {other:?} before it was ready"));
                 }
@@ -545,20 +568,64 @@ mod tests {
             .unwrap();
             let (reply, _) = protocol::recv::<FromVmm>(&stream).unwrap();
             assert!(matches!(reply, FromVmm::MapRefused { id: 1, .. }), "got {reply:?}");
-            // Backend sends Ready anyway despite the refused Map.
-            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
-            // Keep socket open briefly until client finishes connect.
+            // Backend attempts to send Ready anyway despite the refused Map; client may already
+            // have closed the socket after returning the refusal error (review 282 finding 1629).
+            let _ = protocol::send(&stream, &ToVmm::Ready, &[]);
             let _ = protocol::recv::<FromVmm>(&stream);
         });
 
         let connected = BackendMemory::connect(&sock, size, || {});
         let is_err = connected.is_err();
         drop(connected);
-        let _ = server.join();
+        server.join().unwrap();
         assert!(
             is_err,
             "BackendMemory::connect returned Ok after refusing a ToVmm::Map before Ready"
         );
+    }
+
+    /// Regression test (board 15106, review 282 finding 1622): `BackendMemory::connect` must
+    /// refuse `ToVmm::Ready` if the backend omitted any range of guest RAM (or left a gap after an
+    /// `Entry::None`).
+    #[test]
+    fn connect_must_reject_ready_with_incomplete_ram_coverage() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("gap.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let page = cladefs::pages::page_size();
+        let size = (4 * page) as usize;
+
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let (msg, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            assert!(matches!(msg, FromVmm::Handshake { .. }));
+            // Map only pages 0..2 and 3..4, leaving page 2..3 uncovered.
+            protocol::send(
+                &stream,
+                &ToVmm::Map {
+                    id: 1,
+                    region: 0,
+                    entries: vec![
+                        Entry::Zeros { offset: 0, len: 2 * page },
+                        Entry::Zeros { offset: 3 * page, len: page },
+                    ],
+                },
+                &[],
+            )
+            .unwrap();
+            let (reply, _) = protocol::recv::<FromVmm>(&stream).unwrap();
+            assert!(matches!(reply, FromVmm::Mapped { id: 1 }), "got {reply:?}");
+            protocol::send(&stream, &ToVmm::Ready, &[]).unwrap();
+            let _ = protocol::recv::<FromVmm>(&stream);
+        });
+
+        let err = BackendMemory::connect(&sock, size, || {})
+            .err()
+            .expect("Ready with uncovered RAM gap must be rejected");
+        server.join().unwrap();
+        assert!(err.contains("before covering all"), "unexpected error: {err}");
     }
 
     /// `apply` must reject `Entry::File` ranges extending past the backing file's length so

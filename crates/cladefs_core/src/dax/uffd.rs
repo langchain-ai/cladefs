@@ -3174,9 +3174,9 @@ impl<H: HostMemory> SecondStage for UffdSecondStage<H> {
                             start_off.max(at * page_size),
                             end_off.min((at + 1) * page_size),
                         );
-                        pages.update(at..at + 1, |slice| {
-                            slice[0].mapped_mask &= !mask;
-                        });
+                        // `mapped_mask` is not indexed by `Pages::runs`, so mutate directly under
+                        // the lock without rebuilding run ranges per page (review 282 finding 1627).
+                        pages.pages[at].mapped_mask &= !mask;
                     }
                     at += 1;
                     continue;

@@ -188,7 +188,7 @@ enum MemoryFrom {
 /// An extent store device's cell in the loaded machine, and its daemon's socket.
 struct Override {
     id: String,
-    path_on_host: String,
+    path_on_host: Option<String>,
     cladefsd_socket: Option<String>,
 }
 
@@ -344,33 +344,25 @@ impl Vmm {
             format!("{} is no snapshot of libmachine-firecracker's: {e}", load.snapshot.display())
         })?;
         let mut config = snapshot.config();
-        // Resolve the post-override socket per device so multi-device snapshots can move all
-        // devices together onto a new daemon socket while still rejecting genuine mixed-daemon
-        // configurations (board 15190).
+        // Resolve the final post-override socket per device (applying repeated overrides in order,
+        // matching Firecracker) so multi-device snapshots can move all devices onto one new daemon
+        // socket while still rejecting genuine mixed-daemon configurations (board 15190, review
+        // 282 findings 1625 & 1626).
         let mut device_sockets: std::collections::HashMap<String, Option<String>> = config
             .extent_stores
             .iter()
             .map(|store| (store.id.clone(), kept.cladefsd_socket.clone()))
             .collect();
-        let mut overridden_socket: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
         for o in &load.overrides {
             let store = (config.extent_stores.iter_mut())
                 .find(|store| store.id == o.id)
                 .ok_or_else(|| format!("the snapshot has no extent store device {:?}", o.id))?;
-            store.cell = ExtentCell::from_path_on_host(&o.path_on_host);
+            if let Some(path) = &o.path_on_host {
+                store.cell = ExtentCell::from_path_on_host(path);
+            }
             if let Some(socket) = &o.cladefsd_socket {
-                let entry = device_sockets.get_mut(&o.id).expect("device tracked above");
-                if !overridden_socket.insert(o.id.clone())
-                    && let Some(prev) = entry
-                    && prev != socket
-                {
-                    return Err(format!(
-                        "extent devices on two daemons ({prev}, {socket}) aren't supported"
-                    )
-                    .into());
-                }
-                *entry = Some(socket.clone());
+                *device_sockets.get_mut(&o.id).expect("device tracked above") =
+                    Some(socket.clone());
             }
         }
         if !config.extent_stores.is_empty() {
@@ -852,7 +844,7 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                 .map(|o| {
                     Ok(Override {
                         id: string(o, "id")?,
-                        path_on_host: string(o, "path_on_host")?,
+                        path_on_host: o["path_on_host"].as_str().map(str::to_owned),
                         cladefsd_socket: o["cladefsd_socket"].as_str().map(str::to_owned),
                     })
                 })
@@ -964,23 +956,32 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let snap = dir.path().join("vm.snap");
         write_two_device_snapshot(&snap, "/old/cladefsd.sock");
+        let missing_backend = dir.path().join("missing-backend.sock");
 
         let new_sock = "/new/cladefsd.sock".to_owned();
         let load = Load {
-            snapshot: snap,
-            memory: MemoryFrom::Backend(dir.path().join("missing-backend.sock")),
+            snapshot: snap.clone(),
+            memory: MemoryFrom::Backend(missing_backend.clone()),
             resume: false,
             vsock: None,
             overrides: vec![
                 Override {
                     id: "dev0".into(),
-                    path_on_host: "cell:1:10".into(),
+                    path_on_host: Some("cell:1:10".into()),
+                    cladefsd_socket: Some("/intermediate/cladefsd.sock".into()),
+                },
+                // Repeated override on the same device: final socket matches dev1 (review 282
+                // finding 1625).
+                Override {
+                    id: "dev0".into(),
+                    path_on_host: None,
                     cladefsd_socket: Some(new_sock.clone()),
                 },
+                // Socket-only override with `path_on_host: None` (review 282 finding 1626).
                 Override {
                     id: "dev1".into(),
-                    path_on_host: "cell:1:11".into(),
-                    cladefsd_socket: Some(new_sock),
+                    path_on_host: None,
+                    cladefsd_socket: Some(new_sock.clone()),
                 },
             ],
         };
@@ -989,9 +990,61 @@ mod tests {
             Err(Ending::Failed(why) | Ending::DaemonLost(why)) => why,
         };
         assert!(
-            !err.contains("two daemons"),
-            "override validation falsely rejected single new socket across 2 devices: {err}"
+            err.contains("connecting to the memory backend")
+                && err.contains("missing-backend.sock"),
+            "override validation did not reach backend connect (review 282 finding 1630): {err}"
         );
+
+        // Genuinely mixed final sockets across two devices must still be rejected.
+        let mixed = Load {
+            snapshot: snap,
+            memory: MemoryFrom::Backend(missing_backend),
+            resume: false,
+            vsock: None,
+            overrides: vec![
+                Override {
+                    id: "dev0".into(),
+                    path_on_host: Some("cell:1:10".into()),
+                    cladefsd_socket: Some(new_sock),
+                },
+                Override {
+                    id: "dev1".into(),
+                    path_on_host: Some("cell:1:11".into()),
+                    cladefsd_socket: Some("/other/cladefsd.sock".into()),
+                },
+            ],
+        };
+        let mixed_err = match Vmm::load(mixed, &Interrupt(Arc::default())) {
+            Ok(_) => panic!("mixed sockets must be rejected"),
+            Err(Ending::Failed(why) | Ending::DaemonLost(why)) => why,
+        };
+        assert!(
+            mixed_err.contains("two daemons"),
+            "expected two-daemons refusal for mixed final sockets, got: {mixed_err}"
+        );
+
+        // Verify HTTP decoder accepts socket-only `cladefs_overrides` without `path_on_host`.
+        let body = serde_json::to_vec(&serde_json::json!({
+            "snapshot_path": "/tmp/snap",
+            "mem_file_path": "/tmp/mem",
+            "cladefs_overrides": [
+                { "id": "dev0", "cladefsd_socket": "/new/cladefsd.sock" }
+            ]
+        }))
+        .unwrap();
+        let parsed =
+            action("PUT", "/snapshot/load", &body).expect("socket-only override must parse");
+        match parsed {
+            Action::Load(parsed) => {
+                assert_eq!(parsed.overrides.len(), 1);
+                assert_eq!(parsed.overrides[0].path_on_host, None);
+                assert_eq!(
+                    parsed.overrides[0].cladefsd_socket.as_deref(),
+                    Some("/new/cladefsd.sock")
+                );
+            }
+            _ => panic!("expected Action::Load"),
+        }
     }
 
     #[test]
