@@ -79,6 +79,24 @@ impl Rig {
         stream
     }
 
+    /// Connects and sends `token`, permitting `BrokenPipe`/`ConnectionReset` when the daemon
+    /// deliberately closes connections past `MAX_PENDING` (review 306 finding 1791).
+    fn try_stream_with_token(&self, token: &[u8; doc4::STREAM_TOKEN_LEN]) -> Option<UnixStream> {
+        let mut stream = UnixStream::connect(&self.listener).ok()?;
+        match stream.write_all(token) {
+            Ok(()) => Some(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                None
+            }
+            Err(err) => panic!("unexpected error writing stream token: {err}"),
+        }
+    }
+
     /// Ends the connection, and checks the daemon served it to its end.
     fn finish(self) {
         drop(self.cell);
@@ -336,14 +354,17 @@ fn streams_past_the_protocols_bounds_are_closed() {
 #[cfg(target_os = "linux")]
 #[test]
 fn audit_authenticated_reconnects_spawn_unbounded_threads() {
-    let rig = Rig::new();
-    // Hold stream 1's request in flight by opening a stream whose request is blocked on a tight
-    // tenant in-flight budget (or by filling stream 1's reply path after sending requests).
-    // Even simpler: set tenant in-flight limit to 1 byte so stream 1's INFO request parks in
-    // `take_in_flight` while we open 40 authenticated streams that all drop `Pending` immediately
-    // and park in `streaming.wait_idle()` (2 OS threads each = 80+ threads).
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const TEST_TOKEN: [u8; doc4::STREAM_TOKEN_LEN] = *b"board 15067 key!";
+    let probe = crate::server::stream::test_hooks::register(TEST_TOKEN);
+    let rig = Rig::configured_with_token(None, false, TEST_TOKEN);
+    // Hold stream 1's request in flight by setting tenant in-flight limit to 1 byte so stream 1's
+    // INFO request parks in `take_in_flight`, keeping `streaming.in_flight == 1` while we open 40
+    // authenticated streams in a burst (board 15067, review 306 finding 1791).
     let info = bytes::<()>(doc4::VIRTIO_EXTENT_T_INFO, 0, None, &[]);
-    let mut first = rig.stream();
+    let mut first = rig.stream_with_token(&TEST_TOKEN);
     // Warm up and verify the stream works.
     assert_eq!(request(&mut first, &info, size_of::<Info>() + RESPONSE).1, 0);
 
@@ -352,10 +373,14 @@ fn audit_authenticated_reconnects_spawn_unbounded_threads() {
     tenant.in_flight().add(1);
 
     // Send a request on `first`; its readable+writable > 1 while `held == 1` so it parks in
-    // `take_in_flight`, keeping `streaming.in_flight == 1`.
+    // `take_in_flight`, keeping `streaming.in_flight == 1`. Synchronize deterministically on
+    // admission before launching the reconnect burst (review 306 finding 1791).
     send(&mut first, 1, &info, size_of::<Info>() + RESPONSE);
-    // Give the reader thread a moment to admit the request.
-    std::thread::sleep(std::time::Duration::from_millis(50));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while probe.admitted.load(Ordering::Acquire) < 2 {
+        assert!(Instant::now() < deadline, "first stream INFO was not admitted within 5s");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 
     let count_stream_threads = || -> usize {
         std::fs::read_dir("/proc/self/task")
@@ -370,9 +395,11 @@ fn audit_authenticated_reconnects_spawn_unbounded_threads() {
 
     let mut extra = Vec::new();
     for _ in 0..40 {
-        extra.push(rig.stream());
+        if let Some(stream) = rig.try_stream_with_token(&TEST_TOKEN) {
+            extra.push(stream);
+        }
     }
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    std::thread::sleep(Duration::from_millis(150));
     let threads = count_stream_threads();
 
     // Release the blocked request so cleanup completes cleanly.
@@ -381,6 +408,7 @@ fn audit_authenticated_reconnects_spawn_unbounded_threads() {
     drop(extra);
     drop(first);
     rig.finish();
+    crate::server::stream::test_hooks::unregister(TEST_TOKEN);
 
     assert!(
         threads <= 24,

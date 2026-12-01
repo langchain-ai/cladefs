@@ -358,9 +358,10 @@ struct Fetcher {
 #[derive(Default)]
 struct Slot {
     held: Option<Held>,
-    /// The fetch going, which every call wanting a token for the audience meanwhile waits for:
-    /// one request of the authority however many ask (board 8475).
-    fetching: Option<Fetch>,
+    /// The fetch going, with its active waiter count serialized under `Tokens::slots`, so every
+    /// call wanting a token for the audience meanwhile shares one authority request and
+    /// cancellation/registration cannot race (board 8475, review 306 finding 1788).
+    fetching: Option<(Fetch, usize)>,
 }
 
 /// A fetch of a token, shared by those waiting for it.
@@ -604,8 +605,8 @@ impl Tokens {
     /// one the fetch going gets, or a fetch started now, which those asking meanwhile share
     /// (board 8475).
     async fn token(&self, audience: &'static str) -> Result<Zeroizing<String>, String> {
-        /// Clears `slot.fetching` if polling `fetch` panics or the sole waiter is cancelled,
-        /// preventing a poisoned `Shared` future from bricking future token fetches (board 15095).
+        /// Tracks an active waiter on `slot.fetching` under `Tokens::slots`, clearing the slot
+        /// only when the last registered waiter drops/cancels (review 306 finding 1788).
         struct ClearFetching<'a> {
             slots: &'a Mutex<HashMap<&'static str, Slot>>,
             audience: &'static str,
@@ -617,11 +618,13 @@ impl Tokens {
                 if !self.armed {
                     return;
                 }
-                if std::thread::panicking() || self.fetch.strong_count().is_some_and(|n| n <= 2) {
-                    let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(slot) = slots.get_mut(self.audience)
-                        && slot.fetching.as_ref().is_some_and(|going| going.ptr_eq(self.fetch))
-                    {
+                let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = slots.get_mut(self.audience)
+                    && let Some((going, waiters)) = &mut slot.fetching
+                    && going.ptr_eq(self.fetch)
+                {
+                    *waiters = waiters.saturating_sub(1);
+                    if *waiters == 0 || std::thread::panicking() {
                         slot.fetching = None;
                     }
                 }
@@ -640,8 +643,31 @@ impl Tokens {
                 return Ok(held.token.clone());
             }
             let fetcher = self.fetcher.clone();
-            let start = move || async move { fetcher.fetch(audience).await }.boxed().shared();
-            slot.fetching.get_or_insert_with(start).clone()
+            // Convert any unwind inside the shared fetch into `Err` BEFORE `.shared()` so
+            // `futures_util::future::Shared` never enters `POISONED` and strands parked waiters
+            // (review 306 finding 1789).
+            let start = move || {
+                let inner =
+                    std::panic::AssertUnwindSafe(async move { fetcher.fetch(audience).await });
+                inner
+                    .catch_unwind()
+                    .map(|res| match res {
+                        Ok(fetched) => fetched,
+                        Err(payload) => {
+                            let msg = payload
+                                .downcast_ref::<String>()
+                                .map(String::as_str)
+                                .or_else(|| payload.downcast_ref::<&str>().copied())
+                                .unwrap_or("unknown panic");
+                            Err(format!("token fetch panicked: {msg}"))
+                        }
+                    })
+                    .boxed()
+                    .shared()
+            };
+            let (going, waiters) = slot.fetching.get_or_insert_with(|| (start(), 0));
+            *waiters += 1;
+            going.clone()
         };
         let mut clear = ClearFetching { slots: &self.slots, audience, fetch: &fetch, armed: true };
         let fetched = fetch.clone().await;
@@ -650,7 +676,9 @@ impl Tokens {
         // the next call fetching anew.
         let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let slot = slots.entry(audience).or_default();
-        if slot.fetching.as_ref().is_some_and(|going| going.ptr_eq(&fetch)) {
+        if let Some((going, _)) = &slot.fetching
+            && going.ptr_eq(&fetch)
+        {
             slot.fetching = None;
             if let Ok(held) = &fetched {
                 slot.held = Some(held.clone());

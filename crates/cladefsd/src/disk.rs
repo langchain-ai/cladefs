@@ -665,24 +665,32 @@ pub fn line() -> String {
 /// is under pressure, each allotment on it refused past its share; none otherwise (TASK-539.10).
 /// What its cells in no allotment take, the default tenant's, comes off first.
 fn share(daemon: &Daemon, disk: &Arc<HostDisk>, allowance: u64, pressure: bool) {
+    // Fast O(N) clear when healthy (review 306 finding 1790).
+    if !pressure {
+        for allotment in footprint::allotments_on(daemon.host.local()) {
+            if Arc::ptr_eq(allotment.disk(), disk) {
+                allotment.set_share(None);
+            }
+        }
+        return;
+    }
     // Only live tenants registered on `daemon` receive weighted shares under pressure; any
-    // non-live allotment still kept alive by closed cells on disk has its share cleared and its
-    // bytes accounted for in `others` so revoked tenants never starve live tenants (board 15125).
+    // non-live allotment still kept alive by closed cells on disk has its share cleared in O(N)
+    // and its bytes accounted for in `others` so revoked tenants never starve live tenants
+    // (board 15125, review 306 finding 1790).
     let live_disks: Vec<_> = daemon.disk.registry.lock().unwrap().alive().collect();
     let on_disk: Vec<_> = allotments(&live_disks)
         .into_iter()
         .filter(|allotment| Arc::ptr_eq(allotment.disk(), disk))
         .collect();
+    let live_ptrs: std::collections::HashSet<usize> =
+        on_disk.iter().map(|allotment| Arc::as_ptr(allotment) as usize).collect();
     for allotment in footprint::allotments_on(daemon.host.local()) {
         if Arc::ptr_eq(allotment.disk(), disk)
-            && !on_disk.iter().any(|live| Arc::ptr_eq(live, &allotment))
+            && !live_ptrs.contains(&(Arc::as_ptr(&allotment) as usize))
         {
             allotment.set_share(None);
         }
-    }
-    if !pressure {
-        on_disk.iter().for_each(|allotment| allotment.set_share(None));
-        return;
     }
     let allotted: u64 = on_disk.iter().map(|allotment| allotment.charged()).sum();
     let others = disk.cells.charged().saturating_sub(allotted);

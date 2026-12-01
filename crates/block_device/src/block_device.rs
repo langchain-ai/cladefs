@@ -128,6 +128,10 @@ struct Inner {
     failed: Option<String>,
     /// How many pages are held, fetched ([`BlockDevice::fetch`]).
     fetches: u32,
+    /// Chunk ranges whose logical `mapped` bits were cleared after a failed `remap()` AND whose
+    /// fallback `window.unmap()` also failed, so old extents may still be physically mapped in the
+    /// window and must not be freed until a subsequent unmap succeeds (review 306 finding 1786).
+    stale_phys: Vec<Range<u64>>,
     flush_stats: FlushStats,
 }
 
@@ -249,6 +253,7 @@ impl BlockDevice {
             staged: None,
             failed: None,
             fetches: 0,
+            stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
         })
     }
@@ -269,6 +274,7 @@ impl BlockDevice {
             staged: None,
             failed: None,
             fetches: 0,
+            stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
         };
         let Some(root) = root else {
@@ -308,6 +314,13 @@ impl BlockDevice {
             return Ok(());
         }
         let mut inner = self.lock()?;
+        // Refuse closing while fetched pointers remain live so we never free extents or close the
+        // device behind active DAX window pointers (review 306 finding 1785).
+        ensure!(
+            inner.fetches == 0,
+            "closing block device while {} fetched page(s) remain held",
+            inner.fetches
+        );
         if inner.pages.changed() || inner.staged.is_some() {
             log::warn!("block_device: closed with changes not flushed, which are lost");
         }
@@ -323,11 +336,18 @@ impl BlockDevice {
                 }
             }
         }
+        if self.window.is_some() {
+            self.refresh(&mut inner);
+        }
         // What waits to be freed, which the last root names, so that a crash before the extent
         // device's closing seals the frees frees them again; not the list it names, which the
-        // next opening reads.
-        let dying = std::mem::take(&mut inner.dying);
-        inner.dying = block_on(free(&**self.device, &dying));
+        // next opening reads. If physical window unmapping still failed, leave `inner.dying` for
+        // recovery on reopen rather than freeing extents still physically mapped (review 306 #1786).
+        if self.window.is_none() || (inner.pages.stale_chunks() == 0 && inner.stale_phys.is_empty())
+        {
+            let dying = std::mem::take(&mut inner.dying);
+            inner.dying = block_on(free(&**self.device, &dying));
+        }
         block_on(self.device.close()).context("closing the device")
     }
 
@@ -398,8 +418,19 @@ impl BlockDevice {
                      {error:#}"
                 );
                 // What it was for, and what it mapped of it before it failed, read from the
-                // device: the chunks it took as stale among them, which the window may map as
-                // before the flushes that changed them.
+                // device: attempt to unmap the stale ranges physically, and track any range whose
+                // physical unmap also fails in `inner.stale_phys` so dying extents are not freed
+                // while still physically mapped (review 306 finding 1786).
+                for range in &changed {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    let (at, len) =
+                        (range.start * block_size, (range.end - range.start) * block_size);
+                    if window.unmap(at, len).is_err() {
+                        inner.stale_phys.push(range.clone());
+                    }
+                }
                 inner.pages.mark_mapped(changed.into_iter().map(|range| (range, false)));
             }
         }
@@ -409,7 +440,24 @@ impl BlockDevice {
     /// unless pages are held, fetched, which read as they were until given back, as SQLite's own
     /// unix VFS remaps nothing while pages are out.
     fn refresh(&self, inner: &mut Inner) {
-        if self.window.is_some() && inner.fetches == 0 && inner.pages.stale_chunks() > 0 {
+        let Some((window, _)) = self.window.as_ref() else { return };
+        if inner.fetches > 0 {
+            return;
+        }
+        if !inner.stale_phys.is_empty() {
+            let block_size = self.block_size();
+            let pending = std::mem::take(&mut inner.stale_phys);
+            for range in pending {
+                if range.is_empty() {
+                    continue;
+                }
+                let (at, len) = (range.start * block_size, (range.end - range.start) * block_size);
+                if window.unmap(at, len).is_err() {
+                    inner.stale_phys.push(range);
+                }
+            }
+        }
+        if inner.pages.stale_chunks() > 0 {
             let stale = inner.pages.take_stale();
             self.remap(inner, stale);
         }
@@ -724,11 +772,13 @@ impl BlockDevice {
         }
         // Mapped again a batch at a time: read from memory or the extent device meanwhile. Also
         // refresh when dying extents reached the free threshold and no fetched pointers are held,
-        // so stale window mappings are unmapped before freeing those extents (board 15081).
+        // so stale window mappings are unmapped before freeing those extents (board 15081,
+        // review 306 finding 1786).
         if inner.pages.stale_chunks() >= REMAP_BATCH
             || (self.window.is_some()
                 && inner.fetches == 0
-                && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT))
+                && (inner.list.is_some() || inner.dying.len() >= DYING_KEPT)
+                && (inner.pages.stale_chunks() > 0 || !inner.stale_phys.is_empty()))
         {
             self.refresh(inner);
         }
@@ -738,12 +788,14 @@ impl BlockDevice {
 
     /// Frees `inner.dying` once a full batch (or dying list) has accumulated, provided no DAX
     /// window can still map those extents or hold active `fetch()` pointers into them
-    /// (board 15081).
+    /// (board 15081, review 306 finding 1786).
     fn maybe_free_dying(&self, inner: &mut Inner) {
         if inner.failed.is_some() || inner.dying.is_empty() {
             return;
         }
-        if self.window.is_some() && (inner.fetches > 0 || inner.pages.stale_chunks() > 0) {
+        if self.window.is_some()
+            && (inner.fetches > 0 || inner.pages.stale_chunks() > 0 || !inner.stale_phys.is_empty())
+        {
             return;
         }
         if inner.list.is_some() || inner.dying.len() >= DYING_KEPT {
@@ -809,10 +861,23 @@ impl BlockDevice {
                 return Err(error);
             }
         }
-        inner.dying = dying;
+        let mut dying = dying;
         inner.list = list.map(|(extent, _)| extent);
         if self.window.is_none() {
+            inner.dying = dying;
             self.maybe_free_dying(inner);
+        } else {
+            // Superseded dying-list metadata extents are never mapped in the DAX window; reclaim
+            // the previous list as soon as the replacement root is durable so long-held fetches do
+            // not retain quadratic dying-list storage (review 306 finding 1787).
+            if let Some(old_list) = named {
+                let t_free = std::time::Instant::now();
+                if block_on(free(device, &[old_list])).is_empty() {
+                    dying.retain(|ext| *ext != old_list);
+                }
+                inner.flush_stats.free_ns += t_free.elapsed().as_nanos() as u64;
+            }
+            inner.dying = dying;
         }
         Ok(())
     }
@@ -1203,17 +1268,108 @@ mod tests {
         let ptr = blocks.fetch(0, BLOCK as u64).unwrap().expect("page 0 must be fetched");
         assert!(!ptr.is_null());
 
-        // Overwrite page 0 and flush past DYING_KEPT so `commit_root` runs `free(device, &dying)`.
-        for i in 0..=(DYING_KEPT as u8 + 2) {
-            blocks.write(0, &vec![i; BLOCK]).unwrap();
+        // Overwrite page 0 and flush past DYING_KEPT so `commit_root` runs with a dying list.
+        // Record the first dying-list extent and verify that a subsequent flush reclaims it
+        // immediately rather than accumulating superseded lists while fetched (review 306 #1787).
+        let flushes = DYING_KEPT + 10;
+        let mut first_list: Option<ExtentId> = None;
+        for i in 0..flushes {
+            blocks.write(0, &vec![i as u8; BLOCK]).unwrap();
             blocks.flush().unwrap();
+            if first_list.is_none() {
+                first_list = blocks.inner.lock().unwrap().list;
+            }
         }
+        let first_list = first_list.expect("expected flushes past DYING_KEPT to mint a dying list");
 
+        // Closing while a fetch is held must be refused without freeing the fetched extent
+        // (review 306 finding 1785).
+        assert!(
+            blocks.close().is_err(),
+            "close() must refuse while a fetched pointer is still held"
+        );
         let still_present = blocks.device().extents().contains(&fetched_extent);
+        assert!(
+            !blocks.device().extents().contains(&first_list),
+            "superseded dying-list extent {first_list:?} was not reclaimed while page was fetched"
+        );
         blocks.unfetch();
         assert!(
             still_present,
             "extent {fetched_extent:?} was freed on the extent device while still mapped and held by fetch()"
+        );
+        assert!(
+            !blocks.device().extents().contains(&fetched_extent),
+            "extent {fetched_extent:?} should be freed promptly after unfetch()"
+        );
+    }
+
+    /// Review 306 finding 1786: when `remap()` fails and fallback `window.unmap()` also fails,
+    /// dying extents must not be freed until a subsequent refresh successfully unmaps them.
+    #[test]
+    fn failed_remap_and_unmap_defers_dying_free_until_unmap_succeeds() {
+        use std::sync::atomic::AtomicBool;
+
+        struct FlakyWindow {
+            inner: crate::testing::CopyingWindow,
+            fail: Arc<AtomicBool>,
+        }
+        impl Window for FlakyWindow {
+            fn memory(&self) -> (std::ptr::NonNull<u8>, u64) {
+                self.inner.memory()
+            }
+            fn map(&self, device: &dyn Device, runs: &[Run]) -> Result<(), Error> {
+                if self.fail.load(Ordering::Acquire) {
+                    bail!("injected map failure");
+                }
+                self.inner.map(device, runs)
+            }
+            fn unmap(&self, at: u64, len: u64) -> Result<(), Error> {
+                if self.fail.load(Ordering::Acquire) {
+                    bail!("injected unmap failure");
+                }
+                self.inner.unmap(at, len)
+            }
+        }
+
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let fail = Arc::new(AtomicBool::new(false));
+        let window = Box::new(FlakyWindow {
+            inner: crate::testing::CopyingWindow::new(64 << 20, BLOCK as u32),
+            fail: fail.clone(),
+        });
+        let blocks =
+            BlockDevice::open_mapped(DeviceHolder::new(device), window, Options::default())
+                .unwrap();
+
+        blocks.write(0, &vec![0xAA; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        let runs = blocks.runs(0, BLOCK as u64).unwrap();
+        let Some(Contents::Extent { extent: first_extent, .. }) = runs[0].1 else {
+            panic!("expected an extent for page 0");
+        };
+        let ptr = blocks.fetch(0, BLOCK as u64).unwrap().expect("page 0 must be fetched");
+        assert!(!ptr.is_null());
+
+        for i in 0..=(DYING_KEPT + 2) {
+            blocks.write(0, &vec![i as u8; BLOCK]).unwrap();
+            blocks.flush().unwrap();
+        }
+        // Fail both map and unmap when unfetch triggers refresh().
+        fail.store(true, Ordering::Release);
+        blocks.unfetch();
+        assert!(
+            blocks.device().extents().contains(&first_extent),
+            "extent {first_extent:?} was freed even though both remap and fallback unmap failed"
+        );
+
+        // Once unmap recovers, the next flush refreshes `stale_phys` and frees the dying extents.
+        fail.store(false, Ordering::Release);
+        blocks.write(0, &vec![0xEE; BLOCK]).unwrap();
+        blocks.flush().unwrap();
+        assert!(
+            !blocks.device().extents().contains(&first_extent),
+            "extent {first_extent:?} should be freed once window unmap recovers"
         );
     }
 

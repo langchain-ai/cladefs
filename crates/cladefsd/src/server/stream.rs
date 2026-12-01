@@ -173,6 +173,7 @@ pub(crate) mod test_hooks {
     pub(crate) struct Probe {
         pub(crate) credit_waits: AtomicUsize,
         pub(crate) readers_exited: AtomicUsize,
+        pub(crate) admitted: AtomicUsize,
     }
 
     static PROBES: LazyLock<Mutex<HashMap<[u8; STREAM_TOKEN_LEN], Arc<Probe>>>> =
@@ -1289,6 +1290,10 @@ impl Connection {
             }
             let owed = Owed { tag, bytes: held, replies: Some(replies.clone()), held: None };
             let admitted = Admitted::new(&self.stream_admitted);
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                probe.admitted.fetch_add(1, Ordering::Release);
+            }
             let received = Received { ordered_only, readable: bytes, writable, owed, admitted };
             if let Some(work) = self.admit(Work::Stream(received)) {
                 // Its first poll here: a panic in it, which halted the cell and answered it
