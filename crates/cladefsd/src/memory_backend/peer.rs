@@ -66,6 +66,11 @@ mod linux {
             self.signal(libc::SIGKILL)
         }
 
+        /// Whether the connected peer is this process itself (in-process unit tests).
+        pub fn is_self(&self) -> bool {
+            self.pid as u32 == std::process::id()
+        }
+
         fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
             // SAFETY: pidfd_send_signal, of `signal` (none only checks), on the pidfd it holds.
             let sent = unsafe {

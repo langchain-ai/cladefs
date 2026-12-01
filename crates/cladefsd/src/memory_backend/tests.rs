@@ -729,27 +729,46 @@ fn faults_on_a_node_mapping_are_all_woken() {
     let (map, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     let ToVmm::Map { id, entries, .. } = map else { panic!("{map:?} in place of a map") };
 
-    // Record `second`'s kernel TID so we can observe it parked in `handle_userfault` without
-    // racing `Vm::answered` for `POLLIN` on the shared userfaultfd (board 15271).
+    // Record `second`'s kernel TID and entry flag so we can observe it parked in
+    // `handle_userfault` without racing `Vm::answered` for `POLLIN` on the shared userfaultfd
+    // (board 15271), without relying solely on kernel `wchan` symbol availability (review 281
+    // finding 1620).
     let second_tid = std::sync::Arc::new(AtomicI64::new(0));
+    let second_entered = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let second = {
         let vmm = vmm.clone();
         let tid_slot = second_tid.clone();
+        let entered = second_entered.clone();
         std::thread::spawn(move || {
             // SAFETY: `SYS_gettid` takes no arguments and returns the current thread's TID.
             let tid = unsafe { libc::syscall(libc::SYS_gettid) };
             tid_slot.store(tid as i64, Ordering::Release);
+            entered.store(true, Ordering::Release);
             vmm.read(2 * ps, 2 * ps + 1)
         })
+    };
+    let is_sleeping = |tid: i64| -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")) else {
+            return false;
+        };
+        stat.rsplit_once(") ")
+            .and_then(|(_, rest)| rest.bytes().next())
+            .is_some_and(|state| matches!(state, b'S' | b'D'))
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     let parked = loop {
         let tid = second_tid.load(Ordering::Acquire);
-        if tid > 0 {
-            let wchan =
-                std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan")).unwrap_or_default();
-            if wchan.contains("userfault") {
+        if tid > 0 && second_entered.load(Ordering::Acquire) {
+            if std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan"))
+                .is_ok_and(|wchan| wchan.contains("userfault"))
+            {
                 break true;
+            }
+            if is_sleeping(tid) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                if is_sleeping(tid) {
+                    break true;
+                }
             }
         }
         if std::time::Instant::now() >= deadline {
@@ -1894,13 +1913,53 @@ fn drains_end_memory_backends() {
 fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
     let ps = page_size();
     let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
-    let (socket, serving) = versions.serve_fork(versions.version, "overflow", PERSIST_DEADLINE);
+
+    // Case 1: Disjoint host VA ranges that pass the overlap check and overflow `u64` when
+    // accumulating `at += size as u64` inside `image_layout` (review 281 finding 1619).
+    let (socket, serving) = versions.serve_fork(versions.version, "overflow-sum", PERSIST_DEADLINE);
     let stream = UnixStream::connect(&socket).unwrap();
     let uffd = userfaultfd();
-    // Each region individually passes `offset.checked_add(size)` and `base.checked_add(size)`,
-    // yet their sum overflows `u64` in `image_layout` (`at += size as u64`).
-    let huge = (u64::MAX - ps + 1) as usize;
+    let ram_end = 1u64 << 40;
     let regions = vec![
+        GuestRegion {
+            base_host_virt_addr: ps,
+            size: (16 * ps) as usize,
+            offset: ram_end - 16 * ps,
+            page_size: ps as usize,
+            pmem_id: None,
+        },
+        GuestRegion {
+            base_host_virt_addr: 17 * ps,
+            size: ((1u64 << 63) - 17 * ps) as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: Some("a".into()),
+        },
+        GuestRegion {
+            base_host_virt_addr: 1u64 << 63,
+            size: ((1u64 << 63) - ps) as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: Some("b".into()),
+        },
+    ];
+    protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
+    let joined = serving.join().unwrap();
+    let Err(err) = joined else {
+        panic!("expected image_layout sum overflow refusal, got {joined:?}");
+    };
+    assert!(
+        err.contains("overflows image layout"),
+        "expected image_layout overflow refusal, got {err:?}"
+    );
+
+    // Case 2: Disjoint host VA ranges whose sum fits in `u64` (`u64::MAX - 2*ps + 1`) yet leaves
+    // no room for the aligned window record trailer (`record::checked_at` + `max_record`).
+    let (socket2, serving2) =
+        versions.serve_fork(versions.version, "overflow-rec", PERSIST_DEADLINE);
+    let stream2 = UnixStream::connect(&socket2).unwrap();
+    let uffd2 = userfaultfd();
+    let regions2 = vec![
         GuestRegion {
             base_host_virt_addr: ps,
             size: (16 * ps) as usize,
@@ -1909,25 +1968,29 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             pmem_id: None,
         },
         GuestRegion {
-            base_host_virt_addr: 0,
-            size: huge,
+            base_host_virt_addr: 17 * ps,
+            size: ((1u64 << 63) - 17 * ps) as usize,
             offset: 0,
             page_size: ps as usize,
             pmem_id: Some("a".into()),
         },
         GuestRegion {
-            base_host_virt_addr: 0,
-            size: huge,
+            base_host_virt_addr: 1u64 << 63,
+            size: ((1u64 << 63) - ps) as usize,
             offset: 0,
             page_size: ps as usize,
             pmem_id: Some("b".into()),
         },
     ];
-    protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
-    let joined = serving.join();
+    protocol::send(&stream2, &FromVmm::Handshake { regions: regions2 }, &[uffd2.as_raw_fd()])
+        .unwrap();
+    let joined2 = serving2.join().unwrap();
+    let Err(err2) = joined2 else {
+        panic!("expected window record trailer overflow refusal, got {joined2:?}");
+    };
     assert!(
-        matches!(joined, Ok(Err(_))),
-        "hostile handshake must be refused cleanly with Ok(Err(_)), got panic/Ok: {joined:?}"
+        err2.contains("window record"),
+        "expected window record overflow refusal, got {err2:?}"
     );
 }
 
@@ -2096,6 +2159,106 @@ fn stalled_vm_before_handshake_must_respect_connect_deadline_and_drain() {
         "drain_daemon must not wedge when a connecting VM stalls before Handshake past \
          limits.connect; got {drained:?}"
     );
+}
+
+/// Regression test (review 281 finding 1609): `recv_within` must preserve partial progress across
+/// `WouldBlock` while enforcing the absolute `limits.connect` deadline — a slow trickle past
+/// `limits.connect` fails promptly, while a valid frame split by >200 ms within `limits.connect`
+/// still succeeds.
+#[test]
+fn partial_handshake_frame_enforces_absolute_connect_deadline() {
+    use std::io::Write as _;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(5, (16 * ps) as usize), 0..0);
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon().clone();
+    let arena = tenant.memory_arena().clone();
+
+    // Case 1: Trickling a partial header/body past `limits.connect` must fail at `limits.connect`.
+    let path1 = versions.dir.path().join("trickle");
+    MemoryCell::open_forked(&versions.socket, &path1, versions.version, versions.size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let embedded1 = daemon
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(&daemon, &path1, arena.clone()))
+        .unwrap();
+    let sock1 = versions.dir.path().join("trickle.sock");
+    let serving1 = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock1).unwrap(), socket: sock1.clone() },
+        tenant.clone(),
+        embedded1,
+        super::Limits {
+            connect: std::time::Duration::from_millis(200),
+            ..super::Limits::default()
+        },
+    );
+    let mut s1 = UnixStream::connect(&sock1).unwrap();
+    let started = std::time::Instant::now();
+    // Send a 4-byte length claiming 64 bytes, then trickle 1 byte every 50 ms well past 200 ms.
+    let _ = s1.write_all(&64u32.to_le_bytes());
+    for _ in 0..10 {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        if s1.write_all(&[b'{']).is_err() {
+            break;
+        }
+    }
+    let ended1 = joined_within(serving1, std::time::Duration::from_secs(2));
+    assert!(
+        ended1.as_ref().is_err_and(|e| e.contains("timed out")),
+        "trickled partial handshake must time out at limits.connect, got {ended1:?} in {:?}",
+        started.elapsed()
+    );
+    drop(s1);
+
+    // Case 2: Valid handshake frame split by a 250 ms gap inside a 2 s `limits.connect` must succeed.
+    let path2 = versions.dir.path().join("split");
+    MemoryCell::open_forked(&versions.socket, &path2, versions.version, versions.size)
+        .unwrap()
+        .close()
+        .unwrap();
+    let embedded2 = daemon
+        .runtime()
+        .handle()
+        .block_on(crate::embedded::embed_at(&daemon, &path2, arena))
+        .unwrap();
+    let sock2 = versions.dir.path().join("split.sock");
+    let serving2 = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock2).unwrap(), socket: sock2.clone() },
+        tenant,
+        embedded2,
+        super::Limits { connect: std::time::Duration::from_secs(2), ..super::Limits::default() },
+    );
+    let mut s2 = UnixStream::connect(&sock2).unwrap();
+    let mem = reserve(16 * ps);
+    let handshake = FromVmm::Handshake {
+        regions: vec![GuestRegion {
+            base_host_virt_addr: mem.as_ptr() as u64,
+            size: (16 * ps) as usize,
+            offset: 0,
+            page_size: ps as usize,
+            pmem_id: None,
+        }],
+    };
+    let body = serde_json::to_vec(&handshake).unwrap();
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&body);
+    let split = frame.len() / 2;
+    s2.write_all(&frame[..split]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    s2.write_all(&frame[split..]).unwrap();
+    // Eager handshake should proceed to send `ToVmm::Map` without timing out at 200 ms.
+    let (msg, _) = protocol::recv::<ToVmm>(&s2).unwrap();
+    assert!(
+        matches!(msg, ToVmm::Map { .. }),
+        "expected eager Map after split handshake, got {msg:?}"
+    );
+    let _ = s2.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving2, std::time::Duration::from_secs(5));
 }
 
 /// Reproducer: `Vm::page_in_pieces` (`Filling::Eager`, board 15017) pages in pinned extent parts
@@ -2383,7 +2546,7 @@ fn window_prefault_flood_must_not_starve_persist() {
     let flood_window = window.clone();
     let flood_cell = cell.clone();
     let flooder = std::thread::spawn(move || {
-        while !stop_flood.load(Ordering::Relaxed) {
+        while !stop_flood.load(Ordering::Acquire) {
             flood_window.prefault("extents", flood_cell.clone(), 0, PAGES * ps);
         }
     });
@@ -2392,7 +2555,7 @@ fn window_prefault_flood_must_not_starve_persist() {
     protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
     let got = persisted.recv_timeout(std::time::Duration::from_millis(500));
 
-    stop.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Release);
     flooder.join().unwrap();
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     let _ = joined_within(serving, std::time::Duration::from_secs(30));
@@ -2407,11 +2570,14 @@ fn window_prefault_flood_must_not_starve_persist() {
 #[test]
 fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
     let ps = page_size();
-    // 3 MiB spans multiple block-device tree nodes on both 4 KiB (~680 KiB/node) and 16 KiB
-    // (~704 KiB/node) hosts: offset 0 is in node 0, 1 MiB in node 1, 2 MiB in node 2.
-    const RAM_SIZE: u64 = 3 << 20;
-    const NODE1_AT: u64 = 1 << 20;
-    const NODE2_AT: u64 = 2 << 20;
+    // 12 MiB spans many block-device tree nodes on 4 KiB, 16 KiB, and 64 KiB hosts:
+    // 0..4 MiB is dirtied during setup (giving `keep_private_pages` substantial scan/write work),
+    // and 6 MiB..12 MiB provides distinct untouched `Entry::Lazy` nodes (1 MiB apart) for hitting
+    // `keep_private_pages_serving_faults` deterministically (board 15170, review 281 findings
+    // 1611, 1616, 1617).
+    const RAM_SIZE: u64 = 12 << 20;
+    const DIRTY_BYTES: u64 = 4 << 20;
+    const LAZY_BASE: u64 = 6 << 20;
     let image: Vec<u8> = (0..RAM_SIZE / ps)
         .flat_map(|page| {
             // Every byte non-zero so zero-page corruption is unambiguous.
@@ -2421,81 +2587,93 @@ fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
         .collect();
     let versions = Versions::of(&image, 0..0);
     let (vmm, serving) = versions.restore("persist-fault");
+    // Serve maps concurrently so multi-node setup stores never block on any host page size
+    // (review 281 finding 1617).
+    let persisted = vmm.serve_maps();
 
-    // 1. Fault node 0 normally and dirty 128 pages (512 KiB) so `keep_private_pages` has real
-    //    work to do during Persist while the fault thread polls the userfaultfd.
-    let vmm_boot = vmm.clone();
-    let reader = std::thread::spawn(move || vmm_boot.read(0, ps));
-    let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
-    let ToVmm::Map { id, region, entries } = msg else {
-        panic!("expected node 0 Map, got {msg:?}")
-    };
-    vmm.apply(id, region, &entries, &fds);
-    assert_eq!(reader.join().unwrap(), image[..ps as usize]);
-    let dirty = vec![0xA5u8; (128 * ps) as usize];
+    // Dirty 4 MiB so `keep_private_pages` stays busy while we trigger a concurrent UFFD fault.
+    let dirty = vec![0xA5u8; DIRTY_BYTES as usize];
     vmm.store(0, &dirty);
 
-    // 2. Trigger a fault on node 1 and receive its `ToVmm::Map`, holding back `FromVmm::Mapped`
-    //    so `Vm::fault` stays inside `Vm::answered(map1_id)` while we enqueue a second fault on
-    //    node 2 and a `Persist` frame (modeling a vCPU faulting on node 2 right as Firecracker
-    //    pauses vCPUs and sends `Persist`).
-    let vmm_n1 = vmm.clone();
-    let t1 = std::thread::spawn(move || vmm_n1.read(NODE1_AT, NODE1_AT + ps));
-    let (msg1, fds1) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
-    let ToVmm::Map { id: map1_id, region: region1, entries: entries1 } = msg1 else {
-        panic!("expected node 1 Map, got {msg1:?}");
-    };
-
-    // Enqueue a UFFD page fault on node 2 (still Entry::Lazy, containing non-zero image bytes).
-    let vmm_n2 = vmm.clone();
-    let t2 = std::thread::spawn(move || vmm_n2.read(NODE2_AT, NODE2_AT + ps));
-    std::thread::sleep(std::time::Duration::from_millis(50));
-
-    // Send `Persist` BEFORE answering `map1_id` so `Vm::answered` records `self.persist_due`,
-    // causing `Vm::run` to enter `self.persist()` immediately on the next loop iteration before
-    // draining the queued UFFD fault for node 2.
-    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    vmm.apply(map1_id, region1, &entries1, &fds1);
-
-    // Serve any queued `ToVmm::Map` (from draining `pending_faults` or re-sharing persisted nodes)
-    // until `ToVmm::Persisted` arrives. Whether `t2` was drained before persist or resolved by
-    // `keep_private_pages_serving_faults`, live VM RAM must hold the real image bytes (never zeros).
-    let result = loop {
-        let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
-        match msg {
-            ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
-            ToVmm::Persisted { result } => break result,
-            other => panic!("expected Map or Persisted, got {other:?}"),
+    // Trigger a fault on a fresh untouched `Entry::Lazy` node while `keep_private_pages` is
+    // running, verifying we specifically hit `resolve_persist_fault` (which returns a recoverable
+    // error mentioning "a page discarded since its scan") rather than draining via `pending_faults`
+    // before `persist()` (review 281 finding 1616).
+    let delays_ms = [1u64, 2, 5, 0, 10, 20];
+    let mut hit_target = None;
+    for (attempt, &delay_ms) in delays_ms.iter().enumerate() {
+        let target = LAZY_BASE + (attempt as u64) * (1 << 20);
+        // Re-dirty node 0 if a previous attempt actually succeeded and re-shared `0..DIRTY_BYTES`.
+        if attempt > 0 {
+            vmm.store(0, &dirty);
         }
-    };
-    assert!(
-        result.get("version").is_some() || result.get("error").is_some(),
-        "unexpected persist result: {result}"
+        protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+        if delay_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        }
+        let vmm_t2 = vmm.clone();
+        let t2 = std::thread::spawn(move || vmm_t2.read(target, target + ps));
+        let result = persisted.recv().unwrap();
+        let observed_by_t2 = t2.join().unwrap();
+        let expected = &image[target as usize..(target + ps) as usize];
+        assert_eq!(
+            observed_by_t2,
+            expected,
+            "UFFD fault during persist silently corrupted live VM RAM with zeros (first 8 bytes: \
+             {:?}, expected: {:?})",
+            &observed_by_t2[..8],
+            &expected[..8]
+        );
+        if let Some(err) = result.get("error").and_then(|v| v.as_str()) {
+            assert!(
+                err.contains("a page discarded since its scan"),
+                "expected persist-fault error, got {result}"
+            );
+            hit_target = Some(target);
+            break;
+        }
+    }
+    let target = hit_target.expect(
+        "failed to observe a UFFD fault inside keep_private_pages_serving_faults across attempts",
     );
-    assert_eq!(t1.join().unwrap(), image[NODE1_AT as usize..(NODE1_AT + ps) as usize]);
-
-    // Thread 2 woke up from the `uffd.copy(&zeros)` installed during the failed persist, AND the
-    // live VM page at `NODE2_AT` is now permanently populated with zeros instead of the real image.
-    let observed_by_t2 = t2.join().unwrap();
-    let observed_after = vmm.read(NODE2_AT, NODE2_AT + ps);
-    let expected = &image[NODE2_AT as usize..(NODE2_AT + ps) as usize];
-
-    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-    let _ = joined_within(serving, std::time::Duration::from_secs(30));
-
-    assert_eq!(
-        observed_by_t2,
-        expected,
-        "UFFD fault during persist silently corrupted live VM RAM with zeros (first 8 bytes: \
-         {:?}, expected: {:?})",
-        &observed_by_t2[..8],
-        &expected[..8]
-    );
+    let expected = &image[target as usize..(target + ps) as usize];
+    let observed_after = vmm.read(target, target + ps);
     assert_eq!(
         observed_after, expected,
         "live VM RAM remained corrupted with zeros after failed persist returned"
     );
+
+    // Verify the materialized lazy node is tracked coherently (review 281 finding 1611): writing
+    // to `target` and then faulting/discarding a sibling page `target + ps` in the same node must
+    // NOT remap the whole node over our guest write.
+    let guest_write = vec![0xCCu8; ps as usize];
+    vmm.store(target, &guest_write);
+    // SAFETY: Discards sibling page `target + ps` inside the same materialized node so reading it
+    // triggers a fresh UFFD fault handled by `Vm::fault`.
+    assert_eq!(
+        unsafe {
+            libc::madvise(
+                vmm.addr(target + ps) as *mut libc::c_void,
+                ps as usize,
+                libc::MADV_DONTNEED,
+            )
+        },
+        0
+    );
+    let sibling = vmm.read(target + ps, target + 2 * ps);
+    assert_eq!(
+        sibling,
+        &image[(target + ps) as usize..(target + 2 * ps) as usize],
+        "discarded sibling page in persist-materialized node must restore real image bytes"
+    );
+    assert_eq!(
+        vmm.read(target, target + ps),
+        guest_write,
+        "sibling fault overwrote guest write in persist-materialized lazy node"
+    );
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
 }
 
 #[test]
@@ -2599,9 +2777,6 @@ fn failed_commit_image_must_not_corrupt_window_mapped_state() {
 
 #[test]
 fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     let ps = page_size();
     let versions = Versions::of(&pattern(3, (16 * ps) as usize), 0..0);
     let (vmm, serving) = versions.restore("answered-wedge");
@@ -2616,37 +2791,30 @@ fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
     let (msg, _fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     assert!(matches!(msg, ToVmm::Map { .. }), "expected Map, got {msg:?}");
 
-    // Untrusted VM never answers `Map`, instead sending periodic `Persist` frames. Because
-    // `Vm::answered` never checks `drain::draining(daemon)` and resets its 30s `ANSWER` timeout
-    // on every `Event::Persist`, `drain_daemon` wedges indefinitely.
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_sender = stop.clone();
-    let stream = vmm.stream.try_clone().unwrap();
-    let sender = std::thread::spawn(move || {
-        while !stop_sender.load(Ordering::Relaxed) {
-            if protocol::send(&stream, &FromVmm::Persist { private: None }, &[]).is_err() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
+    // Send a single valid `Persist` while the `Map` remains unanswered (not a second duplicate
+    // `Persist` that would end the backend on a protocol error; review 281 finding 1618), then
+    // verify `drain_daemon` completes promptly and `serving` exits specifically due to drain.
+    protocol::send(&vmm.stream, &FromVmm::Persist { private: None }, &[]).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
 
     let drained = daemon
         .runtime()
         .handle()
         .block_on(crate::drain::drain_daemon(&daemon, std::time::Duration::from_secs(2)));
+    let ended = joined_within(serving, std::time::Duration::from_secs(10));
 
-    stop.store(true, Ordering::Relaxed);
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-    let _ = sender.join();
-    let _ = joined_within(serving, std::time::Duration::from_secs(10));
     drop(fault_thread);
 
     assert_eq!(
         drained.map_err(|left| format!("{left:?}")),
         Ok(()),
-        "drain_daemon wedged because Vm::answered ignores drain::draining and resets ANSWER \
-         timeout on Event::Persist"
+        "drain_daemon wedged because Vm::answered ignores drain::draining"
+    );
+    assert_eq!(
+        ended,
+        Err("the daemon drains".to_owned()),
+        "Vm::answered must exit specifically due to drain, not a protocol error or socket close"
     );
 }
 

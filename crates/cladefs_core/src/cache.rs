@@ -2031,28 +2031,38 @@ impl CachedExtent {
             // it has made what took it away, waits for that in quarantine, as any: a refill goes
             // elsewhere, and the lists' handler copies; and, listed ([`PartSlab::list`]), it is
             // punched as it comes out, which takes it out of the lists' VMs too.
-            let homing: Vec<bool> = {
+            // Decide per eviction whether to depopulate and/or keep the slab as a home:
+            // - Unstaged placed parts (not revoked) or unstaged revoked pinned parts: depopulate
+            //   (punching plaintext immediately) and retain as a home.
+            // - Staged parts that are NOT revoked: never depopulate or keep as a home (they go
+            //   through quarantine on drop; any newly-arrived pin waiting in `home_of` will
+            //   allocate a fresh unstaged home once `Evicting` completes; review 281 finding 1607).
+            // - Staged parts that ARE revoked AND pinned: keep in `homes` WITHOUT depopulating
+            //   prematurely so a staged VM never reads a hole before acknowledging unmap while the
+            //   pinned eager VM's arena offset stays reserved until `unplace_pinned` drops `pins`
+            //   to 0 (at which point `PartSlab::drop` quarantines and punches it).
+            let homing: Vec<(bool, bool)> = {
                 let parts = self.parts.with(Mutex::lock);
                 (evictions.iter())
                     .map(|eviction| {
-                        // A pinned part (live eager VM mapping the arena directly) keeps its
-                        // depopulated slab as a reserved home even across revocation so its arena
-                        // offset cannot be reused while still mapped (board 15260).
-                        (parts.placements[eviction.part] > 0
-                            && !parts.revoked
-                            && !eviction.slab.is_staged())
-                            || parts.pins[eviction.part] > 0
+                        let staged = eviction.slab.is_staged();
+                        let depopulate = !staged
+                            && ((parts.placements[eviction.part] > 0 && !parts.revoked)
+                                || parts.pins[eviction.part] > 0);
+                        let keep_home = depopulate
+                            || (staged && parts.revoked && parts.pins[eviction.part] > 0);
+                        (depopulate, keep_home)
                     })
                     .collect()
             };
-            for (eviction, home) in evictions.iter().zip(&homing) {
-                if *home {
+            for (eviction, &(depopulate, _)) in evictions.iter().zip(&homing) {
+                if depopulate {
                     eviction.slab.depopulate();
                 }
             }
             let mut parts = self.parts.with(Mutex::lock);
             let mut freed = Vec::with_capacity(evictions.len());
-            for (eviction, home) in evictions.into_iter().zip(homing) {
+            for (eviction, &(_, keep_home)) in evictions.into_iter().zip(&homing) {
                 let slot = &mut parts.slots[eviction.part];
                 assert!(
                     matches!(slot, PartSlot::Evicting(token) if *token == eviction.token),
@@ -2065,7 +2075,7 @@ impl CachedExtent {
                 let still = ((parts.placements[eviction.part] > 0 && !parts.revoked)
                     || parts.pins[eviction.part] > 0)
                     && parts.homes[eviction.part].is_none();
-                if home && still {
+                if keep_home && still {
                     parts.homes[eviction.part] = Some(eviction.slab);
                 } else {
                     freed.push(eviction);
@@ -2122,6 +2132,7 @@ impl CachedExtent {
             // arena offset cannot be reused while mapped (board 15260).
             if let Ok(slab) = read {
                 if pinned && !has_home {
+                    slab.list();
                     revoked_pinned_slab = Some(slab);
                 } else {
                     drop(slab);
