@@ -2684,37 +2684,56 @@ impl Vm {
                 self.handle_swap(req)?;
                 continue;
             }
+            let mut did_work = false;
+            let mut persisted = false;
+            // Handle at most one queued `Persist`, then still give pending faults and one
+            // synchronous window request a turn before taking the next `Persist` so a steady
+            // stream of `Persist` frames cannot starve F_DISK commits (review 349 #2067,
+            // board 15538).
             if let Some(asked) = self.persist_due.take() {
                 self.persist(asked)?;
-                continue;
+                did_work = true;
+                persisted = true;
+            } else {
+                match self.events.try_recv() {
+                    Ok(Event::Persist(asked)) => {
+                        self.persist(asked)?;
+                        did_work = true;
+                        persisted = true;
+                    }
+                    // Between maps, no answer is due.
+                    Ok(Event::Answer(id, _)) => {
+                        return Err(format!("an answer to map {id}, which none waited for"));
+                    }
+                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+                }
             }
-            match self.events.try_recv() {
-                Ok(Event::Persist(asked)) => {
-                    self.persist(asked)?;
-                    continue;
-                }
-                // Between maps, no answer is due.
-                Ok(Event::Answer(id, _)) => {
-                    return Err(format!("an answer to map {id}, which none waited for"));
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+            if persisted
+                && (self.gone.load(Ordering::Acquire)
+                    || crate::drain::draining(self.tenant.daemon()))
+            {
+                continue;
             }
             // Serve at most one pending or newly arrived vCPU fault per turn so sustained
             // synchronous window traffic cannot starve vCPU faults (review 318 #1842), then
-            // re-check swaps/`Persist` and serve at most one synchronous window request before
-            // looping so heavy faulting cannot starve control or window work either.
-            let mut did_work = false;
+            // re-check swaps/`Persist` (at most once per turn) and serve at most one synchronous
+            // window request before looping so heavy faulting or `Persist` bursts cannot starve
+            // control or window work either.
             #[cfg(target_os = "linux")]
-            if let Some(fault) = self.pending_faults.pop_front() {
+            let did_fault = if let Some(fault) = self.pending_faults.pop_front() {
                 self.fault(fault)?;
                 did_work = true;
+                true
             } else if self.poll_fault()? {
                 did_work = true;
-            }
-            if did_work {
-                if self.gone.load(Ordering::Acquire)
-                    || crate::drain::draining(self.tenant.daemon())
-                    || self.persist_due.is_some()
+                true
+            } else {
+                false
+            };
+            #[cfg(not(target_os = "linux"))]
+            let did_fault = false;
+            if did_fault {
+                if self.gone.load(Ordering::Acquire) || crate::drain::draining(self.tenant.daemon())
                 {
                     continue;
                 }
@@ -2722,15 +2741,30 @@ impl Vm {
                     self.handle_swap(req)?;
                     continue;
                 }
-                match self.events.try_recv() {
-                    Ok(Event::Persist(asked)) => {
+                if !persisted {
+                    if let Some(asked) = self.persist_due.take() {
                         self.persist(asked)?;
+                        persisted = true;
+                    } else {
+                        match self.events.try_recv() {
+                            Ok(Event::Persist(asked)) => {
+                                self.persist(asked)?;
+                                persisted = true;
+                            }
+                            Ok(Event::Answer(id, _)) => {
+                                return Err(format!(
+                                    "an answer to map {id}, which none waited for"
+                                ));
+                            }
+                            Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+                        }
+                    }
+                    if persisted
+                        && (self.gone.load(Ordering::Acquire)
+                            || crate::drain::draining(self.tenant.daemon()))
+                    {
                         continue;
                     }
-                    Ok(Event::Answer(id, _)) => {
-                        return Err(format!("an answer to map {id}, which none waited for"));
-                    }
-                    Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
                 }
             }
             // Serve one synchronous window request (coalescing consecutive `Commit`s for the same

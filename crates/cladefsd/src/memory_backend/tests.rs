@@ -2144,6 +2144,95 @@ fn window_prefault_flood_must_not_starve_persist() {
     );
 }
 
+/// Review 349 #2067 / board 15538: a steady pipeline of `Persist` frames keeping the backend's
+/// `events` channel populated must not starve a synchronous F_DISK commit queued on `windows`.
+#[test]
+fn persist_flood_must_not_starve_disk_commit() {
+    use std::os::fd::AsFd;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let ps = page_size();
+    const PAGES: u64 = 16;
+    let disk_size = PAGES * ps;
+    let versions = Versions::of(&pattern(1, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("persist-flood-disk");
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        let image = pattern(0x51, disk_size as usize);
+        blocks.write(0, &image).unwrap();
+        blocks.flush().unwrap();
+    });
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let cell = disk_embedded.open_cell().clone();
+
+    let windows = [("extents", disk_size)];
+    let (vmm, serving) = versions.restore_with(versions.version, "persist-flood-vm", &windows);
+    let persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("extents", cell.clone())), Ok(disk_size));
+
+    // Pipeline `Persist` frames continuously (4 in flight to keep `read_on`'s 4-slot `events`
+    // channel saturated).
+    let stop = Arc::new(AtomicBool::new(false));
+    let completed = Arc::new(AtomicUsize::new(0));
+    let stop_flood = stop.clone();
+    let completed_flood = completed.clone();
+    let stream = vmm.stream.try_clone().unwrap();
+    let flooder = std::thread::spawn(move || {
+        for _ in 0..4 {
+            if protocol::send(&stream, &FromVmm::Persist { private: None }, &[]).is_err() {
+                return;
+            }
+        }
+        while !stop_flood.load(Ordering::Acquire) {
+            if persisted.recv_timeout(std::time::Duration::from_millis(200)).is_err() {
+                break;
+            }
+            completed_flood.fetch_add(1, Ordering::Release);
+            if protocol::send(&stream, &FromVmm::Persist { private: None }, &[]).is_err() {
+                break;
+            }
+        }
+    });
+
+    // Wait until the persist pipeline is actively flowing before issuing a synchronous commit.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while completed.load(Ordering::Acquire) < 4 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(
+        completed.load(Ordering::Acquire) >= 4,
+        "persist pipeline never started before issuing disk commit"
+    );
+
+    let committed = runtime.block_on(async {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            window.commit_dirty_sync("extents", cell.clone(), vec![0..ps]),
+        )
+        .await
+    });
+
+    stop.store(true, Ordering::Release);
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    flooder.join().unwrap();
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    assert_eq!(
+        committed,
+        Ok(Ok(())),
+        "synchronous F_DISK commit was starved while Persist frames stayed queued"
+    );
+}
+
 #[test]
 fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
     let ps = page_size();
