@@ -536,11 +536,18 @@ impl Holders {
         self.0.with(Mutex::lock).list.iter().any(Holder::is_open)
     }
 
-    /// Whether one open still, but `local`, holds `extent`.
+    /// Whether one open still, but `local`, holds `extent` (including another cell paused under a
+    /// live promotion [`SwapHold`], review 303 finding 1774).
     fn another_holds(&self, local: &Arc<LocalCell<HostDir>>, extent: ExtentId) -> bool {
-        (self.open().into_iter())
-            .filter(|(holder, _)| !Arc::ptr_eq(holder, local))
-            .any(|(holder, _)| holder.extent(extent).is_ok_and(|held| held.is_some()))
+        let cell = local.description().cell;
+        let has_other_swap_hold = self.0.with(Mutex::lock).list.iter().any(|holder| {
+            holder.cell != cell
+                && holder.swap_hold.as_ref().is_some_and(|hold| hold.strong_count() > 0)
+        });
+        has_other_swap_hold
+            || (self.open().into_iter())
+                .filter(|(holder, _)| !Arc::ptr_eq(holder, local))
+                .any(|(holder, _)| holder.extent(extent).is_ok_and(|held| held.is_some()))
     }
 }
 
@@ -3922,6 +3929,81 @@ mod full_host {
         assert!(cache.find(ArenaId::DEFAULT, extent_id).is_none());
 
         drop(swap_hold);
+    }
+
+    /// Review 303 finding 1774: a sibling cell calling `ExtentCache::freed` while another cell
+    /// holds a live promotion `SwapHold` on the shared extent must not retire or remove it.
+    #[test]
+    fn swap_hold_blocks_sibling_freed_retirement() {
+        struct Zero;
+        impl Contents for Zero {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                buf.fill(0);
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let host = crate::Host::process();
+        let cache = host.cache();
+        let ps = page_size();
+        let dir = tempfile::tempdir().unwrap();
+        let cell_a = crate::CellId { tenant: 1, id: 303_1774_1 };
+        let cell_b = crate::CellId { tenant: 1, id: 303_1774_2 };
+        let host_dir = local_cell::HostDir::new(dir.path()).unwrap();
+        let desc = local_cell::Description { block_size: 4096, capacity: 1 << 20, cell: cell_b };
+        local_cell::LocalCell::make(&host_dir, desc, None, None).unwrap();
+        let state = bucket_cell::State::new(cell_b);
+        let chain = extent_frame::segment::Chain::new(cell_b, 0, 0, 0);
+        let taken = bucket_cell::TakenCell::of(Default::default(), &state, chain);
+        let keys = bucket_cell::keys::Ring::writing_under(
+            cell_b,
+            extent_frame::Secret::from_bytes(&[0x7e; 32]),
+        );
+        let opening = local_cell::Opening {
+            state,
+            layer: None,
+            taken: Some(taken),
+            cache: None,
+            keys,
+            held: None,
+        };
+        let store = local_cell::LocalCell::recover_unmade(host_dir)
+            .unwrap()
+            .open(local_cell::Options::default(), opening)
+            .unwrap();
+        let local_b = Arc::new(store);
+        let extent_id = ExtentId { cell: cell_a.id, sequence: 77 };
+
+        let holders = Arc::new(Holders::default());
+        holders.add(&local_b, None);
+        let cached =
+            Arc::new(CachedExtent::new_on(cache, ArenaId::DEFAULT, extent_id, Box::new(Zero), ps));
+        cache
+            .extents
+            .with(Mutex::lock)
+            .insert((ArenaId::DEFAULT, extent_id), Cached { extent: cached.clone(), holders });
+
+        let swap_hold = cache.hold_for_swap(cell_a, std::slice::from_ref(&cached));
+
+        // Sibling `local_b` freeing the shared extent must keep it live while `cell_a` holds
+        // `SwapHold`.
+        let _ = cache.freed(&local_b, ArenaId::DEFAULT, extent_id);
+        assert!(
+            !cached.is_retired(),
+            "sibling freed() must not retire an extent with another cell's live SwapHold"
+        );
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_some_and(|e| Arc::ptr_eq(&e, &cached)));
+
+        // Once `SwapHold` drops (and no other cell holds the extent), `freed` retires and removes
+        // it normally.
+        drop(swap_hold);
+        let _ = cache.freed(&local_b, ArenaId::DEFAULT, extent_id);
+        assert!(cached.is_retired());
+        assert!(cache.find(ArenaId::DEFAULT, extent_id).is_none());
     }
 }
 
