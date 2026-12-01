@@ -6,13 +6,14 @@ scripts/test-host.sh     # x86-64 Linux with KVM, in a hotbed workspace on a tes
 ```
 
 The guest tests (`guest/tests`) boot cladefs's guest kernel in cladefs's
-Firecracker, on Linux with KVM, and mount its Fxfs from an extent-store device,
-whose cell cladefs's extent daemon serves (`scripts/test-e2e.sh` starts one):
-`extent-guest` (the driver), `fxfs-guest`, `fxfs-guest-dax`, `fxfs-guest-checks`
-and `fxfs-guest-checks-dax` (file workloads, including `mmap`, after which the
-host remounts the cell, fscks it, and checks what the guest wrote), the crash
-tests, resizing a mounted cell, and pjdfstest. The harness (runner, guest agent
-and test cases) came from libkrun's tests, Apache-2.0 (`guest/tests/LICENSE.libkrun`).
+Firecracker, on Linux with KVM, and mount XFS (and ext4 baselines) on a
+`VIRTIO_EXTENT_F_DISK` DAX-backed block device (`/dev/vext0`) whose disk cell
+cladefs's extent daemon serves (`scripts/test-e2e.sh` starts one):
+`extent-guest` (the driver), `dax-disk-snapshot` (snapshot/restore and migration),
+`dax-disk-grow` (online resize), `dax-disk-journal-replay` (crash recovery),
+`dax-disk-reclaim-soak` (page reclamation), `live-migration-full`, and the
+`pgbench-*` suite. The harness (runner, guest agent and test cases) came from
+libkrun's tests, Apache-2.0 (`guest/tests/LICENSE.libkrun`).
 
 ```sh
 scripts/test-e2e.sh        # Linux (KVM): CLADEFS_GUEST_KERNEL names the kernel
@@ -28,16 +29,6 @@ runs so every night on GitHub's runners, whose nested KVM boots the guests
 (`.github/workflows/nightly.yml`), Firecracker in its jailer under its seccomp filter: built once,
 then a matrix of jobs, each a part of the suite (`runner list --tag nightly --shard K/N`).
 
-FUSE mounts (`crates/cladefs_fuse`) have their server fuzzed with random and
-malformed requests (`src/server/fuzz_tests.rs`), and on Linux random file
-system calls on a mount compared with the same on tmpfs, as the user and as
-root (`crates/cladefs_fuse/tests/fuse_differential.rs`, what may differ in its
-`ALLOWED`). CI also runs pjdfstest on mounts, as root:
-
-```sh
-sudo scripts/pjdfstest-fuse.py target/$(uname -m)-unknown-linux-musl/debug   # Linux: cladefsd's mount
-```
-
 What the extent daemon costs is a test's assertion too, its budgets the design's (TASK-330): its
 anonymous memory, sampled as its stats are, against the sum of what its design bounds
 (`cladefs::cladefsd::process`: its upload memory, a framing for each cell written, its fetches,
@@ -48,63 +39,38 @@ a host's cell held to what its design writes for a guest's large file and its sm
 byte raw once and framed once, a commit's copies a segment's worth at most
 (`bucket::write_budgets`); and the daemon against a degraded bucket, slow, full, out of service,
 then answering again, VM processes writing all the while (`cladefsd::tests::soak`, five minutes in
-CI, half an hour each night in Hunt; with guests, `fxfs-guest-bucket-soak`, by name). Each has a
-past bug put back that it fails (`crates/cladefs/mutants`).
+CI, half an hour each night in Hunt). Each has a past bug put back that it fails
+(`crates/cladefs/mutants`).
 
-And cladefs runs as LangSmith's sandboxes' CI does, whose runs found bugs ours didn't (TASK-330.1):
-two extent daemons and their S3 bucket (RustFS, a process of its release's binary) on one ext4
-disk, many VMs at once on fewer CPUs than they have vCPUs, building and exporting Docker images,
-running pgbench, working git repositories and writing large and small files, each guest timing a
-sandbox's commands all the while. It fails on a guest kernel's report, a VM let go, a framing past
-a second, a command past its budget, or a daemon past its own; LangSmith's pin's double writes,
-put back, fail it (`crates/cladefs/mutants/framed-in-copies.patch`). The short mode, eight VMs,
-minutes, runs on GitHub's runners' nested KVM on every push to main
-(`.github/workflows/sandboxes.yml`, from `ci.yml`), and by hand on a branch. The long mode is
-LangSmith's controlled load, 16 VMs eight at a time, each doing more: it runs on the test host alone, by
-hand, in the qualification before each candidate (below), as no CI runner has its memory (TASK-330.5).
-Each run keeps what the host and the run spent every 30 s (`resources.log`):
+## Qualifying a release candidate
+
+Before a release candidate is offered, it is qualified on the test host (`hotbed run --bench`),
+interleaved A B then B A against a baseline commit that supports the `VIRTIO_EXTENT_F_DISK` / XFS
+DAX-disk stack (TASK-330.4):
 
 ```sh
-scripts/sandboxes.sh [short|long]   # Linux (KVM); CLADEFS_SANDBOX_DISK, ext4, holds it all
-```
-
-`fxfs-guest-python-sandbox` times a data-analysis sandbox from its fork to its first answers
-(TASK-665). Its base is Python with a uv-installed project (pandas, pyarrow and marimo) and a year
-of New York's taxi trips, none of it compiled to bytecode. It runs on three extent daemons with
-part caches that are each other's peers, and one RustFS bucket 25 ms away. Each sandbox starts
-marimo and runs a notebook whose answers are checked, cold and then warm on each host, timed phase
-by phase, with each host's bucket GETs and peer parts. It runs on the test host as a measurement, and its
-first numbers are in `docs/measurements/ubu1-python-sandbox-2026-11-19T1842Z-7786f0b5`:
-
-```sh
-scripts/python-sandbox-host.sh   # CLADEFS_PYSANDBOX_ROUNDS, default 2
-```
-
-## Before a candidate goes to LangSmith
-
-LangSmith runs cladefs at a commit they take, their pin (96c7808b8 as of 2026-11-11, TASK-310), and
-bump it now and then. Before a candidate is offered, it is qualified against their pin on the test host,
-alone there (`hotbed run --bench`), the two interleaved, A B then B A (TASK-330.4):
-
-```sh
-CLADEFS_AB_SUITE=qualify CLADEFS_AB_ROUNDS=2 CLADEFS_AB_A=pin=96c7808b8 \
+CLADEFS_AB_SUITE=qualify CLADEFS_AB_ROUNDS=2 CLADEFS_AB_A=baseline=<commit> \
     CLADEFS_AB_B=candidate=origin/main scripts/bench-ab-host.sh
 ```
 
-Each round of each side is the qualification (`scripts/qualify.sh`): the sandboxes' long mode,
-then the bucket soak (`fxfs-guest-bucket-soak`, 30 minutes: RustFS's bucket, through a proxy of
-the case's own, slow, full, out of service and answering again, guests writing all the while),
-every daemon held to its budgets (`scripts/budgets.py`), and each part's daemons to a budget of
-CPU time for each MiB their guests wrote (`scripts/qualify-budgets.py`'s `CPU_BUDGETS`, TASK-382:
-main's soak daemon once spent 1.55 times the pin's, its uploads all sending their objects again
-and again to the failing bucket, and nothing said so). One harness, the tree's that runs it,
-drives both sides' builds, their extent daemons, Firecrackers and guest kernels
-(`scripts/test-e2e.sh`'s `CLADEFS_E2E_HARNESS`), so that a pin from before the qualification's cases
-meets the same cases, bucket and faults as the candidate; and what it measures of each daemon is
-its kernel's count (disk written, peak memory, CPU), whatever the daemon says of itself.
-`docs/measurements/ubu1-qualify-ab-*/ab.md` says every metric, those that moved (their rounds'
-ranges apart), and each side's failed checks. A candidate goes to LangSmith when its side passes
-every check and nothing moved the wrong way that the change didn't mean to move.
+Each round of each side runs `scripts/qualify.sh`:
+
+1. `sandboxes` (`pgbench-xfs-dax-disk`): single-VM XFS DAX-disk `pgbench` sized by
+   `CLADEFS_QUALIFY_SANDBOXES` (`long`: 5 × 60 s runs, default; `short`: 2 × 30 s runs).
+2. `soak` (`pgbench-xfs-dax-disk-forked` against RustFS): sustained forked XFS DAX-disk `pgbench`
+   sized to `CLADEFS_QUALIFY_SOAK_SECS` seconds (default 1800, minimum 1200, or 0 to skip). Bucket-
+   outage fault injection is not performed by `scripts/qualify.sh` (the retired Fxfs `sandboxes.sh`,
+   `fxfs-guest-python-sandbox`, and degrading-proxy `fxfs-guest-bucket-soak` workloads were removed
+   with Fxfs).
+3. Budgets (`scripts/budgets.py`, `scripts/qualify-budgets.py`, TASK-330.2, TASK-382): every extent
+   daemon of both parts is held to its design's budgets, including CPU time per MiB guests wrote.
+
+One harness, the tree's that runs it, drives both sides' builds, their extent daemons, Firecrackers
+and guest kernels (`scripts/test-e2e.sh`'s `CLADEFS_E2E_HARNESS`), so that both sides meet the same
+cases and checks; what it measures of each daemon is its kernel's count (disk written, peak memory,
+CPU), whatever the daemon says of itself. `docs/measurements/ubu1-qualify-ab-*/ab.md` records every
+metric, those that moved (their rounds' ranges apart), and each side's failed checks. A candidate
+ships when its side passes every check and nothing moved the wrong way unintentionally.
 
 `hotbed run --bench` gives a measurement cores, cache, memory bandwidth and memory of its own; not the
 disk, the test host's one NVMe, which others write to all the while. So every round of a measurement runs
@@ -128,22 +94,18 @@ scripts/contamination.py run RESULTS -- scripts/qualify.sh RESULTS
 CLADEFS_TEST_HOST=<node> scripts/contamination-check.sh check-1   # four minutes
 ```
 
-`scripts/test-guest-kernel.sh` builds the guest kernel with Fxfs in it and runs
-the guest tests on it, on this host (Linux with KVM).
+`scripts/test-guest-kernel.sh` builds the guest kernel (with `virtio_extent` DAX block-device
+support and XFS) and runs the guest tests on it, on this host (Linux with KVM).
 
 `scripts/test-host.sh` runs them too, in a hotbed workspace on a test host (hotbed picks it, of
 the architecture the run needs): this checkout synced there, the run a hotbed command, the results copied back and
 the run's directory removed (`scripts/lib/host.sh`).
 
 The protocols whose bugs are rare interleavings have TLA+ specs, which TLC
-model-checks exhaustively over small bounds (`specs/`): the guest Fxfs's copy-on-write
-DAX (`specs/dax-cow`, backlog doc-13, `guest/linux/fs/cladefs/dax.c`),
-cells in the bucket with the host's write-ahead log (`specs/bucket`,
-backlog doc-7 and doc-14), and Fxfs's super-block claiming only
-what its journal flushed (`specs/journal`). Each rule
-of a protocol has a mutation, the spec with that rule removed, which TLC must
-find the violation of: `specs/dax-cow`'s include a writeback leaving a fault's
-PTE writable, which guest/sim found (`guest/sim`).
+model-checks exhaustively over small bounds (`specs/`): cells in the bucket with the host's
+write-ahead log (`specs/bucket`, backlog doc-7 and doc-14), and related host coordination
+protocols. Each rule of a protocol has a mutation, the spec with that rule removed, which TLC must
+find the violation of.
 
 ```sh
 make check-tla             # about two hours, each model in minutes, on Java; fetches TLC once
@@ -206,16 +168,11 @@ scripts/nightly-install.sh
 
 ## Benchmarks
 
-`scripts/bench.sh` compares the guest kernel's Fxfs, on an extent-store device
-the extent daemon serves, with a DAX window and without, with ext4 on the same
-kernel, over a virtio-blk disk backed by an image file on the same host
-filesystem and with DAX on writable virtio-pmem. The workloads are fio's sequential and random reads and
-writes (cold and warm), fsync-heavy appends and I/O through `mmap`, creating,
-stating, listing and removing 2,000 files (`CLADEFS_BENCH_FILES`), and untarring
-and building Lua (`guest/tests/test_cases/src/test_fs_bench.rs`).
-`scripts/bench-report.py` turns the measurements into a table of medians,
-spreads and ratios to ext4. The guests' root filesystem is an Alpine image
-built with podman.
+`scripts/bench.sh` compares XFS on cladefs's DAX-backed virtual disk
+(`pgbench-xfs-dax-disk`) against ext4 with DAX on writable virtio-pmem
+(`pgbench-ext4-dax-pmem`) and other pgbench cases (`CLADEFS_BENCH_CASES`),
+recording `bench-*.json` results that `scripts/bench-report.py` turns into a
+table of medians, spreads, and ratios.
 
 ```sh
 scripts/bench-host.sh      # x86-64 Linux with KVM, on the test host
@@ -224,13 +181,3 @@ scripts/bench.sh           # this host, Linux
 
 `scripts/bench-host.sh` keeps its results in `docs/measurements`, with the test host
 and the source it measured.
-
-For SQLite, set `CLADEFS_BENCH_GROUPS=sqlite`. This compares cold and warm scans
-through pread and mmap, single-update commits and batches of 100 updates in
-DELETE/FULL, WAL/FULL and WAL/NORMAL modes, and explicit WAL checkpoints.
-`CLADEFS_BENCH_SQLITE_TXNS` sets the commits per workload (default 200).
-The group also checks database integrity after reopening, recovery from a
-killed writer, and a WAL reader's snapshot during a concurrent writer's commit.
-Process recovery does not test power-loss durability. WAL/NORMAL commit rates
-exclude the separately reported checkpoint and have different durability
-semantics from WAL/FULL.

@@ -2,10 +2,9 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-"""Tests for scripts/xfs-image.py (Bookworm mkfs.xfs protofile generation from tar/cpio)."""
+"""Tests for scripts/xfs-image.py (Bookworm mkfs.xfs protofile & verification)."""
 
 import io
-import shutil
 import stat
 import tarfile
 import tempfile
@@ -54,7 +53,7 @@ def has_xfs_tools():
 
 
 class XfsImageTests(unittest.TestCase):
-    def test_cpio_with_dev_console_produces_valid_protofile_without_mknod(self):
+    def test_cpio_preserves_dev_console_and_tmp_sticky_bit_without_mknod(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
             cpio_path = td / "initramfs.cpio"
@@ -64,6 +63,7 @@ class XfsImageTests(unittest.TestCase):
                 ("sbin/libmachine-agent", stat.S_IFREG | 0o755, b"ELF", 0, 0),
                 ("dev", stat.S_IFDIR | 0o755, b"", 0, 0),
                 ("dev/console", stat.S_IFCHR | 0o600, b"", 5, 1),
+                ("tmp", stat.S_IFDIR | 0o1777, b"", 0, 0),
                 ("bin", stat.S_IFDIR | 0o755, b"", 0, 0),
                 ("bin/sh", stat.S_IFLNK | 0o777, b"/bin/busybox", 0, 0),
             ]))
@@ -76,22 +76,50 @@ class XfsImageTests(unittest.TestCase):
             self.assertTrue(text.startswith("/\n0 0\nd--755 0 0\n"))
             self.assertIn("console c--600 0 0 5 1\n", text)
             self.assertIn("sh l--777 0 0 /bin/busybox\n", text)
-            self.assertIn("init ---755 0 0 ", text)
-            self.assertIn("libmachine-agent ---755 0 0 ", text)
+            self.assertEqual(
+                xfs_image.collect_sticky_nodes(root),
+                [("/tmp", stat.S_IFDIR | 0o1777)],
+            )
             if has_xfs_tools():
                 out = td / "rootfs.img"
                 xfs_image.build_image(
                     cpio_path=cpio_path,
                     size_bytes=320 << 20,
                     out_path=out,
-                    verify_paths=["init", "sbin/libmachine-agent", "dev/console"],
+                    verify_paths=["init", "sbin/libmachine-agent", "dev/console", "tmp"],
                 )
                 self.assertEqual(out.stat().st_size, 320 << 20)
+                xfs_db = xfs_image.find_tool("xfs_db")
+                mode, _ = xfs_image._xfs_db_stat(xfs_db, out, "/tmp")
+                self.assertEqual(mode, stat.S_IFDIR | 0o1777)
 
-    def test_tar_with_hardlinks_and_symlinks_produces_valid_protofile(self):
+    def test_verify_traverses_merged_usr_sbin_symlink(self):
+        """Hotbed review 305 #1777: merged-/usr `/sbin -> usr/sbin` must resolve cleanly."""
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
-            tar_path = td / "rootfs.tar"
+            cpio_path = td / "merged.cpio"
+            cpio_path.write_bytes(build_newc_cpio([
+                ("sbin", stat.S_IFLNK | 0o777, b"usr/sbin", 0, 0),
+                ("usr", stat.S_IFDIR | 0o755, b"", 0, 0),
+                ("usr/sbin", stat.S_IFDIR | 0o755, b"", 0, 0),
+                ("usr/sbin/libmachine-init", stat.S_IFREG | 0o755, b"ELF", 0, 0),
+            ]))
+            if has_xfs_tools():
+                out = td / "merged.img"
+                xfs_image.build_image(
+                    cpio_path=cpio_path,
+                    size_bytes=320 << 20,
+                    out_path=out,
+                    verify_paths=["sbin/libmachine-init"],
+                )
+                with self.assertRaises(RuntimeError):
+                    xfs_image.verify_xfs_paths(out, ["sbin/nonexistent"])
+
+    def test_unprivileged_tar_rejects_hardlinks_instead_of_duplicating(self):
+        """Hotbed review 305 #1779: protofile mode must not silently duplicate hard links."""
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            tar_path = td / "hardlink.tar"
             with tarfile.open(tar_path, "w") as tf:
                 payload = b"#!/bin/sh\necho hi\n"
                 info = tarfile.TarInfo("sbin/libmachine-init")
@@ -104,29 +132,10 @@ class XfsImageTests(unittest.TestCase):
                 hl.linkname = "sbin/libmachine-init"
                 tf.addfile(hl)
 
-                sym = tarfile.TarInfo("init")
-                sym.type = tarfile.SYMTYPE
-                sym.linkname = "sbin/libmachine-init"
-                tf.addfile(sym)
-
             files_dir = td / "files"
             files_dir.mkdir()
-            root = xfs_image.load_tar(tar_path, files_dir)
-            proto = td / "xfs.proto"
-            xfs_image.write_protofile(root, proto)
-            text = proto.read_text()
-            self.assertIn("libmachine-init ---755 0 0 ", text)
-            self.assertIn("init-link ---755 0 0 ", text)
-            self.assertIn("init l--777 0 0 sbin/libmachine-init\n", text)
-            if has_xfs_tools():
-                out = td / "rootfs.img"
-                xfs_image.build_image(
-                    tar_path=tar_path,
-                    size_bytes=320 << 20,
-                    out_path=out,
-                    verify_paths=["sbin/libmachine-init", "sbin/init-link", "init"],
-                )
-                self.assertEqual(out.stat().st_size, 320 << 20)
+            with self.assertRaisesRegex(ValueError, "hard link"):
+                xfs_image.load_tar(tar_path, files_dir)
 
 
 if __name__ == "__main__":

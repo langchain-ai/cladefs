@@ -40,10 +40,11 @@ docker build --platform linux/arm64 -f "$root/crates/libmachine/linux-test-env/D
 container=$(docker create --platform linux/arm64 "$image")
 trap 'docker rm -f "$container" >/dev/null' EXIT
 docker export "$container" > "$out/rootfs.tar.part"
-# Format a sparse 32 GiB DAX-compatible XFS image inside the Linux arm64 container via a
-# Bookworm-compatible mkfs.xfs protofile (mkfs.xfs is Linux-only; macOS ingests the resulting
-# raw image with DiskFs::Raw).
-docker run --rm --platform linux/arm64 -v "$out:/out" "$image" \
+# Format a sparse 32 GiB DAX-compatible XFS image inside a privileged Linux arm64 container
+# via loopback mount so filenames with spaces, hard links, sticky bits, and merged-/usr symlinks
+# are preserved natively (mkfs.xfs is Linux-only; macOS ingests the resulting raw image with
+# DiskFs::Raw).
+docker run --rm --privileged --platform linux/arm64 -v "$out:/out" "$image" \
     python3 /work/scripts/xfs-image.py \
         --tar /out/rootfs.tar.part \
         --size 32G \

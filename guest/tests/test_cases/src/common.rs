@@ -274,11 +274,20 @@ struct Measure {
 
 impl Measured {
     pub fn new(case: &str) -> Self {
+        let vmm = if std::env::var_os("CLADEFS_FIRECRACKER")
+            .and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|name| name.contains("libmachine"))
+            || cfg!(target_os = "macos")
+        {
+            "libmachine-firecracker"
+        } else {
+            "firecracker"
+        };
         Self {
             case: case.to_owned(),
             backend: case.to_owned(),
             host_os: std::env::consts::OS,
-            vmm: "firecracker",
+            vmm,
             iterations: 1,
             results: Vec::new(),
             failures: Default::default(),

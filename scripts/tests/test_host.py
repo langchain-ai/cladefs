@@ -848,6 +848,7 @@ class Drivers(unittest.TestCase):
             self.assertIn(f"CLADEFSD_TOKEN={token}", side)
             self.assertIn(f"CLADEFSD_BUCKET=file://{held}/bucket/cells", side)
             self.assertIn(f"CLADEFS_MIGRATE_BUNDLE={held}/bundle", side)
+            self.assertIn(f"CLADEFS_KMS=local://{held}/kms", side)
         self.assertEqual((results / "b" / "remote.log").read_text(),
                          "ran test-linux-host.sh dax-disk-snapshot\n"
                          f"a VM, from {fleet.checkout}\n")

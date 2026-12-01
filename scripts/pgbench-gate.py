@@ -458,6 +458,14 @@ def main():
         help="Require short case name to be present in measured TPS results (repeatable)",
     )
     parser.add_argument(
+        "--require-gate", action="append", default=[],
+        help="Require named gate (`GATE` or `CASE:GATE`) to be evaluated in report['gates'] (repeatable)",
+    )
+    parser.add_argument(
+        "--require-vms", action="append", default=[],
+        help="Require `CASE:N` to have at least N VMs in TPS results (and density memory when present)",
+    )
+    parser.add_argument(
         "--allow-partial", action="store_true",
         help="Allow non-XFS-only or partial result directories when no --require is given",
     )
@@ -473,6 +481,22 @@ def main():
             f"missing required pgbench cases in {' '.join(args.results)}: "
             + ", ".join(missing_required)
         )
+    for spec in args.require_vms:
+        if ":" not in spec:
+            raise SystemExit(f"invalid --require-vms {spec!r}: expected CASE:N")
+        case, need_text = spec.rsplit(":", 1)
+        need = int(need_text)
+        best_vms = max((len(vms) for vms in measured.get(case, [])), default=0)
+        if best_vms < need:
+            raise SystemExit(
+                f"insufficient VMs for {case} in {' '.join(args.results)}: "
+                f"got {best_vms}, required at least {need}"
+            )
+        if case in density and density[case]["vms"] < need:
+            raise SystemExit(
+                f"insufficient memory-sampled VMs for {case} in {' '.join(args.results)}: "
+                f"got {density[case]['vms']}, required at least {need}"
+            )
     if measured and not args.allow_partial and not any(c in measured for c in PRIMARY_CASES):
         raise SystemExit(
             f"no XFS/cladefs pgbench measurements in {' '.join(args.results)} "
@@ -483,6 +507,21 @@ def main():
         raise SystemExit(
             f"no cladefs performance gates evaluated in {' '.join(args.results)} "
             "(missing XFS/DAX pgbench measurements)"
+        )
+    evaluated_gates = {g["gate"] for g in found}
+    evaluated_case_gates = {(g["case"], g["gate"]) for g in found}
+    missing_gates = []
+    for spec in args.require_gate:
+        if ":" in spec:
+            case, name = spec.split(":", 1)
+            if (case, name) not in evaluated_case_gates:
+                missing_gates.append(spec)
+        elif spec not in evaluated_gates:
+            missing_gates.append(spec)
+    if missing_gates:
+        raise SystemExit(
+            f"missing required performance gates in {' '.join(args.results)}: "
+            + ", ".join(missing_gates)
         )
     report = {"host": args.host, "tps": measured, "gates": found}
     if latency := measure_latencies(*args.results):

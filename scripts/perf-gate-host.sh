@@ -3,20 +3,17 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# The sandbox team's performance gate, and copy-on-write DAX's, on the test host (TASK-131.5,
-# TASK-164.5), each run of scripts/test-host.sh a measurement there, alone and on CPUs of its own
-# (CLADEFS_TEST_HOST_BENCH=1). One VM a case (RESULTS/single): pgbench, five runs of a VM, on the
-# guest's Fxfs without a DAX window, and with one, whose writes copy on write, each VM making its
-# database; the same two on a database a base holds, which the VM forks; on ext4 with DAX on
-# virtio-pmem, a static DAX device; on ext4 on virtio-blk, its flushes dropped, the sandbox team's
-# runtime, and each a host fsync (TASK-91.8); and bigmap, a file four times the guest's memory, in a
-# base, mapped shared, read all over and 5% of it written, the same two ways. Then the density run
-# (RESULTS/density): CLADEFS_PERF_GATE_VMS VMs (default 3) on forks of a base holding the database,
-# without DAX and with it, all served by one daemon, each making CLADEFS_PERF_GATE_DENSITY_RUNS runs
+# The performance gate on the test host (TASK-131.5, TASK-164.5), each run of scripts/test-host.sh
+# a measurement there, alone and on CPUs of its own (CLADEFS_TEST_HOST_BENCH=1). One VM a case
+# (RESULTS/single, `--tag perf-single`): pgbench on XFS and ext4 over cladefs DAX-backed virtual
+# disks (fresh and forked from a base), ext4 with DAX on virtio-pmem (a static DAX baseline), and
+# ext4 on virtio-blk with unsafe and writeback caching (TASK-91.8). Then the density run
+# (RESULTS/density, `--tag perf-density`): CLADEFS_PERF_GATE_VMS VMs (default 3) on forks of a base
+# holding the database, all served by one daemon, each making CLADEFS_PERF_GATE_DENSITY_RUNS runs
 # (default 2) and kept running until the last's are done, the host's memory measured as each is
 # added. Then scripts/pgbench-gate.py over both, which writes RESULTS/gate.json, and
 # scripts/pgbench-steps.py, each case's runs step by step in RESULTS/steps.md (and steps.json). It
-# fails if a run or a gate does. docs/measurements/dax-cow-gate.md says what each case measures.
+# fails if a run, a required case/gate, or a threshold fails.
 #
 # Usage: perf-gate-host.sh [--nested] RESULTS [PHASE...]
 #
@@ -63,9 +60,17 @@ for phase in "${phases[@]}"; do
                 "$repo/scripts/test-host.sh" "$results/density" || status=$?
             ;;
         gate)
+            density_vms=${CLADEFS_PERF_GATE_VMS:-3}
             "$repo/scripts/pgbench-gate.py" --host "$kind" --json "$results/gate.json" \
                 --require xfs-dax-disk --require xfs-dax-disk-forked \
                 --require xfs-dax-disk-density --require ext4-dax-pmem \
+                --require ext4-blk-unsafe --require ext4-blk-writeback \
+                --require-vms "xfs-dax-disk-density:$density_vms" \
+                --require-gate xfs-dax-disk:xfs-static-dax \
+                --require-gate xfs-dax-disk:xfs-unsafe-dax \
+                --require-gate xfs-dax-disk:xfs-writeback-dax \
+                --require-gate xfs-dax-disk-density:density \
+                --require-gate xfs-dax-disk-density:density-memory-mib \
                 "$results/single" "$results/density" || status=$?
             # Each case's runs step by step, as the sandbox team's harness reports them (TASK-91.8).
             "$repo/scripts/pgbench-steps.py" --json "$results/steps.json" "$results/single" \

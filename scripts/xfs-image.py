@@ -5,11 +5,20 @@
 
 """Build a sparse DAX-compatible XFS disk image from a tar or newc cpio archive.
 
-Generates a Bookworm-compatible textual protofile (`mkfs.xfs -p <protofile>`) so
-neither root privileges nor CAP_MKNOD are required (character/block device nodes
-such as `/dev/console` are encoded directly in the protofile). Uses `-b size=4096
--m reflink=0` (plus `metadir=0` when supported by `mkfs.xfs`) so the resulting XFS
-image mounts with `-o dax=always` on cladefs guest kernels.
+- For `--cpio` (used unprivileged by `arm64-guest.sh`), builds a Bookworm-compatible
+  textual protofile (`mkfs.xfs -p <protofile>`) so neither root privileges nor
+  `CAP_MKNOD` are required (character/block device nodes such as `/dev/console` are
+  encoded directly in the protofile), and restores any sticky bits (`0o1000`, e.g.
+  `/tmp`) via `xfs_db -x`.
+- For `--tar` when running as root (e.g. inside `docker run --privileged` in
+  `linux-test-env.sh`), formats an empty DAX-compatible XFS image and populates it
+  via a loopback mount so filenames with spaces, hard links, sticky bits, and xattrs
+  are preserved with full POSIX fidelity. Unprivileged `--tar` uses the protofile path
+  and rejects hard links or whitespace names rather than duplicating or dropping them.
+- Uses `-b size=4096 -m reflink=0` (plus `metadir=0` when supported by `mkfs.xfs`) so
+  the resulting XFS image mounts with `-o dax=always` on cladefs guest kernels, and
+  verifies every `--verify PATH` via `xfs_db` (following intermediate symlinks such as
+  merged-`/usr` `/sbin -> usr/sbin`).
 
 Usage:
   scripts/xfs-image.py --tar ROOTFS.tar --size 32G [--verify PATH ...] OUT.img
@@ -18,16 +27,26 @@ Usage:
 
 import argparse
 import os
+import posixpath
+import re
 import shutil
 import stat
 import subprocess
-import sys
 import tarfile
 import tempfile
 from pathlib import Path
 
 BLOCK_SIZE = 4096
 MIN_XFS_BYTES = 300 << 20
+
+IFMT_BY_KIND = {
+    "d": stat.S_IFDIR,
+    "-": stat.S_IFREG,
+    "l": stat.S_IFLNK,
+    "c": stat.S_IFCHR,
+    "b": stat.S_IFBLK,
+    "p": stat.S_IFIFO,
+}
 
 
 def parse_size(text):
@@ -161,10 +180,12 @@ def load_cpio_newc(cpio_path, files_dir):
 
 
 def load_tar(tar_path, files_dir):
-    """Read a tar archive into a Node tree, staging regular files into files_dir."""
+    """Read a tar archive into a Node tree for unprivileged protofile mode.
+
+    Refuses tar hard links (`LNKTYPE`) because `mkfs.xfs -p` cannot preserve shared
+    inodes; root callers should populate via loopback mount instead.
+    """
     root = Node("d", 0o755, 0, 0)
-    by_path = {}
-    hardlinks = []
     file_idx = 0
     with tarfile.open(tar_path, "r:*") as tf:
         for member in tf:
@@ -178,10 +199,8 @@ def load_tar(tar_path, files_dir):
                 existing = parent.children.get(parts[-1])
                 if existing is not None and existing.kind == "d":
                     existing.perm, existing.uid, existing.gid = perm, member.uid, member.gid
-                    node = existing
                 else:
-                    node = Node("d", perm, member.uid, member.gid)
-                    parent.children[parts[-1]] = node
+                    parent.children[parts[-1]] = Node("d", perm, member.uid, member.gid)
             elif member.isreg():
                 staged = files_dir / f"f{file_idx}"
                 file_idx += 1
@@ -189,55 +208,30 @@ def load_tar(tar_path, files_dir):
                 with staged.open("wb") as dst:
                     if src is not None:
                         shutil.copyfileobj(src, dst, 1 << 20)
-                node = Node("-", perm, member.uid, member.gid, data_path=staged)
-                parent.children[parts[-1]] = node
+                parent.children[parts[-1]] = Node(
+                    "-", perm, member.uid, member.gid, data_path=staged
+                )
             elif member.issym():
-                node = Node("l", 0o777, member.uid, member.gid, target=member.linkname)
-                parent.children[parts[-1]] = node
+                parent.children[parts[-1]] = Node(
+                    "l", 0o777, member.uid, member.gid, target=member.linkname
+                )
             elif member.islnk():
-                target_parts = normalize_path(member.linkname)
-                hardlinks.append((parts, target_parts, perm, member.uid, member.gid))
-                continue
+                raise ValueError(
+                    f"unprivileged XFS protofile mode cannot preserve hard link "
+                    f"{member.name!r} -> {member.linkname!r}; run as root with loopback mount"
+                )
             elif member.ischr():
-                node = Node(
+                parent.children[parts[-1]] = Node(
                     "c", perm, member.uid, member.gid,
                     major=member.devmajor, minor=member.devminor,
                 )
-                parent.children[parts[-1]] = node
             elif member.isblk():
-                node = Node(
+                parent.children[parts[-1]] = Node(
                     "b", perm, member.uid, member.gid,
                     major=member.devmajor, minor=member.devminor,
                 )
-                parent.children[parts[-1]] = node
             elif member.isfifo():
-                node = Node("p", perm, member.uid, member.gid)
-                parent.children[parts[-1]] = node
-            else:
-                continue
-            by_path[parts] = node
-
-    # Resolve tar hard links by referencing the same staged data file (or target node).
-    for parts, target_parts, perm, uid, gid in hardlinks:
-        target = by_path.get(target_parts)
-        if target is None:
-            raise ValueError(f"hardlink {parts} points to missing target {target_parts}")
-        parent = ensure_parent(root, parts)
-        if target.kind == "-":
-            node = Node("-", target.perm, target.uid, target.gid, data_path=target.data_path)
-        elif target.kind == "l":
-            node = Node("l", 0o777, target.uid, target.gid, target=target.target)
-        elif target.kind in ("c", "b"):
-            node = Node(
-                target.kind, target.perm, target.uid, target.gid,
-                major=target.major, minor=target.minor,
-            )
-        elif target.kind == "p":
-            node = Node("p", target.perm, target.uid, target.gid)
-        else:
-            raise ValueError(f"unsupported hardlink target kind {target.kind!r} for {parts}")
-        parent.children[parts[-1]] = node
-        by_path[parts] = node
+                parent.children[parts[-1]] = Node("p", perm, member.uid, member.gid)
     return root
 
 
@@ -256,6 +250,25 @@ def has_proto_incompatible_chars(root):
             if child.kind == "d":
                 stack.append((f"{prefix}/{name}", child))
     return None
+
+
+def collect_sticky_nodes(root):
+    """Return list of (abs_path, full_mode) for every node carrying sticky bit 0o1000."""
+    sticky = []
+    if root.perm & 0o1000:
+        sticky.append(("/", IFMT_BY_KIND["d"] | (root.perm & 0o7777)))
+
+    def walk(prefix, node):
+        for name in sorted(node.children):
+            child = node.children[name]
+            path = f"{prefix}/{name}"
+            if child.perm & 0o1000:
+                sticky.append((path, IFMT_BY_KIND[child.kind] | (child.perm & 0o7777)))
+            if child.kind == "d":
+                walk(path, child)
+
+    walk("", root)
+    return sticky
 
 
 def write_protofile(root, proto_path):
@@ -296,6 +309,25 @@ def write_protofile(root, proto_path):
     Path(proto_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def patch_sticky_bits(image_path, sticky_nodes):
+    """Restore sticky bits (0o1000, omitted by mkfs.xfs -p) via batched xfs_db -x."""
+    if not sticky_nodes:
+        return
+    xfs_db = find_tool("xfs_db")
+    cmds = "".join(f"path {path}\nwrite core.mode 0{mode:o}\n" for path, mode in sticky_nodes)
+    proc = subprocess.run(
+        [xfs_db, "-x", str(image_path)],
+        input=cmds,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0 or proc.stderr.strip():
+        raise RuntimeError(
+            f"xfs_db sticky-bit patch failed on {image_path} ({proc.returncode}): "
+            f"{proc.stderr.strip()}"
+        )
+
+
 def find_tool(name):
     found = shutil.which(name)
     if found:
@@ -321,33 +353,73 @@ def xfs_m_flag(mkfs_xfs):
     return "reflink=0"
 
 
+def _xfs_db_stat(xfs_db, image_path, abs_path):
+    """Return (mode_int, symlink_target_or_None) for abs_path in image_path, or None if missing."""
+    proc = subprocess.run(
+        [xfs_db, "-r", str(image_path)],
+        input=f"path {abs_path}\nprint core.mode\n",
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return None
+    mode_match = re.search(r"core\.mode\s*=\s*(0[0-7]+)", proc.stdout)
+    if not mode_match:
+        return None
+    mode = int(mode_match.group(1), 8)
+    target = None
+    if stat.S_ISLNK(mode):
+        sym_proc = subprocess.run(
+            [xfs_db, "-r", str(image_path)],
+            input=f"path {abs_path}\nprint u3.symlink\n",
+            capture_output=True,
+            text=True,
+        )
+        if sym_proc.returncode == 0:
+            sym_match = re.search(r'u3\.symlink\s*=\s*"([^"]*)"', sym_proc.stdout)
+            if sym_match:
+                target = sym_match.group(1)
+    return mode, target
+
+
 def verify_xfs_paths(image_path, verify_paths):
-    """Check each required path exists in the formatted XFS image via xfs_db."""
+    """Verify each required path exists in the formatted XFS image via xfs_db.
+
+    Walks path components step by step and follows intermediate symlinks (such as
+    merged-`/usr` `/sbin -> usr/sbin`), where Bookworm `xfs_db` `ls /sbin` would
+    otherwise fail with ENOTDIR.
+    """
     if not verify_paths:
         return
     xfs_db = find_tool("xfs_db")
     for rel in verify_paths:
-        parts = normalize_path(rel)
-        if not parts:
-            continue
-        cmd = f"ls /{'/'.join(parts[:-1])}" if len(parts) > 1 else "ls /"
-        proc = subprocess.run(
-            [xfs_db, "-r", "-c", cmd, str(image_path)],
-            capture_output=True,
-            text=True,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"xfs_db {cmd!r} failed on {image_path}: {proc.stderr.strip()}"
-            )
-        target = parts[-1]
-        # xfs_db ls prints rows ending with the entry name (e.g. "0 131 init 0x00000002 (regular)").
-        found = any(target in line.split() for line in proc.stdout.splitlines())
-        if not found:
-            raise RuntimeError(
-                f"formatted XFS image {image_path} is missing required path /{rel} "
-                f"(xfs_db {cmd!r} output:\n{proc.stdout})"
-            )
+        remaining = list(normalize_path(rel))
+        cur = "/"
+        hops = 0
+        while remaining:
+            comp = remaining.pop(0)
+            candidate = posixpath.normpath(posixpath.join(cur, comp))
+            info = _xfs_db_stat(xfs_db, image_path, candidate)
+            if info is None:
+                raise RuntimeError(
+                    f"formatted XFS image {image_path} is missing required path /{rel} "
+                    f"(component {candidate!r} not found)"
+                )
+            mode, target = info
+            if stat.S_ISLNK(mode) and remaining:
+                if target is None:
+                    raise RuntimeError(
+                        f"cannot resolve intermediate symlink {candidate!r} while verifying /{rel}"
+                    )
+                hops += 1
+                if hops > 40:
+                    raise RuntimeError(f"symlink loop while verifying /{rel}")
+                base = "/" if target.startswith("/") else cur
+                resolved = posixpath.normpath(posixpath.join(base, target))
+                remaining = list(normalize_path(resolved)) + remaining
+                cur = "/"
+            else:
+                cur = candidate
 
 
 def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_paths=()):
@@ -362,19 +434,10 @@ def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_p
 
     with tempfile.TemporaryDirectory(prefix="xfs-image-") as tmp:
         tmp_path = Path(tmp)
-        files_dir = tmp_path / "files"
-        files_dir.mkdir()
-        if cpio_path is not None:
-            root = load_cpio_newc(cpio_path, files_dir)
-        elif tar_path is not None:
-            root = load_tar(tar_path, files_dir)
-        else:
-            raise ValueError("one of --tar or --cpio is required")
-
-        bad = has_proto_incompatible_chars(root)
-        if bad is not None and tar_path is not None and os.geteuid() == 0:
-            # Fallback for tar archives containing filenames/symlinks with spaces when running as
-            # root (e.g. inside a privileged container).
+        if tar_path is not None and os.geteuid() == 0:
+            # Root `--tar` path (e.g. `docker run --privileged` in linux-test-env.sh): populate
+            # via loopback mount so hard links, filenames with spaces, sticky bits, and xattrs
+            # are preserved natively.
             subprocess.run(
                 [mkfs_xfs, "-f", "-q", "-b", f"size={BLOCK_SIZE}", "-m", m_flag, str(out)],
                 check=True,
@@ -383,11 +446,22 @@ def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_p
             mnt.mkdir()
             subprocess.run(["mount", "-o", "loop", str(out), str(mnt)], check=True)
             try:
-                subprocess.run(["tar", "-C", str(mnt), "-xf", str(tar_path)], check=True)
+                subprocess.run(
+                    ["tar", "--numeric-owner", "-p", "-C", str(mnt), "-xf", str(tar_path)],
+                    check=True,
+                )
                 subprocess.run(["sync"], check=True)
             finally:
                 subprocess.run(["umount", str(mnt)], check=True)
         else:
+            files_dir = tmp_path / "files"
+            files_dir.mkdir()
+            if cpio_path is not None:
+                root = load_cpio_newc(cpio_path, files_dir)
+            elif tar_path is not None:
+                root = load_tar(tar_path, files_dir)
+            else:
+                raise ValueError("one of --tar or --cpio is required")
             proto = tmp_path / "xfs.proto"
             write_protofile(root, proto)
             subprocess.run(
@@ -400,6 +474,7 @@ def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_p
                 ],
                 check=True,
             )
+            patch_sticky_bits(out, collect_sticky_nodes(root))
 
     verify_xfs_paths(out, verify_paths)
 

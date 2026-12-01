@@ -809,6 +809,11 @@ pub struct Firecracker {
 }
 
 impl Firecracker {
+    /// Path of the serial console log for VM `name` in `dir`.
+    pub fn console_path(dir: &Path, name: &str) -> PathBuf {
+        dir.join(format!("{name}.console.txt"))
+    }
+
     /// A Firecracker with its API at `api`, booting the VM `config` names, if any: otherwise none
     /// yet, as one that loads a snapshot is; on the host's CPUs `cpus`, or any if none.
     pub fn spawn(
@@ -827,7 +832,7 @@ impl Firecracker {
             written = written_by(&serde_json::from_slice(&read)?);
         }
         args.extend(log_args(&dir.join(format!("{name}.log"))));
-        let console = dir.join(format!("{name}.console.txt"));
+        let console = Self::console_path(dir, name);
         let child = spawn(&args, &console, cpus, &written)?;
         let this = Self { child, api: api.to_owned(), console, loops: Vec::new(), memory: None };
         // Once it listens.

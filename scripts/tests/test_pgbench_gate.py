@@ -423,15 +423,70 @@ class PgbenchGate(unittest.TestCase):
         self.assertNotEqual(missing_xfs.returncode, 0, missing_xfs.stdout + missing_xfs.stderr)
         self.assertIn("no XFS/cladefs pgbench measurements", missing_xfs.stderr)
 
-        # --require fails when an expected comparison input (e.g. ext4-dax-pmem) is missing.
+        # --require fails when an expected comparison input (e.g. ext4-dax-pmem or
+        # ext4-blk-unsafe/ext4-blk-writeback) is missing (review 305 #1780).
         xfs_only = self.results({"pgbench-xfs-dax-disk": log([100, 100])})
         missing_req = subprocess.run(
             [sys.executable, script.SCRIPTS / "pgbench-gate.py",
-             "--require", "xfs-dax-disk", "--require", "ext4-dax-pmem", xfs_only],
+             "--require", "xfs-dax-disk", "--require", "ext4-dax-pmem",
+             "--require", "ext4-blk-unsafe", "--require", "ext4-blk-writeback", xfs_only],
             capture_output=True, text=True)
         self.assertNotEqual(missing_req.returncode, 0, missing_req.stdout + missing_req.stderr)
         self.assertIn("missing required pgbench cases", missing_req.stderr)
-        self.assertIn("ext4-dax-pmem", missing_req.stderr)
+        for missing_case in ("ext4-dax-pmem", "ext4-blk-unsafe", "ext4-blk-writeback"):
+            self.assertIn(missing_case, missing_req.stderr)
+
+    def test_require_gate_rejects_incomplete_density_measurements(self):
+        """Hotbed review 305 #1781: --require-gate (CASE:GATE) and --require-vms fail if XFS
+        density only ran 1 VM, fewer than N VMs, or emitted no host memory samples — even when
+        ext4-dax-disk-density succeeded."""
+        # 1-VM XFS density run beside a full ext4 density run must still fail CASE:GATE!
+        one_vm_xfs_with_ext4 = self.results({
+            "pgbench-ext4-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+            "pgbench-xfs-dax-disk-density": log([100, 100]),
+        })
+        missing_density = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             one_vm_xfs_with_ext4],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_density.returncode, 0,
+                            missing_density.stdout + missing_density.stderr)
+        self.assertIn("insufficient VMs for xfs-dax-disk-density", missing_density.stderr)
+
+        # Multi-VM density run without host memory samples fails density-memory-mib.
+        no_memory_density = self.results({
+            "pgbench-ext4-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+            "pgbench-xfs-dax-disk-density": log([100, 100], [95, 95], [95, 95]),
+        })
+        missing_mem = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             no_memory_density],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_mem.returncode, 0, missing_mem.stdout + missing_mem.stderr)
+        self.assertIn("missing required performance gates", missing_mem.stderr)
+        self.assertIn("xfs-dax-disk-density:density-memory-mib", missing_mem.stderr)
+
+        # Multi-VM density run WITH memory samples satisfies both VM count and gates.
+        full_density = self.results({
+            "pgbench-xfs-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+        })
+        ok = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             full_density],
+            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
 
     def test_measured_json_record_renders_in_bench_report(self):
         """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
