@@ -1,8 +1,0 @@
-# Copyright 2026 The cladefs Authors. All rights reserved.
-# Use of this source code is governed by a BSD-style license that can be
-# found in the LICENSE file.
-#
-# Open bugs' panics, which corrupt_tests' flips count apart rather than failing for: a line each,
-# the task, then where it panics, as a panic's location begins (file:line:). Each is in a task that
-# is open; the line goes with its fix, and the cases it shows at then fail again if the fix doesn't
-# hold.

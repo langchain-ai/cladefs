@@ -10,10 +10,6 @@ exports_files(["Cargo.toml"])
 
 _SRCS = glob(["src/**/*.rs"])
 
-_COMPILE_DATA = glob(["python-sandbox/**/*"]) + [
-    "//scripts:bpftrace/cladefs-latency.bt",
-]
-
 # Share crates already in @crates with //crates/* to avoid duplicate crate SVHs across the boundary;
 # only guest/tests-only crates (nix, tempdir) come from @guest_tests_crates.
 _BASE_DEPS = [
@@ -26,7 +22,6 @@ _BASE_DEPS = [
 cladefs_rust_library(
     name = "test_cases_host",
     srcs = _SRCS,
-    compile_data = _COMPILE_DATA,
     crate_features = ["host"],
     crate_name = "test_cases",
     proc_macro_deps = [
@@ -50,7 +45,6 @@ cladefs_rust_library(
 cladefs_rust_library(
     name = "test_cases_guest",
     srcs = _SRCS,
-    compile_data = _COMPILE_DATA,
     crate_features = ["guest"],
     crate_name = "test_cases",
     proc_macro_deps = [

@@ -8,15 +8,10 @@ license.workspace = true
 publish = false
 
 [features]
-default = ["mount"]
-# The daemon's FUSE mount of cells and its Mount service (cladefsd's `mount`, board 14536), with
-# `fuse`, this crate's view of cladefs_fuse, and `cladefsctl mount`: on unless a build says
-# otherwise. Without it cladefsd and cladefsctl link none of cladefs_fuse and refuse a mount asked
-# for, saying so.
-mount = ["dep:cladefs_fuse", "cladefsd/mount", "libcladefs/mount"]
+default = []
 testing = ["cladefs_core/testing", "cladefs_fs/testing", "cladefs_wire/testing", "cladefsd/testing", "extent_keys/testing"]
 shuttle = ["cladefs_core/shuttle"]
-failpoints = ["fail/failpoints", "cladefs_core/failpoints", "cladefs_fs/failpoints", "cladefs_fuse?/failpoints", "cladefs_wire/failpoints", "cladefsd/failpoints"]
+failpoints = ["fail/failpoints", "cladefs_core/failpoints", "cladefs_fs/failpoints", "cladefs_wire/failpoints", "cladefsd/failpoints"]
 loom = ["cladefs_core/loom"]
 tests-kms = ["testing", "cladefs_core/tests-kms", "cladefs_fs/tests-kms", "cladefs_wire/tests-kms", "cladefsd/tests-kms"]
 
@@ -26,14 +21,12 @@ base32_id.workspace = true
 bucket_cell.workspace = true
 cladefs_core.workspace = true
 cladefs_fs.workspace = true
-cladefs_fuse = { workspace = true, optional = true }
 cladefs_wire.workspace = true
 extent_frame.workspace = true
 extent_keys.workspace = true
 fail = "0.5.1"
 formats.workspace = true
 futures.workspace = true
-fxfs.workspace = true
 libc.workspace = true
 # cladefs: the daemon cladefsd is a thin binary over (board 13471).
 libcladefs.workspace = true
@@ -59,6 +52,7 @@ cladefs_core = { workspace = true, features = ["failpoints", "testing", "tests-k
 cladefs_fs = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 cladefs_wire = { workspace = true, features = ["failpoints", "testing", "tests-kms"] }
 extent_keys = { workspace = true, features = ["testing"] }
+block_device.workspace = true
 host_fs.workspace = true
 local_cell = { workspace = true, features = ["testing"] }
 madsim = "=0.2.34"
@@ -69,6 +63,7 @@ proptest.workspace = true
 prost = "0.14.4"
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 sha2.workspace = true
+storage_device.workspace = true
 tempfile.workspace = true
 tokio-stream = { version = "0.1.19", features = ["net"] }
 tonic-health = "0.14.6"

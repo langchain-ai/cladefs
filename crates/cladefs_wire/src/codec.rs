@@ -226,10 +226,7 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
         MAP => MAP_WARM,
         STATS => STATS_GUEST,
         GUEST_STREAM => {
-            GUEST_STREAM_UNSAFE
-                | GUEST_STREAM_DISK
-                | GUEST_STREAM_FROZEN
-                | GUEST_STREAM_NO_RESTORE
+            GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK | GUEST_STREAM_FROZEN | GUEST_STREAM_NO_RESTORE
         }
         FREE | UNMAP | ROOT | INFO | RESIZED | TRANSFER => 0,
         _ => return Err(Errno::EINVAL),

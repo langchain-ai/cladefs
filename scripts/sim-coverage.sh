@@ -29,8 +29,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 which=${1:?usage: scripts/sim-coverage.sh local|madsim [OUT]}
 out=${2:-$root/target/sim-coverage/$which}
-toolchain=${CLADEFS_COVERAGE_TOOLCHAIN:-$(sed -n 's/^channel = "\(.*\)"$/\1/p' \
-    "$root/guest/rust/rust-toolchain.toml")}
+toolchain=${CLADEFS_COVERAGE_TOOLCHAIN:-nightly-2026-10-12}
 mkdir -p "$out"
 
 # The protocol's code: the stores' uploads and cells, the bucket's writer and heads, and the

@@ -8,30 +8,27 @@ export const layers: Layer[] = [
   {
     id: "guest",
     name: "Guest kernel",
-    what: "Linux, running Fuchsia's Fxfs in the kernel",
+    what: "Linux, mounting XFS over the DAX virtio-extent block device",
     role:
-      "Each VM's own Linux kernel runs Fxfs, Fuchsia's Rust filesystem, which owns every byte of " +
-      "metadata: the host never sees a file. Linux's VFS calls C glue (fs/cladefs), which calls Fxfs " +
-      "through one POSIX layer shared with the host's tools. Fxfs keeps the filesystem as extents " +
-      "on the device below, and maps sealed ones straight from host memory (DAX).",
-    dirs: ["guest/linux/fs/cladefs", "guest/rust/cladefs-linux", "crates/fxfs-posix", "crates/fxfs"],
-    anchors: ["vfs_fsync", "cladefs_fsync", "posix_fsync", "platform", "journal_commit", "lsm", "guest_fault", "guest_dirty"],
-    docs: ["doc-2", "doc-3", "doc-6", "doc-13"],
-    provenance:
-      "Fxfs and its libraries are Fuchsia's, copied. cladefs changed some of their files (extents in " +
-      "place of device offsets, volume snapshots), each saying how in its leading comment, and " +
-      "added a few of its own; the C glue and fxfs-posix are cladefs's.",
+      "Each VM's own Linux kernel runs XFS on top of /dev/vext0, a DAX-capable block device " +
+      "exposed by virtio_extent (VIRTIO_EXTENT_F_DISK). XFS owns all filesystem metadata while " +
+      "reads fault directly from host-shared sealed extents and writes copy-on-write into private " +
+      "pages until flushed.",
+    dirs: ["guest/linux/drivers/virtio_extent", "crates/block_device"],
+    anchors: ["vext_disk_add", "vext_disk_submit_bio", "vext_disk_flush", "vext_disk_mark_dirty", "block_device"],
+    docs: ["doc-2", "doc-13"],
+    provenance: "cladefs's own: the guest virtio_extent driver and host BlockDevice.",
   },
   {
     id: "driver",
     name: "virtio-extent driver",
-    what: "the guest's device: extents, not blocks",
+    what: "the guest's device: DAX block device backed by extents",
     role:
-      "Fxfs writes through a virtio device whose requests name extents, never blocks: READ, WRITE, " +
-      "FREE, COMMIT, and for DAX, MAP, UNMAP, MAP_ZEROS and PRIVATE. One queue per CPU. The " +
-      "device's DAX window is a range of guest physical memory the host fills with pages.",
-    dirs: ["guest/linux/drivers/virtio_extent", "guest/linux/fs/cladefs/device.c", "guest/rust/cladefs-linux/src/device.rs"],
-    anchors: ["extent_device", "dev_commit_root", "device_submit", "virtio_submit", "device_trait", "extent_id"],
+      "virtio_extent exposes a DAX block device (/dev/vext0) whose window maps the disk's address " +
+      "space straight into guest physical memory. Reads fault on host-shared extents; writes dirty " +
+      "pages and flush them through COMMIT and DISCARD requests on per-CPU virtqueues.",
+    dirs: ["guest/linux/drivers/virtio_extent", "crates/storage_device"],
+    anchors: ["virtio_submit", "vext_disk_add", "device_trait", "extent_id"],
     docs: ["doc-4"],
     provenance: "cladefs's own, against Fuchsia's storage_device::Device trait, which cladefs extended with extents.",
   },

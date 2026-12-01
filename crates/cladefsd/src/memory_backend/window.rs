@@ -16,37 +16,12 @@
 //! backed by the registered pidfd in [`Windows`] so PID reuse can never match another process.
 
 use super::handler::Bell;
-use crate::stats::Report;
-use cladefs_core::open_cell::{OpenCell, WindowMapping};
-use cladefs_core::{Errno, ExtentId};
+use cladefs_core::Errno;
+use cladefs_core::open_cell::OpenCell;
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Mutex, mpsc};
-
-/// A change to a window, its range in bytes from the window's start, whole host pages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WindowEntry {
-    /// `len` bytes of extent `extent` of the stream's cell, from its byte `offset`: its parts
-    /// placed and mapped, shared, read-only until the guest stores to a page, which the VM
-    /// process's kernel copies.
-    Extent { at: u64, len: u64, extent: ExtentId, offset: u64 },
-    /// Anonymous memory of the VM process's, zeros.
-    Zeros { at: u64, len: u64 },
-    /// Nothing: the guest's access faults.
-    Unmap { at: u64, len: u64 },
-}
-
-impl WindowEntry {
-    /// Where in the window it is, and how long.
-    pub fn range(&self) -> (u64, u64) {
-        match *self {
-            Self::Extent { at, len, .. } | Self::Zeros { at, len } | Self::Unmap { at, len } => {
-                (at, len)
-            }
-        }
-    }
-}
 
 /// A change to a VM's window, waiting for its memory backend, which answers it.
 pub(super) struct Request {
@@ -60,33 +35,15 @@ pub(super) struct Request {
 
 /// What a request changes.
 pub(super) enum Change {
-    /// Maps its entries, in order ([`Window::map`]).
-    Map(Vec<WindowEntry>),
-    /// Maps its entries unbudgeted in restore chunks ([`Window::restore_entries`]).
-    RestoreEntries(Vec<WindowEntry>),
-    /// Maps the extents a restored window's record names ([`Window::restore`]).
-    Restore,
-    /// Attaches the extent connection's stats report to this window ([`Window::attach_report`]).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "pmem windows are Linux-only"))]
-    AttachReport(Arc<Report>),
-    /// Scans the window's private pages and pushes fresh stats into its attached report
-    /// ([`Window::refresh_stats`]).
-    RefreshStats,
-    /// Captures the window's mappings (refusing private/image pages with `EBUSY`) and optionally
-    /// unmaps the window and drops all extent placements ([`Window::snapshot`]).
-    Snapshot {
-        release: bool,
-        mappings: tokio::sync::oneshot::Sender<Result<Vec<WindowMapping>, Errno>>,
-    },
-    /// Resets the window to unmapped (`Entry::None`) and clears pending restore entries
-    /// ([`Window::reset`]).
-    Reset,
     /// Serves its window as its cell's block device, from then on ([`Window::disk`]).
     Disk,
     /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
     ResizeDisk { new_size: u64 },
-    /// Commits its disk ([`Window::commit`] or [`Window::commit_dirty`]).
-    Commit { runs: Option<Vec<std::ops::Range<u64>>> },
+    /// Commits its disk ([`Window::commit`], [`Window::commit_dirty`], or
+    /// [`Window::commit_dirty_sync`]). When `sync` is `false` and `runs` is `Some`, the backend
+    /// snapshots dirty pages from guest RAM before replying and coalesces/flushes them
+    /// asynchronously into the disk's `BlockDevice` (board 15487).
+    Commit { runs: Option<Vec<std::ops::Range<u64>>>, sync: bool },
     /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
     Discard { at: u64, len: u64 },
     /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
@@ -137,78 +94,6 @@ impl Window {
         self.lens.get(device).copied()
     }
 
-    /// Changes the window of extent device `device`, which serves `cell`, as `entries` say, in
-    /// order: answered once the VM process has applied it. One VM's changes are applied one at a
-    /// time, in the order they are asked, so that a guest's overlapping requests land in its own
-    /// order. `ENOENT` if the VM has no window of `device`'s, `EINVAL` for an entry of no whole
-    /// pages or past it, `EIO` if its memory backend is gone or fails it.
-    /// `ENOMEM` if the VM's windows would map more than their budget (board 14703).
-    pub async fn map(
-        &self,
-        device: &str,
-        cell: Arc<OpenCell>,
-        entries: Vec<WindowEntry>,
-    ) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Map(entries)).await
-    }
-
-    /// Maps what the window of extent device `device`, restored, maps of the extents of `cell`,
-    /// the cell the device serves, the restored VM's (a fork of the one its record's extents are
-    /// of): what the persist it was restored from recorded (board 14696). What its stream asks as
-    /// it starts, before the guest runs. Nothing if the window maps none, or wasn't restored.
-    pub async fn restore(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Restore).await
-    }
-
-    /// Maps `entries` over `device`'s window unbudgeted in restore chunks (board 15204: migration
-    /// restore or abort reopen).
-    pub async fn restore_entries(
-        &self,
-        device: &str,
-        cell: Arc<OpenCell>,
-        entries: Vec<WindowEntry>,
-    ) -> Result<(), Errno> {
-        self.ask(device, cell, Change::RestoreEntries(entries)).await
-    }
-
-    /// Attaches the extent connection's stats `report` to `device`'s window so `cladefsctl stats`
-    /// and `/metrics` report the window's live mappings, host VMA count, budget, and stage ops.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "pmem windows are Linux-only"))]
-    pub(crate) async fn attach_report(
-        &self,
-        device: &str,
-        cell: Arc<OpenCell>,
-        report: Arc<Report>,
-    ) -> Result<(), Errno> {
-        self.ask(device, cell, Change::AttachReport(report)).await
-    }
-
-    /// Scans `device`'s window for private pages and publishes updated counts to its attached
-    /// report (called on `Request::Stats`, review 268 finding 1482).
-    pub async fn refresh_stats(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::RefreshStats).await
-    }
-
-    /// Captures `device`'s window mappings for live migration (`EBUSY` if private or persisted
-    /// image pages exist in the window) and, if `release`, synchronously unmaps the window and
-    /// drops every extent placement before returning (board 15204).
-    pub async fn snapshot(
-        &self,
-        device: &str,
-        cell: Arc<OpenCell>,
-        release: bool,
-    ) -> Result<Vec<WindowMapping>, Errno> {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        self.ask(device, cell, Change::Snapshot { release, mappings: tx }).await?;
-        rx.await.unwrap_or(Err(Errno::EIO))
-    }
-
-    /// Resets `device`'s window to unmapped (`Entry::None`) and clears any pending record ranges
-    /// (board 15204: `GUEST_STREAM_NO_RESTORE` before installing migration mappings).
-    pub async fn reset(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Reset).await
-    }
-
     /// Has the pages extent device `device`'s window maps from `at`, `len` bytes, installed ahead
     /// of the guest's touches, which then fault on nothing: its `MAP_PREFAULT`. Asked, not waited
     /// for, as a hint is; bounded to [`MAX_PREFAULT_HINTS`] queued hints so floods drop excess
@@ -251,22 +136,36 @@ impl Window {
         self.ask(device, cell, Change::ResizeDisk { new_size }).await
     }
 
-    /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): what its
-    /// guest wrote in its window since the last, written into its image, which is committed.
-    /// `EINVAL` if the window is no disk.
+    /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): drains any
+    /// queued asynchronous ordered commits, scans all materialized private pages, writes them into
+    /// its image, and flushes synchronously. `EINVAL` if the window is no disk.
     pub async fn commit(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Commit { runs: None }).await
+        self.ask(device, cell, Change::Commit { runs: None, sync: true }).await
     }
 
     /// Commits the disk of extent device `device`, serving `cell`, persisting the guest-reported
-    /// dirty byte ranges `runs` (and any pending discards).
+    /// dirty byte ranges `runs` (and any pending discards). Snapshots the dirty bytes out of guest
+    /// RAM before replying and coalesces/flushes them asynchronously into `BlockDevice` when
+    /// eligible (board 15487).
     pub async fn commit_dirty(
         &self,
         device: &str,
         cell: Arc<OpenCell>,
         runs: Vec<std::ops::Range<u64>>,
     ) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Commit { runs: Some(runs) }).await
+        self.ask(device, cell, Change::Commit { runs: Some(runs), sync: false }).await
+    }
+
+    /// Like [`Window::commit_dirty`], but waits until `runs` (and any earlier queued async
+    /// commits) have been flushed into `BlockDevice` before returning (used before
+    /// `COMMIT_UPLOADED` barriers).
+    pub async fn commit_dirty_sync(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        runs: Vec<std::ops::Range<u64>>,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Commit { runs: Some(runs), sync: true }).await
     }
 
     /// Discards `len` bytes at `at` of the disk of extent device `device`, serving `cell`, whole

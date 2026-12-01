@@ -595,13 +595,13 @@ enum FsyncLevel {
 // What a cell holds, which says what opens it (the type's name is renamed with the rest,
 // TASK-508.4).
 enum CellKind {
-  // An Fxfs filesystem: a VM's disk, or a host's mount's.
-  CELL_KIND_FXFS = 0;
+  // Retired (hotbed question 673): Fxfs has been removed; use CELL_KIND_DISK.
+  CELL_KIND_FXFS = 0 [deprecated = true];
   // A database of sqlite_cladefs, which its VFS alone opens.
   CELL_KIND_SQLITE = 1;
   // A VM's memory: a block_device whose contents are its image (TASK-456).
   CELL_KIND_MEMORY = 2;
-  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. ext4 or XFS; storage v3+).
+  // A block-device disk image (VIRTIO_EXTENT_F_DISK / /dev/vextN, e.g. XFS or ext4; storage v3+).
   CELL_KIND_DISK = 3;
 }
 
@@ -616,8 +616,8 @@ message CreateCellResponse {
 
 // What filesystem format ImportImage writes into the new cell.
 enum ImportFilesystem {
-  // An Fxfs filesystem cell (default, for `mount -t cladefs` guests).
-  IMPORT_FILESYSTEM_FXFS = 0;
+  // Retired (hotbed question 673): Fxfs has been removed; use IMPORT_FILESYSTEM_XFS, EXT4, or RAW.
+  IMPORT_FILESYSTEM_FXFS = 0 [deprecated = true];
   // A sparse ext4 filesystem inside a block-device cell (for `F_DISK` / `/dev/vextN` with
   // `-o dax=always` and online grow via `resize2fs`).
   IMPORT_FILESYSTEM_EXT4 = 1;

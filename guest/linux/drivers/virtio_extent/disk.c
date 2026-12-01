@@ -22,12 +22,15 @@
 #include <linux/bio.h>
 #include <linux/bitops.h>
 #include <linux/blkdev.h>
+#include <linux/completion.h>
 #include <linux/dax.h>
 #include <linux/idr.h>
+#include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_extent.h>
@@ -51,6 +54,13 @@ struct vext_disk {
 	u32 map_alignment;
 	/* Held, read, by the bios' copies, and, written, by a flush: none copies while one runs. */
 	struct rw_semaphore copying;
+	/*
+	 * Coalesces concurrent flushers into shared COMMIT_DIRTY epochs (board 15416).
+	 * Lock order: `copying` -> `flush_lock`.
+	 */
+	spinlock_t flush_lock;
+	bool flushing;
+	struct list_head next_waiters;
 	/*
 	 * Two-level lock-free atomic dirty page bitmap covering `[0, len)`: writers set page bits
 	 * in `dirty_pages` and summary bits in `dirty_words` (after `smp_wmb()`), and flushes
@@ -273,17 +283,86 @@ static int vext_disk_flush_locked(struct vext_disk *vd)
 	return 0;
 }
 
+struct vext_flush_waiter {
+	struct list_head node;
+	struct completion done;
+	int err;
+	bool leader;
+};
+
+/* Completes every waiter in `waiters` with `err` as followers (board 15416). */
+static void vext_disk_complete_waiters(struct list_head *waiters, int err)
+{
+	struct vext_flush_waiter *w, *tmp;
+
+	list_for_each_entry_safe(w, tmp, waiters, node) {
+		list_del(&w->node);
+		w->err = err;
+		w->leader = false;
+		complete(&w->done);
+	}
+}
+
+/* Hands flush leadership to the next waiting caller, or clears `vd->flushing` if none wait. */
+static void vext_disk_flush_handoff(struct vext_disk *vd)
+{
+	struct vext_flush_waiter *next = NULL;
+
+	spin_lock(&vd->flush_lock);
+	if (!list_empty(&vd->next_waiters)) {
+		next = list_first_entry(&vd->next_waiters, struct vext_flush_waiter, node);
+		list_del(&next->node);
+		next->leader = true;
+	} else {
+		vd->flushing = false;
+	}
+	spin_unlock(&vd->flush_lock);
+	if (next)
+		complete(&next->done);
+}
+
 /* Commits the disk: what it was written, by bios or stores, in its cell. */
 static int vext_disk_flush(struct vext_disk *vd)
 {
-	u64 start = ktime_get_ns();
+	struct vext_flush_waiter waiter;
+	LIST_HEAD(batch);
+	u64 start;
 	int err;
 
+	spin_lock(&vd->flush_lock);
+	if (vd->flushing) {
+		init_completion(&waiter.done);
+		waiter.err = 0;
+		waiter.leader = false;
+		list_add_tail(&waiter.node, &vd->next_waiters);
+		spin_unlock(&vd->flush_lock);
+		wait_for_completion(&waiter.done);
+		if (!waiter.leader)
+			return waiter.err;
+	} else {
+		vd->flushing = true;
+		spin_unlock(&vd->flush_lock);
+	}
+
+	start = ktime_get_ns();
 	down_write(&vd->copying);
+	/*
+	 * Claim every waiter queued before we drain the dirty bitmap: every write preceding those
+	 * waiters is already published in `dirty_pages`/`dirty_words` before they took `flush_lock`,
+	 * so this single COMMIT_DIRTY epoch persists all of them together.
+	 */
+	spin_lock(&vd->flush_lock);
+	list_splice_init(&vd->next_waiters, &batch);
+	spin_unlock(&vd->flush_lock);
+
 	err = vext_disk_flush_locked(vd);
 	up_write(&vd->copying);
+
 	atomic64_inc(&vd->flushes);
 	atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+
+	vext_disk_complete_waiters(&batch, err);
+	vext_disk_flush_handoff(vd);
 	return err;
 }
 
@@ -382,6 +461,7 @@ static void vext_disk_submit_bio(struct bio *bio)
 	 * before copying the FUA bio so the commit record can never be published ahead of its data.
 	 */
 	if (preflush && fua && bio_op(bio) == REQ_OP_WRITE) {
+		LIST_HEAD(batch);
 		u64 start = ktime_get_ns();
 		u64 bio_start = (u64)bio->bi_iter.bi_sector << SECTOR_SHIFT;
 		u64 bio_len = bio->bi_iter.bi_size;
@@ -389,6 +469,9 @@ static void vext_disk_submit_bio(struct bio *bio)
 		bool sent = false;
 
 		down_write(&vd->copying);
+		spin_lock(&vd->flush_lock);
+		list_splice_init(&vd->next_waiters, &batch);
+		spin_unlock(&vd->flush_lock);
 		err = vext_disk_drain_locked(vd, &n_runs, &sent);
 		if (!err && (sent || n_runs >= VEXT_DISK_MAX_FLUSH_RUNS)) {
 			if (n_runs > 0) {
@@ -421,6 +504,7 @@ static void vext_disk_submit_bio(struct bio *bio)
 		up_write(&vd->copying);
 		atomic64_inc(&vd->flushes);
 		atomic64_add(ktime_get_ns() - start, &vd->flush_ns);
+		vext_disk_complete_waiters(&batch, err);
 		goto out;
 	}
 	if (preflush)
@@ -556,6 +640,8 @@ struct vext_disk *vext_disk_add(struct virtio_extent *vext, struct device *dev)
 	vd->dev = dev;
 	vd->map_alignment = config->map_alignment;
 	init_rwsem(&vd->copying);
+	spin_lock_init(&vd->flush_lock);
+	INIT_LIST_HEAD(&vd->next_waiters);
 	INIT_WORK(&vd->resize_work, vext_disk_resize_work);
 	vd->dax = virtio_extent_dax(vext, &vd->len);
 	err = -ENODEV;

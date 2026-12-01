@@ -786,6 +786,21 @@ pub async fn create_unmade_on(
     bucket: Option<&str>,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
+    create_unmade_with_kind_on(host, path, capacity, of, Some(kind), bucket, keeping).await
+}
+
+/// Like [`create_unmade_on`], but when `of` is [`CellOf::Taken`] and `expected_kind` is `None`,
+/// recovers the cell's stored kind from its bucket head rather than requiring the caller to know
+/// it up front (hotbed review 292 finding 1703).
+pub async fn create_unmade_with_kind_on(
+    host: &crate::Host,
+    path: &Path,
+    capacity: u64,
+    of: CellOf,
+    expected_kind: Option<cell::Kind>,
+    bucket: Option<&str>,
+    keeping: upload::Options,
+) -> Result<Opened, Failure> {
     let mut created_dir = false;
     let create_dir = || {
         upload::blocking(|| host_fs::create_dir(path))
@@ -817,47 +832,59 @@ pub async fn create_unmade_on(
         }
         let url = bucket.map_or_else(|| bucket_for(path), |bucket| Ok(bucket.to_owned()))?;
         let bucket = bucket_loaded_on(host, &url).await?;
-        if kind == cell::Kind::Disk {
-            let storage = bucket.ratchet().storage();
-            if storage < bucket_cell::layout::STORAGE_DISK_KIND {
-                return Err(Failure::Bucket(bucket_cell::Error::FormatGated {
-                    family: "storage",
-                    needed: bucket_cell::layout::STORAGE_DISK_KIND,
-                    gated: storage,
-                }));
+        let check_disk_gate = |kind: cell::Kind| -> Result<(), Failure> {
+            if kind == cell::Kind::Disk {
+                let storage = bucket.ratchet().storage();
+                if storage < bucket_cell::layout::STORAGE_DISK_KIND {
+                    return Err(Failure::Bucket(bucket_cell::Error::FormatGated {
+                        family: "storage",
+                        needed: bucket_cell::layout::STORAGE_DISK_KIND,
+                        gated: storage,
+                    }));
+                }
             }
+            Ok(())
+        };
+        if let Some(kind) = expected_kind {
+            check_disk_gate(kind)?;
         }
-        let (cell, initial_head) = match of {
+        let (cell, kind, initial_head) = match of {
             CellOf::New(tenant) => {
+                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
+                check_disk_gate(kind)?;
                 let cell = new_cell(&bucket, tenant).await?;
                 make_keys_on(host, &bucket, cell).await?;
-                (cell, None)
+                (cell, kind, None)
             }
-            CellOf::Named(cell) => match learn_taken(&bucket, cell).await? {
-                Some(read) => {
-                    // Validate head preconditions before creating any directory on disk (board
-                    // 14867) so stale, deleted, shredded, promoting, or wrong-kind cells fail
-                    // immediately with zero local disk I/O or R2 recovery.
-                    if let Some(head) = read.head()? {
-                        bucket_cell::head::check_takeable(
-                            cell,
-                            &head,
-                            keeping.token,
-                            Some(kind),
-                            false,
-                        )?;
+            CellOf::Named(cell) => {
+                let kind = expected_kind.unwrap_or(cell::Kind::Disk);
+                check_disk_gate(kind)?;
+                match learn_taken(&bucket, cell).await? {
+                    Some(read) => {
+                        // Validate head preconditions before creating any directory on disk (board
+                        // 14867) so stale, deleted, shredded, promoting, or wrong-kind cells fail
+                        // immediately with zero local disk I/O or R2 recovery.
+                        if let Some(head) = read.head()? {
+                            bucket_cell::head::check_takeable(
+                                cell,
+                                &head,
+                                keeping.token,
+                                Some(kind),
+                                false,
+                            )?;
+                        }
+                        create_dir()?;
+                        created_dir = true;
+                        (cell, kind, Some(read))
                     }
-                    create_dir()?;
-                    created_dir = true;
-                    (cell, Some(read))
+                    None => {
+                        create_dir()?;
+                        created_dir = true;
+                        make_keys_on(host, &bucket, cell).await?;
+                        (cell, kind, None)
+                    }
                 }
-                None => {
-                    create_dir()?;
-                    created_dir = true;
-                    make_keys_on(host, &bucket, cell).await?;
-                    (cell, None)
-                }
-            },
+            }
             CellOf::Taken(cell) => match learn_taken(&bucket, cell).await? {
                 Some(read) => {
                     let Some(head) = read.head()? else {
@@ -867,12 +894,15 @@ pub async fn create_unmade_on(
                         cell,
                         &head,
                         keeping.token,
-                        Some(kind),
+                        expected_kind,
                         false,
                     )?;
+                    let kind =
+                        expected_kind.unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::Fxfs));
+                    check_disk_gate(kind)?;
                     create_dir()?;
                     created_dir = true;
-                    (cell, Some(read))
+                    (cell, kind, Some(read))
                 }
                 None => return Err(bucket_cell::Error::NoCell.into()),
             },

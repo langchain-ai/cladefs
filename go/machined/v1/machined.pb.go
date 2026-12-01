@@ -269,12 +269,12 @@ type MachineSpec struct {
 	Boot *Boot `protobuf:"bytes,3,opt,name=boot,proto3" json:"boot,omitempty"`
 	// Its network: none (no network card at all) if absent.
 	Network *Network `protobuf:"bytes,4,opt,name=network,proto3" json:"network,omitempty"`
-	// The cell its root filesystem, Fxfs, is on, a cell of machined's embedded cladefs daemon
-	// (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and ForkCell
-	// make one), on the machine's extent store device tagged "root": its kernel mounts it as its
-	// root (`root=root rootfstype=cladefs rw`, put before `boot.command_line`). Required: every
-	// machine boots from a cell. One machine at a time has a cell open: a second start of one on
-	// it fails.
+	// The `Kind::Disk` cell holding its XFS root filesystem, a cell of machined's embedded cladefs
+	// daemon (whose Cladefsd service machined serves on its endpoint: CreateCell, ImportImage and
+	// ForkCell make one), attached as the machine's `F_DISK` extent store device tagged "root": its
+	// kernel mounts `/dev/vext0` as its root (`root=/dev/vext0 rootfstype=xfs rootflags=dax=always
+	// rw rootwait`, put before `boot.command_line`). Required: every machine boots from a cell. One
+	// machine at a time has a cell open: a second start of one on it fails.
 	Root *Cell `protobuf:"bytes,5,opt,name=root,proto3" json:"root,omitempty"`
 	// Guest ports whose connections from the guest machined passes to the Unix socket
 	// "<vsock_socket>_<port>" (Firecracker's convention), each at most 2^32 - 1, at most 16 of
@@ -283,9 +283,10 @@ type MachineSpec struct {
 	// The caller's own labels, kept and returned as they are: at most 32, each key 1 to 63 bytes
 	// and value at most 256 bytes.
 	Labels map[string]string `protobuf:"bytes,7,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	// The size of its root's DAX window, a multiple of 2 MiB, through which the guest maps its
-	// files' data from the daemon's extent cache, shared by every machine on the host: 0 for none,
-	// every read and write then a request to the daemon.
+	// The size of its root's DAX window, a multiple of 2 MiB up to 64 GiB, through which the guest
+	// accesses its `F_DISK` XFS root block device (`/dev/vext0`) from the daemon's extent cache,
+	// shared by every machine on the host: 0 selects the default 64 GiB sparse window reservation;
+	// any non-zero value must be at least the root disk's logical size.
 	RootDaxWindowBytes uint64 `protobuf:"varint,8,opt,name=root_dax_window_bytes,json=rootDaxWindowBytes,proto3" json:"root_dax_window_bytes,omitempty"`
 	// Gives the guest a virtio-balloon: its free memory reported and given back to the host as it
 	// frees it (free page reporting).

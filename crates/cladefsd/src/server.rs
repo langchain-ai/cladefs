@@ -936,10 +936,6 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         disk_resizing: tokio::sync::Mutex::new(()),
         #[cfg(all(target_os = "macos", not(madsim)))]
         dax_disk: tokio::sync::Mutex::new(None),
-        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-        stream_no_restore: AtomicBool::new(false),
-        #[cfg(all(target_os = "linux", not(madsim)))]
-        pmem_fence: tokio::sync::RwLock::new(false),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1719,17 +1715,6 @@ pub(super) struct Connection {
     /// lazily-mapped chunk table.
     #[cfg(all(target_os = "macos", not(madsim)))]
     dax_disk: tokio::sync::Mutex<Option<stream::DaxDisk>>,
-    /// cladefs: whether its pmem stream started with `GUEST_STREAM_NO_RESTORE` (migration restore
-    /// or abort reopen), the only connections that accept VMM-wire `Request::Map` restores
-    /// (review 268 findings 1471, 1478).
-    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-    stream_no_restore: AtomicBool,
-    /// cladefs: fences guest-stream pmem `MAP`/`UNMAP` against `MAPPINGS_RELEASE` (review 268
-    /// finding 1479): stream mutators take a read lock, `MAPPINGS_RELEASE` takes a write lock and
-    /// sets the boolean to `true` once the window is cleared so late admitted requests never
-    /// repopulate a released window.
-    #[cfg(all(target_os = "linux", not(madsim)))]
-    pmem_fence: tokio::sync::RwLock<bool>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -2403,11 +2388,6 @@ impl Connection {
             // cache warming via `MAP_WARM` (TASK-92.14, board 11681, board 11697).
             Request::Map { mappings, warm } => {
                 let began = std::time::Instant::now();
-                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                if self.pmem_window_restore_mappings(mappings, *warm).await? {
-                    self.traced_maps(began, open_cell, mappings);
-                    return Ok(());
-                }
                 if *warm {
                     open_cell.map_many_warm(mappings).await?;
                 } else if let [mapping] = mappings.as_ref() {
@@ -2452,12 +2432,6 @@ impl Connection {
                 if self.frozen.load(Ordering::Acquire) {
                     reply.flags |= MAPPINGS_FROZEN;
                 }
-                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                if let Some(mappings) = self.pmem_window_snapshot(*quiescent, *release).await? {
-                    *payload = codec::mappings_payload(&mappings);
-                    return Ok(());
-                }
-                #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
                 let _ = release;
                 if *quiescent && !open_cell.is_quiescent()? {
                     return Err(Errno::EBUSY);
@@ -2594,11 +2568,7 @@ impl Connection {
                 self.shrinking.answered(*capacity, *took);
                 Ok(())
             }
-            Request::Stats { ask, guest } => {
-                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-                self.pmem_window_refresh_stats().await;
-                self.report.answered(*ask, *guest)
-            }
+            Request::Stats { ask, guest } => self.report.answered(*ask, *guest),
             // Served apart, as futures ([`Connection::serve_message`]).
             Request::Open { .. } | Request::Fault(_) | Request::GuestStream { .. } => {
                 Err(Errno::EINVAL)
@@ -2771,6 +2741,13 @@ impl Connection {
         how: codec::Opening,
         build: &str,
     ) -> Result<(cladefs_core::CellId, bool, u64), Errno> {
+        if matches!(
+            how,
+            codec::Opening::Create(_, bucket_cell::cell::Kind::Fxfs)
+                | codec::Opening::CreateEphemeral(_, bucket_cell::cell::Kind::Fxfs)
+        ) {
+            return Err(Errno::ENOTSUP);
+        }
         let opening = self.opening()?;
         let (resolved, effective_how, named_cell) = if let Some(pool) = self.daemon().disk_pool() {
             let req_cell = self.named(path)?;
@@ -3387,25 +3364,6 @@ pub(crate) async fn flush_behind(
 ) {
     let mut wait = FLUSH_EVERY;
     while tokio::time::timeout(wait, &mut stopped).await.is_err() {
-        match flush_turn(&daemon, &open_cell).await {
-            FlushOutcome::Ok => wait = FLUSH_EVERY,
-            FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
-            FlushOutcome::Stop => break,
-        }
-    }
-}
-
-/// As [`flush_behind`], holding only a weak reference to `open_cell` so a FUSE mount closing its
-/// `Storage` drops the last strong reference directly.
-#[cfg(all(feature = "mount", target_os = "linux", not(madsim)))]
-pub(crate) async fn flush_weak_behind(
-    daemon: Arc<Daemon>,
-    open_cell: std::sync::Weak<OpenCell>,
-    mut stopped: tokio::sync::oneshot::Receiver<()>,
-) {
-    let mut wait = FLUSH_EVERY;
-    while tokio::time::timeout(wait, &mut stopped).await.is_err() {
-        let Some(open_cell) = open_cell.upgrade() else { break };
         match flush_turn(&daemon, &open_cell).await {
             FlushOutcome::Ok => wait = FLUSH_EVERY,
             FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),

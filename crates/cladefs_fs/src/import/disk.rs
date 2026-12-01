@@ -32,20 +32,20 @@
 //! For [`DiskFs::Raw`], stage 3 streams the caller-built raw sparse image file directly into
 //! `BlockDevice` without host `mkfs` or mount.
 
-#[cfg(all(target_os = "linux", not(madsim)))]
+use super::Owner;
+#[cfg(not(madsim))]
 use super::Unfinished;
 use super::{
     CHUNK, Hashing, Metadata, OPAQUE, OciImage, ROOT, TarEntry, TarReader, Times, WHITEOUT,
     check_digest, data_runs, inside, join, metadata, normalize, refused, split, verified_blob,
 };
-use crate::node::Owner;
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 use crate::storage::Storage;
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 use anyhow::ensure;
 use anyhow::{Context as _, bail};
 use cladefs_core::error::{Errno, Error};
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 use cladefs_core::memory::{PageRun, runs_of_zeros};
 use sha2::{Digest as _, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -55,9 +55,11 @@ use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(all(target_os = "linux", not(madsim)))]
 use std::io::{Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+#[cfg(not(madsim))]
+use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
 #[cfg(all(target_os = "linux", not(madsim)))]
-use std::os::unix::fs::{FileExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,7 +83,7 @@ const MAX_SYMLINK_TARGET: usize = 4095;
 const MAX_ENTRIES: usize = 1_000_000;
 
 /// Chunk size used when streaming sparse data regions from the image file into `BlockDevice`.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 const STREAM_CHUNK: usize = 4 << 20;
 
 /// Target filesystem formatted inside an `F_DISK` `block_device::BlockDevice` cell.
@@ -206,14 +208,22 @@ pub async fn import_disk_keeping_on(
         return Err(Error::new(Errno::EINVAL).context("an ephemeral disk cell has no versions"));
     }
     validate_disk_size(disk_size, options.fs)?;
-    #[cfg(not(all(target_os = "linux", not(madsim))))]
+    #[cfg(madsim)]
     {
         let _ = (host, path, tenant, source, reference, keeping);
         return Err(Error::new(Errno::ENOTSUP)
-            .context("block-device disk import requires Linux outside madsim"));
+            .context("block-device disk import is not supported under madsim"));
     }
-    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[cfg(not(madsim))]
     {
+        #[cfg(not(target_os = "linux"))]
+        if options.fs != DiskFs::Raw {
+            let _ = (host, path, tenant, source, reference, keeping);
+            return Err(Error::new(Errno::ENOTSUP).context(
+                "formatting ext4/XFS disk images requires Linux; use DiskFs::Raw to import a \
+                 pre-built disk image on this host",
+            ));
+        }
         // Fail fast on missing/unreadable or invalid source before allocating a cell directory or
         // ID.
         if options.fs == DiskFs::Raw {
@@ -261,10 +271,18 @@ pub async fn import_disk_keeping_on(
                 return stream_sparse_image_to_block_device(&source_owned, disk_size, device)
                     .map_err(Error::new);
             }
-            let mut importer =
-                DiskImporter::new_in(disk_size, options.fs, scratch_parent.as_deref())?;
-            importer.apply_path(&source_owned, ref_owned.as_deref())?;
-            importer.write_to_device(device)
+            #[cfg(target_os = "linux")]
+            {
+                let mut importer =
+                    DiskImporter::new_in(disk_size, options.fs, scratch_parent.as_deref())?;
+                importer.apply_path(&source_owned, ref_owned.as_deref())?;
+                importer.write_to_device(device)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = (scratch_parent, ref_owned);
+                Err(Error::new(Errno::ENOTSUP))
+            }
         };
         let written = tokio::task::spawn_blocking(move || host_fs::may_block(populate))
             .await
@@ -2527,7 +2545,7 @@ fn apply_at_metadata(
 }
 
 /// Validates a caller-supplied raw disk image source path before creating any cell directory.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 fn validate_raw_image_source(
     source: &Path,
     reference: Option<&str>,
@@ -2592,7 +2610,7 @@ fn open_spill_file<'a>(
 /// The image file's size (`file_len`) may be smaller than `disk_size` (e.g., importing a 320 MiB
 /// raw XFS image into a 1 GiB disk cell); the trailing `file_len..disk_size` range stays a sparse
 /// zero hole.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 fn stream_sparse_image_to_block_device(
     image_path: &Path,
     disk_size: u64,
@@ -2628,6 +2646,17 @@ fn stream_sparse_image_to_block_device(
     blocks.resize(disk_size).context("sizing block device")?;
 
     let fd = file.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    {
+        // Bypass the macOS page cache so streaming large raw images stays within the daemon's
+        // host memory budget (matching `bucket_cell::direct` / `local_cell::dir`, review 301 #1770).
+        // SAFETY: `fd` is an open regular file descriptor owned by `file`.
+        if unsafe { libc::fcntl(fd, libc::F_NOCACHE, 1) } != 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(anyhow::Error::new(err)
+                .context(format!("setting F_NOCACHE on disk image {}", image_path.display())));
+        }
+    }
     let mut buf = vec![0u8; STREAM_CHUNK];
     let mut pos = 0u64;
     while pos < file_len {
@@ -2645,6 +2674,7 @@ fn stream_sparse_image_to_block_device(
             // failure does not affect correctness.
             // SAFETY: `fd` is an open regular file descriptor; `POSIX_FADV_DONTNEED` is an
             // advisory hint with no memory safety requirements.
+            #[cfg(target_os = "linux")]
             let _advised = unsafe {
                 libc::posix_fadvise(
                     fd,
@@ -2674,7 +2704,7 @@ fn stream_sparse_image_to_block_device(
 
 /// Finds the next `[data_start, hole_start)` range at or after `from` in `fd` using Linux
 /// `SEEK_DATA`/`SEEK_HOLE`. Returns `Ok(None)` when only holes remain until `file_len`.
-#[cfg(all(target_os = "linux", not(madsim)))]
+#[cfg(not(madsim))]
 fn next_data_range(
     fd: std::os::fd::RawFd,
     from: u64,
@@ -2683,8 +2713,17 @@ fn next_data_range(
     if from >= file_len {
         return Ok(None);
     }
-    // SAFETY: `fd` is a valid open regular file descriptor.
-    let data = unsafe { libc::lseek64(fd, from as libc::off64_t, libc::SEEK_DATA) };
+    #[cfg(target_os = "linux")]
+    let seek = |off: u64, whence: libc::c_int| unsafe {
+        // SAFETY: `fd` is a valid open regular file descriptor.
+        libc::lseek64(fd, off as libc::off64_t, whence)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let seek = |off: u64, whence: libc::c_int| unsafe {
+        // SAFETY: `fd` is a valid open regular file descriptor (`off_t` is 64-bit on macOS).
+        libc::lseek(fd, off as libc::off_t, whence)
+    };
+    let data = seek(from, libc::SEEK_DATA);
     if data < 0 {
         let err = std::io::Error::last_os_error();
         return match err.raw_os_error() {
@@ -2697,8 +2736,7 @@ fn next_data_range(
     if data_start >= file_len {
         return Ok(None);
     }
-    // SAFETY: `fd` is a valid open regular file descriptor.
-    let hole = unsafe { libc::lseek64(fd, data_start as libc::off64_t, libc::SEEK_HOLE) };
+    let hole = seek(data_start, libc::SEEK_HOLE);
     let data_end = if hole < 0 {
         let err = std::io::Error::last_os_error();
         match err.raw_os_error() {

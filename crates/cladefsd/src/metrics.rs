@@ -159,6 +159,13 @@
 //!   queue full) and whose export failed (`super::otel::batch`).
 //! - `cladefsd_stream_accept_retries_total`: guest stream listener accepts backed off and retried
 //!   on transient resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
+//! - `cladefsd_disk_commits_total`, `cladefsd_disk_committed_bytes_total`,
+//!   `cladefsd_disk_wp_faults_total`, `cladefsd_disk_reclaimed_nodes_total`,
+//!   `cladefsd_disk_reclaimed_bytes_total`, `cladefsd_disk_commit_phase_seconds_total{phase}`,
+//!   `cladefsd_disk_flushes_total`, `cladefsd_disk_sparse_chunks_total`, and
+//!   `cladefsd_disk_flush_phase_seconds_total{phase}`: live `F_DISK` commit and `BlockDevice`
+//!   flush phase totals updated after every commit, reclaim, and background sparse compaction
+//!   step (board 15485).
 
 use crate::Daemon;
 use crate::wire::*;
@@ -266,6 +273,109 @@ impl Timed {
         let _ = writeln!(out, "{name}_sum{{{labels}}} {sum}");
         let _ = writeln!(out, "{name}_count{{{labels}}} {count}");
     }
+}
+
+/// Cumulative `F_DISK` commit and `BlockDevice::flush` counters updated live across all disks
+/// (board 15485).
+#[derive(Default)]
+struct DiskMetrics {
+    commits: AtomicU64,
+    committed_bytes: AtomicU64,
+    wp_faults: AtomicU64,
+    wp_ns: AtomicU64,
+    read_ns: AtomicU64,
+    write_ns: AtomicU64,
+    flush_ns: AtomicU64,
+    reclaimed_nodes: AtomicU64,
+    reclaimed_bytes: AtomicU64,
+    reclaim_ns: AtomicU64,
+    flushes: AtomicU64,
+    sparse_chunks: AtomicU64,
+    plan_sparse_ns: AtomicU64,
+    plan_rest_ns: AtomicU64,
+    write_commit_ns: AtomicU64,
+    free_ns: AtomicU64,
+    apply_ns: AtomicU64,
+}
+
+static DISK: DiskMetrics = DiskMetrics {
+    commits: AtomicU64::new(0),
+    committed_bytes: AtomicU64::new(0),
+    wp_faults: AtomicU64::new(0),
+    wp_ns: AtomicU64::new(0),
+    read_ns: AtomicU64::new(0),
+    write_ns: AtomicU64::new(0),
+    flush_ns: AtomicU64::new(0),
+    reclaimed_nodes: AtomicU64::new(0),
+    reclaimed_bytes: AtomicU64::new(0),
+    reclaim_ns: AtomicU64::new(0),
+    flushes: AtomicU64::new(0),
+    sparse_chunks: AtomicU64::new(0),
+    plan_sparse_ns: AtomicU64::new(0),
+    plan_rest_ns: AtomicU64::new(0),
+    write_commit_ns: AtomicU64::new(0),
+    free_ns: AtomicU64::new(0),
+    apply_ns: AtomicU64::new(0),
+};
+
+/// Records one completed `F_DISK` commit (committed bytes and commit phase timings) into live
+/// Prometheus metrics (board 15485).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_commit(
+    committed_bytes: u64,
+    wp_ns: u64,
+    read_ns: u64,
+    write_ns: u64,
+    flush_ns: u64,
+) {
+    DISK.commits.fetch_add(1, Ordering::Relaxed);
+    DISK.committed_bytes.fetch_add(committed_bytes, Ordering::Relaxed);
+    DISK.wp_ns.fetch_add(wp_ns, Ordering::Relaxed);
+    DISK.read_ns.fetch_add(read_ns, Ordering::Relaxed);
+    DISK.write_ns.fetch_add(write_ns, Ordering::Relaxed);
+    DISK.flush_ns.fetch_add(flush_ns, Ordering::Relaxed);
+}
+
+/// Records a transient `F_DISK` UFFD-WP fault into live Prometheus metrics (board 15485).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_wp_fault() {
+    DISK.wp_faults.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Records one `F_DISK` private-page reclaim pass into live Prometheus metrics (board 15485).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_reclaim(nodes: u64, bytes: u64, reclaim_ns: u64) {
+    DISK.reclaimed_nodes.fetch_add(nodes, Ordering::Relaxed);
+    DISK.reclaimed_bytes.fetch_add(bytes, Ordering::Relaxed);
+    DISK.reclaim_ns.fetch_add(reclaim_ns, Ordering::Relaxed);
+}
+
+/// Records a `BlockDevice::flush` phase delta into live Prometheus metrics (board 15485).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_flush(delta: block_device::FlushStats) {
+    if delta.flushes == 0 {
+        return;
+    }
+    DISK.flushes.fetch_add(delta.flushes, Ordering::Relaxed);
+    DISK.sparse_chunks.fetch_add(delta.sparse_chunks, Ordering::Relaxed);
+    DISK.plan_sparse_ns.fetch_add(delta.plan_sparse_ns, Ordering::Relaxed);
+    DISK.plan_rest_ns.fetch_add(delta.plan_rest_ns, Ordering::Relaxed);
+    DISK.write_commit_ns.fetch_add(delta.write_commit_ns, Ordering::Relaxed);
+    DISK.free_ns.fetch_add(delta.free_ns, Ordering::Relaxed);
+    DISK.apply_ns.fetch_add(delta.apply_ns, Ordering::Relaxed);
+}
+
+/// Records the asynchronous write+flush phase timings and `BlockDevice::flush` delta of a
+/// coalesced `F_DISK` batch into live Prometheus metrics (board 15487).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_flush_phases(
+    write_ns: u64,
+    flush_ns: u64,
+    delta: block_device::FlushStats,
+) {
+    DISK.write_ns.fetch_add(write_ns, Ordering::Relaxed);
+    DISK.flush_ns.fetch_add(flush_ns, Ordering::Relaxed);
+    record_disk_flush(delta);
 }
 
 /// Each kind's requests, in [`KINDS`]' order.
@@ -955,30 +1065,6 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         single(out, name, "counter", help, value);
     }
 
-    let (attached, detaching, mount) = crate::mount::counts_on(daemon);
-    let name = "cladefsd_mount_cells";
-    family(out, name, "gauge", "Cells the FUSE mount of cells holds, attached or detaching.");
-    for (state, count) in [("attached", attached), ("detaching", detaching)] {
-        let _ = writeln!(out, "{name}{{state=\"{state}\"}} {count}");
-    }
-    let mounted: [(&str, &str, u64); 4] = [
-        (
-            "cladefsd_mount_requests_total",
-            "The kernel's requests the FUSE mount served.",
-            mount.requests,
-        ),
-        (
-            "cladefsd_mount_request_errors_total",
-            "The FUSE mount's requests answered with an error but ENOENT and ENOSYS.",
-            mount.errors,
-        ),
-        ("cladefsd_mount_attaches_total", "Cells the FUSE mount attached.", mount.attaches),
-        ("cladefsd_mount_detaches_total", "Cells the FUSE mount detached.", mount.detaches),
-    ];
-    for (name, help, value) in mounted {
-        single(out, name, "counter", help, value);
-    }
-
     let pages = daemon.host.local().pages();
     let (usage, options) = (pages.usage(), pages.options());
     let gauges: [(&str, &str, u64); 6] = [
@@ -1102,6 +1188,79 @@ fn render_subsystems(daemon: &Daemon, out: &mut String) {
         "Guest stream listener accepts backed off and retried on transient resource exhaustion.",
         daemon.stream_accept_retries.load(Ordering::Relaxed),
     );
+    render_disk(out);
+}
+
+/// Appends live `F_DISK` commit and `BlockDevice::flush` phase counters to `out` (board 15485).
+fn render_disk(out: &mut String) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let counters: [(&str, &str, u64); 7] = [
+        (
+            "cladefsd_disk_commits_total",
+            "F_DISK commit operations completed.",
+            DISK.commits.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_committed_bytes_total",
+            "Dirty guest page bytes read and written by F_DISK commits.",
+            DISK.committed_bytes.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_wp_faults_total",
+            "Transient F_DISK userfaultfd write-protect faults handled.",
+            DISK.wp_faults.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_reclaimed_nodes_total",
+            "Clean private F_DISK nodes reclaimed back to lazy mappings.",
+            DISK.reclaimed_nodes.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_reclaimed_bytes_total",
+            "Clean private F_DISK bytes reclaimed back to lazy mappings.",
+            DISK.reclaimed_bytes.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_flushes_total",
+            "BlockDevice flushes and background sparse-compaction commits completed on F_DISK.",
+            DISK.flushes.load(Relaxed),
+        ),
+        (
+            "cladefsd_disk_sparse_chunks_total",
+            "Live chunks rewritten from sparse extents during F_DISK BlockDevice flushes.",
+            DISK.sparse_chunks.load(Relaxed),
+        ),
+    ];
+    for (name, help, value) in counters {
+        single(out, name, "counter", help, value);
+    }
+    let name = "cladefsd_disk_commit_phase_seconds_total";
+    family(out, name, "counter", "Cumulative time spent in each F_DISK commit phase, in seconds.");
+    for (phase, ns) in [
+        ("wp", DISK.wp_ns.load(Relaxed)),
+        ("read", DISK.read_ns.load(Relaxed)),
+        ("write", DISK.write_ns.load(Relaxed)),
+        ("flush", DISK.flush_ns.load(Relaxed)),
+        ("reclaim", DISK.reclaim_ns.load(Relaxed)),
+    ] {
+        let _ = writeln!(out, "{name}{{phase=\"{phase}\"}} {}", ns as f64 / 1e9);
+    }
+    let name = "cladefsd_disk_flush_phase_seconds_total";
+    family(
+        out,
+        name,
+        "counter",
+        "Cumulative time spent in each F_DISK BlockDevice flush phase, in seconds.",
+    );
+    for (phase, ns) in [
+        ("plan_sparse", DISK.plan_sparse_ns.load(Relaxed)),
+        ("plan_rest", DISK.plan_rest_ns.load(Relaxed)),
+        ("write_commit", DISK.write_commit_ns.load(Relaxed)),
+        ("free", DISK.free_ns.load(Relaxed)),
+        ("apply", DISK.apply_ns.load(Relaxed)),
+    ] {
+        let _ = writeln!(out, "{name}{{phase=\"{phase}\"}} {}", ns as f64 / 1e9);
+    }
 }
 
 /// cladefs: a gauge of each VM process, if it has it.
@@ -1379,6 +1538,42 @@ mod tests {
         stop.store(true, Ordering::Relaxed);
         for thread in serving {
             thread.join().unwrap();
+        }
+    }
+
+    /// board 15485: live `F_DISK` commit and `BlockDevice::flush` phase metrics parse cleanly as
+    /// Prometheus exposition text and reflect recorded commits, flushes, sparse chunks, and
+    /// reclaims immediately (without waiting for disk drop).
+    #[test]
+    fn disk_flush_and_commit_metrics_render_live() {
+        record_disk_commit(16_384, 1_000, 2_000, 3_000, 4_000);
+        record_disk_wp_fault();
+        record_disk_reclaim(2, 8_192, 5_000);
+        record_disk_flush(block_device::FlushStats {
+            flushes: 1,
+            sparse_chunks: 3,
+            plan_sparse_ns: 10_000,
+            plan_rest_ns: 20_000,
+            write_commit_ns: 30_000,
+            free_ns: 40_000,
+            apply_ns: 50_000,
+        });
+        let mut out = String::new();
+        render_disk(&mut out);
+        parsed(&out).unwrap();
+        for expected in [
+            "cladefsd_disk_commits_total ",
+            "cladefsd_disk_committed_bytes_total ",
+            "cladefsd_disk_wp_faults_total ",
+            "cladefsd_disk_reclaimed_nodes_total ",
+            "cladefsd_disk_reclaimed_bytes_total ",
+            "cladefsd_disk_flushes_total ",
+            "cladefsd_disk_sparse_chunks_total ",
+            "cladefsd_disk_commit_phase_seconds_total{phase=\"flush\"} ",
+            "cladefsd_disk_flush_phase_seconds_total{phase=\"plan_sparse\"} ",
+            "cladefsd_disk_flush_phase_seconds_total{phase=\"write_commit\"} ",
+        ] {
+            assert!(out.contains(expected), "missing {expected:?} in:\n{out}");
         }
     }
 }

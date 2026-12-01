@@ -28,7 +28,6 @@ cargo_build_script(
     crate_root = "build.rs",
     data = [
         "//crates/cladefs/proto/cladefs/cladefsd/v1:cladefsd.proto",
-        "//crates/cladefs/proto/cladefs/mount/v1:mount.proto",
         "//crates/cladefs/proto/cladefs/peer/v1:peer.proto",
     ],
     edition = "2024",

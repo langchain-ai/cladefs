@@ -75,10 +75,6 @@ impl TestFxfsGuestPgbench {
 /// What the database is stored on.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Storage {
-    /// The guest's Fxfs, on a fork of a base cell a daemon of the case's own serves.
-    Fxfs,
-    /// The same, through a DAX window.
-    FxfsDax,
     /// cladefs: ext4 with DAX on writable virtio-pmem, on a copy of a base image (TASK-131.5).
     Ext4DaxPmem,
     /// cladefs: ext4 with DAX on a block-device cell's virtio-extent disk (board 14870).
@@ -564,9 +560,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             match self.storage {
-                Storage::Fxfs | Storage::FxfsDax | Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
-                    self.run_cells(test_setup, &root)
-                }
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => self.run_cells(test_setup, &root),
                 Storage::Ext4DaxPmem => Self::run_images(test_setup, &root, Image::Pmem),
                 Storage::Ext4BlkUnsafe => {
                     Self::run_images(test_setup, &root, Image::Blk(DiskCache::Unsafe))
@@ -634,9 +628,24 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             let daemon_memory = daemon_memory()?;
             let mut daemon =
                 crate::common::spawn_daemon(test_setup, &socket, "cladefsd", &env, daemon_memory)?;
+            let disk_window = match self.storage {
+                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
+                    if std::env::var_os("CLADEFS_PGBENCH_WINDOW_MIB").is_some() {
+                        let w = window()?;
+                        anyhow::ensure!(
+                            w >= 512 << 20 && w.is_multiple_of(2 << 20),
+                            "CLADEFS_PGBENCH_WINDOW_MIB ({w} bytes) must be a 2 MiB multiple >= 512 MiB"
+                        );
+                        w
+                    } else {
+                        PMEM_SIZE
+                    }
+                }
+                _ => 0,
+            };
             let base = match self.storage {
                 Storage::Ext4DaxDisk | Storage::XfsDaxDisk => {
-                    crate::common::create_disk_cell(&socket, CAPACITY)?
+                    crate::common::create_disk_cell(&socket, disk_window)?
                 }
                 _ => crate::common::create_cell(&socket, CAPACITY)?,
             };
@@ -647,13 +656,13 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 Storage::Ext4DaxDisk => Device::DiskCell {
                     cell: base,
                     cladefsd: &socket,
-                    window: PMEM_SIZE,
+                    window: disk_window,
                     fstype: "ext4",
                 },
                 Storage::XfsDaxDisk => Device::DiskCell {
                     cell: base,
                     cladefsd: &socket,
-                    window: PMEM_SIZE,
+                    window: disk_window,
                     fstype: "xfs",
                 },
                 _ => Device::Cell { cell: base, cladefsd: &socket, window: 0 },
@@ -696,12 +705,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                     daemon_memory,
                 )?;
             }
-            let window = match self.storage {
-                Storage::FxfsDax => window()?,
-                Storage::Ext4DaxDisk | Storage::XfsDaxDisk => PMEM_SIZE,
-                _ => 0,
-            };
-            let served = Served { test_setup, root, socket, stats, base, window };
+            let served = Served { test_setup, root, socket, stats, base, window: disk_window };
             if self.database == Database::Density {
                 let host = crate::measure::HostMemory::new(daemon.id(), metrics);
                 return self.run_held(&served, &host);
@@ -844,15 +848,85 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             if std::env::var_os("CLADEFS_HOST_GUEST_PROFILE").is_some() {
                 let report = test_setup.tmp_dir.join("perf-kvm.txt");
                 let text = std::fs::read_to_string(&report).unwrap_or_default();
-                if !text.contains("fxfs_") {
-                    return TestOutcome::Fail(format!(
-                        "{}: no Fxfs symbol: {text}",
-                        report.display()
-                    ));
+                if text.trim().is_empty() {
+                    return TestOutcome::Fail(format!("{}: empty guest profile", report.display()));
+                }
+            }
+            // Record pgbench TPS into `bench-<case>.json` when `CLADEFS_BENCH_RESULTS` is set so
+            // `scripts/bench.sh`, `scripts/bench-report.py`, and `scripts/qualify.sh` can report
+            // and compare XFS/ext4 pgbench runs (review 292 #1694, review 301 #1764/#1765,
+            // review 305 #1775).
+            if std::env::var_os("CLADEFS_BENCH_RESULTS").is_some() {
+                let mut measured = crate::common::Measured::new(&test_setup.test_case);
+                match collect_pgbench_tps(&test_setup.tmp_dir, self.database, vms(), runs()) {
+                    Ok(tps_values) => {
+                        measured.set_iterations(tps_values.len());
+                        measured.higher_values("pgbench.tps", "tps", tps_values);
+                        if let Err(err) = measured.save() {
+                            return TestOutcome::Fail(format!("saving bench results: {err:#}"));
+                        }
+                    }
+                    Err(reason) => {
+                        measured.set_iterations(0);
+                        measured.failed("pgbench", reason.clone());
+                        if let Err(err) = measured.save() {
+                            return TestOutcome::Fail(format!(
+                                "{reason}; also failed saving bench results: {err:#}"
+                            ));
+                        }
+                        return TestOutcome::Fail(reason);
+                    }
                 }
             }
             TestOutcome::Pass
         }
+    }
+
+    /// Parses a single `tps = <value> (without initial connection time)` line emitted by pgbench.
+    fn parse_pgbench_tps_line(line: &str) -> Option<f64> {
+        let rest = line.trim().strip_prefix("tps = ")?;
+        let rest = rest.strip_suffix(" (without initial connection time)")?;
+        let value = rest.trim().parse::<f64>().ok()?;
+        value.is_finite().then_some(value)
+    }
+
+    /// Collects pgbench TPS measurements across every VM's Firecracker console log
+    /// (`<role>.console.txt`, `<role>-1.console.txt`, ...). Decodes `guest_init` stderr framing
+    /// before parsing so TPS lines starting or crossing a stderr frame boundary are never dropped,
+    /// and fails if any VM console log is missing or contains fewer/more TPS lines than
+    /// `expected_runs` (review 305 #1775, review 307 #1794).
+    fn collect_pgbench_tps(
+        dir: &Path,
+        database: Database,
+        expected_vms: usize,
+        expected_runs: usize,
+    ) -> Result<Vec<f64>, String> {
+        let role = match database {
+            Database::Made => "load",
+            Database::Forked | Database::Density => "run",
+        };
+        let mut tps_values = Vec::with_capacity(expected_vms.saturating_mul(expected_runs));
+        for vm in 0..expected_vms {
+            let name = nth(role, vm);
+            let console = Firecracker::console_path(dir, &name);
+            let bytes = std::fs::read(&console).map_err(|err| {
+                format!("reading pgbench console log {}: {err}", console.display())
+            })?;
+            let decoded = crate::vm::guest_stderr(&bytes);
+            let vm_tps: Vec<f64> = decoded.lines().filter_map(parse_pgbench_tps_line).collect();
+            if vm_tps.len() != expected_runs {
+                return Err(format!(
+                    "{}: expected {expected_runs} pgbench TPS lines, found {}",
+                    console.display(),
+                    vm_tps.len()
+                ));
+            }
+            tps_values.extend(vm_tps);
+        }
+        if tps_values.is_empty() {
+            return Err(format!("no pgbench TPS lines found in {}", dir.display()));
+        }
+        Ok(tps_values)
     }
 
     /// cladefs: the milliseconds the case's daemon adds to each of its bucket's requests:
@@ -887,6 +961,71 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             assert_eq!(at(None, Some("s3://bucket/prefix")), "");
             assert_eq!(at(Some("50"), Some("gs://bucket/prefix")), "50");
             assert_eq!(at(Some("0"), None), "0");
+        }
+
+        /// Hotbed review 305 #1775 & review 307 #1794: TPS collection reads `<role>.console.txt`
+        /// (matching `Firecracker::console_path`), strips `guest_init` stderr framing across frame
+        /// starts and mid-line frame boundaries, and fails if any VM's console log is missing or
+        /// has the wrong number of runs.
+        #[test]
+        fn collect_pgbench_tps_reads_firecracker_console_paths() {
+            use crate::{STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+
+            let dir = tempfile::tempdir().unwrap();
+            let load_console = Firecracker::console_path(dir.path(), "load");
+            assert_eq!(load_console, dir.path().join("load.console.txt"));
+            let mut framed = Vec::new();
+            // Frame 1: TPS line immediately following STDERR_START.
+            framed.push(STDERR_START);
+            framed.extend_from_slice(
+                b"pgbench: starting\r\ntps = 1123.45 (without initial connection time)\r\n",
+            );
+            framed.push(STDERR_END);
+            // Interleaved guest stdout frame must not corrupt stderr TPS parsing.
+            framed.push(STDOUT_START);
+            framed.extend_from_slice(b"OK load 5000000\n");
+            framed.push(STDOUT_END);
+            // Frame 2+3: TPS line split mid-line across STDERR_END / STDERR_START.
+            framed.push(STDERR_START);
+            framed.extend_from_slice(b"tps = 1198.");
+            framed.push(STDERR_END);
+            framed.push(STDERR_START);
+            framed.extend_from_slice(b"75 (without initial connection time)\n");
+            framed.push(STDERR_END);
+            std::fs::write(&load_console, framed).unwrap();
+            assert_eq!(
+                collect_pgbench_tps(dir.path(), Database::Made, 1, 2).unwrap(),
+                vec![1123.45, 1198.75]
+            );
+
+            // Multi-VM forked / density runs read `run.console.txt`, `run-1.console.txt`, ...
+            std::fs::write(
+                Firecracker::console_path(dir.path(), "run"),
+                [
+                    &[STDERR_START][..],
+                    b"tps = 900.5 (without initial connection time)\n",
+                    &[STDERR_END],
+                ]
+                .concat(),
+            )
+            .unwrap();
+            std::fs::write(
+                Firecracker::console_path(dir.path(), "run-1"),
+                "tps = 850.25 (without initial connection time)\n",
+            )
+            .unwrap();
+            assert_eq!(
+                collect_pgbench_tps(dir.path(), Database::Density, 2, 1).unwrap(),
+                vec![900.5, 850.25]
+            );
+
+            // Missing second VM console log must fail.
+            let missing_vm = collect_pgbench_tps(dir.path(), Database::Density, 3, 1).unwrap_err();
+            assert!(missing_vm.contains("run-2.console.txt"), "{missing_vm}");
+
+            // Fewer TPS lines than expected runs must fail.
+            let short_runs = collect_pgbench_tps(dir.path(), Database::Made, 1, 3).unwrap_err();
+            assert!(short_runs.contains("expected 3 pgbench TPS lines, found 2"), "{short_runs}");
         }
     }
 }
@@ -937,7 +1076,7 @@ mod guest {
             match (std::env::var("CLADEFS_PGBENCH_PMEM"), std::env::var("CLADEFS_PGBENCH_BLK")) {
                 (Ok(device), _) => block_fs(device, "dax=always"),
                 (_, Ok(device)) => block_fs(device, ""),
-                _ => ("extents".to_owned(), "cladefs".to_owned(), ""),
+                _ => panic!("CLADEFS_PGBENCH_PMEM or CLADEFS_PGBENCH_BLK must be set"),
             };
         let (source, target, fstype, options) = (
             CString::new(source).unwrap(),

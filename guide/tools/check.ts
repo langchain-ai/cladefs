@@ -14,9 +14,7 @@ import { readEvidence } from "./lib/evidence.ts";
 import { GUIDE, REPO } from "./lib/repo.ts";
 
 const evidence = readEvidence();
-const traces = evidence.mutations
-  .filter((m) => m.spec === "dax-cow" && m.removed.length === 1)
-  .map((m) => `${m.spec}/${m.name}`);
+const traces: string[] = [];
 const problems = checkContent(REPO, GUIDE, { anchors, invariants, layers, mutants: { "Page Pilot's rules": Object.values(ruleMutants).flat() }, traces }, evidence);
 if (problems.length) {
   console.error(`The guide's content no longer matches the repo:\n  ${problems.join("\n  ")}`);

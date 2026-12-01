@@ -256,6 +256,9 @@ pub fn resident(pid: u32) -> u64 {
 pub struct Measured {
     case: String,
     backend: String,
+    host_os: &'static str,
+    vmm: &'static str,
+    iterations: usize,
     results: Vec<Measure>,
     failures: std::collections::BTreeMap<String, u32>,
     failed: Vec<String>,
@@ -271,27 +274,60 @@ struct Measure {
 
 impl Measured {
     pub fn new(case: &str) -> Self {
+        let vmm = if std::env::var_os("CLADEFS_FIRECRACKER")
+            .and_then(|p| Path::new(&p).file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|name| name.contains("libmachine"))
+            || cfg!(target_os = "macos")
+        {
+            "libmachine-firecracker"
+        } else {
+            "firecracker"
+        };
         Self {
             case: case.to_owned(),
             backend: case.to_owned(),
+            host_os: std::env::consts::OS,
+            vmm,
+            iterations: 1,
             results: Vec::new(),
             failures: Default::default(),
             failed: Vec::new(),
         }
     }
 
+    /// Sets the number of measured iterations recorded in this report.
+    pub fn set_iterations(&mut self, iterations: usize) {
+        self.iterations = iterations;
+    }
+
     /// Records `workload`'s `value`, in `unit`, lower better.
     pub fn lower(&mut self, workload: impl Into<String>, unit: &'static str, value: f64) {
-        self.record(workload.into(), unit, false, value);
+        self.record(workload.into(), unit, false, vec![value]);
     }
 
     /// Records `workload`'s `value`, in `unit`, higher better.
     pub fn higher(&mut self, workload: impl Into<String>, unit: &'static str, value: f64) {
-        self.record(workload.into(), unit, true, value);
+        self.record(workload.into(), unit, true, vec![value]);
     }
 
-    fn record(&mut self, workload: String, unit: &'static str, higher_is_better: bool, value: f64) {
-        self.results.push(Measure { workload, unit, higher_is_better, values: vec![value] });
+    /// Records all `values` for `workload`, in `unit`, higher better.
+    pub fn higher_values(
+        &mut self,
+        workload: impl Into<String>,
+        unit: &'static str,
+        values: Vec<f64>,
+    ) {
+        self.record(workload.into(), unit, true, values);
+    }
+
+    fn record(
+        &mut self,
+        workload: String,
+        unit: &'static str,
+        higher_is_better: bool,
+        values: Vec<f64>,
+    ) {
+        self.results.push(Measure { workload, unit, higher_is_better, values });
     }
 
     /// Records a check failed, of `kind`, saying `said`.
@@ -813,20 +849,10 @@ fn serve_memory(
     Ok(())
 }
 
-/// Creates a new Fxfs cell of `capacity` bytes on the daemon at `cladefsd` (default tenant 0) and
+/// Creates a new disk cell of `capacity` bytes on the daemon at `cladefsd` (default tenant 0) and
 /// returns its assigned [`cladefs::CellId`].
 pub fn create_cell(cladefsd: &Path, capacity: u64) -> anyhow::Result<cladefs::CellId> {
-    use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
-    let response = control(cladefsd)?.call(async |client| {
-        client
-            .create_cell(CreateCellRequest {
-                capacity,
-                kind: CellKind::Fxfs.into(),
-                ..Default::default()
-            })
-            .await
-    })?;
-    Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
+    create_disk_cell(cladefsd, capacity)
 }
 
 /// Creates a new block-device disk cell (`CellKind::Disk`, `VIRTIO_EXTENT_F_DISK`) of `capacity`
@@ -868,7 +894,7 @@ pub fn create_ephemeral_disk_cell(
     Ok(cladefs::CellId { tenant: response.tenant, id: response.cell })
 }
 
-/// Creates a new Fxfs cell of `capacity` bytes on the shared `CLADEFSD` daemon, saves its cell ID
+/// Creates a new disk cell of `capacity` bytes on the shared `CLADEFSD` daemon, saves its cell ID
 /// under `dir/<name>.cell`, and returns `(cell_id, canonical_on_disk_path)`.
 pub fn create_shared_cell(
     dir: &Path,

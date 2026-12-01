@@ -183,12 +183,20 @@ pub(crate) fn check_block_size(block_size: usize) -> Result<(), Error> {
 }
 
 /// Writes node `index` of `level`, whose refs are `refs`, at most a fanout of them, into `block`.
+#[cfg(test)]
 pub(crate) fn encode_node(block: &mut [u8], level: u32, index: u64, refs: &[Option<Ref>]) {
     assert!(refs.len() <= fanout(block.len()), "{} refs in a node", refs.len());
-    block.fill(0);
-    for (at, slot) in refs.iter().zip(block.as_chunks_mut::<REF_BYTES>().0) {
-        encode_ref(slot, *at);
+    init_node_block(block, level, index);
+    for (slot, at) in refs.iter().enumerate() {
+        if at.is_some() {
+            encode_ref_slot(block, slot, *at);
+        }
     }
+}
+
+/// Zeroes `block` and writes the node trailer for `(level, index)` at `FORMAT.current`.
+pub(crate) fn init_node_block(block: &mut [u8], level: u32, index: u64) {
+    block.fill(0);
     let len = block.len();
     let trailer = &mut block[len - TRAILER_BYTES..];
     trailer[0..4].copy_from_slice(&NODE_MAGIC.to_le_bytes());
@@ -196,14 +204,46 @@ pub(crate) fn encode_node(block: &mut [u8], level: u32, index: u64, refs: &[Opti
     trailer[8..16].copy_from_slice(&Owner::new(level, index).0.to_le_bytes());
 }
 
-/// The first `count` refs of node `index` of `level`, read as `block`.
+/// Writes `at` into `slot` of an already-initialized node `block` (board 15419).
+#[inline]
+pub(crate) fn encode_ref_slot(block: &mut [u8], slot: usize, at: Option<Ref>) {
+    let start = slot * REF_BYTES;
+    let bytes: &mut [u8; REF_BYTES] =
+        (&mut block[start..start + REF_BYTES]).try_into().expect("ref slot slice");
+    encode_ref(bytes, at);
+}
+
+/// Returns whether `slot` of an already-validated node `block` holds a `Ref` (non-hole).
+#[inline]
+pub(crate) fn slot_is_some(block: &[u8], slot: usize) -> bool {
+    let at = slot * REF_BYTES + 20;
+    u32::from_le_bytes([block[at], block[at + 1], block[at + 2], block[at + 3]]) != 0
+}
+
+/// Reads `slot` of an already-validated node `block` (board 15419).
+#[inline]
+pub(crate) fn read_ref_slot(block: &[u8], slot: usize) -> Option<Ref> {
+    let start = slot * REF_BYTES;
+    let s = &block[start..start + REF_BYTES];
+    let blocks = u32::from_le_bytes([s[20], s[21], s[22], s[23]]);
+    if blocks == 0 {
+        return None;
+    }
+    let cell = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+    let sequence = u64::from_le_bytes([s[8], s[9], s[10], s[11], s[12], s[13], s[14], s[15]]);
+    let block_idx = u32::from_le_bytes([s[16], s[17], s[18], s[19]]);
+    Some(Ref { extent: ExtentId::new(cell, sequence), block: block_idx, blocks })
+}
+
+/// Validates untrusted `block` as node `(level, index)` holding `count` children, normalizes
+/// unused padding and trailer version to `FORMAT.current`, and returns the count of non-hole refs.
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
-pub(crate) fn decode_node(
-    block: &[u8],
+pub(crate) fn validate_node_block(
+    block: &mut [u8],
     level: u32,
     index: u64,
     count: usize,
-) -> Result<Vec<Option<Ref>>, Error> {
+) -> Result<u32, Error> {
     ensure!(block.len() >= TRAILER_BYTES, "node block of {} bytes too short", block.len());
     ensure!(count <= fanout(block.len()), "{count} refs in a node");
     let trailer_at = block.len().checked_sub(TRAILER_BYTES).context("node trailer underflow")?;
@@ -222,7 +262,42 @@ pub(crate) fn decode_node(
         found.index(),
         found.level()
     );
-    block.as_chunks::<REF_BYTES>().0.iter().take(count).map(decode_ref).collect()
+    let mut live: u32 = 0;
+    for slot in block.as_chunks::<REF_BYTES>().0.iter().take(count) {
+        if decode_ref(slot)?.is_some() {
+            live = live.checked_add(1).context("node live ref count overflow")?;
+        }
+    }
+    // Zero any slots past `count` (and inter-slot padding before the trailer) and normalize
+    // trailer version so in-place patching never leaks old bytes or older version tags.
+    let used_end = count.checked_mul(REF_BYTES).context("node used_end overflow")?;
+    if let Some(pad) = block.get_mut(used_end..trailer_at) {
+        pad.fill(0);
+    }
+    if let Some(ver) = block.get_mut(trailer_at..).and_then(|t| t.get_mut(4..8)) {
+        ver.copy_from_slice(&FORMAT.current.to_le_bytes());
+    }
+    Ok(live)
+}
+
+/// The first `count` refs of node `index` of `level`, read as `block` via the production
+/// [`validate_node_block`] + [`read_ref_slot`] path so corpus and malformed-node tests exercise
+/// production decoding directly (review 299).
+#[cfg(test)]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decode_node(
+    block: &[u8],
+    level: u32,
+    index: u64,
+    count: usize,
+) -> Result<Vec<Option<Ref>>, Error> {
+    let mut owned = block.to_vec();
+    let live = validate_node_block(&mut owned, level, index, count)?;
+    let refs: Vec<Option<Ref>> = (0..count).map(|slot| read_ref_slot(&owned, slot)).collect();
+    let counted = u32::try_from(refs.iter().filter(|r| r.is_some()).count())
+        .context("counted live refs overflow")?;
+    ensure!(counted == live, "validate_node_block reported {live} live refs, read {counted}");
+    Ok(refs)
 }
 
 /// Writes `at` into `slot`, a ref's bytes: zeros if none.

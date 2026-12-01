@@ -286,7 +286,11 @@ async fn ahead(reading: &Reading, unit: Unit) -> [u64; 2] {
     let Ok(Some(Place::Bucket(location))) = local.place(unit.extent) else { return [0, 0] };
     let Ok(Some((len, false))) = local.extent(unit.extent) else { return [0, 0] };
     let Some(offset) = unit.byte_offset() else {
-        log::debug!("cladefs: skipping overflowing read evidence unit {:?} mib {}", unit.extent, unit.mib);
+        log::debug!(
+            "cladefs: skipping overflowing read evidence unit {:?} mib {}",
+            unit.extent,
+            unit.mib
+        );
         return [0, 0];
     };
     let fetched = match fetcher.fetch_ahead(unit.extent, &location, offset, UNIT).await {

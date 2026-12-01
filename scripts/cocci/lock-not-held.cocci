@@ -1,13 +1,7 @@
 // A call to a function that asserts a lock held (lockdep_assert_held), on a path of the caller's
-// that neither takes that lock nor asserts it held: the lock a callee needs, left out. Lockdep finds
-// it only on a debug kernel, and only on a path a test runs; as a region looked up without the
-// regions lock (TASK-44.9), a writeback's lock taken out (TASK-164.4), or a semaphore taken shared
-// where a callee needs it exclusive (lockdep_assert_held_write), as a writeback swapped its dirty
-// set out with iomaps dirtying more (TASK-164.4). The lock is known by its field and the type of
-// what holds it. A function whose comment says which lock it wants asserts it, so that this checks
-// its callers.
-// Mutants: task-44.9-regions-find-unlocked task-164.4-writeback-unlocked task-164.4-swap-shared
-// Mutants: task-164.4-rebind-shared
+// that neither takes that lock nor asserts it held: the lock a callee needs, left out. The lock
+// is known by its field and the type of what holds it. A function whose comment says which lock
+// it wants asserts it, so that this checks its callers.
 
 @asserts@
 identifier f, L;

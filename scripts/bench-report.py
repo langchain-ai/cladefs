@@ -190,9 +190,15 @@ def main():
         for backend, report in cases.items()
     }
     first = cases[backends[0]]
-    iterations = {backend: cases[backend]["iterations"] for backend in backends}
+    iterations = {
+        backend: cases[backend].get(
+            "iterations",
+            max((len(r.get("values", ())) for r in cases[backend].get("results", ())), default=0),
+        )
+        for backend in backends
+    }
     print(
-        f"Host: {first['host_os']}. VMM: {first.get('vmm', 'libkrun')}. Iterations: "
+        f"Host: {first.get('host_os', 'unknown')}. VMM: {first.get('vmm', 'libkrun')}. Iterations: "
         + ", ".join(f"{backend} {n}" for backend, n in iterations.items())
         + ".\n"
     )

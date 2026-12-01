@@ -59,8 +59,6 @@ pub struct Vm {
     root_image: String,
     /// The host's CPUs its Firecracker runs on, if not any.
     cpus: Vec<usize>,
-    /// cladefs: the extent store whose Fxfs is the root filesystem, by its tag, if not an image.
-    fxfs_root: Option<String>,
     /// cladefs: a line of the guest agent's output at which the VM process is killed
     /// ([`Vm::kill_on`]).
     kill_on: Option<String>,
@@ -140,7 +138,6 @@ impl Vm {
             read_only_root: false,
             root_image: "rootfs.ext4".into(),
             cpus: Vec::new(),
-            fxfs_root: None,
             kill_on: None,
             stops_with: None,
             kill_instead: None,
@@ -422,13 +419,6 @@ impl Vm {
         self.root_image = name.into();
     }
 
-    /// cladefs: boots on the Fxfs of the extent store tagged `tag` as the root filesystem, mounted
-    /// read-write, rather than on an ext4 image of the root directory: it holds the guest agent,
-    /// at /guest-agent, which runs as init.
-    pub fn fxfs_root(&mut self, tag: &str) {
-        self.fxfs_root = Some(tag.into());
-    }
-
     /// Packs `root` into an uncompressed `newc` initramfs (`boot-source.initrd_path`) and boots
     /// with `rdinit=/guest-agent` and zero virtio-blk drives.
     pub fn initrd_root(&mut self) {
@@ -463,7 +453,6 @@ impl Vm {
             }),
         );
     }
-
     /// Runs its Firecracker, every thread of it, on the host's CPUs `cpus` only.
     pub fn cpus(&mut self, cpus: &[usize]) {
         self.cpus = cpus.to_owned();
@@ -559,8 +548,7 @@ impl Vm {
         Ok(firecracker)
     }
 
-    /// Makes an ext4 image of `root`, and returns Firecracker's configuration, booting from it;
-    /// or from its Fxfs root, if it has one.
+    /// Makes an ext4 image of `root`, and returns Firecracker's configuration, booting from it.
     fn prepare(mut self, root: &Path, test_case: &str) -> anyhow::Result<serde_json::Value> {
         ensure!(
             self.config["boot-source"]["kernel_image_path"].is_string(),
@@ -571,19 +559,14 @@ impl Vm {
             "Firecracker boots a VM whose memory is served by a memory backend: set CLADEFSD or \
              Vm::memory_backend"
         );
-        let mut boot_args = match &self.fxfs_root {
-            // Not a block device's: the kernel mounts it by its source, the device's tag.
-            Some(tag) => format!("root={tag} rootfstype=cladefs rw {CMDLINE}"),
-            None if self.initrd_root => {
-                self.add_root_initrd(root)?;
-                CMDLINE.replace("init=/guest-agent", "rdinit=/guest-agent")
+        let mut boot_args = if self.initrd_root {
+            self.add_root_initrd(root)?;
+            CMDLINE.replace("init=/guest-agent", "rdinit=/guest-agent")
+        } else {
+            if !self.has_root_image() {
+                self.add_root_image(root)?;
             }
-            None => {
-                if !self.has_root_image() {
-                    self.add_root_image(root)?;
-                }
-                CMDLINE.to_owned()
-            }
+            CMDLINE.to_owned()
         };
         for var in &self.args {
             let var = var.to_str().context("the kernel's arguments are not UTF-8")?;
@@ -671,7 +654,6 @@ impl Vm {
     /// Makes the ext4 image of `root` it boots from now, not as it boots: a test timing its boot
     /// times no image's making.
     pub fn make_root_image(&mut self, root: &Path) -> anyhow::Result<()> {
-        ensure!(self.fxfs_root.is_none(), "it boots on its Fxfs root, not an image");
         ensure!(!self.has_root_image(), "its root's image is made");
         self.add_root_image(root)
     }
@@ -827,6 +809,11 @@ pub struct Firecracker {
 }
 
 impl Firecracker {
+    /// Path of the serial console log for VM `name` in `dir`.
+    pub fn console_path(dir: &Path, name: &str) -> PathBuf {
+        dir.join(format!("{name}.console.txt"))
+    }
+
     /// A Firecracker with its API at `api`, booting the VM `config` names, if any: otherwise none
     /// yet, as one that loads a snapshot is; on the host's CPUs `cpus`, or any if none.
     pub fn spawn(
@@ -845,7 +832,7 @@ impl Firecracker {
             written = written_by(&serde_json::from_slice(&read)?);
         }
         args.extend(log_args(&dir.join(format!("{name}.log"))));
-        let console = dir.join(format!("{name}.console.txt"));
+        let console = Self::console_path(dir, name);
         let child = spawn(&args, &console, cpus, &written)?;
         let this = Self { child, api: api.to_owned(), console, loops: Vec::new(), memory: None };
         // Once it listens.
@@ -1462,6 +1449,14 @@ pub fn guest_stdout(console: &[u8]) -> String {
     let (mut stdout, mut rest) = (Vec::new(), Vec::new());
     Framing::default().split(console, &mut stdout, &mut rest).expect("writes to memory");
     String::from_utf8_lossy(&stdout).into_owned()
+}
+
+/// cladefs: the guest's non-stdout console stream (guest stderr and kernel lines) with all
+/// `guest_init` stdout/stderr frame markers stripped (hotbed review 307 #1794).
+pub fn guest_stderr(console: &[u8]) -> String {
+    let (mut stdout, mut rest) = (Vec::new(), Vec::new());
+    Framing::default().split(console, &mut stdout, &mut rest).expect("writes to memory");
+    String::from_utf8_lossy(&rest).into_owned()
 }
 
 /// Where a console's bytes go, as `guest_init` frames the agent's standard output on it: between

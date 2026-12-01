@@ -29,6 +29,7 @@ pub mod config;
 pub mod dax;
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub mod ephemeral_host;
+pub mod errno;
 pub mod error;
 pub mod evidence;
 pub mod extent_requests;

@@ -834,7 +834,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
             capacity: 4 << 20,
-            kind: CellKind::Fxfs as i32,
+            kind: CellKind::Disk as i32,
             ..Default::default()
         }))
         .unwrap()
@@ -856,7 +856,7 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
             capacity: 0,
             tenant: created.tenant,
             cell: created.cell,
-            kind: CellKind::Fxfs as i32,
+            kind: CellKind::Disk as i32,
             ..Default::default()
         };
         let call = runtime.spawn(async move { rpc_client.create_cell(req).await });
@@ -933,7 +933,7 @@ fn abandoned_closed_sync_cell_while_path_held_still_runs_and_drains() {
     let created = runtime
         .block_on(client.create_cell(CreateCellRequest {
             capacity: 4 << 20,
-            kind: CellKind::Fxfs as i32,
+            kind: CellKind::Disk as i32,
             ..Default::default()
         }))
         .unwrap()

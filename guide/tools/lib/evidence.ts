@@ -5,7 +5,7 @@
 // The repo's evidence, read where it lives: the mutants of guest/mutants, the TLA+ specs and
 // their mutations under specs/, the dead ends of dead-ends/, and the design docs of docs/design.
 
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DeadEnd, Doc, Evidence, Mutant, Mutation, Spec } from "../../src/data/types.ts";
 import { REPO } from "./repo.ts";
@@ -155,8 +155,8 @@ export function parseDeadEnd(file: string, text: string): DeadEnd {
 }
 
 export function parseDoc(file: string, text: string): Doc {
-  const id = /^id:\s*(\S+)/m.exec(text)?.[1];
-  const title = /^title:\s*(.+)$/m.exec(text)?.[1];
+  const id = /^id:\s*(\S+)/m.exec(text)?.[1] ?? /^(doc-\d+)\b/.exec(file)?.[1];
+  const title = /^title:\s*(.+)$/m.exec(text)?.[1] ?? /^# (.+)$/m.exec(text)?.[1];
   if (!id || !title) throw new Error(`docs/design/${file} has no id or title`);
   const headings = [...text.matchAll(/^#{1,3} (.+)$/gm)].map((m) => m[1].trim());
   // YAML's quoted scalars: '' is one ' inside single quotes.
@@ -166,9 +166,9 @@ export function parseDoc(file: string, text: string): Doc {
 
 export function readEvidence(repo = REPO): Evidence {
   const mutantsDir = join(repo, "guest", "mutants");
-  const mutants = sorted(mutantsDir, ".patch").map((f) =>
-    parseMutant(f, readFileSync(join(mutantsDir, f), "utf8")),
-  );
+  const mutants = existsSync(mutantsDir)
+    ? sorted(mutantsDir, ".patch").map((f) => parseMutant(f, readFileSync(join(mutantsDir, f), "utf8")))
+    : [];
   const mutations: Mutation[] = [];
   const specs: Spec[] = [];
   for (const spec of readdirSync(join(repo, "specs"), { withFileTypes: true })

@@ -1,9 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# The guest kernel's Rust is a workspace of its own (guest/rust), though fuchsia-async depends on
-# its runtime for the kernel's target; and Firecracker is its own (vendor/firecracker), though
-# cladefs's tests compile its seccomp filters with its seccompiler (TASK-149.28).
+# Firecracker is its own workspace (vendor/firecracker), though cladefs's tests compile its
+# seccomp filters with its seccompiler (TASK-149.28); guest/tests is its own workspace.
 exclude = ["guest", "vendor"]
 
 [workspace.package]
@@ -50,9 +49,7 @@ aws-config = "1.13.2"
 aws-sdk-kms = { version = "1.131.0", default-features = false, features = ["default-https-client", "rt-tokio"] }
 async-trait = "0.1.92"
 base64 = "0.22.1"
-byteorder = "1.5.0"
 event-listener = "5.4.2"
-getrandom = "0.4.3"
 log = { version = "0.4.29", features = ["kv", "std"] }
 proptest = "1.11.0"
 # cladefs: protobuf encoding for the global bucket control-plane events object (`bucket_cell::events`).
@@ -81,17 +78,9 @@ siphasher = "1.0.3"
 thiserror = "2.0.20"
 tempfile = "3.2"
 bincode = "1.3.3"
-either = "1.18.0"
-linked-hash-map = "0.5.6"
 memchr = "2.8.3"
-# cladefs: disable `std` (float methods) so the guest kernel builds without floats (board 11687).
-num-traits = { version = "0.2.19", default-features = false }
-pin-project = "1.1"
 rapidhash = { version = "1.4.0", features = ["unsafe"] }
 rustc-hash = "2.1.3"
-scopeguard = "1.2.0"
-uuid = { version = "1.23.3", features = ["serde", "v4"] }
-arbitrary = { version = "1.4.2", features = ["derive"] }
 bit-vec = { version = "0.10.1", features = ["serde"] }
 cipher = "0.5.2"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -101,26 +90,19 @@ test-case = "3.3.1"
 bitflags = { version = "2.13.0", features = ["serde", "std"] }
 flate2 = { version = "1.1.9", default-features = false, features = ["rust_backend"] }
 futures = "=0.3.34"
-futures-lite = "2.6.1"
-lock_api = "0.4.14"
 pin-project-lite = "0.2.17"
 proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 quote = "1.0.47"
 smallvec = { version = "1.15.2", features = ["const_generics", "const_new", "union"] }
 syn = { version = "2.0.119", features = ["full", "visit", "visit-mut", "extra-traits"] }
 # madsim's tokio (doc-24, TASK-685.1): tokio itself, built normally, which madsim-tokio re-exports;
-# madsim's simulated one under `--cfg madsim`. Crates outside the simulation (fuchsia-async's
-# executors, FUSE, the KMS backends over HTTP) name tokio itself, at the version Cargo.lock holds:
-# 1.54.1; fuchsia-async's tasks and timers are madsim's under it (board 5687).
+# madsim's simulated one under `--cfg madsim`. Crates outside the simulation (the KMS backends over
+# HTTP) name tokio itself, at the version Cargo.lock holds: 1.54.1.
 tokio = { package = "madsim-tokio", version = "=0.2.30", default-features = false, features = ["rt", "rt-multi-thread", "net", "time", "sync", "macros"] }
 zerocopy = { version = "0.8.48", features = ["derive", "simd"] }
 zeroize = "1.9.1"
 
 fprint = { path = "crates/fprint" }
-fuchsia-async = { path = "crates/fuchsia-async" }
-fuchsia-async-macro = { path = "crates/fuchsia-async-macro" }
-fuchsia-sync = { path = "crates/fuchsia-sync" }
-storage_units = { path = "crates/storage_units" }
 storage_xts = { path = "crates/storage_xts" }
 storage_device = { path = "crates/storage_device" }
 block_device = { path = "crates/block_device" }
@@ -133,17 +115,11 @@ formats = { path = "crates/formats" }
 node_local = { path = "crates/node_local" }
 fault_injection = { path = "crates/fault_injection" }
 host_fs = { path = "crates/host_fs" }
-fxfs = { path = "crates/fxfs" }
-fxfs_macros = { path = "crates/fxfs_macros" }
-fxfs-posix = { path = "crates/fxfs-posix" }
 cladefs_proto = { path = "crates/cladefs_proto" }
 cladefs_core = { path = "crates/cladefs_core" }
 cladefs_wire = { path = "crates/cladefs_wire" }
 cladefs_fs = { path = "crates/cladefs_fs" }
-cladefs_fuse = { path = "crates/cladefs_fuse" }
-# cladefs: without its default features, its FUSE mount among them (`mount`, board 14536): each
-# dependant says whether its daemon mounts cells, as cladefs's does and libcladefs's does not.
-cladefsd = { path = "crates/cladefsd", default-features = false }
+cladefsd = { path = "crates/cladefsd" }
 libcladefs = { path = "crates/libcladefs" }
 
 # libmachine, the library VMM (crates/libmachine, board 13054), and its guest agent: on the

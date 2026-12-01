@@ -204,7 +204,6 @@ pub(super) fn governed_bytes_on(daemon: &Daemon) -> u64 {
         + daemon.host.local().pages().bytes()
         + local_cell::framing_buffers_bytes()
         + cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host)
-        + crate::mount::queued_bytes_on(daemon)
 }
 
 /// cladefs: the memory the process's default daemon's governor governs.
@@ -246,7 +245,7 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     // VMs, so keep `PartMemory` bounded to `RECENT.min(room)`.
     let fetch_mem = cladefs_core::bucket::memory_on(&daemon.host);
     let room = room.saturating_sub(local_cell::hot_budget::hot_bytes_on(daemon.host.local()));
-    let recent_limit = recent_limit_for(room, crate::mount::has_attached_on(daemon));
+    let recent_limit = recent_limit_for(room, false);
     fetch_mem.size_recent_to(recent_limit);
     let room = room.saturating_sub(fetch_mem.recent_bytes());
     if fetch_mem.tails_bytes() > room {

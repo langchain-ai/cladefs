@@ -336,7 +336,7 @@ over-provisioned above the initial disk size at zero upfront `struct page` cost.
 
 - **Private-page reclamation**: each `Disk` tracks the pages its guest privatized per image node
   and their last commit generation. Once a disk's tracked private pages exceed its budget (default
-  256 MiB, `Limits::disk_private_bytes`), `commit_disk` reclaims the coldest clean nodes (down to
+  2 GiB, `Limits::disk_private_bytes`), `commit_disk` reclaims the coldest clean nodes (down to
   three-quarters of the budget) back to `Entry::Lazy` atomically via `mremap` (`apply_atomic_uffd`),
   immediately releasing the VMM's private anonymous RSS and unplacing stale arena extent references;
   later reads re-fault those nodes as shared arena mappings (`Entry::File`), bounding VMM private

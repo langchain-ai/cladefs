@@ -25,7 +25,7 @@ case ${1:-} in
 esac
 deny=(deny --config "$root/deny.toml" --locked)
 status=0
-for workspace in . guest/rust guest/tests; do
+for workspace in . guest/tests; do
     echo "scripts/audit.sh: $workspace/Cargo.lock" >&2
     (cd "$root/$workspace" && cargo "${deny[@]}" check "${checks[@]}") || status=1
 done

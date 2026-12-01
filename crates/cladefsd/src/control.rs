@@ -159,7 +159,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
         }
     });
     daemon.control_serving.store(true, std::sync::atomic::Ordering::Release);
-    let routes = tonic::service::Routes::new(health)
+    tonic::service::Routes::new(health)
         // cladefs: no answer encoded past MAX_MESSAGE_BYTES (board 8581): what grows refuses
         // first, saying what to leave out (`bounded`); any other, OUT_OF_RANGE, tonic's. Its
         // calls counted and traced, refusals as the daemon drains among them (board 8565,
@@ -167,14 +167,7 @@ pub(crate) async fn routes(daemon: Arc<Daemon>, tenants: PathBuf) -> tonic::serv
         .add_service(Served::new(Drained::new(
             &daemon,
             CladefsdServer::new(control).max_encoding_message_size(MAX_MESSAGE_BYTES),
-        )));
-    // cladefs: its FUSE mount's, if it mounts cells (TASK-475.2); of a daemon that can mount none,
-    // one that refuses its calls, saying why (board 14536).
-    let routes = match crate::mount::service_on(&daemon) {
-        Some(mount) => routes.add_service(Served::new(Drained::new(&daemon, mount))),
-        None => routes,
-    };
-    routes
+        )))
 }
 
 /// cladefs: serves `daemon`'s control API, as [`serve_control`] does, on the simulated network at
@@ -849,30 +842,6 @@ async fn commit_staged(
     }
 }
 
-/// Imports the container image at `image` (a `docker export` tarball, or an OCI image layout and
-/// its `reference`) into a new managed Fxfs cell of `tenant`'s, of `capacity` bytes, on a disk of
-/// `daemon`'s: as `ImportImage` (filesystem = FXFS) does, and `cladefsctl import`.
-async fn import_image(
-    daemon: &Arc<Daemon>,
-    tenant: u64,
-    capacity: u64,
-    image: PathBuf,
-    reference: Option<String>,
-) -> Result<cladefs_core::CellId, Status> {
-    room_for_a_cell(daemon)?;
-    let (disk, staging) = stage_for(daemon, tenant).await?;
-    let made =
-        match cells::import(daemon, staging.clone(), capacity, image, reference, tenant).await {
-            Ok(made) => made,
-            Err(err) => {
-                cleanup_staging(daemon, staging).await;
-                return Err(status(err));
-            }
-        };
-    commit_staged(daemon, disk, made, staging).await?;
-    Ok(made)
-}
-
 /// Fails fast with a clear `FAILED_PRECONDITION` (`ENOTSUP`) message and warning log when the
 /// bucket's storage format gate is below `STORAGE_DISK_KIND` (3), pointing the operator at
 /// `cladefsctl ratchet <URL>`.
@@ -935,26 +904,8 @@ async fn import_disk(
 }
 
 impl Daemon {
-    /// Imports the container image at `image` (a `docker export` tarball, or an OCI image layout
-    /// and its `reference`) into a new managed cell of `tenant`'s, of `capacity` bytes: what
-    /// `ImportImage` does, for a process embedding the daemon (libcladefs), which boots VMs on
-    /// forks of it.
-    pub async fn import_image(
-        self: &Arc<Self>,
-        tenant: u64,
-        capacity: u64,
-        image: PathBuf,
-        reference: Option<String>,
-    ) -> anyhow::Result<cladefs_core::CellId> {
-        // Box the deep cells::import / Fxfs future so callers (libcladefs, embedders) do not
-        // inherit its full async layout recursion depth.
-        Box::pin(import_image(self, tenant, capacity, image, reference))
-            .await
-            .map_err(|status| anyhow::anyhow!("importing an image: {}", status.message()))
-    }
-
-    /// Imports an OCI image layout, tar archive, or host directory into a new managed `F_DISK`
-    /// `block_device::BlockDevice` cell formatted as `options.fs`.
+    /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
+    /// managed `F_DISK` `block_device::BlockDevice` cell formatted as `options.fs`.
     pub async fn import_disk(
         self: &Arc<Self>,
         tenant: u64,
@@ -1012,8 +963,18 @@ impl Cladefsd for Control {
                 ));
             }
         }
+        #[allow(deprecated)]
         let kind = match CellKind::try_from(kind) {
-            Ok(CellKind::Fxfs) => Kind::Fxfs,
+            Ok(CellKind::Fxfs) if cell == 0 => {
+                return Err(saying(
+                    Errno::ENOTSUP,
+                    "Fxfs cells have been removed (hotbed question 673); use CELL_KIND_DISK"
+                        .to_owned(),
+                ));
+            }
+            // When taking an existing cell from the bucket (`cell != 0`), callers that omit `kind`
+            // (proto3 default 0) default to `Kind::Disk`.
+            Ok(CellKind::Fxfs) => Kind::Disk,
             Ok(CellKind::Sqlite) => Kind::Sqlite,
             Ok(CellKind::Memory) => Kind::Memory,
             Ok(CellKind::Disk) => {
@@ -1115,47 +1076,24 @@ impl Cladefsd for Control {
         let image = input_path(image)?;
         let reference = Some(reference).filter(|reference| !reference.is_empty());
         let fs = ImportFilesystem::try_from(filesystem).map_err(|_| status(Errno::EINVAL))?;
-        let (made, version) = match fs {
+        #[allow(deprecated)]
+        let disk_fs = match fs {
             ImportFilesystem::Fxfs => {
-                if ephemeral {
-                    return Err(saying(
-                        Errno::ENOTSUP,
-                        "ephemeral import is only supported for EXT4/XFS/RAW block-device cells"
-                            .to_owned(),
-                    ));
-                }
-                let made = import_image(&self.daemon, tenant, capacity, image, reference).await?;
-                let version = if make_version {
-                    let (_, path) = self.resolve_cell(made.tenant, made.id).await?;
-                    let ver = cells::make_version(&self.daemon, path.clone(), None)
-                        .await
-                        .map_err(status)?;
-                    let named = std::collections::BTreeSet::from([ver]);
-                    cladefs_core::host_cell::made_version_on(
-                        &self.daemon.host,
-                        made,
-                        ver,
-                        &path,
-                        &named,
-                    );
-                    Some(ver)
-                } else {
-                    None
-                };
-                (made, version)
+                return Err(saying(
+                    Errno::ENOTSUP,
+                    "Fxfs image import has been removed (hotbed question 673); specify \
+                     IMPORT_FILESYSTEM_XFS, IMPORT_FILESYSTEM_EXT4, or IMPORT_FILESYSTEM_RAW"
+                        .to_owned(),
+                ));
             }
-            ImportFilesystem::Ext4 | ImportFilesystem::Xfs | ImportFilesystem::Raw => {
-                let disk_fs = match fs {
-                    ImportFilesystem::Ext4 => cladefs_fs::import::DiskFs::Ext4,
-                    ImportFilesystem::Xfs => cladefs_fs::import::DiskFs::Xfs,
-                    ImportFilesystem::Raw => cladefs_fs::import::DiskFs::Raw,
-                    ImportFilesystem::Fxfs => unreachable!(),
-                };
-                let options =
-                    cladefs_fs::import::DiskImportOptions { fs: disk_fs, make_version, ephemeral };
-                import_disk(&self.daemon, tenant, capacity, image, reference, options).await?
-            }
+            ImportFilesystem::Ext4 => cladefs_fs::import::DiskFs::Ext4,
+            ImportFilesystem::Xfs => cladefs_fs::import::DiskFs::Xfs,
+            ImportFilesystem::Raw => cladefs_fs::import::DiskFs::Raw,
         };
+        let options =
+            cladefs_fs::import::DiskImportOptions { fs: disk_fs, make_version, ephemeral };
+        let (made, version) =
+            import_disk(&self.daemon, tenant, capacity, image, reference, options).await?;
         Ok(Response::new(ImportImageResponse {
             tenant: made.tenant,
             cell: made.id,
@@ -2173,6 +2111,7 @@ mod tests {
                 image: "/nonexistent/image".into(),
                 reference: String::new(),
                 tenant: 0,
+                filesystem: ImportFilesystem::Xfs.into(),
                 ..Default::default()
             }),
         )
@@ -2181,6 +2120,41 @@ mod tests {
         assert_eq!(refused.code(), Code::ResourceExhausted);
         assert_eq!(errno(&refused), Some(Errno::ENOMEM));
         assert_eq!(refused.message(), "the host's memory is full: the daemon makes no cell more");
+    }
+
+    #[tokio::test]
+    async fn fxfs_cell_and_import_are_refused() {
+        let daemon = Daemon::new();
+        let grants = Arc::new(Grants::new(Arc::clone(&daemon), PathBuf::new()));
+        let control = Control { daemon, grants };
+        #[allow(deprecated)]
+        let create_err = Cladefsd::create_cell(
+            &control,
+            Request::new(CreateCellRequest {
+                capacity: 16 << 20,
+                kind: CellKind::Fxfs as i32,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(create_err.code(), Code::FailedPrecondition);
+        assert_eq!(errno(&create_err), Some(Errno::ENOTSUP));
+
+        #[allow(deprecated)]
+        let import_err = Cladefsd::import_image(
+            &control,
+            Request::new(ImportImageRequest {
+                capacity: 16 << 20,
+                image: "/nonexistent/image".into(),
+                filesystem: ImportFilesystem::Fxfs as i32,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(import_err.code(), Code::FailedPrecondition);
+        assert_eq!(errno(&import_err), Some(Errno::ENOTSUP));
     }
 
     /// Storage-format-gated refusals for `Kind::Disk` (`ImportImage` and `CreateCell`) return a
@@ -2295,7 +2269,7 @@ mod tests {
         let grants = Arc::new(Grants::new(Arc::clone(&daemon), dir.path().join("grants")));
         let control = Control { daemon: Arc::clone(&daemon), grants };
 
-        // Create an Fxfs (non-Memory) cell.
+        // Create a Disk (non-Memory) cell.
         let created = Cladefsd::create_cell(
             &control,
             Request::new(CreateCellRequest {
@@ -2303,7 +2277,7 @@ mod tests {
                 token: None,
                 tenant: 0,
                 cell: 0,
-                kind: CellKind::Fxfs as i32,
+                kind: CellKind::Disk as i32,
                 fsync: FsyncLevel::Ordered as i32,
                 upload_interval_ms: None,
                 fast_wal: None,
@@ -2332,7 +2306,7 @@ mod tests {
 
         assert!(
             served.is_err() && errno(served.as_ref().unwrap_err()) == Some(Errno::EINVAL),
-            "ServeMemory must refuse a non-Memory (Kind::Fxfs) cell with EINVAL, got: {served:?}"
+            "ServeMemory must refuse a non-Memory (Kind::Disk) cell with EINVAL, got: {served:?}"
         );
     }
 }

@@ -3,7 +3,7 @@
 // found in the LICENSE file.
 
 //! Container images as filesystems (TASK-39.5): an image's layers, tar archives of what each
-//! changes, applied in turn to a [`Filesystem`], such as a base cell's, which VMs boot forks of.
+//! changes, applied in turn to a block-device filesystem ([`DiskImporter`]), such as a base cell's, which VMs boot forks of.
 //!
 //! A layer is applied as the OCI image spec says (`layer.md`, "Applying Changesets"):
 //!
@@ -35,18 +35,23 @@ pub mod testing;
 pub use disk::import_disk;
 pub use disk::{DiskFs, DiskImportOptions, DiskImporter, import_disk_keeping_on};
 
-use crate::filesystem::{Filesystem, Node};
-use crate::node::{FileType, Owner, SetAttr, SetTime, XattrMode};
 use crate::storage::Storage;
 use anyhow::{Context as _, bail, ensure};
 use cladefs_core::error::{Errno, Error};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::collections::{BTreeMap, HashMap};
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// File owner UID and GID parsed from tar/OCI headers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+}
 
 /// The prefix of a whiteout's name.
 const WHITEOUT: &[u8] = b".wh.";
@@ -60,36 +65,6 @@ const CHUNK: usize = 1 << 20;
 const HOLE: usize = 4096;
 /// The root's path.
 const ROOT: &[u8] = b"";
-
-/// Makes a base: a cell directory at `path`, which must not exist, of `capacity` bytes, holding a
-/// filesystem of the image `image`, checked: the image `reference` names in an OCI image layout
-/// (see [`OciImage::open`]), or, if `image` is a file, the image of that one layer, which
-/// `reference` cannot name. A cell that cannot be made whole is deleted.
-#[cfg(not(madsim))]
-pub async fn make_base(
-    path: impl AsRef<Path>,
-    capacity: u64,
-    image: &Path,
-    reference: Option<&str>,
-) -> Result<(), Error> {
-    let host = cladefs_core::Host::process();
-    let keeping = cladefs_core::host_cell::keeping_on(host).map_err(Error::new)?;
-    let made = (capacity, cladefs_core::host_cell::DEFAULT_TENANT);
-    make_base_dir_on(host, path.as_ref(), made, keeping, |storage| fill(storage, image, reference))
-        .await
-}
-
-/// cladefs: makes a base at `path` on `host`, its cell kept as `keeping` says (TASK-237).
-pub async fn make_base_keeping_on(
-    host: &std::sync::Arc<cladefs_core::Host>,
-    path: impl AsRef<Path>,
-    (capacity, tenant): (u64, u64),
-    (image, reference): (&Path, Option<&str>),
-    keeping: local_cell::upload::Options,
-) -> Result<(), Error> {
-    let filled = |storage| fill(storage, image, reference);
-    make_base_dir_on(host, path.as_ref(), (capacity, tenant), keeping, filled).await
-}
 
 pub use cladefs_core::memory::{MEMORY_IMPORT_BYTES, PageRun, memory_capacity, runs_of_zeros};
 
@@ -241,33 +216,6 @@ pub async fn import_memory_keeping_on(
     Ok((cell, version))
 }
 
-/// Makes a cell directory at `path` on `host`, of `capacity` bytes, a new cell of `tenant`'s.
-async fn make_base_dir_on<F: Future<Output = anyhow::Result<()>>>(
-    host: &std::sync::Arc<cladefs_core::Host>,
-    path: &Path,
-    (capacity, tenant): (u64, u64),
-    keeping: local_cell::upload::Options,
-    fill: impl FnOnce(Storage) -> F,
-) -> Result<(), Error> {
-    // cladefs: what an import its process died in left, unmade, is no cell: made anew (TASK-196).
-    if local_cell::upload::blocking(|| Storage::is_unmade_on(host, path))? {
-        Storage::delete_on(host, path).await?;
-    }
-    let storage =
-        Storage::create_unmade_keeping_on(host, path, (capacity, tenant), keeping).await?;
-    let unfinished = Unfinished { host: host.clone(), path: Some(path.to_owned()) };
-    // The future filling it, which owns its storage, closes it as it ends, failed or not, before
-    // the deletion, which needs it closed.
-    if let Err(err) = fill(storage).await {
-        unfinished.delete().await;
-        return Err(Error::new(err));
-    }
-    // Whole once filled, and closed: until then, its making's dying leaves no cell.
-    local_cell::upload::blocking(|| Storage::made_on(host, path))?;
-    unfinished.finish();
-    Ok(())
-}
-
 /// A cell being made, at the path it holds, which is deleted unless it is
 /// [`finish`](Self::finish)ed: as filling it fails ([`delete`](Self::delete)), or panics, or the
 /// future making it is dropped, as this drops. The future filling it, which owns its storage, is
@@ -313,52 +261,6 @@ impl Drop for Unfinished {
     }
 }
 
-/// Formats `storage` with a filesystem of the image `image`, as [`make_base`] has it, and checks
-/// it.
-async fn fill(storage: Storage, image: &Path, reference: Option<&str>) -> anyhow::Result<()> {
-    let fs = Filesystem::format(storage).await?;
-    let imported = async {
-        let mut importer = Importer::new(&fs);
-        if image.is_dir() {
-            OciImage::open(image, reference)?.import(&mut importer).await?;
-        } else {
-            ensure!(reference.is_none(), "a layer holds one image, which no reference names");
-            let layer = std::fs::File::open(image).context("opening the layer")?;
-            importer.apply(layer).await?;
-        }
-        Ok(importer.finish().await?)
-    }
-    .await;
-    let storage = fs.close().await?;
-    if let Err(err) = imported {
-        storage.close().await;
-        return Err(err);
-    }
-    storage.check().await?.close().await;
-    Ok(())
-}
-
-/// Applies the layers of an image to a filesystem, in turn, bottom first, and then
-/// [`finish`](Self::finish)es, setting the directories' times. See the module docs.
-pub struct Importer {
-    /// The directories found or made, by path, each a handle to it: the root's at [`ROOT`].
-    dirs: BTreeMap<Vec<u8>, Node>,
-    /// The times of the directories the layers made, and of those they passed through, by path,
-    /// which are set once every layer is applied.
-    times: BTreeMap<Vec<u8>, Times>,
-    /// What the layer being applied made new, which holds nothing the layers below made, and
-    /// which its whiteouts keep.
-    made: BTreeSet<Vec<u8>>,
-    /// The directories the layers below made that the layer being applied keeps, by path: those
-    /// it made something in, or gave attributes to, with the attributes its entry says, if one
-    /// does. Its whiteouts remove what the layers below made in them, and give them those
-    /// attributes, or an implicit directory's (TASK-79.98).
-    kept: BTreeMap<Vec<u8>, Option<Metadata>>,
-    /// What files' contents are read into from the layers, a chunk at a time: one buffer for all
-    /// of them, not one each, as most are far smaller.
-    chunk: Box<[u8]>,
-}
-
 /// A node's access and modification times.
 #[derive(Clone, Copy)]
 struct Times {
@@ -368,14 +270,6 @@ struct Times {
 
 impl Times {
     const EPOCH: Self = Self { atime: UNIX_EPOCH, mtime: UNIX_EPOCH };
-
-    fn set_attr(self) -> SetAttr {
-        SetAttr {
-            atime: Some(SetTime::At(self.atime)),
-            mtime: Some(SetTime::At(self.mtime)),
-            ..Default::default()
-        }
-    }
 }
 
 /// What a layer's entry says of the node it makes, beyond its type.
@@ -394,331 +288,6 @@ impl Metadata {
     }
 }
 
-impl Importer {
-    /// An importer of layers into `fs`, which holds what the layers below them made, or nothing.
-    pub fn new(fs: &Filesystem) -> Self {
-        let dirs = BTreeMap::from([(ROOT.to_vec(), fs.root().clone())]);
-        let chunk = vec![0; CHUNK].into_boxed_slice();
-        Self { dirs, times: BTreeMap::new(), made: BTreeSet::new(), kept: BTreeMap::new(), chunk }
-    }
-
-    /// The root directory.
-    fn root(&self) -> Node {
-        self.dirs[ROOT].clone()
-    }
-
-    /// Applies the layer `layer`, a tar archive, gzipped or not, read as it is applied.
-    pub async fn apply(&mut self, layer: impl Read + Send) -> Result<(), Error> {
-        self.apply_layer(layer).await.map_err(Error::new)
-    }
-
-    async fn apply_layer<'r>(&mut self, layer: impl Read + Send + 'r) -> anyhow::Result<()> {
-        let mut layer = BufReader::with_capacity(CHUNK, layer);
-        let magic = layer.fill_buf().context("reading the layer")?;
-        let layer: Box<dyn Read + Send + 'r> = match magic {
-            [0x1f, 0x8b, ..] => Box::new(flate2::bufread::MultiGzDecoder::new(layer)),
-            [0x28, 0xb5, 0x2f, 0xfd, ..] => {
-                return Err(refused("zstd-compressed layers are not supported"));
-            }
-            _ => Box::new(layer),
-        };
-        self.made.clear();
-        self.kept.clear();
-        // cladefs: walked synchronously in place with a `Send` reader built on `tar::Header`, so
-        // the walk stays `Send` across filesystem awaits without `tar::Archive`'s `!Send`
-        // `RefCell` or an unmaintained async tar fork (boards 5614, 10238).
-        let mut archive = TarReader::new(layer);
-        while let Some(entry) = archive.next_entry()? {
-            let path = entry.path.clone();
-            self.entry(&entry, &mut archive)
-                .await
-                .with_context(|| format!("applying {:?}", String::from_utf8_lossy(&path)))?;
-        }
-        Ok(())
-    }
-
-    /// Applies the layer's entry `entry`.
-    async fn entry(
-        &mut self,
-        entry: &TarEntry,
-        archive: &mut TarReader<impl Read + Send>,
-    ) -> anyhow::Result<()> {
-        let entry_type = entry.header.entry_type();
-        let path = normalize(&entry.path)?;
-        let Some((parent, name)) = split(&path) else {
-            // The root, which only takes the entry's attributes.
-            if !entry_type.is_dir() {
-                return Err(refused("the root is not a directory"));
-            }
-            let metadata = metadata(entry)?;
-            return self.update_directory(&self.root(), &path, metadata).await;
-        };
-        if name == OPAQUE {
-            return self.opaque(parent).await;
-        }
-        if let Some(whited_out) = name.strip_prefix(WHITEOUT) {
-            return self.remove_lower(&join(parent, whited_out)).await;
-        }
-        let metadata = metadata(entry)?;
-        let dir = self.directory(parent).await?;
-        match dir.lookup(name).await {
-            Ok((existing, attr))
-                if entry_type.is_dir() && attr.file_type == FileType::Directory =>
-            {
-                let existing = self.remember_directory(&path, existing);
-                if !self.made.contains(&path) {
-                    self.kept.insert(path.clone(), Some(metadata.clone()));
-                }
-                return self.update_directory(&existing, &path, metadata).await;
-            }
-            Ok((existing, _)) => {
-                drop(existing);
-                self.remove(&path).await?;
-            }
-            Err(Errno::ENOENT) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-        self.made.insert(path.clone());
-        let (perm, owner) = (metadata.perm, metadata.owner);
-        let (node, attr) = match entry_type {
-            tar::EntryType::Directory => {
-                let (made, _) = dir.mkdir(name, perm, owner).await?;
-                let made = self.remember_directory(&path, made);
-                return self.update_directory(&made, &path, metadata).await;
-            }
-            tar::EntryType::Link => {
-                let target = entry.link_name.as_deref().ok_or_else(|| refused("no link target"))?;
-                let target = normalize(target)?;
-                let target = self.find(&target).await?;
-                let target = target.ok_or_else(|| refused("the link's target is missing"))?;
-                // A hard link is its target's node, which keeps the target's attributes: the
-                // entry's own are not set.
-                target.link(&dir, name).await?;
-                return Ok(());
-            }
-            tar::EntryType::Regular | tar::EntryType::Continuous => {
-                dir.create(name, perm, owner).await?
-            }
-            tar::EntryType::Symlink => {
-                let target =
-                    entry.link_name.as_deref().ok_or_else(|| refused("no symlink target"))?;
-                dir.symlink(name, target, owner).await?
-            }
-            tar::EntryType::Char | tar::EntryType::Block | tar::EntryType::Fifo => {
-                let (file_type, rdev) = match entry_type {
-                    tar::EntryType::Fifo => (FileType::Fifo, 0),
-                    tar::EntryType::Char => (FileType::CharDevice, device(&entry.header)?),
-                    _ => (FileType::BlockDevice, device(&entry.header)?),
-                };
-                dir.mknod(name, file_type, perm, rdev, owner).await?
-            }
-            other => return Err(refused(format!("entries of type {other:?} are not supported"))),
-        };
-        if attr.file_type == FileType::File {
-            write_contents(&node, archive, entry.size, &mut self.chunk).await?;
-        }
-        set_metadata(&node, &metadata).await
-    }
-
-    /// Gives `dir`, the directory at `path`, the attributes `metadata` says, but its times, which
-    /// are set once every layer is applied.
-    async fn update_directory(
-        &mut self,
-        dir: &Node,
-        path: &[u8],
-        metadata: Metadata,
-    ) -> anyhow::Result<()> {
-        let set = SetAttr {
-            perm: Some(metadata.perm),
-            uid: Some(metadata.owner.uid),
-            gid: Some(metadata.owner.gid),
-            ..Default::default()
-        };
-        dir.setattr(&set).await?;
-        set_xattrs(dir, &metadata.xattrs).await?;
-        self.times.insert(path.to_vec(), metadata.times);
-        Ok(())
-    }
-
-    /// The directory at `path`, made, with the directories it is in, if it isn't there.
-    async fn directory(&mut self, path: &[u8]) -> anyhow::Result<Node> {
-        Ok(self.walk(path, true).await?.expect("made"))
-    }
-
-    /// The directory at `path`, if there is one.
-    async fn find_directory(&mut self, path: &[u8]) -> anyhow::Result<Option<Node>> {
-        self.walk(path, false).await
-    }
-
-    /// The directory at `path`, walking to it from the root, remembering the directories on the
-    /// way: if `make`, making those that aren't there, keeping those that are, and failing if one
-    /// isn't a directory.
-    async fn walk(&mut self, path: &[u8], make: bool) -> anyhow::Result<Option<Node>> {
-        let (mut dir, mut end) = (self.root(), 0);
-        for name in path.split(|&byte| byte == b'/').filter(|name| !name.is_empty()) {
-            end += if end == 0 { name.len() } else { name.len() + 1 };
-            let prefix = &path[..end];
-            dir = match self.dirs.get(prefix) {
-                Some(remembered) => remembered.clone(),
-                None => {
-                    let found = match dir.lookup(name).await {
-                        Ok((found, attr)) if attr.file_type == FileType::Directory => found,
-                        Ok(_) => {
-                            ensure!(!make, Errno::ENOTDIR);
-                            return Ok(None);
-                        }
-                        Err(Errno::ENOENT) if make => {
-                            let implicit = Metadata::implicit();
-                            let (made, _) = dir.mkdir(name, implicit.perm, implicit.owner).await?;
-                            self.made.insert(prefix.to_vec());
-                            self.times.insert(prefix.to_vec(), implicit.times);
-                            made
-                        }
-                        Err(Errno::ENOENT) => return Ok(None),
-                        Err(errno) => return Err(errno.into()),
-                    };
-                    self.remember_directory(prefix, found)
-                }
-            };
-            if make && !self.made.contains(prefix) && !self.kept.contains_key(prefix) {
-                self.kept.insert(prefix.to_vec(), None);
-            }
-        }
-        Ok(Some(dir))
-    }
-
-    /// Remembers `dir`, a handle to the directory at `path`, unless one is remembered there, and
-    /// returns the handle remembered.
-    fn remember_directory(&mut self, path: &[u8], dir: Node) -> Node {
-        self.dirs.entry(path.to_vec()).or_insert(dir).clone()
-    }
-
-    /// The node at `path`, if there is one; the directories it is in are not made.
-    async fn find(&mut self, path: &[u8]) -> anyhow::Result<Option<Node>> {
-        let Some((parent, name)) = split(path) else {
-            return Ok(Some(self.root()));
-        };
-        let Some(dir) = self.find_directory(parent).await? else {
-            return Ok(None);
-        };
-        match dir.lookup(name).await {
-            Ok((found, _)) => Ok(Some(found)),
-            Err(Errno::ENOENT) => Ok(None),
-            Err(errno) => Err(errno.into()),
-        }
-    }
-
-    /// Removes what is at `path`, if anything, with everything in it, if it is a directory.
-    async fn remove(&mut self, path: &[u8]) -> anyhow::Result<()> {
-        let Some((parent, name)) = split(path) else {
-            bail!("the root cannot be removed");
-        };
-        let Some(dir) = self.find_directory(parent).await? else {
-            return Ok(());
-        };
-        // Let go of what is remembered of what is removed: of `path`, and of the paths in it, which
-        // sort together, so that letting go of them visits them alone, not all that is remembered.
-        let inside = inside(path);
-        self.dirs.remove(path);
-        self.times.remove(path);
-        self.made.remove(path);
-        self.kept.remove(path);
-        self.dirs.extract_if(inside.clone(), |_, _| true).for_each(drop);
-        self.times.extract_if(inside.clone(), |_, _| true).for_each(drop);
-        self.made.extract_if(inside.clone(), |_| true).for_each(drop);
-        self.kept.extract_if(inside, |_, _| true).for_each(drop);
-        remove(&dir, name.to_vec()).await
-    }
-
-    /// Removes what the layers below made at `path`, a whiteout's, keeping what the layer being
-    /// applied made: all of what it made new, and of a directory it keeps, what it made in it,
-    /// the directory as the layer says, or as an implicit one, as it would be had the whiteout
-    /// come before the layer's entries.
-    ///
-    /// Iterative so a whiteout over a deep kept directory chain never overflows the thread's stack
-    /// (TASK-541, board 2478).
-    async fn remove_lower(&mut self, path: &[u8]) -> anyhow::Result<()> {
-        self.remove_lower_all(vec![path.to_vec()]).await
-    }
-
-    async fn remove_lower_all(&mut self, mut pending: Vec<Vec<u8>>) -> anyhow::Result<()> {
-        while let Some(path) = pending.pop() {
-            if self.made.contains(&path) {
-                continue;
-            }
-            let Some(said) = self.kept.get(&path).cloned() else {
-                self.remove(&path).await?;
-                continue;
-            };
-            let dir = self.directory(&path).await?;
-            let metadata = said.unwrap_or_else(Metadata::implicit);
-            for xattr in dir.listxattr().await? {
-                dir.removexattr(&xattr).await?;
-            }
-            self.update_directory(&dir, &path, metadata).await?;
-            for name in entries(&dir).await? {
-                pending.push(join(&path, &name));
-            }
-        }
-        Ok(())
-    }
-
-    /// Removes what the layers below made in the directory at `path`, an opaque whiteout's.
-    async fn opaque(&mut self, path: &[u8]) -> anyhow::Result<()> {
-        let Some(dir) = self.find_directory(path).await? else {
-            return Ok(());
-        };
-        let pending = entries(&dir).await?.into_iter().map(|name| join(path, &name)).collect();
-        self.remove_lower_all(pending).await
-    }
-
-    /// Sets the times of the directories the layers made or passed through, which are final once
-    /// every layer is applied.
-    pub async fn finish(self) -> Result<(), Error> {
-        for (path, times) in &self.times {
-            self.dirs[path].setattr(&times.set_attr()).await.map_err(|errno| {
-                Error::new(
-                    anyhow::Error::from(errno).context(format!(
-                        "setting the times of {:?}",
-                        String::from_utf8_lossy(path)
-                    )),
-                )
-            })?;
-        }
-        Ok(())
-    }
-}
-
-/// Writes the contents of the file entry `entry` to `file`, a new file, reading them into `chunk`
-/// a chunk at a time, and leaving their runs of zeros a block long as holes.
-async fn write_contents(
-    file: &Node,
-    archive: &mut TarReader<impl Read + Send>,
-    size: u64,
-    chunk: &mut [u8],
-) -> anyhow::Result<()> {
-    // Where the data written ends: the file's size, as it was empty.
-    let mut written = 0;
-    let mut offset = 0;
-    while offset < size {
-        let len = archive.read_entry_data(chunk)?;
-        ensure!(len > 0, "the layer ends in the file, at {offset} of {size} bytes");
-        // One write a run of data: a write waits for Fxfs's pager to let it dirty its pages,
-        // which it asks for together, so a run of blocks costs one round trip, not one each.
-        for run in data_runs(&chunk[..len]) {
-            written = offset + run.end as u64;
-            write_all(file, offset + run.start as u64, &chunk[run]).await?;
-        }
-        offset += len as u64;
-    }
-    // A hole at the end, which no write extended the file over.
-    if written < size {
-        let set = SetAttr { size: Some(size), ..Default::default() };
-        file.setattr(&set).await?;
-    }
-    Ok(())
-}
-
 /// The ranges of `data` to write, leaving the rest as holes: the runs of its consecutive blocks of
 /// [`HOLE`] bytes, the last of them maybe shorter, that hold more than zeros.
 fn data_runs(data: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
@@ -735,74 +304,6 @@ fn data_runs(data: &[u8]) -> impl Iterator<Item = Range<usize>> + '_ {
         }
         Some(start..end)
     })
-}
-
-async fn write_all(file: &Node, mut offset: u64, mut data: &[u8]) -> anyhow::Result<()> {
-    while !data.is_empty() {
-        let written = file.write(offset, data).await?;
-        ensure!(written > 0, "a write wrote nothing");
-        data = &data[written..];
-        offset += written as u64;
-    }
-    Ok(())
-}
-
-/// Gives `node`, a new node, the times and extended attributes `metadata` says.
-async fn set_metadata(node: &Node, metadata: &Metadata) -> anyhow::Result<()> {
-    set_xattrs(node, &metadata.xattrs).await?;
-    node.setattr(&metadata.times.set_attr()).await?;
-    Ok(())
-}
-
-async fn set_xattrs(node: &Node, xattrs: &[(Vec<u8>, Vec<u8>)]) -> anyhow::Result<()> {
-    for (name, value) in xattrs {
-        node.setxattr(name, value, XattrMode::Set).await.with_context(|| {
-            format!("setting the extended attribute {:?}", String::from_utf8_lossy(name))
-        })?;
-    }
-    Ok(())
-}
-
-/// Removes `name` from directory `dir`, with everything in it, if it is a directory: depth first,
-/// a directory's entries before it, from a stack of the steps left to take rather than by
-/// recursing, which takes a poll frame of the thread's stack for each level of the tree. However
-/// deep the tree, removing it takes as much of the thread's stack as removing one node does.
-async fn remove(dir: &Node, name: Vec<u8>) -> anyhow::Result<()> {
-    let mut steps = vec![Removal::Entry { dir: dir.clone(), name }];
-    while let Some(step) = steps.pop() {
-        match step {
-            Removal::Entry { dir, name } => {
-                let (node, attr) = dir.lookup(&name).await?;
-                if attr.file_type != FileType::Directory {
-                    drop(node);
-                    dir.unlink(&name).await?;
-                    continue;
-                }
-                let children = entries(&node).await?;
-                steps.push(Removal::Directory { parent: dir, name });
-                // Popped in the order the directory lists them.
-                let children = children.into_iter().rev();
-                steps.extend(children.map(|name| Removal::Entry { dir: node.clone(), name }));
-            }
-            // Its entries are removed, and with them the handles to it that their steps held.
-            Removal::Directory { parent, name } => parent.rmdir(&name).await?,
-        }
-    }
-    Ok(())
-}
-
-/// A step of [`remove`]'s.
-enum Removal {
-    /// Removes the entry `name` of directory `dir`, whatever its type: a non-directory, or the
-    /// entries of a directory, then the directory.
-    Entry { dir: Node, name: Vec<u8> },
-    /// Removes the directory `name` from `parent`, once its entries are removed.
-    Directory { parent: Node, name: Vec<u8> },
-}
-
-/// The names of the entries of directory `dir`.
-async fn entries(dir: &Node) -> anyhow::Result<Vec<Vec<u8>>> {
-    Ok(dir.entries().await?.into_iter().map(|entry| entry.name).collect())
 }
 
 /// What a fault of the image itself is: `EINVAL`, as a caller tells a bad image from a failed host
@@ -899,24 +400,11 @@ fn pax_time(value: &str) -> anyhow::Result<SystemTime> {
 }
 
 /// The time `since` after the Unix epoch, unless it is past what a `SystemTime` holds (`EINVAL`,
-/// as for a time past what Fxfs's nanoseconds hold): a header holds its seconds in 64 bits, and
+/// as for a time past what the filesystem's nanoseconds hold): a header holds its seconds in 64 bits, and
 /// the host's time may hold fewer.
 fn since_epoch(since: Duration) -> anyhow::Result<SystemTime> {
     let time = UNIX_EPOCH.checked_add(since).ok_or(Errno::EINVAL);
     time.with_context(|| format!("the time {since:?} since the Unix epoch is out of range"))
-}
-
-/// The device a device node's header names, as Linux encodes it for user space (`new_encode_dev`,
-/// as glibc's `makedev`), which Fxfs keeps.
-fn device(header: &tar::Header) -> anyhow::Result<u32> {
-    let major =
-        header.device_major().map_err(refused)?.ok_or_else(|| refused("no device major number"))?;
-    let minor =
-        header.device_minor().map_err(refused)?.ok_or_else(|| refused("no device minor number"))?;
-    if major >= 1 << 12 || minor >= 1 << 20 {
-        return Err(refused(format!("device {major}:{minor} is too large")));
-    }
-    Ok((minor & 0xff) | (major << 8) | ((minor & !0xff) << 12))
 }
 
 /// The most bytes of an entry's path, Linux's `PATH_MAX` less its NUL: what no path of a file
@@ -1370,46 +858,6 @@ impl OciImage {
         let layers = layers.context("indexes nest too deeply")?;
         Ok(Self { layout: layout.to_owned(), layers })
     }
-
-    /// Applies the image's layers to `importer`'s filesystem, checking each against its digest
-    /// first.
-    pub async fn import(&self, importer: &mut Importer) -> Result<(), Error> {
-        self.import_hashed(importer, |_| {}).await
-    }
-
-    /// [`OciImage::import`], `hashed` called with each layer's blob's path once it is hashed,
-    /// before it is applied: a test's, to change the layout between the two.
-    pub async fn import_hashed(
-        &self,
-        importer: &mut Importer,
-        mut hashed: impl FnMut(&Path),
-    ) -> Result<(), Error> {
-        for layer in &self.layers {
-            // cladefs: its whole blob hashed, off the runtime's other tasks (board 5614), the
-            // file opened once (board 8541), before anything of it is applied.
-            let verified = || verified_blob(&self.layout, &layer.digest);
-            let blob = local_cell::upload::blocking(verified).map_err(Error::new)?;
-            hashed(&blob.path);
-            // And what is applied hashed again as it is read, to its end: its inode, written in
-            // place since, as the file the import holds open may be, whatever its size and times
-            // say (hotbed review 57, board 9703), holds what it did, or the import is refused,
-            // whatever its applying said of the bytes written meanwhile. A blob replaced by
-            // another in the layout leaves the inode held as it was (board 10493).
-            let mut applying = Hashing { file: blob.file, hasher: Sha256::new() };
-            let applied = importer.apply_layer(&mut applying).await;
-            let drained = local_cell::upload::blocking(|| {
-                std::io::copy(&mut applying, &mut std::io::sink())
-                    .with_context(|| format!("reading {}", blob.path.display()))
-            });
-            drained.map_err(Error::new)?;
-            if check_digest(&layer.digest, applying.hasher.finalize().as_slice()).is_err() {
-                let changed = format!("{} changed as it was imported", blob.path.display());
-                return Err(Error::new(refused(changed)));
-            }
-            applied.context(layer.digest.clone()).map_err(Error::new)?;
-        }
-        Ok(())
-    }
 }
 
 /// The manifest of `manifests`, an index's, for this host's platform.
@@ -1546,135 +994,6 @@ fn check_digest(digest: &str, sha256: &[u8]) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use futures::channel::oneshot;
-    use futures::executor::block_on;
-    use futures::future::{Either, select};
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    /// How a cell an import here makes keeps its cell: where no host's daemon serves it.
-    fn keeping() -> local_cell::upload::Options {
-        cladefs_core::host_cell::keeping().unwrap()
-    }
-
-    /// A cell whose filling panics is deleted as the panic unwinds, as one whose filling fails
-    /// is, once the filesystem filling it has dropped, closing it.
-    #[test]
-    fn a_cell_whose_filling_panics_is_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store");
-        let made = catch_unwind(AssertUnwindSafe(|| {
-            block_on(make_base_dir_on(
-                cladefs_core::Host::process(),
-                &path,
-                (64 << 20, cladefs_core::host_cell::DEFAULT_TENANT),
-                keeping(),
-                |storage| async {
-                    let _fs = Filesystem::format(storage).await?;
-                    panic!("filling the cell panicked");
-                },
-            ))
-        }));
-        let panic = made.expect_err("filling the cell did not panic");
-        assert_eq!(panic.downcast_ref::<&str>(), Some(&"filling the cell panicked"));
-        assert!(!path.exists(), "the cell is left half made");
-    }
-
-    /// A cell whose making is given up on, its future dropped as a filesystem fills it, is
-    /// deleted, once the filesystem filling it has dropped, closing it: one closed after would
-    /// leave the cell half made.
-    #[test]
-    fn a_cell_given_up_on_is_deleted() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store");
-        block_on(async {
-            let (formatted, filling) = oneshot::channel();
-            let made = Box::pin(make_base_dir_on(
-                cladefs_core::Host::process(),
-                &path,
-                (64 << 20, cladefs_core::host_cell::DEFAULT_TENANT),
-                keeping(),
-                |storage| async {
-                    let _fs = Filesystem::format(storage).await?;
-                    formatted.send(()).unwrap();
-                    std::future::pending().await
-                },
-            ));
-            let Either::Right((formatted, made)) = select(made, filling).await else {
-                panic!("the cell was made");
-            };
-            formatted.unwrap();
-            drop(made);
-        });
-        assert!(!path.exists(), "the cell is left half made");
-    }
-
-    /// Where [`child_dies_importing`] imports, which [`a_cell_whose_importer_died_is_made_anew`]
-    /// names.
-    const CHILD_CELL_DIR: &str = "CLADEFS_IMPORT_TEST_STORE";
-
-    /// An import whose process dies, for [`a_cell_whose_importer_died_is_made_anew`]: fills the
-    /// cell at [`CHILD_CELL_DIR`] with a file, synced, says so, and waits to be killed.
-    #[test]
-    #[ignore = "run by a_cell_whose_importer_died_is_made_anew"]
-    fn child_dies_importing() {
-        use crate::import::testing::{Entry, Kind, layer};
-        let Ok(path) = std::env::var(CHILD_CELL_DIR) else { return };
-        let half = layer(&[Entry::new("half", Kind::File(b"half an image"))]).unwrap();
-        let made = block_on(make_base_dir_on(
-            cladefs_core::Host::process(),
-            Path::new(&path),
-            (64 << 20, cladefs_core::host_cell::DEFAULT_TENANT),
-            keeping(),
-            |storage| async move {
-                let fs = Filesystem::format(storage).await?;
-                let mut importer = Importer::new(&fs);
-                importer.apply(&half[..]).await?;
-                fs.root().fsync().await?;
-                println!("FILLED");
-                std::future::pending().await
-            },
-        ));
-        panic!("the import ended: {made:?}");
-    }
-
-    /// TASK-196: a cell whose import's process died as it filled it, killed or its host crashing,
-    /// is no cell: what the import made of it opens as none, and an import to its path makes it
-    /// anew. On main the half-made cell opened, a filesystem holding part of its image, and
-    /// every import to the path after failed with `EEXIST` (`ImportImage`'s ALREADY_EXISTS),
-    /// which a caller that retries an import its daemon's restart cut off takes for the cell.
-    #[test]
-    fn a_cell_whose_importer_died_is_made_anew() {
-        use crate::import::testing::{Entry, Kind, layer};
-        use std::io::BufRead as _;
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("store");
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "import::tests::child_dies_importing", "--ignored", "--nocapture"])
-            .env(CHILD_CELL_DIR, &path)
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
-        let filled = stdout.lines().map(Result::unwrap).any(|line| line == "FILLED");
-        child.kill().unwrap();
-        child.wait().unwrap();
-        assert!(filled, "the child's import never filled the cell");
-
-        let opened = block_on(async { Filesystem::mount(Storage::open(&path).await?).await });
-        assert!(opened.is_err(), "the cell half made opens");
-        drop(opened);
-        let image = dir.path().join("whole.tar");
-        let whole = layer(&[Entry::new("whole", Kind::File(b"the whole image"))]).unwrap();
-        std::fs::write(&image, whole).unwrap();
-        block_on(make_base(&path, 64 << 20, &image, None)).unwrap();
-        let names = block_on(async {
-            let fs = Filesystem::mount(Storage::open(&path).await.unwrap()).await.unwrap();
-            let entries = fs.root().entries().await.unwrap();
-            fs.close().await.unwrap();
-            entries.into_iter().map(|entry| entry.name).collect::<Vec<_>>()
-        });
-        assert_eq!(names, [b"whole".to_vec()]);
-    }
 
     /// A chunk of a file is written a run of data at a time: the blocks that hold data, together
     /// while they are consecutive, a short last one too, but not the blocks of zeros between.
@@ -1882,33 +1201,6 @@ mod tests {
             let meta = metadata(&entry).unwrap();
             assert_eq!(meta.xattrs, vec![(b"user.origin".to_vec(), local_val.to_vec())]);
         }
-    }
-
-    #[ignore = "board 15181: untrusted tar PAX cladefs.symlink.* xattr hijacks/corrupts long symlink"]
-    #[test]
-    fn untrusted_tar_pax_xattr_cannot_hijack_or_corrupt_long_symlink() {
-        use crate::import::testing::{Entry, Kind, layer};
-        let original_target = "a".repeat(300);
-        let hijack_xattrs = [("cladefs.symlink.0", b"/etc/shadow".as_slice())];
-        let crafted =
-            layer(&[Entry::new("link", Kind::Symlink(&original_target)).xattrs(&hijack_xattrs)])
-                .unwrap();
-
-        block_on(async {
-            let fs = Filesystem::format(Storage::memory(8 << 20)).await.unwrap();
-            let mut importer = Importer::new(&fs);
-            if importer.apply(&crafted[..]).await.is_ok() {
-                importer.finish().await.unwrap();
-                let (node, _) = fs.root().lookup(b"link").await.unwrap();
-                let actual = node.readlink().await.expect("readlink failed");
-                assert_eq!(
-                    actual,
-                    original_target.as_bytes(),
-                    "untrusted PAX SCHILY.xattr.cladefs.symlink.0 hijacked long symlink target"
-                );
-            }
-            fs.close().await.unwrap();
-        });
     }
 
     #[ignore = "board 15182: OciImage follows intermediate symlinks at blobs/ or blobs/sha256/"]

@@ -42,7 +42,6 @@ jobs:
       - name: Rust, as each workspace's rust-toolchain.toml pins it
         run: |
           rustup toolchain install
-          (cd guest/rust && rustup toolchain install)
           (cd vendor/firecracker && rustup toolchain install)
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
@@ -191,13 +190,11 @@ jobs:
         uses: ./.github/actions/apt-install
         with:
           packages: clang elfutils sqlite3 fuse3 libseccomp-dev
-      # Branch coverage is nightly's (-Z coverage-options=branch): guest/rust's dated nightly, the
-      # one nightly the repository pins, which scripts/sim-coverage.sh runs, with llvm-tools (board
-      # 8603).
-      - name: Rust, guest/rust's nightly
+      # Branch coverage is nightly's (-Z coverage-options=branch): the dated nightly
+      # scripts/sim-coverage.sh runs, with llvm-tools (board 8603).
+      - name: Rust nightly for branch coverage
         run: |
-          nightly=$(sed -n 's/^channel = "\(.*\)"$/\1/p' guest/rust/rust-toolchain.toml)
-          rustup toolchain install "$nightly" --profile minimal -c llvm-tools
+          rustup toolchain install nightly-2026-10-12 --profile minimal -c llvm-tools
       - uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-nextest,cargo-llvm-cov
@@ -212,59 +209,3 @@ jobs:
         with:
           name: sim-coverage
           path: target/sim-coverage/*/branches.md
-
-  # guest/sim's 3,000 seeds, as CI runs them when what they test changed (TASK-149.14).
-  guest-sim:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      KERNEL: ${{ github.workspace }}/target/sim-kernel
-      BUILD: ${{ github.workspace }}/target/sim
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
-        uses: ./.github/actions/apt-install
-        with:
-          packages: clang lld llvm
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/sim-kernel
-          key: sim-kernel-${{ hashFiles('scripts/build-guest-kernel.sh', 'scripts/lib/guest-kernel-release.sh', 'guest/sim/kernel-tree.sh', 'guest/linux/patches/*') }}
-      - name: Fetch the kernel's sources
-        run: guest/sim/kernel-tree.sh "$KERNEL"
-      - name: The mutants apply
-        run: guest/sim/mutants.sh --check
-      - name: Run 3,000 seeds of each
-        run: guest/sim/zloop.sh -s 3000 -d "$BUILD/logs"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: guest-sim-logs
-          path: target/sim/logs
-
-  # guest/sim's whole sweep, as CI runs it when what it tests changed (TASK-149.15).
-  guest-sim-sweep:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env:
-      KERNEL: ${{ github.workspace }}/target/sim-kernel
-      BUILD: ${{ github.workspace }}/target/sim
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install the build's tools
-        uses: ./.github/actions/apt-install
-        with:
-          packages: clang lld llvm
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: target/sim-kernel
-          key: sim-kernel-${{ hashFiles('scripts/build-guest-kernel.sh', 'scripts/lib/guest-kernel-release.sh', 'guest/sim/kernel-tree.sh', 'guest/linux/patches/*') }}
-      - name: Fetch the kernel's sources
-        run: guest/sim/kernel-tree.sh "$KERNEL"
-      - name: Fail each call of every run of one in turn
-        run: guest/sim/sweep.sh -d "$BUILD/sweep"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: guest-sim-sweep-logs
-          path: target/sim/sweep

@@ -1,4 +1,4 @@
-# Host-side Fxfs filesystem and image importer for cladefs. Its FUSE mount is cladefs_fuse.
+# Host-side disk/memory cell importer and storage adapter for cladefs.
 [package]
 name = "cladefs_fs"
 version = "0.1.0"
@@ -23,10 +23,7 @@ event-listener.workspace = true
 extent_frame.workspace = true
 fail = "0.5.1"
 flate2.workspace = true
-fuchsia-async.workspace = true
 futures.workspace = true
-fxfs.workspace = true
-fxfs-posix.workspace = true
 host_fs.workspace = true
 libc.workspace = true
 local_cell.workspace = true

@@ -33,10 +33,10 @@ ROUNDS=$CLADEFS_E2E_REPEATS WORKSPACE=$CLADEFS_WORKSPACE_TESTS KERNEL=$CLADEFS_G
 JAIL=${CLADEFS_FIRECRACKER_JAIL:-} BENCH=$CLADEFS_TEST_HOST_BENCH" >> "$CALLS"
 mib=1048576
 case $CLADEFS_E2E_TEST in
-    "--tag perf-single") cases="fxfs-guest-pgbench fxfs-guest-pgbench-dax pgbench-ext4-dax-pmem
-        pgbench-ext4-blk-unsafe pgbench-ext4-blk-writeback fxfs-guest-pgbench-forked
-        fxfs-guest-pgbench-dax-forked fxfs-guest-bigmap fxfs-guest-bigmap-dax" ;;
-    "--tag perf-density") cases="fxfs-guest-pgbench-density fxfs-guest-pgbench-dax-density" ;;
+    "--tag perf-single") cases="pgbench-xfs-dax-disk pgbench-xfs-dax-disk-forked
+        pgbench-ext4-dax-disk pgbench-ext4-dax-pmem pgbench-ext4-blk-unsafe
+        pgbench-ext4-blk-writeback" ;;
+    "--tag perf-density") cases="pgbench-xfs-dax-disk-density pgbench-ext4-dax-disk-density" ;;
     *) echo "no such suite: $CLADEFS_E2E_TEST" >&2; exit 2 ;;
 esac
 for case in $cases; do
@@ -117,11 +117,11 @@ class PerfGateHost(unittest.TestCase):
         # Each density run's last VM at 80 tps against its first's 100.
         self.assertEqual((gated.returncode, gated.stderr), (1, "".join(
             f"failed: density of {case}: 0.8 under 0.9\n"
-            for case in ["no-dax-density", "dax-density"])))
+            for case in ["xfs-dax-disk-density", "ext4-dax-disk-density"])))
         report = json.loads((self.results / "gate.json").read_text())
         self.assertEqual(report["host"], "bare-metal")
-        self.assertEqual(report["tps"]["dax"], [[[100.0]]])
-        self.assertEqual(report["tps"]["dax-density"], [[[100.0], [80.0], [80.0]]])
+        self.assertEqual(report["tps"]["xfs-dax-disk"], [[[100.0]]])
+        self.assertEqual(report["tps"]["xfs-dax-disk-density"], [[[100.0], [80.0], [80.0]]])
         self.assertEqual(report["tps"]["ext4-dax-pmem"], [[[100.0]]])
         self.assertEqual(report["tps"]["ext4-blk-unsafe"], [[[100.0]]])
         # Each case's runs step by step (TASK-91.8).
@@ -129,31 +129,23 @@ class PerfGateHost(unittest.TestCase):
         self.assertEqual(steps[:2], ["| Case | Load | Run 1 tps | Run 2 tps | Run 3 tps |",
                                      "|---|---|---|---|---|"])
         self.assertIn("| pgbench-ext4-blk-writeback | – | 100 | – | – |", steps)
-        self.assertIn("| fxfs-guest-pgbench-dax-density | – | 100 | 80 | 80 |", steps)
-        self.assertEqual(report["memory"]["no-dax-density"]["per_added_vm_mib"], 1000.0)
-        self.assertEqual(report["memory"]["dax-density"]["per_added_vm_mib"], 300.0)
-        self.assertEqual(report["bigmap"]["bigmap-no-dax"]["guest_cache_share"], 0.25)
-        self.assertEqual(report["bigmap"]["bigmap-dax"]["written_memory_per_byte"], 1.0)
+        self.assertIn("| pgbench-xfs-dax-disk-density | – | 100 | 80 | 80 |", steps)
+        self.assertEqual(report["memory"]["xfs-dax-disk-density"]["per_added_vm_mib"], 300.0)
+        self.assertEqual(report["memory"]["ext4-dax-disk-density"]["per_added_vm_mib"], 300.0)
         self.assertEqual([(each["gate"], each["case"], each["passed"])
                           for each in report["gates"]], [
-            ("decay", "no-dax", True),
-            ("decay", "dax", True),
-            ("decay", "no-dax-forked", True),
-            ("decay", "dax-forked", True),
-            ("decay", "no-dax-density", True),
-            ("density", "no-dax-density", False),
-            ("decay", "dax-density", True),
-            ("density", "dax-density", False),
-            ("dax", "dax", True),
-            ("forked-dax", "dax-forked", True),
-            ("static-dax", "dax", True),
-            ("unsafe-dax", "dax", True),
-            ("writeback-dax", "dax", True),
-            ("density-memory", "dax-density", True),
-            ("density-memory-mib", "dax-density", True),
-            ("bigmap-read", "bigmap-dax", True),
-            ("bigmap-guest-cache", "bigmap-dax", True),
-            ("bigmap-written-memory", "bigmap-dax", True),
+            ("decay", "xfs-dax-disk", True),
+            ("decay", "xfs-dax-disk-forked", True),
+            ("decay", "xfs-dax-disk-density", True),
+            ("density", "xfs-dax-disk-density", False),
+            ("decay", "ext4-dax-disk", True),
+            ("decay", "ext4-dax-disk-density", True),
+            ("density", "ext4-dax-disk-density", False),
+            ("xfs-static-dax", "xfs-dax-disk", True),
+            ("xfs-unsafe-dax", "xfs-dax-disk", True),
+            ("xfs-writeback-dax", "xfs-dax-disk", True),
+            ("density-memory-mib", "xfs-dax-disk-density", True),
+            ("density-memory-mib", "ext4-dax-disk-density", True),
         ])
 
     def test_a_nested_host_with_the_gates_passing(self):
@@ -186,8 +178,7 @@ class PerfGateHost(unittest.TestCase):
         self.assertEqual((gated.returncode, gated.stderr), (0, ""))
         self.assertEqual(len(self.calls.read_text().splitlines()), 2)
         report = json.loads((self.results / "gate.json").read_text())
-        self.assertEqual(report["memory"]["dax-density"]["per_added_vm_mib"], 300.0)
-        self.assertEqual(report["bigmap"]["bigmap-dax"]["written_memory_per_byte"], 1.0)
+        self.assertEqual(report["memory"]["xfs-dax-disk-density"]["per_added_vm_mib"], 300.0)
 
     def test_its_usage(self):
         for args in [[], ["results", "bigmap"]]:

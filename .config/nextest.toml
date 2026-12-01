@@ -18,16 +18,6 @@ default-filter = """
 not (
     (package(local_cell) & test(/^sim::/))
     | (package(cladefs_core) & test(/^bucket::(fork_faults|restore_faults|write_budgets)::/))
-    | (package(cladefs_fs) & test(/^storage::model_tests::/))
-    | (package(cladefs_fuse) & test(/^server::fuzz_tests::/))
-    | (package(fxfs-posix) & (
-        test(/^corrupt_tests::/)
-        | test(=model_tests::a_cut_with_fsck_after_every_transaction_replays_as_far_as_its_barrier)
-        | test(=model_tests::a_device_that_fails_loses_nothing_durable)
-        | test(=model_tests::a_truncate_on_a_device_just_filled_leaves_nothing_past_the_end)
-        | test(=model_tests::every_cut_of_a_store_flushed_around_a_super_block)
-        | test(=model_tests::whatever_a_vfs_asks_reads_back_as_a_model_says)))
-    | package(fxfs-sim-diff)
     | binary_id(local_cell::crash)
     | binary_id(local_cell::reserve)
     | binary_id(cladefs::migration)
@@ -47,9 +37,6 @@ not (
         | test(=open_cell::tests::memory_run_out_evicts_the_least_used_extents)
         | test(=open_cell::tests::serves_whatever_a_guest_asks)
         | test(=open_cell::tests::writes_racing_a_commit_are_committed)))
-    | (package(cladefs_fs) & (
-        test(=storage::tests::images_dropped_as_their_pass_runs_leave_their_bucket_whole)
-        | test(=storage::tests::passes_run_among_an_image_and_its_forks_commits)))
     | (binary_id(cladefs::cells) & test(=forks_and_takes_cells))
     | (binary_id(cladefs::cladefsctl) & test(=cells_open_elsewhere_are_left_alone_through_the_daemon))
     | (package(cladefsd) & (
@@ -67,11 +54,8 @@ not (
     | (binary_id(cladefs::control) & (
         test(=shrinks_waiting_for_their_guests_hold_no_threads)
         | test(=tenants_encrypted_under_the_bucket_kms_and_shredded_through_the_control_api)))
-    | (binary_id(cladefs_fuse::fuse_differential)
-        & test(=random_calls_on_a_mount_come_to_what_they_do_on_tmpfs))
     | (binary_id(cladefs::handover) & test(=cells_open_whole_in_another_process_once_their_vm_goes))
     | (package(extent_frame) & test(=tests::objects_of_raw_files_sectors_read_under_their_key_alone))
-    | (package(fxfs) & test(=object_store::allocator::tests::test_compaction_of_middle_layer_keeps_its_removals))
     | (package(local_cell) & (
         test(/^cell::ephemeral::tests::(random_|openings_and_closings_)/)
         | test(=footprint::tests::footprints_count_what_directories_of_the_hosts_hold)

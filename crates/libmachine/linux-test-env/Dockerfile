@@ -17,16 +17,13 @@ RUN curl -LsSf https://get.nexte.st/latest/linux-arm | tar zxf - -C /usr/local/c
 # The toolchains the workspaces pin, with their targets.
 COPY work/rust-toolchain.toml /work/
 COPY work/vendor/firecracker/rust-toolchain.toml /work/vendor/firecracker/
-COPY work/guest/rust/rust-toolchain.toml /work/guest/rust/
 RUN cd /work && rustup show active-toolchain || rustup toolchain install
 RUN cd /work/vendor/firecracker && (rustup show active-toolchain || rustup toolchain install)
-RUN cd /work/guest/rust && (rustup show active-toolchain || rustup toolchain install)
 
 # The repository, and every crate its workspaces build, fetched.
 COPY work /work
 RUN cd /work && cargo fetch --locked \
     && cargo fetch --locked --manifest-path guest/tests/Cargo.toml \
-    && cargo fetch --locked --manifest-path guest/rust/Cargo.toml \
     && scripts/firecracker-cargo.sh fetch --locked
 
 # libmachine's init and guest agent (crates/libmachine/guest/init.c, crates/libmachine-agent), as

@@ -28,6 +28,5 @@ bazel --host_jvm_args=-Xmx2g build --jobs="$jobs" \
   //crates/cladefs_wire:cladefs_wire_test \
   //crates/virtio_extent:virtio_extent \
   //crates/sqlite_cladefs:sqlite_cladefs \
-  //go/... \
-  //guest/sim:all
+  //go/...
 bazel --host_jvm_args=-Xmx2g shutdown

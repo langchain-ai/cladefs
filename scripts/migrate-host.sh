@@ -4,15 +4,15 @@
 # found in the LICENSE file.
 
 # Move a VM between hosts through a bucket (TASK-28.11), in hotbed workspaces on test hosts
-# (scripts/lib/host.sh). On the first, the guest test fxfs-guest-migrate-dax runs a VM
-# whose cell its extent daemon keeps in the bucket, and snapshots it, the snapshot, its
+# (scripts/lib/host.sh). On the first, the guest test dax-disk-snapshot runs a VM
+# whose disk cell its extent daemon keeps in the bucket, and snapshots it, the snapshot, its
 # memory and the VM's root filesystem left in a bundle; then the run there ends, its directory gone;
 # on the second, which has nothing of the cell, the same test restores the VM from the bundle, its
 # cell forked from the snapshot's version, whose cell the daemon takes from the bucket, and the
-# guest checks what it wrote before, and writes and reads more (test_fxfs_guest_snapshot.rs). Both
+# guest checks what it wrote before, and writes and reads more (test_dax_disk_snapshot.rs). Both
 # run the commit from the same paths, as the restored VM goes on reading its root filesystem where
-# it was. The test hosts' results go to RESULTS/a and RESULTS/b; the bundle, and the bucket if it is
-# the run's own, go as the run ends, whatever happens.
+# it was. The test hosts' results go to RESULTS/a and RESULTS/b; the bundle, shared local KMS (when
+# CLADEFS_KMS is unset), and bucket (if it is the run's own) go as the run ends, whatever happens.
 #
 #   scripts/migrate-host.sh [RESULTS]
 #
@@ -53,7 +53,9 @@ cleanup() {
     trap - EXIT
     host_end || status=1
     if [[ -n $host_node || $host == local ]]; then
-        host_shell "rm -rf -- $(printf %q "$held")" > /dev/null || status=1
+        local q_held
+        q_held=$(printf %q "$held")
+        host_shell "rm -rf -- $q_held 2>/dev/null || sudo -n rm -rf -- $q_held" > /dev/null || status=1
     fi
     host_session_end || status=1
     echo "Results: $top" >&2
@@ -61,10 +63,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n ${CLADEFS_KMS:-} ]]; then
+    kms=$CLADEFS_KMS
+    own_kms=0
+else
+    kms=local://$held/kms
+    own_kms=1
+fi
+
 # migrate SIDE PHASE TOKEN runs the test's PHASE, alone, as SIDE (0 for a, 1 for b), as of the
 # placement TOKEN, its cells in the bucket, its results in RESULTS/a or b; and ends the run.
 migrate() {
-    local side=$1 phase=$2 token=$3 status=0
+    local side=$1 phase=$2 token=$3 status=0 provision_kms=0
+    if (( own_kms )) && [[ $phase == source ]]; then
+        provision_kms=1
+    fi
     results=$top/$(tr 01 ab <<< "$side")
     # host_start's trap is this script's.
     host_need_arch x86_64 "migrate-host.sh: its VM boots an x86-64 guest kernel"
@@ -74,7 +87,8 @@ migrate() {
     host_shell "mkdir -p $(printf %q "$held")" || return
     host_job CLADEFS_WORKSPACE_TESTS=0 "CLADEFSD_BUCKET=$remote/cells" \
         "CLADEFSD_TOKEN=$token" "CLADEFS_MIGRATE_PHASE=$phase" "CLADEFS_MIGRATE_BUNDLE=$held/bundle" \
-        test-linux-host.sh fxfs-guest-migrate-dax > "$results/remote.log" 2>&1 || status=$?
+        "CLADEFS_KMS=$kms" "CLADEFS_E2E_PROVISION_KMS=$provision_kms" \
+        test-linux-host.sh dax-disk-snapshot > "$results/remote.log" 2>&1 || status=$?
     if [[ $host_state == ended ]]; then
         host_fetch || status=$?
     fi

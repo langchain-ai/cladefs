@@ -24,7 +24,6 @@ extent_keys.workspace = true
 fail = "0.5.1"
 formats.workspace = true
 futures.workspace = true
-fxfs-posix.workspace = true
 host_fs.workspace = true
 libc.workspace = true
 local_cell.workspace = true

@@ -445,7 +445,7 @@ impl Made {
         let ((cell, version), capacity) = (self.version, self.capacity);
         let url = super::tests::url_of(bucket);
         let description = local_cell::Description { block_size: BLOCK as u32, capacity, cell };
-        let kind = bucket_cell::cell::Kind::Fxfs;
+        let kind = bucket_cell::cell::Kind::Disk;
         host_fs::may_block(|| {
             OpenCell::create_at_version(&self.at(name), (&url, kind), description, version)
         })
@@ -880,7 +880,7 @@ async fn versions_forked_on_a_host_of_another_bucket_make_children_there() {
     // On a host of B: the version opened there, then forked.
     let at = dir.path().join("version-b");
     let description = local_cell::Description { block_size: BLOCK as u32, capacity, cell };
-    let kind = bucket_cell::cell::Kind::Fxfs;
+    let kind = bucket_cell::cell::Kind::Disk;
     host_fs::may_block(|| {
         OpenCell::create_at_version(&at, (&url_of(&bucket_b), kind), description, version)
     })

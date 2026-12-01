@@ -134,7 +134,7 @@ impl Opening {
         span.run_async(opened).await
     }
 
-    /// Creates a new Fxfs cell directory at `path`, of `capacity` bytes and the cell `of` says,
+    /// Creates a new disk cell directory at `path`, of `capacity` bytes and the cell `of` says,
     /// opened as this [`Opening`] configures (TASK-364, doc-20).
     pub async fn create(
         self,
@@ -142,7 +142,7 @@ impl Opening {
         capacity: u64,
         of: CellOf,
     ) -> Result<OpenCell, Error> {
-        self.create_kind(path, capacity, of, Kind::Fxfs).await
+        self.create_kind(path, capacity, of, Kind::Disk).await
     }
 
     /// Creates a new cell directory at `path`, of `capacity` bytes, the cell `of` says, and `kind`
@@ -227,8 +227,7 @@ impl Opening {
         let opened = if existing.is_none() {
             let kept = self.keeping.clone();
             let of = CellOf::Taken(cell);
-            OpenCell::made_placed_on(&self.host, path, (capacity, of, token), Kind::Fxfs, kept)
-                .await?
+            OpenCell::made_placed_on(&self.host, path, (capacity, of, token), None, kept).await?
         } else if existing != Some(cell) {
             let refused = format!("{} holds another cell than {cell}", path.display());
             return Err(Error::new(anyhow::Error::new(Errno::EEXIST).context(refused)));
@@ -253,7 +252,7 @@ impl Opening {
         url: &str,
     ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
-        let kept = (Kind::Fxfs, Some(url), self.keeping.clone());
+        let kept = (Kind::Disk, Some(url), self.keeping.clone());
         let opened =
             host_cell::create_unmade_on(&self.host, path, capacity, of, kept.0, kept.1, kept.2)
                 .await?;
@@ -274,7 +273,7 @@ impl OpenCell {
         opening.create_kind(path, capacity, of, kind).await
     }
 
-    /// cladefs: a new standalone (parentless) host-local ephemeral Fxfs cell directory at `path`,
+    /// cladefs: a new standalone (parentless) host-local ephemeral disk cell directory at `path`,
     /// of `capacity` bytes and `tenant`, opened as `opening` says.
     pub async fn create_ephemeral_with(
         path: impl AsRef<Path>,
@@ -282,7 +281,7 @@ impl OpenCell {
         tenant: u64,
         opening: Opening,
     ) -> Result<Self, Error> {
-        opening.create_ephemeral_kind(path, capacity, tenant, Kind::Fxfs).await
+        opening.create_ephemeral_kind(path, capacity, tenant, Kind::Disk).await
     }
 
     /// cladefs: a new standalone (parentless) host-local ephemeral cell directory at `path`, of
@@ -468,26 +467,36 @@ impl OpenCell {
         keeping: local_cell::upload::Options,
     ) -> Result<CellId, Error> {
         let opened =
-            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), kind, keeping).await?;
+            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
+                .await?;
         let cell = opened.local.description().cell;
         opened.close().await;
         Ok(cell)
     }
 
     /// cladefs: makes a new cell directory at `path` on `host` as [`OpenCell::create_placed_on`]
-    /// does, and returns it opened, as made: what [`Opening::take`] opens.
+    /// does, and returns it opened, as made: what [`Opening::take`] opens. When `expected_kind` is
+    /// `None` and `of` is [`CellOf::Taken`], recovers the cell's stored kind from its bucket head.
     async fn made_placed_on(
         host: &crate::Host,
         path: &Path,
         (capacity, of, token): (u64, CellOf, Option<u64>),
-        kind: Kind,
+        expected_kind: Option<Kind>,
         keeping: local_cell::upload::Options,
     ) -> Result<host_cell::Opened, Error> {
         let keeping =
             local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
         let opened = Self::creating(path, async |span| {
-            let opened =
-                host_cell::create_unmade_on(host, path, capacity, of, kind, None, keeping).await?;
+            let opened = host_cell::create_unmade_with_kind_on(
+                host,
+                path,
+                capacity,
+                of,
+                expected_kind,
+                None,
+                keeping,
+            )
+            .await?;
             span.set_cell(opened.local.description().cell);
             Ok(opened)
         })

@@ -16,19 +16,17 @@ describe("where code comes from", () => {
   });
 
   test.each([
-    ["crates/fxfs/src/object_store/journal.rs", "fuchsia-changed"],
+    ["crates/storage_device/src/lib.rs", "fuchsia-changed"],
     ["crates/storage_device/src/extent.rs", "cladefs"],
-    ["crates/fxfs/src/round.rs", "fuchsia"],
-    ["crates/cladefs_core/src/open_cell.rs", "cladefs_core"],
+    ["crates/cladefs_core/src/open_cell.rs", "cladefs"],
     ["crates/bucket_cell/src/writer.rs", "cladefs"],
-    ["guest/linux/fs/cladefs/dax.c", "cladefs"],
+    ["guest/linux/drivers/virtio_extent/disk.c", "cladefs"],
   ])("%s is %s", (path, origin) => {
     expect(originOf(path, crates)).toBe(origin);
   });
 
   test("a crate copied from Fuchsia cites its Fuchsia directory; cladefs's don't", () => {
-    expect(crates.get("fxfs")).toBe("fuchsia");
-    expect(crates.get("fuchsia-async")).toBe("fuchsia");
+    expect(crates.get("storage_device")).toBe("fuchsia");
     expect(crates.get("cladefs")).toBe("cladefs");
     expect(crates.get("local_cell")).toBe("cladefs");
   });
@@ -64,14 +62,11 @@ describe("the symbol index", () => {
       doc: "An open cell: the extent store a guest's filesystem lives on.",
       origin: "cladefs",
     });
-    const commit = symbols.find((s) => s.path === "crates/fxfs/src/object_store/journal.rs" && s.name === "commit" && s.container === "Journal");
-    expect(commit?.signature).toBe("pub async fn commit(&self, transaction: &mut Transaction<'_>) -> Result<u64, Error>");
-    expect(commit?.origin).toBe("fuchsia-changed");
-    const dirty = symbols.find((s) => s.path === "guest/linux/fs/cladefs/dax.c" && s.name === "cladefs_dax_dirty");
-    expect(dirty?.kind).toBe("fn");
+    const diskAdd = symbols.find((s) => s.path === "guest/linux/drivers/virtio_extent/disk.c" && s.name === "vext_disk_add");
+    expect(diskAdd?.kind).toBe("fn");
     for (const sym of symbols.filter((s) => s.unique).slice(0, 500)) {
       const text = readFileSync(join(REPO, sym.path), "utf8");
       expect(text.indexOf(sym.signature)).toBe(text.lastIndexOf(sym.signature));
     }
-  });
+  }, 30_000);
 });

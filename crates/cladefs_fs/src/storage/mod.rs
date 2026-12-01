@@ -13,24 +13,14 @@
 
 pub use cladefs_core::collect;
 mod device;
-#[cfg(test)]
-mod model_tests;
-#[cfg(test)]
-mod tests;
 
-use crate::filesystem::fxfs_runtime;
-use anyhow::Context as _;
 use cladefs_core::error::{Error, Result};
 use cladefs_core::host_cell::{self, Opened};
 use cladefs_core::open_cell::{OpenCell, Opening, release};
 pub use device::OpenCellDevice;
-use fxfs::filesystem::FxFilesystem;
-use fxfs::fsck::errors::FsckIssue;
-use fxfs::fsck::{FsckOptions, fsck_volume_with_options, fsck_with_options};
-use fxfs::object_store::volume::{list_volumes, root_volume};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Weak};
 use storage_device::DeviceHolder;
 use storage_device::fake_device::FakeDevice;
 
@@ -120,169 +110,33 @@ impl Storage {
         Self::open_on(cladefs_core::Host::process(), path).await
     }
 
-    /// A new image at `path`, which must not exist, holding at most `size` bytes. It holds nothing
-    /// until the filesystem writes to it, and must be formatted before it is mounted. Its cell
-    /// is kept in a file bucket of its own, beside its directory (`<image>.bucket`), which its
-    /// forks share and which outlives it; or, on a host of cladefs's system, in the host's bucket
-    /// (`CLADEFSD_BUCKET`).
+    /// Creates a new SQLite cell at `path` of `size` bytes on the default host.
     #[cfg(not(madsim))]
-    pub async fn create(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
+    pub async fn create_sqlite(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
         let host = cladefs_core::Host::process();
+        let keeping = Self::keeping_on(host)?;
         Self::make_on(
             host,
             path.as_ref(),
-            (size, host_cell::DEFAULT_TENANT),
-            bucket_cell::cell::Kind::Fxfs,
+            (size, 0),
+            bucket_cell::cell::Kind::Sqlite,
             true,
-            Self::keeping_on(host)?,
-        )
-        .await
-    }
-
-    /// cladefs: the image at `path` of the cell `of` says, kept in the bucket at `bucket`
-    /// (TASK-302), an Fxfs cell named as its directory is (TASK-364). If no
-    /// image is at `path`, or what an image's making left unmade, a new one of `capacity` bytes:
-    /// of a cell the bucket has, holding what it holds there, its head taken, as `cladefsctl
-    /// take` takes a cell; or of a new cell, its ID the bucket's to give, which holds
-    /// nothing: a filesystem must be formatted on it. Its cell is held with `token`'s placement,
-    /// which it is placed at, if given, as `Storage::open` takes heads otherwise. If an image is at
-    /// `path`, it is opened as [`Storage::open`] opens it, and must be of the cell taken:
-    /// `EEXIST` otherwise, and for a new cell.
-    #[cfg(not(madsim))]
-    pub async fn take(
-        path: impl AsRef<Path>,
-        (of, capacity): (host_cell::CellOf, u64),
-        bucket: &str,
-        token: Option<u64>,
-    ) -> Result<Self, Error> {
-        let host = cladefs_core::Host::process().clone();
-        let keeping = Self::keeping_on(&host)?;
-        Self::take_on_keeping(&host, path, (of, capacity), bucket, token, keeping).await
-    }
-
-    /// cladefs: as [`Storage::take`], on `host` with explicit `keeping` options (so the daemon's
-    /// FUSE mount shares `CLADEFSD_PART_CACHE`, fetch budgets, and held parts, board 11363).
-    #[cfg(not(madsim))]
-    pub async fn take_on_keeping(
-        host: &Arc<cladefs_core::Host>,
-        path: impl AsRef<Path>,
-        (of, capacity): (host_cell::CellOf, u64),
-        bucket: &str,
-        token: Option<u64>,
-        keeping: local_cell::upload::Options,
-    ) -> Result<Self, Error> {
-        let (path, bucket) = (path.as_ref().to_owned(), bucket.to_owned());
-        on_bucket_runtime_on(
-            host,
-            Self::taken_on(host.clone(), path, (of, capacity), bucket, token, keeping),
-        )
-        .await
-    }
-
-    /// [`Storage::take`]'s, on the bucket runtime.
-    #[cfg(not(madsim))]
-    async fn taken_on(
-        host: Arc<cladefs_core::Host>,
-        path: PathBuf,
-        (of, capacity): (host_cell::CellOf, u64),
-        bucket: String,
-        token: Option<u64>,
-        keeping: local_cell::upload::Options,
-    ) -> Result<Self, Error> {
-        let (path, bucket) = (path.as_path(), bucket.as_str());
-        let keeping =
-            local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
-        // What a making that died part way left is no cell: its directory goes, not the bucket's
-        // cell, which may be another's, as the extent daemon's `CreateCell` has it (TASK-196).
-        let exists = local_cell::upload::blocking(|| -> Result<bool, Error> {
-            if host_cell::unmade_on(&host, path).map_err(Error::new)? {
-                local_cell::remove_cell_dir_on(host.local(), path)
-                    .with_context(|| {
-                        format!("removing {}, a cell directory unmade", path.display())
-                    })
-                    .map_err(Error::new)?;
-            }
-            host_fs::exists(path).map_err(Error::new)
-        })?;
-        if !exists {
-            let kept = (bucket_cell::cell::Kind::Fxfs, Some(bucket), keeping.clone());
-            let making =
-                host_cell::create_unmade_on(&host, path, capacity, of, kept.0, kept.1, kept.2);
-            let opened = making.await?;
-            local_cell::upload::blocking(|| opened.made()).map_err(Error::new)?;
-            // Closed before it is placed, as `CreateCell` places a cell, and opened again.
-            opened.close().await;
-            if let Some(token) = token {
-                local_cell::upload::blocking(|| {
-                    local_cell::place_host_on(host.local(), path, token, false)
-                })
-                .map_err(Error::new)?;
-            }
-        } else {
-            let found =
-                local_cell::upload::blocking(|| local_cell::host_cell(path)).map_err(Error::new)?;
-            let not = match of {
-                host_cell::CellOf::Taken(cell) if found == cell => None,
-                host_cell::CellOf::Taken(cell) => Some(format!("{cell}")),
-                _ => Some("a new cell".to_owned()),
-            };
-            if let Some(not) = not {
-                let error = anyhow::anyhow!("{} holds cell {found}, not {not}", path.display());
-                return Err(Error::new(error.context(cladefs_core::Errno::EEXIST)));
-            }
-            // cladefs: honor the caller's fencing token on an existing cell directory too, and
-            // open through `host_cell::take` so a diverged local log is dropped (TASK-576,
-            // board 2548, board 2702).
-            if let Some(token) = token {
-                local_cell::upload::blocking(|| {
-                    local_cell::place_host_on(host.local(), path, token, false)
-                })
-                .map_err(Error::new)?;
-            }
-            let opened = host_cell::take_on(&host, path, keeping.clone()).await?;
-            return Self::opened_on(&host, path.to_owned(), opened, keeping).await;
-        }
-        Self::open_on_keeping(&host, path, keeping).await
-    }
-
-    /// cladefs: a new image at `path`, as [`Storage::create`] makes it, unmade until its maker says
-    /// it is whole ([`Storage::made`]): what opens it before, or after its maker died part way,
-    /// finds no cell (TASK-196). As an import makes one, filling it first.
-    #[cfg(not(madsim))]
-    pub async fn create_unmade(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
-        let host = cladefs_core::Host::process();
-        Self::make_on(
-            host,
-            path.as_ref(),
-            (size, host_cell::DEFAULT_TENANT),
-            bucket_cell::cell::Kind::Fxfs,
-            false,
-            Self::keeping_on(host)?,
-        )
-        .await
-    }
-
-    /// cladefs: a new image at `path` on `host`, unmade until its maker says it is whole.
-    pub async fn create_unmade_keeping_on(
-        host: &Arc<cladefs_core::Host>,
-        path: impl AsRef<Path>,
-        (size, tenant): (u64, u64),
-        keeping: local_cell::upload::Options,
-    ) -> Result<Self, Error> {
-        Self::make_on(
-            host,
-            path.as_ref(),
-            (size, tenant),
-            bucket_cell::cell::Kind::Fxfs,
-            false,
             keeping,
         )
         .await
     }
 
+    /// Creates a new Disk cell at `path` of `size` bytes on the default host.
+    #[cfg(not(madsim))]
+    pub async fn create_disk(path: impl AsRef<Path>, size: u64) -> Result<Self, Error> {
+        let host = cladefs_core::Host::process();
+        let keeping = Self::keeping_on(host)?;
+        Self::make_on(host, path.as_ref(), (size, 0), bucket_cell::cell::Kind::Disk, true, keeping)
+            .await
+    }
+
     /// cladefs: a new unmade cell of `kind` at `path` on `host` of `size` bytes, a new cell of
-    /// `tenant`'s, kept as `keeping` says (board 11222): as [`Storage::create_unmade_keeping_on`]
-    /// does for Fxfs images, for memory cells too.
+    /// `tenant`'s, kept as `keeping` says (board 11222).
     pub async fn create_unmade_kind_keeping_on(
         host: &Arc<cladefs_core::Host>,
         path: impl AsRef<Path>,
@@ -434,7 +288,7 @@ impl Storage {
         Self { device: DeviceHolder::new(device), kind: Kind::Memory }
     }
 
-    /// Storage in memory on `device`, a test's own: this crate's, and `cladefs_fuse`'s.
+    /// Storage in memory on `device`, for tests.
     #[cfg(any(test, feature = "testing"))]
     pub fn from_device(device: DeviceHolder) -> Self {
         Self { device, kind: Kind::Memory }
@@ -524,43 +378,9 @@ impl Storage {
         self.device.block_count() * self.device.block_size() as u64
     }
 
-    /// Checks the image on the storage and every volume in it, failing on any inconsistency, or
-    /// anything it warns about, and gives the storage back.
-    pub async fn check(self) -> Result<Self, Error> {
-        let Self { device, kind } = self;
-        let runtime = fxfs_runtime(None);
-        let device = runtime.spawn(async move {
-            let filesystem = FxFilesystem::open(device).await?;
-            // cladefs: what fsck found, which its error says, as well as how many (TASK-82).
-            let issues = Mutex::new(Vec::new());
-            let options = FsckOptions {
-                fail_on_warning: true,
-                on_error: Box::new(|issue: &FsckIssue| {
-                    issue.log();
-                    issues.lock().unwrap().push(issue.clone());
-                }),
-                ..Default::default()
-            };
-            let checked = async {
-                fsck_with_options(filesystem.clone(), &options).await?;
-                let store_ids =
-                    list_volumes(root_volume(filesystem.clone()).await?.volume_directory()).await?;
-                for store_id in store_ids {
-                    fsck_volume_with_options(filesystem.as_ref(), &options, store_id).await?;
-                }
-                anyhow::Ok(())
-            };
-            checked.await.with_context(|| format!("fsck found {:?}", issues.lock().unwrap()))?;
-            filesystem.close().await?;
-            anyhow::Ok(filesystem.take_device().await)
-        });
-        let device = device.await.expect("fsck task panicked").map_err(Error::new)?;
-        Ok(Self::closed(device, kind))
-    }
-
-    /// cladefs: the storage's device, for what keeps itself on a device in place of Fxfs, as a
-    /// SQLite cell does (crates/sqlite_cladefs, TASK-296). Its user closes it: an image's
-    /// close waits for its commits to be uploaded.
+    /// cladefs: the storage's device, for what keeps itself on a device, as a
+    /// SQLite or block-device cell does (crates/sqlite_cladefs, TASK-296). Its user closes it: an
+    /// image's close waits for its commits to be uploaded.
     pub fn into_device(self) -> DeviceHolder {
         self.device
     }

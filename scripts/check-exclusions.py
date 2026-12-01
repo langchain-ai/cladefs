@@ -9,14 +9,6 @@ check covering a data loss bug had been switched off on DAX). So each of these s
 
 - An ignored Rust test of cladefs's: `#[ignore = "why"]`, not a bare `#[ignore]`, nor a cfg_attr
   ignoring it with none. A file of Fuchsia's (its copyright Fuchsia's) keeps upstream's ways.
-- A line of the open bugs' lists of failures the runs let be (scripts/pjdfstest-fuse-known,
-  guest/sim/known-failures, crates/fxfs-posix/known-panics): its task first, which is open.
-- xfstests' known failures (guest/tests/test_cases/src/test_xfstests.rs, KNOWN_FAILURES): each
-  under a comment saying why, a task it names open.
-- pjdfstest's skipped tests on the guest's Fxfs (test_pjdfstest.rs, FXFS_SKIPPED): a task their why
-  names open.
-- A hand mutant no test can kill (guest/mutants, `Killer: none`): its header says why, equivalent
-  or out of every oracle's reach, as guest/mutants/README.md has it.
 - A test .config/nextest.toml names (`test(=path::name)`, its slow tests', the unit profile leaves
   out): one there is, a `fn name` of cladefs's. A test deleted or renamed left its filter behind,
   matching nothing, and its successor ran where it was meant not to (board 10525).
@@ -43,17 +35,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 
 # The lists of open bugs' failures, a line each: the task, then the failure.
-KNOWN_LISTS = [
-    "scripts/pjdfstest-fuse-known",
-    "guest/sim/known-failures",
-    "crates/fxfs-posix/known-panics",
-]
-XFSTESTS = "guest/tests/test_cases/src/test_xfstests.rs"
-PJDFSTEST = "guest/tests/test_cases/src/test_pjdfstest.rs"
-MUTANTS = "guest/mutants"
+KNOWN_LISTS = []
 NEXTEST = ".config/nextest.toml"
 # Where cladefs's Rust tests are: not vendor/, Firecracker's and the guest kernel's sources.
-RUST = ["crates", "guest/tests", "guest/rust"]
+RUST = ["crates", "guest/tests"]
 
 TASK = re.compile(r"\b(?:TASK-\d+(?:\.\d+)*|board \d+)\b")
 # The board's project and the states of a task that is no longer open.
@@ -228,10 +213,6 @@ def check(root, states):
     problems += nextest_names(NEXTEST, (root / NEXTEST).read_text(), fns)
     for name in KNOWN_LISTS:
         problems += known_list(name, (root / name).read_text(), states)
-    problems += xfstests_known(XFSTESTS, (root / XFSTESTS).read_text(), states)
-    problems += pjdfstest_skipped(PJDFSTEST, (root / PJDFSTEST).read_text(), states)
-    for path in sorted((root / MUTANTS).glob("*.patch")):
-        problems += unkillable(path.relative_to(root), path.read_text())
     return problems
 
 

@@ -88,14 +88,11 @@ pub struct Left {
     pub cleanup: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
-    /// Whether the FUSE mount of cells was left: not closed, as a file open in it holds it, or
-    /// closed failing, as a cell's write-back failed (logged).
-    pub mount: bool,
 }
 
 impl std::fmt::Display for Left {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { health, connections, embedded, calls, cleanup, uploaders, mount } = self;
+        let Self { health, connections, embedded, calls, cleanup, uploaders } = self;
         write!(
             f,
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
@@ -103,9 +100,6 @@ impl std::fmt::Display for Left {
         )?;
         if *cleanup > 0 {
             write!(f, ", and {cleanup} detached cell cleanups")?;
-        }
-        if *mount {
-            write!(f, ", and the FUSE mount of cells")?;
         }
         match health {
             true => write!(f, "; the health service never reported NOT_SERVING"),
@@ -136,15 +130,10 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.embedded_work.done().await;
             daemon.calls_work.done().await;
             crate::promote::stop_all(daemon).await;
-            let mount = crate::mount::close_on(daemon).await;
-            if let Err(err) = &mount {
-                log::error!("cladefsd: draining: {err:#}");
-            }
             crate::cells::close_all_kept(daemon).await;
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
-            let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
-            mount.is_ok() && uploaded
+            uploaders.wait_for(|uploading| *uploading == 0).await.is_ok()
         })
         .await
     };
@@ -157,7 +146,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             calls: daemon.calls_work.count(),
             cleanup: daemon.cleanup_work.count(),
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
-            mount: crate::mount::left_on(daemon),
         }),
     }
 }

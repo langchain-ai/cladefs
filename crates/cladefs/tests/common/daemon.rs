@@ -98,7 +98,7 @@ impl Daemon {
             token,
             tenant: cell.tenant,
             cell: cell.id,
-            kind: 0,
+            kind: cladefs::cladefsd::control::proto::CellKind::Disk as i32,
             ..CreateCellRequest::default()
         };
         let response = self.runtime.block_on(self.client.create_cell(request))?.into_inner();
@@ -219,6 +219,7 @@ impl Daemon {
             image: name(image),
             reference: String::new(),
             tenant,
+            filesystem: cladefs::cladefsd::control::proto::ImportFilesystem::Ext4 as i32,
             ..Default::default()
         };
         let response = self.runtime.block_on(self.client.import_image(request))?.into_inner();

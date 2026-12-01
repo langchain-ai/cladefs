@@ -36,7 +36,7 @@ func newRepo(t *testing.T) *repo {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(r.dir, dir)), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		copied := exec.Command("cp", "-R", filepath.Join("../..", dir), filepath.Join(r.dir, dir))
+		copied := exec.Command("cp", "-RL", filepath.Join("../..", dir), filepath.Join(r.dir, dir))
 		if out, err := copied.CombinedOutput(); err != nil {
 			t.Fatalf("copying %s: %v: %s", dir, err, out)
 		}
@@ -95,7 +95,6 @@ func (r *repo) check() (int, string) {
 }
 
 const cladefsd = "cladefs/cladefsd/v1/cladefsd.proto"
-const mount = "cladefs/mount/v1/mount.proto"
 
 func TestAFieldAddedBreaksNoCaller(t *testing.T) {
 	r := newRepo(t)
@@ -110,7 +109,6 @@ func TestAFieldAddedBreaksNoCaller(t *testing.T) {
 func TestARenamedOrRenumberedFieldIsRefused(t *testing.T) {
 	r := newRepo(t)
 	r.edit(cladefsd, "  string peer = 2;\n", "  string target_peer = 2;\n")
-	r.edit(mount, "  uint64 capacity = 4;\n", "  uint64 capacity = 99;\n")
 	r.commit("fields moved")
 	status, said := r.check()
 	if status != 1 {
@@ -118,9 +116,7 @@ func TestARenamedOrRenumberedFieldIsRefused(t *testing.T) {
 	}
 	for _, flagged := range []string{
 		`cladefs/cladefsd/v1/cladefsd.proto:`,
-		`Field "2" with name "target_peer" on message "MigrateCellRequest" changed option "json_name" from "peer" to "targetPeer".`,
-		`cladefs/mount/v1/mount.proto:`,
-		`Previously present field "4" with name "capacity" on message "AttachRequest" was deleted.`,
+		`Field "2" with name "target_peer" on message "MigrateEphemeralCellRequest" changed option "json_name" from "peer" to "targetPeer".`,
 		"crates/cladefs/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
 	} {
 		if !strings.Contains(said, flagged) {

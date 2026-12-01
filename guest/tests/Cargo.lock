@@ -126,15 +126,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "arbitrary"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d036a3c4ab069c7b410a2ce876bd74808d2d0888a82667669f8e783a898bf1"
-dependencies = [
- "derive_arbitrary",
-]
-
-[[package]]
 name = "arc-swap"
 version = "1.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -154,12 +145,6 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
-
-[[package]]
-name = "assert_matches"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
 
 [[package]]
 name = "async-channel"
@@ -862,12 +847,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797"
 
 [[package]]
-name = "byteorder"
-version = "1.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
-
-[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -949,7 +928,6 @@ dependencies = [
  "bucket_cell",
  "cladefs_core",
  "cladefs_fs",
- "cladefs_fuse",
  "cladefs_wire",
  "cladefsd",
  "extent_frame",
@@ -957,7 +935,6 @@ dependencies = [
  "fail",
  "formats",
  "futures",
- "fxfs",
  "libc",
  "libcladefs",
  "local_cell",
@@ -986,7 +963,6 @@ dependencies = [
  "fail",
  "formats",
  "futures",
- "fxfs-posix",
  "host_fs",
  "libc",
  "local_cell",
@@ -1022,10 +998,7 @@ dependencies = [
  "extent_frame",
  "fail",
  "flate2",
- "fuchsia-async",
  "futures",
- "fxfs",
- "fxfs-posix",
  "host_fs",
  "libc",
  "local_cell",
@@ -1036,23 +1009,6 @@ dependencies = [
  "sha2 0.11.0",
  "storage_device",
  "tar",
-]
-
-[[package]]
-name = "cladefs_fuse"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cladefs_core",
- "cladefs_fs",
- "event-listener",
- "fail",
- "futures",
- "libc",
- "local_cell",
- "log",
- "madsim-tokio",
- "zerocopy",
 ]
 
 [[package]]
@@ -1102,7 +1058,6 @@ dependencies = [
  "bucket_cell",
  "cladefs_core",
  "cladefs_fs",
- "cladefs_fuse",
  "cladefs_proto",
  "cladefs_wire",
  "event-listener",
@@ -1374,17 +1329,6 @@ name = "deranged"
 version = "0.5.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
-
-[[package]]
-name = "derive_arbitrary"
-version = "1.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e567bd82dcff979e4b03460c307b3cdc9e96fde3d73bed1496d2bc75d9dd62a"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
 
 [[package]]
 name = "digest"
@@ -1660,36 +1604,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
-name = "fuchsia-async"
-version = "0.1.0"
-dependencies = [
- "fuchsia-async-macro",
- "futures",
- "futures-lite",
- "linux-rt",
- "madsim",
- "pin-project-lite",
- "tokio",
-]
-
-[[package]]
-name = "fuchsia-async-macro"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "fuchsia-sync"
-version = "0.1.0"
-dependencies = [
- "lock_api",
- "parking_lot",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1738,19 +1652,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "53c0fa8157de1303bfffdaa1cc2a673bfffb60102f76b0ef4441659124373fed"
 
 [[package]]
-name = "futures-lite"
-version = "2.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f78e10609fe0e0b3f4157ffab1876319b5b0db102a2c60dc4626306dc46b44ad"
-dependencies = [
- "fastrand",
- "futures-core",
- "futures-io",
- "parking",
- "pin-project-lite",
-]
-
-[[package]]
 name = "futures-macro"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1788,63 +1689,6 @@ dependencies = [
  "memchr",
  "pin-project-lite",
  "slab",
-]
-
-[[package]]
-name = "fxfs"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "arbitrary",
- "assert_matches",
- "async-trait",
- "bincode",
- "bit-vec",
- "byteorder",
- "either",
- "event-listener",
- "fprint",
- "fuchsia-async",
- "fuchsia-sync",
- "futures",
- "fxfs_macros",
- "getrandom 0.4.3",
- "linked-hash-map",
- "log",
- "num-traits",
- "pin-project",
- "rapidhash",
- "rustc-hash",
- "scopeguard",
- "serde",
- "static_assertions",
- "storage_device",
- "storage_units",
- "thiserror",
- "uuid",
- "zerocopy",
-]
-
-[[package]]
-name = "fxfs-posix"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "event-listener",
- "fuchsia-async",
- "futures",
- "fxfs",
- "log",
- "rustc-hash",
-]
-
-[[package]]
-name = "fxfs_macros"
-version = "0.1.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2473,25 +2317,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "linked-hash-map"
-version = "0.5.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0717cef1bc8b636c6e1c1bbdefc09e6322da8a9321966e8928ef80d20f7f770f"
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
-
-[[package]]
-name = "linux-rt"
-version = "0.1.0"
-dependencies = [
- "async-task",
- "futures-util",
- "log",
-]
 
 [[package]]
 name = "litemap"
@@ -4065,22 +3894,16 @@ name = "storage_device"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "arbitrary",
  "async-trait",
  "bitflags 2.13.2",
  "event-listener",
  "fprint",
- "fuchsia-sync",
  "futures",
  "log",
  "rand 0.10.3",
  "serde",
  "thiserror",
 ]
-
-[[package]]
-name = "storage_units"
-version = "0.1.0"
 
 [[package]]
 name = "storage_xts"
@@ -4697,9 +4520,7 @@ version = "1.26.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ef6dac1e96601b4fb3acccccff2139741fcb757cb9a36089bf5be91cfb285ce"
 dependencies = [
- "getrandom 0.4.3",
  "js-sys",
- "serde_core",
  "wasm-bindgen",
 ]
 

@@ -7,7 +7,7 @@
 // script fetches into ~/.cache/cladefs/tla), checked against its SHA-256, on $JAVA, java, or
 // Homebrew's openjdk. Each mutation must violate the invariant its configuration expects.
 //
-// Usage: node tools/traces.ts [SPEC/NAME...]   (by default every mutation of specs/dax-cow)
+// Usage: node tools/traces.ts [SPEC/NAME...]   (by default every mutation of specs/bucket)
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -40,10 +40,10 @@ function java(): string {
 const chosen =
   process.argv.length > 2
     ? process.argv.slice(2)
-    : readdirSync(join(REPO, "specs", "dax-cow", "mutations"))
+    : readdirSync(join(REPO, "specs", "bucket", "mutations"))
         .filter((f) => f.endsWith(".cfg"))
         .sort()
-        .map((f) => `dax-cow/${f.replace(/\.cfg$/, "")}`);
+        .map((f) => `bucket/${f.replace(/\.cfg$/, "")}`);
 
 const jvm = java();
 const commit = git(["rev-parse", "--short", "HEAD"]);

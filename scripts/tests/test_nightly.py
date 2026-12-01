@@ -233,9 +233,9 @@ class Nights(unittest.TestCase):
                       "r2: base 6,089, head 4,871 (1.250×); r3: base 6,089, head 4,871 (1.250×)\n"
                       f"- Results: {where}\n", task["text"])
         self.assertIn(f"    CLADEFS_AB_A=base={parent} CLADEFS_AB_B=head={first} "
-                      "CLADEFS_AB_ROUNDS=3 CLADEFS_AB_RERUN=1 CLADEFS_BENCH_CASES='bench-fs-ext4-"
-                      "guest-kernel bench-fs-fxfs-guest-dax bench-fork-fxfs-guest-dax-cold "
-                      "bench-fork-fxfs-guest-dax-warm' CLADEFS_BENCH_GROUPS='io,files,fsync,sync' "
+                      "CLADEFS_AB_ROUNDS=3 CLADEFS_AB_RERUN=1 CLADEFS_BENCH_CASES="
+                      "'pgbench-ext4-dax-pmem pgbench-xfs-dax-disk' "
+                      "CLADEFS_BENCH_GROUPS='io,files,fsync,sync' "
                       "scripts/bench-ab-host.sh RESULTS && scripts/ab-rounds.py compare RESULTS "
                       "base head\n", task["text"])
         # The commit holds the night's report, its record and the history page, and none of the

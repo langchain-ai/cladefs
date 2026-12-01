@@ -676,7 +676,7 @@ fn pmem_windows_need_a_stream_and_are_not_migrated() {
     ));
     let stream =
         StreamConfig { port: 5000, listener: dir.join("vsock_pmem").display().to_string() };
-    let streamed = |path| Config { stream: Some(stream.clone()), ..config(&dir, path) };
+    let streamed = |path| Config { disk: true, stream: Some(stream.clone()), ..config(&dir, path) };
     let two = Config { dax_window_size: Some(64 << 20), ..streamed("two") };
     assert!(matches!(refused(two), Error::TwoWindows(id) if id == "extents"));
     let most = window.len + cladefs::pages::page_size();
@@ -689,9 +689,23 @@ fn pmem_windows_need_a_stream_and_are_not_migrated() {
     for path in ["no-stream", "two", "private", "vsock_pmem"] {
         assert!(!dir.join(path).exists(), "{path}");
     }
-    // One made takes a migration snapshot, releases its cell, and reopens it (board 15204). A
-    // versioned snapshot still requires the guest filesystem to be frozen (board 14696).
-    let mut device = Device::new(streamed("windowed"), vm.clone(), lost.clone()).unwrap();
+    // Non-disk pmem windows were Fxfs-only and are refused with ENOTSUP (hotbed question 673);
+    // disk pmem windows require a registered memory backend (ENOSYS without one).
+    let non_disk = Config { disk: false, ..streamed("non-disk") };
+    assert!(matches!(
+        refused(non_disk),
+        Error::Stream(id, err) if id == "extents" && err == cladefs::Errno::ENOTSUP
+    ));
+    assert!(matches!(
+        refused(streamed("no-backend")),
+        Error::Stream(id, err) if id == "extents" && err == cladefs::Errno::ENOSYS
+    ));
+    // A streamed device without a pmem window takes a migration snapshot, releases its cell, and
+    // reopens it (board 15204). A versioned snapshot still requires the guest filesystem to be
+    // frozen (board 14696).
+    let plain_vm: Arc<dyn WindowVm> = Arc::new(FakeVm::default());
+    let plain_cfg = Config { disk: false, ..streamed("streamed") };
+    let mut device = Device::new(plain_cfg, plain_vm, lost.clone()).unwrap();
     device.take_snapshot_with(virtio_extent::SnapshotMode::Migration).unwrap();
     assert!(matches!(
         device.take_snapshot_with(virtio_extent::SnapshotMode::Versioned),

@@ -703,10 +703,11 @@ impl Device {
         if self.pmem_window.is_some() {
             match mode {
                 SnapshotMode::Versioned => {
-                    let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
-                        cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
-                        errno => SnapshotError::Version(id.clone(), errno),
-                    })?;
+                    let target =
+                        self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
+                            cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
+                            errno => SnapshotError::Version(id.clone(), errno),
+                        })?;
                     self.notices.set_frozen(true);
                     self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
                 }

@@ -125,7 +125,6 @@ _MEMBER_MANIFESTS = [
     "//crates/cladefs:Cargo.toml",
     "//crates/cladefs_core:Cargo.toml",
     "//crates/cladefs_fs:Cargo.toml",
-    "//crates/cladefs_fuse:Cargo.toml",
     "//crates/cladefs_proto:Cargo.toml",
     "//crates/cladefs_wire:Cargo.toml",
     "//crates/cladefsd:Cargo.toml",
@@ -136,13 +135,6 @@ _MEMBER_MANIFESTS = [
     "//crates/formats:Cargo.toml",
     "//crates/fprint:Cargo.toml",
     "//crates/fprint-macros:Cargo.toml",
-    "//crates/fuchsia-async:Cargo.toml",
-    "//crates/fuchsia-async-macro:Cargo.toml",
-    "//crates/fuchsia-sync:Cargo.toml",
-    "//crates/fxfs:Cargo.toml",
-    "//crates/fxfs_macros:Cargo.toml",
-    "//crates/fxfs-posix:Cargo.toml",
-    "//crates/fxfs-sim-diff:Cargo.toml",
     "//crates/gc_wasm:Cargo.toml",
     "//crates/host_fs:Cargo.toml",
     "//crates/libcladefs:Cargo.toml",
@@ -150,7 +142,6 @@ _MEMBER_MANIFESTS = [
     "//crates/node_local:Cargo.toml",
     "//crates/sqlite_cladefs:Cargo.toml",
     "//crates/storage_device:Cargo.toml",
-    "//crates/storage_units:Cargo.toml",
     "//crates/storage_xts:Cargo.toml",
     "//crates/virtio_extent:Cargo.toml",
 ]
@@ -332,16 +323,10 @@ npm.npm_translate_lock(
 use_repo(npm, "guide_npm")
 
 # -----------------------------------------------------------------------------
-# Pinned Amazon Linux 6.18 Kernel Sources for guest/sim and guest/linux
+# Pinned Amazon Linux 6.18 Kernel Sources for guest/linux
 # -----------------------------------------------------------------------------
 amazon_linux_kernel = use_extension("//tools/bazel:kernel.bzl", "amazon_linux_kernel")
-amazon_linux_kernel.sim_kernel(
-    patches = [
-        "//guest/linux:patches/0010-dax-read-replaces-no-entry-naming-its-page.patch",
-        "//guest/linux:patches/0011-dax-a-folio-put-for-good-keeps-no-share-count.patch",
-    ],
-)
-use_repo(amazon_linux_kernel, "amazon_linux_kernel", "amazon_linux_sim_kernel")
+use_repo(amazon_linux_kernel, "amazon_linux_kernel")
 
 # -----------------------------------------------------------------------------
 # Hermetic TLA+ Model Checker (pinned v1.8.0 matching scripts/check-tla.sh)

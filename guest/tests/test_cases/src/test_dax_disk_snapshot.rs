@@ -99,6 +99,59 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             let dir = &test_setup.tmp_dir;
             let cladefsd: PathBuf =
                 std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into();
+            let migrate_phase = std::env::var("CLADEFS_MIGRATE_PHASE").ok();
+            let migrate_bundle = std::env::var_os("CLADEFS_MIGRATE_BUNDLE").map(PathBuf::from);
+            if migrate_phase.as_deref() == Some("target") {
+                let bundle =
+                    migrate_bundle.context("CLADEFS_MIGRATE_BUNDLE required for target phase")?;
+                let meta: serde_json::Value = serde_json::from_slice(
+                    &std::fs::read(bundle.join("meta.json"))
+                        .context("reading migration bundle meta.json")?,
+                )?;
+                let persisted = crate::common::PersistedMemory {
+                    tenant: meta["tenant"].as_u64().context("meta.tenant")?,
+                    cell: meta["cell"].as_u64().context("meta.cell")?,
+                    version: meta["version"].as_u64().context("meta.version")?,
+                    ephemeral: false,
+                };
+                // Stage the snapshot file inside the target VM's case directory so jailed
+                // Firecracker can access it and target-run cleanup removes it cleanly
+                // (hotbed review 301 findings 1768 & 1769).
+                let snapshot = dir.join("disk-boot.state");
+                std::fs::copy(bundle.join("disk-boot.state"), &snapshot)
+                    .context("staging migration snapshot in target case directory")?;
+                let uds_fork = uds("daxdisk-snap", "migrated");
+                let listen_fork = listen(&uds_fork, SNAP_PORT)?;
+                let mem_sock = memory_socket("migrated");
+                let fork_mem = serve_forked_memory(&cladefsd, persisted, &mem_sock)?;
+                let overrides = serde_json::json!([{
+                    "id": "disk",
+                    "path_on_host": "0/0",
+                    "cladefsd_socket": cladefsd,
+                }]);
+                let overrides = Vm::streamed_overrides(overrides, &["disk"], &uds_fork)?;
+                let mut forked =
+                    Firecracker::spawn(dir, "migrated", &Vm::api_socket("migrated"), None, &[])?;
+                forked.memory = Some(fork_mem);
+                forked.request(
+                    "PUT",
+                    "/snapshot/load",
+                    &serde_json::json!({
+                        "snapshot_path": snapshot,
+                        "mem_backend": { "backend_type": "Mappings", "backend_path": mem_sock },
+                        "resume_vm": true,
+                        "vsock_override": { "uds_path": uds_fork },
+                        "cladefs_overrides": overrides,
+                    }),
+                )?;
+                let mut stream =
+                    forked.accept_within(&listen_fork, Some(Duration::from_secs(120)))?;
+                writeln!(stream, "fork-a")?;
+                hear(&mut BufReader::new(stream), "done-fork-a")?;
+                forked.kill()?;
+                println!("OK dax-disk-snapshot");
+                return Ok(());
+            }
             let cell = create_disk_cell(&cladefsd, INITIAL)?;
 
             // 1. Boot, format XFS + DAX, grow online 320 -> 768 MiB, write dirty data, snapshot.
@@ -109,7 +162,13 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             vm.guest_kernel()?;
             vm.cell_id_served("disk", cell, INITIAL, 0, &cladefsd);
             vm.disk_window(WINDOW);
-            vm.read_only_root();
+            if migrate_phase.is_some() {
+                // Cross-host migration boots from an initrd root so the snapshot embeds no
+                // source-host rootfs.ext4 path (works jailed and leaves no source paths behind).
+                vm.initrd_root();
+            } else {
+                vm.read_only_root();
+            }
             vm.vsock(&uds_boot);
             let mut boot =
                 vm.spawn_api(&root, &test_setup.test_case, "boot", &Vm::api_socket("boot"))?;
@@ -130,11 +189,39 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
             writeln!(guest_stream, "grown")?;
             hear(&mut reader, "ready-for-snapshot")?;
 
-            // Pause without fsfreeze and take a versioned snapshot.
+            // Pause without fsfreeze and take a versioned snapshot inside the VM's accessible
+            // case directory (jailed Firecracker cannot write directly into CLADEFS_MIGRATE_BUNDLE).
             boot.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
             let snapshot = dir.join("disk-boot.state");
             let persisted = boot.persist_memory(&snapshot)?;
             ensure!(persisted.version != 0, "persist made no memory version: {persisted:?}");
+
+            if migrate_phase.as_deref() == Some("source") {
+                boot.kill()?;
+                let bundle =
+                    migrate_bundle.context("CLADEFS_MIGRATE_BUNDLE required for source phase")?;
+                std::fs::create_dir_all(&bundle)?;
+                std::fs::copy(&snapshot, bundle.join("disk-boot.state"))
+                    .context("copying snapshot into migration bundle")?;
+                let ctrl = control(&cladefsd)?;
+                ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id }).await
+                })?;
+                ctrl.call(async |c| {
+                    c.sync_cell(SyncCellRequest { tenant: persisted.tenant, cell: persisted.cell })
+                        .await
+                })?;
+                std::fs::write(
+                    bundle.join("meta.json"),
+                    serde_json::to_vec_pretty(&serde_json::json!({
+                        "tenant": persisted.tenant,
+                        "cell": persisted.cell,
+                        "version": persisted.version,
+                    }))?,
+                )?;
+                println!("OK dax-disk-snapshot");
+                return Ok(());
+            }
 
             // Resume original VM and confirm it continues writing cleanly after snapshot.
             drop(reader);

@@ -23,7 +23,6 @@ go_library(
     embed = [":cladefsd_go_proto"],
     importpath = "github.com/semistrict/cladefs/go/cladefsd/v1",
     deps = [
-        "//go/mount/v1:mountv1",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//credentials/insecure",
         "@org_golang_google_grpc//health/grpc_health_v1",
@@ -37,7 +36,6 @@ go_test(
     srcs = ["client_test.go"],
     deps = [
         ":cladefsdv1",
-        "//go/mount/v1:mountv1",
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//health",

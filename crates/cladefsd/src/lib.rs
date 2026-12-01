@@ -130,7 +130,6 @@ pub mod memory;
 pub mod memory_backend;
 pub mod metrics;
 pub mod migration;
-pub mod mount;
 pub mod otel;
 pub mod peers;
 mod pool;
@@ -144,8 +143,6 @@ mod stats;
 mod storage;
 mod telemetry;
 pub use cladefs_wire::wire;
-#[cfg(all(feature = "mount", target_os = "linux", not(madsim)))]
-pub mod fuse_control;
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
 pub mod testing_control;
 pub mod zpages;

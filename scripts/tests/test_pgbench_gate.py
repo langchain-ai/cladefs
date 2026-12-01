@@ -17,8 +17,9 @@ import script
 
 gate = script.load("pgbench-gate")
 
-THRESHOLDS = {"decay": 0.9, "dax": 0.95, "forked-dax": 0.8, "static-dax": 0.0, "unsafe-dax": 0.0,
-              "writeback-dax": 0.0, "density": 0.9,
+THRESHOLDS = {"decay": 0.9, "xfs-static-dax": 0.5, "xfs-unsafe-dax": 0.5,
+              "xfs-writeback-dax": 0.5, "dax": 0.95, "forked-dax": 0.8, "static-dax": 0.0,
+              "unsafe-dax": 0.0, "writeback-dax": 0.0, "density": 0.9,
               "density-memory": 0.9, "density-memory-mib": 2560.0, "bigmap-read": 4.0,
               "bigmap-guest-cache": 0.05, "bigmap-written-memory": 1.5}
 MIB = 1 << 20
@@ -389,3 +390,373 @@ class PgbenchGate(unittest.TestCase):
             capture_output=True, text=True)
         self.assertEqual((passed.returncode, passed.stderr), (0, ""))
         self.assertEqual(json.loads(passed.stdout)["tps"], {})
+
+    def test_xfs_dax_disk_regression_fails_and_missing_xfs_results_fail(self):
+        """Hotbed review 292 #1693 & review 301 #1766: XFS DAX-disk cases must be measured and
+        gated against ext4 baselines; ext4-only (including ext4-dax-disk alone) or missing
+        --require cases must fail non-zero."""
+        regressed = self.results({
+            "pgbench-ext4-dax-pmem": log([100, 100, 100]),
+            "pgbench-xfs-dax-disk": log([1, 1, 1]),
+        })
+        failed = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", regressed],
+            capture_output=True, text=True)
+        self.assertEqual(failed.returncode, 1, failed.stdout + failed.stderr)
+        report = json.loads(failed.stdout)
+        self.assertIn("xfs-dax-disk", report["tps"])
+        self.assertIn("failed: xfs-static-dax of xfs-dax-disk: 0.01 under 0.5", failed.stderr)
+
+        ext4_pmem_only = self.results({"pgbench-ext4-dax-pmem": log([100, 100, 100])})
+        missing = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", ext4_pmem_only],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+        self.assertIn("no XFS/cladefs pgbench measurements", missing.stderr)
+
+        # Review 301 #1766: ext4-dax-disk alone produces a decay gate, yet must still fail when
+        # XFS measurements are absent unless --allow-partial is explicitly requested.
+        ext4_disk_only = self.results({"pgbench-ext4-dax-disk": log([100, 100])})
+        missing_xfs = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py", ext4_disk_only],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_xfs.returncode, 0, missing_xfs.stdout + missing_xfs.stderr)
+        self.assertIn("no XFS/cladefs pgbench measurements", missing_xfs.stderr)
+
+        # --require fails when an expected comparison input (e.g. ext4-dax-pmem or
+        # ext4-blk-unsafe/ext4-blk-writeback) is missing (review 305 #1780).
+        xfs_only = self.results({"pgbench-xfs-dax-disk": log([100, 100])})
+        missing_req = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk", "--require", "ext4-dax-pmem",
+             "--require", "ext4-blk-unsafe", "--require", "ext4-blk-writeback", xfs_only],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_req.returncode, 0, missing_req.stdout + missing_req.stderr)
+        self.assertIn("missing required pgbench cases", missing_req.stderr)
+        for missing_case in ("ext4-dax-pmem", "ext4-blk-unsafe", "ext4-blk-writeback"):
+            self.assertIn(missing_case, missing_req.stderr)
+
+    def test_require_gate_rejects_incomplete_density_measurements(self):
+        """Hotbed review 305 #1781: --require-gate (CASE:GATE) and --require-vms fail if XFS
+        density only ran 1 VM, fewer than N VMs, or emitted no host memory samples — even when
+        ext4-dax-disk-density succeeded."""
+        # 1-VM XFS density run beside a full ext4 density run must still fail CASE:GATE!
+        one_vm_xfs_with_ext4 = self.results({
+            "pgbench-ext4-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+            "pgbench-xfs-dax-disk-density": log([100, 100]),
+        })
+        missing_density = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             one_vm_xfs_with_ext4],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_density.returncode, 0,
+                            missing_density.stdout + missing_density.stderr)
+        self.assertIn("no single repeat for xfs-dax-disk-density", missing_density.stderr)
+
+        # Multi-VM density run without host memory samples fails density-memory-mib.
+        no_memory_density = self.results({
+            "pgbench-ext4-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+            "pgbench-xfs-dax-disk-density": log([100, 100], [95, 95], [95, 95]),
+        })
+        missing_mem = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             no_memory_density],
+            capture_output=True, text=True)
+        self.assertNotEqual(missing_mem.returncode, 0, missing_mem.stdout + missing_mem.stderr)
+        self.assertIn("no single repeat for xfs-dax-disk-density", missing_mem.stderr)
+
+        # Hotbed review 307 #1793: Repeat 1 (2 VMs passing, no memory) + Repeat 2 (3 VMs failing
+        # at 0.20 with 3 memory samples) MUST evaluate Repeat 2 for BOTH density and memory and
+        # fail with ratio 0.20 (never approve using Repeat 1's 1.00!).
+        split_repeats = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                log([100], [100]),
+                density_log(300, tps=(100, 100, 20)),
+            ],
+        }, repeats=True)
+        failed_split = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             split_repeats],
+            capture_output=True, text=True)
+        self.assertEqual(failed_split.returncode, 1, failed_split.stdout + failed_split.stderr)
+        self.assertIn("failed: density of xfs-dax-disk-density: 0.2 under 0.9", failed_split.stderr)
+
+        # Hotbed review 307 #1800: Partial trailing TPS chunk ([2, 2, 1] with OK runs 2) and
+        # duplicate memory VM IDs (1, 2, 2 instead of 1, 2, 3) MUST fail.
+        bad_console = "\n".join([
+            f"memory: vm=0 phase=base host_used={1000 * MIB}",
+            "tps = 100 (without initial connection time)",
+            "tps = 100 (without initial connection time)",
+            f"memory: vm=1 phase=ran host_used={1300 * MIB}",
+            "tps = 100 (without initial connection time)",
+            "tps = 100 (without initial connection time)",
+            f"memory: vm=2 phase=ran host_used={1600 * MIB}",
+            "tps = 100 (without initial connection time)",
+            f"memory: vm=2 phase=ran host_used={1900 * MIB}",
+        ]) + "\n"
+        bad_stdout = "OK base\nOK runs 2\nOK checked\nOK runs 2\nOK checked\nOK runs 2\nOK checked\n"
+        partial_density = self.results({
+            "pgbench-xfs-dax-disk-density": (bad_console, bad_stdout),
+        })
+        failed_partial = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             partial_density],
+            capture_output=True, text=True)
+        self.assertNotEqual(failed_partial.returncode, 0,
+                            failed_partial.stdout + failed_partial.stderr)
+        self.assertIn("no single repeat for xfs-dax-disk-density", failed_partial.stderr)
+
+        # Multi-VM density run WITH memory samples satisfies both VM count and gates.
+        full_density = self.results({
+            "pgbench-xfs-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+        })
+        ok = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             full_density],
+            capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+
+    def test_review_309_density_edge_cases(self):
+        """Hotbed review 309 #1806-#1809: single-VM density refused, optional memory stays bound
+        to the selected repeat, missing phases rejected, unqualified memory gate stays existential."""
+        # #1806: --require-vms CASE:1 must never emit a self-compared density=1.0 gate.
+        one_vm = self.results({"pgbench-xfs-dax-disk-density": log([90, 90])})
+        proc_1806 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:1",
+             "--require-gate", "xfs-dax-disk-density:density",
+             one_vm],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc_1806.returncode, 0, proc_1806.stdout + proc_1806.stderr)
+        self.assertIn("at least 2 VMs", proc_1806.stderr)
+
+        # #1807: Repeat 1 has 2 VMs + memory, Repeat 2 has 3 VMs TPS-only; with --require-vms 3
+        # (and no required memory gate), memory from Repeat 1 must NOT leak into the report.
+        split_mem = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                density_log(300, tps=(100, 95)),
+                log([100], [95], [95]),
+            ],
+        }, repeats=True)
+        proc_1807 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             split_mem],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1807.returncode, 0, proc_1807.stdout + proc_1807.stderr)
+        report_1807 = json.loads(proc_1807.stdout)
+        self.assertNotIn("memory", report_1807)
+        self.assertNotIn("density-memory-mib", [g["gate"] for g in report_1807["gates"]])
+
+        # #1808: Memory samples missing phase=base / phase=ran must be rejected.
+        console, stdout = density_log(300, tps=(100, 95, 95))
+        no_phase_console = console.replace("phase=base ", "").replace("phase=ran ", "")
+        no_phase = self.results({"pgbench-xfs-dax-disk-density": (no_phase_console, stdout)})
+        proc_1808 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             no_phase],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc_1808.returncode, 0, proc_1808.stdout + proc_1808.stderr)
+
+        # #1809: Unqualified --require-gate density-memory-mib stays existential and must not
+        # fail unrelated throughput-only cases (like xfs-dax-disk) that also use --require-vms.
+        mixed = self.results({
+            "pgbench-xfs-dax-disk": log([100, 100]),
+            "pgbench-xfs-dax-disk-density": density_log(300, tps=(100, 95, 95)),
+        })
+        proc_1809 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk:1",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "density-memory-mib",
+             mixed],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1809.returncode, 0, proc_1809.stdout + proc_1809.stderr)
+
+    def test_review_311_repeat_selection_invariants(self):
+        """Hotbed review 311 #1814-#1816: mismatched memory VM count rejected, no-dax-density
+        baseline preserved for density-memory ratio, and 1-VM repeat does not mask a later
+        multi-VM repeat."""
+        # #1814: 3 complete TPS VMs with only 2 memory-sampled VMs (0, 1, 2) must fail
+        # --require-vms even without --require-gate density-memory-mib.
+        console_3, stdout_3 = density_log(300, tps=(100, 95, 95))
+        trimmed_mem = "\n".join(
+            line for line in console_3.splitlines() if "vm=3 " not in line
+        ) + "\n"
+        mismatched = self.results({"pgbench-xfs-dax-disk-density": (trimmed_mem, stdout_3)})
+        proc_1814 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             mismatched],
+            capture_output=True, text=True)
+        self.assertNotEqual(proc_1814.returncode, 0, proc_1814.stdout + proc_1814.stderr)
+
+        # #1815: no-dax-density has Repeat 1 (TPS-only) and Repeat 2 (TPS + memory); requiring
+        # density-memory must pick Repeat 2 for no-dax-density and evaluate the ratio gate.
+        ratio_run = self.results({
+            "fxfs-guest-pgbench-density": [
+                log([100], [95], [95]),
+                density_log(1000, tps=(100, 95, 95)),
+            ],
+            "fxfs-guest-pgbench-dax-density": [
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1815 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "no-dax-density:3",
+             "--require-vms", "dax-density:3",
+             "--require-gate", "density-memory",
+             ratio_run],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1815.returncode, 0, proc_1815.stdout + proc_1815.stderr)
+        gates_1815 = {g["gate"] for g in json.loads(proc_1815.stdout)["gates"]}
+        self.assertIn("density-memory", gates_1815)
+
+        # #1816: Repeat 1 (1 VM with 1-VM memory, per_added_vm_mib=None) followed by Repeat 2
+        # (3 VMs with memory) must select Repeat 2 for required density and memory gates even
+        # when --require-vms specifies :1.
+        masked = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                density_log(300, tps=(100,)),
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1816 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:1",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "density-memory-mib",
+             masked],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1816.returncode, 0, proc_1816.stdout + proc_1816.stderr)
+        gates_1816 = {g["gate"] for g in json.loads(proc_1816.stdout)["gates"]}
+        self.assertTrue({"density", "density-memory-mib"} <= gates_1816, gates_1816)
+
+    def test_review_313_malformed_later_repeat_and_zero_baseline(self):
+        """Hotbed review 313 #1817 & #1818: a malformed memory line in another repeat does not
+        crash the gate, and a zero per-added-VM baseline does not mask a later usable baseline."""
+        # #1817: Repeat 1 is a valid 3-VM repeat; Repeat 2 has malformed host_used=bad.
+        bad_console, bad_stdout = density_log(300, tps=(100, 95, 95))
+        bad_console = bad_console.replace(f"host_used={1300 * MIB}", "host_used=bad", 1)
+        with_corrupt_later = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                density_log(300, tps=(100, 95, 95)),
+                (bad_console, bad_stdout),
+            ],
+        }, repeats=True)
+        proc_1817 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             with_corrupt_later],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1817.returncode, 0, proc_1817.stdout + proc_1817.stderr)
+
+        # #1818: no-dax-density Repeat 1 has 0 MiB/VM, Repeat 2 has 1000 MiB/VM; ratio against
+        # 300 MiB/VM dax-density must evaluate to 0.3 and pass.
+        zero_then_real = self.results({
+            "fxfs-guest-pgbench-density": [
+                density_log(0, tps=(100, 95, 95)),
+                density_log(1000, tps=(100, 95, 95)),
+            ],
+            "fxfs-guest-pgbench-dax-density": [
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1818 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "no-dax-density:3",
+             "--require-vms", "dax-density:3",
+             "--require-gate", "density-memory",
+             zero_then_real],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1818.returncode, 0, proc_1818.stdout + proc_1818.stderr)
+        gates_1818 = {g["gate"]: g["value"] for g in json.loads(proc_1818.stdout)["gates"]}
+        self.assertEqual(gates_1818["density-memory"], 0.3)
+
+    def test_review_314_partial_guest_memory_and_negative_baseline(self):
+        """Hotbed review 314 #1819 & #1820: guest_total without guest_available does not raise
+        KeyError (allowing selection of a later valid repeat), and a negative no-dax-density
+        baseline never produces a passing negative density-memory ratio."""
+        # #1819: Repeat 1 has guest_total without guest_available; Repeat 2 is valid.
+        broken_console, broken_stdout = density_log(300, tps=(100, 95, 95))
+        broken_console = broken_console.replace(f"guest_available={512 * MIB} ", "")
+        partial_then_valid = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                (broken_console, broken_stdout),
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1819 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             partial_then_valid],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1819.returncode, 0, proc_1819.stdout + proc_1819.stderr)
+
+        # #1820: -100 MiB/VM baseline vs 300 MiB/VM numerator must NOT pass with ratio -3.0,
+        # both with and without --require-vms.
+        neg_baseline = self.results({
+            "fxfs-guest-pgbench-density": density_log(-100, tps=(100, 95, 95)),
+            "fxfs-guest-pgbench-dax-density": density_log(300, tps=(100, 95, 95)),
+        })
+        for extra in ([], ["--require-vms", "no-dax-density:3", "--require-vms", "dax-density:3"]):
+            proc_1820 = subprocess.run(
+                [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+                 *extra, "--require-gate", "density-memory", neg_baseline],
+                capture_output=True, text=True)
+            self.assertNotEqual(proc_1820.returncode, 0, proc_1820.stdout + proc_1820.stderr)
+
+    def test_measured_json_record_renders_in_bench_report(self):
+        """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
+        scripts/bench-report.py."""
+        results = Path(tempfile.mkdtemp())
+        for case, vals in [
+            ("pgbench-ext4-dax-pmem", [1200.0, 1210.0, 1190.0]),
+            ("pgbench-xfs-dax-disk", [1100.0, 1120.0, 1080.0]),
+        ]:
+            (results / f"bench-{case}.json").write_text(json.dumps({
+                "case": case,
+                "backend": case,
+                "host_os": "linux",
+                "vmm": "firecracker",
+                "iterations": len(vals),
+                "results": [{
+                    "workload": "pgbench.tps",
+                    "unit": "tps",
+                    "higher_is_better": True,
+                    "values": vals,
+                }],
+                "failures": {},
+                "failed": [],
+            }))
+        proc = subprocess.run(
+            [sys.executable, script.SCRIPTS / "bench-report.py", str(results)],
+            capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("pgbench.tps", proc.stdout)
+        self.assertIn("pgbench-xfs-dax-disk", proc.stdout)

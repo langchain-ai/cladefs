@@ -156,7 +156,7 @@ class Ci(unittest.TestCase):
             '--no-deps \\\n        -p cladefs -p cladefsd -p libcladefs --no-default-features --lib --bins -- "${cladefs_lints[@]}"',
             '--no-deps -p local_cell -p cladefs_core \\\n        --features shuttle --tests -- "${cladefs_lints[@]}"',
             '--no-deps -p cladefs_core -p virtio_extent \\\n        --features loom --tests -- "${cladefs_lints[@]}"',
-            '--no-deps -p node_local -p host_fs \\\n        -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_fuse -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"',
+            '--no-deps -p node_local -p host_fs \\\n        -p bucket_cell -p local_cell -p cladefs_core -p cladefs_fs -p cladefs_wire -p cladefsd -p cladefs -p libcladefs --lib --test madsim -- "${cladefs_lints[@]}"',
         ]:
             self.assertIn(required, body)
 
@@ -183,68 +183,14 @@ class Ci(unittest.TestCase):
         self.assertIn('env -u CLADEFS_SEED -u CLADEFS_RANDOM_OPS_DROP '
                       '"CLADEFS_TEST_PARTS=$test_parts" "$root/scripts/test.sh"\n', e2e)
 
-    def test_guest_sim_runs_whole_when_what_it_tests_changed_and_nightly(self):
-        """The user's decision (2026-11-08): guest/sim's jobs, keeping their names, run whole in CI
-        only when what they test changed since the base, which scripts/guest-sim-scope.py says
-        from the base firecracker-forward compares with: else 200 seeds, and a twelfth of the
-        sweep's calls, rotating with the run's number; the mutants checked either way. The nightly
-        workflow runs both whole."""
-        text = CI.read_text()
-        base = re.search(r"^          BASE: (.*)$", workflow_job(text, "firecracker-forward"),
-                         re.MULTILINE).group(1)
-        for name in ["guest-sim", "guest-sim-sweep"]:
-            body = workflow_job(text, name)
-            self.assertIn("fetch-depth: 0", body, name)
-            self.assertIn(f"          BASE: {base}\n", body, name)
-            self.assertIn("CLADEFS_GUEST_SIM: ${{ inputs.guest-sim }}", body, name)
-            self.assertIn('run: echo "scope=$(scripts/guest-sim-scope.py "$BASE")"', body, name)
-        seeds = workflow_job(text, "guest-sim")
-        self.assertIn("guest/sim/mutants.sh --check", seeds)
-        self.assertIn("SEEDS: ${{ steps.scope.outputs.scope == 'full' && 3000 || 200 }}", seeds)
-        self.assertIn('guest/sim/zloop.sh -s "$SEEDS"', seeds)
-        sweep = workflow_job(text, "guest-sim-sweep")
-        self.assertIn('guest/sim/sweep.sh -s "$GITHUB_RUN_NUMBER/12"', sweep)
-        self.assertIn('guest/sim/sweep.sh -d "$BUILD/sweep"', sweep)
-        nightly = (ROOT / ".github" / "workflows" / "nightly.yml").read_text()
-        self.assertIn('guest/sim/zloop.sh -s 3000 -d "$BUILD/logs"',
-                      workflow_job(nightly, "guest-sim"))
-        self.assertIn('guest/sim/sweep.sh -d "$BUILD/sweep"',
-                      workflow_job(nightly, "guest-sim-sweep"))
-
     def test_no_comment_says_vms_need_gce(self):
         """TASK-284: VMs boot on GitHub's runners, which have KVM; no GCP anywhere (the user,
         2026-11-11). ci.yml's header said they ran on GCE."""
-        for name in ["ci.yml", "nightly.yml", "sandboxes.yml"]:
+        for name in ["ci.yml", "nightly.yml"]:
             text = (ROOT / ".github" / "workflows" / name).read_text()
             self.assertNotRegex(text, r"(?i)\bgce\b|gcloud|google", name)
         self.assertIn("Guest\n# kernels and VMs boot on GitHub's runners too, as they have KVM",
                       CI.read_text())
-
-    def test_the_sandboxes_short_mode_runs_on_every_push_to_main(self):
-        """TASK-330.1: the sandboxes' short mode, LangSmith's CI's topology, on every push to main,
-        once main passed it on GitHub's runner (TASK-336, TASK-400, TASK-401): sandboxes.yml,
-        reusable, its job the short mode's, its artifacts' builds and the guest kernel cached, so
-        that it doesn't build them whole each push. Its long mode is the test host's (TASK-330.5)."""
-        text = CI.read_text()
-        self.assertIn("push:\n    branches: [main]\n", text)
-        self.assertEqual(workflow_job(text, "sandboxes"),
-                         "    if: github.event_name == 'push'\n"
-                         "    needs: firecracker-lock\n"
-                         "    uses: ./.github/workflows/sandboxes.yml\n\n")
-        sandboxes = (ROOT / ".github" / "workflows" / "sandboxes.yml").read_text()
-        self.assertIn("on:\n  workflow_call:\n  workflow_dispatch:\n", sandboxes)
-        self.assertIn("scripts/sandboxes.sh short\n", sandboxes)
-        self.assertNotIn("sandboxes.sh long", sandboxes)
-        self.assertIn("uses: ./.github/actions/guest-kernel", sandboxes)
-        key = ("key: sandboxes-cargo-${{ hashFiles('Cargo.lock', 'guest/tests/Cargo.lock',"
-               " 'vendor/firecracker.lock') }}")
-        restore = sandboxes.index("uses: actions/cache/restore@")
-        build = sandboxes.index('CLADEFS_E2E_BUILD_ONLY="$HOME/sandboxes-artifacts"')
-        save = sandboxes.index("uses: actions/cache/save@")
-        self.assertLess(restore, build)
-        self.assertLess(build, save)
-        self.assertEqual(sandboxes.count(key), 2)
-        self.assertIn("            target\n            guest/tests/target\n", sandboxes)
 
     def test_macos_runs_what_compiles_for_macos(self):
         """TASK-149.20.2: the macos job runs scripts/test.sh's workspace and Shuttle parts on a
@@ -270,8 +216,7 @@ class Ci(unittest.TestCase):
         self.assertIn("submodules: true", gate)
         self.assertIn("scripts/firecracker-cargo.sh --check", gate)
         self.assertNotIn("apt-install", gate)
-        for slow in ["test", "macos", "pjdfstest-fuse", "object-stores", "soak", "sandboxes",
-                     "musl-release"]:
+        for slow in ["test", "macos", "object-stores", "soak", "musl-release"]:
             self.assertIn("    needs: firecracker-lock\n", workflow_job(text, slow), slow)
 
 

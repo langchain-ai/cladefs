@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"syscall"
 
-	mountv1 "github.com/semistrict/cladefs/go/mount/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -40,11 +39,10 @@ const ErrnoKey = "cladefs-errno"
 // GetStats at some hundreds of VMs (board 8581).
 const MaxMessageBytes = 64 << 20
 
-// Client is a client of an extent daemon's control API, of the standard health service
+// Client is a client of an extent daemon's control API and of the standard health service
 // (grpc.health.v1.Health) the control socket serves too, SERVING while the daemon accepts VM
-// processes, NOT_SERVING as it starts and as it stops, and of the Mount service of the daemon's
-// FUSE mount of cells (go/mount/v1), which fails UNIMPLEMENTED if the daemon mounts none. All three
-// share one connection, and the errnos of failed calls.
+// processes, NOT_SERVING as it starts and as it stops. Both share one connection and the errnos
+// of failed calls.
 //
 // A call's error carries the errno the daemon failed with, beside its gRPC status, which
 // [status.FromError] finds. The errno is Linux's, the daemon's host's: [ErrnoOf] returns its
@@ -59,7 +57,6 @@ const MaxMessageBytes = 64 << 20
 type Client struct {
 	CladefsdClient
 	Health healthpb.HealthClient
-	Mount  mountv1.MountClient
 	conn   *grpc.ClientConn
 }
 
@@ -85,7 +82,6 @@ func NewClient(socket string, opts ...grpc.DialOption) (*Client, error) {
 	return &Client{
 		CladefsdClient: NewCladefsdClient(conn),
 		Health:         healthpb.NewHealthClient(conn),
-		Mount:          mountv1.NewMountClient(conn),
 		conn:           conn,
 	}, nil
 }

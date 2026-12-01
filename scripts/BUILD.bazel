@@ -10,7 +10,6 @@ exports_files([
     "bazel-status.sh",
     "build-commit.sh",
     "build-guest-kernel.sh",
-    "build-guest-sysroot.sh",
     "check-tla.sh",
     "bpftrace/cladefs-latency.bt",
 ])

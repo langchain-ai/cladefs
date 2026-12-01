@@ -733,60 +733,25 @@ class Drivers(unittest.TestCase):
         results = fleet.directory / "tested"
         status, _, errors = fleet.run_driver(
             "test-host.sh", str(results),
-            environment={"CLADEFS_E2E_TEST": "fxfs-guest --tag dax-gate",
+            environment={"CLADEFS_E2E_TEST": "dax-disk --tag e2e",
                          "CLADEFSD_BUCKET": "s3://bucket/p"})
         self.assertEqual(status, 0, errors)
         ran = (results / "ran.txt").read_text().splitlines()
-        self.assertEqual(ran[0], "test-linux-host.sh fxfs-guest --tag dax-gate")
+        self.assertEqual(ran[0], "test-linux-host.sh dax-disk --tag e2e")
         run = (results / "run.txt").read_text().split()[1]
         self.assertIn(f"CLADEFSD_BUCKET=s3://bucket/p/{run}", ran)
         self.assertEqual(errors.splitlines()[-1], f"Results: {results}")
         self.assertEqual(fleet.runs(), [])
-
-    def test_a_bench_is_a_measurement_with_its_note(self):
-        fleet = Fleet()
-        results = fleet.origin / "docs" / "measurements" / "node1-fs-bench-x"
-        status, _, errors = fleet.run_driver("bench-host.sh", str(results),
-                                             environment={"CLADEFS_BENCH_NOTE": "a note"})
-        self.assertEqual(status, 0, errors)
-        self.assertEqual((results / "ran.txt").read_text().splitlines()[0], "bench-linux-host.sh 3")
-        self.assertTrue(any("--bench" in call for call in fleet.calls()))
-        self.assertEqual((results / "note.md").read_text().splitlines()[0], "a note")
-        # The history page is rewritten by hand, where every run it lists is (bench-history.py).
-        self.assertFalse((fleet.origin / "docs" / "measurements" / "fs-bench-history.md").exists())
-
-    def test_an_ab_builds_each_sides_commit(self):
-        fleet = Fleet()
-        base = fleet.head()
-        fleet.commit(fleet.origin, {"README": "newer\n"})
-        results = fleet.directory / "ab"
-        status, _, errors = fleet.run_driver(
-            "bench-ab-host.sh", str(results),
-            environment={"CLADEFS_AB_A": "base=HEAD~", "CLADEFS_AB_B": "change=HEAD",
-                         "CLADEFS_AB_ROUNDS": "2"})
-        self.assertEqual(status, 0, errors)
-        run = (results / "run.txt").read_text().split()[1]
-        trees = f"{fleet.checkout}/target/host-runs/{run}/trees"
-        self.assertEqual((results / "ran.txt").read_text().splitlines()[0],
-                         f"bench-ab-linux-host.sh {trees}/base {trees}/change 2 base change")
-        self.assertEqual((results / "base" / "source.txt").read_text().splitlines()[0],
-                         f"revision {base}")
-        self.assertEqual((results / "jobs.txt").read_text().splitlines(),
-                         ["bench-ab-linux-host.sh build work", "bench-ab-linux-host.sh measure bench"])
-        self.assertTrue((results / "remote-build.log").exists())
 
     def test_every_timed_driver_builds_as_work_then_measures_alone(self):
         """TASK-368: no driver's measurement builds. Each measures in two commands of its run, its
         builds as work, then the measurement alone, which would refuse to build (FAKE_HOST_SCRIPT,
         scripts/lib/measurement.sh); perf-gate-host.sh's and soak-host.sh's through test-host.sh."""
         for driver, args, environment, outs in [
-            ("bench-host.sh", ["RESULTS"], {}, {".": "bench-linux-host.sh"}),
             ("fork-time-host.sh", ["RESULTS", "main=HEAD"], {}, {".": "fork-time-linux-host.sh"}),
             ("gets-host.sh", ["RESULTS"], {"CLADEFS_GETS_URL": "file:///gets/"},
              {".": "gets-linux-host.sh"}),
             ("gc-sweep-host.sh", ["RESULTS"], {}, {".": "gc-sweep-linux-host.sh"}),
-            ("bench-ab-host.sh", ["RESULTS"], {"CLADEFS_AB_A": "a=HEAD", "CLADEFS_AB_B": "b=same"},
-             {".": "bench-ab-linux-host.sh"}),
             ("test-host.sh", ["RESULTS"], {"CLADEFS_TEST_HOST_BENCH": "1"}, {".": "test-linux-host.sh"}),
             ("perf-gate-host.sh", ["RESULTS", "single", "density"], {},
              {"single": "test-linux-host.sh", "density": "test-linux-host.sh"}),
@@ -814,18 +779,6 @@ class Drivers(unittest.TestCase):
         self.assertEqual((results / "1024m-2c-2048w" / "jobs.txt").read_text().splitlines(),
                          ["test-linux-host.sh all work"])
         self.assertFalse(any("--bench" in call for call in fleet.calls()))
-
-    def test_an_ab_needs_its_sides(self):
-        fleet = Fleet()
-        for a, b, said in [
-            ("/src/fxdax", "b=same", "a side is NAME=COMMIT, NAME in lower-case letters, digits "
-                                     "and -: /src/fxdax\n"),
-            ("a=HEAD", "a=same", "the sides need names of their own\n"),
-        ]:
-            with self.subTest(a=a, b=b):
-                status, _, errors = fleet.run_driver("bench-ab-host.sh", "results",
-                                                     environment={"CLADEFS_AB_A": a, "CLADEFS_AB_B": b})
-                self.assertEqual((status, errors), (2, said))
 
     def test_gets_puts_its_object_under_the_runs_prefix(self):
         fleet = Fleet()
@@ -890,19 +843,39 @@ class Drivers(unittest.TestCase):
         held = f"{fleet.checkout}/target/host-runs/{run}.held"
         # The same tree on both: the workspace's checkout.
         self.assertEqual(a[1], b[1])
-        for side, phase, token in [(a, "source", "1"), (b, "target", "2")]:
+        for side, phase, token, prov in [(a, "source", "1", "1"), (b, "target", "2", "0")]:
             self.assertIn(f"CLADEFS_MIGRATE_PHASE={phase}", side)
             self.assertIn(f"CLADEFSD_TOKEN={token}", side)
             self.assertIn(f"CLADEFSD_BUCKET=file://{held}/bucket/cells", side)
             self.assertIn(f"CLADEFS_MIGRATE_BUNDLE={held}/bundle", side)
+            self.assertIn(f"CLADEFS_KMS=local://{held}/kms", side)
+            self.assertIn(f"CLADEFS_E2E_PROVISION_KMS={prov}", side)
         self.assertEqual((results / "b" / "remote.log").read_text(),
-                         "ran test-linux-host.sh fxfs-guest-migrate-dax\n"
+                         "ran test-linux-host.sh dax-disk-snapshot\n"
                          f"a VM, from {fleet.checkout}\n")
         # Nothing left of it, and one session for both runs, ended with them.
         self.assertEqual(fleet.runs(), [])
         self.assertEqual([call for call in fleet.calls() if call.startswith("session")],
                          ["session current", "session start", "session end"])
         self.assertEqual(errors.splitlines()[-1], f"Results: {results}")
+
+    def test_a_migration_with_explicit_kms_passes_it_without_provisioning(self):
+        """Hotbed review 307 #1792 & #1798: explicit CLADEFS_KMS must work under macOS /bin/bash
+        3.2 (set -u) and never request automatic KMS provisioning."""
+        fleet = Fleet()
+        results = fleet.directory / "migrated-kms"
+        status, _, errors = fleet.run_driver(
+            "migrate-host.sh", str(results),
+            environment={
+                "CLADEFS_FAKE_HOST": "migrate",
+                "CLADEFS_KMS": "local:///test/preconfigured",
+            })
+        self.assertEqual(status, 0, errors)
+        a, b = ((results / side / "ran.txt").read_text().splitlines() for side in "ab")
+        for side, phase in [(a, "source"), (b, "target")]:
+            self.assertIn(f"CLADEFS_MIGRATE_PHASE={phase}", side)
+            self.assertIn("CLADEFS_KMS=local:///test/preconfigured", side)
+            self.assertIn("CLADEFS_E2E_PROVISION_KMS=0", side)
 
     def test_a_migration_that_fails_leaves_nothing(self):
         fleet = Fleet()

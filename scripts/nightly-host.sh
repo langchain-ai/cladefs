@@ -86,7 +86,7 @@ done
 mkdir -p "$(dirname "$results")"
 mkdir "$results"
 say "measuring ${base:0:12} (base) against ${head:0:12} (head, main) into $results"
-export CLADEFS_BENCH_CASES=${CLADEFS_NIGHTLY_CASES:-bench-fs-ext4-guest-kernel bench-fs-fxfs-guest-dax bench-fork-fxfs-guest-dax-cold bench-fork-fxfs-guest-dax-warm}
+export CLADEFS_BENCH_CASES=${CLADEFS_NIGHTLY_CASES:-pgbench-ext4-dax-pmem pgbench-xfs-dax-disk}
 export CLADEFS_BENCH_GROUPS=${CLADEFS_NIGHTLY_GROUPS:-io,files,fsync,sync}
 export CLADEFS_AB_ROUNDS=${CLADEFS_NIGHTLY_ROUNDS:-3}
 export CLADEFS_BENCH_ITERATIONS=${CLADEFS_BENCH_ITERATIONS:-2}

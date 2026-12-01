@@ -51,7 +51,7 @@ fn host() {
 fn connect(path: &Path, capacity: u64) -> (CellClient, JoinHandle<()>) {
     let (stream, server) = UnixStream::pair().unwrap();
     let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
-    (CellClient::over(stream, path, Opening::Create(capacity, Kind::Fxfs)).unwrap(), served)
+    (CellClient::over(stream, path, Opening::Create(capacity, Kind::Disk)).unwrap(), served)
 }
 
 /// `len` bytes of `byte` plus their offset modulo 251.
@@ -228,7 +228,7 @@ async fn keeps_cells_in_the_buckets_their_descriptions_name() {
     let (of, keeping) =
         (cladefs_core::CellOf::Named(cell), cladefs_core::host_cell::keeping().unwrap());
     let made =
-        cladefs_core::host_cell::create_unmade(&path, 1 << 20, of, Kind::Fxfs, Some(&url), keeping)
+        cladefs_core::host_cell::create_unmade(&path, 1 << 20, of, Kind::Disk, Some(&url), keeping)
             .await
             .unwrap();
     host_fs::may_block(|| made.made().unwrap());
@@ -1447,7 +1447,7 @@ fn child_changes_its_window() {
     let stream =
         unsafe { <UnixStream as std::os::fd::FromRawFd>::from_raw_fd(connection.parse().unwrap()) };
     let client =
-        CellClient::over(stream, Path::new(&cell_dir), Opening::Create(1 << 24, Kind::Fxfs));
+        CellClient::over(stream, Path::new(&cell_dir), Opening::Create(1 << 24, Kind::Disk));
     let client = client.unwrap();
     let memory = memory(1);
     // SAFETY: The memory is this function's, and outlives the cell.
@@ -2442,96 +2442,6 @@ fn a_memory_cell_opens_again_after_a_commit_freeing_many_extents() {
     }
 }
 
-/// TASK-456.3: a memory cell's window, a VM's memory restored from it, maps nothing until faults
-/// reach it: then the runs of the tree node around each page, data and holes, as the cell's last
-/// commit has them. Two forks' windows map the daemon's one page of each extent's block, shared;
-/// a write of the guest's makes a page private in its window alone, the other's still the shared
-/// page; the windows' private pages reserve nothing in the daemon.
-#[test]
-#[cfg(target_os = "linux")]
-fn memory_windows_map_what_faults_reach_and_share_their_pages() {
-    use cladefs_wire::memory_cell::MemoryCell;
-    host();
-    let dir = tempfile::tempdir().unwrap();
-    let socket = dir.path().join("cladefsd.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    std::thread::spawn(move || serve(listener));
-    let ps = page_size();
-    // Three nodes of the tree's, the last part of one.
-    const PAGES: u64 = 400;
-    let size = PAGES * ps;
-    let memory = MemoryCell::open(&socket, &dir.path().join("memory"), size).unwrap();
-    let mut image = Vec::with_capacity(size as usize);
-    for page in 0..PAGES {
-        image.extend(pattern(page as u8, ps as usize));
-    }
-    memory.write(0, &image).unwrap();
-    memory.discard(200 * ps, 30 * ps).unwrap();
-    image[(200 * ps) as usize..(230 * ps) as usize].fill(0);
-    memory.commit().unwrap();
-    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
-    let version = memory.make_version().unwrap();
-    memory.close().unwrap();
-
-    let restore = |path: &Path| {
-        let memory_cell = MemoryCell::open_forked(&socket, path, version, size).unwrap();
-        let base = memory_noreserve(PAGES as usize);
-        // SAFETY: The memory is the test's, and outlives the memory_cell (unmapped once it goes).
-        unsafe { memory_cell.window(base, size, None) }.unwrap();
-        (memory_cell, base)
-    };
-    let ((first, a), (second, b)) = (restore(&one), restore(&two));
-    // The window's bytes from `at` to `end`, as the guest reads them.
-    let read = |base: NonNull<u8>, at: u64, end: u64| -> Vec<u8> {
-        // SAFETY: The window's memory, whose faults its memory_cell serves.
-        (at..end).map(|at| unsafe { base.as_ptr().add(at as usize).read_volatile() }).collect()
-    };
-    assert!(read(a, 0, size) == image, "the first window holds the image");
-    assert!(read(b, 0, size) == image, "the second window holds the image");
-    for page in [0, 150, 340, 399] {
-        let (at, bt) = (a.as_ptr() as usize + (page * ps) as usize, b.as_ptr() as usize);
-        let bt = bt + (page * ps) as usize;
-        assert_eq!(mapped_from(at), mapped_from(bt), "page {page} isn't shared");
-    }
-
-    cladefs_core::guest_thread_started();
-    let at = a.as_ptr() as usize + (5 * ps) as usize;
-    // SAFETY: As above, a write of the guest's.
-    unsafe { (at as *mut u8).write_volatile(0xee) };
-    let bt = b.as_ptr() as usize + (5 * ps) as usize;
-    assert_ne!(mapped_from(at), mapped_from(bt), "the write reached the shared page");
-    assert_eq!(read(a, 5 * ps, 5 * ps + 1), [0xee]);
-    assert_eq!(read(b, 5 * ps, 6 * ps), pattern(5, ps as usize), "the other window changed");
-    assert_eq!(first.private_runs().unwrap(), vec![5 * ps..6 * ps]);
-    assert_eq!(second.private_pages().unwrap(), 0);
-
-    first.close().unwrap();
-    second.close().unwrap();
-    for base in [a, b] {
-        // SAFETY: Unmaps the memory, which nothing uses any more.
-        assert_eq!(unsafe { libc::munmap(base.as_ptr().cast(), size as usize) }, 0);
-    }
-}
-
-/// `pages` pages of anonymous memory the test owns, reserving none: what a VMM maps a guest's
-/// memory as.
-#[cfg(target_os = "linux")]
-fn memory_noreserve(pages: usize) -> NonNull<u8> {
-    // SAFETY: Maps anonymous memory, which the test owns.
-    let memory = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            pages * page_size() as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
-            -1,
-            0,
-        )
-    };
-    assert_ne!(memory, libc::MAP_FAILED);
-    NonNull::new(memory.cast()).unwrap()
-}
-
 /// TASK-39.4: with a bucket, deleting a cell through the daemon deletes its cell there too,
 /// and the collector keeps what its fork needs of it.
 #[test]
@@ -2590,7 +2500,7 @@ async fn earlier_placements_open_no_cells() {
         std::fs::create_dir(&earlier).unwrap();
         let description =
             local_cell::Description { block_size: BLOCK as u32, capacity: 1 << 24, cell };
-        local_cell::create_host(&earlier, description, "memory:///cells", Kind::Fxfs).unwrap();
+        local_cell::create_host(&earlier, description, "memory:///cells", Kind::Disk).unwrap();
         local_cell::made_host(&earlier).unwrap();
         OpenCell::place(&earlier, 3).unwrap();
     });
@@ -2905,7 +2815,7 @@ async fn control_takes_cells_at_the_placements_given() {
         path("first"),
         1 << 24,
         new,
-        (Some(5), Kind::Fxfs, None, None, false),
+        (Some(5), Kind::Disk, None, None, false),
     );
     let cell = control(made).unwrap();
     let extent = ExtentId { cell: cell.id, sequence: 1 };
@@ -2914,19 +2824,22 @@ async fn control_takes_cells_at_the_placements_given() {
     first.commit(Some(b"placed at 5")).unwrap();
     drop(first);
     assert_eq!(control(crate::cells::sync(crate::Daemon::process(), path("first"))), Ok(()));
-    // A copy beside the daemon, as cladefsctl's without it, placed at 6.
-    cladefs_core::open_cell::Opening::here()
+    // A copy beside the daemon, as cladefsctl's without it, placed at 6: recovers Kind::Disk
+    // from the bucket head (hotbed review 292 finding 1703).
+    let taken_beside = cladefs_core::open_cell::Opening::here()
         .unwrap()
         .take(path("second"), 1 << 24, cell, Some(6))
         .await
         .unwrap();
+    assert_eq!(taken_beside.kind(), Some(Kind::Disk));
+    taken_beside.close().await;
     // One through the daemon, placed at 7.
     let taken = crate::cells::create(
         crate::Daemon::process(),
         path("third"),
         1 << 24,
         cell,
-        (Some(7), Kind::Fxfs, None, None, false),
+        (Some(7), Kind::Disk, None, None, false),
     );
     assert_eq!(control(taken), Ok(cell));
     let third = CellClient::connect(&socket, path("third"), 1 << 24).unwrap();
@@ -2947,7 +2860,7 @@ fn tenants_arenas_go_with_them() {
     let (stream, server) = UnixStream::pair().unwrap();
     let served = std::thread::spawn(move || serve_connection(server, tenant));
     let client =
-        CellClient::over(stream, &dir.path().join("store"), Opening::Create(1 << 24, Kind::Fxfs))
+        CellClient::over(stream, &dir.path().join("store"), Opening::Create(1 << 24, Kind::Disk))
             .unwrap();
     let extent = ExtentId { cell: client.cell(), sequence: 1 };
     client.write(extent, 0, &[VolatileSlice::from(&pattern(4, ps)[..])]).unwrap();
@@ -3582,17 +3495,11 @@ fn metrics_are_there_before_any_cell_opens() {
         format!("cladefsd_grpc_server_calls_total{{{peer}}}"),
         format!("cladefsd_grpc_client_calls_total{{{peer}}}"),
         format!("cladefsd_grpc_client_duration_seconds_bucket{{{peer},le=\"+Inf\"}}"),
-        "cladefsd_grpc_server_calls_total{service=\"cladefs.mount.v1.Mount\",method=\"unknown\"}"
-            .to_owned(),
         "cladefsd_migrations{state=\"moving\"}".to_owned(),
         "cladefsd_migrations{state=\"taking\"}".to_owned(),
         "cladefsd_migrations_total{outcome=\"aborted\"}".to_owned(),
         "cladefsd_migration_rounds_total".to_owned(),
         "cladefsd_migration_sent_bytes_total".to_owned(),
-        "cladefsd_mount_cells{state=\"attached\"}".to_owned(),
-        "cladefsd_mount_requests_total".to_owned(),
-        "cladefsd_mount_request_errors_total".to_owned(),
-        "cladefsd_mount_attaches_total".to_owned(),
         "cladefsd_page_cache_flush_stalls_total".to_owned(),
         "cladefsd_memory_full".to_owned(),
         "cladefsd_memory_pressure".to_owned(),
@@ -3915,7 +3822,7 @@ fn vm_processes_are_handed_their_memory_read_only() {
     );
     let open = Header::new(OPEN, 1)
         .with_body(&OpenBody { capacity: 1 << 24, version: VERSION, ..Default::default() })
-        .with_flags(OPEN_CREATE);
+        .with_flags(OPEN_CREATE | OPEN_DISK);
     let path = dir.path().join("store");
     let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     payload.push(0);
@@ -4366,7 +4273,7 @@ fn window_mappings_past_a_messages_payload_arrive() {
             sender.send(reply, &payload, &fds).unwrap();
         }
     });
-    let client = CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Fxfs));
+    let client = CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Disk));
     let client = client.unwrap();
     let size = count * ps;
     // SAFETY: Reserves the window's memory, which the test leaks: the window maps it while the
@@ -4428,7 +4335,7 @@ fn requests_failed_by_the_daemons_going_find_it_gone() {
             sender.send(reply, &payload, &fds).unwrap();
         }
     });
-    let client = CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Fxfs));
+    let client = CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Disk));
     let client = client.unwrap();
     // What the failed request does comes before the rest of the connection's end.
     let _slow = fail::FailGuard::new("client::requests_failed", "sleep(200)").unwrap();
@@ -4489,7 +4396,7 @@ fn raw_connection(
     );
     let open = Header::new(OPEN, 1)
         .with_body(&OpenBody { capacity, version: VERSION, ..Default::default() })
-        .with_flags(OPEN_CREATE);
+        .with_flags(OPEN_CREATE | OPEN_DISK);
     let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     payload.push(0);
     payload.extend_from_slice(cladefs_core::BUILD_COMMIT.as_bytes());
@@ -4826,7 +4733,7 @@ fn connections_open_one_cell_at_a_time() {
     let open = |id| {
         Header::new(OPEN, id)
             .with_body(&OpenBody { capacity: 1 << 24, version: VERSION, ..Default::default() })
-            .with_flags(OPEN_CREATE)
+            .with_flags(OPEN_CREATE | OPEN_DISK)
     };
     let open_payload = |path: &Path| {
         let mut payload = path.as_os_str().as_bytes().to_vec();
@@ -4880,7 +4787,7 @@ fn tenants_connections_are_bounded() {
     let (ours, theirs) = UnixStream::pair().unwrap();
     let serving = std::thread::spawn(move || serve_connection(theirs, default_tenant().unwrap()));
     let first =
-        CellClient::over(ours, &dir.path().join("first"), Opening::Create(1 << 20, Kind::Fxfs));
+        CellClient::over(ours, &dir.path().join("first"), Opening::Create(1 << 20, Kind::Disk));
     let first = first.unwrap();
     let connected: Vec<UnixStream> = (1..TENANTS).map(|_| connect_queued(&socket)).collect();
     let past = connect_queued(&socket);
@@ -5494,7 +5401,7 @@ fn daemons_of_other_wire_versions_are_refused() {
         served
     });
     let refused =
-        CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Fxfs));
+        CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Disk));
     let refused = refused.err().expect("a daemon of another wire version refused");
     assert_eq!(refused.errno(), Some(Errno::EPROTONOSUPPORT));
     assert_eq!(
@@ -5578,7 +5485,7 @@ fn openings_fail_on_refusals_of_what_they_ask() {
         }
         served
     });
-    let client = CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Fxfs))
+    let client = CellClient::over(stream, Path::new("store"), Opening::Create(1 << 20, Kind::Disk))
         .expect("opening sends OPEN alone");
     let mut buf = vec![0u8; BLOCK];
     let err = client
@@ -6800,7 +6707,7 @@ fn opens_race_the_exit_of_the_vm_process_writing_their_cell() {
                     let (stream, server) = UnixStream::pair().unwrap();
                     let tenant = default_tenant().unwrap();
                     let served = std::thread::spawn(move || serve_connection(server, tenant));
-                    match CellClient::over(stream, &path, Opening::Create(1 << 24, Kind::Fxfs)) {
+                    match CellClient::over(stream, &path, Opening::Create(1 << 24, Kind::Disk)) {
                         Ok(client) => {
                             won.store(true, Ordering::SeqCst);
                             break Ok((client, served));
@@ -7223,7 +7130,7 @@ fn whatever_a_vm_process_says_harms_no_other() {
     // or of the other tenant's, naming either of its cells.
     let opening = prop_oneof![
         (0u64..4, any::<bool>()).prop_map(|(client, creating)| {
-            let flags = if creating { OPEN_CREATE } else { 0 };
+            let flags = if creating { OPEN_CREATE | OPEN_DISK } else { 0 };
             (
                 OPEN,
                 flags,
@@ -7781,13 +7688,18 @@ fn imports_read_what_they_made_from_the_hosts_cache() {
     let ranged = || bucket.stats().requests(Request::GetRange);
     let before = ranged();
     let path = dir.path().join("store");
-    control(crate::cells::import(
+    control(crate::cells::import_disk(
         crate::Daemon::process(),
         path.clone(),
-        256 << 20,
+        320 << 20,
         image,
         None,
         0,
+        cladefs_fs::import::DiskImportOptions {
+            fs: cladefs_fs::import::DiskFs::Xfs,
+            make_version: false,
+            ephemeral: false,
+        },
     ))
     .unwrap();
     // Before TASK-407, three: a footer as the cell's writer took its cell, made, its fence's;
@@ -8683,7 +8595,7 @@ fn large_writes_waiting_for_replies_do_not_gather_unbounded_payloads() {
     });
 
     let client = Arc::new(
-        CellClient::over(stream, Path::new("store"), Opening::Create(1 << 24, Kind::Fxfs)).unwrap(),
+        CellClient::over(stream, Path::new("store"), Opening::Create(1 << 24, Kind::Disk)).unwrap(),
     );
     // One 4 KiB page aliased 1024 times to make a 4 MiB write without allocating 4 MiB.
     let page = vec![0xab; 4096];
@@ -9157,7 +9069,7 @@ fn promote_ephemeral_fork_and_standalone_into_bucket() {
         &solo_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9202,7 +9114,7 @@ fn promote_ephemeral_precopy_while_open_and_abort() {
         &path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9287,7 +9199,7 @@ fn promote_ephemeral_precopy_while_open_and_abort() {
         &repro_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9305,7 +9217,7 @@ fn promote_ephemeral_precopy_while_open_and_abort() {
         &abort_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9367,7 +9279,7 @@ fn promote_ephemeral_crash_recovery_and_refusals() {
         &crash_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9432,7 +9344,7 @@ fn promote_ephemeral_review_236_regressions() {
         &tok_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9483,7 +9395,7 @@ fn promote_ephemeral_review_236_regressions() {
         &abort_tok_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9576,7 +9488,7 @@ fn promote_ephemeral_review_236_regressions() {
         &budget_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9617,7 +9529,7 @@ fn audit_promote_failed_after_promoting_marker_blocks_delete_cell_forever() {
         &cell_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9655,7 +9567,7 @@ fn delete_cell_refuses_promoting_marker_when_bucket_head_already_promoted() {
         &cell_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9718,7 +9630,7 @@ fn promote_standalone_without_ephemeral_journal() {
         &cell_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9808,7 +9720,7 @@ fn promote_ephemeral_review_241_daemon_regressions() {
         &restart_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9831,7 +9743,7 @@ fn promote_ephemeral_review_241_daemon_regressions() {
         &corrupt_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9854,7 +9766,7 @@ fn promote_ephemeral_review_241_daemon_regressions() {
         &retry_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -9943,7 +9855,7 @@ fn flush_behind_must_survive_transient_flush_error() {
         &store,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::Disk,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -10140,4 +10052,115 @@ fn closed_disk_cell_resize_grows_block_device() {
         .unwrap();
         cladefs_core::open_cell::release(reopened).await;
     });
+}
+
+/// Hotbed review 292 finding 1692: the VM wire refuses both persistent and ephemeral `Kind::Fxfs`
+/// cell creation with `ENOTSUP` against absent paths, allocating no cell directory.
+#[test]
+fn vm_wire_refuses_new_fxfs_cells_at_absent_paths() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, opening) in [
+        ("persistent", Opening::Create(64 << 20, Kind::Fxfs)),
+        ("ephemeral", Opening::CreateEphemeral(64 << 20, Kind::Fxfs)),
+    ] {
+        let cell_path = dir.path().join(name);
+        let (stream, server) = UnixStream::pair().unwrap();
+        let served =
+            std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+        let err = CellClient::over(stream, &cell_path, opening)
+            .err()
+            .expect("expected ENOTSUP for retired Kind::Fxfs wire creation");
+        assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{name}: {err:#}");
+        assert!(!cell_path.exists(), "{name}: refused wire open must not create cell directory");
+        served.join().unwrap();
+    }
+}
+
+/// TASK-456.3, hotbed review 301 finding 1771: `MemoryCell::open_forked` + `MemoryCell::window`
+/// shares identical backing pages across live forks and diverges privately on guest stores.
+#[cfg(target_os = "linux")]
+#[test]
+fn memory_windows_map_what_faults_reach_and_share_their_pages() {
+    use cladefs_wire::memory_cell::MemoryCell;
+    use std::ptr::NonNull;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+    let ps = page_size();
+    // Three nodes of the tree's, the last part of one.
+    const PAGES: u64 = 400;
+    let size = PAGES * ps;
+    let memory = MemoryCell::open(&socket, &dir.path().join("memory"), size).unwrap();
+    let mut image = Vec::with_capacity(size as usize);
+    for page in 0..PAGES {
+        image.extend(pattern(page as u8, ps as usize));
+    }
+    memory.write(0, &image).unwrap();
+    memory.discard(200 * ps, 30 * ps).unwrap();
+    image[(200 * ps) as usize..(230 * ps) as usize].fill(0);
+    memory.commit().unwrap();
+    let (one, two) = (dir.path().join("one"), dir.path().join("two"));
+    let version = memory.make_version().unwrap();
+    memory.close().unwrap();
+
+    let restore = |path: &Path| {
+        let memory_cell = MemoryCell::open_forked(&socket, path, version, size).unwrap();
+        let base = memory_noreserve(PAGES as usize);
+        // SAFETY: The memory is the test's, and outlives the memory_cell (unmapped once it goes).
+        unsafe { memory_cell.window(base, size, None) }.unwrap();
+        (memory_cell, base)
+    };
+    let ((first, a), (second, b)) = (restore(&one), restore(&two));
+    // The window's bytes from `at` to `end`, as the guest reads them.
+    let read = |base: NonNull<u8>, at: u64, end: u64| -> Vec<u8> {
+        // SAFETY: The window's memory, whose faults its memory_cell serves.
+        (at..end).map(|at| unsafe { base.as_ptr().add(at as usize).read_volatile() }).collect()
+    };
+    assert!(read(a, 0, size) == image, "the first window holds the image");
+    assert!(read(b, 0, size) == image, "the second window holds the image");
+    for page in [0, 150, 340, 399] {
+        let (at, bt) = (a.as_ptr() as usize + (page * ps) as usize, b.as_ptr() as usize);
+        let bt = bt + (page * ps) as usize;
+        assert_eq!(mapped_from(at), mapped_from(bt), "page {page} isn't shared");
+    }
+
+    cladefs_core::guest_thread_started();
+    let at = a.as_ptr() as usize + (5 * ps) as usize;
+    // SAFETY: As above, a write of the guest's.
+    unsafe { (at as *mut u8).write_volatile(0xee) };
+    let bt = b.as_ptr() as usize + (5 * ps) as usize;
+    assert_ne!(mapped_from(at), mapped_from(bt), "the write reached the shared page");
+    assert_eq!(read(a, 5 * ps, 5 * ps + 1), [0xee]);
+    assert_eq!(read(b, 5 * ps, 6 * ps), pattern(5, ps as usize), "the other window changed");
+    assert_eq!(first.private_runs().unwrap(), vec![5 * ps..6 * ps]);
+    assert_eq!(second.private_pages().unwrap(), 0);
+
+    first.close().unwrap();
+    second.close().unwrap();
+    for base in [a, b] {
+        // SAFETY: Unmaps the memory, which nothing uses any more.
+        assert_eq!(unsafe { libc::munmap(base.as_ptr().cast(), size as usize) }, 0);
+    }
+}
+
+/// `pages` pages of anonymous memory the test owns, reserving none: what a VMM maps a guest's
+/// memory as.
+#[cfg(target_os = "linux")]
+fn memory_noreserve(pages: usize) -> std::ptr::NonNull<u8> {
+    // SAFETY: Maps anonymous memory, which the test owns.
+    let memory = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            pages * page_size() as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        )
+    };
+    assert_ne!(memory, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    std::ptr::NonNull::new(memory.cast()).unwrap()
 }

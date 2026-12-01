@@ -562,7 +562,6 @@ fn on_kms_revoked_on(
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
     let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
     let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
-    invoke_forget_cells(Arc::new(matches.clone()));
     let (bytes, extents) = host.cache().forget(matches);
     if stores > 0 || bytes > 0 || rings > 0 || kept > 0 {
         log::warn!(
@@ -620,26 +619,6 @@ pub mod testing {
     }
 }
 
-/// The cells a forget covers, owned, so that what is told it can ask of a cell it learns of later
-/// (`cladefs_fuse`'s attaches in flight, board 14794).
-pub type ForgottenScope = Arc<dyn Fn(crate::CellId) -> bool + Send + Sync>;
-
-/// Hook registered by `cladefs_fuse::server` so forgetting/shredding cells also halts and
-/// invalidates any FUSE-mounted slots in this process (outside the simulation: FUSE mounts do not
-/// run under madsim).
-static FORGET_CELLS_HOOK: std::sync::OnceLock<fn(ForgottenScope)> = std::sync::OnceLock::new();
-
-/// Registers the FUSE-mount forget callback called when cells or tenant keys are forgotten.
-pub fn register_forget_cells(hook: fn(ForgottenScope)) {
-    let _ = FORGET_CELLS_HOOK.set(hook);
-}
-
-fn invoke_forget_cells(scope: ForgottenScope) {
-    if let Some(hook) = FORGET_CELLS_HOOK.get() {
-        hook(scope);
-    }
-}
-
 /// cladefs: what a host forgot of a tenant's or a cell's keys, told to ([`forget`], TASK-411.7).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Forgotten {
@@ -684,10 +663,6 @@ pub fn forget_on(host: &crate::Host, scope: keys::Scope, why: &str) -> Forgotten
     let halted = format!("as {scope}'s keys are forgotten: {why}");
     let stores =
         crate::halt::halt_cells_on(host, |cell| scope.covers(cell), Errno::EACCES, &halted);
-    // cladefs: halt any FUSE mount slots serving cells in `scope` and invalidate their kernel
-    // inodes and dentries so cached file pages are dropped immediately (TASK-562, board 2520,
-    // board 2704).
-    invoke_forget_cells(Arc::new(move |cell| scope.covers(cell)));
     let (bytes, extents) = host.cache().forget(|cell| scope.covers(cell));
     let forgotten = Forgotten { stores, rings, kept, extents, bytes };
     log::warn!("cladefs: {scope}'s keys forgotten, {why}: {forgotten:?}");
@@ -3661,7 +3636,7 @@ mod tests {
             std::fs::create_dir(path).unwrap();
             let description =
                 local_cell::Description { block_size: BLOCK as u32, capacity: 1 << 30, cell };
-            let kind = bucket_cell::cell::Kind::Fxfs;
+            let kind = bucket_cell::cell::Kind::Disk;
             local_cell::create_host(path, description, &url_of(bucket), kind).unwrap();
             local_cell::made_host(path).unwrap();
         });

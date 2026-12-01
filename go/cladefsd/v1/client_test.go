@@ -15,7 +15,6 @@ import (
 	"testing"
 
 	cladefsdv1 "github.com/semistrict/cladefs/go/cladefsd/v1"
-	mountv1 "github.com/semistrict/cladefs/go/mount/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health"
@@ -30,15 +29,6 @@ import (
 // and ListCells answers past gRPC's default limit of a message, 4 MiB.
 type fake struct {
 	cladefsdv1.UnimplementedCladefsdServer
-}
-
-// fakeMount serves the FUSE mount's Mount service, its List of one cell.
-type fakeMount struct {
-	mountv1.UnimplementedMountServer
-}
-
-func (fakeMount) List(context.Context, *mountv1.ListRequest) (*mountv1.ListResponse, error) {
-	return &mountv1.ListResponse{Cells: []*mountv1.AttachedCell{{Tenant: 1, Cell: 42}}}, nil
 }
 
 // large is how large GetStats's and ListCells's answers are, past gRPC's default limit of a
@@ -131,7 +121,6 @@ func serve(t *testing.T) string {
 	server := grpc.NewServer()
 	cladefsdv1.RegisterCladefsdServer(server, fake{})
 	healthpb.RegisterHealthServer(server, health.NewServer())
-	mountv1.RegisterMountServer(server, fakeMount{})
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 	return socket
@@ -161,14 +150,6 @@ func TestCalls(t *testing.T) {
 	}
 	if health.Status != healthpb.HealthCheckResponse_SERVING {
 		t.Errorf("health = %v, want SERVING", health.Status)
-	}
-	// The FUSE mount's Mount service, on the same connection (board 8587).
-	listed, err := client.Mount.List(t.Context(), &mountv1.ListRequest{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(listed.Cells) != 1 || listed.Cells[0].Cell != 42 {
-		t.Errorf("Mount.List = %v, want cell 42 alone", listed.Cells)
 	}
 }
 

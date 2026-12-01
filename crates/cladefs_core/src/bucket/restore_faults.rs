@@ -164,7 +164,7 @@ impl Hosts {
                     capacity: 1 << 30,
                     cell: source.cell(),
                 };
-                let kind = bucket_cell::cell::Kind::Fxfs;
+                let kind = bucket_cell::cell::Kind::Disk;
                 host_fs::may_block(|| {
                     OpenCell::create_at_version(&path, (&url, kind), description, version)
                 })

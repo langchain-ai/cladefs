@@ -58,8 +58,115 @@ pub(crate) const MAX_CACHED_NODES: usize = 4096;
 /// die. Avoids re-reading recently written extents' owner blocks from the cell on every commit.
 const MAX_CACHED_OWNERS: usize = 32768;
 
-/// A node's children: a ref, or a hole, for each of `fanout`, holes past the tree's end.
-type Node = Box<[Option<Ref>]>;
+/// Maximum pooled recycled node blocks kept on [`Tree`] to avoid per-flush heap alloc/free.
+const MAX_NODE_POOL: usize = 128;
+
+/// A cached radix-tree node stored directly in its on-disk encoded block form alongside its live
+/// child count (board 15419): uses 25% less memory than `Box<[Option<Ref>]>` at 4 KiB blocks,
+/// patches changed slots in place, and copies straight into `Plan::data` with no re-encoding.
+struct Node {
+    block: Box<[u8]>,
+    live: u32,
+}
+
+impl Node {
+    fn empty(block_size: usize, level: u32, index: u64, pool: &mut Vec<Box<[u8]>>) -> Self {
+        let mut block = pool.pop().unwrap_or_else(|| vec![0; block_size].into_boxed_slice());
+        format::init_node_block(&mut block, level, index);
+        Self { block, live: 0 }
+    }
+
+    fn clone_pooled(&self, pool: &mut Vec<Box<[u8]>>) -> Self {
+        let mut block = pool.pop().unwrap_or_else(|| vec![0; self.block.len()].into_boxed_slice());
+        block.copy_from_slice(&self.block);
+        Self { block, live: self.live }
+    }
+
+    #[inline]
+    fn get(&self, slot: usize) -> Option<Ref> {
+        format::read_ref_slot(&self.block, slot)
+    }
+
+    #[inline]
+    fn set(&mut self, slot: usize, val: Option<Ref>) {
+        let prev = format::slot_is_some(&self.block, slot);
+        let next = val.is_some();
+        if prev != next {
+            if next {
+                self.live += 1;
+            } else {
+                self.live -= 1;
+            }
+        }
+        format::encode_ref_slot(&mut self.block, slot, val);
+    }
+
+    fn clear_range(&mut self, range: Range<usize>) {
+        for slot in range {
+            if format::slot_is_some(&self.block, slot) {
+                self.live -= 1;
+                format::encode_ref_slot(&mut self.block, slot, None);
+            }
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.live == 0
+    }
+}
+
+/// Source of a chunk being written during [`Pages::plan`], avoiding per-flush `BTreeMap` allocation.
+#[derive(Clone, Copy)]
+enum ChunkSource {
+    Dirty(usize),
+    Rewritten(usize),
+    Hole,
+}
+
+/// Maximum per-vector capacity retained in [`PlanScratch`] across flushes so a large discard or
+/// bulk write never pins planning memory for the lifetime of the disk (review 299).
+const MAX_SCRATCH_CAP: usize = 4096;
+
+/// Reusable scratch containers for [`Pages::plan`] (board 15419).
+#[derive(Default)]
+struct PlanScratch {
+    written: Vec<(u64, ChunkSource)>,
+    rebuilt: Vec<Place>,
+    level_cur: Vec<u64>,
+    level_next: Vec<u64>,
+    left: Vec<Place>,
+    parents: Vec<Place>,
+    touched: Vec<(ExtentId, u32, u32)>,
+    live_rem: Vec<u32>,
+    uncached: Vec<(ExtentId, u32)>,
+    chunk_refs: Vec<(u64, Option<Ref>)>,
+    rebuilt_nodes: Vec<(Place, Option<usize>)>,
+    patches: Vec<(usize, usize)>,
+}
+
+impl PlanScratch {
+    fn clear_and_trim(&mut self) {
+        fn reset<T>(v: &mut Vec<T>) {
+            v.clear();
+            if v.capacity() > MAX_SCRATCH_CAP {
+                v.shrink_to(MAX_SCRATCH_CAP);
+            }
+        }
+        reset(&mut self.written);
+        reset(&mut self.rebuilt);
+        reset(&mut self.level_cur);
+        reset(&mut self.level_next);
+        reset(&mut self.left);
+        reset(&mut self.parents);
+        reset(&mut self.touched);
+        reset(&mut self.live_rem);
+        reset(&mut self.uncached);
+        reset(&mut self.chunk_refs);
+        reset(&mut self.rebuilt_nodes);
+        reset(&mut self.patches);
+    }
+}
 
 /// A tree node's place: its level, and its index at that level.
 type Place = (u32, u64);
@@ -155,6 +262,8 @@ struct Tree {
     /// The nodes read, or written by a commit: their last-used tick and children, bounded by
     /// `max_nodes` via [`Self::trim_keeping`] (board 11677).
     nodes: HashMap<Place, (u64, Node)>,
+    /// Recycled `block_size`-byte buffers from replaced or evicted nodes (board 15419).
+    node_pool: Vec<Box<[u8]>>,
     /// Monotonic recency counter for LRU eviction of clean cached nodes.
     tick: u64,
     /// Maximum cached nodes retained after a lookup/visit/apply completes.
@@ -162,6 +271,11 @@ struct Tree {
 }
 
 impl Tree {
+    fn recycle(&mut self, node: Node) {
+        if self.node_pool.len() < MAX_NODE_POOL {
+            self.node_pool.push(node.block);
+        }
+    }
     fn height(&self) -> u32 {
         self.counts.len() as u32 - 1
     }
@@ -209,7 +323,9 @@ impl Tree {
             evictable.truncate(excess);
         }
         for (_, _, place) in evictable {
-            self.nodes.remove(&place);
+            if let Some((_, old)) = self.nodes.remove(&place) {
+                self.recycle(old);
+            }
         }
     }
 
@@ -229,7 +345,7 @@ impl Tree {
             return self.top;
         }
         let (_, node) = self.nodes.get(&self.parent(place)).expect("the node above a lookup read");
-        node[(place.1 % self.fanout) as usize]
+        node.get((place.1 % self.fanout) as usize)
     }
 
     /// Reads the nodes of `places`, and those above them, that it hasn't read: a level at a time,
@@ -240,24 +356,27 @@ impl Tree {
         places: impl IntoIterator<Item = Place>,
     ) -> Result<(), Error> {
         let now = self.next_tick();
-        let mut wanted: BTreeSet<Place> = BTreeSet::new();
+        let mut wanted: Option<BTreeSet<Place>> = None;
         for place in places {
             let mut place = place;
             while place.0 >= 1 && self.has(place) {
                 if let Some((used, _)) = self.nodes.get_mut(&place) {
+                    if *used == now {
+                        break;
+                    }
                     *used = now;
                     place = self.parent(place);
                     continue;
                 }
-                if !wanted.insert(place) {
+                if !wanted.get_or_insert_with(BTreeSet::new).insert(place) {
                     break;
                 }
                 place = self.parent(place);
             }
         }
-        if wanted.is_empty() {
+        let Some(wanted) = wanted else {
             return Ok(());
-        }
+        };
         for level in (1..=self.height()).rev() {
             let reads: Vec<(u64, Option<Ref>)> = (wanted.range((level, 0)..=(level, u64::MAX)))
                 .map(|&(_, index)| (index, self.at((level, index))))
@@ -266,20 +385,23 @@ impl Tree {
             let children = self.counts[level as usize - 1];
             let mut read = futures::stream::iter(reads)
                 .map(|(index, at)| async move {
-                    let mut node: Node = vec![None; fanout as usize].into();
-                    if let Some(at) = at {
-                        let mut block = vec![0; block_size];
+                    let mut block = vec![0; block_size].into_boxed_slice();
+                    let live = if let Some(at) = at {
                         read_block(device, at.extent, at.block, &mut block).await?;
                         let count = (children - index * fanout).min(fanout) as usize;
-                        let refs = format::decode_node(&block, level, index, count)?;
-                        node[..count].copy_from_slice(&refs);
-                    }
-                    Ok::<_, Error>((index, node))
+                        format::validate_node_block(&mut block, level, index, count)?
+                    } else {
+                        format::init_node_block(&mut block, level, index);
+                        0
+                    };
+                    Ok::<_, Error>((index, Node { block, live }))
                 })
                 .buffered(READS_IN_FLIGHT);
             while let Some(read) = read.next().await {
                 let (index, node) = read?;
-                self.nodes.insert((level, index), (now, node));
+                if let Some((_, old)) = self.nodes.insert((level, index), (now, node)) {
+                    self.recycle(old);
+                }
             }
         }
         Ok(())
@@ -313,13 +435,15 @@ impl Tree {
             for batch in nodes.chunks(chunk_len) {
                 self.load(device, batch.iter().map(|&index| (level, index))).await?;
                 for &index in batch {
-                    for (slot, child) in self.nodes[&(level, index)].1.iter().enumerate() {
-                        let child_index = index * self.fanout + slot as u64;
-                        let (first, last) = boundary[level as usize - 1];
-                        if let Some(child) = child
-                            && (first..=last).contains(&child_index)
-                        {
-                            visit((level - 1, child_index), *child);
+                    let node = &self.nodes[&(level, index)].1;
+                    let (first, last) = boundary[level as usize - 1];
+                    let base = index * self.fanout;
+                    let slot_start = first.saturating_sub(base) as usize;
+                    let slot_end = ((last + 1).saturating_sub(base)).min(self.fanout) as usize;
+                    for slot in slot_start..slot_end {
+                        if let Some(child) = node.get(slot) {
+                            let child_index = base + slot as u64;
+                            visit((level - 1, child_index), child);
                             if level > 1 {
                                 below.push(child_index);
                             }
@@ -398,8 +522,15 @@ pub(crate) struct Pages {
     /// in this session. Avoids scanning all owners of a large extent on every single-block update.
     live_counts: HashMap<ExtentId, u32>,
     /// An extent with `live * sparse_denom < blocks` is scheduled for compaction on the next
-    /// commit (default 2 = < 50% live; F_DISK raises this to 4 = < 25% live to cut write amp).
+    /// commit (default 2 = < 50% live; F_DISK raises this to 8 = < 12.5% live to cut write amp,
+    /// board 15418).
     sparse_denom: u64,
+    /// Reusable backing storage for `Plan::data`, recycled in `Pages::apply` (capped at 16 MiB).
+    plan_data: Vec<u8>,
+    /// Reusable backing storage for `Plan::owners`, recycled in `Pages::apply` (capped at 16 MiB).
+    plan_owners: Vec<Owner>,
+    /// Reusable planning scratch containers (board 15419).
+    scratch: PlanScratch,
 }
 
 #[derive(Default)]
@@ -565,6 +696,7 @@ impl Pages {
             top: root.top,
             counts,
             nodes: HashMap::new(),
+            node_pool: Vec::new(),
             tick: 0,
             max_nodes: MAX_CACHED_NODES,
         };
@@ -584,6 +716,9 @@ impl Pages {
             owners: OwnerCache::default(),
             live_counts: HashMap::new(),
             sparse_denom: 2,
+            plan_data: Vec::new(),
+            plan_owners: Vec::new(),
+            scratch: PlanScratch::default(),
         })
     }
 
@@ -676,6 +811,7 @@ impl Pages {
             top: self.tree.top,
             counts: self.tree.counts.clone(),
             nodes: HashMap::new(),
+            node_pool: Vec::new(),
             tick: 0,
             max_nodes: self.tree.max_nodes,
         };
@@ -1304,95 +1440,145 @@ impl Pages {
         }
         let sparse_chunks = rewritten.len() as u64;
         let plan_sparse_ns = sparse_t0.elapsed().as_nanos() as u64;
-        let holes = self.holes.iter().flat_map(|range| range.clone().map(|index| (index, None)));
-        let dirty_slices = self
-            .dirty
-            .iter()
-            .map(|(&index, &off)| (index, Some(&self.dirty_buf[off..off + block_size])));
-        let rewritten_slices = rewritten.iter().map(|(&index, chunk)| (index, Some(&chunk[..])));
-        let written: BTreeMap<u64, Option<&[u8]>> =
-            dirty_slices.chain(rewritten_slices).chain(holes).collect();
+        let mut scratch = std::mem::take(&mut self.scratch);
+        scratch.written.clear();
+        scratch.written.reserve(self.dirty.len());
+        for (&index, &off) in &self.dirty {
+            scratch.written.push((index, ChunkSource::Dirty(off)));
+        }
+        let mut rewritten_chunks: Vec<Box<[u8]>> = Vec::new();
+        let mut needs_sort = false;
+        if !rewritten.is_empty() {
+            needs_sort = true;
+            rewritten_chunks.reserve(rewritten.len());
+            for (index, chunk) in rewritten {
+                let idx = rewritten_chunks.len();
+                rewritten_chunks.push(chunk);
+                scratch.written.push((index, ChunkSource::Rewritten(idx)));
+            }
+        }
+        if !self.holes.is_empty() {
+            needs_sort = true;
+            for range in &self.holes {
+                for index in range.clone() {
+                    scratch.written.push((index, ChunkSource::Hole));
+                }
+            }
+        }
+        if needs_sort {
+            scratch.written.sort_unstable_by_key(|&(index, _)| index);
+        }
 
         // The nodes to write: above each chunk written, along the end's path if the tree's shape
         // changed, above chunks the last commit had that are cut, and the live nodes of sparse
-        // extents, with what is above them. Not above chunks past what the last commit had: holes
-        // there and then, which only the nodes above them as written name.
-        let mut rebuilt = BTreeSet::new();
-        let above = |rebuilt: &mut BTreeSet<Place>, level: u32, index: u64| {
-            let mut index = index;
-            for at in level..=height {
-                rebuilt.insert((at, index));
-                index /= fanout;
+        // extents, with what is above them. Built level by level from unique indices so large
+        // discards never materialize duplicate ancestor paths (review 299).
+        scratch.rebuilt.clear();
+        scratch.level_cur.clear();
+        for &(index, _) in &scratch.written {
+            let parent = index / fanout;
+            if scratch.level_cur.last().copied() != Some(parent) {
+                scratch.level_cur.push(parent);
             }
-        };
-        for index in written.keys() {
-            above(&mut rebuilt, 1, index / fanout);
         }
         if n > 0 && (n != old_n || height != old_height || self.cut < old_n) {
-            above(&mut rebuilt, 1, (n - 1) / fanout);
+            scratch.level_cur.push((n - 1) / fanout);
         }
-        let mut left = BTreeSet::new();
+        scratch.left.clear();
         if self.cut < old_n {
             self.tree
                 .visit(device, self.cut..u64::MAX, |place @ (level, index), _| {
                     if !in_new(place) || level == 0 {
-                        left.insert(place);
+                        scratch.left.push(place);
                     }
                     if level == 0 && index < n {
-                        above(&mut rebuilt, 1, index / fanout);
+                        scratch.level_cur.push(index / fanout);
                     }
                 })
                 .await?;
         }
-        for (level, index) in forced {
-            above(&mut rebuilt, level, index);
-        }
-        // A tree grown taller keeps its old top as the first node of its level: the nodes above
-        // it, new, name it. Grown by a level, the end's path holds them; by more, it need not.
-        if height > old_height && old_height > 0 {
-            above(&mut rebuilt, old_height + 1, 0);
+        let mut forced_iter = forced.into_iter().peekable();
+        for level in 1..=height {
+            while let Some((_, idx)) = forced_iter.next_if(|&(l, _)| l == level) {
+                scratch.level_cur.push(idx);
+            }
+            // A tree grown taller keeps its old top as the first node of its level: the nodes above
+            // it, new, name it. Grown by a level, the end's path holds them; by more, it need not.
+            if level == old_height + 1 && old_height > 0 {
+                scratch.level_cur.push(0);
+            }
+            scratch.level_cur.sort_unstable();
+            scratch.level_cur.dedup();
+            scratch.level_next.clear();
+            for &idx in &scratch.level_cur {
+                scratch.rebuilt.push((level, idx));
+                let parent = idx / fanout;
+                if scratch.level_next.last().copied() != Some(parent) {
+                    scratch.level_next.push(parent);
+                }
+            }
+            std::mem::swap(&mut scratch.level_cur, &mut scratch.level_next);
         }
 
         // What the commit replaces or leaves: everything it places, the chunks cut, and the nodes
         // past its shape. Read, with what the nodes rewritten name now.
-        left.extend(written.keys().map(|index| (0, *index)));
-        left.extend(rebuilt.iter().copied());
-        let parents: Vec<Place> = (left.iter().map(|place| self.tree.parent(*place)))
-            .chain(rebuilt.iter().copied())
-            .collect();
-        self.tree.load(device, parents).await?;
-        let released: Vec<(Place, Ref)> =
-            (left.iter()).filter_map(|place| self.tree.at(*place).map(|at| (*place, at))).collect();
+        scratch.left.extend(scratch.written.iter().map(|&(index, _)| (0, index)));
+        scratch.left.extend(scratch.rebuilt.iter().copied());
+        scratch.left.sort_unstable();
+        scratch.left.dedup();
+        scratch.parents.clear();
+        scratch.parents.reserve(scratch.left.len() + scratch.rebuilt.len());
+        for &place in &scratch.left {
+            scratch.parents.push(self.tree.parent(place));
+        }
+        scratch.parents.extend(scratch.rebuilt.iter().copied());
+        self.tree.load(device, scratch.parents.iter().copied()).await?;
 
         // The extents it leaves blocks of, and how many of their blocks live on after it: when an
         // extent's exact live count is tracked in `self.live_counts`, subtract the blocks released
         // in O(1); otherwise fall back to scanning its owners in the tree once and cache the result
         // on `apply`.
-        let mut touched: BTreeMap<ExtentId, u32> = BTreeMap::new();
-        let mut released_counts: HashMap<ExtentId, u32> = HashMap::new();
-        for (_, at) in &released {
-            touched.insert(at.extent, at.blocks);
-            *released_counts.entry(at.extent).or_default() += 1;
+        scratch.touched.clear();
+        for &place in &scratch.left {
+            if let Some(at) = self.tree.at(place) {
+                scratch.touched.push((at.extent, at.blocks, 1));
+            }
         }
-        let mut live: HashMap<ExtentId, u32> = HashMap::with_capacity(touched.len());
-        let mut uncached: Vec<(ExtentId, u32)> = Vec::new();
-        for (&extent, &blocks) in &touched {
+        scratch.touched.sort_unstable_by_key(|&(extent, _, _)| extent);
+        // Coalesce duplicate extents in place into unique `(extent, blocks, released_n)`.
+        let mut write_at = 0usize;
+        for read_at in 0..scratch.touched.len() {
+            let (extent, blocks, count) = scratch.touched[read_at];
+            if write_at > 0 && scratch.touched[write_at - 1].0 == extent {
+                scratch.touched[write_at - 1].2 += count;
+            } else {
+                scratch.touched[write_at] = (extent, blocks, count);
+                write_at += 1;
+            }
+        }
+        scratch.touched.truncate(write_at);
+
+        scratch.live_rem.clear();
+        scratch.live_rem.reserve(scratch.touched.len());
+        scratch.uncached.clear();
+        for &(extent, blocks, released_n) in &scratch.touched {
             if let Some(&prev_live) = self.live_counts.get(&extent) {
-                let released_n = released_counts.get(&extent).copied().unwrap_or(0);
                 let remaining = prev_live.checked_sub(released_n).with_context(|| {
                     format!(
                         "corrupt tree metadata for {extent:?}: released {released_n} blocks \
                          exceeds {prev_live} live blocks"
                     )
                 })?;
-                live.insert(extent, remaining);
+                scratch.live_rem.push(remaining);
             } else {
-                uncached.push((extent, blocks));
+                scratch.live_rem.push(0);
+                scratch.uncached.push((extent, blocks));
             }
         }
-        if !uncached.is_empty() {
-            self.owners.load(device, block_size, uncached.iter().copied()).await?;
-            let survivors: Vec<(ExtentId, u32, Place)> = uncached
+        if !scratch.uncached.is_empty() {
+            self.owners.load(device, block_size, scratch.uncached.iter().copied()).await?;
+            let survivors: Vec<(ExtentId, u32, Place)> = scratch
+                .uncached
                 .iter()
                 .flat_map(|&(extent, _)| {
                     let owners = self.owners.get(&extent);
@@ -1400,26 +1586,30 @@ impl Pages {
                         .zip(owners.iter())
                         .map(move |(block, owner)| (extent, block, (owner.level(), owner.index())))
                 })
-                .filter(|(_, _, place)| !left.contains(place))
+                .filter(|(_, _, place)| scratch.left.binary_search(place).is_err())
                 .collect();
             let places: Vec<Place> = survivors.iter().map(|(_, _, place)| *place).collect();
-            let found = self.tree.lookup_keeping(device, &places, &rebuilt).await?;
+            let rebuilt_set: BTreeSet<Place> = scratch.rebuilt.iter().copied().collect();
+            let found = self.tree.lookup_keeping(device, &places, &rebuilt_set).await?;
             for ((extent, block, _), at) in survivors.into_iter().zip(found) {
-                if at.is_some_and(|at| at.extent == extent && at.block == block) {
-                    *live.entry(extent).or_default() += 1;
+                if at.is_some_and(|at| at.extent == extent && at.block == block)
+                    && let Ok(idx) = scratch.touched.binary_search_by_key(&extent, |&(e, _, _)| e)
+                {
+                    scratch.live_rem[idx] += 1;
                 }
             }
         }
         let mut dead = Vec::new();
         let mut sparse = Vec::new();
-        let mut live_updates = Vec::with_capacity(touched.len());
-        for (&extent, &blocks) in &touched {
-            let remaining = live.get(&extent).copied().unwrap_or(0);
+        let mut live_updates = Vec::with_capacity(scratch.touched.len());
+        for (&(extent, blocks, _), &remaining) in
+            scratch.touched.iter().zip(scratch.live_rem.iter())
+        {
             live_updates.push((extent, remaining));
             match remaining {
                 0 => dead.push(extent),
                 live if (live as u64) * self.sparse_denom < blocks as u64 => {
-                    sparse.push((extent, blocks))
+                    sparse.push((extent, blocks));
                 }
                 _ => {}
             }
@@ -1431,64 +1621,92 @@ impl Pages {
         // nodes die on the very next commit; separating them keeps small data-chunk extents from
         // dropping below 50% live and triggering sparse read-back/rewrite ping-pong.
         let max_blocks = max_blocks as usize;
-        let chunks_written = written.values().filter(|chunk| chunk.is_some()).count();
+        let chunks_written =
+            scratch.written.iter().filter(|&&(_, src)| !matches!(src, ChunkSource::Hole)).count();
         let chunk_extents = chunks_written.div_ceil(max_blocks);
         let mut extents: Vec<(ExtentId, u32)> =
-            Vec::with_capacity(chunk_extents + rebuilt.len().div_ceil(max_blocks));
+            Vec::with_capacity(chunk_extents + scratch.rebuilt.len().div_ceil(max_blocks));
         for extent in 0..chunk_extents {
             extents.push((mint()?, (chunks_written - extent * max_blocks).min(max_blocks) as u32));
         }
-        let mut data = Vec::with_capacity((chunks_written + rebuilt.len()) * block_size);
-        let mut owners = Vec::with_capacity(chunks_written + rebuilt.len());
-        let mut chunk_refs: BTreeMap<u64, Option<Ref>> = BTreeMap::new();
-        let mut changed_chunks: Vec<u64> = Vec::with_capacity(written.len());
+        let mut data = std::mem::take(&mut self.plan_data);
+        data.clear();
+        data.reserve((chunks_written + scratch.rebuilt.len()) * block_size);
+        let mut owners = std::mem::take(&mut self.plan_owners);
+        owners.clear();
+        owners.reserve(chunks_written + scratch.rebuilt.len());
+        scratch.chunk_refs.clear();
+        scratch.chunk_refs.reserve(scratch.written.len());
+        let mut changed_chunks: Vec<u64> = Vec::with_capacity(scratch.written.len());
         let mut next = 0usize;
-        for (&index, chunk) in &written {
+        for &(index, src) in &scratch.written {
             changed_chunks.push(index);
-            let Some(chunk) = chunk else {
-                chunk_refs.insert(index, None);
-                continue;
+            let slice: &[u8] = match src {
+                ChunkSource::Dirty(off) => &self.dirty_buf[off..off + block_size],
+                ChunkSource::Rewritten(idx) => &rewritten_chunks[idx],
+                ChunkSource::Hole => {
+                    scratch.chunk_refs.push((index, None));
+                    continue;
+                }
             };
-            data.extend_from_slice(chunk);
+            data.extend_from_slice(slice);
             let (extent, blocks) = extents[next / max_blocks];
-            chunk_refs
-                .insert(index, Some(Ref { extent, block: (next % max_blocks) as u32, blocks }));
+            scratch
+                .chunk_refs
+                .push((index, Some(Ref { extent, block: (next % max_blocks) as u32, blocks })));
             owners.push(Owner::new(0, index));
             next += 1;
         }
         debug_assert_eq!(next, chunks_written);
 
-        // Rebuild affected tree nodes bottom-up in a single pass: clone each cached parent node
-        // once and patch only the changed child slots via BTreeMap range scans, avoiding per-slot
-        // HashMap/BTreeMap lookups.
-        const PLACEHOLDER_REF: Ref = Ref { extent: ExtentId::new(0, 0), block: 0, blocks: 0 };
-        let tree = &self.tree;
+        // Rebuild affected tree nodes bottom-up in a single pass: copy each cached encoded 4 KiB
+        // node into a pooled buffer and patch only changed slots in place via monotonic cursors,
+        // avoiding BTreeMap/HashMap allocations and full 170-slot re-encoding (board 15419).
+        const PLACEHOLDER_REF: Ref = Ref { extent: ExtentId::new(0, 0), block: 0, blocks: 1 };
         let cut = self.cut;
-        let mut rebuilt_nodes: BTreeMap<Place, Option<usize>> = BTreeMap::new();
-        let mut held_nodes: Vec<(Place, Node, usize, Vec<(usize, usize)>)> =
-            Vec::with_capacity(rebuilt.len());
+        let old_top = self.tree.top;
+        let tree_nodes = &self.tree.nodes;
+        let node_pool = &mut self.tree.node_pool;
+        let old_has =
+            |(level, index): Place| level <= old_height && index < old_counts[level as usize];
+        scratch.rebuilt_nodes.clear();
+        scratch.rebuilt_nodes.reserve(scratch.rebuilt.len());
+        scratch.patches.clear();
+        let mut held_nodes: Vec<(Place, Node, Range<usize>)> =
+            Vec::with_capacity(scratch.rebuilt.len());
         let mut empty_nodes: Vec<Place> = Vec::new();
-        for &(level, index) in &rebuilt {
+        let mut chunk_cursor = 0usize;
+        let mut child_cursor = 0usize;
+        for &(level, index) in &scratch.rebuilt {
             let start = index * fanout;
             let end = ((index + 1) * fanout).min(counts[level as usize - 1]);
             let child_count = (end - start) as usize;
-            let mut node: Node = match tree.nodes.get(&(level, index)) {
-                Some((_, existing)) if tree.has((level, index)) => existing.clone(),
-                _ => vec![None; fanout as usize].into(),
+            let mut node = match tree_nodes.get(&(level, index)) {
+                Some((_, existing)) if old_has((level, index)) => existing.clone_pooled(node_pool),
+                _ => Node::empty(block_size, level, index, node_pool),
             };
-            if child_count < node.len() {
-                node[child_count..].fill(None);
+            if child_count < fanout as usize {
+                node.clear_range(child_count..fanout as usize);
             }
             if level == 1 && cut < end {
                 let cut_slot = cut.saturating_sub(start) as usize;
                 if cut_slot < child_count {
-                    node[cut_slot..child_count].fill(None);
+                    node.clear_range(cut_slot..child_count);
                 }
             }
-            let mut patches: Vec<(usize, usize)> = Vec::new();
+            let patch_start = scratch.patches.len();
             if level == 1 {
-                for (&child, &new_ref) in chunk_refs.range(start..end) {
-                    node[(child - start) as usize] = new_ref;
+                while chunk_cursor < scratch.chunk_refs.len()
+                    && scratch.chunk_refs[chunk_cursor].0 < start
+                {
+                    chunk_cursor += 1;
+                }
+                while chunk_cursor < scratch.chunk_refs.len()
+                    && scratch.chunk_refs[chunk_cursor].0 < end
+                {
+                    let (child, new_ref) = scratch.chunk_refs[chunk_cursor];
+                    node.set((child - start) as usize, new_ref);
+                    chunk_cursor += 1;
                 }
             } else {
                 // If the tree grew taller and the old top node wasn't rebuilt, preserve it at
@@ -1496,29 +1714,44 @@ impl Pages {
                 if level == old_height + 1
                     && index == 0
                     && old_height > 0
-                    && !rebuilt_nodes.contains_key(&(old_height, 0))
+                    && scratch
+                        .rebuilt_nodes
+                        .binary_search_by_key(&(old_height, 0), |&(p, _)| p)
+                        .is_err()
                 {
-                    node[0] = tree.top;
+                    node.set(0, old_top);
                 }
-                for (&(_, child), &child_pos) in
-                    rebuilt_nodes.range((level - 1, start)..(level - 1, end))
+                while child_cursor < scratch.rebuilt_nodes.len()
+                    && scratch.rebuilt_nodes[child_cursor].0 < (level - 1, start)
                 {
+                    child_cursor += 1;
+                }
+                while child_cursor < scratch.rebuilt_nodes.len() {
+                    let ((child_level, child), child_pos) = scratch.rebuilt_nodes[child_cursor];
+                    if child_level != level - 1 || child >= end {
+                        break;
+                    }
                     let slot = (child - start) as usize;
                     match child_pos {
                         Some(pos) => {
-                            node[slot] = Some(PLACEHOLDER_REF);
-                            patches.push((slot, pos));
+                            node.set(slot, Some(PLACEHOLDER_REF));
+                            scratch.patches.push((slot, pos));
                         }
-                        None => node[slot] = None,
+                        None => node.set(slot, None),
                     }
+                    child_cursor += 1;
                 }
             }
-            if node[..child_count].iter().any(Option::is_some) {
+            let patch_end = scratch.patches.len();
+            if !node.is_empty() {
                 let pos = held_nodes.len();
-                rebuilt_nodes.insert((level, index), Some(pos));
-                held_nodes.push(((level, index), node, child_count, patches));
+                scratch.rebuilt_nodes.push(((level, index), Some(pos)));
+                held_nodes.push(((level, index), node, patch_start..patch_end));
             } else {
-                rebuilt_nodes.insert((level, index), None);
+                if node_pool.len() < MAX_NODE_POOL {
+                    node_pool.push(node.block);
+                }
+                scratch.rebuilt_nodes.push(((level, index), None));
                 empty_nodes.push((level, index));
             }
         }
@@ -1532,21 +1765,13 @@ impl Pages {
             let (extent, blocks) = extents[chunk_extents + pos / max_blocks];
             Ref { extent, block: (pos % max_blocks) as u32, blocks }
         };
-        data.resize((chunks_written + nodes_written) * block_size, 0);
         let mut nodes: Vec<(Place, Option<Node>)> =
             Vec::with_capacity(nodes_written + empty_nodes.len());
-        for (pos, ((level, index), mut node, child_count, patches)) in
-            held_nodes.into_iter().enumerate()
-        {
-            for (slot, child_pos) in patches {
-                node[slot] = Some(node_ref(child_pos));
+        for ((level, index), mut node, patch_range) in held_nodes {
+            for &(slot, child_pos) in &scratch.patches[patch_range] {
+                node.set(slot, Some(node_ref(child_pos)));
             }
-            format::encode_node(
-                &mut data[(chunks_written + pos) * block_size..][..block_size],
-                level,
-                index,
-                &node[..child_count],
-            );
+            data.extend_from_slice(&node.block);
             owners.push(Owner::new(level, index));
             nodes.push(((level, index), Some(node)));
         }
@@ -1555,12 +1780,13 @@ impl Pages {
         }
         let top = match height {
             0 => None,
-            height => match rebuilt_nodes.get(&(height, 0)) {
-                Some(Some(pos)) => Some(node_ref(*pos)),
-                Some(None) => None,
-                None => tree.at((height, 0)),
+            height => match scratch.rebuilt_nodes.binary_search_by_key(&(height, 0), |&(p, _)| p) {
+                Ok(i) => scratch.rebuilt_nodes[i].1.map(node_ref),
+                Err(_) => self.tree.at((height, 0)),
             },
         };
+        scratch.clear_and_trim();
+        self.scratch = scratch;
 
         Ok(Plan {
             data,
@@ -1581,7 +1807,8 @@ impl Pages {
     /// window's region maps is stale ([`Pages::mark_stale`]), to be mapped again.
     pub fn apply(&mut self, plan: Plan) {
         let Plan {
-            owners,
+            mut data,
+            mut owners,
             extents,
             changed: placed_chunks,
             nodes,
@@ -1605,6 +1832,17 @@ impl Pages {
             self.live_counts.insert(extent, blocks);
         }
         self.owners.insert_many(&extents, &owners);
+        data.clear();
+        if data.capacity() > 16 << 20 {
+            data.shrink_to(16 << 20);
+        }
+        self.plan_data = data;
+        owners.clear();
+        let max_owners = (16 << 20) / std::mem::size_of::<Owner>();
+        if owners.capacity() > max_owners {
+            owners.shrink_to(max_owners);
+        }
+        self.plan_owners = owners;
         let cut = self.cut;
         let old_n = self.tree.counts[0];
         let mut changed: Vec<Range<u64>> = Vec::new();
@@ -1628,10 +1866,13 @@ impl Pages {
             });
         }
         for (place, node) in nodes {
-            match node {
+            let old = match node {
                 Some(node) => tree.nodes.insert(place, (now, node)),
                 None => tree.nodes.remove(&place),
             };
+            if let Some((_, old)) = old {
+                tree.recycle(old);
+            }
         }
         (tree.top, tree.counts) = (root.top, counts);
         tree.trim();
@@ -1713,8 +1954,8 @@ impl Plan {
     /// not two. With no extents to write, the root is committed alone.
     pub async fn write(&self, device: &dyn Device, root: Option<&[u8]>) -> Result<(), Failure> {
         let block_size = device.block_size() as usize;
-        // Each extent's blocks, from the plan's data, and then their owners, in pieces: copied
-        // into the device's buffers alone (TASK-583).
+        // Each extent's blocks, from the plan's data, and then their owners, in pieces: gathered
+        // directly by `write_slices_with_opts` without an extra transfer-buffer copy (board 15417).
         let mut first = 0;
         let extents: Vec<(ExtentId, &[u8], Vec<u8>)> = self
             .extents
@@ -1739,16 +1980,13 @@ impl Plan {
         for (at, (index, piece)) in writes.into_iter().enumerate() {
             let (extent, data, owners) = &extents[index];
             let (extent, offset) = (*extent, piece.start as u64);
-            let mut buffer = device.allocate_buffer(piece.len()).await;
-            // The piece's part of the blocks, then of the owners that follow them.
-            let mut filled = 0;
-            for (source, starts) in [(*data, 0), (&owners[..], data.len())] {
+            let mut slices: [&[u8]; 2] = [&[], &[]];
+            let mut n = 0usize;
+            for (source, starts) in [(*data, 0usize), (&owners[..], data.len())] {
                 let part = piece.start.max(starts)..piece.end.min(starts + source.len());
                 if !part.is_empty() {
-                    let len = part.len();
-                    (buffer.subslice_mut(filled..filled + len))
-                        .copy_from_slice(&source[part.start - starts..part.end - starts]);
-                    filled += len;
+                    slices[n] = &source[part.start - starts..part.end - starts];
+                    n += 1;
                 }
             }
             let commits = root.filter(|_| Some(at) == last);
@@ -1757,7 +1995,8 @@ impl Plan {
                 root: commits,
                 ..Default::default()
             };
-            let written = device.write_with_opts(extent, offset, buffer.as_ref(), options).await;
+            let written =
+                device.write_slices_with_opts(extent, offset, &slices[..n], options).await;
             written.map_err(|error| match commits {
                 Some(_) => Failure::Committing(error),
                 None => Failure::Writing(error.context(format!("writing {extent:?} at {offset}"))),
@@ -2271,5 +2510,34 @@ mod tests {
             res.is_err(),
             "Pages::plan must return an error on corrupt duplicate block refs instead of panicking"
         );
+    }
+
+    /// board 15418: raising `sparse_denom` to 8 defers compaction until an extent drops strictly
+    /// below 1/8 live, allowing hot extents overwritten in multiple commits to die naturally while
+    /// persisting sparse extents in the committed root once they cross the threshold.
+    #[test]
+    fn sparse_denom_8_defers_until_below_one_eighth_live() {
+        let mut model = Model::new(64);
+        model.pages.set_sparse_denom(8);
+
+        // Extent A (16 blocks): overwrite 14 blocks -> 2 live (= 1/8, NOT < 1/8) -> not sparse yet.
+        model.write(0, &vec![1; BLOCK * 16]);
+        model.commit();
+        let ext_a = model.device.extents()[0];
+        model.write(0, &vec![2; BLOCK * 14]);
+        model.commit();
+        assert_eq!(model.pages.root().sparse, Vec::new(), "2/16 live must not trigger denom=8");
+        assert!(model.device.extents().contains(&ext_a));
+
+        // Overwrite 1 more block -> 1 live (< 1/8) -> durably scheduled in root.sparse.
+        model.write(BLOCK as u64 * 14, &vec![3; BLOCK]);
+        model.commit();
+        assert_eq!(model.pages.root().sparse, vec![(ext_a, 16)]);
+
+        // Next commit compacts A and frees it.
+        model.write(BLOCK as u64 * 100, &[4; BLOCK]);
+        model.commit();
+        assert!(!model.device.extents().contains(&ext_a), "sparse extent A must be compacted");
+        model.check();
     }
 }

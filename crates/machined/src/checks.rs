@@ -184,7 +184,10 @@ pub(crate) fn plan(images: &Path, spec: &proto::MachineSpec) -> Result<Plan, Sta
         boot: LinuxBoot {
             kernel,
             initrd,
-            cmdline: format!("root={ROOT_TAG} rootfstype=cladefs rw {}", boot.command_line),
+            cmdline: format!(
+                "root=/dev/vext0 rootfstype=xfs rootflags=dax=always rw rootwait {}",
+                boot.command_line
+            ),
         },
     })
 }
@@ -210,8 +213,16 @@ const ROOT_TAG: &str = "root";
 /// A DAX window's size is a multiple of this.
 const DAX_ALIGN: u64 = 2 << 20;
 
-/// A machine's root: the cell its spec names, on an extent store device, which its kernel mounts
-/// its Fxfs root from. Every machine boots from a cell: there is no machine without one.
+/// Maximum DAX window size supported by the wire protocol and arm64 PCI BAR aperture (64 GiB).
+const MAX_ROOT_DAX_WINDOW: u64 = 64 << 30;
+/// Default DAX window size for `F_DISK` root cells when `root_dax_window_bytes` is unset (0):
+/// sparse 64 GiB PCI BAR reservation covering any disk up to `MAX_ROOT_DAX_WINDOW` without
+/// preallocating host RAM (hotbed review 292 finding 1690).
+const DEFAULT_ROOT_DAX_WINDOW: u64 = MAX_ROOT_DAX_WINDOW;
+
+/// A machine's root: the cell its spec names, on an `F_DISK` extent store device, which its
+/// kernel mounts as XFS with DAX (`/dev/vext0`). Every machine boots from a cell: there is no
+/// machine without one.
 fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
     let root = spec.root.as_ref().ok_or_else(|| {
         invalid("a machine boots from a cell: its spec names its root (CreateCell, ImportImage or ForkCell of the Cladefsd service make one)")
@@ -220,8 +231,9 @@ fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
         return Err(invalid("root: cell 0 names no cell"));
     }
     let dax_window_size = match spec.root_dax_window_bytes {
-        0 => None,
-        n if n.is_multiple_of(DAX_ALIGN)
+        0 => Some(DEFAULT_ROOT_DAX_WINDOW),
+        n if n <= MAX_ROOT_DAX_WINDOW
+            && n.is_multiple_of(DAX_ALIGN)
             && n.checked_next_power_of_two()
                 .is_some_and(|bar| bar <= ExtentStore::MAX_DAX_WINDOW_SIZE) =>
         {
@@ -229,13 +241,14 @@ fn root(spec: &proto::MachineSpec) -> Result<ExtentStore, Status> {
         }
         n => {
             return Err(invalid(format!(
-                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} whose BAR fits in {} bytes, or 0 for none",
+                "root_dax_window_bytes {n}: a multiple of {DAX_ALIGN} up to {MAX_ROOT_DAX_WINDOW} \
+                 whose BAR fits in {} bytes, or 0 for default",
                 ExtentStore::MAX_DAX_WINDOW_SIZE
             )));
         }
     };
     let cell = ExtentCell::Existing(CellId { tenant: root.tenant, id: root.cell });
-    Ok(ExtentStore { dax_window_size, ..ExtentStore::new(ROOT_TAG, cell, 0) })
+    Ok(ExtentStore { dax_window_size, disk: true, ..ExtentStore::new(ROOT_TAG, cell, 0) })
 }
 
 /// A machine's network: its egress rules, as libmachine's policy.

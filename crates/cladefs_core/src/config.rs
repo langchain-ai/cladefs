@@ -45,9 +45,6 @@ pub struct Config {
     /// Peer-to-peer part sharing, replication, and live migration settings.
     #[serde(default)]
     pub peers: PeersConfig,
-    /// Optional host FUSE multi-cell mount served by `cladefsd`.
-    #[serde(default)]
-    pub mount: Option<MountConfig>,
     /// Metrics, z-pages, tracing, stats file, and logging settings.
     #[serde(default)]
     pub telemetry: TelemetryConfig,
@@ -234,17 +231,6 @@ pub struct PeersConfig {
     /// Seconds an idle incoming migration is kept before timing out.
     #[serde(default)]
     pub migration_idle_secs: Option<u64>,
-}
-
-/// `[mount]` section: host FUSE multi-cell mount served by `cladefsd`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct MountConfig {
-    /// Host directory where attached cells appear at `<mountpoint>/<TENANT>/<CELL>`.
-    pub mountpoint: PathBuf,
-    /// Enable FUSE `allow_other` mount option.
-    #[serde(default)]
-    pub allow_other: bool,
 }
 
 /// `[telemetry]` section: observability, tracing, stats, and logging.
@@ -767,10 +753,6 @@ placement = "drain"
 address = "10.0.0.1:9185"
 peers = ["10.0.0.2:9185"]
 tls_dir = "/etc/cladefs/peer-tls"
-
-[mount]
-mountpoint = "/mnt/cladefs"
-allow_other = true
 
 [telemetry]
 metrics = "127.0.0.1:9184"

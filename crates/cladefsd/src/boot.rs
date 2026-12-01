@@ -39,7 +39,7 @@ pub(super) async fn boot_daemon(
     let set = |name| node_local::env::var(name).ok().filter(|value| !value.is_empty());
     let set_os = |name| node_local::env::var_os(name).filter(|value| !value.is_empty());
     // A host of the multi-node system: the bucket and this host's placement token named.
-    let host = cladefs_core::bucket::Host::from_env().map_err(anyhow::Error::msg)?;
+    let _ = cladefs_core::bucket::Host::from_env().map_err(anyhow::Error::msg)?;
     // cladefs: its KMS, which every cell is encrypted under: none chosen, it refuses to start,
     // naming CLADEFS_KMS and CLADEFS_MASTER_KEY (TASK-411.28).
     cladefs_core::bucket::require_kms_on(&daemon.host).map_err(anyhow::Error::msg)?;
@@ -161,15 +161,6 @@ pub(super) async fn boot_daemon(
         crate::governor::start_on(daemon).map_err(anyhow::Error::msg)?;
     }
     let control = set_os("CLADEFSD_GRPC");
-    // cladefs: its FUSE mount of cells, whose Mount service is on the control socket (TASK-475.2).
-    // Under madsim, refused (`mount::start_on`): FUSE is outside the simulation.
-    if let Some(mount) = crate::mount::Config::from_env().map_err(anyhow::Error::msg)? {
-        anyhow::ensure!(
-            control.is_some(),
-            "CLADEFSD_MOUNT is set, but CLADEFSD_GRPC names no control socket to attach cells through"
-        );
-        crate::mount::start_on(daemon, &mount, host.bucket)?;
-    }
     if let Some(control) = control {
         let tenants = match set_os("CLADEFSD_TENANTS") {
             Some(dir) => std::path::PathBuf::from(dir),
@@ -227,7 +218,7 @@ pub(super) async fn boot_embedded(
 ) -> anyhow::Result<()> {
     config.validate_for_daemon().map_err(anyhow::Error::msg)?;
     let socket = config.daemon.vm_socket.clone();
-    let host = cladefs_core::bucket::Host::from_env().map_err(anyhow::Error::msg)?;
+    let _ = cladefs_core::bucket::Host::from_env().map_err(anyhow::Error::msg)?;
     cladefs_core::bucket::require_kms_on(&daemon.host).map_err(anyhow::Error::msg)?;
     load_format_gates(daemon).await?;
     // cladefs: the host checked by its doctor (board 14217), as `boot_daemon` has it.
@@ -310,19 +301,6 @@ pub(super) async fn boot_embedded(
             cladefs_core::pages::Config::with_memory(memory),
         )?;
         crate::governor::start_on(daemon).map_err(anyhow::Error::msg)?;
-    }
-
-    if let Some(mount_cfg) = &config.mount {
-        anyhow::ensure!(
-            config.daemon.control_socket.is_some(),
-            "mount is configured, but daemon.control_socket is unset"
-        );
-        let mount = crate::mount::Config {
-            mountpoint: mount_cfg.mountpoint.clone(),
-            cell_dirs: pool.cell_roots(),
-            allow_other: mount_cfg.allow_other,
-        };
-        crate::mount::start_on(daemon, &mount, host.bucket)?;
     }
 
     if let Some(control) = &config.daemon.control_socket {

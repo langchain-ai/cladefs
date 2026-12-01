@@ -128,6 +128,9 @@ CLADEFS_E2E_RESULTS="$results/e2e" ${as_root[@]+"${as_root[@]}"} "$repo/scripts/
     > "$results/e2e.log" 2>&1 || e2e_status=$?
 if (( ${#as_root[@]} )); then
     sudo chown -R "$(id -u):$(id -g)" "$results"
+    if [[ ${CLADEFS_E2E_PROVISION_KMS:-0} == 1 && ${CLADEFS_KMS:-} == local://* && -d ${CLADEFS_KMS#local://} ]]; then
+        sudo chown -R "$(id -u):$(id -g)" "${CLADEFS_KMS#local://}"
+    fi
 fi
 echo "guest tests: exit $e2e_status" >&2
 # The tracer prints its maps as it is interrupted.
@@ -142,9 +145,8 @@ for core in "$cores"/core.*; do
     rm "$core"
 done
 if [[ -n ${CLADEFS_COVERAGE:-} ]]; then
-    "$repo/scripts/guest-coverage.py" "$CLADEFS_COVERAGE" "$(dirname "$(find "$host_kernel_work" \
-        -path '*/fs/cladefs/dax.gcno' -print -quit)")" "$results/coverage" ||
-        echo "guest coverage: failed" >&2
+    echo "CLADEFS_COVERAGE was for fs/cladefs and has been retired (hotbed question 673)" >&2
+    exit 2
 fi
 if (( status == 0 )); then status=$e2e_status; fi
 exit "$status"

@@ -26,41 +26,6 @@ written-back-twice: a second write added: a cost, as the algorithm's
 own-extents-in-flight-collected: a condition narrowed (the collector's ahead)
 uploads-wake-no-waiter: a wake taken out whole: a wait's condition and its wake are in different modules, which a syntactic rule can't pair (the guest's are, unwoken.cocci)
 versions-named-past-their-cuts: arithmetic (a term added to the segment a version is at)
-a-batch-loses-its-last-run: a batch's last flush taken out whole (Fxfs's graveyard)
-a-create-leaves-its-directorys-times: a flag negated
-a-create-times-its-directory-on-the-guest: a flag forced true
-a-directory-moved-stays-counted: a count left at 0
-a-directory-replaced-may-have-names: a check taken out whole (NotEmpty)
-a-long-symlinks-chunks-are-listed: a prefix replaced by another
-a-queued-evict-leaves-the-object: a tombstone's queueing taken out whole
-a-queued-unlink-times-its-directory: one call for another: which removal keeps the directory's times is the batch's
-a-special-files-entry-says-file: a value (the descriptor)
-a-sync-holding-commits-records-reaches: a condition narrowed
-a-tombstone-leaves-a-trims-entry: a graveyard's removal taken out whole
-a-transaction-never-fills: a bound replaced by a huge value
-a-trim-goes-past-the-room: a bound replaced by a count
-allocate-ignores-the-room: a condition widened
-allocate-shrinks-to-its-end: a comparison changed
-an-xattr-made-replaces-one-there: a condition forced false
-clone-counts-holes: a bound added to arithmetic
-evict-leaves-the-object: a tombstone's queueing taken out whole
-exchange-counts-a-directory-twice: a count's value
-fsync-goes-ahead-of-unlinks: an entry of the ops' ordering table changed
-last-unlink-leaves-no-graveyard-entry: a graveyard's addition taken out whole
-link-stays-in-graveyard: a graveyard's removal taken out whole
-names-are-made-lossy: a name decoded lossily: a rule against from_utf8_lossy would flag the crates' logging and messages, there by design; the model test holds names exact
-punch-by-range: one bound for another (a fixed size for the room)
-readdir-lists-special-files-as-files: a value (the entry's kind)
-readdir-lists-the-name-it-resumes-after: a condition narrowed
-reap-leaves-objects: a tombstone's queueing taken out whole
-rename-goes-ahead-of-unlinks: an entry of the ops' ordering table changed
-setattr-loses-the-atime: a value (None)
-setattr-zeroes-what-it-isnt-given: a condition forced false
-special-files-lose-their-device: a value (rdev 0)
-statfs-counts-nothing-used: arithmetic (a term left out)
-truncate-gives-up-on-its-tail: a retry taken out whole
-writeback-pays-for-nothing-with-its-room: one call for another (without its reservation)
-xattrs-refuse-the-largest-value: a comparison off by one
 occurrence-told-by-a-store-and-a-load: a read-modify-write replaced by a store and a load, no ordering weaker: loom's (hearing::loom), which no syntactic rule can judge
 answers-clear-asks-relaxed: equivalent (its Fate): mixed-orderings would ask its Relaxed for a reason, which docs/memory-ordering.md gives
 asks-read-relaxed: equivalent (its Fate): mixed-orderings would ask its Relaxed for a reason, which docs/memory-ordering.md gives

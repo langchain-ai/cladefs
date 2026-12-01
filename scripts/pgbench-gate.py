@@ -92,6 +92,12 @@ from guest_results import case_lines, case_logs  # noqa: E402
 
 # The pgbench cases, by the name the JSON gives them.
 CASES = {
+    "pgbench-xfs-dax-disk": "xfs-dax-disk",
+    "pgbench-xfs-dax-disk-forked": "xfs-dax-disk-forked",
+    "pgbench-xfs-dax-disk-density": "xfs-dax-disk-density",
+    "pgbench-ext4-dax-disk": "ext4-dax-disk",
+    "pgbench-ext4-dax-disk-forked": "ext4-dax-disk-forked",
+    "pgbench-ext4-dax-disk-density": "ext4-dax-disk-density",
     "fxfs-guest-pgbench": "no-dax",
     "fxfs-guest-pgbench-dax": "dax",
     "pgbench-ext4-dax-pmem": "ext4-dax-pmem",
@@ -102,18 +108,24 @@ CASES = {
     "fxfs-guest-pgbench-density": "no-dax-density",
     "fxfs-guest-pgbench-dax-density": "dax-density",
 }
-# Those of the guest's Fxfs, which its gates of decay and density hold to.
-FXFS = tuple(name for name in CASES.values() if not name.startswith("ext4-"))
+# Cladefs storage cases (XFS/ext4 on F_DISK and legacy Fxfs) held to decay and density gates.
+FXFS = tuple(
+    name for name in CASES.values()
+    if name not in ("ext4-dax-pmem", "ext4-blk-unsafe", "ext4-blk-writeback")
+)
 # The gates of a case against another's median run of its first VM: the case and the other.
 AGAINST = {
+    "xfs-static-dax": ("xfs-dax-disk", "ext4-dax-pmem"),
+    "xfs-unsafe-dax": ("xfs-dax-disk", "ext4-blk-unsafe"),
+    "xfs-writeback-dax": ("xfs-dax-disk", "ext4-blk-writeback"),
     "dax": ("dax", "no-dax"),
     "forked-dax": ("dax-forked", "no-dax-forked"),
     "static-dax": ("dax", "ext4-dax-pmem"),
     "unsafe-dax": ("dax", "ext4-blk-unsafe"),
     "writeback-dax": ("dax", "ext4-blk-writeback"),
 }
-# The DAX density cases, gated on their memory against no DAX's.
-DENSITY_DAX = ("dax-density",)
+# The DAX density cases, gated on their memory ceiling (and against no-dax if present).
+DENSITY_DAX = ("xfs-dax-disk-density", "ext4-dax-disk-density", "dax-density")
 # The bigmap cases, by the name the JSON gives them.
 BIGMAP = {
     "fxfs-guest-bigmap": "bigmap-no-dax",
@@ -137,6 +149,9 @@ RESULT = re.compile(r"^bigmap: ([a-z0-9_]+) (-?[0-9.]+)$")
 PERCENTILES = (50, 90, 99)
 DEFAULTS = {
     "decay": 0.9,
+    "xfs-static-dax": 0.5,
+    "xfs-unsafe-dax": 0.5,
+    "xfs-writeback-dax": 0.5,
     "dax": 0.95,
     # The user's decision (2026-11-06): 0.836 and 0.854 measured (r650), with room for noise.
     "forked-dax": 0.8,
@@ -275,14 +290,44 @@ def mib(value):
     return None if value is None else round(value / MIB, 1)
 
 
+def complete_tps_vms(vms, per_vm=None):
+    """True iff `vms` has at least one VM and every VM has a full, uniform run count (no partial
+    trailing chunk; hotbed review 307 #1800)."""
+    if not vms or any(not runs for runs in vms):
+        return False
+    lengths = {len(runs) for runs in vms}
+    if len(lengths) != 1:
+        return False
+    if per_vm is not None and next(iter(lengths)) != per_vm:
+        return False
+    return True
+
+
 def density_memory(memory):
     """What a density case's VMs cost the host, of its first repeat's `memory` (`samples`): what
     the first VM cost (`first_vm_mib`), the mean of what each after it did (`per_added_vm_mib`),
     and the host's, each VM process's, the daemon's and each guest's memory after each VM's runs;
-    or None, without the host's memory before the first VM and after one."""
-    before = [sample for sample in memory if sample["vm"] == 0]
-    ran = sorted((sample for sample in memory if sample["vm"] > 0), key=lambda s: s["vm"])
-    if not before or not ran:
+    or None, without one base sample (`vm=0`) and consecutive per-VM samples (`vm=1..N`, no
+    duplicates or gaps; hotbed review 307 #1800)."""
+    before = [
+        sample for sample in memory
+        if sample.get("vm") == 0 and "host_used" in sample
+        and sample.get("phase") == "base"
+    ]
+    ran = sorted(
+        (
+            sample for sample in memory
+            if sample.get("vm", 0) > 0 and "host_used" in sample
+        ),
+        key=lambda s: s["vm"],
+    )
+    if len(before) != 1 or not ran:
+        return None
+    if [sample["vm"] for sample in ran] != list(range(1, len(ran) + 1)):
+        return None
+    if any(sample.get("phase") != "ran" for sample in ran):
+        return None
+    if any(("guest_total" in sample) != ("guest_available" in sample) for sample in ran):
         return None
     used = [before[0]["host_used"]] + [sample["host_used"] for sample in ran]
     added = [now - then for then, now in zip(used, used[1:])]
@@ -300,7 +345,8 @@ def density_memory(memory):
         "vmm_shmem_mib": column("vmm_shmem"),
         "cladefsd_memory_mib": column("cladefsd_memory_bytes"),
         "guest_used_mib": [mib(sample["guest_total"] - sample["guest_available"])
-                           if "guest_total" in sample else None for sample in ran],
+                           if "guest_total" in sample and "guest_available" in sample
+                           else None for sample in ran],
         "guest_cached_mib": column("guest_cached"),
     }
     # Copy-on-write DAX's private pages, as the daemon or the guest counts them, if they do.
@@ -316,9 +362,14 @@ def bigmap_summary(said_results, memory):
     the writes per byte written (`written_memory_per_byte`); the host's, the VM process's and the
     daemon's at each step, against the host's before the VM; and the private pages counted at each.
     None without every step."""
-    at = {sample["phase"]: sample for sample in memory}
+    at = {sample["phase"]: sample for sample in memory if "phase" in sample}
     if any(phase not in at for phase in BIGMAP_PHASES) or any(
             name not in said_results for name in ("file_bytes", "read_cold_mib_s", "write_pages")):
+        return None
+    if any("host_used" not in at[phase] for phase in BIGMAP_PHASES) or any(
+            "guest_cached" not in at[phase] for phase in ("mounted", "read-cold")):
+        return None
+    if said_results["file_bytes"] <= 0 or said_results["write_pages"] <= 0:
         return None
 
     def grown(name, then, now):
@@ -351,12 +402,20 @@ def measure_memory(*directories):
     density, bigmap = {}, {}
     for case, name in CASES.items():
         for lines in repeats_of(directories, case):
-            if summary := density_memory(samples(lines)):
+            try:
+                parsed = samples(lines)
+            except ValueError:
+                continue
+            if summary := density_memory(parsed):
                 density[name] = summary
                 break
     for case, name in BIGMAP.items():
         for lines in repeats_of(directories, case):
-            if summary := bigmap_summary(results(lines), samples(lines)):
+            try:
+                parsed = samples(lines)
+            except ValueError:
+                continue
+            if summary := bigmap_summary(results(lines), parsed):
                 bigmap[name] = summary
                 break
     return density, bigmap
@@ -371,19 +430,27 @@ def judge(name, case, value, thresholds):
             "passed": value <= threshold if most else value >= threshold}
 
 
-def gates(measured, thresholds, density=None, bigmap=None):
+def gates(measured, thresholds, density=None, bigmap=None, selected_density_tps=None):
     """The gates of `measured`, as `measure` has it, and of `density` and `bigmap`, as
     `measure_memory` has them, against `thresholds`, by gate (`judge`). Of each pgbench case's
-    first repeat, but density's, of its first repeat of more than one VM."""
+    first repeat, but density's, of its first complete repeat of more than one VM (or the repeat
+    pinned by `selected_density_tps` when `--require-vms` is active; hotbed review 307 #1793)."""
     found = []
     first = {case: repeats[0] for case, repeats in measured.items()}
+    selected_density_tps = selected_density_tps or {}
     for case in FXFS:
         if case not in measured:
             continue
         vms = first[case]
         found.append(judge("decay", case, vms[0][-1] / vms[0][0], thresholds))
-        dense = next((vms for vms in measured[case] if len(vms) > 1), None)
-        if dense:
+        if case in selected_density_tps:
+            dense = selected_density_tps[case]
+        else:
+            dense = next(
+                (vms for vms in measured[case] if len(vms) > 1 and complete_tps_vms(vms)),
+                None,
+            )
+        if dense and len(dense) > 1:
             value = statistics.median(dense[-1]) / statistics.median(dense[0])
             found.append(judge("density", case, value, thresholds))
     for name, (case, other) in AGAINST.items():
@@ -396,7 +463,7 @@ def gates(measured, thresholds, density=None, bigmap=None):
         per_vm = (density.get(case) or {}).get("per_added_vm_mib")
         if per_vm is None:
             continue
-        if no_dax:
+        if no_dax is not None and no_dax > 0:
             found.append(judge("density-memory", case, per_vm / no_dax, thresholds))
         found.append(judge("density-memory-mib", case, per_vm, thresholds))
     for case in BIGMAP_DAX:
@@ -418,17 +485,218 @@ def thresholds():
             for name, default in DEFAULTS.items()}
 
 
+PRIMARY_CASES = (
+    "xfs-dax-disk",
+    "xfs-dax-disk-forked",
+    "xfs-dax-disk-density",
+    "xfs-dax-disk-cold",
+    # Historical Fxfs cases kept for old result directories.
+    "dax",
+    "no-dax",
+    "forked-dax",
+    "dax-forked",
+    "no-dax-forked",
+    "dax-density",
+    "no-dax-density",
+)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--host", choices=["nested", "bare-metal"], default="nested")
     parser.add_argument("--json")
+    parser.add_argument(
+        "--require", action="append", default=[],
+        help="Require short case name to be present in measured TPS results (repeatable)",
+    )
+    parser.add_argument(
+        "--require-gate", action="append", default=[],
+        help="Require named gate (`GATE` or `CASE:GATE`) to be evaluated in report['gates'] (repeatable)",
+    )
+    parser.add_argument(
+        "--require-vms", action="append", default=[],
+        help="Require `CASE:N` to have at least N VMs in TPS results (and density memory when present)",
+    )
+    parser.add_argument(
+        "--allow-partial", action="store_true",
+        help="Allow non-XFS-only or partial result directories when no --require is given",
+    )
     parser.add_argument("results", nargs="+")
     args = parser.parse_args()
     measured = measure(*args.results)
     density, bigmap = measure_memory(*args.results)
     if not measured and not bigmap:
         raise SystemExit(f"no pgbench runs in {' '.join(args.results)}")
-    found = gates(measured, thresholds(), density, bigmap)
+    missing_required = [case for case in args.require if case not in measured]
+    if missing_required:
+        raise SystemExit(
+            f"missing required pgbench cases in {' '.join(args.results)}: "
+            + ", ".join(missing_required)
+        )
+    min_vms = {}
+    for spec in args.require_vms:
+        if ":" not in spec:
+            raise SystemExit(f"invalid --require-vms {spec!r}: expected CASE:N")
+        case, need_text = spec.rsplit(":", 1)
+        need = int(need_text)
+        if need < 1:
+            raise SystemExit(f"invalid --require-vms {spec!r}: N must be >= 1")
+        min_vms[case] = max(min_vms.get(case, 0), need)
+
+    # Classify required gates so repeat selection for `--require-vms` matches both explicit
+    # `CASE:GATE` requirements and existential/ratio gate preferences (review 309 #1806-#1809,
+    # review 311 #1814-#1816).
+    require_multi_vm_cases = set()
+    require_memory_cases = set()
+    require_any_density_gate = False
+    require_any_memory_mib_gate = False
+    require_any_memory_ratio_gate = False
+    for spec in args.require_gate:
+        if ":" in spec:
+            case, gname = spec.split(":", 1)
+            if gname == "density":
+                require_multi_vm_cases.add(case)
+            elif gname == "density-memory-mib":
+                require_multi_vm_cases.add(case)
+                require_memory_cases.add(case)
+            elif gname == "density-memory":
+                require_multi_vm_cases.add(case)
+                require_memory_cases.add(case)
+                require_any_memory_ratio_gate = True
+        else:
+            if spec == "density":
+                require_any_density_gate = True
+            elif spec == "density-memory-mib":
+                require_any_memory_mib_gate = True
+            elif spec == "density-memory":
+                require_any_memory_ratio_gate = True
+
+    short_to_raw = {short: raw for raw, short in CASES.items()}
+    selected_density_tps = {}
+    for case, need in min_vms.items():
+        raw_case = short_to_raw.get(case)
+        if raw_case is None:
+            raise SystemExit(f"unknown case in --require-vms: {case!r}")
+        need_mem = case in require_memory_cases
+        eff_need = max(need, 2) if case in require_multi_vm_cases else need
+        prefer_mem = (
+            (require_any_memory_mib_gate and case in DENSITY_DAX)
+            or (require_any_memory_ratio_gate and case in (*DENSITY_DAX, "no-dax-density"))
+        )
+        prefer_multi_vm = prefer_mem or (require_any_density_gate and case in FXFS)
+
+        def usable_mem(mem):
+            if mem is None or mem["per_added_vm_mib"] is None:
+                return False
+            if case == "no-dax-density" and require_any_memory_ratio_gate:
+                return mem["per_added_vm_mib"] > 0
+            return True
+
+        candidates = []
+        matched = None
+        for lines in repeats_of(args.results, raw_case):
+            found_runs, per_vm = records(lines)
+            if not found_runs:
+                continue
+            vms = by_vm([tps for tps, _ in found_runs], per_vm)
+            if not complete_tps_vms(vms, per_vm) or len(vms) < eff_need:
+                continue
+            has_mem_lines = any(MEMORY.match(line.strip()) for line in lines)
+            if has_mem_lines:
+                try:
+                    mem_lines = samples(lines)
+                except ValueError:
+                    # Malformed memory line on this repeat: skip it rather than aborting a valid
+                    # repeat (hotbed review 313 #1817).
+                    continue
+                mem = density_memory(mem_lines)
+                # Reject repeats whose memory log is malformed or disagrees with the TPS VM count
+                # (hotbed review 311 #1814).
+                if mem is None or mem["vms"] != len(vms):
+                    continue
+            else:
+                mem = None
+            if need_mem and not usable_mem(mem):
+                continue
+            pair = (vms, mem)
+            candidates.append(pair)
+            # Short-circuit as soon as a repeat satisfies the top preference so malformed later
+            # repeats are never even parsed (hotbed review 313 #1817 & #1818).
+            if prefer_mem:
+                if usable_mem(mem):
+                    matched = pair
+                    break
+            elif prefer_multi_vm:
+                if len(vms) >= 2:
+                    matched = pair
+                    break
+            else:
+                matched = pair
+                break
+
+        if matched is None and prefer_multi_vm:
+            matched = next((pair for pair in candidates if len(pair[0]) >= 2), None)
+        if matched is None and candidates:
+            matched = candidates[0]
+
+        if matched is None:
+            detail = "complete TPS and matching memory samples" if need_mem else "complete TPS"
+            raise SystemExit(
+                f"no single repeat for {case} in {' '.join(args.results)} has at least "
+                f"{eff_need} VMs with {detail}"
+            )
+        matched_tps, matched_mem = matched
+        selected_density_tps[case] = matched_tps
+        # Always bind memory strictly to the selected repeat (never leak memory from another
+        # repeat when --require-vms was requested; hotbed review 309 #1807).
+        if matched_mem is not None:
+            density[case] = matched_mem
+        else:
+            density.pop(case, None)
+
+    # If a density-memory ratio gate is requested and no-dax-density was not constrained via
+    # --require-vms, ensure a 0 MiB/VM first repeat does not mask a later usable baseline
+    # (hotbed review 313 #1818).
+    if require_any_memory_ratio_gate and "no-dax-density" not in min_vms:
+        cur_base = (density.get("no-dax-density") or {}).get("per_added_vm_mib")
+        if cur_base is None or cur_base <= 0:
+            for lines in repeats_of(args.results, "fxfs-guest-pgbench-density"):
+                try:
+                    parsed = samples(lines)
+                except ValueError:
+                    continue
+                summary = density_memory(parsed)
+                if summary and (summary["per_added_vm_mib"] or 0) > 0:
+                    density["no-dax-density"] = summary
+                    break
+
+    if measured and not args.allow_partial and not any(c in measured for c in PRIMARY_CASES):
+        raise SystemExit(
+            f"no XFS/cladefs pgbench measurements in {' '.join(args.results)} "
+            f"(only found: {', '.join(sorted(measured))})"
+        )
+    found = gates(measured, thresholds(), density, bigmap,
+                  selected_density_tps=selected_density_tps)
+    if not found:
+        raise SystemExit(
+            f"no cladefs performance gates evaluated in {' '.join(args.results)} "
+            "(missing XFS/DAX pgbench measurements)"
+        )
+    evaluated_gates = {g["gate"] for g in found}
+    evaluated_case_gates = {(g["case"], g["gate"]) for g in found}
+    missing_gates = []
+    for spec in args.require_gate:
+        if ":" in spec:
+            case, name = spec.split(":", 1)
+            if (case, name) not in evaluated_case_gates:
+                missing_gates.append(spec)
+        elif spec not in evaluated_gates:
+            missing_gates.append(spec)
+    if missing_gates:
+        raise SystemExit(
+            f"missing required performance gates in {' '.join(args.results)}: "
+            + ", ".join(missing_gates)
+        )
     report = {"host": args.host, "tps": measured, "gates": found}
     if latency := measure_latencies(*args.results):
         report["latency"] = latency

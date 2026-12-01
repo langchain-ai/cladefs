@@ -20,11 +20,8 @@ extent_keys.workspace = true
 bucket_cell.workspace = true
 # cell-bench's cells kept in no bucket, encrypted under the tests' DEK (TASK-411.28).
 local_cell = { workspace = true, features = ["unkept"] }
-# fxfs-metabench's attributes, as Fxfs's API takes them.
-fuchsia-async.workspace = true
 futures.workspace = true
 cladefs = { path = "../cladefs", features = ["testing"] }
-fxfs.workspace = true
 libc.workspace = true
 object_store.workspace = true
 # span-bench records every span, as the daemon's sampler would keep each trace (TASK-707).

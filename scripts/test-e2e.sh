@@ -175,10 +175,6 @@ target_dir() {
         python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
 }
 
-# The pjdfstest (BSD-2-Clause) commit pjdfstest-fxfs-guest's cases build, which the runner and the
-# guest agent take as they are built: without it, they skip.
-source "$root/scripts/lib/pjdfstest.sh"
-
 # The harness's runner, which boots a VM for each test, and says which cases the arguments select,
 # a selection naming no case failing before anything else is built (TASK-160.29).
 if [[ -n $prebuilt ]]; then
@@ -492,6 +488,8 @@ else
     if [[ -z ${CLADEFS_KMS:-} ]]; then
         "$runner" kms "$kms_dir"
         export CLADEFS_KMS="local://$kms_dir"
+    elif [[ ${CLADEFS_E2E_PROVISION_KMS:-0} == 1 && $CLADEFS_KMS == local://* && ! -d ${CLADEFS_KMS#local://} ]]; then
+        "$runner" kms "${CLADEFS_KMS#local://}"
     fi
     export CLADEFS_E2E_ENCRYPTED=1
     echo "encrypted: $CLADEFS_KMS" > "$results/encryption.txt"
