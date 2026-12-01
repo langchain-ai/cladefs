@@ -4906,9 +4906,9 @@ mod tests {
         );
         assert!(!cache.shards[0].needs_marker_settle.load(Ordering::Acquire));
 
-        // Review 357 #2106: competing unresolved superseding markers on two shards across restart
-        // must never elect the older copy in EITHER shard scan order (both when both hold copies
-        // and when the newer shard's copy was evicted while retaining its marker).
+        // Review 357 #2106 & Review 358 #2117: competing unresolved superseding markers on two
+        // shards across restart must drop BOTH copies and miss on lookup in EITHER shard scan
+        // order (both when both hold copies and when one marked peer holds no copy).
         for a_first in [true, false] {
             let d_a = tempfile::tempdir().unwrap();
             let d_b = tempfile::tempdir().unwrap();
@@ -4929,19 +4929,18 @@ mod tests {
                 [d_b.path().to_path_buf(), d_a.path().to_path_buf()]
             };
             let reopened = Cache::open_all(&order, 8 * PART).unwrap();
-            let got = reopened.part(OTHER, 0).unwrap();
-            assert_ne!(
-                got.as_deref(),
-                Some(v1.part(0)),
-                "#2106 (a_first={a_first}): restart with two marked copies must never serve stale v1"
+            assert!(
+                !reopened.shards[0].has_key(OTHER) && !reopened.shards[1].has_key(OTHER),
+                "#2106/#2117 (a_first={a_first}): competing markers must drop both shards' copies"
             );
             assert!(
-                got.is_none() || got.as_deref() == Some(v2.part(0)),
-                "#2106 (a_first={a_first}): expected cache miss or v2"
+                reopened.part(OTHER, 0).unwrap().is_none(),
+                "#2106/#2117 (a_first={a_first}): lookup must miss after competing markers drop both copies"
             );
         }
-        // Evicted-copy variant of #2106: A holds v1+marker, B evicted v2 leaving only marker.
-        {
+        // Evicted-copy variant of #2106/#2117 in both scan orders: A holds v1+marker, B evicted
+        // v2 leaving only its marker.
+        for a_first in [true, false] {
             let d_a = tempfile::tempdir().unwrap();
             let d_b = tempfile::tempdir().unwrap();
             let v1 = Object::noise(OTHER, PART, 33);
@@ -4953,12 +4952,19 @@ mod tests {
                 sa.mark_superseding(OTHER).unwrap();
                 sb.mark_superseding(OTHER).unwrap();
             }
-            let reopened =
-                Cache::open_all(&[d_a.path().to_path_buf(), d_b.path().to_path_buf()], 8 * PART)
-                    .unwrap();
+            let order = if a_first {
+                [d_a.path().to_path_buf(), d_b.path().to_path_buf()]
+            } else {
+                [d_b.path().to_path_buf(), d_a.path().to_path_buf()]
+            };
+            let reopened = Cache::open_all(&order, 8 * PART).unwrap();
+            assert!(
+                !reopened.shards[0].has_key(OTHER) && !reopened.shards[1].has_key(OTHER),
+                "#2106/#2117 (copy-less, a_first={a_first}): competing marker on copy-less peer must drop A's v1"
+            );
             assert!(
                 reopened.part(OTHER, 0).unwrap().is_none(),
-                "#2106: competing marker on copy-less shard B must drop A's stale v1"
+                "#2106/#2117 (copy-less, a_first={a_first}): lookup must miss"
             );
         }
 

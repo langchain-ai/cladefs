@@ -1909,17 +1909,31 @@ pub(super) mod target {
         Ok(Some((taking, entry)))
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum NotePurpose {
+        FinishAccepted,
+        Release,
+    }
+
     /// Notes, durably, the cell migration `migration`, accepted, took as taken (caller holds
     /// `taking(child)`): returns `(taken, from_receiving)` where `from_receiving` is true when the
-    /// journal entry still named `Migrating::Receiving { id: migration }`. Returns `Ok(None)` if
-    /// the cell departed, moved to another migration, or was already promoted to bucket-backed on
-    /// disk; returns `Err(Status::unavailable)` if the cell carries an unresolved durable outgoing
-    /// hand-over `MARKER` on disk (boards 5721, 5734; review 354 #2086, #2088; review 355 #2092;
-    /// review 357 #2108, #2109).
+    /// journal entry still named `Migrating::Receiving { id: migration }`.
+    /// - Returns `Ok(None)` if the cell departed, moved to another migration, or was already
+    ///   promoted to bucket-backed on disk (`host_ephemeral == Ok(false)`).
+    /// - For [`NotePurpose::FinishAccepted`], returns `Err(Status::unavailable)` if the cell's
+    ///   description is unreadable/missing/corrupt (review 358 #2115) or carries an unresolved
+    ///   outgoing hand-over `MARKER` (review 357 #2109), deferring acknowledgement until the cell
+    ///   is readable and onward ownership resolves.
+    /// - For [`NotePurpose::Release`], when the journal entry is already `migrating == None`
+    ///   (`!from_receiving`), returns `Ok(None)` on an onward `MARKER` or unreadable store so the
+    ///   already-acknowledged source's `accepted/<migration>` record is cleaned up immediately
+    ///   rather than leaked indefinitely (review 358 #2116); a still-`Receiving` entry still
+    ///   defers with `UNAVAILABLE` if it cannot be finalized safely.
     fn note_taken_held(
         host: &ephemeral_host::Host,
         child: CellId,
         migration: u64,
+        purpose: NotePurpose,
     ) -> Result<Option<(Entry, bool)>, Status> {
         local_cell::upload::blocking(|| -> Result<Option<(Entry, bool)>, Status> {
             let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(None) };
@@ -1930,21 +1944,38 @@ pub(super) mod target {
                     return Ok(None);
                 }
             };
-            // If promotion already flipped the cell directory to bucket-backed on disk (e.g.,
-            // crash after `promote_host_dir_on` and before `retire_if_noted`), never rewrite the
-            // ephemeral journal entry or reclaim staged-promotion ownership (review 357 #2108).
-            if matches!(local_cell::host_ephemeral(&entry.path), Ok(false)) {
-                return Ok(None);
+            // Verify the destination cell's description on disk: if promotion already flipped it
+            // to bucket-backed (`Ok(false)`), skip rewriting the journal or reclaiming staged
+            // promotion (review 357 #2108); if the description is missing, unreadable, or corrupt,
+            // defer `FinishAccepted` (and any unfinalized `Receiving` `Release`) with
+            // `UNAVAILABLE` rather than acknowledging a cell this host cannot open (review 358
+            // #2115). For `Release` on an already-finalized `migrating == None` entry, return
+            // `Ok(None)` so `accepted/<migration>` is still cleaned up (review 358 #2116).
+            match local_cell::host_ephemeral(&entry.path) {
+                Ok(true) => {}
+                Ok(false) => return Ok(None),
+                Err(_) if purpose == NotePurpose::Release && !from_receiving => return Ok(None),
+                Err(err) => {
+                    return Err(Status::unavailable(format!(
+                        "reading cell {child} description at {}: {err:#}",
+                        entry.path.display()
+                    )));
+                }
             }
             // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk even while
-            // `entry.migrating` is still `None`. Defer acknowledgement with `UNAVAILABLE` rather
-            // than returning `Ok(None)` so the original source does not retire while onward
-            // ownership (and any staged `Head::promoting`) is still unresolved (review 355 #2092,
-            // review 357 #2109).
+            // `entry.migrating` is still `None`. For `FinishAccepted` (or any unfinalized
+            // `Receiving` entry), defer with `UNAVAILABLE` so the original source does not retire
+            // while onward ownership (and any staged `Head::promoting`) is unresolved (review 355
+            // #2092, review 357 #2109). For `Release` when `entry.migrating == None`, the source
+            // already received `Ok(true)` and retired, so skip journal writes and let `release`
+            // unlink `accepted/<migration>` cleanly instead of leaking it (review 358 #2116).
             if super::marker_at(&entry.path)
                 .map_err(|errno| status("checking outgoing hand-over marker", errno))?
                 .is_some()
             {
+                if purpose == NotePurpose::Release && !from_receiving {
+                    return Ok(None);
+                }
                 return Err(Status::unavailable(format!(
                     "cell {child} has an unresolved outgoing hand-over marker"
                 )));
@@ -2861,30 +2892,38 @@ pub(super) mod target {
         // 5721): its acceptance made durable again, and the cell noted taken. A failure past
         // the acceptance's writing left it there but not for good; answered yes at once, a
         // crash then lost it, and its entry, its cell's source having let the cell go.
-        let accepted_child = local_cell::upload::blocking(|| -> Result<Option<CellId>, Status> {
-            let child = host.accepted_cell(migration).map_err(journal)?;
-            if let Some(child) = child {
-                host.accept(migration, child)
-                    .map_err(|err| status("remembering it accepted", err))?;
+        let Some(child) =
+            local_cell::upload::blocking(|| host.accepted_cell(migration)).map_err(journal)?
+        else {
+            forget(daemon, migration);
+            return Ok(());
+        };
+        // Hold `taking(child)` across acceptance revalidation, `note_taken_held`,
+        // `transfer_promotion`, and `complete_accepted`. Because `release`, `hand_over_on`,
+        // `abort_on`, `migrate_on`, `promote::promote_on`, and `cells::delete_alone` all acquire
+        // `taking(child)` before mutating acceptance, the journal, `MARKER`, staged promotion, or
+        // `DiskPool`, this prevents duplicate hand-overs from recreating released acceptance
+        // (review 358 #2119) and serializes against outgoing hand-over, promotion retirement, and
+        // deletion (review 354 #2088, review 357 #2108) while never failing `EBUSY` on a live
+        // guest writer (review 355 #2093), never skipping `transfer_promotion` (review 356 #2103),
+        // and always durably finalizing a `Receiving` journal entry (review 356 #2104).
+        let _taking = taking(daemon, child).await;
+        let still_accepted = local_cell::upload::blocking(|| -> Result<bool, Status> {
+            if !host.accepted(migration).map_err(journal)? {
+                return Ok(false);
             }
-            Ok(child)
+            host.accept(migration, child).map_err(|err| status("remembering it accepted", err))?;
+            Ok(true)
         })?;
         // Ensure renewable state is cleared even when resuming acceptance after a prior failure
         // (review 337 #2010).
         forget(daemon, migration);
-        let Some(child) = accepted_child else {
+        if !still_accepted {
             return Ok(());
-        };
-        // Hold `taking(child)` across `note_taken_held`, `transfer_promotion`, and
-        // `complete_accepted`. Because `hand_over_on`, `abort_on`, `migrate_on`,
-        // `promote::promote_on`, and `cells::delete_alone` all acquire `taking(child)` before
-        // mutating the journal, `MARKER`, staged promotion, or `DiskPool`, this serializes against
-        // outgoing hand-over, promotion retirement, and deletion (review 354 #2088, review 357
-        // #2108) while never failing `EBUSY` on a live guest writer (review 355 #2093), never
-        // skipping `transfer_promotion` (review 356 #2103), and always durably finalizing a
-        // `Receiving` journal entry (review 356 #2104).
-        let _taking = taking(daemon, child).await;
-        let Some((taken, from_receiving)) = note_taken_held(host, child, migration)? else {
+        }
+        let Some((taken, from_receiving)) =
+            note_taken_held(host, child, migration, NotePurpose::FinishAccepted)?
+        else {
             complete_accepted(daemon, migration, child, None, false, false);
             return Ok(());
         };
@@ -3088,7 +3127,7 @@ pub(super) mod target {
         // while ALWAYS finalizing any matching `Receiving` entry durably before deleting the
         // acceptance record even if a live writer or opening attempt holds `Claim::Writer`
         // (review 356 #2104).
-        let _ = note_taken_held(&host, child, migration)?;
+        let _ = note_taken_held(&host, child, migration, NotePurpose::Release)?;
         forget(daemon, migration);
         local_cell::upload::blocking(|| host.release(migration))
             .map_err(|err| status("forgetting it accepted", err))
@@ -4990,8 +5029,17 @@ pub(super) mod target {
             host.accept(old_migration, child).unwrap();
             daemon.migrations.note_incoming_accepted(old_migration, child, true, true);
 
-            // Cell later returns through newer migration B with an owned journal entry.
+            // Cell later returns through newer migration B with an owned journal entry and valid
+            // ephemeral description on disk (review 358 #2115).
             runtime.block_on(prepare(&daemon, prepare_of(new_migration, &cell))).unwrap();
+            std::fs::create_dir_all(&cell).unwrap();
+            let store_b = format!(
+                "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket {}\nephemeral yes\n",
+                local_cell::DESCRIPTION_HEADER,
+                local_cell::FORMAT.current,
+                prepared.bucket,
+            );
+            std::fs::write(cell.join(local_cell::DESCRIPTION), store_b).unwrap();
             host.accept(new_migration, child).unwrap();
             let entry_b = Entry { migrating: None, ..host.entry(child).unwrap().unwrap() };
             host.note(&entry_b).unwrap();
@@ -5241,15 +5289,28 @@ pub(super) mod target {
             assert_ne!(source_inc, 0);
             assert_ne!(source_inc, host.incarnation());
 
-            // #2092 & #2109: outgoing hand-over marker on disk causes `finish_accepted` and
-            // `release` to defer with `UNAVAILABLE` (proven by unreachable bucket URL never being
-            // opened and acceptance staying intact). Once the marker is removed (onward hand-over
-            // refused), `finish_accepted` transfers the staged promotion head to this host.
+            let write_desc = |dir: &Path, child: CellId, bucket: &str, ephemeral: bool| {
+                std::fs::create_dir_all(dir).unwrap();
+                let eph = if ephemeral { "ephemeral yes\n" } else { "" };
+                let body = format!(
+                    "{}{}\nblock_size 4096\ncell {child}\ncapacity 4096\nbucket {bucket}\n{eph}",
+                    local_cell::DESCRIPTION_HEADER,
+                    local_cell::FORMAT.current,
+                );
+                std::fs::write(dir.join(local_cell::DESCRIPTION), body).unwrap();
+            };
+
+            // #2092, #2109 & #2116: outgoing hand-over marker on disk causes `finish_accepted` to
+            // defer with `UNAVAILABLE` (proven by unreachable bucket URL never being opened),
+            // while `release` on an already-finalized `migrating == None` entry still succeeds and
+            // unlinks `accepted/<migration>` rather than leaking it indefinitely. Once `MARKER` is
+            // removed (onward hand-over refused), `finish_accepted` transfers the staged promotion
+            // head to this host.
             let m_marked = 0xb1;
             let cell_marked = root.join("vm-outgoing-marked");
-            std::fs::create_dir_all(&cell_marked).unwrap();
             let req = prepare_of(m_marked, &cell_marked);
             let child_marked = CellId { tenant: req.tenant, id: req.cell };
+            write_desc(&cell_marked, child_marked, "not-a-real-bucket://unreachable", true);
             host.accept(m_marked, child_marked).unwrap();
             let entry_marked = Entry {
                 child: child_marked,
@@ -5277,21 +5338,23 @@ pub(super) mod target {
                     "#2109: finish_accepted must defer with UNAVAILABLE while MARKER exists",
                 );
             assert_eq!(marked_err.code(), tonic::Code::Unavailable, "{marked_err:?}");
-            let release_marked_err = runtime
-                .block_on(release(&daemon, m_marked))
-                .expect_err("#2109: release must defer with UNAVAILABLE while MARKER exists");
-            assert_eq!(
-                release_marked_err.code(),
-                tonic::Code::Unavailable,
-                "{release_marked_err:?}"
+            // #2116: `release` on `migrating == None` with an onward `MARKER` still cleans up
+            // `accepted/<m_marked>` without rewriting the journal or touching `MARKER`.
+            runtime.block_on(release(&daemon, m_marked)).expect(
+                "#2116: release on finalized entry with onward MARKER must clean up acceptance",
             );
             assert!(
-                host.accepted(m_marked).unwrap(),
-                "#2109: deferred release must preserve acceptance while MARKER exists"
+                !host.accepted(m_marked).unwrap(),
+                "#2116: release must unlink accepted/<migration> instead of leaking it"
+            );
+            assert!(
+                cell_marked.join(super::super::MARKER).exists(),
+                "#2116: release must leave onward MARKER intact"
             );
 
-            // Simulate onward hand-over refused: `MARKER` is removed, and a staged promotion
-            // still naming `source_inc` is now transferred on retry.
+            // Simulate onward hand-over refused: re-seed acceptance, remove `MARKER`, and verify
+            // retry now transfers the staged promotion still naming `source_inc`.
+            host.accept(m_marked, child_marked).unwrap();
             std::fs::remove_file(cell_marked.join(super::super::MARKER)).unwrap();
             let entry_marked_live =
                 Entry { bucket: "memory:///live-writer-promo".to_owned(), ..entry_marked.clone() };
@@ -5330,10 +5393,11 @@ pub(super) mod target {
                 );
             });
 
-            // #2093, #2103, #2104 & #2110: a live writer / opening attempt holding `Claim::Writer`
-            // must NOT block `finish_accepted` with `EBUSY`, AND `finish_accepted` must transfer a
-            // real staged `Head::promoting` owned by `source_inc` to `host.incarnation()` and
-            // finalize `Receiving` -> `None`.
+            // #2093, #2103, #2104, #2110 & #2115: a live writer / opening attempt holding
+            // `Claim::Writer` must NOT block `finish_accepted` with `EBUSY`, AND `finish_accepted`
+            // must transfer a real staged `Head::promoting` owned by `source_inc` to
+            // `host.incarnation()` and finalize `Receiving` -> `None`. First verify #2115: an
+            // unreadable/missing/corrupt cell description defers with `UNAVAILABLE`.
             let m_live = 0xb2;
             let cell_live = root.join("vm-live-writer");
             std::fs::create_dir_all(&cell_live).unwrap();
@@ -5348,6 +5412,19 @@ pub(super) mod target {
                 migrating: Some(Migrating::Receiving { id: m_live, token: 5 }),
             };
             host.note(&entry_live).unwrap();
+            // Missing description -> UNAVAILABLE (#2115).
+            let missing_err = runtime
+                .block_on(finish_accepted(&daemon, &host, m_live))
+                .expect_err("#2115: missing cell description must defer finish_accepted");
+            assert_eq!(missing_err.code(), tonic::Code::Unavailable, "{missing_err:?}");
+            // Corrupt description -> UNAVAILABLE (#2115).
+            std::fs::write(cell_live.join(local_cell::DESCRIPTION), b"corrupt-store").unwrap();
+            let corrupt_err = runtime
+                .block_on(finish_accepted(&daemon, &host, m_live))
+                .expect_err("#2115: corrupt cell description must defer finish_accepted");
+            assert_eq!(corrupt_err.code(), tonic::Code::Unavailable, "{corrupt_err:?}");
+            // Valid ephemeral description -> proceeds (#2115).
+            write_desc(&cell_live, child_live, "memory:///live-writer-promo", true);
             runtime.block_on(async {
                 let bucket = cladefs_core::host_cell::bucket_loaded_on(
                     &daemon.host,
@@ -5416,21 +5493,54 @@ pub(super) mod target {
                     "#2104: release must finalize Receiving -> None before deleting acceptance"
                 );
                 assert!(!local_cell::upload::blocking(|| host.accepted(m_live)).unwrap());
+
+                // #2119: a duplicate `finish_accepted` waiting on `taking(child)` while `release`
+                // deletes `accepted/<migration>` must NOT recreate the released acceptance record.
+                let m_dup = 0xb5;
+                local_cell::upload::blocking(|| host.accept(m_dup, child_live)).unwrap();
+                let taking_lock = taking(&daemon, child_live).await;
+                let d_dup = Arc::clone(&daemon);
+                let h_dup = Arc::clone(&host);
+                let dup_task =
+                    tokio::spawn(async move { finish_accepted(&d_dup, &h_dup, m_dup).await });
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                assert!(!dup_task.is_finished(), "#2119: duplicate finish_accepted must wait on taking");
+                local_cell::upload::blocking(|| host.release(m_dup)).unwrap();
+                drop(taking_lock);
+                tokio::time::timeout(Duration::from_secs(5), dup_task)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .expect("#2119: duplicate finish_accepted after release must return Ok");
+                assert!(
+                    !local_cell::upload::blocking(|| host.accepted(m_dup)).unwrap(),
+                    "#2119: duplicate finish_accepted must not recreate released acceptance record"
+                );
             });
 
-            // #2108: `promote::hold_for_promote` acquires `taking(child)` before `hold_cell_alone`
-            // so `finish_accepted` and `release` cannot race `host.retire` and recreate a retired
-            // journal entry for a now bucket-backed cell.
+            // #2108 & #2114: `promote::hold_for_promote` requires a readable cell ID (refusing
+            // missing/corrupt dirs instead of returning without `Taking`) and acquires
+            // `taking(child)` before `hold_cell_alone` so `finish_accepted` and `release` cannot
+            // race `host.retire` and recreate a retired journal entry.
             let m_promo = 0xb4;
             let cell_promo = root.join("vm-promote-race");
-            std::fs::create_dir_all(&cell_promo).unwrap();
             let child_promo = CellId { tenant: req.tenant, id: req.cell + 3 };
-            let store_ephemeral = format!(
-                "{}{}\nblock_size 4096\ncell {child_promo}\ncapacity 4096\nbucket not-a-real-bucket://unreachable\nephemeral yes\n",
-                local_cell::DESCRIPTION_HEADER,
-                local_cell::FORMAT.current,
-            );
-            std::fs::write(cell_promo.join(local_cell::DESCRIPTION), store_ephemeral).unwrap();
+            // #2114: missing dir -> ENOENT, corrupt description -> EINVAL.
+            runtime.block_on(async {
+                assert_eq!(
+                    crate::promote::hold_for_promote(&daemon, &cell_promo).await.err(),
+                    Some(Errno::ENOENT),
+                    "#2114: hold_for_promote must fail ENOENT when directory is absent"
+                );
+                std::fs::create_dir_all(&cell_promo).unwrap();
+                std::fs::write(cell_promo.join(local_cell::DESCRIPTION), b"corrupt").unwrap();
+                assert_eq!(
+                    crate::promote::hold_for_promote(&daemon, &cell_promo).await.err(),
+                    Some(Errno::EINVAL),
+                    "#2114: hold_for_promote must fail EINVAL when description is corrupt"
+                );
+            });
+            write_desc(&cell_promo, child_promo, "not-a-real-bucket://unreachable", true);
             host.accept(m_promo, child_promo).unwrap();
             let entry_promo = Entry {
                 child: child_promo,
@@ -5444,7 +5554,6 @@ pub(super) mod target {
             runtime.block_on(async {
                 let (taking_hold, path_hold) =
                     crate::promote::hold_for_promote(&daemon, &cell_promo).await.unwrap();
-                assert!(taking_hold.is_some(), "#2108: hold_for_promote must acquire taking(child)");
                 let d_fin = Arc::clone(&daemon);
                 let h_fin = Arc::clone(&host);
                 let fin_task =
@@ -5457,12 +5566,7 @@ pub(super) mod target {
                     "#2108: finish_accepted and release must wait on taking(child) during promotion"
                 );
                 // Promotion flips `store` to bucket-backed and retires the ephemeral journal entry.
-                let store_bucket = format!(
-                    "{}{}\nblock_size 4096\ncell {child_promo}\ncapacity 4096\nbucket not-a-real-bucket://unreachable\n",
-                    local_cell::DESCRIPTION_HEADER,
-                    local_cell::FORMAT.current,
-                );
-                std::fs::write(cell_promo.join(local_cell::DESCRIPTION), store_bucket).unwrap();
+                write_desc(&cell_promo, child_promo, "not-a-real-bucket://unreachable", false);
                 local_cell::upload::blocking(|| host.forget(child_promo)).unwrap();
                 drop(path_hold);
                 drop(taking_hold);

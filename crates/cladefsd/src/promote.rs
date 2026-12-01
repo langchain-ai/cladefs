@@ -1488,32 +1488,49 @@ async fn promote_live_memory_inner(
     }
 }
 
-/// Peeks the cell ID stored at `path` (whether still ephemeral or already flipped to
-/// bucket-backed while retiring its ephemeral journal entry) so [`promote_inner`] can acquire
-/// `migration::target::taking(child)` BEFORE `cells::hold_cell_alone(path)` (matching
-/// `cells::delete_alone`, `migration::hold_outgoing`, and `migration::target::take_over` lock
-/// order; review 357 #2108).
-async fn peek_cell_id(path: &Path) -> Result<Option<CellId>, Errno> {
+/// Reads the cell ID stored at `path` (failing on missing, unreadable, or corrupt metadata rather
+/// than returning `None`) so [`hold_for_promote`] NEVER returns without holding
+/// `migration::target::taking(child)` (review 357 #2108, review 358 #2114).
+async fn read_cell_id(daemon: &Daemon, path: &Path) -> Result<CellId, Errno> {
     let peek = path.to_owned();
-    crate::cells::blocking(move || Ok(local_cell::host_cell(&peek).ok())).await
+    let local = Arc::clone(daemon.host.local());
+    crate::cells::blocking(move || {
+        if crate::cells::exists(&peek.join(crate::migration::MARKER))? {
+            return Err(Errno::EBUSY);
+        }
+        if local_cell::unmade_host_on(&local, &peek)
+            .map_err(|err| crate::cells::stat_failed(&peek, err))?
+        {
+            return Err(Errno::ENOENT);
+        }
+        local_cell::host_cell(&peek).map_err(|err| {
+            if let Some(io_err) = err.chain().find_map(|c| c.downcast_ref::<std::io::Error>()) {
+                if io_err.kind() == std::io::ErrorKind::NotFound {
+                    Errno::ENOENT
+                } else {
+                    Errno::EIO
+                }
+            } else {
+                Errno::EINVAL
+            }
+        })
+    })
+    .await
 }
 
 /// Acquires `migration::target::taking(child)` BEFORE `cells::hold_cell_alone(path)` so disk
-/// promotion cutover and `retire_if_noted` are serialized by child ID against concurrent
+/// promotion cutover and `retire_if_noted` are always serialized by child ID against concurrent
 /// `migration::target::finish_accepted` and `migration::target::release` retries (review 357
-/// #2108).
+/// #2108, review 358 #2114). Always requires a readable cell ID and returns a live `Taking` guard.
 pub(crate) async fn hold_for_promote(
     daemon: &Arc<Daemon>,
     path: &Path,
-) -> Result<(Option<crate::migration::target::Taking>, crate::cells::Hold), Errno> {
+) -> Result<(crate::migration::target::Taking, crate::cells::Hold), Errno> {
     loop {
-        let child = peek_cell_id(path).await?;
-        let taking = match child {
-            Some(c) => Some(crate::migration::target::taking(daemon, c).await),
-            None => None,
-        };
+        let child = read_cell_id(daemon, path).await?;
+        let taking = crate::migration::target::taking(daemon, child).await;
         let held = crate::cells::hold_cell_alone(daemon, path).await?;
-        if peek_cell_id(path).await? == child {
+        if read_cell_id(daemon, path).await? == child {
             return Ok((taking, held));
         }
     }
