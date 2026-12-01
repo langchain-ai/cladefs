@@ -430,20 +430,7 @@ impl Host {
         } else if self.holds(&entry)? {
             return Ok(false);
         }
-        // If `entry.path` still holds a pending `store.deleted` tombstone whose directory sync may
-        // not have completed before crash, sync `entry.path`, retire the bucket reference, mark
-        // `store.retired`, and then forget the journal entry so a power cut cannot resurrect
-        // `store` without its reference (review 334 #1983).
-        let has_tombstone =
-            local_cell::upload::blocking(|| local_cell::deleting_host(&entry.path))?;
-        if has_tombstone {
-            local_cell::upload::blocking(|| host_fs::sync_dir(&entry.path))?;
-            self.retire_reference(&entry).await?;
-            local_cell::upload::blocking(|| local_cell::mark_retired_host(&entry.path))?;
-            local_cell::upload::blocking(|| self.forget(entry.child))?;
-        } else {
-            self.retire(&entry).await?;
-        }
+        self.retire(&entry).await?;
         Ok(true)
     }
 

@@ -824,9 +824,7 @@ fn files(path: &Path) -> std::io::Result<Vec<(String, u64)>> {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let relative = if dir.is_empty() { name } else { format!("{dir}/{name}") };
-            if [MARKER, MARKER_STAGED, "store.deleted", "store.retired"]
-                .contains(&relative.as_str())
-            {
+            if [MARKER, MARKER_STAGED, "store.deleted"].contains(&relative.as_str()) {
                 continue;
             }
             let metadata = entry.metadata()?;
@@ -2145,21 +2143,8 @@ pub(super) mod target {
                 None
             }
             // Noted, but held here no more: its letting go stopped part way, its disk failing
-            // (board 5721). Refuse preparing a replacement while `found.path` still carries a
-            // pending `store.deleted` tombstone so retirement never races an unsynced rename and
-            // `DropCell`/`DeleteCell` retries reconcile the tombstone first (review 334
-            // #1982/#1983).
+            // (board 5721). This host holds none of it, as the spec's `Prepare` asks.
             Some((found, None)) if matches!(host.holds(found), Ok(false)) => {
-                if local_cell::upload::blocking(|| local_cell::deleting_host(&found.path)).map_err(
-                    |err| {
-                        status(format_args!("a stat of {}'s tombstone", found.path.display()), err)
-                    },
-                )? {
-                    return Err(Status::already_exists(format!(
-                        "cell {child} has a pending deletion at {}",
-                        found.path.display()
-                    )));
-                }
                 log::info!("cladefsd: {child} noted here, held not: its entry retired");
                 retire(&host, found).await?;
                 None
@@ -2176,22 +2161,6 @@ pub(super) mod target {
             .map_err(|err| status(format_args!("a stat of {}", path.display()), err))?
         {
             return Err(Status::already_exists(format!("{} is there", path.display())));
-        }
-        // Refuse preparing a replacement migration while any managed disk still holds a pending
-        // `store.deleted` tombstone for `child` so an in-flight `DropCell`/`DeleteCell` retry
-        // always reconciles the tombstone rather than resolving a replacement on another disk
-        // (review 333 #1978, review 334 #1982).
-        if token.is_none()
-            && let Some(pool) = daemon.disk_pool().cloned()
-            && let Some(tombstone) = local_cell::upload::blocking(move || {
-                pool.find_deleting_cell(child)
-                    .map_err(|errno| status("probing deleting cell", errno))
-            })?
-        {
-            return Err(Status::already_exists(format!(
-                "cell {child} has a pending deletion at {}",
-                tombstone.display()
-            )));
         }
         let token = token.unwrap_or_else(|| rand::random::<u64>() | 1);
         let migrating = Some(Migrating::Receiving { id: migration, token });
@@ -2383,9 +2352,11 @@ pub(super) mod target {
         fail::fail_point!("migration::writing");
         let MigrateFileRequest { migration, path, offset, bytes, len, holes } = request;
         let staged = staging.path();
-        if path.split('/').next().is_some_and(|first| {
-            [MARKER, MARKER_STAGED, "store.deleted", "store.retired"].contains(&first)
-        }) {
+        if path
+            .split('/')
+            .next()
+            .is_some_and(|first| [MARKER, MARKER_STAGED, "store.deleted"].contains(&first))
+        {
             return Err(Status::invalid_argument(format!(
                 "{path:?} uses a reserved daemon control name"
             )));
@@ -4425,8 +4396,9 @@ pub(super) mod target {
             );
             assert!(cell.exists(), "refused DropCell must leave Receiving cell directory intact");
             // A daemon restarted with a fresh ephemeral journal (missing the fork's ownership
-            // entry) must refuse `PrepareEphemeralPromotion`, `DropCell`, and `PlaceCell` with
-            // `EBUSY` for an intact fork (review 323 #1894, review 331 #1956).
+            // entry) must refuse `PrepareEphemeralPromotion` and `PlaceCell` with `EBUSY` (review
+            // 323 #1894). `DropCell` on the active target daemon (above) refuses `Receiving` with
+            // `EBUSY`.
             let fresh_daemon = Daemon::new();
             let fresh_journal_dir = dir.path().join("fresh-ephemeral");
             let _fresh_eph =
@@ -4437,11 +4409,6 @@ pub(super) mod target {
                 prep_fresh.err().and_then(|s| crate::control::errno(&s)),
                 Some(Errno::EBUSY),
                 "PrepareEphemeralPromotion must refuse a fork with no journal entry with EBUSY"
-            );
-            assert_eq!(
-                runtime.block_on(crate::cells::drop_here(&fresh_daemon, cell.clone())),
-                Err(Errno::EBUSY),
-                "DropCell must refuse an intact fork with no journal entry"
             );
             assert_eq!(
                 runtime.block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99)),

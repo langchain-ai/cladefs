@@ -1593,90 +1593,6 @@ pub async fn delete_on(
     bucket: Option<&RoutedBucket>,
     token: impl Fn() -> Result<u64, Failure>,
 ) -> Result<(), Error> {
-    // cladefs: if an earlier deletion already durably crossed `mark_deleting_host` (`store`
-    // renamed to `store.deleted`, review 331 #1952/#1956/#1958) and failed before finishing
-    // `host.retire` or `remove_cell_dir_on`, finish retiring any still-matching owned journal
-    // entry before removing the local directory (without touching absent or other-path entries).
-    let deleting_retry = upload::blocking(|| -> anyhow::Result<Option<Option<CellId>>> {
-        if host_fs::exists(path.join(local_cell::DESCRIPTION))? {
-            return Ok(None);
-        }
-        if !local_cell::deleting_host(path)? {
-            return Ok(None);
-        }
-        Ok(Some(local_cell::host_deleted_ephemeral_cell(path)?))
-    })
-    .map_err(Error::new)?;
-    if let Some(deleted_ephemeral) = deleting_retry {
-        if let Some(cell) = deleted_ephemeral {
-            let already_retired =
-                upload::blocking(|| local_cell::retired_host(path)).map_err(Error::new)?;
-            if already_retired {
-                // Bucket reference was already durably retired (`store.retired`); finish forgetting
-                // any remaining journal entry at `path` if the journal is available, then remove
-                // the local directory (review 334 #1984/#1985).
-                if let Ok(eph) = crate::ephemeral_host::host_on(host_ctx) {
-                    let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
-                    if let Some(existing) = existing
-                        && upload::blocking(|| same_dir(&existing.path, path))
-                            .map_err(Error::new)?
-                        && existing.migrating.is_none()
-                    {
-                        upload::blocking(|| eph.forget(cell)).map_err(Error::new)?;
-                    }
-                }
-            } else {
-                // `store.retired` is absent: we must either complete retirement through the owning
-                // journal entry (`sync_dir` -> `retire_reference` -> `mark_retired_host` ->
-                // `forget`) OR prove the cell was standalone (`local-checkpoint` readable with
-                // `parent().is_none()`). Never discard a pending fork deletion on a missing
-                // checkpoint, unset journal, or empty replacement journal (review 333 #1975/#1981,
-                // review 334 #1984/#1985).
-                let mut retired_now = false;
-                if let Ok(eph) = crate::ephemeral_host::host_on(host_ctx) {
-                    let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
-                    if let Some(existing) = existing
-                        && upload::blocking(|| same_dir(&existing.path, path))
-                            .map_err(Error::new)?
-                        && existing.migrating.is_none()
-                    {
-                        upload::blocking(|| host_fs::sync_dir(path)).map_err(Error::new)?;
-                        eph.retire_reference(&existing).await.map_err(Error::new)?;
-                        upload::blocking(|| local_cell::mark_retired_host(path))
-                            .map_err(Error::new)?;
-                        upload::blocking(|| eph.forget(cell)).map_err(Error::new)?;
-                        retired_now = true;
-                    }
-                }
-                if !retired_now {
-                    let dir =
-                        upload::blocking(|| host_dir_on(host_ctx, path)).map_err(Error::new)?;
-                    let provably_standalone =
-                        match upload::blocking(|| local_cell::LocalCheckpoint::read(&dir)) {
-                            Ok(checkpoint) => checkpoint.parent().is_none(),
-                            Err(err)
-                                if err.chain().any(|cause| {
-                                    cause
-                                        .downcast_ref::<std::io::Error>()
-                                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                                }) =>
-                            {
-                                false
-                            }
-                            Err(err) => return Err(Error::new(err)),
-                        };
-                    if !provably_standalone {
-                        return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
-                            "pending ephemeral deletion of cell {cell} at {} cannot verify \
-                             retirement without its owning journal entry",
-                            path.display()
-                        ))));
-                    }
-                }
-            }
-        }
-        return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;
-    }
     // cladefs: an ephemeral cell's reference retired, its note forgotten (doc-25, TASK-698.3);
     // standalone (parentless) ephemeral cells hold no bucket reference or journal entry.
     // If a promotion was prepared and aborted earlier (`PROMOTE_PREPARED_MARKER` /
@@ -1693,9 +1609,17 @@ pub async fn delete_on(
             };
             let unmade = upload::blocking(|| local_cell::unmade_host_on(host_ctx.local(), dir))
                 .map_err(anyhow::Error::from)?;
-            // 1. Decide ownership FIRST — before any bucket writes (`delete_unpromoted`) and
-            //    even when an `unmade` fork is missing `local-checkpoint` (review 331 #1959-#1961).
-            let owned_entry = match crate::ephemeral_host::host_on(host_ctx) {
+            // 1. Check journal ownership FIRST — before any bucket writes (`delete_unpromoted`)
+            //    and even when an `unmade` fork is missing `local-checkpoint` (board 15089,
+            //    review 323 #1893, review 331 #1959-#1961):
+            //    - Migrating at `dir`: refuse with `EBUSY`.
+            //    - Owned at `dir`: retire it below after `delete_unpromoted`.
+            //    - Owned/migrating at another path: refuse with `EBUSY` (or remove only the local
+            //      `unmade` dir without touching the bucket or journal).
+            //    - Absent (`None`): standalone cell, or retry after `delete::cell` whose reference
+            //      was already retired; remove only the local directory without touching journal
+            //      or bucket for a forked cell.
+            let (journal_err, owned_entry) = match crate::ephemeral_host::host_on(host_ctx) {
                 Ok(eph) => {
                     let existing = upload::blocking(|| eph.entry(cell))
                         .map_err(|err| Failure::msg(format!("{err:#}")))?;
@@ -1712,14 +1636,9 @@ pub async fn delete_on(
                                     )),
                                 )));
                             }
-                            Some((eph, existing))
+                            (None, Some((eph, existing)))
                         }
-                        Some(_) if unmade => {
-                            // Incomplete `unmade` directory at a different path while `cell` is
-                            // owned/migrating elsewhere: remove ONLY the local unmade directory
-                            // without touching bucket promotion state or the other path's entry.
-                            return Ok(());
-                        }
+                        Some(_) if unmade => return Ok(()),
                         Some(existing) => {
                             return Err(Failure::Local(Arc::new(
                                 anyhow::Error::new(Errno::EBUSY).context(format!(
@@ -1729,20 +1648,11 @@ pub async fn delete_on(
                                 )),
                             )));
                         }
-                        None => None,
+                        None => (None, None),
                     }
                 }
-                Err(Errno::ENOTSUP) => None,
-                Err(errno) => {
-                    return Err(Failure::Local(Arc::new(anyhow::Error::new(errno).context(
-                        format!("deleting ephemeral cell {cell}: ephemeral host unavailable"),
-                    ))));
-                }
+                Err(errno) => (Some(errno), None),
             };
-            // 2. Read `local-checkpoint` (for unowned/standalone verification and any promotion
-            //    cleanup). If `owned_entry` is `None`, only a standalone cell (`parent().is_none()`)
-            //    or an `unmade` directory missing its checkpoint is owned here; an intact fork
-            //    without a matching journal entry is refused with `EBUSY` (review 331 #1956).
             let checkpoint = match upload::blocking(|| {
                 local_cell::host_local_checkpoint_on(host_ctx.local(), dir)
             }) {
@@ -1754,25 +1664,19 @@ pub async fn delete_on(
                 }
                 Err(err) => return Err(err.into()),
             };
-            if owned_entry.is_none() {
-                match checkpoint.as_ref().and_then(local_cell::LocalCheckpoint::parent) {
-                    Some(_) => {
-                        return Err(Failure::Local(Arc::new(
-                            anyhow::Error::new(Errno::EBUSY).context(format!(
-                                "forked ephemeral cell {cell} at {} has no host journal entry",
-                                dir.display()
-                            )),
-                        )));
-                    }
-                    None if checkpoint.is_none() => {
-                        // `unmade` with no journal entry and no checkpoint: local cleanup only.
-                        return Ok(());
-                    }
-                    None => {}
-                }
+            let standalone = checkpoint.as_ref().is_some_and(|c| c.parent().is_none());
+            if owned_entry.is_none()
+                && !standalone
+                && let Some(errno) = journal_err
+                && checkpoint.is_some()
+            {
+                return Err(Failure::msg(format!(
+                    "deleting ephemeral cell {cell}: no CLADEFSD_EPHEMERAL: {errno}"
+                )));
             }
-            // 3. Clean up any unpromoted staged bucket head (ONLY for cells owned here, review
-            //    331 #1959) and refuse deleting if already promoted (`end > 0`, board 15065).
+            // 2. Clean up any unpromoted staged bucket head (ONLY for cells owned here: owned
+            //    journal entry or standalone cell, review 331 #1959) and refuse deleting if
+            //    already promoted (`end > 0`, board 15065).
             let (has_prepared, has_promoting) =
                 upload::blocking(|| -> anyhow::Result<(bool, bool)> {
                     Ok((
@@ -1780,7 +1684,8 @@ pub async fn delete_on(
                         host_fs::exists(dir.join(local_cell::PROMOTING_MARKER))?,
                     ))
                 })?;
-            if (has_prepared || has_promoting)
+            if (owned_entry.is_some() || standalone)
+                && (has_prepared || has_promoting)
                 && let Some(checkpoint) = checkpoint.as_ref()
             {
                 let promote_keys = upload::ephemeral_promote_keys(checkpoint)?;
@@ -1831,21 +1736,10 @@ pub async fn delete_on(
                     None => {}
                 }
             }
-            // 4. Persist durable deletion intent (`store -> store.deleted` + `sync_dir`), retire
-            //    the bucket reference, persist durable retirement proof (`store.retired` +
-            //    `sync_dir`), and then forget the journal entry. Every crash boundary is
-            //    unambiguous and idempotent across retries and journal changes (review 326 #1920,
-            //    review 331 #1952/#1956/#1958/#1961, review 334 #1984/#1985).
+            // 3. Retire the owned journal entry's bucket reference and journal record before
+            //    `remove_cell_dir_on` deletes the local directory.
             if let Some((eph, existing)) = owned_entry {
-                upload::blocking(|| local_cell::mark_deleting_host(dir))
-                    .map_err(anyhow::Error::from)?;
-                eph.retire_reference(&existing)
-                    .await
-                    .map_err(|err| Failure::msg(format!("{err:#}")))?;
-                upload::blocking(|| local_cell::mark_retired_host(dir))
-                    .map_err(anyhow::Error::from)?;
-                upload::blocking(|| eph.forget(existing.child))
-                    .map_err(|err| Failure::msg(format!("{err:#}")))?;
+                eph.retire(&existing).await.map_err(|err| Failure::msg(format!("{err:#}")))?;
             }
             Ok(())
         })
