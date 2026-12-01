@@ -1925,10 +1925,11 @@ pub(super) mod target {
     ///   outgoing hand-over `MARKER` (review 357 #2109), deferring acknowledgement until the cell
     ///   is readable and onward ownership resolves.
     /// - For [`NotePurpose::Release`], when the journal entry is already `migrating == None`
-    ///   (`!from_receiving`), returns `Ok(None)` on an onward `MARKER` or unreadable store so the
-    ///   already-acknowledged source's `accepted/<migration>` record is cleaned up immediately
-    ///   rather than leaked indefinitely (review 358 #2116); a still-`Receiving` entry still
-    ///   defers with `UNAVAILABLE` if it cannot be finalized safely.
+    ///   (`!from_receiving`), returns `Ok(None)` immediately without reading the cell description
+    ///   or onward `MARKER` so the already-acknowledged source's `accepted/<migration>` record is
+    ///   cleaned up immediately even when an onward marker or store is present or unreadable
+    ///   (review 358 #2116, review 359 #2120); a still-`Receiving` entry still verifies metadata
+    ///   and defers with `UNAVAILABLE` if it cannot be finalized safely.
     fn note_taken_held(
         host: &ephemeral_host::Host,
         child: CellId,
@@ -1938,6 +1939,12 @@ pub(super) mod target {
         local_cell::upload::blocking(|| -> Result<Option<(Entry, bool)>, Status> {
             let Some(entry) = host.entry(child).map_err(journal)? else { return Ok(None) };
             let from_receiving = match entry.migrating {
+                // For `Release` on an already-finalized `migrating == None` entry, the source
+                // already received `Ok(true)` and retired: return `Ok(None)` immediately without
+                // reading the cell description or onward `MARKER` (even if corrupt/unreadable) so
+                // `release` cleans up `accepted/<migration>` instead of leaking it (review 358
+                // #2116, review 359 #2120).
+                None if purpose == NotePurpose::Release => return Ok(None),
                 None => false,
                 Some(Migrating::Receiving { id, .. }) if id == migration => true,
                 Some(Migrating::Receiving { .. }) | Some(Migrating::HandedOver { .. }) => {
@@ -1947,14 +1954,11 @@ pub(super) mod target {
             // Verify the destination cell's description on disk: if promotion already flipped it
             // to bucket-backed (`Ok(false)`), skip rewriting the journal or reclaiming staged
             // promotion (review 357 #2108); if the description is missing, unreadable, or corrupt,
-            // defer `FinishAccepted` (and any unfinalized `Receiving` `Release`) with
-            // `UNAVAILABLE` rather than acknowledging a cell this host cannot open (review 358
-            // #2115). For `Release` on an already-finalized `migrating == None` entry, return
-            // `Ok(None)` so `accepted/<migration>` is still cleaned up (review 358 #2116).
+            // defer with `UNAVAILABLE` rather than acknowledging a cell this host cannot open
+            // (review 358 #2115).
             match local_cell::host_ephemeral(&entry.path) {
                 Ok(true) => {}
                 Ok(false) => return Ok(None),
-                Err(_) if purpose == NotePurpose::Release && !from_receiving => return Ok(None),
                 Err(err) => {
                     return Err(Status::unavailable(format!(
                         "reading cell {child} description at {}: {err:#}",
@@ -1963,19 +1967,13 @@ pub(super) mod target {
                 }
             }
             // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk even while
-            // `entry.migrating` is still `None`. For `FinishAccepted` (or any unfinalized
-            // `Receiving` entry), defer with `UNAVAILABLE` so the original source does not retire
-            // while onward ownership (and any staged `Head::promoting`) is unresolved (review 355
-            // #2092, review 357 #2109). For `Release` when `entry.migrating == None`, the source
-            // already received `Ok(true)` and retired, so skip journal writes and let `release`
-            // unlink `accepted/<migration>` cleanly instead of leaking it (review 358 #2116).
+            // `entry.migrating` is still `None`. Defer with `UNAVAILABLE` so the original source
+            // does not retire while onward ownership (and any staged `Head::promoting`) is
+            // unresolved (review 355 #2092, review 357 #2109).
             if super::marker_at(&entry.path)
                 .map_err(|errno| status("checking outgoing hand-over marker", errno))?
                 .is_some()
             {
-                if purpose == NotePurpose::Release && !from_receiving {
-                    return Ok(None);
-                }
                 return Err(Status::unavailable(format!(
                     "cell {child} has an unresolved outgoing hand-over marker"
                 )));
@@ -2888,6 +2886,19 @@ pub(super) mod target {
         host: &Arc<ephemeral_host::Host>,
         migration: u64,
     ) -> Result<(), Status> {
+        finish_accepted_with_hook(daemon, host, migration, || std::future::ready(())).await
+    }
+
+    async fn finish_accepted_with_hook<F, Fut>(
+        daemon: &Arc<Daemon>,
+        host: &Arc<ephemeral_host::Host>,
+        migration: u64,
+        after_read_accepted: F,
+    ) -> Result<(), Status>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         // Accepted before: what is left of noting it so, as asking again finishes it (board
         // 5721): its acceptance made durable again, and the cell noted taken. A failure past
         // the acceptance's writing left it there but not for good; answered yes at once, a
@@ -2898,6 +2909,7 @@ pub(super) mod target {
             forget(daemon, migration);
             return Ok(());
         };
+        after_read_accepted().await;
         // Hold `taking(child)` across acceptance revalidation, `note_taken_held`,
         // `transfer_promotion`, and `complete_accepted`. Because `release`, `hand_over_on`,
         // `abort_on`, `migrate_on`, `promote::promote_on`, and `cells::delete_alone` all acquire
@@ -5352,6 +5364,24 @@ pub(super) mod target {
                 "#2116: release must leave onward MARKER intact"
             );
 
+            // #2120: finalized `release` must also succeed when the onward `MARKER` is corrupt or
+            // unreadable (never propagating a marker decode/I/O error and leaking acceptance),
+            // preserving the corrupt marker on disk.
+            host.accept(m_marked, child_marked).unwrap();
+            std::fs::write(cell_marked.join(super::super::MARKER), b"corrupt-marker").unwrap();
+            runtime.block_on(release(&daemon, m_marked)).expect(
+                "#2120: release on finalized entry with corrupt MARKER must still clean up acceptance",
+            );
+            assert!(
+                !host.accepted(m_marked).unwrap(),
+                "#2120: release must unlink accepted/<migration> despite corrupt onward MARKER"
+            );
+            assert_eq!(
+                std::fs::read(cell_marked.join(super::super::MARKER)).unwrap(),
+                b"corrupt-marker",
+                "#2120: release must preserve the onward MARKER file untouched"
+            );
+
             // Simulate onward hand-over refused: re-seed acceptance, remove `MARKER`, and verify
             // retry now transfers the staged promotion still naming `source_inc`.
             host.accept(m_marked, child_marked).unwrap();
@@ -5494,19 +5524,33 @@ pub(super) mod target {
                 );
                 assert!(!local_cell::upload::blocking(|| host.accepted(m_live)).unwrap());
 
-                // #2119: a duplicate `finish_accepted` waiting on `taking(child)` while `release`
-                // deletes `accepted/<migration>` must NOT recreate the released acceptance record.
+                // #2119 & #2121: deterministically pause a duplicate `finish_accepted` right AFTER
+                // `host.accepted_cell(m_dup)` returns `Some(child_live)` and BEFORE acquiring
+                // `taking(child)` or rewriting `host.accept`; run `release` while the duplicate is
+                // paused, then resume it and assert `accepted/<m_dup>` stays absent.
                 let m_dup = 0xb5;
                 local_cell::upload::blocking(|| host.accept(m_dup, child_live)).unwrap();
-                let taking_lock = taking(&daemon, child_live).await;
+                let (paused_tx, paused_rx) = tokio::sync::oneshot::channel::<()>();
+                let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
                 let d_dup = Arc::clone(&daemon);
                 let h_dup = Arc::clone(&host);
-                let dup_task =
-                    tokio::spawn(async move { finish_accepted(&d_dup, &h_dup, m_dup).await });
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                assert!(!dup_task.is_finished(), "#2119: duplicate finish_accepted must wait on taking");
-                local_cell::upload::blocking(|| host.release(m_dup)).unwrap();
-                drop(taking_lock);
+                let dup_task = tokio::spawn(async move {
+                    finish_accepted_with_hook(&d_dup, &h_dup, m_dup, move || async move {
+                        let _ = paused_tx.send(());
+                        let _ = resume_rx.await;
+                    })
+                    .await
+                });
+                tokio::time::timeout(Duration::from_secs(5), paused_rx)
+                    .await
+                    .expect("#2121: duplicate finish_accepted did not pause after accepted_cell")
+                    .unwrap();
+                release(&daemon, m_dup).await.unwrap();
+                assert!(
+                    !local_cell::upload::blocking(|| host.accepted(m_dup)).unwrap(),
+                    "#2121: release must remove accepted/<m_dup> while duplicate is paused"
+                );
+                resume_tx.send(()).unwrap();
                 tokio::time::timeout(Duration::from_secs(5), dup_task)
                     .await
                     .unwrap()
@@ -5514,7 +5558,7 @@ pub(super) mod target {
                     .expect("#2119: duplicate finish_accepted after release must return Ok");
                 assert!(
                     !local_cell::upload::blocking(|| host.accepted(m_dup)).unwrap(),
-                    "#2119: duplicate finish_accepted must not recreate released acceptance record"
+                    "#2119/#2121: duplicate finish_accepted must not recreate released acceptance record"
                 );
             });
 
