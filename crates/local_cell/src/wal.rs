@@ -287,22 +287,36 @@ impl<'de> Deserialize<'de> for Bytes {
 
 impl LogRecord {
     /// The record of `contents`, made in a segment whose raw data `raw` is: the runs it sealed
-    /// read back, and held, if `hold`, or checksummed.
-    pub fn of<F: File>(contents: Contents, raw: &F, hold: bool) -> Result<Self, Error> {
-        let mut bytes = Vec::new();
+    /// read back, and held, if `hold`, or checksummed, reusing `scratch` across commits when
+    /// `!hold` to avoid per-commit buffer allocation and zero-fill during CRC readback (board
+    /// 15437).
+    pub fn of_with_scratch<F: File>(
+        contents: Contents,
+        raw: &F,
+        hold: bool,
+        scratch: &mut Vec<u8>,
+    ) -> Result<Self, Error> {
+        if hold {
+            let mut bytes = Vec::new();
+            for &(extent, offset, len) in contents.runs() {
+                let start = bytes.len();
+                bytes.resize(start + len as usize, 0);
+                raw.read_at(&mut bytes[start..], offset)
+                    .with_context(|| format!("reading {extent:?}'s run back"))?;
+            }
+            return Ok(Self { contents, runs: Runs::Held(Bytes(bytes)) });
+        }
         let mut crcs = Vec::with_capacity(contents.extents.len());
         for &(extent, offset, len) in contents.runs() {
-            let start = bytes.len();
-            bytes.resize(start + len as usize, 0);
-            raw.read_at(&mut bytes[start..], offset)
-                .with_context(|| format!("reading {extent:?}'s run back"))?;
-            if !hold {
-                crcs.push(extent_frame::crc(&bytes[start..]));
-                bytes.truncate(start);
+            let len = len as usize;
+            if scratch.len() < len {
+                scratch.resize(len, 0);
             }
+            raw.read_at(&mut scratch[..len], offset)
+                .with_context(|| format!("reading {extent:?}'s run back"))?;
+            crcs.push(extent_frame::crc(&scratch[..len]));
         }
-        let runs = if hold { Runs::Held(Bytes(bytes)) } else { Runs::Checked(crcs) };
-        Ok(Self { contents, runs })
+        Ok(Self { contents, runs: Runs::Checked(crcs) })
     }
 
     /// The bytes of the runs `contents` names.
@@ -646,13 +660,18 @@ impl<F: File> SegmentLog<F> {
         records: impl IntoIterator<Item = &'a LogRecord>,
     ) -> Result<(), Error> {
         let mut at = self.end;
+        let mut batch = Vec::new();
         for record in records {
-            let record = &framed_as(record, at, self.salt, &self.encryption, self.format);
-            self.file.write_at(record, at)?;
-            crate::written::wrote(crate::written::Kind::Log, record.len());
-            at += record.len() as u64;
+            let framed = framed_as(record, at, self.salt, &self.encryption, self.format);
+            batch.extend_from_slice(&framed);
+            at += framed.len() as u64;
         }
-        if at > self.end {
+        if !batch.is_empty() {
+            // Write all framed records of the flush batch in a single `write_at` so unbuffered
+            // `O_DIRECT` log files avoid per-record tail-block read/write/truncate syscalls
+            // (board 15437).
+            self.file.write_at(&batch, self.end)?;
+            crate::written::wrote(crate::written::Kind::Log, batch.len());
             self.file.sync()?;
             self.end = at;
         }
@@ -2340,5 +2359,89 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn segment_log_append_batches_multiple_records_into_single_write() {
+        use std::io;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct CountingFile {
+            inner: crate::mem::MemFile,
+            writes: AtomicUsize,
+            fail_partial_write: AtomicBool,
+            fail_sync: AtomicBool,
+        }
+
+        impl File for CountingFile {
+            fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+                self.inner.read_at(buf, offset)
+            }
+            fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                if self.fail_partial_write.load(Ordering::Relaxed) {
+                    // Simulate a torn/partial prefix write before returning an error (review 299).
+                    let prefix = (buf.len() / 2).max(1).min(buf.len());
+                    self.inner.write_at(&buf[..prefix], offset)?;
+                    return Err(io::Error::other("injected partial write failure"));
+                }
+                self.inner.write_at(buf, offset)
+            }
+            fn size(&self) -> io::Result<u64> {
+                self.inner.size()
+            }
+            fn sync(&self) -> io::Result<()> {
+                if self.fail_sync.load(Ordering::Relaxed) {
+                    return Err(io::Error::other("injected sync failure"));
+                }
+                self.inner.sync()
+            }
+        }
+
+        let dir = MemDir::new();
+        create_cell_dirs(&dir, CELL.id).unwrap();
+        let seg = segment(0);
+        let raw_file = dir.create(&log_path(seg), false).unwrap();
+        let counting = Arc::new(CountingFile {
+            inner: raw_file,
+            writes: AtomicUsize::new(0),
+            fail_partial_write: AtomicBool::new(false),
+            fail_sync: AtomicBool::new(false),
+        });
+        let enc = encryption();
+        let salt = new_salt(0, seg);
+        counting.write_at(&log_header(salt, seg, &enc), 0).unwrap();
+        counting.writes.store(0, Ordering::Relaxed);
+
+        let mut seg_log = SegmentLog::new(Arc::clone(&counting), salt, enc.clone());
+        let records: Vec<LogRecord> = (1..=5)
+            .map(|epoch| LogRecord { contents: commit(epoch, epoch, 0), runs: Runs::Synced })
+            .collect();
+
+        // A partial write failure leaves `end` unchanged so retry overwrites cleanly from `end`.
+        counting.fail_partial_write.store(true, Ordering::Relaxed);
+        let start_end = seg_log.end();
+        assert!(seg_log.append(&records).is_err());
+        assert_eq!(seg_log.end(), start_end);
+        assert_eq!(counting.writes.swap(0, Ordering::Relaxed), 1);
+
+        // A sync failure after full write also leaves `end` unchanged for clean retry.
+        counting.fail_partial_write.store(false, Ordering::Relaxed);
+        counting.fail_sync.store(true, Ordering::Relaxed);
+        assert!(seg_log.append(&records).is_err());
+        assert_eq!(seg_log.end(), start_end);
+        assert_eq!(counting.writes.swap(0, Ordering::Relaxed), 1);
+
+        // Retry after both failures succeeds in 1 `write_at` call and decodes all 5 records.
+        counting.fail_sync.store(false, Ordering::Relaxed);
+        seg_log.append(&records).unwrap();
+        assert_eq!(counting.writes.load(Ordering::Relaxed), 1);
+        assert!(seg_log.end() > start_end);
+
+        let size = counting.size().unwrap() as usize;
+        let mut bytes = vec![0u8; size];
+        counting.read_at(&mut bytes, 0).unwrap();
+        let decoded = LogRecord::decode(&bytes, seg, Some(&enc)).unwrap();
+        assert_eq!(decoded, records);
     }
 }
