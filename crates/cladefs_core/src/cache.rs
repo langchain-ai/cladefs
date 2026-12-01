@@ -469,6 +469,18 @@ impl Holders {
         forgot
     }
 
+    /// Returns `true` and clears `closed_overflow` if this extent previously overflowed
+    /// [`MAX_CLOSED_HOLDERS`] and has no remaining open holders (review 290 finding 1667).
+    fn take_idle_overflow(&self) -> bool {
+        let mut state = self.0.with(Mutex::lock);
+        if state.closed_overflow && !state.list.iter().any(|holder| holder.local.strong_count() > 0)
+        {
+            state.closed_overflow = false;
+            return true;
+        }
+        false
+    }
+
     /// Whether one is open still.
     fn any_open(&self) -> bool {
         self.0.with(Mutex::lock).list.iter().any(|holder| holder.local.strong_count() > 0)
@@ -713,6 +725,26 @@ impl ExtentCache {
         let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
         // Also punch any full slabs already parked in `ArenaState::spares` by an earlier normal
         // eviction before this forget/shred ran (board 15087, review 288 finding 1656).
+        let _ = self.slabs.release_all_spares();
+        (evicted, gone.len() as u64)
+    }
+
+    /// cladefs: conservatively evicts idle cached extents whose closed-holder history overflowed
+    /// [`MAX_CLOSED_HOLDERS`] so an events-tail gap cannot leave a discarded closed holder's
+    /// cached data resident without checking its head (review 290 finding 1667).
+    pub fn forget_closed_overflow(&self) -> (u64, u64) {
+        let gone: Vec<Cached> = {
+            let mut extents = self.extents.with(Mutex::lock);
+            let doomed: Vec<(ArenaId, ExtentId)> = (extents.iter())
+                .filter(|(_, cached)| cached.holders.take_idle_overflow())
+                .map(|(key, _)| *key)
+                .collect();
+            doomed.iter().filter_map(|key| extents.remove(key)).collect()
+        };
+        if gone.is_empty() {
+            return (0, 0);
+        }
+        let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
         let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
     }

@@ -1781,21 +1781,23 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
 /// Deletes the cell at `path` on `daemon`, or the fork whose handle it is, and its branch in its
 /// bucket ([`OpenCell::delete`], [`bucket_of`]): `EBUSY` while a connection has it open.
 pub(super) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    let bucket = local_cell::upload::blocking(|| bucket_of(daemon, &path))?;
+    let bucket = bucket_of(daemon, &path).await?;
     delete_alone(daemon, path, Some(bucket)).await
 }
 
-/// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in.
-fn bucket_of(
+/// The bucket the cell at `path`, or the fork whose handle it is, keeps its branch in (loading
+/// the target bucket's `formats` gate asynchronously so simulated deletes never write above the
+/// bucket gate; review 290 finding 1672).
+async fn bucket_of(
     daemon: &Arc<Daemon>,
     path: &Path,
 ) -> Result<Arc<bucket_cell::object_bucket::RoutedBucket>, Errno> {
-    match cladefs_core::host_cell::bucket_at_on(&daemon.host, path) {
+    match cladefs_core::host_cell::bucket_at_loaded_on(&daemon.host, path).await {
         Ok(Some(bucket)) => Ok(bucket),
         Ok(None) => daemon_bucket_on(daemon),
         Err(err) => {
             log::warn!("cladefsd: the bucket of {}: {err:#}", path.display());
-            Err(Errno::EIO)
+            Err(cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO))
         }
     }
 }

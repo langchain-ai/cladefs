@@ -2173,6 +2173,7 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
         let mut last = std::time::Instant::now();
         let mut max_gap = std::time::Duration::ZERO;
         let mut sent = 0usize;
+        let mut peer_closed_at = None;
         for _ in 0..200 {
             if stop_trickle_peer.load(std::sync::atomic::Ordering::Acquire) {
                 break;
@@ -2181,6 +2182,7 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             if s1.write_all(&[b'{']).is_err() {
+                peer_closed_at = Some(std::time::Instant::now());
                 break;
             }
             let now = std::time::Instant::now();
@@ -2191,16 +2193,27 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
                 let _ = first_sent_tx.send(());
             }
         }
-        (sent, max_gap, last)
+        (sent, max_gap, last, peer_closed_at)
     });
     first_sent_rx
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("trickler failed to write first body byte");
-    let ended1 = joined_within(serving1, std::time::Duration::from_secs(2));
-    let finished_at = std::time::Instant::now();
+    // Sample server completion timestamp inside the joiner thread immediately upon `join()`
+    // returning (and prefer the peer's write-error timestamp if earlier) so test-thread wakeup
+    // scheduling delay cannot inflate `final_gap` (review 290 finding 1676).
+    let (joined_tx, joined_rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let res = serving1.join().unwrap();
+        let finished_at = std::time::Instant::now();
+        let _ = joined_tx.send((res, finished_at));
+    });
+    let (ended1, joined_at) = joined_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("the memory backend didn't end");
     let elapsed = started.elapsed();
     stop_trickle.store(true, std::sync::atomic::Ordering::Release);
-    let (sent, max_gap, last_write) = trickler.join().unwrap();
+    let (sent, max_gap, last_write, peer_closed_at) = trickler.join().unwrap();
+    let finished_at = peer_closed_at.map_or(joined_at, |t| t.min(joined_at));
     let final_gap = finished_at.saturating_duration_since(last_write);
     assert!(
         ended1.as_ref().is_err_and(|e| e.contains("timed out")),

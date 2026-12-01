@@ -49,10 +49,16 @@ struct HaltState {
 struct RegistryInner {
     halts: Vec<(CellId, Weak<HaltState>)>,
     /// Host-local ephemeral cells observed on this host (opening, open, or closed with cached
-    /// extents/rings), pruned during events reconciliation against active/cached/ring cells so
-    /// absent bucket heads are never misclassified as GC'd shredded cells (board 15202, review
-    /// 288 finding 1649).
-    ephemeral: std::collections::HashSet<CellId>,
+    /// extents/rings), mapped to the monotonic generation at which they were last noted. Pruned
+    /// against active/cached/ring cells using a generation snapshot taken before the live scan so
+    /// concurrent ephemeral opens are never erased and dead IDs never accumulate between event
+    /// gaps (board 15202, review 288 #1649, review 290 #1664-#1666).
+    ephemeral: std::collections::HashMap<CellId, u64>,
+    /// Monotonic counter incremented on every ephemeral provenance note.
+    ephemeral_gen: u64,
+    /// Reference counts of in-flight ephemeral create/fork/open operations whose ring/halt may
+    /// not yet be visible in `live_and_cached_cells` (review 290 #1665).
+    in_flight_ephemeral: std::collections::HashMap<CellId, usize>,
 }
 
 /// cladefs: per-host weak registry of open cells' halts, owned by [`crate::Host`].
@@ -62,7 +68,9 @@ impl Registry {
     pub fn new() -> Self {
         Self(Mutex::new(RegistryInner {
             halts: Vec::new(),
-            ephemeral: std::collections::HashSet::new(),
+            ephemeral: std::collections::HashMap::new(),
+            ephemeral_gen: 0,
+            in_flight_ephemeral: std::collections::HashMap::new(),
         }))
     }
 }
@@ -87,7 +95,14 @@ impl Halt {
         inner.halts.retain(|(_, halt)| halt.strong_count() > 0);
         inner.halts.push((cell, Arc::downgrade(&state)));
         if ephemeral {
-            inner.ephemeral.insert(cell);
+            inner.ephemeral_gen = inner.ephemeral_gen.saturating_add(1);
+            let noted_gen = inner.ephemeral_gen;
+            inner.ephemeral.insert(cell, noted_gen);
+        } else {
+            // Opening a bucket-backed (e.g. promoted) cell clears any prior ephemeral missing-head
+            // exemption so post-gap reconciliation still fences it if shredded and GC'd (review
+            // 290 finding 1664).
+            inner.ephemeral.remove(&cell);
         }
         Self(state)
     }
@@ -186,23 +201,70 @@ pub fn live_cells_on(host: &crate::Host) -> Vec<CellId> {
     cells
 }
 
-/// cladefs: records `cell` as a host-local ephemeral cell on `host` before its ring or cache
-/// entries become visible, so post-gap bucket `events` reconciliation never treats its absent
-/// bucket `Head` as a GC'd shredded cell (board 15202, review 288 finding 1649).
-pub fn note_ephemeral_on(host: &crate::Host, cell: CellId) {
-    host.halts.0.lock().unwrap().ephemeral.insert(cell);
+/// RAII guard keeping `cell` protected from ephemeral-provenance pruning while its create, fork,
+/// or open is in flight (before its ring, cache entry, or `Halt` is published; review 290 #1665).
+pub struct EphemeralOpening<'a> {
+    host: &'a crate::Host,
+    cell: CellId,
 }
 
-/// cladefs: whether `cell` was created or opened as a host-local ephemeral cell on `host`
+impl Drop for EphemeralOpening<'_> {
+    fn drop(&mut self) {
+        let mut inner = self.host.halts.0.lock().unwrap();
+        if let Some(count) = inner.in_flight_ephemeral.get_mut(&self.cell) {
+            if *count <= 1 {
+                inner.in_flight_ephemeral.remove(&self.cell);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+}
+
+/// cladefs: marks `cell` as an in-flight host-local ephemeral open/create/fork on `host`,
+/// bumping `ephemeral_gen` and returning an RAII guard that pins it against pruning until the
+/// operation finishes (board 15202, review 288 #1649, review 290 #1665).
+pub fn begin_ephemeral_on(host: &crate::Host, cell: CellId) -> EphemeralOpening<'_> {
+    let mut inner = host.halts.0.lock().unwrap();
+    inner.ephemeral_gen = inner.ephemeral_gen.saturating_add(1);
+    let noted_gen = inner.ephemeral_gen;
+    inner.ephemeral.insert(cell, noted_gen);
+    *inner.in_flight_ephemeral.entry(cell).or_insert(0) += 1;
+    EphemeralOpening { host, cell }
+}
+
+/// cladefs: clears `cell`'s ephemeral provenance marker (called when an ephemeral cell is promoted
+/// to bucket-backed; review 290 finding 1664).
+pub fn clear_ephemeral_on(host: &crate::Host, cell: CellId) {
+    host.halts.0.lock().unwrap().ephemeral.remove(&cell);
+}
+
+/// cladefs: whether `cell` is currently tracked as a host-local ephemeral cell on `host`
 /// (board 15202, review 288 finding 1649).
 pub fn is_ephemeral_on(host: &crate::Host, cell: CellId) -> bool {
-    host.halts.0.lock().unwrap().ephemeral.contains(&cell)
+    host.halts.0.lock().unwrap().ephemeral.contains_key(&cell)
 }
 
-/// cladefs: drops tracked ephemeral cell IDs that are no longer live, cached, or in key rings on
-/// `host`, keeping the provenance set bounded (review 288 finding 1649).
-pub fn prune_ephemeral_on(host: &crate::Host, keep: &std::collections::BTreeSet<CellId>) {
-    host.halts.0.lock().unwrap().ephemeral.retain(|cell| keep.contains(cell));
+/// cladefs: returns `Some(ephemeral_gen)` if any ephemeral provenance markers are currently
+/// tracked on `host`, or `None` when empty (fast path for periodic pruning; review 290 #1665/#1666).
+pub fn ephemeral_generation_on(host: &crate::Host) -> Option<u64> {
+    let inner = host.halts.0.lock().unwrap();
+    (!inner.ephemeral.is_empty()).then_some(inner.ephemeral_gen)
+}
+
+/// cladefs: drops tracked ephemeral cell IDs noted at or before `snapshot_gen` that are neither
+/// in-flight nor present in `keep` (active/cached/ring cells), preventing both concurrent-open
+/// erasure and unbounded growth between event gaps (review 288 #1649, review 290 #1665/#1666).
+pub fn prune_ephemeral_on(
+    host: &crate::Host,
+    keep: &std::collections::BTreeSet<CellId>,
+    snapshot_gen: u64,
+) {
+    let mut inner = host.halts.0.lock().unwrap();
+    let RegistryInner { ephemeral, in_flight_ephemeral, .. } = &mut *inner;
+    ephemeral.retain(|cell, noted_gen| {
+        *noted_gen > snapshot_gen || in_flight_ephemeral.contains_key(cell) || keep.contains(cell)
+    });
 }
 
 /// A guard of an open cell's lock: which halts the open cell if a panic drops it, holding the lock.

@@ -1200,6 +1200,11 @@ async fn promote_inner(
     .await
     .map_err(control_errno)?;
 
+    // Clear host-local ephemeral provenance now that the cell is durably bucket-backed, so a
+    // subsequent post-gap reconciliation does not exempt it from missing-head fencing (review
+    // 290 finding 1664).
+    cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
+
     // Retire the ephemeral reference & journal entry now that the bucket Head + clone ref + local
     // bucket-backed directory are all durably in place.
     if meta.origin.is_some() {

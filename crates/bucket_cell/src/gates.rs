@@ -243,6 +243,34 @@ impl Poller {
         self.last_version = Some(object.meta.version);
         Ok(Some(gates))
     }
+
+    /// Single-shot conditional poll (`If-None-Match` -> 304 Not Modified) for [`layout::FORMATS`]:
+    /// fails fast on transient transport errors instead of retrying indefinitely, so polling an
+    /// unreachable foreign bucket cannot stall root `events` processing (review 290 finding 1663).
+    pub async fn poll_once(&mut self, bucket: &impl Bucket) -> Result<Option<Gates>, Error> {
+        let object = match self.last_version.as_ref() {
+            Some(version) => match bucket.get_if_changed(layout::FORMATS, version).await {
+                Ok(Some(object)) => object,
+                Ok(None) | Err(bucket::Error::NotFound) => return Ok(None),
+                Err(bucket::Error::Refused(refusal)) => {
+                    return Err(bucket::Refused::of(layout::FORMATS, refusal).into());
+                }
+                Err(err) => return Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
+            },
+            None => match bucket.get(layout::FORMATS).await {
+                Ok(object) => object,
+                Err(bucket::Error::NotFound) => return Ok(None),
+                Err(bucket::Error::Refused(refusal)) => {
+                    return Err(bucket::Refused::of(layout::FORMATS, refusal).into());
+                }
+                Err(err) => return Err(Error::Read(format!("{}: {err}", layout::FORMATS))),
+            },
+        };
+        let gates = Gates::decode(&object.bytes)?;
+        gates.validate()?;
+        self.last_version = Some(object.meta.version);
+        Ok(Some(gates))
+    }
 }
 
 #[cfg(all(test, feature = "full"))]

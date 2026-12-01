@@ -473,8 +473,7 @@ impl Storage {
         on_bucket_runtime_on(host, async move {
             // As a copy never placed deletes its cell where this process is no host's daemon.
             let bucket =
-                local_cell::upload::blocking(|| host_cell::bucket_at_on(&task_host, &path))
-                    .map_err(Error::new)?;
+                host_cell::bucket_at_loaded_on(&task_host, &path).await.map_err(Error::new)?;
             host_cell::delete_on(&task_host, &path, bucket.as_deref(), host_cell::token).await
         })
         .await

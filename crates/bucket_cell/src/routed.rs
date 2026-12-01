@@ -31,6 +31,13 @@ pub trait Resolve<B: Bucket = ObjectBucket>: Send + Sync {
         home: &'a B,
         number: u16,
     ) -> futures::future::BoxFuture<'a, Result<Arc<B>, crate::Error>>;
+
+    /// Whether `open` already validates and loads the destination member bucket's `formats` gate
+    /// into `member.ratchet()` (true for [`Registered`]), allowing cold [`Bucket::storage_for_once`]
+    /// calls to avoid a redundant second `formats` GET (review 290 finding 1675).
+    fn loads_gates(&self) -> bool {
+        false
+    }
 }
 
 /// A routing bucket's other buckets: how it opens them, its own number once read, and those it
@@ -384,7 +391,17 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
             }
             Err(err) => return Err(crate::Error::Read(format!("{}: {err}", layout::IDENTITY))),
         }
-        let member = self.numbered(number).await?;
+        let cached = route.members.lock().unwrap().get(&number).cloned();
+        let member = match cached {
+            Some(member) => member,
+            None => {
+                let member = self.numbered(number).await?;
+                if route.resolve.loads_gates() {
+                    return Ok(member.ratchet().storage());
+                }
+                member
+            }
+        };
         match member.get(layout::FORMATS).await {
             Ok(object) => {
                 let gates = formats::Gates::decode(&object.bytes)?;
@@ -627,6 +644,10 @@ impl Resolve<ObjectBucket> for Registered {
         number: u16,
     ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, crate::Error>> {
         Box::pin(async move { Ok(Arc::new(self.reach(&self.entry(home, number).await?).await?)) })
+    }
+
+    fn loads_gates(&self) -> bool {
+        true
     }
 }
 
@@ -1515,8 +1536,18 @@ mod tests {
                 _: &'a Scripted,
                 _: u16,
             ) -> futures::future::BoxFuture<'a, Result<Arc<Scripted>, crate::Error>> {
-                self.0.fetch_add(1, Ordering::Relaxed);
-                Box::pin(async { Err(crate::Error::Read("member bucket out of reach".into())) })
+                let prev = self.0.fetch_add(1, Ordering::Relaxed);
+                assert_eq!(prev, 0, "evidence::write must not retry retryable member resolution");
+                // Production-shaped transient error recognized by `identity::unreached` (review
+                // 290 finding 1674) so this test genuinely distinguishes `storage_for_once` from
+                // the retrying `storage_for`.
+                let err =
+                    crate::Error::Read(format!("{}: the store is unavailable", layout::IDENTITY));
+                assert!(
+                    crate::identity::unreached(&err),
+                    "test error must be classified as retryable by identity::unreached"
+                );
+                Box::pin(async move { Err(err) })
             }
         }
 

@@ -394,8 +394,22 @@ impl ArenaState {
     }
 
     /// Its spares, given back, as [`ArenaState::release_spare`] gives one.
+    #[allow(dead_code)]
     pub(super) fn release_spares(&mut self) -> Vec<Run> {
         std::iter::from_fn(|| self.release_spare()).collect()
+    }
+
+    /// Takes all spares back as `Slot::Whole` runs so callers can punch, zero-fallback, or retain
+    /// them in `pending_scrub` on transient failure (review 290 finding 1668).
+    pub(super) fn take_all_spares(&mut self) -> Vec<Run> {
+        let pps = self.pps;
+        self.spares
+            .drain(..)
+            .map(|slab| {
+                self.slots[slab as usize] = Slot::Whole;
+                Run { slab, first: 0, pages: pps }
+            })
+            .collect()
     }
 
     /// `run`, being punched, was, if `done`: its pages no one's, and populated no more; or its

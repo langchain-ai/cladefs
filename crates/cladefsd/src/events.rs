@@ -100,32 +100,55 @@ impl EventsRunner {
     }
 
     async fn tick(&mut self, daemon: &Daemon, bucket: &bucket_cell::object_bucket::RoutedBucket) {
-        // cladefs: poll the home bucket's `formats` ratchet via `If-None-Match` so live ratchets
-        // take effect without daemon restarts (doc-28).
-        match self.gates_poller.poll(&*bucket.own()).await {
-            Ok(Some(gates)) => match daemon.host.bucket_host().ratchet().advance(gates) {
-                Ok(true) => {
-                    log::info!(
-                        "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
-                        gates.storage,
-                        gates.fxfs
-                    );
+        // cladefs: poll the home bucket's `formats` ratchet via single-shot `If-None-Match` with a
+        // bounded timeout so live ratchets take effect without daemon restarts and a home/foreign
+        // bucket outage cannot stall root `events` polling (doc-28, review 290 #1663/#1673).
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            self.gates_poller.poll_once(&*bucket.own()),
+        )
+        .await
+        {
+            Ok(Ok(Some(gates))) => {
+                let host_ratchet = daemon.host.bucket_host().ratchet();
+                match host_ratchet.advance(gates) {
+                    Ok(true) => {
+                        log::info!(
+                            "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
+                            gates.storage,
+                            gates.fxfs
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        log::error!(
+                            "cladefsd: home bucket format gates incompatible with this build: {err}"
+                        );
+                    }
                 }
-                Ok(false) => {}
-                Err(err) => {
-                    log::error!(
-                        "cladefsd: home bucket format gates incompatible with this build: {err}"
-                    );
+                let bucket_ratchet = bucket_cell::Bucket::ratchet(bucket);
+                if !std::ptr::eq(bucket_ratchet, host_ratchet.as_ref()) {
+                    let _ = bucket_ratchet.advance(gates);
                 }
-            },
-            Ok(None) => {}
-            Err(err) => {
+            }
+            Ok(Ok(None)) => {}
+            Ok(Err(err)) => {
                 log::warn!("cladefsd: polling home bucket format gates: {err}");
             }
+            Err(_) => {
+                log::warn!("cladefsd: polling home bucket format gates: timed out");
+            }
         }
-        // Also poll cached non-home URL buckets so live operator ratchets advance their
-        // independent ratchets without daemon restarts (review 288 finding 1653).
+        // Also poll cached non-home URL buckets via single-shot bounded-timeout probes so live
+        // operator ratchets advance their independent ratchets without stalling root `events`
+        // (review 288 #1653, review 290 #1663).
         cladefs_core::host_cell::poll_cached_gates_on(&daemon.host).await;
+        // Periodically prune stale ephemeral provenance markers even between event gaps so
+        // short-lived ephemeral cells never accumulate unboundedly (review 290 #1665/#1666).
+        if let Some(snapshot_gen) = cladefs_core::halt::ephemeral_generation_on(&daemon.host) {
+            let live = Applied::live_and_cached_cells(daemon);
+            cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live, snapshot_gen);
+        }
         // board 11661: an unformatted bucket reports `my_bucket == 0`. Never permanently cache
         // `0`; re-resolve until the bucket has a formatted non-zero identity number, and reset the
         // conditional poller on the `0 -> non-zero` transition so `PeersUpdated` entries already
@@ -245,6 +268,10 @@ impl Applied {
         // cell for bounded-timeout reconciliation against its authoritative bucket head
         // (board 11665, hotbed review 140 finding 519).
         if update.skipped || trimmed_before_start {
+            // Conservatively evict idle cached extents whose closed-holder set previously
+            // overflowed `MAX_CLOSED_HOLDERS`, since discarded closed holder IDs are not returned
+            // by `cached_cells()` and cannot be head-checked individually (review 290 #1667).
+            let _ = daemon.host.cache().forget_closed_overflow();
             self.reconcile_pending.extend(Self::live_and_cached_cells(daemon));
         }
         if !self.reconcile_pending.is_empty() {
@@ -262,8 +289,11 @@ impl Applied {
         daemon: &Daemon,
         bucket: &bucket_cell::object_bucket::RoutedBucket,
     ) {
+        let snapshot_gen = cladefs_core::halt::ephemeral_generation_on(&daemon.host);
         let live = Self::live_and_cached_cells(daemon);
-        cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live);
+        if let Some(snapshot_gen) = snapshot_gen {
+            cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live, snapshot_gen);
+        }
         self.reconcile_pending.retain(|cell| live.contains(cell));
         if self.reconcile_pending.is_empty() {
             return;
