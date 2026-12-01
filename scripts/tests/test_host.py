@@ -843,12 +843,13 @@ class Drivers(unittest.TestCase):
         held = f"{fleet.checkout}/target/host-runs/{run}.held"
         # The same tree on both: the workspace's checkout.
         self.assertEqual(a[1], b[1])
-        for side, phase, token in [(a, "source", "1"), (b, "target", "2")]:
+        for side, phase, token, prov in [(a, "source", "1", "1"), (b, "target", "2", "0")]:
             self.assertIn(f"CLADEFS_MIGRATE_PHASE={phase}", side)
             self.assertIn(f"CLADEFSD_TOKEN={token}", side)
             self.assertIn(f"CLADEFSD_BUCKET=file://{held}/bucket/cells", side)
             self.assertIn(f"CLADEFS_MIGRATE_BUNDLE={held}/bundle", side)
             self.assertIn(f"CLADEFS_KMS=local://{held}/kms", side)
+            self.assertIn(f"CLADEFS_E2E_PROVISION_KMS={prov}", side)
         self.assertEqual((results / "b" / "remote.log").read_text(),
                          "ran test-linux-host.sh dax-disk-snapshot\n"
                          f"a VM, from {fleet.checkout}\n")
@@ -857,6 +858,24 @@ class Drivers(unittest.TestCase):
         self.assertEqual([call for call in fleet.calls() if call.startswith("session")],
                          ["session current", "session start", "session end"])
         self.assertEqual(errors.splitlines()[-1], f"Results: {results}")
+
+    def test_a_migration_with_explicit_kms_passes_it_without_provisioning(self):
+        """Hotbed review 307 #1792 & #1798: explicit CLADEFS_KMS must work under macOS /bin/bash
+        3.2 (set -u) and never request automatic KMS provisioning."""
+        fleet = Fleet()
+        results = fleet.directory / "migrated-kms"
+        status, _, errors = fleet.run_driver(
+            "migrate-host.sh", str(results),
+            environment={
+                "CLADEFS_FAKE_HOST": "migrate",
+                "CLADEFS_KMS": "local:///test/preconfigured",
+            })
+        self.assertEqual(status, 0, errors)
+        a, b = ((results / side / "ran.txt").read_text().splitlines() for side in "ab")
+        for side, phase in [(a, "source"), (b, "target")]:
+            self.assertIn(f"CLADEFS_MIGRATE_PHASE={phase}", side)
+            self.assertIn("CLADEFS_KMS=local:///test/preconfigured", side)
+            self.assertIn("CLADEFS_E2E_PROVISION_KMS=0", side)
 
     def test_a_migration_that_fails_leaves_nothing(self):
         fleet = Fleet()

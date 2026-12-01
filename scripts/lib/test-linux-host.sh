@@ -128,6 +128,9 @@ CLADEFS_E2E_RESULTS="$results/e2e" ${as_root[@]+"${as_root[@]}"} "$repo/scripts/
     > "$results/e2e.log" 2>&1 || e2e_status=$?
 if (( ${#as_root[@]} )); then
     sudo chown -R "$(id -u):$(id -g)" "$results"
+    if [[ ${CLADEFS_E2E_PROVISION_KMS:-0} == 1 && ${CLADEFS_KMS:-} == local://* && -d ${CLADEFS_KMS#local://} ]]; then
+        sudo chown -R "$(id -u):$(id -g)" "${CLADEFS_KMS#local://}"
+    fi
 fi
 echo "guest tests: exit $e2e_status" >&2
 # The tracer prints its maps as it is interrupted.

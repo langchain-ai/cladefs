@@ -53,7 +53,9 @@ cleanup() {
     trap - EXIT
     host_end || status=1
     if [[ -n $host_node || $host == local ]]; then
-        host_shell "rm -rf -- $(printf %q "$held")" > /dev/null || status=1
+        local q_held
+        q_held=$(printf %q "$held")
+        host_shell "rm -rf -- $q_held 2>/dev/null || sudo -n rm -rf -- $q_held" > /dev/null || status=1
     fi
     host_session_end || status=1
     echo "Results: $top" >&2
@@ -61,10 +63,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
+if [[ -n ${CLADEFS_KMS:-} ]]; then
+    kms=$CLADEFS_KMS
+    own_kms=0
+else
+    kms=local://$held/kms
+    own_kms=1
+fi
+
 # migrate SIDE PHASE TOKEN runs the test's PHASE, alone, as SIDE (0 for a, 1 for b), as of the
 # placement TOKEN, its cells in the bucket, its results in RESULTS/a or b; and ends the run.
 migrate() {
-    local side=$1 phase=$2 token=$3 status=0
+    local side=$1 phase=$2 token=$3 status=0 provision_kms=0
+    if (( own_kms )) && [[ $phase == source ]]; then
+        provision_kms=1
+    fi
     results=$top/$(tr 01 ab <<< "$side")
     # host_start's trap is this script's.
     host_need_arch x86_64 "migrate-host.sh: its VM boots an x86-64 guest kernel"
@@ -72,13 +85,9 @@ migrate() {
     trap cleanup EXIT
     (( status == 0 )) || return "$status"
     host_shell "mkdir -p $(printf %q "$held")" || return
-    local kms_env=()
-    if [[ -z ${CLADEFS_KMS:-} ]]; then
-        kms_env=("CLADEFS_KMS=local://$held/kms")
-    fi
     host_job CLADEFS_WORKSPACE_TESTS=0 "CLADEFSD_BUCKET=$remote/cells" \
         "CLADEFSD_TOKEN=$token" "CLADEFS_MIGRATE_PHASE=$phase" "CLADEFS_MIGRATE_BUNDLE=$held/bundle" \
-        "${kms_env[@]}" \
+        "CLADEFS_KMS=$kms" "CLADEFS_E2E_PROVISION_KMS=$provision_kms" \
         test-linux-host.sh dax-disk-snapshot > "$results/remote.log" 2>&1 || status=$?
     if [[ $host_state == ended ]]; then
         host_fetch || status=$?

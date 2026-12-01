@@ -1451,6 +1451,14 @@ pub fn guest_stdout(console: &[u8]) -> String {
     String::from_utf8_lossy(&stdout).into_owned()
 }
 
+/// cladefs: the guest's non-stdout console stream (guest stderr and kernel lines) with all
+/// `guest_init` stdout/stderr frame markers stripped (hotbed review 307 #1794).
+pub fn guest_stderr(console: &[u8]) -> String {
+    let (mut stdout, mut rest) = (Vec::new(), Vec::new());
+    Framing::default().split(console, &mut stdout, &mut rest).expect("writes to memory");
+    String::from_utf8_lossy(&rest).into_owned()
+}
+
 /// Where a console's bytes go, as `guest_init` frames the agent's standard output on it: between
 /// STDOUT_START and STDOUT_END to the agent's, all else to the rest.
 #[derive(Default)]

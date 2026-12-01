@@ -290,14 +290,42 @@ def mib(value):
     return None if value is None else round(value / MIB, 1)
 
 
+def complete_tps_vms(vms, per_vm=None):
+    """True iff `vms` has at least one VM and every VM has a full, uniform run count (no partial
+    trailing chunk; hotbed review 307 #1800)."""
+    if not vms or any(not runs for runs in vms):
+        return False
+    lengths = {len(runs) for runs in vms}
+    if len(lengths) != 1:
+        return False
+    if per_vm is not None and next(iter(lengths)) != per_vm:
+        return False
+    return True
+
+
 def density_memory(memory):
     """What a density case's VMs cost the host, of its first repeat's `memory` (`samples`): what
     the first VM cost (`first_vm_mib`), the mean of what each after it did (`per_added_vm_mib`),
     and the host's, each VM process's, the daemon's and each guest's memory after each VM's runs;
-    or None, without the host's memory before the first VM and after one."""
-    before = [sample for sample in memory if sample["vm"] == 0]
-    ran = sorted((sample for sample in memory if sample["vm"] > 0), key=lambda s: s["vm"])
-    if not before or not ran:
+    or None, without one base sample (`vm=0`) and consecutive per-VM samples (`vm=1..N`, no
+    duplicates or gaps; hotbed review 307 #1800)."""
+    before = [
+        sample for sample in memory
+        if sample.get("vm") == 0 and "host_used" in sample
+        and sample.get("phase") in (None, "base")
+    ]
+    ran = sorted(
+        (
+            sample for sample in memory
+            if sample.get("vm", 0) > 0 and "host_used" in sample
+        ),
+        key=lambda s: s["vm"],
+    )
+    if len(before) != 1 or not ran:
+        return None
+    if [sample["vm"] for sample in ran] != list(range(1, len(ran) + 1)):
+        return None
+    if any(sample.get("phase") not in (None, "ran") for sample in ran):
         return None
     used = [before[0]["host_used"]] + [sample["host_used"] for sample in ran]
     added = [now - then for then, now in zip(used, used[1:])]
@@ -386,18 +414,26 @@ def judge(name, case, value, thresholds):
             "passed": value <= threshold if most else value >= threshold}
 
 
-def gates(measured, thresholds, density=None, bigmap=None):
+def gates(measured, thresholds, density=None, bigmap=None, selected_density_tps=None):
     """The gates of `measured`, as `measure` has it, and of `density` and `bigmap`, as
     `measure_memory` has them, against `thresholds`, by gate (`judge`). Of each pgbench case's
-    first repeat, but density's, of its first repeat of more than one VM."""
+    first repeat, but density's, of its first complete repeat of more than one VM (or the repeat
+    pinned by `selected_density_tps` when `--require-vms` is active; hotbed review 307 #1793)."""
     found = []
     first = {case: repeats[0] for case, repeats in measured.items()}
+    selected_density_tps = selected_density_tps or {}
     for case in FXFS:
         if case not in measured:
             continue
         vms = first[case]
         found.append(judge("decay", case, vms[0][-1] / vms[0][0], thresholds))
-        dense = next((vms for vms in measured[case] if len(vms) > 1), None)
+        if case in selected_density_tps:
+            dense = selected_density_tps[case]
+        else:
+            dense = next(
+                (vms for vms in measured[case] if len(vms) > 1 and complete_tps_vms(vms)),
+                None,
+            )
         if dense:
             value = statistics.median(dense[-1]) / statistics.median(dense[0])
             found.append(judge("density", case, value, thresholds))
@@ -481,28 +517,71 @@ def main():
             f"missing required pgbench cases in {' '.join(args.results)}: "
             + ", ".join(missing_required)
         )
+    min_vms = {}
     for spec in args.require_vms:
         if ":" not in spec:
             raise SystemExit(f"invalid --require-vms {spec!r}: expected CASE:N")
         case, need_text = spec.rsplit(":", 1)
         need = int(need_text)
-        best_vms = max((len(vms) for vms in measured.get(case, [])), default=0)
-        if best_vms < need:
+        if need < 1:
+            raise SystemExit(f"invalid --require-vms {spec!r}: N must be >= 1")
+        min_vms[case] = max(min_vms.get(case, 0), need)
+
+    # Identify cases whose density memory gate is explicitly required so TPS and memory are
+    # verified on the exact same repeat meeting `--require-vms` (hotbed review 307 #1793 & #1800).
+    require_memory_cases = set()
+    for spec in args.require_gate:
+        if ":" in spec:
+            case, gname = spec.split(":", 1)
+            if gname in ("density-memory", "density-memory-mib"):
+                require_memory_cases.add(case)
+        elif spec in ("density-memory", "density-memory-mib"):
+            require_memory_cases.update(min_vms.keys())
+
+    short_to_raw = {short: raw for raw, short in CASES.items()}
+    selected_density_tps = {}
+    for case, need in min_vms.items():
+        raw_case = short_to_raw.get(case)
+        if raw_case is None:
+            raise SystemExit(f"unknown case in --require-vms: {case!r}")
+        need_mem = case in require_memory_cases
+        matched_tps = None
+        matched_mem = None
+        for lines in repeats_of(args.results, raw_case):
+            found_runs, per_vm = records(lines)
+            if not found_runs:
+                continue
+            vms = by_vm([tps for tps, _ in found_runs], per_vm)
+            if not complete_tps_vms(vms, per_vm) or len(vms) < need:
+                continue
+            mem = density_memory(samples(lines))
+            if need_mem:
+                if mem is None or mem["vms"] != len(vms):
+                    continue
+            elif mem is not None and mem["vms"] != len(vms):
+                continue
+            matched_tps = vms
+            matched_mem = mem
+            break
+        if matched_tps is None:
+            detail = "complete TPS and matching memory samples" if need_mem else "complete TPS"
             raise SystemExit(
-                f"insufficient VMs for {case} in {' '.join(args.results)}: "
-                f"got {best_vms}, required at least {need}"
+                f"no single repeat for {case} in {' '.join(args.results)} has at least "
+                f"{need} VMs with {detail}"
             )
-        if case in density and density[case]["vms"] < need:
-            raise SystemExit(
-                f"insufficient memory-sampled VMs for {case} in {' '.join(args.results)}: "
-                f"got {density[case]['vms']}, required at least {need}"
-            )
+        selected_density_tps[case] = matched_tps
+        if matched_mem is not None:
+            density[case] = matched_mem
+        elif need_mem:
+            density.pop(case, None)
+
     if measured and not args.allow_partial and not any(c in measured for c in PRIMARY_CASES):
         raise SystemExit(
             f"no XFS/cladefs pgbench measurements in {' '.join(args.results)} "
             f"(only found: {', '.join(sorted(measured))})"
         )
-    found = gates(measured, thresholds(), density, bigmap)
+    found = gates(measured, thresholds(), density, bigmap,
+                  selected_density_tps=selected_density_tps)
     if not found:
         raise SystemExit(
             f"no cladefs performance gates evaluated in {' '.join(args.results)} "

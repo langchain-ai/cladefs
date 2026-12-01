@@ -137,6 +137,18 @@ class XfsImageTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "hard link"):
                 xfs_image.load_tar(tar_path, files_dir)
 
+    def test_parse_xfs_db_ls_handles_spaces_in_filenames(self):
+        """Hotbed review 307 #1799: inode-based xfs_db ls parsing preserves spaces verbatim."""
+        sample = (
+            b"8          128                directory      0x0000002e   1 . (good)\n"
+            b"10         128                directory      0x0000172e   2 .. (good)\n"
+            b"12         131                directory      0xf16f98da  14 dir with space (good)\n"
+            b"16         132                regular        0x09130f74   9 two words (good)\n"
+        )
+        entries = xfs_image._parse_xfs_db_ls(sample)
+        self.assertEqual(entries["dir with space"], 131)
+        self.assertEqual(entries["two words"], 132)
+
 
 if __name__ == "__main__":
     unittest.main()

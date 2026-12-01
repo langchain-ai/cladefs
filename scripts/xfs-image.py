@@ -353,11 +353,61 @@ def xfs_m_flag(mkfs_xfs):
     return "reflink=0"
 
 
-def _xfs_db_stat(xfs_db, image_path, abs_path):
-    """Return (mode_int, symlink_target_or_None) for abs_path in image_path, or None if missing."""
+_XFS_LS_RE = re.compile(rb"^(\d+)\s+(\d+)\s+(\S+)\s+0x[0-9a-fA-F]+\s+(\d+)\s+(.*)$")
+
+
+def _xfs_db_rootino(xfs_db, image_path):
+    """Return the root directory inode number of image_path."""
     proc = subprocess.run(
         [xfs_db, "-r", str(image_path)],
-        input=f"path {abs_path}\nprint core.mode\n",
+        input="sb 0\nprint rootino\n",
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"xfs_db sb 0 failed on {image_path}: {proc.stderr.strip()}")
+    match = re.search(r"rootino\s*=\s*(\d+)", proc.stdout)
+    if not match:
+        raise RuntimeError(f"xfs_db sb 0 returned no rootino for {image_path}: {proc.stdout!r}")
+    return int(match.group(1))
+
+
+def _parse_xfs_db_ls(raw_stdout):
+    """Parse `xfs_db` `ls` output into {entry_name: inode_number}.
+
+    Uses the explicit byte-length field `<namelen>` from each `ls` line so filenames
+    containing spaces or special characters are parsed verbatim (hotbed review 307 #1799).
+    """
+    entries = {}
+    for line in raw_stdout.splitlines():
+        match = _XFS_LS_RE.match(line.strip())
+        if not match:
+            continue
+        ino = int(match.group(2))
+        namelen = int(match.group(4))
+        rest = match.group(5)
+        name = rest[:namelen].decode("utf-8", errors="surrogateescape")
+        entries[name] = ino
+    return entries
+
+
+def _xfs_db_dir_entries(xfs_db, image_path, dir_ino):
+    """Return {name: child_ino} for directory inode dir_ino via `inode <ino>; ls`."""
+    proc = subprocess.run(
+        [xfs_db, "-r", str(image_path)],
+        input=f"inode {dir_ino}\nls\n".encode("ascii"),
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return _parse_xfs_db_ls(proc.stdout)
+
+
+def _xfs_db_inode_stat(xfs_db, image_path, ino):
+    """Return (mode_int, symlink_target_or_None) for inode `ino`, or None on failure."""
+    proc = subprocess.run(
+        [xfs_db, "-r", str(image_path)],
+        input=f"inode {ino}\nprint core.mode\n",
         capture_output=True,
         text=True,
     )
@@ -371,7 +421,7 @@ def _xfs_db_stat(xfs_db, image_path, abs_path):
     if stat.S_ISLNK(mode):
         sym_proc = subprocess.run(
             [xfs_db, "-r", str(image_path)],
-            input=f"path {abs_path}\nprint u3.symlink\n",
+            input=f"inode {ino}\nprint u3.symlink\n",
             capture_output=True,
             text=True,
         )
@@ -382,44 +432,82 @@ def _xfs_db_stat(xfs_db, image_path, abs_path):
     return mode, target
 
 
+def _xfs_db_lookup(xfs_db, image_path, rel_path):
+    """Walk `rel_path` from rootino using inode-based `ls` lookups (whitespace-safe) and
+    symlink resolution; return (ino, mode, target) or raise RuntimeError if missing."""
+    root_ino = _xfs_db_rootino(xfs_db, image_path)
+    remaining = list(normalize_path(rel_path))
+    cur_ino = root_ino
+    cur_path = "/"
+    hops = 0
+    if not remaining:
+        info = _xfs_db_inode_stat(xfs_db, image_path, root_ino)
+        if info is None:
+            raise RuntimeError(f"cannot stat root inode {root_ino} in {image_path}")
+        return root_ino, info[0], info[1]
+    while remaining:
+        comp = remaining.pop(0)
+        entries = _xfs_db_dir_entries(xfs_db, image_path, cur_ino)
+        if entries is None or comp not in entries:
+            candidate = posixpath.normpath(posixpath.join(cur_path, comp))
+            raise RuntimeError(
+                f"formatted XFS image {image_path} is missing required path /{rel_path} "
+                f"(component {candidate!r} not found)"
+            )
+        child_ino = entries[comp]
+        info = _xfs_db_inode_stat(xfs_db, image_path, child_ino)
+        if info is None:
+            candidate = posixpath.normpath(posixpath.join(cur_path, comp))
+            raise RuntimeError(
+                f"formatted XFS image {image_path}: cannot stat inode {child_ino} for {candidate!r}"
+            )
+        mode, target = info
+        candidate = posixpath.normpath(posixpath.join(cur_path, comp))
+        if stat.S_ISLNK(mode) and remaining:
+            if target is None:
+                raise RuntimeError(
+                    f"cannot resolve intermediate symlink {candidate!r} while verifying /{rel_path}"
+                )
+            hops += 1
+            if hops > 40:
+                raise RuntimeError(f"symlink loop while verifying /{rel_path}")
+            base = "/" if target.startswith("/") else cur_path
+            resolved = posixpath.normpath(posixpath.join(base, target))
+            remaining = list(normalize_path(resolved)) + remaining
+            cur_ino = root_ino
+            cur_path = "/"
+        elif remaining and not stat.S_ISDIR(mode):
+            raise RuntimeError(
+                f"formatted XFS image {image_path}: {candidate!r} is not a directory while "
+                f"verifying /{rel_path}"
+            )
+        else:
+            cur_ino = child_ino
+            cur_path = candidate
+    return cur_ino, mode, target
+
+
+def _xfs_db_stat(xfs_db, image_path, abs_path):
+    """Return (mode_int, symlink_target_or_None) for abs_path in image_path, or None if missing."""
+    try:
+        _, mode, target = _xfs_db_lookup(xfs_db, image_path, abs_path)
+    except RuntimeError:
+        return None
+    return mode, target
+
+
 def verify_xfs_paths(image_path, verify_paths):
     """Verify each required path exists in the formatted XFS image via xfs_db.
 
-    Walks path components step by step and follows intermediate symlinks (such as
-    merged-`/usr` `/sbin -> usr/sbin`), where Bookworm `xfs_db` `ls /sbin` would
-    otherwise fail with ENOTDIR.
+    Walks directory inodes via `inode <ino>; ls` using explicit entry lengths so filenames
+    containing whitespace (review 307 #1799) and intermediate symlinks such as merged-`/usr`
+    `/sbin -> usr/sbin` (review 305 #1777) both resolve cleanly without root privileges.
     """
     if not verify_paths:
         return
     xfs_db = find_tool("xfs_db")
     for rel in verify_paths:
-        remaining = list(normalize_path(rel))
-        cur = "/"
-        hops = 0
-        while remaining:
-            comp = remaining.pop(0)
-            candidate = posixpath.normpath(posixpath.join(cur, comp))
-            info = _xfs_db_stat(xfs_db, image_path, candidate)
-            if info is None:
-                raise RuntimeError(
-                    f"formatted XFS image {image_path} is missing required path /{rel} "
-                    f"(component {candidate!r} not found)"
-                )
-            mode, target = info
-            if stat.S_ISLNK(mode) and remaining:
-                if target is None:
-                    raise RuntimeError(
-                        f"cannot resolve intermediate symlink {candidate!r} while verifying /{rel}"
-                    )
-                hops += 1
-                if hops > 40:
-                    raise RuntimeError(f"symlink loop while verifying /{rel}")
-                base = "/" if target.startswith("/") else cur
-                resolved = posixpath.normpath(posixpath.join(base, target))
-                remaining = list(normalize_path(resolved)) + remaining
-                cur = "/"
-            else:
-                cur = candidate
+        _xfs_db_lookup(xfs_db, image_path, rel)
 
 
 def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_paths=()):
@@ -447,7 +535,17 @@ def build_image(*, tar_path=None, cpio_path=None, size_bytes, out_path, verify_p
             subprocess.run(["mount", "-o", "loop", str(out), str(mnt)], check=True)
             try:
                 subprocess.run(
-                    ["tar", "--numeric-owner", "-p", "-C", str(mnt), "-xf", str(tar_path)],
+                    [
+                        "tar",
+                        "--numeric-owner",
+                        "-p",
+                        "--xattrs",
+                        "--xattrs-include=*",
+                        "-C",
+                        str(mnt),
+                        "-xf",
+                        str(tar_path),
+                    ],
                     check=True,
                 )
                 subprocess.run(["sync"], check=True)

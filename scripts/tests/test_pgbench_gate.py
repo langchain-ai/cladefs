@@ -455,7 +455,7 @@ class PgbenchGate(unittest.TestCase):
             capture_output=True, text=True)
         self.assertNotEqual(missing_density.returncode, 0,
                             missing_density.stdout + missing_density.stderr)
-        self.assertIn("insufficient VMs for xfs-dax-disk-density", missing_density.stderr)
+        self.assertIn("no single repeat for xfs-dax-disk-density", missing_density.stderr)
 
         # Multi-VM density run without host memory samples fails density-memory-mib.
         no_memory_density = self.results({
@@ -471,8 +471,56 @@ class PgbenchGate(unittest.TestCase):
              no_memory_density],
             capture_output=True, text=True)
         self.assertNotEqual(missing_mem.returncode, 0, missing_mem.stdout + missing_mem.stderr)
-        self.assertIn("missing required performance gates", missing_mem.stderr)
-        self.assertIn("xfs-dax-disk-density:density-memory-mib", missing_mem.stderr)
+        self.assertIn("no single repeat for xfs-dax-disk-density", missing_mem.stderr)
+
+        # Hotbed review 307 #1793: Repeat 1 (2 VMs passing, no memory) + Repeat 2 (3 VMs failing
+        # at 0.20 with 3 memory samples) MUST evaluate Repeat 2 for BOTH density and memory and
+        # fail with ratio 0.20 (never approve using Repeat 1's 1.00!).
+        split_repeats = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                log([100], [100]),
+                density_log(300, tps=(100, 100, 20)),
+            ],
+        }, repeats=True)
+        failed_split = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             split_repeats],
+            capture_output=True, text=True)
+        self.assertEqual(failed_split.returncode, 1, failed_split.stdout + failed_split.stderr)
+        self.assertIn("failed: density of xfs-dax-disk-density: 0.2 under 0.9", failed_split.stderr)
+
+        # Hotbed review 307 #1800: Partial trailing TPS chunk ([2, 2, 1] with OK runs 2) and
+        # duplicate memory VM IDs (1, 2, 2 instead of 1, 2, 3) MUST fail.
+        bad_console = "\n".join([
+            f"memory: vm=0 phase=base host_used={1000 * MIB}",
+            "tps = 100 (without initial connection time)",
+            "tps = 100 (without initial connection time)",
+            f"memory: vm=1 phase=ran host_used={1300 * MIB}",
+            "tps = 100 (without initial connection time)",
+            "tps = 100 (without initial connection time)",
+            f"memory: vm=2 phase=ran host_used={1600 * MIB}",
+            "tps = 100 (without initial connection time)",
+            f"memory: vm=2 phase=ran host_used={1900 * MIB}",
+        ]) + "\n"
+        bad_stdout = "OK base\nOK runs 2\nOK checked\nOK runs 2\nOK checked\nOK runs 2\nOK checked\n"
+        partial_density = self.results({
+            "pgbench-xfs-dax-disk-density": (bad_console, bad_stdout),
+        })
+        failed_partial = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require", "xfs-dax-disk-density",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             partial_density],
+            capture_output=True, text=True)
+        self.assertNotEqual(failed_partial.returncode, 0,
+                            failed_partial.stdout + failed_partial.stderr)
+        self.assertIn("no single repeat for xfs-dax-disk-density", failed_partial.stderr)
 
         # Multi-VM density run WITH memory samples satisfies both VM count and gates.
         full_density = self.results({

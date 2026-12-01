@@ -9,9 +9,12 @@ The guest tests (`guest/tests`) boot cladefs's guest kernel in cladefs's
 Firecracker, on Linux with KVM, and mount XFS (and ext4 baselines) on a
 `VIRTIO_EXTENT_F_DISK` DAX-backed block device (`/dev/vext0`) whose disk cell
 cladefs's extent daemon serves (`scripts/test-e2e.sh` starts one):
-`extent-guest` (the driver), `dax-disk-snapshot` (snapshot/restore and migration),
-`dax-disk-grow` (online resize), `dax-disk-journal-replay` (crash recovery),
-`dax-disk-reclaim-soak` (page reclamation), `live-migration-full`, and the
+`dax-disk` (read/write, `mmap`, and journal replay), `dax-disk-import-xfs` and
+`dax-disk-import-ext4` (host-imported disk images), `dax-disk-resize` (online
+resize), `dax-disk-snapshot` (snapshot/restore and cross-host migration),
+`dax-disk-live-migration`, `live-migration-ephemeral-multi-hop`, and
+`live-migration-oversized-ram` (live migration), `extent-guest-other-version`
+and `extent-guest-bad-*` (virtio-extent driver config validation), and the
 `pgbench-*` suite. The harness (runner, guest agent and test cases) came from
 libkrun's tests, Apache-2.0 (`guest/tests/LICENSE.libkrun`).
 

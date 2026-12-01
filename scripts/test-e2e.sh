@@ -488,7 +488,7 @@ else
     if [[ -z ${CLADEFS_KMS:-} ]]; then
         "$runner" kms "$kms_dir"
         export CLADEFS_KMS="local://$kms_dir"
-    elif [[ $CLADEFS_KMS == local://* && ! -d ${CLADEFS_KMS#local://} ]]; then
+    elif [[ ${CLADEFS_E2E_PROVISION_KMS:-0} == 1 && $CLADEFS_KMS == local://* && ! -d ${CLADEFS_KMS#local://} ]]; then
         "$runner" kms "${CLADEFS_KMS#local://}"
     fi
     export CLADEFS_E2E_ENCRYPTED=1

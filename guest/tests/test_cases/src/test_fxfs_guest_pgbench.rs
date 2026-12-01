@@ -891,9 +891,10 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
     }
 
     /// Collects pgbench TPS measurements across every VM's Firecracker console log
-    /// (`<role>.console.txt`, `<role>-1.console.txt`, ...). Fails if any VM console log is missing
-    /// or contains fewer/more TPS lines than `expected_runs` so `bench-*.json` never silently
-    /// records zero iterations on a passing VM run (review 305 #1775).
+    /// (`<role>.console.txt`, `<role>-1.console.txt`, ...). Decodes `guest_init` stderr framing
+    /// before parsing so TPS lines starting or crossing a stderr frame boundary are never dropped,
+    /// and fails if any VM console log is missing or contains fewer/more TPS lines than
+    /// `expected_runs` (review 305 #1775, review 307 #1794).
     fn collect_pgbench_tps(
         dir: &Path,
         database: Database,
@@ -908,10 +909,11 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         for vm in 0..expected_vms {
             let name = nth(role, vm);
             let console = Firecracker::console_path(dir, &name);
-            let text = std::fs::read_to_string(&console).map_err(|err| {
+            let bytes = std::fs::read(&console).map_err(|err| {
                 format!("reading pgbench console log {}: {err}", console.display())
             })?;
-            let vm_tps: Vec<f64> = text.lines().filter_map(parse_pgbench_tps_line).collect();
+            let decoded = crate::vm::guest_stderr(&bytes);
+            let vm_tps: Vec<f64> = decoded.lines().filter_map(parse_pgbench_tps_line).collect();
             if vm_tps.len() != expected_runs {
                 return Err(format!(
                     "{}: expected {expected_runs} pgbench TPS lines, found {}",
@@ -961,21 +963,36 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             assert_eq!(at(Some("0"), None), "0");
         }
 
-        /// Hotbed review 305 #1775: TPS collection reads `<role>.console.txt` (matching
-        /// `Firecracker::console_path`) across single- and multi-VM runs and fails if any VM's
-        /// console log is missing or has the wrong number of runs.
+        /// Hotbed review 305 #1775 & review 307 #1794: TPS collection reads `<role>.console.txt`
+        /// (matching `Firecracker::console_path`), strips `guest_init` stderr framing across frame
+        /// starts and mid-line frame boundaries, and fails if any VM's console log is missing or
+        /// has the wrong number of runs.
         #[test]
         fn collect_pgbench_tps_reads_firecracker_console_paths() {
+            use crate::{STDERR_END, STDERR_START, STDOUT_END, STDOUT_START};
+
             let dir = tempfile::tempdir().unwrap();
             let load_console = Firecracker::console_path(dir.path(), "load");
             assert_eq!(load_console, dir.path().join("load.console.txt"));
-            std::fs::write(
-                &load_console,
-                "pgbench: starting\r\n\
-                 tps = 1123.45 (without initial connection time)\r\n\
-                 tps = 1198.75 (without initial connection time)\n",
-            )
-            .unwrap();
+            let mut framed = Vec::new();
+            // Frame 1: TPS line immediately following STDERR_START.
+            framed.push(STDERR_START);
+            framed.extend_from_slice(
+                b"pgbench: starting\r\ntps = 1123.45 (without initial connection time)\r\n",
+            );
+            framed.push(STDERR_END);
+            // Interleaved guest stdout frame must not corrupt stderr TPS parsing.
+            framed.push(STDOUT_START);
+            framed.extend_from_slice(b"OK load 5000000\n");
+            framed.push(STDOUT_END);
+            // Frame 2+3: TPS line split mid-line across STDERR_END / STDERR_START.
+            framed.push(STDERR_START);
+            framed.extend_from_slice(b"tps = 1198.");
+            framed.push(STDERR_END);
+            framed.push(STDERR_START);
+            framed.extend_from_slice(b"75 (without initial connection time)\n");
+            framed.push(STDERR_END);
+            std::fs::write(&load_console, framed).unwrap();
             assert_eq!(
                 collect_pgbench_tps(dir.path(), Database::Made, 1, 2).unwrap(),
                 vec![1123.45, 1198.75]
@@ -984,7 +1001,12 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             // Multi-VM forked / density runs read `run.console.txt`, `run-1.console.txt`, ...
             std::fs::write(
                 Firecracker::console_path(dir.path(), "run"),
-                "tps = 900.5 (without initial connection time)\n",
+                [
+                    &[STDERR_START][..],
+                    b"tps = 900.5 (without initial connection time)\n",
+                    &[STDERR_END],
+                ]
+                .concat(),
             )
             .unwrap();
             std::fs::write(
