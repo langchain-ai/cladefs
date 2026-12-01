@@ -1578,12 +1578,13 @@ impl<D: Dir> Uploader<D> {
                 Some(writer) => writer.versions().await,
                 None => Vec::new(),
             };
-            // Retry if a cold-head acknowledgement advanced while sampling `writer.versions()` so
-            // `with_local` never prunes a local version that was absent from the older head
-            // snapshot (review 318 #1839).
+            // Sample local cuts BEFORE the final watermark check so a concurrent reader cannot
+            // prune `cuts` under a newer watermark between validation and sampling (review 318
+            // #1839, review 319 #1850).
+            let local = self.cell().local_versions(before);
             let after = self.shared.head_acknowledged();
             if before == after {
-                return self.with_local(uploaded, after);
+                return Self::combine_versions(uploaded, local);
             }
         }
     }
@@ -1597,20 +1598,20 @@ impl<D: Dir> Uploader<D> {
             Some(writer) => writer.try_versions()?,
             None => Vec::new(),
         };
+        let local = self.cell().local_versions(before);
         let after = self.shared.head_acknowledged();
         if before != after {
             return None;
         }
-        Some(self.with_local(uploaded, after))
+        Some(Self::combine_versions(uploaded, local))
     }
 
-    /// The versions the head names, `uploaded`, with those its commits cut that it names not yet.
-    fn with_local(
-        &self,
+    /// Combines the versions the head names, `uploaded`, with those its commits cut that it names
+    /// not yet.
+    fn combine_versions(
         uploaded: Vec<bucket_cell::layout::Version>,
-        head_acknowledged: u64,
+        local: Vec<(u64, bucket_cell::layout::NewVersion)>,
     ) -> Versions {
-        let local = self.cell().local_versions(head_acknowledged);
         let local = (local.into_iter())
             .filter(|(_, cut)| uploaded.iter().all(|version| version.id != cut.id))
             .collect();

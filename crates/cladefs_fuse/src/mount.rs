@@ -832,11 +832,13 @@ async fn answer_async(device: &File, server: &Server, request: &[u8]) {
             }
         }
     };
-    // A reply is written whole, in one write, or not at all. If the kernel never accepted it (e.g.
-    // ENOENT because the request was interrupted before the reply arrived), undo any node lookups
-    // the reply recorded so a clean `Server::detach` does not wait forever for a FORGET the kernel
-    // will never send.
-    match (&*device).write(&reply) {
+    // A reply is written whole, in one write, or not at all. `publish_reply` orders directory
+    // replies against concurrent `forget_in` / `detach` invalidation (review 319 #1853). If the
+    // kernel never accepted the reply (e.g. ENOENT because the request was interrupted before the
+    // reply arrived), undo any node lookups the reply recorded so a clean `Server::detach` does
+    // not wait forever for a FORGET the kernel will never send.
+    let (reply, written) = server.publish_reply(request, reply, |bytes| (&*device).write(bytes));
+    match written {
         Ok(written) if written == reply.len() => {}
         Ok(written) => {
             log::error!("fuse: {written} bytes of a {}-byte reply", reply.len());

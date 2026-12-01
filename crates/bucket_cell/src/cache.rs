@@ -1844,7 +1844,14 @@ impl Cache {
             match shard.tail(key) {
                 Ok(Some(tail)) => return Ok(Some(tail)),
                 Ok(None) => {}
-                Err(err) => last_err = Some(err),
+                // Preserve non-disk errors over disk I/O errors so a failing secondary shard
+                // cannot mask an unexpected error like `EISDIR` on another shard (review 319
+                // #1854).
+                Err(err) => {
+                    if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
+                        last_err = Some(err);
+                    }
+                }
             }
         }
         match last_err {
@@ -1885,7 +1892,14 @@ impl Cache {
             match shard.part(key, part) {
                 Ok(Some(bytes)) => return Ok(Some(bytes)),
                 Ok(None) => {}
-                Err(err) => last_err = Some(err),
+                // Preserve non-disk errors over disk I/O errors so a failing secondary shard
+                // cannot mask an unexpected error like `EISDIR` on another shard (review 319
+                // #1854).
+                Err(err) => {
+                    if last_err.as_ref().is_none_or(is_disk_io_error) || !is_disk_io_error(&err) {
+                        last_err = Some(err);
+                    }
+                }
             }
         }
         match last_err {

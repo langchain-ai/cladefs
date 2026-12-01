@@ -1445,25 +1445,39 @@ pub async fn open_ephemeral_on(
     closed_on(host, path).await?;
     let recovering = upload::blocking(|| -> Result<_, Failure> {
         let dir = host_dir_on(host, path)?;
-        // cladefs (board 15089): refuse opening an ephemeral cell whose host journal entry is
-        // still migrating (`Receiving` before `host.accept` + `noted_taken`, or `HandedOver`)
-        // before claiming or settling the directory. Fail closed on journal or description I/O
-        // errors (board 14722).
-        if let Ok(eph) = crate::ephemeral_host::host_on(host) {
-            match LocalCell::peek_bucket(&dir) {
-                Ok((cell, _)) => {
-                    if eph.entry(cell)?.is_some_and(|entry| entry.migrating.is_some()) {
+        // cladefs (board 15089, review 318 #1838, review 319 #1846-#1849): before claiming or
+        // settling the directory, verify ephemeral ownership. Forked ephemeral cells
+        // (`local-checkpoint` naming a parent origin) require an active `ephemeral_host` journal
+        // with a non-migrating entry for `cell` so neither an unaccepted `Receiving` cell nor a
+        // host started without `CLADEFSD_EPHEMERAL` can open a cell owned by another host;
+        // standalone ephemeral cells (`parent().is_none()`) remain openable without a journal.
+        // Fail closed on description, checkpoint, or journal I/O errors (board 14722).
+        match LocalCell::peek_bucket(&dir) {
+            Ok((cell, _)) => {
+                let forked = is_forked_ephemeral(path)?;
+                match crate::ephemeral_host::host_on(host) {
+                    Ok(eph) => match eph.entry(cell)? {
+                        Some(entry) if entry.migrating.is_some() => {
+                            return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                        }
+                        None if forked => {
+                            return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                        }
+                        _ => {}
+                    },
+                    Err(_) if forked => {
                         return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
                     }
+                    Err(_) => {}
                 }
-                Err(err)
-                    if err.chain().any(|cause| {
-                        cause
-                            .downcast_ref::<std::io::Error>()
-                            .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
-                    }) => {}
-                Err(err) => return Err(err.into()),
             }
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) => {}
+            Err(err) => return Err(err.into()),
         }
         Ok(LocalCell::recover(dir)?)
     })?;
@@ -1484,6 +1498,32 @@ pub async fn open_ephemeral_on(
     );
     let (local, keys, forked) = opened.await?;
     Ok((local, bucket, keys, forked))
+}
+
+/// Whether the ephemeral cell directory at `path` was forked from a parent version
+/// (`local-checkpoint` names a parent origin). Fails closed on I/O, size, or decode errors so a
+/// forked ephemeral cell cannot bypass ownership checks on disk errors (board 15089, review 318
+/// #1838).
+fn is_forked_ephemeral(path: &Path) -> anyhow::Result<bool> {
+    use std::io::Read as _;
+    let checkpoint_path = path.join(local_cell::LOCAL_CHECKPOINT);
+    let meta = match host_fs::symlink_metadata(&checkpoint_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_file() || meta.len() > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
+        anyhow::bail!("invalid local-checkpoint at {}", checkpoint_path.display());
+    }
+    let file = host_fs::File::open(&checkpoint_path)?;
+    let mut bytes = Vec::new();
+    let max_read = local_cell::MAX_LOCAL_CHECKPOINT_BYTES.saturating_add(1);
+    file.take(max_read).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > local_cell::MAX_LOCAL_CHECKPOINT_BYTES {
+        anyhow::bail!("local-checkpoint grew past limit at {}", checkpoint_path.display());
+    }
+    let checkpoint = local_cell::LocalCheckpoint::decode_unauthenticated(&bytes)?;
+    Ok(checkpoint.parent().is_some())
 }
 
 /// cladefs: whether the cell directory at `path` is an ephemeral cell's (doc-25, TASK-698.3): no

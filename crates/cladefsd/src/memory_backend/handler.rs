@@ -2636,6 +2636,11 @@ impl Vm {
         Ok(())
     }
 
+    /// Maximum queued window requests inspected while coalescing consecutive `Commit`s in one
+    /// turn so a large backlog of window requests cannot delay vCPU fault polling or `Persist`
+    /// (review 319 #1852).
+    const MAX_COMMIT_COALESCE_SCAN: usize = 32;
+
     /// Serves one synchronous window request, coalescing consecutive `Commit` requests for the
     /// same `(device, cell)` into one `commit_disk` barrier while preserving per-device ordering.
     fn serve_window(&mut self, mut request: window::Request) -> Result<(), String> {
@@ -2643,7 +2648,11 @@ impl Vm {
             && self.pending_windows.iter().all(|r| r.device != request.device)
         {
             let mut extra_answers = Vec::new();
-            while let Ok(next) = self.windows.try_recv() {
+            let mut scanned = 0usize;
+            while scanned < Self::MAX_COMMIT_COALESCE_SCAN
+                && let Ok(next) = self.windows.try_recv()
+            {
+                scanned += 1;
                 if matches!(next.change, window::Change::Commit { .. })
                     && next.device == request.device
                     && Arc::ptr_eq(&next.cell, &request.cell)

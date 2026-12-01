@@ -1812,18 +1812,6 @@ pub(super) mod target {
                 Some(Migrating::HandedOver { .. }) => false,
             };
             if its {
-                // Remove the durable target-side `migrating` busy marker written before `rename`
-                // once acceptance is durable (board 15089, review 318 #1838). Ignore `NotFound`
-                // without failing if the cell directory was already removed.
-                let marker = entry.path.join("migrating");
-                match host_fs::remove_file(&marker) {
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    removed => {
-                        removed
-                            .and_then(|()| host_fs::sync_dir(&entry.path))
-                            .map_err(|err| status("clearing the migration marker", err))?;
-                    }
-                }
                 let taken = Entry { migrating: None, ..entry };
                 host.note(&taken).map_err(|err| status("noting the cell", err))?;
                 return Ok(Some(taken));
@@ -2562,12 +2550,6 @@ pub(super) mod target {
         daemon.migrations.staging.lock().unwrap().remove(&migration);
         let moved = move || -> std::io::Result<()> {
             if !moved_before {
-                // Write a durable `migrating` busy marker inside `staged` BEFORE renaming it into
-                // `entry.path` so even a crash + restart without `CLADEFSD_EPHEMERAL` refuses
-                // opening the unaccepted cell with `EBUSY` (board 15089, review 318 #1838).
-                let marker = staged.join("migrating");
-                let file = host_fs::File::create(&marker)?;
-                file.sync_all()?;
                 sync_tree(&staged)?;
                 host_fs::rename(&staged, &into_for_move)?;
             }
@@ -2598,8 +2580,6 @@ pub(super) mod target {
             fail::fail_point!("migration::noting_taken", |_| {
                 Err(status("noting the cell", "failpoint migration::noting_taken"))
             });
-            remove_durably(&taken.path.join("migrating"))
-                .map_err(|err| status("clearing the migration marker", err))?;
             host.note(&taken).map_err(|err| status("noting the cell", err))
         })
         .await?;
@@ -4270,10 +4250,6 @@ pub(super) mod target {
                 "prepare of M2 must be refused because M1 was already accepted"
             );
             assert_eq!(retry_m1.map_err(|s| s.code()), Ok(true));
-            assert!(
-                !cell.join("migrating").exists(),
-                "durable migrating marker must be removed once M1 is finalized"
-            );
         }
 
         /// Reproducer: `target::take_over` renames `staged` into `entry.path` with no `migrating`
@@ -4307,7 +4283,8 @@ pub(super) mod target {
 
             // Opening the unaccepted `Receiving` cell directory on the target MUST be refused
             // with EBUSY, both with the host's ephemeral journal and on a host started without
-            // `CLADEFSD_EPHEMERAL` (durable `migrating` marker, review 318 #1838).
+            // `CLADEFSD_EPHEMERAL` (forked ephemerals require ownership evidence in the host
+            // journal, review 318 #1838 / review 319 #1846-#1849).
             let without_journal = cladefs_core::Host::new();
             let opened_no_journal = runtime
                 .block_on(cladefs_core::Opening::here_on(without_journal).unwrap().open(&cell));

@@ -45,7 +45,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zerocopy::{FromBytes, IntoBytes};
 
@@ -84,6 +84,9 @@ pub struct Server {
     nodes: Arc<Mutex<Nodes>>,
     /// The directories open, by handle.
     dirs: Arc<Mutex<OpenDirs>>,
+    /// Orders `READDIR`/`READDIRPLUS` reply delivery to `/dev/fuse` against directory handle
+    /// invalidation in `forget_in` and `detach` (review 319 #1853).
+    dir_publish: Arc<RwLock<()>>,
     /// Notified as the kernel forgets a node: for detaches waiting for it to forget a cell's.
     forgotten: Event,
     /// cladefs: what it did, for the extent daemon's metrics of its mount (board 8565).
@@ -100,6 +103,7 @@ struct ServerHandle {
     cells: Arc<Mutex<Cells>>,
     nodes: Arc<Mutex<Nodes>>,
     dirs: Arc<Mutex<OpenDirs>>,
+    dir_publish: Arc<RwLock<()>>,
 }
 
 /// cladefs: live FUSE servers in this process (outside the simulation: FUSE mounts do not run under
@@ -222,6 +226,9 @@ fn forget_in(scope: &dyn Fn(cladefs_core::CellId) -> bool, opening: &dyn Fn() ->
             (inodes, names, dropped_dirs)
         };
         drop(dropped_dirs);
+        // Drain any in-flight `READDIR`/`READDIRPLUS` reply already inside `publish_reply` before
+        // sending kernel invalidations or returning (review 319 #1853).
+        drop(server.dir_publish.write().unwrap());
         for ino in inodes {
             if let Err(err) = (server.notify)(&inval_inode_pages(ino))
                 && err.raw_os_error() != Some(libc::ENOENT)
@@ -695,12 +702,14 @@ impl Server {
         let cells = Arc::new(Mutex::new(cells));
         let nodes = Arc::new(Mutex::default());
         let dirs = Arc::new(Mutex::default());
+        let dir_publish = Arc::new(RwLock::new(()));
         let registered = Arc::new(ServerHandle {
             many,
             notify: Arc::clone(&notify),
             cells: Arc::clone(&cells),
             nodes: Arc::clone(&nodes),
             dirs: Arc::clone(&dirs),
+            dir_publish: Arc::clone(&dir_publish),
         });
         {
             static REGISTER_FORGET: std::sync::Once = std::sync::Once::new();
@@ -717,6 +726,7 @@ impl Server {
             cells,
             nodes,
             dirs,
+            dir_publish,
             forgotten: Event::new(),
             counters: Counters::default(),
             _registered: registered,
@@ -913,6 +923,9 @@ impl Server {
             invalidate_slot_dirs(&mut dirs, slot, DIR_DETACHED, || DirHandle::Detached)
         };
         drop(dropped_dirs);
+        // Drain any in-flight `READDIR`/`READDIRPLUS` reply already inside `publish_reply` before
+        // `detach` completes (review 319 #1853).
+        drop(self.dir_publish.write().unwrap());
         self.counters.detaches.fetch_add(1, Ordering::Relaxed);
         unmounted
     }
@@ -1008,6 +1021,44 @@ impl Server {
             dir = cells.dirs.get(&dir.parent)?;
         }
         Some(Arc::from(dir.name.as_str()))
+    }
+
+    /// Publishes `reply` to `request` via `write`, ordering `READDIR`/`READDIRPLUS` delivery
+    /// against `forget_in` and [`Self::detach`] invalidation so an in-flight directory read
+    /// cannot deliver old entries after its handle is tombstoned (review 319 #1853).
+    #[cfg_attr(madsim, allow(dead_code))]
+    pub fn publish_reply(
+        &self,
+        request: &[u8],
+        mut reply: Vec<u8>,
+        write: impl FnOnce(&[u8]) -> std::io::Result<usize>,
+    ) -> (Vec<u8>, std::io::Result<usize>) {
+        let is_dir_read = InHeader::read_from_prefix(request)
+            .ok()
+            .is_some_and(|(h, _)| matches!(h.opcode, opcode::READDIR | opcode::READDIRPLUS));
+        if !is_dir_read {
+            let res = write(&reply);
+            return (reply, res);
+        }
+        let _guard = self.dir_publish.read().unwrap();
+        if let Ok((in_header, rest)) = InHeader::read_from_prefix(request)
+            && let Ok((read_in, _)) = ReadIn::read_from_prefix(rest)
+            && let Ok((out_header, _)) = OutHeader::read_from_prefix(&reply)
+            && out_header.error == 0
+        {
+            let invalid = match self.dirs.lock().unwrap().open.get(&read_in.fh) {
+                Some(DirHandle::Live(_)) => None,
+                Some(DirHandle::Halted) => Some(Errno::EACCES),
+                Some(DirHandle::Detached) => Some(Errno::ENOTCONN),
+                None => Some(Errno::EBADF),
+            };
+            if let Some(errno) = invalid {
+                self.undelivered(request, &reply);
+                reply = Reply { unique: in_header.unique }.error(errno);
+            }
+        }
+        let res = write(&reply);
+        (reply, res)
     }
 
     /// Undoes the lookups that `reply` to `request` recorded when `/dev/fuse` did not accept the

@@ -613,28 +613,29 @@ async fn copy(
     });
     let Some(epoch) = named else { return Ok(Copied::Unnamed) };
     failpoint!("mirror::checked");
-    let checkpoints = Checkpoints::new(bucket, 1);
-    // Budget the checkpoint recovery download under the same host-wide limiter so concurrent
-    // mirrors with cold checkpoint caches cannot fetch unbounded full checkpoints in parallel
-    // (review 318 #1841). Release the permit before `copy_objects` acquires per-object permits.
-    let (state, touched) = {
+    // Budget the checkpoint recovery download under the same host-wide limiter and build the key
+    // list inside the permit scope so both `Checkpoints` (which caches the decoded `Arc<State>`)
+    // and `state` are dropped before releasing the permit or waiting on `copy_objects` (review
+    // 318 #1841, review 319 #1851).
+    let keys: Vec<String> = {
         let _permit = match copies {
             Some(limiter) => Some(limiter.acquire().await),
             None => None,
         };
-        match recovery::recover_at(&checkpoints, parent, at).await {
+        let checkpoints = Checkpoints::new(bucket, 1);
+        let (state, touched) = match recovery::recover_at(&checkpoints, parent, at).await {
             Ok(recovered) => recovered,
             Err(Error::Lost(lost)) => {
                 return Ok(Copied::Short(format!("{lost}: gone from its bucket")));
             }
             Err(error) => return Err(error),
-        }
+        };
+        let ours = |key: &String| layout::owner(key) == Some(parent);
+        let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
+        needed.insert(layout::checkpoint(parent, at, epoch));
+        needed.extend(state.extents.values().map(|location| location.key.clone()).filter(ours));
+        needed.into_iter().collect()
     };
-    let ours = |key: &String| layout::owner(key) == Some(parent);
-    let mut needed: BTreeSet<String> = touched.into_iter().filter(ours).collect();
-    needed.insert(layout::checkpoint(parent, at, epoch));
-    needed.extend(state.extents.values().map(|location| location.key.clone()).filter(ours));
-    let keys: Vec<String> = needed.into_iter().collect();
     copy_objects(bucket, own, pin, &keys, copies).await
 }
 
