@@ -1668,6 +1668,50 @@ impl ObjectBucket {
         list
     }
 
+    fn object_list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> impl Future<Output = Result<bool, Error>> + Send + 'a {
+        async move {
+            if self.pages.is_some() {
+                let mut after = None;
+                loop {
+                    let page = Page { after: after.as_deref(), ..Page::FIRST };
+                    let listing = self.object_list_delimited(prefix, page).await?;
+                    if listing.objects.iter().any(|meta| matches(&meta.key)) {
+                        return Ok(true);
+                    }
+                    let Some(next) = listing.next else { return Ok(false) };
+                    after = Some(next);
+                }
+            }
+            // Non-paginated backends (`file://`, `memory://`): stream entries once and stop at
+            // the first match instead of relisting and sorting the entire level on every page
+            // (review 344 #2058).
+            let backend = self.backend.clone();
+            let path = self.prefix_path(prefix);
+            let timed = self.counts.request(Request::List, path.as_ref());
+            let mut stream = backend.list(path.as_ref());
+            let mut seen = 0usize;
+            let mut found = false;
+            while let Some(item) = stream.next().await {
+                let meta = match item {
+                    Ok(meta) => meta,
+                    Err(err) => return timed.answered(Err(err), |_| 0),
+                };
+                seen += 1;
+                let key = self.key(meta.location.as_ref());
+                if matches(&key) {
+                    found = true;
+                    break;
+                }
+            }
+            timed.span.set_count(crate::trace::OBJECTS, seen as u64);
+            timed.answered(Ok(found), |_| 0)
+        }
+    }
+
     fn object_put(
         &self,
         key: &str,
@@ -2055,6 +2099,14 @@ impl Bucket for ObjectBucket {
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + Send {
         self.object_list_delimited(prefix, page)
+    }
+
+    fn list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> impl Future<Output = Result<bool, Error>> + Send + 'a {
+        self.object_list_any(prefix, matches)
     }
 
     fn put(

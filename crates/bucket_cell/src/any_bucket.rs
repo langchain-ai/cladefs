@@ -32,6 +32,11 @@ trait Erased: Send + Sync + 'static {
         after: Option<String>,
         max: usize,
     ) -> BoxFuture<'_, Result<Listing, Error>>;
+    fn list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, Result<bool, Error>>;
     fn put(
         &self,
         key: String,
@@ -88,6 +93,14 @@ impl<B: Bucket> Erased for B {
             let page = Page { after: after.as_deref(), max };
             Bucket::list_delimited(self, &prefix, page).await
         })
+    }
+
+    fn list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> BoxFuture<'a, Result<bool, Error>> {
+        Box::pin(async move { Bucket::list_any(self, prefix, matches).await })
     }
 
     fn put(
@@ -197,6 +210,14 @@ impl Bucket for AnyBucket {
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + Send {
         self.0.list_delimited(prefix.to_owned(), page.after.map(str::to_owned), page.max)
+    }
+
+    fn list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> impl Future<Output = Result<bool, Error>> + Send + 'a {
+        self.0.list_any(prefix, matches)
     }
 
     fn put(

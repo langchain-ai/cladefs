@@ -107,6 +107,24 @@ pub(crate) struct GovernanceUpdate {
     pub placement: Option<DiskPlacement>,
 }
 
+/// Outcome of [`DiskPool::commit_staged`] when it fails, distinguishing whether the atomic rename
+/// already published `final_path` before parent-dir `sync_dir` failed (review 344 #2057).
+#[derive(Debug)]
+pub(crate) enum CommitStagedError {
+    /// Failed before publishing `final_path`; `staging` may still exist and must be discarded.
+    NotPublished(Errno),
+    /// Atomic `rename(staging -> final_path)` succeeded, then parent-dir `sync_dir` failed.
+    PublishedSyncFailed { final_path: PathBuf, errno: Errno },
+}
+
+impl CommitStagedError {
+    pub(crate) fn errno(&self) -> Errno {
+        match *self {
+            Self::NotPublished(errno) | Self::PublishedSyncFailed { errno, .. } => errno,
+        }
+    }
+}
+
 /// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` calls
 /// so retries cannot race on `find_cell`, `removed_if_unmade_on`, or `pick_disk` across disks.
 pub(crate) struct CellReservation {
@@ -391,8 +409,9 @@ impl DiskPool {
         disk: &ManagedDisk,
         cell: CellId,
         staging: &Path,
-    ) -> Result<PathBuf, Errno> {
-        let tenant_dir = Self::ensure_tenant_dir(disk, cell.tenant)?;
+    ) -> Result<PathBuf, CommitStagedError> {
+        let tenant_dir =
+            Self::ensure_tenant_dir(disk, cell.tenant).map_err(CommitStagedError::NotPublished)?;
         let final_path = Self::cell_path(disk, cell);
         host_fs::rename(staging, &final_path).map_err(|err| {
             log::warn!(
@@ -400,12 +419,12 @@ impl DiskPool {
                 staging.display(),
                 final_path.display()
             );
-            Errno::EIO
+            CommitStagedError::NotPublished(Errno::EIO)
         })?;
-        host_fs::sync_dir(&tenant_dir).map_err(|err| {
+        if let Err(err) = host_fs::sync_dir(&tenant_dir) {
             log::warn!("cladefsd: syncing tenant dir {}: {err}", tenant_dir.display());
-            Errno::EIO
-        })?;
+            return Err(CommitStagedError::PublishedSyncFailed { final_path, errno: Errno::EIO });
+        }
         self.register_cell(cell, final_path.clone());
         Ok(final_path)
     }

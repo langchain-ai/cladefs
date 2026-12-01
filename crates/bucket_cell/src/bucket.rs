@@ -312,6 +312,28 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + BucketSend;
 
+    /// cladefs: whether any object under `prefix` satisfies `matches`, streaming where the
+    /// backend supports it and stopping at the first match without buffering every sibling or
+    /// relisting non-paginated backends (review 344 #2058).
+    fn list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> impl Future<Output = Result<bool, Error>> + BucketSend + 'a {
+        async move {
+            let mut after = None;
+            loop {
+                let page = Page { after: after.as_deref(), ..Page::FIRST };
+                let listing = self.list_delimited(prefix, page).await?;
+                if listing.objects.iter().any(|meta| matches(&meta.key)) {
+                    return Ok(true);
+                }
+                let Some(next) = listing.next else { return Ok(false) };
+                after = Some(next);
+            }
+        }
+    }
+
     fn put(
         &self,
         key: &str,
@@ -635,6 +657,22 @@ pub(crate) async fn list_delimited_page(
     loop {
         match bucket.list_delimited(prefix, page).await {
             Ok(listing) => return Ok(listing),
+            Err(error) => failed(bucket, &mut failures, error, prefix).await?,
+        }
+    }
+}
+
+/// cladefs: whether any object under `prefix` satisfies `matches` ([`Bucket::list_any`]),
+/// retried while it fails (review 344 #2058).
+pub(crate) async fn list_any(
+    bucket: &impl Bucket,
+    prefix: &str,
+    matches: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<bool, Refused> {
+    let mut failures = 0;
+    loop {
+        match bucket.list_any(prefix, matches).await {
+            Ok(found) => return Ok(found),
             Err(error) => failed(bucket, &mut failures, error, prefix).await?,
         }
     }
@@ -1061,6 +1099,14 @@ macro_rules! delegate_bucket_methods {
             self.$inner.list_delimited(prefix, page)
         }
 
+        fn list_any<'a>(
+            &'a self,
+            prefix: &'a str,
+            matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+        ) -> impl std::future::Future<Output = Result<bool, crate::bucket::Error>> + Send + 'a {
+            self.$inner.list_any(prefix, matches)
+        }
+
         fn put(
             &self,
             key: &str,
@@ -1135,6 +1181,14 @@ macro_rules! delegate_bucket_methods {
             page: crate::bucket::Page<'_>,
         ) -> impl std::future::Future<Output = Result<crate::bucket::Listing, crate::bucket::Error>> + Send {
             self.$inner.list_delimited(prefix, page)
+        }
+
+        fn list_any<'a>(
+            &'a self,
+            prefix: &'a str,
+            matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+        ) -> impl std::future::Future<Output = Result<bool, crate::bucket::Error>> + Send + 'a {
+            self.$inner.list_any(prefix, matches)
         }
 
         fn delete(

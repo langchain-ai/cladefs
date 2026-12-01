@@ -499,6 +499,17 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         }
     }
 
+    async fn list_any<'a>(
+        &'a self,
+        prefix: &'a str,
+        matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<bool, Error> {
+        match self.member(prefix).await? {
+            Some(member) => member.list_any(prefix, matches).await,
+            None => self.home.list_any(prefix, matches).await,
+        }
+    }
+
     async fn put(&self, key: &str, bytes: crate::Bytes, mode: PutMode) -> Result<Version, Error> {
         match self.member(key).await? {
             Some(member) => member.put(key, bytes, mode).await,

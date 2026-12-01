@@ -631,30 +631,23 @@ mod full_ops {
     }
 
     /// cladefs: whether any host incarnation currently holds an ephemeral GC reference in `bucket`
-    /// for `child` forked from `origin`, streaming bounded delimited pages and stopping at the
-    /// first match (review 341 #2029, review 342 #2050).
+    /// for `child` forked from `origin`, streaming bounded pages on cloud backends and single-pass
+    /// streaming on file/memory backends while stopping at the first match (review 341 #2029,
+    /// review 342 #2050, review 344 #2058).
     pub async fn has_ephemeral_reference(
         bucket: &impl Bucket,
         origin: Origin,
         child: CellId,
     ) -> Result<bool, bucket::Refused> {
         let prefix = layout::origin(origin.parent, origin.at);
-        let mut after = None;
-        loop {
-            let page = bucket::Page { after: after.as_deref(), ..bucket::Page::FIRST };
-            let listing = bucket::list_delimited_page(bucket, &prefix, page).await?;
-            if listing.objects.iter().any(|meta| {
-                matches!(
-                    layout::kind(&meta.key),
-                    layout::Kind::Ephemeral { parent, at, child: found, .. }
-                        if parent == origin.parent && at == origin.at && found == child
-                )
-            }) {
-                return Ok(true);
-            }
-            let Some(next) = listing.next else { return Ok(false) };
-            after = Some(next);
-        }
+        let matches = |key: &str| {
+            matches!(
+                layout::kind(key),
+                layout::Kind::Ephemeral { parent, at, child: found, .. }
+                    if parent == origin.parent && at == origin.at && found == child
+            )
+        };
+        bucket::list_any(bucket, &prefix, &matches).await
     }
 
     /// cladefs: the numbers of the buckets an ephemeral cell's reference may be in, as `bucket`'s

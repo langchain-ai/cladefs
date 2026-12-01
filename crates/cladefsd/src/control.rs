@@ -826,31 +826,25 @@ async fn commit_staged(
     staging: PathBuf,
 ) -> Result<PathBuf, Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
-    let final_path = crate::disks::DiskPool::cell_path(&disk, made);
     let staging_for_commit = staging.clone();
-    match cells::blocking(move || pool.commit_staged(&disk, made, &staging_for_commit)).await {
+    match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
+        .await
+        .map_err(status)?
+    {
         Ok(final_path) => {
             cells::move_upload_interval(daemon, &staging, &final_path);
             Ok(final_path)
         }
-        Err(err) => {
-            // If the atomic rename succeeded before parent-dir `sync_dir` failed, migrate the
-            // upload interval override to `final_path` so the published cell does not lose it;
-            // otherwise remove the staging override when discarding `staging` (review 342 #2049).
-            let staging_check = staging.clone();
-            let final_check = final_path.clone();
-            let published = cells::blocking(move || {
-                Ok(!cells::exists(&staging_check)? && cells::exists(&final_check)?)
-            })
-            .await
-            // Best-effort probe during error recovery; primary `commit_staged` error is returned.
-            .unwrap_or(false);
-            if published {
-                cells::move_upload_interval(daemon, &staging, &final_path);
-            } else {
-                cleanup_staging(daemon, staging).await;
-            }
-            Err(status(err))
+        Err(crate::disks::CommitStagedError::PublishedSyncFailed { final_path, errno }) => {
+            // The atomic rename already published `final_path` before parent-dir `sync_dir`
+            // failed: migrate the upload interval override directly without probing disk again
+            // (review 342 #2049, review 344 #2057).
+            cells::move_upload_interval(daemon, &staging, &final_path);
+            Err(status(errno))
+        }
+        Err(crate::disks::CommitStagedError::NotPublished(errno)) => {
+            cleanup_staging(daemon, staging).await;
+            Err(status(errno))
         }
     }
 }
