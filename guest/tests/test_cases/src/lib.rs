@@ -65,6 +65,8 @@ mod test_dax_disk_resize;
 use test_dax_disk_resize::TestDaxDiskResize;
 mod test_dax_disk_snapshot;
 use test_dax_disk_snapshot::{TestDaxDiskLiveMigration, TestDaxDiskSnapshot};
+mod test_live_migration_full;
+use test_live_migration_full::{TestLiveMigrationEphemeralMultiHop, TestLiveMigrationOversizedRam};
 mod test_fxfs_guest_park_resume;
 use test_fxfs_guest_park_resume::TestFxfsGuestParkResume;
 mod test_fxfs_guest_live_migration;
@@ -652,6 +654,16 @@ pub fn test_cases() -> Vec<TestCase> {
             "dax-disk-live-migration",
             &[Tag::Kernel, Tag::Nightly],
             Box::new(TestDaxDiskLiveMigration),
+        ),
+        TestCase::new(
+            "live-migration-ephemeral-multi-hop",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestLiveMigrationEphemeralMultiHop),
+        ),
+        TestCase::new(
+            "live-migration-oversized-ram",
+            &[Tag::Kernel, Tag::Nightly],
+            Box::new(TestLiveMigrationOversizedRam),
         ),
         TestCase::new(
             "fxfs-guest-pmem-window-snapshot",
