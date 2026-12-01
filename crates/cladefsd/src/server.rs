@@ -3318,12 +3318,27 @@ impl Drop for TransferArea {
     }
 }
 
-/// One turn of [`flush_behind`]: returns `false` if the flusher should stop after a failure or
-/// panic.
-async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> bool {
+/// Outcome of one [`flush_behind`] turn (board 15249).
+enum FlushOutcome {
+    /// Flush succeeded or nothing was pending; resume normal `FLUSH_EVERY` cadence.
+    Ok,
+    /// Transient OS error (`EMFILE`, `ENOSPC`, `EIO`, etc.) while the cell remains healthy
+    /// (`!open_cell.is_halted()`): back off briefly and retry so background durability recovers
+    /// once the transient condition clears.
+    Transient,
+    /// Cell is halted or flush panicked: stop the background flusher permanently.
+    Stop,
+}
+
+/// Upper bound on [`flush_behind`] backoff after consecutive transient flush errors (board 15249).
+const FLUSH_BACKOFF_MAX: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// One turn of [`flush_behind`]: distinguishes transient flush errors on a still-healthy cell from
+/// fatal/halted states or panics (board 15249).
+async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
     if !open_cell.flush_pending() {
         open_cell.flush_turned();
-        return true;
+        return FlushOutcome::Ok;
     }
     let flushed = async {
         let _turn = daemon.flush_turns.acquire().await.expect("never closed");
@@ -3335,16 +3350,21 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> bool {
     match futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(flushed)).await {
         Ok(Ok(())) => {
             open_cell.flush_turned();
-            true
+            FlushOutcome::Ok
         }
         Ok(Err(err)) => {
-            log::error!("cladefsd: making a cell's commits durable: {err:?}");
-            false
+            if open_cell.is_halted() {
+                log::error!("cladefsd: making a cell's commits durable (halted): {err:?}");
+                FlushOutcome::Stop
+            } else {
+                log::warn!("cladefsd: transient error making a cell's commits durable: {err:?}");
+                FlushOutcome::Transient
+            }
         }
         // Its panic went through the cell (board 1212).
         Err(_) => {
             open_cell.halt(|| "a panic making its commits durable".into());
-            false
+            FlushOutcome::Stop
         }
     }
 }
@@ -3363,9 +3383,12 @@ pub(crate) async fn flush_behind(
     open_cell: Arc<OpenCell>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
-    while tokio::time::timeout(FLUSH_EVERY, &mut stopped).await.is_err() {
-        if !flush_turn(&daemon, &open_cell).await {
-            break;
+    let mut wait = FLUSH_EVERY;
+    while tokio::time::timeout(wait, &mut stopped).await.is_err() {
+        match flush_turn(&daemon, &open_cell).await {
+            FlushOutcome::Ok => wait = FLUSH_EVERY,
+            FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
+            FlushOutcome::Stop => break,
         }
     }
 }
@@ -3378,10 +3401,13 @@ pub(crate) async fn flush_weak_behind(
     open_cell: std::sync::Weak<OpenCell>,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
-    while tokio::time::timeout(FLUSH_EVERY, &mut stopped).await.is_err() {
+    let mut wait = FLUSH_EVERY;
+    while tokio::time::timeout(wait, &mut stopped).await.is_err() {
         let Some(open_cell) = open_cell.upgrade() else { break };
-        if !flush_turn(&daemon, &open_cell).await {
-            break;
+        match flush_turn(&daemon, &open_cell).await {
+            FlushOutcome::Ok => wait = FLUSH_EVERY,
+            FlushOutcome::Transient => wait = (wait * 2).min(FLUSH_BACKOFF_MAX),
+            FlushOutcome::Stop => break,
         }
     }
 }

@@ -76,7 +76,6 @@ fn unexpected_cache_read_errors_do_not_issue_gets() {
 /// overflow in debug builds (and wraps around to read `0..4096` of another extent in release
 /// builds) before MAC verification ever runs.
 #[test]
-#[ignore = "board 15248: Fetcher::located overflows u64 on crafted pre-MAC segment footer"]
 fn crafted_segment_footer_extent_offset_overflow_must_not_panic_before_mac() {
     let data = noise(8192);
     let contents = layout::Contents {

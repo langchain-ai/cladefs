@@ -264,6 +264,7 @@ impl Applied {
         if self.reconcile_pending.is_empty() {
             return;
         }
+        let ephemeral = cladefs_core::halt::live_ephemeral_cells_on(&daemon.host);
         let pending: Vec<cladefs_core::CellId> = self.reconcile_pending.iter().copied().collect();
         for chunk in pending.chunks(RECONCILE_CONCURRENCY) {
             let checks = chunk.iter().map(|&cell| async move {
@@ -278,6 +279,15 @@ impl Applied {
                 match res {
                     Ok(Ok(Some(head))) if head.shredded => {
                         let why = bucket_cell::keys::shredded(cell).to_string();
+                        cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
+                        self.reconcile_pending.remove(&cell);
+                    }
+                    // A bucket-backed cell whose `Head` is gone was deleted and collected (and
+                    // possibly shredded before GC removed its head, board 15202): fence it locally
+                    // so a missed `CellShredded` event cannot leave its handles/keys alive. Live
+                    // host-local ephemeral cells legitimately have no bucket `Head`.
+                    Ok(Ok(None)) if !ephemeral.contains(&cell) => {
+                        let why = format!("cell {cell}: head removed (events gap reconcile)");
                         cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
                         self.reconcile_pending.remove(&cell);
                     }
@@ -538,7 +548,6 @@ mod tests {
     /// `head::get == Ok(None)`, clears `reconcile_pending` without calling `forget_on`, and leaves
     /// the shredded cell unfenced with its live handles and DEKs intact.
     #[test]
-    #[ignore = "board 15202: post-gap reconcile fails to fence shredded cell once GC removes its Head"]
     fn post_gap_reconcile_forgets_shredded_cell_after_gc_removes_head() {
         let daemon = Daemon::new();
         daemon.block_on(async {

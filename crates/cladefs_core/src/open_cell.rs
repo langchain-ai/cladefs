@@ -983,16 +983,19 @@ impl OpenCell {
     /// `ENOSPC` if the cell's disk, or its tenant's limits, have no room for it, the grant as it
     /// was; none at 0.
     pub fn grant(&self, ceiling: u64) -> Result<()> {
+        let _admitted = self.admit(Changing::Contents)?;
         self.local.grant(ceiling).map_err(errno)
     }
 
     /// cladefs: what the cell's guest was granted to hold, if anything (board 14982).
     pub fn granted(&self) -> Result<Option<u64>> {
+        self.halt.check()?;
         self.local.granted().map_err(errno)
     }
 
     /// What the open cell holds (`INFO`).
     pub fn info(&self) -> Result<ExtentInfo> {
+        self.halt.check()?;
         let info = self.local.info().map_err(errno)?;
         // cladefs: from its writer's range, with an uploader (doc-7, The head).
         let floor = self.uploader.as_ref().map_or(0, local_cell::upload::Uploader::next_sequence);
@@ -1009,6 +1012,7 @@ impl OpenCell {
     /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
     /// as [`OpenCell::info`], however many extents it holds.
     pub fn holding(&self) -> Result<CellHolding> {
+        self.halt.check()?;
         let info = self.local.info().map_err(errno)?;
         Ok(CellHolding {
             bytes: Whose { own: info.own, inherited: info.inherited },
@@ -1454,6 +1458,7 @@ impl OpenCell {
 
     /// The root as of the last commit, empty if none set one (`ROOT`).
     pub fn root(&self) -> Result<Vec<u8>> {
+        self.halt.check()?;
         self.local.root().map_err(errno)
     }
 
@@ -1579,6 +1584,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<(Arc<CachedExtent>, u64)> {
+        self.halt.check()?;
         // cladefs: an open extent maps nowhere: a guest's bug, counted, as a tripwire
         // (`open_maps_refused`).
         let extent_len = match self.local.extent(extent).map_err(errno)? {

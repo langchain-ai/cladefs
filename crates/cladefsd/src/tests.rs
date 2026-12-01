@@ -9899,7 +9899,6 @@ fn promote_ephemeral_review_241_daemon_regressions() {
 /// remaining lifetime of the VM connection.
 #[test]
 #[cfg(target_os = "linux")]
-#[ignore = "board 15249: flush_behind exits permanently on transient local_cell flush error"]
 fn flush_behind_must_survive_transient_flush_error() {
     struct FdHog {
         orig: libc::rlimit,

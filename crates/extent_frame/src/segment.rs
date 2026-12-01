@@ -105,11 +105,19 @@ impl Footer {
             bytes.split_first_chunk::<4>().ok_or_else(|| Corrupt("a footer: no version".into()))?;
         let version = format.check(u32::from_le_bytes(*version))?;
         let options = bincode::DefaultOptions::new().with_fixint_encoding().reject_trailing_bytes();
-        match version {
-            _ => {
-                options.deserialize(rest).map_err(|err| Corrupt(format!("a footer: {err}")).into())
-            }
+        let footer: Self = match version {
+            _ => options
+                .deserialize(rest)
+                .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?,
+        };
+        for &(extent, offset, len) in footer.contents.runs() {
+            offset.checked_add(len).ok_or_else(|| {
+                Corrupt(format!(
+                    "a footer: extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
+                ))
+            })?;
         }
+        Ok(footer)
     }
 
     /// The extents its commits sealed that are stored on their own, the cell's, and where each

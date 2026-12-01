@@ -382,16 +382,18 @@ struct Holder {
 type OpenHolder = (Arc<LocalCell<HostDir>>, Option<Arc<crate::bucket::HostFetcher>>);
 
 impl Holders {
-    /// Adds `local`, reading through `fetcher`, unless it is there, letting go of those closed.
+    /// Adds `local`, reading through `fetcher`, unless it is there, letting go of closed entries
+    /// for the same cell while preserving closed holders of other cells so later shreds still find
+    /// and revoke this cached extent (board 15155).
     fn add(
         &self,
         local: &Arc<LocalCell<HostDir>>,
         fetcher: Option<&Arc<crate::bucket::HostFetcher>>,
     ) {
+        let cell = local.description().cell;
         let mut holders = self.0.with(Mutex::lock);
-        holders.retain(|holder| holder.local.strong_count() > 0);
+        holders.retain(|holder| holder.local.strong_count() > 0 || holder.cell != cell);
         if !holders.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local))) {
-            let cell = local.description().cell;
             let (local, fetcher) = (Arc::downgrade(local), fetcher.map(Arc::downgrade));
             holders.push(Holder { cell, local, fetcher });
         }
@@ -414,10 +416,11 @@ impl Holders {
             .collect()
     }
 
-    /// cladefs: lets go of those whose cells `scope` says are of it, open or closed, and of any
-    /// other closed holder: no page-in reads through them again, and closed stores' cached
-    /// extents are still evicted on forget (TASK-411.7, TASK-601, board 2598, board 2704).
-    /// Returns whether it let go of one of `scope`.
+    /// cladefs: lets go of those whose cells `scope` says are of it, open or closed: no page-in
+    /// reads through them again, and closed stores' cached extents are still evicted on forget
+    /// (TASK-411.7, TASK-601, board 2598, board 2704). Closed holders outside `scope` are kept so
+    /// an unrelated forget never hides another cell's cached plaintext from a subsequent shred
+    /// (board 15155). Returns whether it let go of one of `scope`.
     fn forget(&self, scope: &dyn Fn(crate::CellId) -> bool) -> bool {
         let mut forgot = false;
         self.0.with(Mutex::lock).retain(|holder| {
@@ -425,7 +428,7 @@ impl Holders {
                 forgot = true;
                 return false;
             }
-            holder.local.strong_count() > 0
+            true
         });
         forgot
     }
@@ -1127,6 +1130,12 @@ pub trait Contents: Send + Sync {
     fn phase(&self) -> u64 {
         0
     }
+
+    /// cladefs: revokes any auxiliary cached source extent held by these contents (e.g.
+    /// [`Promoted::from`], board 15177), returning bytes evicted from it.
+    fn revoke(&self) -> u64 {
+        0
+    }
 }
 
 /// The buffers page-ins read parts into before writing them into their slabs: a few kept, the
@@ -1391,6 +1400,11 @@ impl Contents for Promoted {
 
     fn phase(&self) -> u64 {
         self.stored.phase()
+    }
+
+    fn revoke(&self) -> u64 {
+        let from = self.from.with(Mutex::lock).take();
+        from.map_or(0, |from| from.revoke())
     }
 }
 
@@ -1944,14 +1958,22 @@ impl CachedExtent {
                 .homes
                 .iter_mut()
                 .zip(&parts.pins)
-                .filter_map(|(home, &pins)| (pins == 0).then(|| home.take()).flatten())
+                .filter_map(|(home, &pins)| {
+                    if let Some(slab) = home.as_ref() {
+                        // Force punch on drop instead of parking in arena spares (board 15087).
+                        slab.list();
+                    }
+                    (pins == 0).then(|| home.take()).flatten()
+                })
                 .collect();
             parts.windows.retain(|_, window| window.strong_count() > 0);
             (parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>(), homes)
         };
         drop(homes);
         self.changed.notify(usize::MAX);
-        let evicted = self.evict();
+        // Revoke any auxiliary source extent (e.g. `Promoted::from`, board 15177) outside the
+        // `parts` lock so unmigrated plaintext in a tenant arena is evicted and punched too.
+        let evicted = self.evict() + self.contents.revoke();
         let identity = self as *const Self as *const () as usize;
         for window in windows {
             window.unmap_pages_of(identity, &|_| true);
@@ -2046,6 +2068,11 @@ impl CachedExtent {
                 let parts = self.parts.with(Mutex::lock);
                 (evictions.iter())
                     .map(|eviction| {
+                        if parts.revoked {
+                            // Revoked slabs must always be punched on drop, never parked unpunched
+                            // in `ArenaState::spares` (board 15087).
+                            eviction.slab.list();
+                        }
                         let staged = eviction.slab.is_staged();
                         let depopulate_now = !staged
                             && ((parts.placements[eviction.part] > 0 && !parts.revoked)
@@ -2068,6 +2095,9 @@ impl CachedExtent {
             let mut parts = self.parts.with(Mutex::lock);
             let mut freed = Vec::with_capacity(evictions.len());
             for (eviction, &(_, _, keep_home)) in evictions.into_iter().zip(&homing) {
+                if parts.revoked {
+                    eviction.slab.list();
+                }
                 let slot = &mut parts.slots[eviction.part];
                 assert!(
                     matches!(slot, PartSlot::Evicting(token) if *token == eviction.token),
@@ -2124,6 +2154,7 @@ impl CachedExtent {
         }
         let entered = span.enter();
         let mut revoked_pinned_slab: Option<PartSlab> = None;
+        let mut revoked_drop_slab: Option<PartSlab> = None;
         let mut table = self.parts.with(Mutex::lock);
         let revoked = table.revoked;
         let pinned = table.pins[part] > 0;
@@ -2131,16 +2162,17 @@ impl CachedExtent {
         let slot = &mut table.slots[part];
         assert!(matches!(slot, PartSlot::Filling), "part {part} of {:?} not filling", self.extent);
         if revoked {
-            // Forgotten while this page-in was in flight: drop any filled slab rather than
-            // publishing plaintext (TASK-630, board 5544, board 2704). If a live eager VM still
-            // holds a pin on this part, depopulate and reserve its home until unpinned so its
-            // arena offset cannot be reused while mapped (board 15260).
+            // Forgotten while this page-in was in flight: punch and drop any filled slab rather
+            // than publishing plaintext or parking it in arena spares (TASK-630, board 5544,
+            // board 2704, board 15087). If a live eager VM still holds a pin on this part,
+            // depopulate and reserve its home until unpinned so its arena offset cannot be reused
+            // while mapped (board 15260).
             if let Ok(slab) = read {
+                slab.list();
                 if pinned && !has_home {
-                    slab.list();
                     revoked_pinned_slab = Some(slab);
                 } else {
-                    drop(slab);
+                    revoked_drop_slab = Some(slab);
                 }
             }
             *slot = PartSlot::Failed(Errno::EACCES);
@@ -2191,6 +2223,7 @@ impl CachedExtent {
             }
         }
         drop(table);
+        drop(revoked_drop_slab);
         if let Some(slab) = revoked_pinned_slab {
             self.home_again(part, slab);
         }
@@ -2969,7 +3002,6 @@ mod placement {
     /// plaintext bytes readable in the tenant's arena memfd.
     #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "board 15087: CachedExtent::revoke leaves full-slab plaintext unpunched in arena spares"]
     fn revoked_full_slab_extent_must_be_punched_not_left_in_arena_spares() {
         use std::os::unix::fs::FileExt as _;
 

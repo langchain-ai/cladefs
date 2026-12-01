@@ -43,6 +43,9 @@ pub struct Halt(Arc<HaltState>);
 struct HaltState {
     /// The open cell's path, which its log names.
     cell_dir: PathBuf,
+    /// Whether this open cell is a host-local ephemeral cell (which has no bucket `Head` object;
+    /// board 15202).
+    ephemeral: bool,
     why: OnceLock<(Errno, String)>,
 }
 
@@ -59,7 +62,19 @@ impl Halt {
     /// The halt of the open cell at `cell_dir` on `host`, of `cell`, not halted: listed among
     /// `host`'s.
     pub fn new_on(host: &crate::Host, cell_dir: &Path, cell: CellId) -> Self {
-        let state = Arc::new(HaltState { cell_dir: cell_dir.to_owned(), why: OnceLock::new() });
+        Self::register_on(host, cell_dir, cell, false)
+    }
+
+    /// Like [`Halt::new_on`], marking the open cell as host-local ephemeral so post-gap bucket
+    /// `events` reconciliation does not misinterpret its absent bucket `Head` as a GC'd shredded
+    /// cell (board 15202).
+    pub fn new_ephemeral_on(host: &crate::Host, cell_dir: &Path, cell: CellId) -> Self {
+        Self::register_on(host, cell_dir, cell, true)
+    }
+
+    fn register_on(host: &crate::Host, cell_dir: &Path, cell: CellId, ephemeral: bool) -> Self {
+        let state =
+            Arc::new(HaltState { cell_dir: cell_dir.to_owned(), ephemeral, why: OnceLock::new() });
         let mut halts = host.halts.0.lock().unwrap();
         halts.retain(|(_, halt)| halt.strong_count() > 0);
         halts.push((cell, Arc::downgrade(&state)));
@@ -152,6 +167,23 @@ pub fn live_cells_on(host: &crate::Host) -> Vec<CellId> {
         Some(state) => {
             if state.why.get().is_none() {
                 cells.push(*cell);
+            }
+            true
+        }
+        None => false,
+    });
+    cells
+}
+
+/// cladefs: the [`CellId`]s of currently open, unhalted host-local ephemeral cells on `host`,
+/// which intentionally have no bucket `Head` object (board 15202).
+pub fn live_ephemeral_cells_on(host: &crate::Host) -> std::collections::HashSet<CellId> {
+    let mut halts = host.halts.0.lock().unwrap();
+    let mut cells = std::collections::HashSet::new();
+    halts.retain(|(cell, halt)| match halt.upgrade() {
+        Some(state) => {
+            if state.ephemeral && state.why.get().is_none() {
+                cells.insert(*cell);
             }
             true
         }

@@ -408,7 +408,22 @@ impl OpenCell {
             let reading = crate::evidence::Reading { local, arenas: arenas.clone(), fetcher };
             crate::evidence::Evidence::opened_on(&host, forked, cell, bucket, reading)
         });
-        let halt = Halt::new_on(&host, path, cell);
+        let halt = if uploader.is_none() {
+            Halt::new_ephemeral_on(&host, path, cell)
+        } else {
+            Halt::new_on(&host, path, cell)
+        };
+        // Close the TOCTOU window between `host_cell::open_on` / `open_ephemeral_on` and
+        // registering `halt` in `host.halts` (board 15153): if `bucket::forget_on` revoked this
+        // cell or its tenant before `halt` was registered, refuse the open with `EACCES` rather
+        // than returning an unhalted handle.
+        if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
+            drop((evidence, local, bucket));
+            if let Some(uploader) = uploader {
+                uploader.close().await;
+            }
+            return Err(Errno::EACCES.into());
+        }
         Ok(Self {
             host,
             evidence,

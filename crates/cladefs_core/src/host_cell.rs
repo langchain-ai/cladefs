@@ -200,26 +200,56 @@ pub fn bucket_of(url: &str, number: u16) -> anyhow::Result<Arc<RoutedBucket>> {
     bucket_of_on(crate::Host::process(), url, number)
 }
 
-/// `state`'s bucket at `url`, `open` opening it if it has none yet.
+/// Runs an async bucket gate probe synchronously from `bucket_opened_in` without panicking on
+/// single-threaded tokio runtimes or outside tokio.
+fn block_on_gate_load<F, T>(fut: F) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = T> + Send,
+    T: Send,
+{
+    #[cfg(not(madsim))]
+    {
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+                    Ok(rt.block_on(fut))
+                })
+                .join()
+                .map_err(|_| anyhow::anyhow!("loading bucket format gates panicked"))?
+        })
+    }
+    #[cfg(madsim)]
+    {
+        Ok(futures::executor::block_on(fut))
+    }
+}
+
+/// `state`'s bucket at `url`, `open` opening it if it has none yet. Loads the target bucket's own
+/// `formats` gate (pinning non-empty pre-ratchet buckets to `OLDEST_STORAGE`) instead of stamping
+/// the host's home ratchet onto foreign URLs (board 15226).
 fn bucket_opened_in(
     state: &State,
     url: &str,
     open: impl FnOnce(&bucket_cell::object_bucket::Registered, &str) -> Result<ObjectBucket, String>,
 ) -> anyhow::Result<Arc<RoutedBucket>> {
-    let mut buckets = state.buckets.lock().unwrap();
-    if let Some(bucket) = buckets.get(url) {
+    if let Some(bucket) = state.buckets.lock().unwrap().get(url) {
         return Ok(bucket.clone());
     }
     // Its requests of other buckets' cells go there, by the registry of buckets (TASK-633.4).
     // One filtered snapshot shared across every bucket opened on this host (board 9684).
     let resolve = state.registered();
-    let bucket = open(&resolve, url)
-        .map_err(anyhow::Error::msg)?
-        .with_ratchet(state.ratchet.clone())
-        .routed(resolve);
-    let bucket = Arc::new(bucket);
-    buckets.insert(url.to_owned(), bucket.clone());
-    Ok(bucket)
+    let mut bucket = open(&resolve, url).map_err(anyhow::Error::msg)?;
+    // Share `state.ratchet` only with the host's configured home bucket so `cladefsd::events`
+    // advances it live; any other URL-opened bucket keeps its own independent ratchet.
+    if host_bucket_url().as_deref() == Some(url) {
+        bucket = bucket.with_ratchet(state.ratchet.clone());
+    }
+    block_on_gate_load(bucket_cell::gates::load_once_or_empty(&bucket, bucket.ratchet()))?
+        .map_err(|err| anyhow::anyhow!("loading format gates for bucket {url}: {err}"))?;
+    let routed = Arc::new(bucket.routed(resolve));
+    let mut buckets = state.buckets.lock().unwrap();
+    Ok(buckets.entry(url.to_owned()).or_insert(routed).clone())
 }
 
 /// cladefs: the bucket numbered `number`, as `host` whose bucket is at `home` reaches it.
@@ -1636,7 +1666,6 @@ mod tests {
     /// `storage_for(cell) == 2`, causing all writes (heads, checkpoints, segments) into that
     /// storage-1 bucket to emit v36 objects instead of v35.
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 15226: host_cell::bucket_opened_in stamps home ratchet onto every opened bucket URL without loading its formats gate"]
     async fn bucket_on_must_load_target_bucket_formats_instead_of_stamping_home_ratchet() {
         use bucket_cell::Bucket as _;
         use bucket_cell::layout::{self, FORMAT_STORAGE_V1};
@@ -1843,6 +1872,7 @@ mod tests {
         .await
         .unwrap();
         host.bucket_host().ratchet().advance(v3_gates).unwrap();
+        bucket_on(&host, &url).unwrap().ratchet().advance(v3_gates).unwrap();
 
         // 4. Recover the v19/v36 `Kind::Fxfs` cell after upgrade and verify its data survived.
         let recovered = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
