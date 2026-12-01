@@ -1935,8 +1935,17 @@ impl CachedExtent {
     pub fn revoke(&self) -> u64 {
         let (windows, homes) = {
             let mut parts = self.parts.with(Mutex::lock);
+            let parts = &mut *parts;
             parts.revoked = true;
-            let homes: Vec<PartSlab> = parts.homes.iter_mut().filter_map(Option::take).collect();
+            // Keep already-depopulated homes for pinned parts (board 15260): live eager VMs still
+            // map those arena offsets directly, so freeing their slab slots before `unplace_pinned`
+            // would allow subsequent allocations to reuse the offsets and leak plaintext.
+            let homes: Vec<PartSlab> = parts
+                .homes
+                .iter_mut()
+                .zip(&parts.pins)
+                .filter_map(|(home, &pins)| (pins == 0).then(|| home.take()).flatten())
+                .collect();
             parts.windows.retain(|_, window| window.strong_count() > 0);
             (parts.windows.values().filter_map(Weak::upgrade).collect::<Vec<_>>(), homes)
         };
@@ -2026,9 +2035,13 @@ impl CachedExtent {
                 let parts = self.parts.with(Mutex::lock);
                 (evictions.iter())
                     .map(|eviction| {
-                        parts.placements[eviction.part] > 0
+                        // A pinned part (live eager VM mapping the arena directly) keeps its
+                        // depopulated slab as a reserved home even across revocation so its arena
+                        // offset cannot be reused while still mapped (board 15260).
+                        (parts.placements[eviction.part] > 0
                             && !parts.revoked
-                            && !eviction.slab.is_staged()
+                            && !eviction.slab.is_staged())
+                            || parts.pins[eviction.part] > 0
                     })
                     .collect()
             };
@@ -2048,9 +2061,9 @@ impl CachedExtent {
                     self.extent
                 );
                 *slot = PartSlot::Evicted { at_ms, by_governor };
-                // Placed by none since, or revoked: freed after all, punched already.
-                let still = parts.placements[eviction.part] > 0
-                    && !parts.revoked
+                // Placed by none since, or revoked and unpinned: freed after all, punched already.
+                let still = ((parts.placements[eviction.part] > 0 && !parts.revoked)
+                    || parts.pins[eviction.part] > 0)
                     && parts.homes[eviction.part].is_none();
                 if home && still {
                     parts.homes[eviction.part] = Some(eviction.slab);
@@ -2095,18 +2108,35 @@ impl CachedExtent {
             landed.set(source).expect("a page-in lands once");
         }
         let entered = span.enter();
+        let mut revoked_pinned_slab: Option<PartSlab> = None;
         let mut table = self.parts.with(Mutex::lock);
         let revoked = table.revoked;
+        let pinned = table.pins[part] > 0;
+        let has_home = table.homes[part].is_some();
         let slot = &mut table.slots[part];
         assert!(matches!(slot, PartSlot::Filling), "part {part} of {:?} not filling", self.extent);
         if revoked {
             // Forgotten while this page-in was in flight: drop any filled slab rather than
-            // publishing plaintext (TASK-630, board 5544, board 2704).
-            drop(read);
+            // publishing plaintext (TASK-630, board 5544, board 2704). If a live eager VM still
+            // holds a pin on this part, depopulate and reserve its home until unpinned so its
+            // arena offset cannot be reused while mapped (board 15260).
+            if let Ok(slab) = read {
+                if pinned && !has_home {
+                    revoked_pinned_slab = Some(slab);
+                } else {
+                    drop(slab);
+                }
+            }
             *slot = PartSlot::Failed(Errno::EACCES);
         } else {
             match read {
                 Ok(slab) => {
+                    if pinned {
+                        // A pinned part's arena offset is directly mapped by an eager VM process:
+                        // mark it listed so freeing it always punches it instead of keeping it as
+                        // an unpunched spare (board 15086).
+                        slab.list();
+                    }
                     *slot = PartSlot::Present(slab);
                     let upgraded = self.cache.upgrade();
                     if let Some(cache) = &upgraded {
@@ -2145,6 +2175,9 @@ impl CachedExtent {
             }
         }
         drop(table);
+        if let Some(slab) = revoked_pinned_slab {
+            self.home_again(part, slab);
+        }
         drop(entered);
         drop(span);
         self.changed.notify(usize::MAX);
@@ -2202,7 +2235,8 @@ impl CachedExtent {
         slab.depopulate();
         let freed = {
             let mut table = self.parts.with(Mutex::lock);
-            if table.placements[part] > 0 && !table.revoked && table.homes[part].is_none() {
+            let keep = (table.placements[part] > 0 && !table.revoked) || table.pins[part] > 0;
+            if keep && table.homes[part].is_none() {
                 table.homes[part] = Some(slab);
                 None
             } else {
@@ -2219,33 +2253,67 @@ impl CachedExtent {
     /// slab's; one not, its home, placed now if it had none, holding no memory until paged in.
     /// Each call to be matched by an [`CachedExtent::unplace`] of the same pages.
     pub async fn place(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
+        self.place_parts(pages, false).await
+    }
+
+    /// cladefs: shared cancellation-safe implementation of [`CachedExtent::place`] and
+    /// [`CachedExtent::place_pinned`] (board 15135, board 15274, board 15086). When `pin` is
+    /// true, increments `pins` atomically under the `parts` lock alongside `placements` so no
+    /// already-present staged slab can be evicted while awaiting later parts, and marks every
+    /// resolved slab listed so freeing it always punches it out of the arena.
+    async fn place_parts(self: &Arc<Self>, pages: Range<u64>, pin: bool) -> Result<Vec<Placement>> {
+        struct Guard<'a> {
+            extent: &'a Arc<CachedExtent>,
+            parts: Range<usize>,
+            pin: bool,
+            armed: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.extent.unpin_and_unplace_parts(self.parts.clone(), self.pin);
+                }
+            }
+        }
+
         let parts = self.parts_of(pages);
         {
             let mut table = self.parts.with(Mutex::lock);
             if table.revoked {
                 return Err(Errno::EACCES);
             }
+            let was_evictable = table.evictable;
             for part in parts.clone() {
                 table.placements[part] += 1;
-            }
-        }
-        let mut placed = Vec::with_capacity(parts.len());
-        for part in parts.clone() {
-            match self.home_of(part).await {
-                Ok(at) => placed.push(Placement { pages: self.part_pages(part), at }),
-                Err(errno) => {
-                    self.unplace_parts(parts);
-                    return Err(errno);
+                if pin {
+                    if table.pins[part] == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
+                        table.evictable -= 1;
+                    }
+                    table.pins[part] += 1;
                 }
             }
+            if pin
+                && was_evictable > 0
+                && table.evictable == 0
+                && let Some(cache) = self.cache.upgrade()
+            {
+                cache.eviction_remove(self.eviction_id);
+            }
         }
+        let mut guard = Guard { extent: self, parts: parts.clone(), pin, armed: true };
+        let mut placed = Vec::with_capacity(parts.len());
+        for part in parts {
+            let at = self.home_of(part, pin).await?;
+            placed.push(Placement { pages: self.part_pages(part), at });
+        }
+        guard.armed = false;
         Ok(placed)
     }
 
     /// cladefs: where part `part`, which a list places, is paged in: its slab's place, present;
     /// its home's, placed if it had none, past the extent's lock, as the slabs are called nowhere
     /// under it; once it is no longer being read in or evicted.
-    async fn home_of(&self, part: usize) -> Result<PhysLocation> {
+    async fn home_of(&self, part: usize, pin: bool) -> Result<PhysLocation> {
         let mut placed: Option<PartSlab> = None;
         loop {
             let listener = {
@@ -2254,7 +2322,12 @@ impl CachedExtent {
                     return Err(Errno::EACCES);
                 }
                 match &table.slots[part] {
-                    PartSlot::Present(slab) => return Ok(slab.location()),
+                    PartSlot::Present(slab) => {
+                        if pin {
+                            slab.list();
+                        }
+                        return Ok(slab.location());
+                    }
                     PartSlot::Filling | PartSlot::Evicting(_) => {}
                     PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_) => {
                         if table.homes[part].is_none()
@@ -2263,6 +2336,9 @@ impl CachedExtent {
                             table.homes[part] = Some(home);
                         }
                         if let Some(home) = &table.homes[part] {
+                            if pin {
+                                home.list();
+                            }
                             let at = home.location();
                             drop(table);
                             // One placed while another took its place first: freed.
@@ -2288,36 +2364,39 @@ impl CachedExtent {
     /// userfaultfd, which maps them with nothing to fault them in again. Each call to be matched by
     /// an [`CachedExtent::unplace_pinned`] of the same pages.
     pub async fn place_pinned(self: &Arc<Self>, pages: Range<u64>) -> Result<Vec<Placement>> {
-        let placed = self.place(pages.clone()).await?;
-        let mut table = self.parts.with(Mutex::lock);
-        let was_evictable = table.evictable;
-        for part in self.parts_of(pages) {
-            if table.pins[part] == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
-                table.evictable -= 1;
-            }
-            table.pins[part] += 1;
-        }
-        if was_evictable > 0
-            && table.evictable == 0
-            && let Some(cache) = self.cache.upgrade()
-        {
-            cache.eviction_remove(self.eviction_id);
-        }
-        Ok(placed)
+        self.place_parts(pages, true).await
     }
 
     /// cladefs: ends a [`CachedExtent::place_pinned`] of its pages `pages`: unpinned, then
     /// unplaced ([`CachedExtent::unplace`]). Restores the extent in the eviction index whenever
     /// its evictable part count rises from zero.
     pub fn unplace_pinned(self: &Arc<Self>, pages: Range<u64>) {
-        {
+        self.unpin_and_unplace_parts(self.parts_of(pages), true);
+    }
+
+    fn unpin_and_unplace_parts(self: &Arc<Self>, parts: Range<usize>, pin: bool) {
+        if !pin {
+            self.unplace_parts(parts);
+            return;
+        }
+        let freed: Vec<PartSlab> = {
             let mut table = self.parts.with(Mutex::lock);
             let was_evictable = table.evictable;
-            for part in self.parts_of(pages.clone()) {
+            let mut freed = Vec::new();
+            for part in parts {
                 let pins = &mut table.pins[part];
                 *pins = pins.checked_sub(1).expect("a part unpinned, not pinned");
                 if *pins == 0 && matches!(table.slots[part], PartSlot::Present(_)) {
                     table.evictable += 1;
+                }
+                let placements = &mut table.placements[part];
+                *placements = placements.checked_sub(1).expect("a part unplaced, not placed");
+                // Free the reserved home when unplaced completely, or when a revoked extent loses
+                // its last eager-VM pin (board 15260).
+                if (*placements == 0 || (table.revoked && table.pins[part] == 0))
+                    && let Some(home) = table.homes[part].take()
+                {
+                    freed.push(home);
                 }
             }
             if was_evictable == 0
@@ -2336,8 +2415,10 @@ impl CachedExtent {
                     Arc::downgrade(self),
                 );
             }
-        }
-        self.unplace(pages);
+            freed
+        };
+        // Freed past the extent's lock.
+        drop(freed);
     }
 
     /// cladefs: ends a [`CachedExtent::place`] of its pages `pages` (board 14629): a part no list
@@ -2353,7 +2434,9 @@ impl CachedExtent {
             (parts.filter_map(|part| {
                 let placements = &mut table.placements[part];
                 *placements = placements.checked_sub(1).expect("a part unplaced, not placed");
-                (*placements == 0).then(|| table.homes[part].take()).flatten()
+                (*placements == 0 && table.pins[part] == 0)
+                    .then(|| table.homes[part].take())
+                    .flatten()
             }))
             .collect()
         };
@@ -2622,7 +2705,6 @@ mod placement {
     }
 
     #[test]
-    #[ignore = "board 15135: CachedExtent::place cancellation leaks placements[part] and permanently pins slab homes"]
     fn cancelled_place_future_must_not_leak_placements_or_pin_homes() {
         use std::task::{Context, Poll};
 
@@ -2670,7 +2752,6 @@ mod placement {
     /// `pins[0] == 0` and `is_staged() == true`, clearing `homes[0]`), and `place_pinned` returns
     /// the dead/freed `Placement` location to non-UFFD `list_extent` callers.
     #[test]
-    #[ignore = "board 15274: CachedExtent::place_pinned pins after place() drops parts lock, returning freed slab on eviction"]
     fn place_pinned_must_not_return_evicted_staged_slab() {
         use std::sync::atomic::AtomicBool;
         use std::task::{Context, Poll};
@@ -2751,10 +2832,10 @@ mod placement {
                 "expected place_pinned() to suspend while part 1 is Filling"
             );
 
-            // Relief evicts part 0 while place_pinned is suspended (pins[0] == 0 and slab 0 is
-            // staged, so eviction frees slab 0 and drops homes[0]).
+            // Relief attempts to evict part 0 while place_pinned is suspended; because part 0 was
+            // pinned atomically under the parts lock before yielding, it must not be evicted.
             let evicted = evict_least_used(Some(arena), |_| false);
-            assert!(evicted > 0, "expected staged part 0 to be evicted");
+            assert_eq!(evicted, 0, "pinned staged part 0 must not be evicted");
 
             // Release part 1 so place_pinned completes.
             released.store(true, Ordering::Release);
@@ -2835,8 +2916,9 @@ mod placement {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let _ = cached.place_pinned(0..part_pages).await.unwrap();
-            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            // Load part 1 before part 0 so part 0's read-ahead cannot race `bring_in(part_pages)`.
             assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
             assert!(present_at(&cached, 0).is_some());
             assert!(present_at(&cached, part_pages).is_some());
 

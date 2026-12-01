@@ -84,6 +84,11 @@ pub(super) fn at(end: u64, page_size: u64) -> u64 {
     end.next_multiple_of(page_size)
 }
 
+/// Checked variant of [`at`] for validating untrusted handshake layouts (board 15066).
+pub(super) fn checked_at(end: u64, page_size: u64) -> Option<u64> {
+    end.checked_next_multiple_of(page_size)
+}
+
 impl Record {
     /// Its bytes: the header, then the payload, zeros to a whole page of `page_size` bytes.
     /// Refused if it is past what the format holds: more than `u16` windows, an ID past

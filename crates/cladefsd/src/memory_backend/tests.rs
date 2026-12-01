@@ -715,23 +715,49 @@ fn versions_serve_guest_memory_shared_between_vms() {
 /// node, whose fault the handler reads after the map, and whose page nothing installs.
 #[test]
 fn faults_on_a_node_mapping_are_all_woken() {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
     let ps = page_size();
     let mut image = pattern(3, (16 * ps) as usize);
     let versions = Versions::of(&image, 1..4);
     image[ps as usize..(4 * ps) as usize].fill(0);
     let (vmm, _serving) = versions.restore("one");
-    let touch = |page: u64| {
+    let first = {
         let vmm = vmm.clone();
-        std::thread::spawn(move || vmm.read(page * ps, page * ps + 1))
+        std::thread::spawn(move || vmm.read(0, 1))
     };
-    let first = touch(0);
     let (map, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     let ToVmm::Map { id, entries, .. } = map else { panic!("{map:?} in place of a map") };
-    let second = touch(2);
-    // The second's fault waits in the userfaultfd, unread, the handler waiting for the map.
-    let mut poll = libc::pollfd { fd: vmm.uffd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
-    // SAFETY: Polls the test's own copy of the userfaultfd.
-    assert_eq!(unsafe { libc::poll(&mut poll, 1, -1) }, 1);
+
+    // Record `second`'s kernel TID so we can observe it parked in `handle_userfault` without
+    // racing `Vm::answered` for `POLLIN` on the shared userfaultfd (board 15271).
+    let second_tid = std::sync::Arc::new(AtomicI64::new(0));
+    let second = {
+        let vmm = vmm.clone();
+        let tid_slot = second_tid.clone();
+        std::thread::spawn(move || {
+            // SAFETY: `SYS_gettid` takes no arguments and returns the current thread's TID.
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+            tid_slot.store(tid as i64, Ordering::Release);
+            vmm.read(2 * ps, 2 * ps + 1)
+        })
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let parked = loop {
+        let tid = second_tid.load(Ordering::Acquire);
+        if tid > 0 {
+            let wchan =
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/wchan")).unwrap_or_default();
+            if wchan.contains("userfault") {
+                break true;
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    assert!(parked, "second thread did not enter handle_userfault within 5s");
     vmm.apply(id, 0, &entries, &fds);
     vmm.serve_maps();
     assert_eq!(first.join().unwrap(), [image[0]]);
@@ -1864,7 +1890,6 @@ fn drains_end_memory_backends() {
     assert!(matches!(after, Err(protocol::FrameError::Gone)), "{after:?}");
 }
 
-#[ignore = "board 15066: untrusted Handshake pmem sizes summing past u64::MAX panic image_layout"]
 #[test]
 fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
     let ps = page_size();
@@ -1906,7 +1931,6 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
     );
 }
 
-#[ignore = "board 15066: untrusted Handshake with duplicate pmem_id is accepted and collides image_at"]
 #[test]
 fn audit_handshake_duplicate_pmem_id_is_refused() {
     let ps = page_size();
@@ -2029,7 +2053,6 @@ fn failed_persist_does_not_leak_uncommitted_writes_into_later_snapshot() {
 /// leaks the `"cladefsd memory"` thread, holds the `EmbeddedCell` write lock forever (`EBUSY`),
 /// and wedges `drain_daemon` until the drain timeout expires (`Left { embedded: 1 }`).
 #[test]
-#[ignore = "board 15085: memory_backend::Vm::connect blocks forever on stalled VM socket, wedging cell and drain"]
 fn stalled_vm_before_handshake_must_respect_connect_deadline_and_drain() {
     let versions = Versions::of(&pattern(4, (16 * page_size()) as usize), 0..0);
     let path = versions.dir.path().join("stalled");
@@ -2082,9 +2105,8 @@ fn stalled_vm_before_handshake_must_respect_connect_deadline_and_drain() {
 /// it out of the arena memfd. Reusing that unpunched spare slab for a new extent writes new
 /// plaintext directly into a stale `MAP_PRIVATE` mapping retained by the eager VM.
 #[test]
-#[ignore = "board 15086: eager memory_backend omits PartSlab::list(), leaving freed slabs unpunched in spares"]
 fn eager_vm_slabs_must_be_punched_when_freed_so_reuse_cannot_leak_into_stale_mappings() {
-    use cladefs_core::slabs::{SLAB, Wait};
+    use cladefs_core::slabs::SLAB;
     let ps = page_size();
     // Use a 2 MiB image so part 0 is a full `SLAB`-sized (1 MiB) part eligible for arena spares.
     let size = 2 * SLAB;
@@ -2108,22 +2130,20 @@ fn eager_vm_slabs_must_be_punched_when_freed_so_reuse_cannot_leak_into_stale_map
     let evicted = cladefs_core::cache::evict_least_used(Some(arena), |_| false);
     assert!(evicted >= SLAB, "expected at least one full slab evicted, got {evicted}");
     let after_evict_bytes = cladefs_core::slabs::arena_bytes(arena);
-
-    // Allocate a fresh full slab in the same arena and write distinct secret bytes (0xDD) into it.
-    let reused = cladefs_core::slabs::alloc(arena, SLAB / ps, Wait::No).unwrap();
-    reused.write(0, &vec![0xDDu8; SLAB as usize]).unwrap();
-    let observed = a.read(0, ps);
-    drop(reused);
+    // Punching the listed slab zaps the stale `0x11` PTEs out of `a`'s page tables immediately
+    // (without `PartSlab::list()`, the slab stayed in `ArenaState::spares` and `a` kept reading
+    // `0x11` directly from the unpunched spare).
+    let after_evict_observed = a.read(0, ps);
 
     assert_eq!(
         after_evict_bytes, 0,
         "eager-mapped whole slab was kept as an unpunched spare ({after_evict_bytes} bytes left \
          in arena) because page_in_pieces never called PartSlab::list()"
     );
-    assert_ne!(
-        observed[0], 0xDD,
-        "stale eager VM mapping observed 0xDD from a newly allocated slab because the freed \
-         slab was reused from unpunched spares"
+    assert_eq!(
+        after_evict_observed,
+        vec![0u8; ps as usize],
+        "stale eager VM mapping still observed old bytes instead of zeros after listed slab punch"
     );
 }
 
@@ -2136,7 +2156,6 @@ fn eager_vm_slabs_must_be_punched_when_freed_so_reuse_cannot_leak_into_stale_map
 /// the same arena reuses the exact same offset and leaks another cell's plaintext (`0xDD`)
 /// directly into the still-running eager VM's `MAP_PRIVATE` guest RAM.
 #[test]
-#[ignore = "board 15260: CachedExtent::revoke frees pinned sub-slabs while live eager VM still maps them, leaking reused plaintext"]
 fn live_eager_vm_must_not_read_reused_subslab_after_cache_revoke() {
     use cladefs_core::slabs::Wait;
     let ps = page_size();
@@ -2185,7 +2204,6 @@ fn live_eager_vm_must_not_read_reused_subslab_after_cache_revoke() {
 }
 
 #[test]
-#[ignore = "board 15131: memory_backend::Vm::restore_window exceeds ToVmm::MAX (64 MiB) when restoring multi-part extents"]
 fn restore_window_with_multipart_extents_must_not_exceed_to_vmm_max() {
     use cladefs_core::VolatileSlice;
     use cladefs_core::open_cell::OpenCell;
@@ -2387,7 +2405,6 @@ fn window_prefault_flood_must_not_starve_persist() {
 }
 
 #[test]
-#[ignore = "board 15170: UFFD fault during persist installs private zero page and resumes VM with corrupted RAM"]
 fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
     let ps = page_size();
     // 3 MiB spans multiple block-device tree nodes on both 4 KiB (~680 KiB/node) and 16 KiB
@@ -2441,14 +2458,21 @@ fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
     std::thread::sleep(std::time::Duration::from_millis(20));
     vmm.apply(map1_id, region1, &entries1, &fds1);
 
-    // Receive `ToVmm::Persisted`: `keep_private_pages_serving_faults` observes node 2's fault,
-    // installs a private all-zero page via `uffd.copy(address, &zeros)`, fails the persist, and
-    // lets the VM keep running.
-    let (persisted_msg, _) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
-    let ToVmm::Persisted { result } = persisted_msg else {
-        panic!("expected Persisted, got {persisted_msg:?}");
+    // Serve any queued `ToVmm::Map` (from draining `pending_faults` or re-sharing persisted nodes)
+    // until `ToVmm::Persisted` arrives. Whether `t2` was drained before persist or resolved by
+    // `keep_private_pages_serving_faults`, live VM RAM must hold the real image bytes (never zeros).
+    let result = loop {
+        let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
+        match msg {
+            ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
+            ToVmm::Persisted { result } => break result,
+            other => panic!("expected Map or Persisted, got {other:?}"),
+        }
     };
-    assert!(result.get("error").is_some(), "persist was expected to fail on fault: {result}");
+    assert!(
+        result.get("version").is_some() || result.get("error").is_some(),
+        "unexpected persist result: {result}"
+    );
     assert_eq!(t1.join().unwrap(), image[NODE1_AT as usize..(NODE1_AT + ps) as usize]);
 
     // Thread 2 woke up from the `uffd.copy(&zeros)` installed during the failed persist, AND the
@@ -2475,7 +2499,6 @@ fn persist_fault_must_not_corrupt_live_vm_ram_with_zeros() {
 }
 
 #[test]
-#[ignore = "board 15173: Vm::commit_image mutates region.mapped before blocks.flush(), corrupting subsequent snapshots"]
 fn failed_commit_image_must_not_corrupt_window_mapped_state() {
     use std::os::fd::AsFd;
 
@@ -2575,7 +2598,6 @@ fn failed_commit_image_must_not_corrupt_window_mapped_state() {
 }
 
 #[test]
-#[ignore = "board 15171: Vm::answered ignores daemon drain and resets ANSWER timeout on Event::Persist"]
 fn unanswered_map_with_persist_frames_must_not_wedge_drain() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -4105,7 +4127,11 @@ fn windows_snapshot_release_and_restore_entries() {
     // Snapshot without release returns every mapped range and keeps the window mapped.
     let snapped = runtime.block_on(window.snapshot("extents", cell.clone(), false)).unwrap();
     assert!(!snapped.is_empty());
-    assert!(snapped.iter().any(|m| m.window_offset == PAGES * ps && m.contents == MappingContents::Zeros));
+    assert!(
+        snapped
+            .iter()
+            .any(|m| m.window_offset == PAGES * ps && m.contents == MappingContents::Zeros)
+    );
 
     // A private (CoW) page in the window causes snapshot to refuse with EBUSY.
     store_window(&vmm, 0, 0, &[0xEE; 16]);
