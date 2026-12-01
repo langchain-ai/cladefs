@@ -1780,6 +1780,9 @@ impl Vm {
                 if should_check_rss {
                     self.reclaim_disk_private(index)?;
                 }
+                if self.regions[index].disk().is_some_and(|disk| disk.failed) {
+                    return Ok(Err(Errno::EIO));
+                }
                 return Ok(Ok(()));
             }
             let total_len = total_bytes as usize;
@@ -1846,6 +1849,9 @@ impl Vm {
             if should_check_rss {
                 self.reclaim_disk_private(index)?;
             }
+            if self.regions[index].disk().is_some_and(|disk| disk.failed) {
+                return Ok(Err(Errno::EIO));
+            }
             return Ok(Ok(()));
         }
 
@@ -1885,7 +1891,46 @@ impl Vm {
         if should_check_rss {
             self.reclaim_disk_private(index)?;
         }
+        if self.regions[index].disk().is_some_and(|disk| disk.failed) {
+            return Ok(Err(Errno::EIO));
+        }
         Ok(Ok(()))
+    }
+
+    /// Drains and harvests async flush outcomes for every attached disk from a disconnected
+    /// `CommitWorker` before discarding it so another disk's flush failure is never erased if a
+    /// fresh worker is later spawned (board 15528, review 343).
+    #[cfg(target_os = "linux")]
+    fn discard_dead_committer(&mut self) {
+        let Some(worker) = self.committer.take() else {
+            return;
+        };
+        worker.drain_blocking();
+        for i in 0..self.regions.len() {
+            let Some(disk_id) = self.regions[i].disk().map(|d| d.id) else {
+                continue;
+            };
+            match worker.take_outcome(disk_id) {
+                Ok(Some(outcome)) => {
+                    if let Some(disk) = self.regions[i].disk_mut() {
+                        disk.stats.add(&outcome.stats);
+                        if let Some(err) = outcome.error {
+                            log::error!(
+                                "cladefsd: async committing disk {disk_id}, failing disk: {err}"
+                            );
+                            disk.failed = true;
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
+                    if let Some(disk) = self.regions[i].disk_mut() {
+                        disk.failed = true;
+                    }
+                }
+            }
+        }
+        drop(worker);
     }
 
     /// Runs `task` on the VM's persistent copy worker while continuing to serve `userfaultfd`
@@ -1902,7 +1947,7 @@ impl Vm {
         let bell = worker.copy_bell.clone();
         bell.answer();
         if !worker.submit_copy(task) {
-            self.committer = None;
+            self.discard_dead_committer();
             return Ok(None);
         }
         loop {
@@ -1913,7 +1958,7 @@ impl Vm {
             match recv {
                 Ok(done) => return Ok(Some(done)),
                 Err(TryRecvError::Disconnected) => {
-                    self.committer = None;
+                    self.discard_dead_committer();
                     return Ok(None);
                 }
                 Err(TryRecvError::Empty) => {}
@@ -1930,35 +1975,22 @@ impl Vm {
     /// Waits for `pred` on the async flush worker's shared state while continuing to serve
     /// `userfaultfd` faults.
     #[cfg(target_os = "linux")]
-    fn wait_for_flush_condition<F>(&mut self, mut pred: F) -> Result<(), String>
+    fn wait_for_flush_condition<F>(&mut self, pred: F) -> Result<(), String>
     where
         F: FnMut(&FlushState) -> bool,
     {
         let Some(shared) = self.committer.as_ref().map(CommitWorker::flush_shared) else {
             return Ok(());
         };
-        shared.bell.answer();
-        let mut _urgent: Option<UrgentFlushGuard<'_>> = None;
-        loop {
-            {
-                let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                if state.panicked {
-                    return Err("disk commit worker panicked".into());
-                }
-                if pred(&state) {
-                    return Ok(());
-                }
-            }
-            if _urgent.is_none() {
-                _urgent = Some(shared.enter_urgent());
-            }
-            match self.uffd().next(100, Some(shared.bell.fd())) {
+        wait_for_flush_with(&shared, pred, |bell| {
+            match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault(fault)?,
-                Ok(Next::Also) => shared.bell.answer(),
+                Ok(Next::Also) => bell.answer(),
                 Ok(Next::Nothing) => {}
                 Err(err) => return Err(format!("its faults: {err}")),
             }
-        }
+            Ok(())
+        })
     }
 
     /// Applies any completed async flush stats/errors for disk region `index`.
@@ -2593,7 +2625,13 @@ impl Vm {
         // Fence: drain queued async `Ordered` commits before dropping `Disk` and its `OpenCell`
         // so every acknowledged commit reaches `BlockDevice` before teardown or live migration.
         #[cfg(target_os = "linux")]
-        self.drain_disk(index)?;
+        {
+            let disk_id = self.regions[index].disk().map(|d| d.id);
+            self.drain_disk(index)?;
+            if let (Some(disk_id), Some(worker)) = (disk_id, self.committer.as_ref()) {
+                worker.forget_disk(disk_id);
+            }
+        }
         let window_len = self.regions[index].described.size as u64;
         let entries = vec![Entry::None { offset: 0, len: window_len }];
         drop(self.lay_out(index, &entries));
@@ -3399,6 +3437,9 @@ impl Vm {
             Ok(Err(errno)) => (Err(errno), Ok(())),
             Err(err) => (Err(Errno::EIO), Err(err)),
         };
+        // Drop `cell` before sending the reply so callers immediately checking `Arc::strong_count`
+        // after `DetachDisk` never race this thread's local handle (board 15524).
+        drop(cell);
         // A stream gone, none waits for the answer.
         let _ = answer.send(answered);
         for extra in extra_answers {
@@ -4992,6 +5033,38 @@ impl<B> FlushShared<B> {
     }
 }
 
+/// Core waiter loop shared by `Vm::wait_for_flush_condition` and unit tests (board 15519,
+/// board 15530): registers urgency via [`FlushShared::enter_urgent`] if `pred` is not already
+/// satisfied, then waits via `wait_bell` until `pred` holds or the flush worker panics.
+#[cfg(target_os = "linux")]
+fn wait_for_flush_with<B, P, W>(
+    shared: &FlushShared<B>,
+    mut pred: P,
+    mut wait_bell: W,
+) -> Result<(), String>
+where
+    P: FnMut(&FlushState<B>) -> bool,
+    W: FnMut(&Bell) -> Result<(), String>,
+{
+    shared.bell.answer();
+    let mut _urgent: Option<UrgentFlushGuard<'_, B>> = None;
+    loop {
+        {
+            let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.panicked {
+                return Err("disk commit worker panicked".into());
+            }
+            if pred(&state) {
+                return Ok(());
+            }
+        }
+        if _urgent.is_none() {
+            _urgent = Some(shared.enter_urgent());
+        }
+        wait_bell(&shared.bell)?;
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl<B> FlushState<B> {
     /// Returns how long `flush_thread` should wait in `wait_timeout` at `now` before flushing the
@@ -5007,6 +5080,28 @@ impl<B> FlushState<B> {
         let (_, since) = self.queue.front()?;
         let deadline = *since + coalesce_window;
         deadline.checked_duration_since(now).filter(|d| !d.is_zero())
+    }
+
+    /// Pops every queued commit belonging to the front entry's disk into `batch`, preserving each
+    /// surviving entry's original enqueue timestamp (board 15519, board 15530, review 345).
+    fn pop_target_batch(&mut self, batch: &mut Vec<QueuedCommit<B>>) -> Option<(u64, usize)> {
+        let (front, _) = self.queue.front()?;
+        let target = front.disk_id;
+        batch.clear();
+        let mut batch_bytes = 0usize;
+        let mut kept = std::collections::VecDeque::with_capacity(self.queue.len());
+        while let Some((item, enqueued_at)) = self.queue.pop_front() {
+            if item.disk_id == target {
+                let len = item.bytes.len();
+                self.queued_bytes = self.queued_bytes.saturating_sub(len);
+                batch_bytes = batch_bytes.saturating_add(len);
+                batch.push(item);
+            } else {
+                kept.push_back((item, enqueued_at));
+            }
+        }
+        self.queue = kept;
+        Some((target, batch_bytes))
     }
 }
 
@@ -5166,25 +5261,10 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
                                 s.waiting_linger = false;
                             }
                         }
-                        let Some((front, _)) = s.queue.front() else {
+                        let Some((target, batch_bytes)) = s.pop_target_batch(&mut batch) else {
                             // `s.closed && s.queue.is_empty()`
                             break;
                         };
-                        let target = front.disk_id;
-                        batch.clear();
-                        let mut batch_bytes = 0usize;
-                        let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
-                        while let Some((item, enqueued_at)) = s.queue.pop_front() {
-                            if item.disk_id == target {
-                                let len = item.bytes.len();
-                                s.queued_bytes = s.queued_bytes.saturating_sub(len);
-                                batch_bytes = batch_bytes.saturating_add(len);
-                                batch.push(item);
-                            } else {
-                                kept.push_back((item, enqueued_at));
-                            }
-                        }
-                        s.queue = kept;
                         if s.failed_disks.contains(&target) {
                             let mut pool_cap = s.buf_pool_cap;
                             for item in batch.drain(..) {
@@ -5330,6 +5410,14 @@ impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O,
             return Err("disk commit worker panicked".into());
         }
         Ok(s.outcomes.remove(&disk_id))
+    }
+
+    /// Releases per-disk failure/outcome tracking for a detached disk ID so repeated attach/fail/
+    /// detach cycles do not accumulate stale IDs (board 15531, review 343).
+    fn forget_disk(&self, disk_id: u64) {
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.failed_disks.remove(&disk_id);
+        s.outcomes.remove(&disk_id);
     }
 
     fn has_pending(&self, disk_id: u64) -> bool {
@@ -6104,6 +6192,9 @@ mod commit_worker_tests {
                 })
                 .unwrap()
         );
+        // Forgetting a detached failed disk clears its failure tracking (board 15531, review 343).
+        worker.forget_disk(99);
+        assert!(!worker.flush.state.lock().unwrap().failed_disks.contains(&99));
         let ok1 = worker.take_outcome(1).unwrap().expect("disk 1 outcome");
         assert!(ok1.error.is_none());
         assert_eq!(ok1.stats.flush_ns, 84); // 2 flushes: batch 0 + coalesced batch (1,2,3)
@@ -6224,8 +6315,9 @@ mod commit_worker_tests {
         );
         wait_batches(2);
 
-        // (c) `FlushShared::enter_urgent()` (the exact helper used by `Vm::wait_for_flush_condition`
-        //     for disk fences and backpressure) wakes out of timed linger immediately (review 327).
+        // (c) `wait_for_flush_with` (the shared waiter loop called by `Vm::wait_for_flush_condition`
+        //     for live disk fences and backpressure) registers urgency and wakes the flush thread
+        //     out of timed linger via `Bell` immediately (board 15530, review 343).
         assert!(
             worker
                 .enqueue(QueuedCommit {
@@ -6238,11 +6330,21 @@ mod commit_worker_tests {
         );
         wait_linger(&shared);
         let t_urgent = Instant::now();
-        {
-            let _urgent = shared.enter_urgent();
-            wait_batches(3);
-        }
+        wait_for_flush_with(
+            &shared,
+            |s| s.in_flight != Some(1) && !s.queue.iter().any(|(c, _)| c.disk_id == 1),
+            |bell| {
+                // Use a 5 s wait timeout (> 2 s elapsed assertion) so a missing completion
+                // `bell.ring()` fails the test rather than silently succeeding on timeout
+                // (review 345).
+                bell.wait(5000).map_err(|err| format!("bell wait: {err}"))?;
+                bell.answer();
+                Ok(())
+            },
+        )
+        .unwrap();
         assert!(t_urgent.elapsed() < Duration::from_secs(2));
+        assert_eq!(batch_lens.lock().unwrap().len(), 3);
 
         // (d) `drain_blocking()` wakes out of timed linger immediately.
         assert!(
@@ -6315,11 +6417,78 @@ mod commit_worker_tests {
         assert_eq!(pool_worker.flush.state.lock().unwrap().buf_pool.len(), MAX_POOLED_DISK_BUFS);
         drop(pool_worker);
 
-        // 3. Per-entry deadline across multiple disks (controlled timestamps, no wall-clock race;
-        //    review 327): when disk 1 (already expired) and disk 2 (fresh 10 s window) are queued
-        //    together and disk 1 is popped first, surviving disk 2 keeps its own fresh timestamp,
-        //    enters timed linger, and coalesces a second disk-2 commit before urgent drain.
-        let gate = Arc::new(std::sync::Barrier::new(2));
+        // 3. Controlled-time `FlushState::linger_remaining` multi-disk arithmetic (board 15530,
+        //    review 343): removing expired disk 1 leaves disk 2 with its exact remaining window
+        //    (neither inheriting disk 1's expired timestamp nor restarting a fresh full window).
+        {
+            let mut state = FlushState::<()>::default();
+            let t0 = Instant::now();
+            let window = Duration::from_millis(5);
+            state.queue.push_back((
+                QueuedCommit {
+                    disk_id: 1,
+                    blocks: (),
+                    slices: vec![(0, SMALL)],
+                    bytes: vec![0xA1; SMALL],
+                },
+                t0,
+            ));
+            state.queue.push_back((
+                QueuedCommit {
+                    disk_id: 2,
+                    blocks: (),
+                    slices: vec![(0, SMALL)],
+                    bytes: vec![0xB1; SMALL],
+                },
+                t0 + Duration::from_millis(4),
+            ));
+            let at_5ms = t0 + Duration::from_millis(5);
+            assert_eq!(state.linger_remaining(at_5ms, window), None);
+            // Extract disk 1 using the production `pop_target_batch` path; surviving disk 2
+            // (enqueued at t0 + 4ms) must keep its exact 4ms remaining at t0 + 5ms (review 345).
+            let mut popped = Vec::new();
+            assert_eq!(state.pop_target_batch(&mut popped), Some((1, SMALL)));
+            assert_eq!(popped.len(), 1);
+            assert_eq!(
+                state.linger_remaining(at_5ms, window),
+                Some(Duration::from_millis(4)),
+                "surviving disk 2 must keep its own enqueue timestamp (not expired and not reset)"
+            );
+            assert_eq!(state.linger_remaining(t0 + Duration::from_millis(9), window), None);
+        }
+
+        // 4. Live multi-disk worker with unwind-safe gate (no hang on panic) and 1 h window
+        //    (board 15530, review 345): disk 1 (expired) flushes immediately while surviving
+        //    disk 2 keeps its enqueue timestamp, enters timed linger, and coalesces a second
+        //    disk-2 commit before drain.
+        struct Gate {
+            open: Mutex<bool>,
+            cv: Condvar,
+        }
+        impl Gate {
+            fn new() -> Self {
+                Self { open: Mutex::new(false), cv: Condvar::new() }
+            }
+            fn wait(&self) {
+                let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+                while !*open {
+                    open = self.cv.wait(open).unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+            fn release(&self) {
+                let mut open = self.open.lock().unwrap_or_else(PoisonError::into_inner);
+                *open = true;
+                self.cv.notify_all();
+            }
+        }
+        struct ReleaseOnDrop(Arc<Gate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+
+        let gate = Arc::new(Gate::new());
         let gate_worker = gate.clone();
         let multi_flushed = Arc::new(Mutex::new(Vec::<(u64, usize)>::new()));
         let multi_flushed_worker = multi_flushed.clone();
@@ -6333,12 +6502,13 @@ mod commit_worker_tests {
                 multi_flushed_worker.lock().unwrap().push((disk_id, batch.len()));
                 Ok(DiskStats { flush_ns: 1, ..DiskStats::default() })
             },
-            Duration::from_secs(10),
+            Duration::from_secs(3600),
         )
         .unwrap();
+        // Declared AFTER `multi` so if any assertion panics before `release()`, `ReleaseOnDrop`
+        // opens the gate before `CommitWorker::drop` joins `flush_thread`.
+        let release_gate = ReleaseOnDrop(gate.clone());
         let multi_shared = multi.flush_shared();
-        // Hold disk 10 in flight so disk 1 and disk 2 sit in `s.queue` together with distinct
-        // controlled enqueue timestamps.
         assert!(
             multi
                 .enqueue(QueuedCommit {
@@ -6356,7 +6526,7 @@ mod commit_worker_tests {
             }
         }
         let now = Instant::now();
-        let expired = now.checked_sub(Duration::from_secs(20)).unwrap_or(now);
+        let expired = now.checked_sub(Duration::from_secs(7200)).unwrap_or(now);
         assert!(
             multi
                 .enqueue_at(
@@ -6383,14 +6553,7 @@ mod commit_worker_tests {
                 )
                 .unwrap()
         );
-        // Verify deterministic `linger_remaining` arithmetic directly against controlled `now`.
-        {
-            let s = multi_shared.state.lock().unwrap();
-            assert_eq!(s.linger_remaining(now, Duration::from_secs(10)), None);
-        }
-        // Release disk 10: disk 1 is already expired and flushes immediately, leaving disk 2 at
-        // the front of `s.queue` with its own fresh 10 s deadline.
-        gate.wait();
+        drop(release_gate);
         wait_linger(&multi_shared);
         assert_eq!(multi_flushed.lock().unwrap().as_slice(), &[(10, 1), (1, 1)]);
         assert!(
