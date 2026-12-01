@@ -327,6 +327,8 @@ def density_memory(memory):
         return None
     if any(sample.get("phase") != "ran" for sample in ran):
         return None
+    if any(("guest_total" in sample) != ("guest_available" in sample) for sample in ran):
+        return None
     used = [before[0]["host_used"]] + [sample["host_used"] for sample in ran]
     added = [now - then for then, now in zip(used, used[1:])]
 
@@ -343,7 +345,8 @@ def density_memory(memory):
         "vmm_shmem_mib": column("vmm_shmem"),
         "cladefsd_memory_mib": column("cladefsd_memory_bytes"),
         "guest_used_mib": [mib(sample["guest_total"] - sample["guest_available"])
-                           if "guest_total" in sample else None for sample in ran],
+                           if "guest_total" in sample and "guest_available" in sample
+                           else None for sample in ran],
         "guest_cached_mib": column("guest_cached"),
     }
     # Copy-on-write DAX's private pages, as the daemon or the guest counts them, if they do.
@@ -359,9 +362,14 @@ def bigmap_summary(said_results, memory):
     the writes per byte written (`written_memory_per_byte`); the host's, the VM process's and the
     daemon's at each step, against the host's before the VM; and the private pages counted at each.
     None without every step."""
-    at = {sample["phase"]: sample for sample in memory}
+    at = {sample["phase"]: sample for sample in memory if "phase" in sample}
     if any(phase not in at for phase in BIGMAP_PHASES) or any(
             name not in said_results for name in ("file_bytes", "read_cold_mib_s", "write_pages")):
+        return None
+    if any("host_used" not in at[phase] for phase in BIGMAP_PHASES) or any(
+            "guest_cached" not in at[phase] for phase in ("mounted", "read-cold")):
+        return None
+    if said_results["file_bytes"] <= 0 or said_results["write_pages"] <= 0:
         return None
 
     def grown(name, then, now):
@@ -455,7 +463,7 @@ def gates(measured, thresholds, density=None, bigmap=None, selected_density_tps=
         per_vm = (density.get(case) or {}).get("per_added_vm_mib")
         if per_vm is None:
             continue
-        if no_dax:
+        if no_dax is not None and no_dax > 0:
             found.append(judge("density-memory", case, per_vm / no_dax, thresholds))
         found.append(judge("density-memory-mib", case, per_vm, thresholds))
     for case in BIGMAP_DAX:

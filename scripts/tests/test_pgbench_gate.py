@@ -697,6 +697,40 @@ class PgbenchGate(unittest.TestCase):
         gates_1818 = {g["gate"]: g["value"] for g in json.loads(proc_1818.stdout)["gates"]}
         self.assertEqual(gates_1818["density-memory"], 0.3)
 
+    def test_review_314_partial_guest_memory_and_negative_baseline(self):
+        """Hotbed review 314 #1819 & #1820: guest_total without guest_available does not raise
+        KeyError (allowing selection of a later valid repeat), and a negative no-dax-density
+        baseline never produces a passing negative density-memory ratio."""
+        # #1819: Repeat 1 has guest_total without guest_available; Repeat 2 is valid.
+        broken_console, broken_stdout = density_log(300, tps=(100, 95, 95))
+        broken_console = broken_console.replace(f"guest_available={512 * MIB} ", "")
+        partial_then_valid = self.results({
+            "pgbench-xfs-dax-disk-density": [
+                (broken_console, broken_stdout),
+                density_log(300, tps=(100, 95, 95)),
+            ],
+        }, repeats=True)
+        proc_1819 = subprocess.run(
+            [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+             "--require-vms", "xfs-dax-disk-density:3",
+             "--require-gate", "xfs-dax-disk-density:density-memory-mib",
+             partial_then_valid],
+            capture_output=True, text=True)
+        self.assertEqual(proc_1819.returncode, 0, proc_1819.stdout + proc_1819.stderr)
+
+        # #1820: -100 MiB/VM baseline vs 300 MiB/VM numerator must NOT pass with ratio -3.0,
+        # both with and without --require-vms.
+        neg_baseline = self.results({
+            "fxfs-guest-pgbench-density": density_log(-100, tps=(100, 95, 95)),
+            "fxfs-guest-pgbench-dax-density": density_log(300, tps=(100, 95, 95)),
+        })
+        for extra in ([], ["--require-vms", "no-dax-density:3", "--require-vms", "dax-density:3"]):
+            proc_1820 = subprocess.run(
+                [sys.executable, script.SCRIPTS / "pgbench-gate.py",
+                 *extra, "--require-gate", "density-memory", neg_baseline],
+                capture_output=True, text=True)
+            self.assertNotEqual(proc_1820.returncode, 0, proc_1820.stdout + proc_1820.stderr)
+
     def test_measured_json_record_renders_in_bench_report(self):
         """Hotbed review 301 #1764: Measured-shaped bench-*.json records render cleanly through
         scripts/bench-report.py."""
