@@ -4205,6 +4205,99 @@ fn rwf_nowait_eopnotsupp_falls_back_for_faults_and_disk_attach() {
     );
 }
 
+/// board 15517: on Linux < 6.7, `ioctl(pagemap, PAGEMAP_SCAN, ...)` returns `ENOTTY`. Simulate
+/// that kernel via seccomp and verify `F_DISK` snapshot commit, `reclaim_disk_private`, and guest
+/// RAM `persist` all succeed end-to-end via the `/proc/<pid>/pagemap` `pread` fallback.
+#[test]
+fn pagemap_scan_enotty_falls_back_for_disk_commit_reclaim_and_persist() {
+    use std::os::fd::AsFd;
+
+    fault_injection::seccomp::refuse_system_call(
+        libc::SYS_ioctl,
+        &[(1, super::pagemap::PAGEMAP_SCAN as u32)],
+        libc::ENOTTY as u16,
+    );
+
+    let ps = page_size();
+    let ram_image = pattern(0x31, (16 * ps) as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("pagemap-fallback-disk");
+    let disk_size = 16 * ps;
+    let initial_page0 = pattern(0x61, ps as usize);
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &initial_page0).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let limits = super::Limits {
+        persist: PERSIST_DEADLINE,
+        disk_private_bytes: 0,
+        ..super::Limits::default()
+    };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "pagemap-fallback-vm", limits, versions.size);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+    assert_eq!(vmm.read_window(0, 0, ps), initial_page0);
+
+    // Write page 1 on the F_DISK window, then run a full snapshot commit (`window.commit`, which
+    // scans materialized spans via `pagemap::private_runs`) and immediate reclaim
+    // (`disk_private_bytes = 0`, which also scans via `pagemap::private_runs`).
+    let written = pattern(0x88, ps as usize);
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            written.as_ptr(),
+            vmm.window_addr(0, ps) as *mut u8,
+            ps as usize,
+        );
+    }
+    assert_eq!(runtime.block_on(window.commit("root", disk_cell.clone())), Ok(()));
+
+    // Persist guest RAM (uses `pagemap::private_runs` to find private guest RAM pages).
+    let updated_ram = pattern(0xA5, ps as usize);
+    vmm.store(0, &updated_ram);
+    let snap = vmm.persist(&persisted);
+    let snap_version: cladefs_core::CellVersion =
+        serde_json::from_value(snap.clone()).unwrap_or_else(|_| panic!("{snap}"));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
+
+    // Verify both the committed disk page and persisted RAM survived cleanly.
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    let mut got = vec![0u8; ps as usize];
+    assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, written);
+
+    let (vmm2, serving2) = versions.restore_from(snap_version, "pagemap-fallback-restored");
+    vmm2.serve_maps();
+    assert_eq!(vmm2.read(0, ps), updated_ram);
+    assert_eq!(vmm2.read(ps, 2 * ps), ram_image[ps as usize..(2 * ps) as usize]);
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving2, std::time::Duration::from_secs(30)).unwrap();
+}
+
 /// board 15485 & board 15486: F_DISK commits update live Prometheus `/metrics` immediately
 /// (commits, committed bytes, flushes, flush phase seconds, sparse chunks), and multi-page node
 /// faults install cleanly through concurrent `prefetch_pieces` + batched `UFFDIO_CONTINUE`.
