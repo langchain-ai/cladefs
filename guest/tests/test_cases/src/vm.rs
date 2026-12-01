@@ -269,7 +269,10 @@ impl Vm {
             "cladefsd_socket": cladefsd,
         });
         if window != 0 {
-            device["dax_window_size"] = window.into();
+            #[cfg(target_os = "macos")]
+            {
+                device["dax_window_size"] = window.into();
+            }
             // cladefs: the window's private pages' bytes at most, CLADEFS_DAX_PRIVATE_MAX_BYTES if
             // set, as the device takes them (TASK-502); the device's default otherwise, 1 GiB
             // (TASK-227). The page count it was, CLADEFS_DAX_PRIVATE_MAX, refused, not read as
@@ -286,6 +289,18 @@ impl Vm {
             }
         }
         push(&mut self.config["cladefs"], device);
+        #[cfg(target_os = "linux")]
+        if window != 0 {
+            // Firecracker serves DAX windows as memory-backed virtio-pmem devices (`F_PMEM_WINDOW`,
+            // board 15204), so the VM's memory backend must run on the same daemon as the extent
+            // device (preserving `ephemeral` if already configured for that daemon).
+            let ephemeral = matches!(
+                &self.memory_backend,
+                Some((existing, true)) if existing == cladefsd
+            );
+            self.memory_backend = Some((cladefsd.to_owned(), ephemeral));
+            self.pmem_window(window);
+        }
     }
 
     /// cladefs: makes the DAX window of the extent-store device added last, which has none of its
@@ -981,7 +996,10 @@ fn kill_on_line(
             // SAFETY: A plain system call, of a process of this test's.
             anyhow::ensure!(unsafe { nix::libc::kill(daemon as i32, nix::libc::SIGKILL) } == 0);
             let status = child.wait()?;
-            anyhow::ensure!(status.code() == Some(158), "the VM exited {status}, not CladefsdLost");
+            anyhow::ensure!(
+                matches!(status.code(), Some(158 | 160)),
+                "the VM exited {status}, not CladefsdLost (158) or MemoryBackendLost (160)"
+            );
             return Ok(None);
         }
     }

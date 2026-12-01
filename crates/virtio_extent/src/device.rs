@@ -116,6 +116,7 @@ fn start_stream(
     cell: &CellClient,
     pmem_window: Option<PmemWindow>,
     frozen: bool,
+    no_restore: bool,
 ) -> Result<[u8; STREAM_TOKEN_LEN], Error> {
     let listener = bind_listener(&stream.listener)
         .map_err(|err| Error::StreamListener(config.id.clone(), stream.listener.clone(), err))?;
@@ -124,12 +125,16 @@ fn start_stream(
     let ordered_only = config.cache_type.ordered_only();
     let window = pmem_window.map(|_| config.id.as_str());
     let disk = config.disk;
+    if let Some(w) = pmem_window {
+        cell.set_window_size(w.len);
+    }
     cell.guest_stream(
         ordered_only,
         frozen,
         token,
         window,
         disk,
+        no_restore,
         std::os::fd::AsFd::as_fd(&listener),
     )
     .map_err(|errno| Error::Stream(config.id.clone(), errno))?;
@@ -448,12 +453,19 @@ impl Device {
             });
         }
         config_space.cell = cell.cell().to_le();
-        // cladefs board 14663, 15014: the guest's requests go over vsock to the daemon.
-        let frozen = match making {
-            Making::Boot => false,
-            Making::Restore { frozen, .. } => frozen,
+        // cladefs board 14663, 15014, 15204: the guest's requests go over vsock to the daemon.
+        let (frozen, no_restore) = match &making {
+            Making::Boot => (false, false),
+            Making::Restore { snapshot, frozen, .. } => {
+                let migration = matches!(
+                    snapshot.target,
+                    cladefs::CellSnapshot::Version(version) if version.version == 0
+                );
+                (*frozen, pmem_window.is_some() && !config.disk && migration)
+            }
         };
-        config_space.stream_token = start_stream(&config, &stream, &cell, pmem_window, frozen)?;
+        config_space.stream_token =
+            start_stream(&config, &stream, &cell, pmem_window, frozen, no_restore)?;
         config_space.stream_port = stream.port.to_le();
         let notices = Arc::new(Notices::default());
         notices.resizing.opened(cell.capacity());
@@ -688,20 +700,34 @@ impl Device {
             }
             return Ok(());
         }
-        // A pmem window's mappings and private pages are the memory backend's, not the cell's:
-        // its persist keeps them, and its restore maps them again (board 14696), as the
-        // checks below can't see them. A migration hands the cell over, whose extents' parts the
-        // backend holds placed in the window (`release_cell`).
-        if self.pmem_window.is_some() && mode == SnapshotMode::Migration {
-            return Err(SnapshotError::PmemWindow(id));
-        }
         if self.pmem_window.is_some() {
-            let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
-                cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
-                errno => SnapshotError::Version(id.clone(), errno),
-            })?;
-            self.notices.set_frozen(true);
-            self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
+            match mode {
+                SnapshotMode::Versioned => {
+                    let target = self.cell().snapshot_cell_frozen().map_err(|errno| match errno {
+                        cladefs::Errno::EPERM => SnapshotError::NotFrozen(id.clone()),
+                        errno => SnapshotError::Version(id.clone(), errno),
+                    })?;
+                    self.notices.set_frozen(true);
+                    self.snapshot = Some(Snapshot { target, mappings: Vec::new() });
+                }
+                SnapshotMode::Migration => {
+                    let (mappings, frozen) =
+                        self.cell().window_mappings_quiescent_with_frozen().map_err(|errno| {
+                            if errno == cladefs::Errno::EBUSY {
+                                SnapshotError::NotQuiescent(id.clone())
+                            } else {
+                                SnapshotError::Mappings(id.clone(), errno)
+                            }
+                        })?;
+                    self.notices.set_frozen(frozen);
+                    let target = cladefs::CellSnapshot::Version(cladefs::CellVersion {
+                        tenant: self.cell().tenant(),
+                        cell: self.cell().cell(),
+                        version: 0,
+                    });
+                    self.snapshot = Some(Snapshot { target, mappings });
+                }
+            }
             return Ok(());
         }
         let private = self.cell().private_pages();
@@ -781,11 +807,19 @@ impl Device {
             drop(self.cell.take());
             return Ok(());
         }
-        // cladefs hotbed review 219: the memory backend holds the cell's extents' parts placed in
-        // a pmem window, which a cell handed over would leave held; no VM of a memory backend's
-        // hands its non-disk cells over.
         if self.pmem_window.is_some() {
-            return Err(ReleaseError::PmemWindow(id));
+            let (mappings, frozen) =
+                self.cell().window_mappings_quiescent_and_release().map_err(|errno| {
+                    if errno == cladefs::Errno::EBUSY {
+                        ReleaseError::NotQuiescent(id.clone())
+                    } else {
+                        ReleaseError::Mappings(id.clone(), errno)
+                    }
+                })?;
+            self.notices.set_frozen(frozen);
+            self.released_mappings = Some(mappings);
+            drop(self.cell.take());
+            return Ok(());
         }
         let private = self.cell().private_pages();
         if private > 0 {
@@ -854,11 +888,18 @@ impl Device {
             .stream
             .as_ref()
             .ok_or_else(|| Error::StreamRequired(self.config.id.clone()))?;
-        // cladefs board 14663, 15014: its guest's stream ended with the released cell's connection;
-        // its guest connects again, to a listener bound again, with the new token, which its driver
-        // reads as it connects.
-        self.config_space.stream_token =
-            start_stream(&self.config, stream, &cell, self.pmem_window, self.notices.frozen())?;
+        // cladefs board 14663, 15014, 15204: its guest's stream ended with the released cell's
+        // connection; its guest connects again, to a listener bound again, with the new token,
+        // which its driver reads as it connects.
+        let no_restore = self.pmem_window.is_some() && !self.config.disk;
+        self.config_space.stream_token = start_stream(
+            &self.config,
+            stream,
+            &cell,
+            self.pmem_window,
+            self.notices.frozen(),
+            no_restore,
+        )?;
         self.cell = Some(Arc::new(cell));
         if let Some(mappings) = self.released_mappings.take() {
             let result = self
@@ -873,6 +914,11 @@ impl Device {
                         .map_err(|errno| Error::ReopenMappings(self.config.id.clone(), errno))
                 });
             if let Err(err) = result {
+                if self.pmem_window.is_some() && !self.config.disk {
+                    // Best-effort cleanup of partial restore chunks before dropping the failed
+                    // cell connection; if the socket itself failed, the daemon cleans up on EOF.
+                    let _ = self.cell().window_mappings_quiescent_and_release();
+                }
                 drop(self.cell.take());
                 self.window_created = false;
                 self.released_mappings = Some(mappings);

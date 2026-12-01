@@ -936,6 +936,10 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         disk_resizing: tokio::sync::Mutex::new(()),
         #[cfg(all(target_os = "macos", not(madsim)))]
         dax_disk: tokio::sync::Mutex::new(None),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        stream_no_restore: AtomicBool::new(false),
+        #[cfg(all(target_os = "linux", not(madsim)))]
+        pmem_fence: tokio::sync::RwLock::new(false),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
         ended: AtomicBool::new(false),
@@ -1715,6 +1719,17 @@ pub(super) struct Connection {
     /// lazily-mapped chunk table.
     #[cfg(all(target_os = "macos", not(madsim)))]
     dax_disk: tokio::sync::Mutex<Option<stream::DaxDisk>>,
+    /// cladefs: whether its pmem stream started with `GUEST_STREAM_NO_RESTORE` (migration restore
+    /// or abort reopen), the only connections that accept VMM-wire `Request::Map` restores
+    /// (review 268 findings 1471, 1478).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    stream_no_restore: AtomicBool,
+    /// cladefs: fences guest-stream pmem `MAP`/`UNMAP` against `MAPPINGS_RELEASE` (review 268
+    /// finding 1479): stream mutators take a read lock, `MAPPINGS_RELEASE` takes a write lock and
+    /// sets the boolean to `true` once the window is cleared so late admitted requests never
+    /// repopulate a released window.
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    pmem_fence: tokio::sync::RwLock<bool>,
     /// cladefs: the versions its VM process made ([`FORK_QUIESCENT`]), which alone it drops
     /// ([`FORK_DROP`], TASK-575).
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
@@ -2204,18 +2219,25 @@ impl Connection {
             Err(errno) => refuse(answer, errno),
             Ok(Request::Fault(fault)) => self.clone().fault(fault, answer).await,
             #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-            Ok(Request::GuestStream { ordered_only, frozen, token, window, disk, listener }) => {
-                match listener.0.try_clone_to_owned() {
-                    Ok(listener) => {
-                        let stream = stream::Started { ordered_only, frozen, token, window, disk };
-                        self.serve_guest_stream(stream, listener, answer).await
-                    }
-                    Err(err) => {
-                        log::warn!("cladefsd: keeping a guest stream's listener: {err}");
-                        refuse(answer, Errno::EMFILE)
-                    }
+            Ok(Request::GuestStream {
+                ordered_only,
+                frozen,
+                token,
+                window,
+                disk,
+                no_restore,
+                listener,
+            }) => match listener.0.try_clone_to_owned() {
+                Ok(listener) => {
+                    let stream =
+                        stream::Started { ordered_only, frozen, token, window, disk, no_restore };
+                    self.serve_guest_stream(stream, listener, answer).await
                 }
-            }
+                Err(err) => {
+                    log::warn!("cladefsd: keeping a guest stream's listener: {err}");
+                    refuse(answer, Errno::EMFILE)
+                }
+            },
             #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
             Ok(Request::GuestStream { .. }) => refuse(answer, Errno::ENOTSUP),
             // cladefs: boxed, as an opening's future holds all a cell's opening awaits, some 22 KB,
@@ -2381,6 +2403,11 @@ impl Connection {
             // cache warming via `MAP_WARM` (TASK-92.14, board 11681, board 11697).
             Request::Map { mappings, warm } => {
                 let began = std::time::Instant::now();
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                if self.pmem_window_restore_mappings(mappings, *warm).await? {
+                    self.traced_maps(began, open_cell, mappings);
+                    return Ok(());
+                }
                 if *warm {
                     open_cell.map_many_warm(mappings).await?;
                 } else if let [mapping] = mappings.as_ref() {
@@ -2400,9 +2427,12 @@ impl Connection {
                 self.traced_maps(began, open_cell, mappings);
                 Ok(())
             }
-            Request::Mappings { quiescent } => {
+            Request::Mappings { quiescent, release } => {
                 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
                 if self.is_disk() {
+                    if *release {
+                        return Err(Errno::ENOTSUP);
+                    }
                     if *quiescent {
                         let _resizing = self.disk_resizing.lock().await;
                         self.disk_commit(open_cell.clone()).await?;
@@ -2419,11 +2449,18 @@ impl Connection {
                     *payload = Vec::new();
                     return Ok(());
                 }
-                if *quiescent && !open_cell.is_quiescent()? {
-                    return Err(Errno::EBUSY);
-                }
                 if self.frozen.load(Ordering::Acquire) {
                     reply.flags |= MAPPINGS_FROZEN;
+                }
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                if let Some(mappings) = self.pmem_window_snapshot(*quiescent, *release).await? {
+                    *payload = codec::mappings_payload(&mappings);
+                    return Ok(());
+                }
+                #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+                let _ = release;
+                if *quiescent && !open_cell.is_quiescent()? {
+                    return Err(Errno::EBUSY);
                 }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
                 Ok(())
@@ -2501,33 +2538,50 @@ impl Connection {
             Request::Info => open_cell.info().map(|info| reply.set_body(&Info(info).to_body())),
             // No larger than the daemon makes room for, the codec has it (TASK-150.3).
             Request::Window { size, copying, budget } => {
-                let (sender, acks) = (self.peer.sender.clone(), self.peer.acks.clone());
-                let stage = Arc::new(VmProcessStage {
-                    sender,
-                    acks,
-                    vm: self.peer.id,
-                    change: SharedLock::new("stage change", Mutex::default()),
-                });
-                // cladefs: a writer's copies on write (backlog doc-13), in its VM process (doc-26).
-                if !*copying || self.hold().is_none() {
-                    return Err(Errno::EINVAL);
-                }
-                let window = open_cell.create_copying_dax_window(*size, stage);
-                let window = window.map_err(|err| {
-                    log::warn!("cladefsd: creating a window: {err:#}");
-                    // cladefs: no memory for it, or a cell that takes none, say so.
-                    match err.errno() {
-                        Some(errno @ (Errno::ENOMEM | Errno::EROFS | Errno::EPERM)) => errno,
-                        _ => Errno::EINVAL,
+                let window_size = {
+                    // Serialize against `serve_guest_stream` under the same lock order
+                    // (`guest_stream` -> `window`) so a legacy DAX window and a pmem stream window
+                    // can never both attach concurrently (review 268 finding 1474). Dropped before
+                    // any `.await` below so the future stays `Send`.
+                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                    let _stream_guard =
+                        self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                    if self.stream_window.get().is_some() {
+                        return Err(Errno::EEXIST);
                     }
-                })?;
-                // cladefs: its mappings' reply, as many as it may have, its VM process's credit
-                // holds (TASK-79.43).
-                self.peer.set_window(window.size());
-                // cladefs: its gauges, and its runs' budget, as its VM process says (TASK-111.5).
-                self.report.windowed(window.gauges(), *budget);
-                let window_size = window.size();
-                *self.window.with(Mutex::lock) = Some(window);
+                    if self.window.with(Mutex::lock).is_some() {
+                        return Err(Errno::EEXIST);
+                    }
+                    let (sender, acks) = (self.peer.sender.clone(), self.peer.acks.clone());
+                    let stage = Arc::new(VmProcessStage {
+                        sender,
+                        acks,
+                        vm: self.peer.id,
+                        change: SharedLock::new("stage change", Mutex::default()),
+                    });
+                    // cladefs: a writer's copies on write (backlog doc-13), in its VM process (doc-26).
+                    if !*copying || self.hold().is_none() {
+                        return Err(Errno::EINVAL);
+                    }
+                    let window = open_cell.create_copying_dax_window(*size, stage);
+                    let window = window.map_err(|err| {
+                        log::warn!("cladefsd: creating a window: {err:#}");
+                        // cladefs: no memory for it, or a cell that takes none, say so.
+                        match err.errno() {
+                            Some(errno @ (Errno::ENOMEM | Errno::EROFS | Errno::EPERM)) => errno,
+                            _ => Errno::EINVAL,
+                        }
+                    })?;
+                    // cladefs: its mappings' reply, as many as it may have, its VM process's credit
+                    // holds (TASK-79.43).
+                    self.peer.set_window(window.size());
+                    // cladefs: its gauges, and its runs' budget, as its VM process says (TASK-111.5).
+                    self.report.windowed(window.gauges(), *budget);
+                    let window_size = window.size();
+                    *self.window.with(Mutex::lock) = Some(window);
+                    window_size
+                };
                 #[cfg(all(target_os = "macos", not(madsim)))]
                 if self.is_disk() && self.stream_window.get().is_none() {
                     self.attach_dax_disk(open_cell, window_size).await?;
@@ -2540,7 +2594,11 @@ impl Connection {
                 self.shrinking.answered(*capacity, *took);
                 Ok(())
             }
-            Request::Stats { ask, guest } => self.report.answered(*ask, *guest),
+            Request::Stats { ask, guest } => {
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                self.pmem_window_refresh_stats().await;
+                self.report.answered(*ask, *guest)
+            }
             // Served apart, as futures ([`Connection::serve_message`]).
             Request::Open { .. } | Request::Fault(_) | Request::GuestStream { .. } => {
                 Err(Errno::EINVAL)

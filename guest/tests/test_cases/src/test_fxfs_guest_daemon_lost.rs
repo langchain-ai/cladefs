@@ -35,6 +35,8 @@ mod host {
     const CAPACITY: u64 = 256 << 20;
     /// What cladefs's Firecracker exits with when its daemon's connection ends (`CladefsdLost`).
     const CLADEFSD_LOST: i32 = 158;
+    /// What Firecracker exits with when its `Mappings` memory backend goes (`MemoryBackendLost`).
+    const MEMORY_BACKEND_LOST: i32 = 160;
     /// How long a VM takes at most to exit once its daemon is gone.
     const BOUND: Duration = Duration::from_secs(10);
     const VMS: [&str; 2] = ["first", "second"];
@@ -53,24 +55,26 @@ mod host {
         name: &str,
         cladefsd: &Path,
         uds: &Path,
+        window: u64,
     ) -> anyhow::Result<Firecracker> {
         let mut vm = Vm::new(2, 512)?;
         vm.guest_kernel()?;
         // Both run at once: each boots from an image of its own, which making it remakes.
         vm.root_image(&format!("{name}.rootfs.ext4"));
-        vm.new_cell_served(
-            "extents",
-            CAPACITY,
-            crate::common::dax_window(crate::common::Window::Large)?,
-            cladefsd,
-        );
+        vm.new_cell_served("extents", CAPACITY, window, cladefsd);
         vm.vsock(uds);
         vm.spawn_api(root, &test_setup.test_case, name, &Vm::api_socket(name))
     }
 
     /// Waits for the VM `name`, of `firecracker`, to exit, as it does within `BOUND` of its
-    /// daemon's going, at `gone`: CladefsdLost.
-    fn exits_lost(name: &str, mut firecracker: Firecracker, gone: Instant) -> anyhow::Result<()> {
+    /// daemon's going, at `gone`: `CladefsdLost` (158), or `MemoryBackendLost` (160) when the
+    /// daemon also served the VM's `Mappings` memory backend.
+    fn exits_lost(
+        name: &str,
+        mut firecracker: Firecracker,
+        gone: Instant,
+        allow_memory_backend_lost: bool,
+    ) -> anyhow::Result<()> {
         while firecracker.running()? {
             if gone.elapsed() > BOUND {
                 let console = firecracker.kill()?;
@@ -82,10 +86,17 @@ mod host {
             std::thread::sleep(Duration::from_millis(10));
         }
         let (status, console) = firecracker.wait()?;
+        let ok = status.code() == Some(CLADEFSD_LOST)
+            || (allow_memory_backend_lost && status.code() == Some(MEMORY_BACKEND_LOST));
         anyhow::ensure!(
-            status.code() == Some(CLADEFSD_LOST),
-            "{name}'s VM exited {status} (signal {:?}), not {CLADEFSD_LOST}: see {}",
+            ok,
+            "{name}'s VM exited {status} (signal {:?}), expected {CLADEFSD_LOST}{}: see {}",
             status.signal(),
+            if allow_memory_backend_lost {
+                format!(" or {MEMORY_BACKEND_LOST}")
+            } else {
+                String::new()
+            },
             console.display()
         );
         Ok(())
@@ -97,11 +108,12 @@ mod host {
             self.lost_opening(test_setup, &root)?;
             let cladefsd = socket("cladefsd.sock");
             let mut daemon = spawn_daemon(test_setup, &cladefsd, "cladefsd", &[], None)?;
+            let window = crate::common::dax_window(crate::common::Window::Large)?;
             let mut vms = Vec::new();
             for name in VMS {
                 let uds = socket(&format!("{name}.vsock"));
                 let listener = UnixListener::bind(format!("{}_{PORT}", uds.display()))?;
-                vms.push((name, boot(test_setup, &root, name, &cladefsd, &uds)?, listener));
+                vms.push((name, boot(test_setup, &root, name, &cladefsd, &uds, window)?, listener));
             }
             for (name, firecracker, listener) in &mut vms {
                 let stream = firecracker.accept(listener)?;
@@ -113,7 +125,7 @@ mod host {
             let killed = Instant::now();
             daemon.wait()?;
             for (name, firecracker, _) in vms {
-                exits_lost(name, firecracker, killed)?;
+                exits_lost(name, firecracker, killed, true)?;
             }
             Ok(())
         }
@@ -125,12 +137,12 @@ mod host {
             let listener = UnixListener::bind(&cladefsd)?;
             give_to_the_jail(&cladefsd)?;
             let mut firecracker =
-                boot(test_setup, root, "opening", &cladefsd, &socket("opening.vsock"))?;
+                boot(test_setup, root, "opening", &cladefsd, &socket("opening.vsock"), 0)?;
             let mut connection = firecracker.accept(&listener)?;
             let mut open = [0; 1];
             anyhow::ensure!(connection.read(&mut open)? == 1, "the VM process sent no OPEN");
             drop((connection, listener));
-            exits_lost("opening", firecracker, Instant::now())
+            exits_lost("opening", firecracker, Instant::now(), false)
         }
     }
 

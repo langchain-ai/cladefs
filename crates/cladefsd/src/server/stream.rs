@@ -649,6 +649,7 @@ pub(super) struct Started<'a> {
     pub token: [u8; STREAM_TOKEN_LEN],
     pub window: Option<&'a str>,
     pub disk: bool,
+    pub no_restore: bool,
 }
 
 /// What a guest tells its device beside its cell's requests (`FREEZE`, `RESIZED`), served on the
@@ -693,7 +694,7 @@ impl Connection {
             }
         }
 
-        let Started { ordered_only, frozen, token, window, disk } = started;
+        let Started { ordered_only, frozen, token, window, disk, no_restore } = started;
         let reply = answer.reply_header();
         let prepared = self.serving().and_then(|open_cell| {
             if let Some(kind) = open_cell.kind() {
@@ -724,15 +725,21 @@ impl Connection {
             })?;
             // cladefs: claim `Starting` under the lock `stop_guest_stream` takes so two
             // concurrent `GUEST_STREAM` requests serialize (`EEXIST`) and a stopped connection
-            // refuses (`EBADF`) before any setup runs (board 15314).
+            // refuses (`EBADF`) before any setup runs (board 15314). Also enforce mutual
+            // exclusion with `Request::Window` under `guest_stream` -> `window` lock order
+            // (review 268 finding 1474).
             let mut state = self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
             match *state {
-                GuestStream::Unstarted => *state = GuestStream::Starting,
+                GuestStream::Unstarted => {}
                 GuestStream::Starting | GuestStream::Listening { .. } => {
                     return Err(Errno::EEXIST);
                 }
                 GuestStream::Stopped => return Err(Errno::EBADF),
             }
+            if window.is_some() && self.window.with(Mutex::lock).is_some() {
+                return Err(Errno::EEXIST);
+            }
+            *state = GuestStream::Starting;
             Ok((listener, stop_read, stop_write))
         });
 
@@ -747,7 +754,9 @@ impl Connection {
                 // or spawning the accept thread (board 15314).
                 let attached_size = match (window, disk) {
                     (Some(device), true) => self.attach_disk_on(device).await.map(Some),
-                    (Some(device), false) => self.restore_window_on(device).await.map(|()| None),
+                    (Some(device), false) => {
+                        self.restore_window_on(device, no_restore).await.map(|()| None)
+                    }
                     #[cfg(target_os = "macos")]
                     (None, true) => self.attach_dax_disk_if_windowed().await.map(|()| None),
                     #[cfg(not(target_os = "macos"))]
@@ -762,47 +771,55 @@ impl Connection {
                                 self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
                             match *state {
                                 GuestStream::Starting => {
-                                    let streams = Arc::new(Mutex::new(Vec::new()));
-                                    let (connection, accepting, accepted) =
-                                        (self.clone(), listener.clone(), streams.clone());
-                                    // cladefs: outside the simulation: the VM socket, which madsim
-                                    // never builds (doc-24).
-                                    match std::thread::Builder::new()
-                                        .name("cladefsd stream accept".into())
-                                        .spawn(move || {
-                                            connection.accept_streams(
-                                                &accepting,
-                                                &stop_read,
-                                                &accepted,
-                                                ordered_only,
-                                                token,
-                                            )
-                                        }) {
-                                        Ok(_) => {
-                                            self.frozen.store(frozen, Ordering::Release);
-                                            if let Some(window) = window {
-                                                let _ = self.stream_window.set(window.into());
+                                    if window.is_some() && self.window.with(Mutex::lock).is_some() {
+                                        Err(Errno::EEXIST)
+                                    } else {
+                                        let streams = Arc::new(Mutex::new(Vec::new()));
+                                        let (connection, accepting, accepted) =
+                                            (self.clone(), listener.clone(), streams.clone());
+                                        // cladefs: outside the simulation: the VM socket, which
+                                        // madsim never builds (doc-24).
+                                        match std::thread::Builder::new()
+                                            .name("cladefsd stream accept".into())
+                                            .spawn(move || {
+                                                connection.accept_streams(
+                                                    &accepting,
+                                                    &stop_read,
+                                                    &accepted,
+                                                    ordered_only,
+                                                    token,
+                                                )
+                                            }) {
+                                            Ok(_) => {
+                                                self.frozen.store(frozen, Ordering::Release);
+                                                if let Some(window) = window {
+                                                    let _ = self.stream_window.set(window.into());
+                                                }
+                                                if disk {
+                                                    self.stream_disk.store(true, Ordering::Release);
+                                                }
+                                                if no_restore {
+                                                    self.stream_no_restore
+                                                        .store(true, Ordering::Release);
+                                                }
+                                                if let Some(size) = disk_size {
+                                                    self.stream_disk_size
+                                                        .store(size, Ordering::Release);
+                                                }
+                                                *state = GuestStream::Listening {
+                                                    listener,
+                                                    _stop: stop_write,
+                                                    streams,
+                                                };
+                                                guard.armed = false;
+                                                Ok(())
                                             }
-                                            if disk {
-                                                self.stream_disk.store(true, Ordering::Release);
+                                            Err(err) => {
+                                                log::error!(
+                                                    "cladefsd: accepting a guest's streams: {err}"
+                                                );
+                                                Err(Errno::EAGAIN)
                                             }
-                                            if let Some(size) = disk_size {
-                                                self.stream_disk_size
-                                                    .store(size, Ordering::Release);
-                                            }
-                                            *state = GuestStream::Listening {
-                                                listener,
-                                                _stop: stop_write,
-                                                streams,
-                                            };
-                                            guard.armed = false;
-                                            Ok(())
-                                        }
-                                        Err(err) => {
-                                            log::error!(
-                                                "cladefsd: accepting a guest's streams: {err}"
-                                            );
-                                            Err(Errno::EAGAIN)
                                         }
                                     }
                                 }
@@ -827,26 +844,161 @@ impl Connection {
     }
 
     /// Maps what its guest's window, restored, maps of its cell's extents, as the persist its VM
-    /// was restored from recorded them ([`crate::memory_backend::Window::restore`]): nothing if
-    /// its VM has no window of its memory backend's (`ENOSYS`), which no request of its then maps.
+    /// was restored from recorded them ([`crate::memory_backend::Window::restore`]), or resets the
+    /// window when `no_restore` is set (live-migration restore / abort reopen, board 15204), and
+    /// attaches this connection's stats report to the window. Nothing if its VM has no window of
+    /// its memory backend's (`ENOSYS`), which no request of its then maps.
     #[cfg(target_os = "linux")]
-    async fn restore_window_on(&self, device: &str) -> Result<(), Errno> {
+    async fn restore_window_on(&self, device: &str, no_restore: bool) -> Result<(), Errno> {
         let open_cell = self.serving()?.clone();
-        let window = match self.window_for(device) {
-            Ok((window, _)) => window,
+        let (window, len) = match self.window_for(device) {
+            Ok(found) => found,
             Err(Errno::ENOSYS) => return Ok(()),
             Err(errno) => return Err(errno),
         };
-        window.restore(device, open_cell).await.inspect_err(|errno| {
-            log::error!("cladefsd: restoring the window of extent device {device}: {errno:?}");
-        })
+        if len > cladefs_wire::wire::MAX_WINDOW {
+            log::warn!(
+                "cladefsd: pmem window length {len} exceeds wire MAX_WINDOW ({})",
+                cladefs_wire::wire::MAX_WINDOW
+            );
+            return Err(Errno::EINVAL);
+        }
+        self.peer.set_window(len);
+        window.attach_report(device, open_cell.clone(), self.report.clone()).await?;
+        if no_restore {
+            window.reset(device, open_cell).await.inspect_err(|errno| {
+                log::error!("cladefsd: resetting the window of extent device {device}: {errno:?}");
+            })
+        } else {
+            window.restore(device, open_cell).await.inspect_err(|errno| {
+                log::error!("cladefsd: restoring the window of extent device {device}: {errno:?}");
+            })
+        }
     }
 
     /// macOS's VMs have no memory backend, so no pmem window to restore.
     #[cfg(not(target_os = "linux"))]
-    async fn restore_window_on(&self, _device: &str) -> Result<(), Errno> {
+    async fn restore_window_on(&self, _device: &str, _no_restore: bool) -> Result<(), Errno> {
         Ok(())
     }
+
+    /// Captures this connection's pmem window mappings (and optionally releases its placements)
+    /// when serving a pmem window; returns `Ok(None)` when this connection has no pmem window.
+    /// Acquires `pmem_fence` write lock so no concurrent or late guest-stream `MAP`/`UNMAP` can
+    /// race with quiescence or repopulate a released window (review 268 finding 1479).
+    #[cfg(target_os = "linux")]
+    pub(super) async fn pmem_window_snapshot(
+        &self,
+        quiescent: bool,
+        release: bool,
+    ) -> Result<Option<Vec<cladefs_core::open_cell::WindowMapping>>, Errno> {
+        let Some(device) = self.stream_window.get() else {
+            return Ok(None);
+        };
+        if self.is_disk() {
+            return Err(Errno::ENOTSUP);
+        }
+        let open_cell = self.serving()?.clone();
+        let mut released = self.pmem_fence.write().await;
+        if *released {
+            return Err(Errno::EBADF);
+        }
+        if quiescent && !open_cell.is_quiescent()? {
+            return Err(Errno::EBUSY);
+        }
+        let (window, _) = match self.window() {
+            Ok(found) => found,
+            Err(Errno::ENOSYS) => {
+                if release {
+                    *released = true;
+                    self.stop_guest_stream();
+                }
+                return Ok(Some(Vec::new()));
+            }
+            Err(errno) => return Err(errno),
+        };
+        let mappings = window.snapshot(device, open_cell, release).await?;
+        if release {
+            *released = true;
+            self.stop_guest_stream();
+        }
+        Ok(Some(mappings))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn pmem_window_snapshot(
+        &self,
+        _quiescent: bool,
+        _release: bool,
+    ) -> Result<Option<Vec<cladefs_core::open_cell::WindowMapping>>, Errno> {
+        Ok(None)
+    }
+
+    /// Restores `mappings` into this connection's pmem window when serving a pmem window opened
+    /// with `GUEST_STREAM_NO_RESTORE`; returns `Ok(false)` when this connection has no pmem
+    /// window. Rejects disk windows, `MAP_WARM`, ordinary non-restore streams, and missing memory
+    /// backends (`ENOSYS`) rather than bypassing budgets or silently dropping mappings (review 268
+    /// findings 1471, 1478).
+    #[cfg(target_os = "linux")]
+    pub(super) async fn pmem_window_restore_mappings(
+        &self,
+        mappings: &[cladefs_core::open_cell::WindowMapping],
+        warm: bool,
+    ) -> Result<bool, Errno> {
+        let Some(device) = self.stream_window.get() else {
+            return Ok(false);
+        };
+        if self.is_disk() || warm || !self.stream_no_restore.load(Ordering::Acquire) {
+            return Err(Errno::EINVAL);
+        }
+        let open_cell = self.serving()?.clone();
+        let released = self.pmem_fence.read().await;
+        if *released {
+            return Err(Errno::EBADF);
+        }
+        let (window, _) = self.window()?;
+        let entries: Vec<WindowEntry> = mappings
+            .iter()
+            .map(|m| match m.contents {
+                cladefs_core::open_cell::MappingContents::Zeros => {
+                    WindowEntry::Zeros { at: m.window_offset, len: m.len }
+                }
+                cladefs_core::open_cell::MappingContents::Extent { extent, offset } => {
+                    WindowEntry::Extent { at: m.window_offset, len: m.len, extent, offset }
+                }
+            })
+            .collect();
+        window.restore_entries(device, open_cell, entries).await?;
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn pmem_window_restore_mappings(
+        &self,
+        _mappings: &[cladefs_core::open_cell::WindowMapping],
+        _warm: bool,
+    ) -> Result<bool, Errno> {
+        Ok(false)
+    }
+
+    /// Refreshes private-page stats for this connection's pmem window before answering
+    /// `Request::Stats` (review 268 finding 1482).
+    #[cfg(target_os = "linux")]
+    pub(super) async fn pmem_window_refresh_stats(&self) {
+        let Some(device) = self.stream_window.get() else {
+            return;
+        };
+        if self.is_disk() {
+            return;
+        }
+        let (Ok(open_cell), Ok((window, _))) = (self.serving(), self.window()) else {
+            return;
+        };
+        let _ = window.refresh_stats(device, open_cell.clone()).await;
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(super) async fn pmem_window_refresh_stats(&self) {}
 
     /// Whether its guest's window is its cell's block device (board 14870).
     pub(super) fn is_disk(&self) -> bool {
@@ -1782,6 +1934,10 @@ impl Connection {
     #[cfg(target_os = "linux")]
     async fn pmem_map_many(&self, mappings: &[WindowMapping]) -> Result<(), Errno> {
         use cladefs_core::MappingContents;
+        let released = self.pmem_fence.read().await;
+        if *released {
+            return Err(Errno::EBADF);
+        }
         let entries = (mappings.iter())
             .map(|&WindowMapping { window_offset: at, len, contents }| match contents {
                 MappingContents::Extent { extent, offset } => {
@@ -1795,6 +1951,10 @@ impl Connection {
 
     #[cfg(target_os = "linux")]
     async fn pmem_unmap(&self, at: u64, len: u64) -> Result<(), Errno> {
+        let released = self.pmem_fence.read().await;
+        if *released {
+            return Err(Errno::EBADF);
+        }
         self.window_map(vec![WindowEntry::Unmap { at, len }]).await
     }
 
@@ -2200,6 +2360,12 @@ impl Connection {
 
     #[cfg(target_os = "linux")]
     fn prefault_pmem(&self, at: u64, len: u64) {
+        let Ok(released) = self.pmem_fence.try_read() else {
+            return;
+        };
+        if *released {
+            return;
+        }
         let (Ok(open_cell), Ok((window, _)), Some(device)) =
             (self.serving(), self.window(), self.stream_window.get())
         else {

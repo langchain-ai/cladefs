@@ -78,8 +78,9 @@ pub enum Request<'a> {
     /// [`RESIZED`]: the guest's answer to a shrink to `capacity` bytes.
     Resized { capacity: u64, took: bool },
     /// [`MAPPINGS`]: if `quiescent` ([`MAPPINGS_QUIESCENT`]), refuses with `EBUSY` while any
-    /// extent is open.
-    Mappings { quiescent: bool },
+    /// extent is open; if `release` ([`MAPPINGS_RELEASE`], only with `quiescent`), also unmaps
+    /// the VM's pmem window and drops its extent placements in the memory backend before replying.
+    Mappings { quiescent: bool, release: bool },
     /// [`TRANSFER`]: the area, of `len` bytes.
     Transfer { len: u64, area: Area<'a> },
     /// cladefs: [`STATS`]: the answer to ask `ask`, with its guest's stats if it has a guest that
@@ -90,13 +91,15 @@ pub enum Request<'a> {
     /// ([`GUEST_STREAM_UNSAFE`], board 14663), its filesystem already frozen if `frozen`
     /// ([`GUEST_STREAM_FROZEN`], board 15014); cladefs: its window the VM's pmem device `window`,
     /// if it has one so, of [`GUEST_STREAM_WINDOW_MAX`] bytes at most (board 14804), the cell's
-    /// block device if `disk` ([`GUEST_STREAM_DISK`], board 14870).
+    /// block device if `disk` ([`GUEST_STREAM_DISK`], board 14870), or reset instead of restoring
+    /// any memory-cell window record if `no_restore` ([`GUEST_STREAM_NO_RESTORE`], board 15204).
     GuestStream {
         ordered_only: bool,
         frozen: bool,
         token: [u8; STREAM_TOKEN_LEN],
         window: Option<&'a str>,
         disk: bool,
+        no_restore: bool,
         listener: Area<'a>,
     },
 }
@@ -219,10 +222,15 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
         FAULT => FAULT_PROBE,
         WINDOW => WINDOW_COPYING,
         FORK => FORK_QUIESCENT | FORK_DROP | FORK_FROZEN,
-        MAPPINGS => MAPPINGS_QUIESCENT,
+        MAPPINGS => MAPPINGS_QUIESCENT | MAPPINGS_RELEASE,
         MAP => MAP_WARM,
         STATS => STATS_GUEST,
-        GUEST_STREAM => GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK | GUEST_STREAM_FROZEN,
+        GUEST_STREAM => {
+            GUEST_STREAM_UNSAFE
+                | GUEST_STREAM_DISK
+                | GUEST_STREAM_FROZEN
+                | GUEST_STREAM_NO_RESTORE
+        }
         FREE | UNMAP | ROOT | INFO | RESIZED | TRANSFER => 0,
         _ => return Err(Errno::EINVAL),
     })
@@ -423,9 +431,10 @@ impl<'a> Request<'a> {
                 Encoded::empty(COMMIT, flags).carrying(root.unwrap_or_default())
             }
             Request::Root | Request::Info => Encoded::empty(self.kind(), 0),
-            Request::Mappings { quiescent } => {
-                Encoded::empty(MAPPINGS, flag(*quiescent, MAPPINGS_QUIESCENT))
-            }
+            Request::Mappings { quiescent, release } => Encoded::empty(
+                MAPPINGS,
+                flag(*quiescent, MAPPINGS_QUIESCENT) | flag(*release, MAPPINGS_RELEASE),
+            ),
             Request::Window { size, copying, budget } => {
                 let body = WindowBody { size: *size, budget: *budget };
                 Encoded::with_body(WINDOW, flag(*copying, WINDOW_COPYING), &body)
@@ -453,16 +462,23 @@ impl<'a> Request<'a> {
                 &StatsBody { ask: *ask },
             )
             .carrying(guest.unwrap_or_default().as_bytes()),
-            Request::GuestStream { ordered_only, frozen, token, window, disk, listener } => {
-                Encoded {
-                    fd: Some(listener.0),
-                    ..Encoded::empty(
-                        GUEST_STREAM,
-                        flag(*ordered_only, GUEST_STREAM_UNSAFE)
-                            | flag(*disk, GUEST_STREAM_DISK)
-                            | flag(*frozen, GUEST_STREAM_FROZEN),
-                    )
-                }
+            Request::GuestStream {
+                ordered_only,
+                frozen,
+                token,
+                window,
+                disk,
+                no_restore,
+                listener,
+            } => Encoded {
+                fd: Some(listener.0),
+                ..Encoded::empty(
+                    GUEST_STREAM,
+                    flag(*ordered_only, GUEST_STREAM_UNSAFE)
+                        | flag(*disk, GUEST_STREAM_DISK)
+                        | flag(*frozen, GUEST_STREAM_FROZEN)
+                        | flag(*no_restore, GUEST_STREAM_NO_RESTORE),
+                )
             }
             .carrying(&token[..])
             .followed_by(window.unwrap_or_default().as_bytes()),
@@ -649,7 +665,12 @@ impl<'a> Request<'a> {
             MAPPINGS => {
                 nothing()?;
                 header.decode_empty()?;
-                Request::Mappings { quiescent: has(MAPPINGS_QUIESCENT) }
+                let quiescent = has(MAPPINGS_QUIESCENT);
+                let release = has(MAPPINGS_RELEASE);
+                if release && !quiescent {
+                    return Err(Errno::EINVAL);
+                }
+                Request::Mappings { quiescent, release }
             }
             WINDOW => {
                 nothing()?;
@@ -721,7 +742,20 @@ impl<'a> Request<'a> {
                 let ordered_only = has(GUEST_STREAM_UNSAFE);
                 let frozen = has(GUEST_STREAM_FROZEN);
                 let disk = has(GUEST_STREAM_DISK);
-                Request::GuestStream { ordered_only, frozen, token: *token, window, disk, listener }
+                // `GUEST_STREAM_NO_RESTORE` only applies to a non-disk pmem window.
+                let no_restore = has(GUEST_STREAM_NO_RESTORE);
+                if no_restore && (window.is_none() || disk) {
+                    return Err(Errno::EINVAL);
+                }
+                Request::GuestStream {
+                    ordered_only,
+                    frozen,
+                    token: *token,
+                    window,
+                    disk,
+                    no_restore,
+                    listener,
+                }
             }
             _ => return Err(Errno::EINVAL),
         })
@@ -1803,8 +1837,9 @@ mod tests {
             Request::Version { require_frozen: true },
             Request::DropVersion { version: a },
             Request::Resized { capacity: a, took: one },
-            Request::Mappings { quiescent: false },
-            Request::Mappings { quiescent: true },
+            Request::Mappings { quiescent: false, release: false },
+            Request::Mappings { quiescent: true, release: false },
+            Request::Mappings { quiescent: true, release: true },
             Request::Transfer { len: a, area: Area(area) },
             Request::Stats { ask: a, guest: None },
             Request::Stats { ask: b, guest: Some(&fields.stats) },
@@ -1814,6 +1849,7 @@ mod tests {
                 token: [a as u8; STREAM_TOKEN_LEN],
                 window: None,
                 disk: false,
+                no_restore: false,
                 listener: Area(area),
             },
             Request::GuestStream {
@@ -1822,6 +1858,7 @@ mod tests {
                 token: [b as u8; STREAM_TOKEN_LEN],
                 window: Some("extents"),
                 disk: one,
+                no_restore: !one,
                 listener: Area(area),
             },
         ]
@@ -1993,6 +2030,7 @@ mod tests {
             token: [3; STREAM_TOKEN_LEN],
             window,
             disk: false,
+            no_restore: false,
             listener: Area(area.as_fd()),
         };
         let message = sent(&stream(Some(&longest)), 1);
@@ -2215,6 +2253,29 @@ mod tests {
         refused(FORK, FORK_QUIESCENT | FORK_DROP, b"");
         refused(FORK, FORK_DROP | FORK_FROZEN, b"");
         refused(FORK, FORK_FROZEN, b"");
+        refused(MAPPINGS, MAPPINGS_RELEASE, b"");
+        for bad in [
+            Request::GuestStream {
+                ordered_only: false,
+                frozen: false,
+                token: [1; STREAM_TOKEN_LEN],
+                window: None,
+                disk: false,
+                no_restore: true,
+                listener: Area(area.as_fd()),
+            },
+            Request::GuestStream {
+                ordered_only: false,
+                frozen: false,
+                token: [1; STREAM_TOKEN_LEN],
+                window: Some("disk"),
+                disk: true,
+                no_restore: true,
+                listener: Area(area.as_fd()),
+            },
+        ] {
+            assert_eq!(Request::decode(&sent(&bad, 1)).err(), Some(Errno::EINVAL));
+        }
         let phys = PhysLocation { arena: ArenaId::DEFAULT, offset: 0 };
         let ops = [
             StageOp::Map { offset: 0, phys, len: 4096 },
@@ -2580,12 +2641,14 @@ mod tests {
                     token: [7; STREAM_TOKEN_LEN],
                     window: None,
                     disk: false,
+                    no_restore: false,
                     listener: Area(area.as_fd()),
                 },
                 Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_UNSAFE),
                 vec![7; STREAM_TOKEN_LEN],
             ),
-            // cladefs board 14804, 15014: its window's pmem device's ID after the token, and frozen.
+            // cladefs board 14804, 15014, 15204: its window's pmem device's ID after the token,
+            // frozen, and no_restore.
             (
                 Request::GuestStream {
                     ordered_only: false,
@@ -2593,9 +2656,11 @@ mod tests {
                     token: [7; STREAM_TOKEN_LEN],
                     window: Some("extents"),
                     disk: false,
+                    no_restore: true,
                     listener: Area(area.as_fd()),
                 },
-                Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_FROZEN),
+                Header::new(GUEST_STREAM, 0)
+                    .with_flags(GUEST_STREAM_FROZEN | GUEST_STREAM_NO_RESTORE),
                 [&[7; STREAM_TOKEN_LEN][..], b"extents"].concat(),
             ),
             // cladefs board 14870: a window that is the cell's disk.
@@ -2606,6 +2671,7 @@ mod tests {
                     token: [7; STREAM_TOKEN_LEN],
                     window: Some("disk"),
                     disk: true,
+                    no_restore: false,
                     listener: Area(area.as_fd()),
                 },
                 Header::new(GUEST_STREAM, 0).with_flags(GUEST_STREAM_DISK),
@@ -3052,7 +3118,7 @@ mod tests {
     fn the_wire_is_its_version() {
         /// The version, and the fingerprint of the wire it is. A change to the wire is a new
         /// version, both changed together, never the fingerprint alone.
-        const WIRE: (u64, u64) = (33, 0xde71_6984_6905_706a);
+        const WIRE: (u64, u64) = (34, 0x21d5_0725_ae19_33b9);
         let fingerprint = fingerprint();
         assert_eq!(
             (VERSION, fingerprint),

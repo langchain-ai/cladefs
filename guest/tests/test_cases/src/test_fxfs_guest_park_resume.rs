@@ -359,18 +359,27 @@ mod host {
             // Pause while active host->guest stream and guest->host git-auth stream are open.
             boot_fc.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
 
-            // Take 3 snapshots while paused: 2 Full file snapshots + 1 Full memory_cell,
-            // verifying repeated prepare_save() while paused does not exhaust EVQ.
+            // A Full versioned file snapshot (`mem_file_path`) must be rejected on a pmem-window
+            // VM because it would omit the pmem window record (review 268 finding 1483).
+            let file_snap = boot_fc.request(
+                "PUT",
+                "/snapshot/create",
+                &serde_json::json!({
+                    "snapshot_type": "Full",
+                    "snapshot_path": dir.join("boot-file-refused.state"),
+                    "mem_file_path": dir.join("boot-file-refused.mem"),
+                }),
+            );
+            ensure!(
+                file_snap.is_err(),
+                "expected Full versioned file snapshot on pmem-window VM to be rejected"
+            );
+
+            // Take 3 Full Mappings snapshots while paused, verifying repeated prepare_save()
+            // while paused does not exhaust EVQ.
             for idx in 0..2 {
-                boot_fc.request(
-                    "PUT",
-                    "/snapshot/create",
-                    &serde_json::json!({
-                        "snapshot_type": "Full",
-                        "snapshot_path": dir.join(format!("boot-full-{idx}.state")),
-                        "mem_file_path": dir.join(format!("boot-full-{idx}.mem")),
-                    }),
-                )?;
+                let extra = boot_fc.persist_memory(&dir.join(format!("boot-full-{idx}.state")))?;
+                ensure!(extra.cell != 0 && extra.version != 0, "unexpected extra: {extra:?}");
             }
             let snap1 = dir.join("snap1.state");
             let v1 = boot_fc.persist_memory(&snap1)?;

@@ -335,8 +335,7 @@ impl Report {
     /// The connection made its window, whose gauges are `gauges`, its VM process keeping `budget`
     /// runs of pages installed at most, 0 if it didn't say.
     pub fn windowed(&self, gauges: Arc<Gauges>, budget: u64) {
-        let windowed = self.window.set(gauges);
-        assert!(windowed.is_ok(), "a connection made a second window");
+        let _ = self.window.set(gauges);
         self.budget.store(budget, Ordering::Relaxed);
     }
 

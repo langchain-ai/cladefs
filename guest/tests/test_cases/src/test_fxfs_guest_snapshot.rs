@@ -229,7 +229,8 @@ fn pieces_stored() -> Vec<u8> {
 mod host {
     use super::*;
     use crate::common::{
-        cladefs_guest_should_run, memory_socket, serve_forked_memory, setup_rootfs,
+        PersistedMemory, cladefs_guest_should_run, memory_socket, serve_forked_memory,
+        serve_forked_memory_for_tenant, setup_rootfs,
     };
     use crate::vm::{Firecracker, Vm};
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
@@ -455,6 +456,10 @@ mod host {
                 _ => std::env::var_os("CLADEFSD").context("CLADEFSD not set")?.into(),
             };
             let (snapshot, memory) = (dir.join("snapshot"), dir.join("memory"));
+            // On Linux, a DAX window is a memory-backed pmem device (`F_PMEM_WINDOW`, board
+            // 15204), so snapshots with DAX persist and restore through the `Mappings` memory
+            // backend rather than a flat memory file.
+            let uses_mappings = self.memory == Memory::Cell || (cfg!(target_os = "linux") && self.dax);
             let mut source_cell = None;
             // The snapshot's memory's version, of a memory cell's.
             let mut memory_version = None;
@@ -464,6 +469,13 @@ mod host {
                 for name in BUNDLED {
                     std::fs::copy(bundle.join(name), dir.join(name))
                         .with_context(|| format!("taking {name} from the bundle"))?;
+                }
+                if uses_mappings {
+                    let bytes = std::fs::read(&memory).context("reading bundled memory version")?;
+                    memory_version = Some(
+                        serde_json::from_slice::<PersistedMemory>(&bytes)
+                            .context("parsing bundled memory version")?,
+                    );
                 }
             } else {
                 let cell = crate::common::create_cell(&cladefsd, CAPACITY)?;
@@ -516,8 +528,38 @@ mod host {
                 BufReader::new(stream).read_line(&mut said)?;
                 anyhow::ensure!(said == "frozen\n", "the guest said {said:?}");
                 source.request("PATCH", "/vm", &serde_json::json!({ "state": "Paused" }))?;
-                match self.memory {
-                    Memory::File => source.request(
+                if uses_mappings {
+                    let start = std::time::Instant::now();
+                    let version = source.persist_memory(&snapshot)?;
+                    eprintln!("memory: a version of its memory cell in {:?}", start.elapsed());
+                    if self.mode == Mode::Migrate {
+                        crate::common::control(&cladefsd)?.call(async |client| {
+                            client
+                                .sync_cell(cladefs::cladefsd::control::proto::SyncCellRequest {
+                                    tenant: version.tenant,
+                                    cell: version.cell,
+                                })
+                                .await
+                        })?;
+                        std::fs::write(&memory, serde_json::to_vec(&version)?)?;
+                    }
+                    if self.mode == Mode::TenantMigrate {
+                        crate::common::control(&cladefsd)?.call(async |client| {
+                            client
+                                .share_version(
+                                    cladefs::cladefsd::control::proto::ShareVersionRequest {
+                                        tenant: version.tenant,
+                                        cell: version.cell,
+                                        version: version.version,
+                                        shared: true,
+                                    },
+                                )
+                                .await
+                        })?;
+                    }
+                    memory_version = Some(version);
+                } else {
+                    source.request(
                         "PUT",
                         "/snapshot/create",
                         &serde_json::json!({
@@ -525,13 +567,7 @@ mod host {
                             "snapshot_path": snapshot,
                             "mem_file_path": memory,
                         }),
-                    )?,
-                    Memory::Cell => {
-                        let start = std::time::Instant::now();
-                        let version = source.persist_memory(&snapshot)?;
-                        eprintln!("memory: a version of its memory cell in {:?}", start.elapsed());
-                        memory_version = Some(version);
-                    }
+                    )?;
                 }
                 source.kill()?;
             }
@@ -577,6 +613,7 @@ mod host {
             // Restored, told its name: each into its own cell, but resuming.
             let mut restored = Vec::new();
             let mut loads = Vec::new();
+            let mut forked_mem_cells = std::collections::BTreeSet::new();
             // Where the guest restored from a memory cell gives back its memory (board 8497).
             let mut gives_back = None;
             // Each restore's tenant, of an ID of its own (TASK-364), where it has one.
@@ -612,9 +649,25 @@ mod host {
                     gives_back = Some(listen_on(&uds, BALLOON_PORT)?);
                 }
                 let firecracker = Firecracker::spawn(dir, name, &Vm::api_socket(name), None, &[])?;
+                let mem_backend = if self.memory != Memory::Cell && uses_mappings {
+                    let version = memory_version.context("the memory cell made no version")?;
+                    let mem_socket = memory_socket(name);
+                    let fork = if self.mode == Mode::TenantMigrate && name != "here" {
+                        serve_forked_memory_for_tenant(&cladefsd, version, id, &mem_socket)?
+                    } else {
+                        serve_forked_memory(&cladefsd, version, &mem_socket)?
+                    };
+                    forked_mem_cells.insert((fork.tenant, fork.id));
+                    serde_json::json!({
+                        "backend_type": "Mappings",
+                        "backend_path": mem_socket,
+                    })
+                } else {
+                    serde_json::json!({ "backend_type": "File", "backend_path": memory })
+                };
                 let load = serde_json::json!({
                     "snapshot_path": snapshot,
-                    "mem_backend": { "backend_type": "File", "backend_path": memory },
+                    "mem_backend": mem_backend,
                     "resume_vm": true,
                     "vsock_override": { "uds_path": uds },
                     "cladefs_overrides": overrides,
@@ -760,7 +813,10 @@ mod host {
                     .call(async |client| client.list_cells(ListCellsRequest {}).await)?
                     .stores
                     .into_iter()
-                    .filter(|c| !cells_before_restore.contains(&(c.tenant, c.cell)))
+                    .filter(|c| {
+                        !cells_before_restore.contains(&(c.tenant, c.cell))
+                            && !forked_mem_cells.contains(&(c.tenant, c.cell))
+                    })
                     .map(|c| cladefs::CellId { tenant: c.tenant, id: c.cell }.to_string())
                     .collect();
                 std::fs::write(dir.join("restored.cells"), created.join("\n"))?;

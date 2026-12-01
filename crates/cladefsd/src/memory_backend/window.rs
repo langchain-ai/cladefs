@@ -16,7 +16,8 @@
 //! backed by the registered pidfd in [`Windows`] so PID reuse can never match another process.
 
 use super::handler::Bell;
-use cladefs_core::open_cell::OpenCell;
+use crate::stats::Report;
+use cladefs_core::open_cell::{OpenCell, WindowMapping};
 use cladefs_core::{Errno, ExtentId};
 use std::collections::HashMap;
 #[cfg(target_os = "linux")]
@@ -61,8 +62,25 @@ pub(super) struct Request {
 pub(super) enum Change {
     /// Maps its entries, in order ([`Window::map`]).
     Map(Vec<WindowEntry>),
+    /// Maps its entries unbudgeted in restore chunks ([`Window::restore_entries`]).
+    RestoreEntries(Vec<WindowEntry>),
     /// Maps the extents a restored window's record names ([`Window::restore`]).
     Restore,
+    /// Attaches the extent connection's stats report to this window ([`Window::attach_report`]).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "pmem windows are Linux-only"))]
+    AttachReport(Arc<Report>),
+    /// Scans the window's private pages and pushes fresh stats into its attached report
+    /// ([`Window::refresh_stats`]).
+    RefreshStats,
+    /// Captures the window's mappings (refusing private/image pages with `EBUSY`) and optionally
+    /// unmaps the window and drops all extent placements ([`Window::snapshot`]).
+    Snapshot {
+        release: bool,
+        mappings: tokio::sync::oneshot::Sender<Result<Vec<WindowMapping>, Errno>>,
+    },
+    /// Resets the window to unmapped (`Entry::None`) and clears pending restore entries
+    /// ([`Window::reset`]).
+    Reset,
     /// Installs the pages its window maps at `at`, `len` bytes, ahead of the guest's touches
     /// ([`Window::prefault`]).
     Prefault { at: u64, len: u64 },
@@ -125,6 +143,55 @@ impl Window {
     /// it starts, before the guest runs. Nothing if the window maps none, or wasn't restored.
     pub async fn restore(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
         self.ask(device, cell, Change::Restore).await
+    }
+
+    /// Maps `entries` over `device`'s window unbudgeted in restore chunks (board 15204: migration
+    /// restore or abort reopen).
+    pub async fn restore_entries(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        entries: Vec<WindowEntry>,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::RestoreEntries(entries)).await
+    }
+
+    /// Attaches the extent connection's stats `report` to `device`'s window so `cladefsctl stats`
+    /// and `/metrics` report the window's live mappings, host VMA count, budget, and stage ops.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "pmem windows are Linux-only"))]
+    pub(crate) async fn attach_report(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        report: Arc<Report>,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::AttachReport(report)).await
+    }
+
+    /// Scans `device`'s window for private pages and publishes updated counts to its attached
+    /// report (called on `Request::Stats`, review 268 finding 1482).
+    pub async fn refresh_stats(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::RefreshStats).await
+    }
+
+    /// Captures `device`'s window mappings for live migration (`EBUSY` if private or persisted
+    /// image pages exist in the window) and, if `release`, synchronously unmaps the window and
+    /// drops every extent placement before returning (board 15204).
+    pub async fn snapshot(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        release: bool,
+    ) -> Result<Vec<WindowMapping>, Errno> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.ask(device, cell, Change::Snapshot { release, mappings: tx }).await?;
+        rx.await.unwrap_or(Err(Errno::EIO))
+    }
+
+    /// Resets `device`'s window to unmapped (`Entry::None`) and clears any pending record ranges
+    /// (board 15204: `GUEST_STREAM_NO_RESTORE` before installing migration mappings).
+    pub async fn reset(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Reset).await
     }
 
     /// Has the pages extent device `device`'s window maps from `at`, `len` bytes, installed ahead

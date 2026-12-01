@@ -258,10 +258,19 @@ impl CellClient {
         token: [u8; STREAM_TOKEN_LEN],
         window: Option<&str>,
         disk: bool,
+        no_restore: bool,
         listener: BorrowedFd<'_>,
     ) -> Result<()> {
         let listener = crate::codec::Area(listener);
-        let request = Request::GuestStream { ordered_only, frozen, token, window, disk, listener };
+        let request = Request::GuestStream {
+            ordered_only,
+            frozen,
+            token,
+            window,
+            disk,
+            no_restore,
+            listener,
+        };
         let reply = self.client.request_blocking(&request)?;
         match reply.fds.is_empty() {
             true => Ok(()),
@@ -554,8 +563,10 @@ impl CellClient {
 
     /// The window's mappings, which a snapshot of the VM records (`MAPPINGS`).
     pub fn window_mappings(&self) -> Result<Vec<WindowMapping>> {
-        let payload =
-            self.client.request_blocking(&Request::Mappings { quiescent: false })?.payload;
+        let payload = self
+            .client
+            .request_blocking(&Request::Mappings { quiescent: false, release: false })?
+            .payload;
         // A reply the daemon malformed.
         crate::codec::mappings(&payload).map_err(|_| Errno::EIO)
     }
@@ -570,7 +581,21 @@ impl CellClient {
     /// [`CellClient::window_mappings_quiescent`], also returning whether the guest's filesystem is
     /// frozen on the connection's stream (`MAPPINGS_FROZEN`, board 15014).
     pub fn window_mappings_quiescent_with_frozen(&self) -> Result<(Vec<WindowMapping>, bool)> {
-        let reply = self.client.request_blocking(&Request::Mappings { quiescent: true })?;
+        let reply = self
+            .client
+            .request_blocking(&Request::Mappings { quiescent: true, release: false })?;
+        let frozen = reply.header.flags & MAPPINGS_FROZEN != 0;
+        let mappings = crate::codec::mappings(&reply.payload).map_err(|_| Errno::EIO)?;
+        Ok((mappings, frozen))
+    }
+
+    /// [`CellClient::window_mappings_quiescent_with_frozen`], also unmapping the VM's pmem window
+    /// and dropping its extent placements in the memory backend before replying
+    /// (`MAPPINGS_RELEASE`, board 15204).
+    pub fn window_mappings_quiescent_and_release(&self) -> Result<(Vec<WindowMapping>, bool)> {
+        let reply = self
+            .client
+            .request_blocking(&Request::Mappings { quiescent: true, release: true })?;
         let frozen = reply.header.flags & MAPPINGS_FROZEN != 0;
         let mappings = crate::codec::mappings(&reply.payload).map_err(|_| Errno::EIO)?;
         Ok((mappings, frozen))
@@ -579,7 +604,9 @@ impl CellClient {
     /// Whether the guest's filesystem is frozen on the connection's stream (`MAPPINGS_FROZEN`,
     /// board 15014).
     pub fn stream_frozen(&self) -> Result<bool> {
-        let reply = self.client.request_blocking(&Request::Mappings { quiescent: false })?;
+        let reply = self
+            .client
+            .request_blocking(&Request::Mappings { quiescent: false, release: false })?;
         Ok(reply.header.flags & MAPPINGS_FROZEN != 0)
     }
 
@@ -638,6 +665,12 @@ impl CellClient {
         let map =
             Request::Map { mappings: Cow::Borrowed(std::slice::from_ref(&mapping)), warm: false };
         self.client.request(&map).await.map(drop)
+    }
+
+    /// Records the byte size of this connection's pmem window (`F_PMEM_WINDOW`) so the receiver
+    /// sizes its `MAPPINGS` reply allowance to match the daemon's credit (review 268 finding 1477).
+    pub fn set_window_size(&self, size: u64) {
+        self.client.pmem_window_bytes.store(size, Ordering::Relaxed);
     }
 
     /// cladefs: maps zeros, read-only, at `len` bytes of the window at `window_offset` (doc-4's
@@ -1328,6 +1361,10 @@ struct Client {
     /// those waiting for it ([`Waiting::for_room`]).
     room: std::sync::Condvar,
     stage: OnceLock<Arc<WindowStage>>,
+    /// Byte length of this connection's pmem window (`F_PMEM_WINDOW`), if any, used to size the
+    /// receiver's `MAPPINGS` reply allowance when there is no local `WindowStage` (review 268
+    /// finding 1477).
+    pmem_window_bytes: AtomicU64,
     /// cladefs: what making the stage operations cost this process, which it tells the daemon
     /// (TASK-91.16).
     stage_counts: StageCosts,
@@ -1364,6 +1401,7 @@ impl Client {
             waiting: Mutex::new(Some(Waiting::default())),
             room: std::sync::Condvar::new(),
             stage: OnceLock::new(),
+            pmem_window_bytes: AtomicU64::new(0),
             stage_counts: StageCosts::default(),
             telling: Mutex::new(()),
             capacity_state: Mutex::new(CapacityState::default()),
@@ -1522,8 +1560,11 @@ impl Client {
         // otherwise: up to one mapping (or Mapped+Map pair) per logical block of its window
         // (TASK-79.43, board 11673).
         let mappings = || {
-            let blocks =
-                self.stage.get().map_or(0, |stage| stage.size() / cladefs_core::dax::map_unit());
+            let size = self.stage.get().map_or_else(
+                || self.pmem_window_bytes.load(Ordering::Relaxed),
+                |stage| stage.size(),
+            );
+            let blocks = size / cladefs_core::dax::map_unit();
             let per_block = MAPPING_BYTES.max(2 * size_of::<crate::wire::StageAnewEntry>() as u64);
             blocks * per_block
         };

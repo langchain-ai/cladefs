@@ -262,8 +262,9 @@ mod host {
         Killed,
     }
 
-    /// The exit code of a VM process whose daemon went (Firecracker's `CladefsdLost`).
+    /// The exit codes of a VM process whose daemon went (`CladefsdLost` or `MemoryBackendLost`).
     const CLADEFSD_LOST: i32 = 158;
+    const MEMORY_BACKEND_LOST: i32 = 160;
 
     /// What a repeat's load came to.
     #[derive(Default)]
@@ -1048,7 +1049,7 @@ mod host {
                 problems.push(format!("its guest died: {said:?}"));
             }
             Some(Ended::Exited(Some(0)) | Ended::Killed) => {}
-            Some(Ended::Exited(Some(CLADEFSD_LOST))) if lossy => {}
+            Some(Ended::Exited(Some(CLADEFSD_LOST | MEMORY_BACKEND_LOST))) if lossy => {}
             other => problems.push(format!("it ended {other:?}")),
         }
         problems
@@ -1239,6 +1240,9 @@ RUN apk add --no-cache postgresql postgresql-contrib
             let lost = Some(Ended::Exited(Some(CLADEFSD_LOST)));
             assert_eq!(load_problems(lost, "base ok\n", true, false), Vec::<String>::new());
             assert_eq!(load_problems(lost, "base ok\n", false, false).len(), 1);
+            let mem_lost = Some(Ended::Exited(Some(MEMORY_BACKEND_LOST)));
+            assert_eq!(load_problems(mem_lost, "base ok\n", true, false), Vec::<String>::new());
+            assert_eq!(load_problems(mem_lost, "base ok\n", false, false).len(), 1);
             assert_eq!(load_problems(Some(Ended::Killed), "", false, false), Vec::<String>::new());
         }
 

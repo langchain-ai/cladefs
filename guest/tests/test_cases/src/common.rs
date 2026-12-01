@@ -613,7 +613,7 @@ pub fn cell_disk_path(disk_root: &Path, cell: cladefs::CellId) -> PathBuf {
 
 /// cladefs: what a VM's memory backend persisted (board 14698): the memory cell, and the version
 /// made of it, `/snapshot/create`'s answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PersistedMemory {
     pub tenant: u64,
     pub cell: u64,
@@ -701,6 +701,33 @@ pub fn serve_forked_memory(
     socket: &Path,
 ) -> anyhow::Result<cladefs::CellId> {
     serve_forked_memory_with_diffs(cladefsd, persisted, socket, &[])
+}
+
+/// cladefs: like [`serve_forked_memory`], forking the shared memory cell version into
+/// `target_tenant` so a cross-tenant restored VM's pmem window matches its extent device's tenant.
+pub fn serve_forked_memory_for_tenant(
+    cladefsd: &Path,
+    persisted: PersistedMemory,
+    target_tenant: u64,
+    socket: &Path,
+) -> anyhow::Result<cladefs::CellId> {
+    use cladefs::cladefsd::control::proto::ForkCellRequest;
+    let control = control(cladefsd)?;
+    let PersistedMemory { tenant, cell, version, .. } = persisted;
+    let forked = control.call(async |client| {
+        client
+            .fork_cell(ForkCellRequest {
+                version,
+                tenant,
+                cell,
+                target_tenant: Some(target_tenant),
+                ..Default::default()
+            })
+            .await
+    })?;
+    let fork = cladefs::CellId { tenant: forked.tenant, id: forked.cell };
+    serve_memory(&control, fork, socket, &[])?;
+    Ok(fork)
 }
 
 /// cladefs: a fork of the version `persisted` names, on the daemon at `cladefsd`, with sparse

@@ -461,7 +461,13 @@ mod host {
                 vm.env(&std::ffi::CString::new(format!("CLADEFS_CRASH_MS={crash_ms}"))?);
                 match &daemon {
                     Some(daemon) => vm.kill_daemon_on(KILL_ME, daemon.id()),
-                    // FcExitCode::AccessRefused, as a vCPU's KVM_RUN keeps failing (TASK-70).
+                    // On Linux, Firecracker has no vCPU EFAULT retry hook (board 15204), so a
+                    // stray access to an unmapped pmem-window page exits immediately with
+                    // FcExitCode::GenericError (1); on macOS, libmachine exits with
+                    // AccessRefused (159).
+                    #[cfg(target_os = "linux")]
+                    None if self.stray => vm.stops_with(1),
+                    #[cfg(target_os = "macos")]
                     None if self.stray => vm.stops_with(159),
                     None if self.killed => vm.kill_on(KILL_ME),
                     None => {}

@@ -624,7 +624,12 @@ const _: () = {
 /// pages from a VM process's second stage (macOS HVF `F_DAX` + `F_DISK`), and allowed
 /// [`GUEST_STREAM_DISK`] without a pmem window name.
 /// Version 33: added [`OPEN_DISK`] for opening/creating `Kind::Disk` block-device cells.
-pub const VERSION: u64 = 33;
+/// Version 34: pmem-window live migration and release/reopen (board 15204): [`MAPPINGS_RELEASE`]
+/// (with [`MAPPINGS_QUIESCENT`]) unmaps the VM's pmem window and drops its extent placements
+/// synchronously on cell release, and [`GUEST_STREAM_NO_RESTORE`] resets a restored pmem window
+/// instead of replaying an older memory-cell window record so the VMM can install migration
+/// mappings via [`MAP`].
+pub const VERSION: u64 = 34;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first
@@ -804,6 +809,10 @@ pub const GUEST_STREAM_DISK: u32 = 1 << 1;
 /// cladefs: a [`GUEST_STREAM`]'s guest's filesystem is already frozen (restored from a frozen
 /// snapshot or reopened after a frozen migration abort, board 15014).
 pub const GUEST_STREAM_FROZEN: u32 = 1 << 2;
+/// cladefs: a [`GUEST_STREAM`] for a pmem window resets the window instead of restoring any
+/// persisted window record from the memory cell (board 15204: live-migration restore or abort
+/// reopen, where the VMM installs the captured mappings via [`MAP`]). With a non-disk window alone.
+pub const GUEST_STREAM_NO_RESTORE: u32 = 1 << 3;
 /// cladefs: the most bytes of the pmem device's ID a [`GUEST_STREAM`] names (board 14804).
 pub const GUEST_STREAM_WINDOW_MAX: usize = 64;
 /// cladefs: the bytes of a [`GUEST_STREAM`]'s token.
@@ -845,6 +854,9 @@ pub const FORK_FROZEN: u32 = 1 << 2;
 /// cladefs: a [`MAPPINGS`] that fails with `EBUSY` if any extent is open (`!is_quiescent`), used
 /// when taking a live-migration snapshot or releasing a paused VM's cell without `make_version`.
 pub const MAPPINGS_QUIESCENT: u32 = 1 << 0;
+/// cladefs: with [`MAPPINGS_QUIESCENT`], unmaps the VM's pmem window and drops its extent
+/// placements in the memory backend before replying (board 15204).
+pub const MAPPINGS_RELEASE: u32 = 1 << 1;
 /// cladefs: set in a [`MAPPINGS`] reply's `Header::flags` when the guest's filesystem is frozen on
 /// the connection's stream (board 15014).
 pub const MAPPINGS_FROZEN: u32 = 1 << 0;

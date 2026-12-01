@@ -513,6 +513,26 @@ pub struct Gauges {
 }
 
 impl Gauges {
+    /// Registers a new set of window gauges in the process-wide table (`live`) until dropped.
+    pub fn registered() -> Arc<Self> {
+        let gauges = Arc::new(Self::default());
+        WINDOWS.lock().unwrap().push(Arc::downgrade(&gauges));
+        gauges
+    }
+
+    /// Updates the window's live counters (for windows managed outside [`WindowState`], e.g.
+    /// pmem windows served by the memory backend).
+    pub fn set(&self, live: Live) {
+        self.mappings.store(live.mappings, Ordering::Relaxed);
+        self.mapped_bytes.store(live.mapped_bytes, Ordering::Relaxed);
+        self.pages.store(live.pages, Ordering::Relaxed);
+    }
+
+    /// Resets the window's live counters to zero.
+    pub fn clear(&self) {
+        self.set(Live::default());
+    }
+
     /// The window's mappings, as of now.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn live(&self) -> Live {

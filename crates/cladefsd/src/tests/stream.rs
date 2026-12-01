@@ -62,7 +62,7 @@ impl Rig {
         let (cell, served) = connect(&dir.path().join("store"), 64 << 20);
         let listener = dir.path().join("vsock.sock_5000");
         let bound = UnixListener::bind(&listener).unwrap();
-        cell.guest_stream(false, frozen, token, window, false, bound.as_fd()).unwrap();
+        cell.guest_stream(false, frozen, token, window, false, false, bound.as_fd()).unwrap();
         // The daemon holds its own: the VM process's closes, as a VMM's does once handed over.
         drop(bound);
         Self { cell, served, listener, _dir: dir }
@@ -446,20 +446,20 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     // Neither listening, nor a stream's.
     let (unconnected, _) = UnixStream::pair().unwrap();
     assert_eq!(
-        cell.guest_stream(false, false, TOKEN, None, false, unconnected.as_fd()).err(),
+        cell.guest_stream(false, false, TOKEN, None, false, false, unconnected.as_fd()).err(),
         Some(Errno::EINVAL)
     );
     let datagram = std::os::unix::net::UnixDatagram::unbound().unwrap();
     assert_eq!(
-        cell.guest_stream(false, false, TOKEN, None, false, datagram.as_fd()).err(),
+        cell.guest_stream(false, false, TOKEN, None, false, false, datagram.as_fd()).err(),
         Some(Errno::EINVAL)
     );
     let path = dir.path().join("vsock.sock_5000");
     let bound = UnixListener::bind(&path).unwrap();
-    cell.guest_stream(true, false, TOKEN, None, false, bound.as_fd()).unwrap();
+    cell.guest_stream(true, false, TOKEN, None, false, false, bound.as_fd()).unwrap();
     let again = UnixListener::bind(dir.path().join("again")).unwrap();
     assert_eq!(
-        cell.guest_stream(false, false, TOKEN, None, false, again.as_fd()).err(),
+        cell.guest_stream(false, false, TOKEN, None, false, false, again.as_fd()).err(),
         Some(Errno::EEXIST)
     );
     drop(bound);
@@ -624,7 +624,7 @@ fn stalled_guest_stream_pins_global_in_flight_and_starves_other_tenants() {
     .unwrap();
     let listener = mallory_dir.join("vsock.sock_5000");
     let bound = UnixListener::bind(&listener).unwrap();
-    mallory_cell.guest_stream(false, false, TOKEN, None, false, bound.as_fd()).unwrap();
+    mallory_cell.guest_stream(false, false, TOKEN, None, false, false, bound.as_fd()).unwrap();
     drop(bound);
 
     let (alice_sock, alice_srv) = UnixStream::pair().unwrap();
@@ -930,7 +930,7 @@ fn slow_drip_guest_stream_cannot_starve_other_tenants() {
     .unwrap();
     let listener = mallory_dir.join("vsock.sock_5001");
     let bound = UnixListener::bind(&listener).unwrap();
-    mallory_cell.guest_stream(false, false, TOKEN, None, false, bound.as_fd()).unwrap();
+    mallory_cell.guest_stream(false, false, TOKEN, None, false, false, bound.as_fd()).unwrap();
     drop(bound);
 
     let (alice_sock, alice_srv) = UnixStream::pair().unwrap();
@@ -1024,7 +1024,7 @@ fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
     let failed_path = dir.path().join("failed.sock");
     let failed_listener = UnixListener::bind(&failed_path).unwrap();
     let err = cell
-        .guest_stream(false, false, TOKEN, Some("disk0"), true, failed_listener.as_fd())
+        .guest_stream(false, false, TOKEN, Some("disk0"), true, false, failed_listener.as_fd())
         .expect_err("disk guest stream without a memory backend must fail");
     assert_eq!(err, Errno::ENOSYS);
     drop(failed_listener);
@@ -1048,7 +1048,7 @@ fn failed_disk_guest_stream_must_not_leak_listener_or_wedge_retry() {
     let retry_path = dir.path().join("retry.sock");
     let retry_listener = UnixListener::bind(&retry_path).unwrap();
     let retry_res =
-        cell.guest_stream(false, false, TOKEN, Some("disk0"), true, retry_listener.as_fd());
+        cell.guest_stream(false, false, TOKEN, Some("disk0"), true, false, retry_listener.as_fd());
     drop(retry_listener);
 
     drop(cell);

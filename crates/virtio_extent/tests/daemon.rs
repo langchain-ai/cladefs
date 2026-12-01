@@ -151,7 +151,7 @@ fn cell_of(capacity: u64) -> (StreamCell, TestDir) {
     let listener_path = dir.join("cell-stream.sock");
     let listener = UnixListener::bind(&listener_path).unwrap();
     let token = [0x42u8; STREAM_TOKEN_LEN];
-    cell.guest_stream(false, false, token, None, false, std::os::fd::AsFd::as_fd(&listener))
+    cell.guest_stream(false, false, token, None, false, false, std::os::fd::AsFd::as_fd(&listener))
         .unwrap();
     let mut stream = UnixStream::connect(&listener_path).unwrap();
     stream.write_all(&token).unwrap();
@@ -689,22 +689,17 @@ fn pmem_windows_need_a_stream_and_are_not_migrated() {
     for path in ["no-stream", "two", "private", "vsock_pmem"] {
         assert!(!dir.join(path).exists(), "{path}");
     }
-    // One made takes no migration snapshot, nor releases its cell: the memory backend holds its
-    // cell's extents placed in its window (hotbed review 219). A versioned snapshot is taken as
-    // any is, its guest frozen, the backend keeping its window (board 14696).
+    // One made takes a migration snapshot, releases its cell, and reopens it (board 15204). A
+    // versioned snapshot still requires the guest filesystem to be frozen (board 14696).
     let mut device = Device::new(streamed("windowed"), vm.clone(), lost.clone()).unwrap();
-    assert!(matches!(
-        device.take_snapshot_with(virtio_extent::SnapshotMode::Migration),
-        Err(virtio_extent::persist::SnapshotError::PmemWindow(id)) if id == "extents"
-    ));
+    device.take_snapshot_with(virtio_extent::SnapshotMode::Migration).unwrap();
     assert!(matches!(
         device.take_snapshot_with(virtio_extent::SnapshotMode::Versioned),
         Err(virtio_extent::persist::SnapshotError::NotFrozen(id)) if id == "extents"
     ));
-    assert!(matches!(
-        device.release_cell(),
-        Err(virtio_extent::ReleaseError::PmemWindow(id)) if id == "extents"
-    ));
+    device.release_cell().unwrap();
+    assert!(device.is_cell_released());
+    device.reopen_cell().unwrap();
     assert!(!device.is_cell_released());
 }
 

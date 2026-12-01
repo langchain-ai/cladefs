@@ -4103,3 +4103,97 @@ fn attached_disk_window_refuses_map_window_and_foreign_cell_disk_ops() {
     );
     assert_eq!(page0_after, vec![0x5Au8; ps as usize], "page 0 of cell1's disk was clobbered");
 }
+
+/// cladefs board 15204: `Window::snapshot` captures a pmem window's mappings, refuses with
+/// `EBUSY` while private pages exist, unmaps and drops extent placements when `release` is set,
+/// and `Window::restore_entries` restores the captured mappings after `Window::reset`.
+#[test]
+fn windows_snapshot_release_and_restore_entries() {
+    use cladefs_core::open_cell::MappingContents;
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    const PAGES: u64 = 16;
+    let versions = Versions::of(&pattern(1, (8 * ps) as usize), 0..0);
+    let image: Vec<u8> =
+        (0..PAGES).flat_map(|page| pattern(0x60 ^ page as u8, ps as usize)).collect();
+    let (device, extents) = versions.device("mig-device", &image);
+    let window_len = 2 * PAGES * ps;
+    let (vmm, _serving) =
+        versions.restore_with(versions.version, "mig-win", &[("extents", window_len)]);
+    vmm.serve_maps();
+    let tenant = default_tenant().unwrap();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let cell = device.open_cell().clone();
+
+    let entries: Vec<WindowEntry> = extents
+        .iter()
+        .map(|(range, extent, offset)| WindowEntry::Extent {
+            at: range.start,
+            len: range.end - range.start,
+            extent: *extent,
+            offset: *offset,
+        })
+        .chain(std::iter::once(WindowEntry::Zeros { at: PAGES * ps, len: 2 * ps }))
+        .collect();
+    assert_eq!(runtime.block_on(window.map("extents", cell.clone(), entries)), Ok(()));
+    assert_eq!(vmm.read_window(0, 0, PAGES * ps), image);
+
+    // Snapshot without release returns every mapped range and keeps the window mapped.
+    let snapped = runtime.block_on(window.snapshot("extents", cell.clone(), false)).unwrap();
+    assert!(!snapped.is_empty());
+    assert!(snapped.iter().any(|m| m.window_offset == PAGES * ps && m.contents == MappingContents::Zeros));
+
+    // A private (CoW) page in the window causes snapshot to refuse with EBUSY.
+    store_window(&vmm, 0, 0, &[0xEE; 16]);
+    assert_eq!(
+        runtime.block_on(window.snapshot("extents", cell.clone(), false)),
+        Err(Errno::EBUSY)
+    );
+
+    // Remapping the first extent back clears the private page so release succeeds.
+    let (r0, e0, o0) = extents[0].clone();
+    assert_eq!(
+        runtime.block_on(window.map(
+            "extents",
+            cell.clone(),
+            vec![WindowEntry::Extent {
+                at: r0.start,
+                len: r0.end - r0.start,
+                extent: e0,
+                offset: o0,
+            }],
+        )),
+        Ok(())
+    );
+    let released = runtime.block_on(window.snapshot("extents", cell.clone(), true)).unwrap();
+    assert_eq!(released, snapped);
+    assert!(inaccessible(vmm.window_addr(0, 0)), "release must unmap the window");
+
+    // Reset + restore_entries brings back the exact captured mappings.
+    assert_eq!(runtime.block_on(window.reset("extents", cell.clone())), Ok(()));
+    let restore: Vec<WindowEntry> = released
+        .iter()
+        .map(|m| match m.contents {
+            MappingContents::Zeros => WindowEntry::Zeros { at: m.window_offset, len: m.len },
+            MappingContents::Extent { extent, offset } => {
+                WindowEntry::Extent { at: m.window_offset, len: m.len, extent, offset }
+            }
+        })
+        .collect();
+    assert_eq!(runtime.block_on(window.restore_entries("extents", cell.clone(), restore)), Ok(()));
+    assert_eq!(vmm.read_window(0, 0, PAGES * ps), image);
+    assert_eq!(vmm.read_window(0, PAGES * ps, (PAGES + 2) * ps), vec![0u8; (2 * ps) as usize]);
+
+    // `refresh_stats` succeeds on a clean or dirty window without error.
+    assert_eq!(runtime.block_on(window.refresh_stats("extents", cell.clone())), Ok(()));
+
+    // A failing `restore_entries` call clears the window cleanly (no stale mappings left behind).
+    let bad = vec![WindowEntry::Zeros { at: 0, len: ps }, WindowEntry::Zeros { at: 0, len: 0 }];
+    assert_eq!(
+        runtime.block_on(window.restore_entries("extents", cell.clone(), bad)),
+        Err(Errno::EINVAL)
+    );
+    assert!(inaccessible(vmm.window_addr(0, 0)), "failed restore_entries must clear the window");
+}
