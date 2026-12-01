@@ -1820,13 +1820,17 @@ async fn delete_alone(
     // (board 5376, board 14975).
     let _deleting = crate::migration::guard_delete(daemon, &key)?;
     let _deleting_promote = crate::promote::guard_delete(daemon, &key)?;
-    // Refuse deleting a cell given up to a live migration, or a cell that already flipped to
-    // bucket-backed while `PROMOTING_MARKER` is still on disk (board 11530, board 14975). An
-    // ephemeral cell still carrying `PROMOTING_MARKER` after a failed promotion proceeds into
-    // `OpenCell::delete_on`, which ends any unpromoted `Head` (`end == 0`) or refuses with
-    // `EBUSY` if the bucket `Head` was already promoted (`end > 0`) (board 15065).
+    // Refuse deleting a cell given up to a live migration, an unaccepted incoming migration
+    // (`Migrating::Receiving`), a forked ephemeral cell without a host journal entry, or a cell
+    // that already flipped to bucket-backed while `PROMOTING_MARKER` is still on disk (board
+    // 11530, board 14975, board 15089, review 323 #1893). An ephemeral cell still carrying
+    // `PROMOTING_MARKER` after a failed promotion proceeds into `OpenCell::delete_on`, which ends
+    // any unpromoted `Head` (`end == 0`) or refuses with `EBUSY` if the bucket `Head` was already
+    // promoted (`end > 0`) (board 15065).
     let check = path.clone();
+    let host = daemon.host.clone();
     if blocking(move || {
+        check_ephemeral_owned(&host, &check)?;
         Ok(exists(&check.join(crate::migration::MARKER))?
             || (exists(&check.join(local_cell::PROMOTING_MARKER))?
                 && !local_cell::host_ephemeral(&check).unwrap_or(false)))
@@ -1886,6 +1890,76 @@ pub(super) async fn resize(
         .await
 }
 
+/// Refuses mutating or deleting an ephemeral cell directory whose host journal entry is still
+/// migrating (`Receiving` or `HandedOver`) or missing for a forked ephemeral cell (board 15089,
+/// review 323 #1893). Fails closed on description, checkpoint, or journal I/O errors.
+fn check_ephemeral_owned(host: &cladefs_core::Host, path: &Path) -> Result<(), Errno> {
+    let not_found = |err: &anyhow::Error| {
+        err.chain().any(|cause| {
+            cause
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+        })
+    };
+    let ephemeral = match local_cell::host_ephemeral(path) {
+        Ok(ephemeral) => ephemeral,
+        Err(err) if not_found(&err) => return Ok(()),
+        Err(err) => {
+            log::warn!("cladefsd: reading {} description: {err:#}", path.display());
+            return Err(Errno::EIO);
+        }
+    };
+    if !ephemeral {
+        return Ok(());
+    }
+    let cell = match local_cell::host_cell(path) {
+        Ok(cell) => cell,
+        Err(err) if not_found(&err) => return Ok(()),
+        Err(err) => {
+            log::warn!("cladefsd: reading {} cell id: {err:#}", path.display());
+            return Err(Errno::EIO);
+        }
+    };
+    let is_forked = || -> Result<bool, Errno> {
+        let dir = local_cell::HostDir::new_on(host.local(), path).map_err(|err| {
+            log::warn!("cladefsd: opening {} for ownership check: {err:#}", path.display());
+            Errno::EIO
+        })?;
+        match local_cell::LocalCheckpoint::read(&dir) {
+            Ok(checkpoint) => Ok(checkpoint.parent().is_some()),
+            Err(err) if not_found(&err) => Ok(false),
+            Err(err) => {
+                log::warn!("cladefsd: reading {} local-checkpoint: {err:#}", path.display());
+                Err(Errno::EIO)
+            }
+        }
+    };
+    match cladefs_core::ephemeral_host::host_on(host) {
+        Ok(eph) => match eph.entry(cell) {
+            Ok(Some(entry)) if entry.migrating.is_some() => Err(Errno::EBUSY),
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => {
+                if is_forked()? {
+                    Err(Errno::EBUSY)
+                } else {
+                    Ok(())
+                }
+            }
+            Err(err) => {
+                log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
+                Err(Errno::EIO)
+            }
+        },
+        Err(_) => {
+            if is_forked()? {
+                Err(Errno::EBUSY)
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Places the cell at `path` on `daemon` at the placement whose fencing token is `token`.
 pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Result<(), Errno> {
     let held = hold_alone(daemon, &path).await?;
@@ -1895,6 +1969,7 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
         if exists(&path.join(crate::migration::MARKER))? {
             return Err(Errno::EBUSY);
         }
+        check_ephemeral_owned(&host, &path)?;
         OpenCell::place_on(&host, &path, token)
             .map_err(|err| errno_of(format_args!("placing {}", path.display()), err))
     })

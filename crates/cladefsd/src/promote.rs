@@ -337,9 +337,10 @@ fn read_meta(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
     });
     // Refuse promoting an ephemeral cell whose journal entry still records an incoming
     // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
-    // migration (board 15005, review 236 finding 1216). Forked cells require `CLADEFSD_EPHEMERAL`;
-    // standalone disk cells may be created and promoted even when `CLADEFSD_EPHEMERAL` is unset
-    // (board 15048, review 241 finding 1247).
+    // migration, or a forked ephemeral cell whose ownership entry is missing from the host journal
+    // (board 15005, review 236 finding 1216, review 323 finding 1894). Forked cells require
+    // `CLADEFSD_EPHEMERAL`; standalone disk cells may be created and promoted even when
+    // `CLADEFSD_EPHEMERAL` is unset (board 15048, review 241 finding 1247).
     let host_res = ephemeral_host::host_on(&daemon.host);
     match host_res {
         Ok(host) => {
@@ -347,8 +348,14 @@ fn read_meta(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
                 log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
                 control_errno(Errno::EIO)
             })?;
-            if entry.is_some_and(|e| e.migrating.is_some()) {
-                return Err(control_errno(Errno::EBUSY));
+            match entry {
+                Some(e) if e.migrating.is_some() => {
+                    return Err(control_errno(Errno::EBUSY));
+                }
+                None if origin.is_some() => {
+                    return Err(control_errno(Errno::EBUSY));
+                }
+                _ => {}
             }
         }
         Err(Errno::ENOTSUP) if origin.is_none() => {}

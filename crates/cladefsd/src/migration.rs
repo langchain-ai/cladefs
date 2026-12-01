@@ -2499,6 +2499,12 @@ pub(super) mod target {
             return Ok(false);
         };
         heard(&daemon, migration);
+        // Serialize target directory rename, bucket reference, durable acceptance, and cleanup
+        // against control mutations (`DropCell`, `DeleteCell`, `PlaceCell`, `Open`, `Promote`) on
+        // the same managed path (review 323 #1893). Lock order: `taking` -> `cells::hold_cell_alone`.
+        let _cell_hold = crate::cells::hold_cell_alone(&daemon, &entry.path)
+            .await
+            .map_err(|errno| status("holding the cell directory", errno))?;
         let staged = staging(&entry.path, migration);
         // Taken into place before, what followed failing: what is left of taking it, as asking
         // again finishes it (board 5721). A failure reading it says neither: answered so, asked
@@ -2547,6 +2553,13 @@ pub(super) mod target {
         let into = entry.path.clone();
         let into_for_move = into.clone();
         // Its staging directory closed before it goes into place, its footprint the cell's.
+        // Rename precedes `host.accept` without writing a target-side `migrating` file because
+        // prior builds' post-accept recovery (`retire_if_stale` / `noted_taken`) neither removes
+        // target markers nor renames `staged` (and retires accepted cells absent from `entry.path`,
+        // review 319 #1849); under normal `CLADEFSD_EPHEMERAL` config prior builds clean up
+        // unaccepted `Receiving` directories via `retire_stale -> drop_moved` at boot before
+        // serving, while this build also refuses open/promote/delete/place without a non-migrating
+        // journal entry (board 15089, review 323 #1893-#1895).
         daemon.migrations.staging.lock().unwrap().remove(&migration);
         let moved = move || -> std::io::Result<()> {
             if !moved_before {
@@ -2703,6 +2716,9 @@ pub(super) mod target {
         }
         // Accepted while this waited its turn: refused not ([`refuse`]).
         let Some((_taking, entry)) = held(&daemon, &host, migration).await? else { return Ok(()) };
+        let _cell_hold = crate::cells::hold_cell_alone(&daemon, &entry.path)
+            .await
+            .map_err(|errno| status("holding the cell directory", errno))?;
         refuse(&daemon, &host, &entry, Errno::EAGAIN, "migration aborted by source").await?;
         count(&COUNTS.taken_given_up, 1);
         Ok(())
@@ -2875,6 +2891,9 @@ pub(super) mod target {
                 "cladefsd: migration {migration:x} of {} idle {idle:?}: given up",
                 entry.child
             );
+            let _cell_hold = crate::cells::hold_cell_alone(daemon, &entry.path)
+                .await
+                .map_err(|errno| status("holding the cell directory", errno))?;
             refuse(
                 daemon,
                 &host,
@@ -4292,6 +4311,44 @@ pub(super) mod target {
                 opened_no_journal.err().and_then(|err| err.errno()),
                 Some(Errno::EBUSY),
                 "unaccepted Receiving cell must be refused with EBUSY even without ephemeral journal"
+            );
+            // Control mutations (`DropCell`, `PlaceCell`) must also refuse an unaccepted
+            // `Receiving` cell directory with `EBUSY` and leave the directory intact (review 323
+            // #1893).
+            assert_eq!(
+                runtime.block_on(crate::cells::drop_here(&daemon, cell.clone())),
+                Err(Errno::EBUSY),
+                "DropCell must refuse an unaccepted Receiving cell with EBUSY"
+            );
+            assert_eq!(
+                runtime.block_on(crate::cells::place(&daemon, cell.clone(), 99)),
+                Err(Errno::EBUSY),
+                "PlaceCell must refuse an unaccepted Receiving cell with EBUSY"
+            );
+            assert!(cell.exists(), "refused DropCell must leave Receiving cell directory intact");
+            // A daemon restarted with a fresh ephemeral journal (missing the fork's ownership
+            // entry) must also refuse `PrepareEphemeralPromotion`, `DropCell`, and `PlaceCell`
+            // with `EBUSY` (review 323 #1894).
+            let fresh_daemon = Daemon::new();
+            let fresh_journal_dir = dir.path().join("fresh-ephemeral");
+            let _fresh_eph =
+                ephemeral_host::open_on(&fresh_daemon.host, &fresh_journal_dir).unwrap();
+            let prep_fresh =
+                runtime.block_on(crate::promote::prepare_on(&fresh_daemon, cell.clone(), 0));
+            assert_eq!(
+                prep_fresh.err().and_then(|s| crate::control::errno(&s)),
+                Some(Errno::EBUSY),
+                "PrepareEphemeralPromotion must refuse a fork with no journal entry with EBUSY"
+            );
+            assert_eq!(
+                runtime.block_on(crate::cells::drop_here(&fresh_daemon, cell.clone())),
+                Err(Errno::EBUSY),
+                "DropCell must refuse a fork with no journal entry"
+            );
+            assert_eq!(
+                runtime.block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99)),
+                Err(Errno::EBUSY),
+                "PlaceCell must refuse a fork with no journal entry"
             );
             let opened = runtime
                 .block_on(cladefs_core::Opening::here_on(daemon.host.clone()).unwrap().open(&cell));
