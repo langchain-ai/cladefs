@@ -171,7 +171,7 @@ impl Drop for Quarantined {
             }
         }
         if self.depopulate_only {
-            if held.depopulate() == super::DepopulateOutcome::Failed {
+            if held.depopulate() != super::DepopulateOutcome::Punched {
                 let node = Arc::clone(&held.arena.node);
                 node.defer_failed_scrub(held);
                 return;
@@ -239,7 +239,7 @@ pub(super) fn depopulate(held: Arc<Held>, staged: SmallVec<[VmProcessId; 4]>) {
     match quarantine {
         Some(quarantine) if !staged.is_empty() => quarantine(Quarantined::new(held, staged, true)),
         _ => {
-            if held.depopulate() == super::DepopulateOutcome::Failed {
+            if held.depopulate() != super::DepopulateOutcome::Punched {
                 let node = Arc::clone(&held.arena.node);
                 node.defer_failed_scrub(held);
             }

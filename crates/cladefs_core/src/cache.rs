@@ -818,8 +818,14 @@ impl ExtentCache {
             gone
         });
         drop(extents);
-        // Freed past the cache's lock.
-        drop(gone);
+        // Freed past the cache's lock. Revoke trimmed idle extents before dropping so a concurrent
+        // trim racing with an events-gap spare sweep cannot park unpunched slabs in arena spares
+        // after the sweep finishes (review 293 finding 1704).
+        if let Some(gone) = gone {
+            for cached in gone {
+                cached.extent.revoke();
+            }
+        }
         if let Some(from) = &moved {
             // The tenant's windows map it from here from now on, and nothing of the copy: a fault on
             // it would read it in again. Past the cache's lock, which no window's is taken under.

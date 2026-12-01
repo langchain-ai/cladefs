@@ -295,16 +295,14 @@ fn relieve(
 ) {
     let _gone = Gone(reliever, &slabs);
     loop {
+        let now = Instant::now();
         let gov_wait = reliever
             .governor
             .lock()
             .unwrap()
             .as_ref()
-            .map(|gov| gov.next.saturating_duration_since(Instant::now()));
-        let scrub_wait = slabs
-            .upgrade()
-            .is_some_and(|s| s.has_pending_scrubs())
-            .then_some(Duration::from_millis(200));
+            .map(|gov| gov.next.saturating_duration_since(now));
+        let scrub_wait = slabs.upgrade().and_then(|s| s.pending_scrub_wait(now));
         let wait_for = match (gov_wait, scrub_wait) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -319,15 +317,16 @@ fn relieve(
         }
         let Some(slabs) = slabs.upgrade() else { break };
         let node = slabs.node();
-        // Drain any deferred failed slab scrubs on the already-running eviction thread so a
-        // transient thread-spawn failure can never strand queued scrubs (review 291 finding 1684).
-        node.retry_pending_scrubs();
-        // Once a memory governor is attached, supervise every relief and governor pass under
-        // `Holding::work("memory governor")` so any panic on the unified eviction thread aborts
-        // the daemon naming `"memory governor"` rather than silently halting both relief and
-        // governance (hotbed review 140 finding 521).
+        // Once a memory governor is attached, supervise every relief, scrub-retry, and governor
+        // pass under `Holding::work("memory governor")` so any panic on the unified eviction
+        // thread aborts the daemon naming `"memory governor"` rather than silently halting relief
+        // and governance (hotbed review 140 #521, review 293 #1711).
         let supervised = reliever.governor.lock().unwrap().is_some();
         let _supervised = supervised.then(|| local_cell::shared::Holding::work("memory governor"));
+        // Drain any due deferred failed slab scrubs on the already-running eviction thread with
+        // bounded exponential backoff when no dedicated retry thread is active (review 291 #1684,
+        // review 293 #1707/#1711).
+        node.retry_pending_scrubs_if_due(Instant::now());
         relieve_pass(node, &mut evict);
         let due = {
             let mut slot = reliever.governor.lock().unwrap();

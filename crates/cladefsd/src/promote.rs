@@ -815,6 +815,10 @@ async fn promote_inner(
     // Crash recovery or idempotent lost-reply retry after `store` flipped to `ephemeral: false`
     // (review 231 finding 1176, review 236 finding 1221):
     if !meta.ephemeral {
+        // Clear any stale host-local ephemeral provenance immediately before fallible recovery
+        // steps now that durable bucket-backed state is confirmed (review 291 #1680, review 293
+        // #1710).
+        cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
         if meta.promoting {
             let flip_path = path.clone();
             let local = Arc::clone(daemon.host.local());
@@ -830,15 +834,12 @@ async fn promote_inner(
             })
             .await
             .map_err(control_errno)?;
-            cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
             retire_if_noted(&daemon, meta.cell).await?;
             return Ok(PromoteResult::empty(meta.cell));
         }
         // Always attempt ephemeral reference + journal cleanup before returning `Ok` so a retry
         // after a transient retirement failure completes cleanup instead of short-circuiting on
-        // `meta.promoted` (review 236 finding 1221). Clear ephemeral provenance on recovery too
-        // since the cell is already durably bucket-backed (review 291 finding 1680).
-        cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
+        // `meta.promoted` (review 236 finding 1221).
         let retired = retire_if_noted(&daemon, meta.cell).await?;
         if meta.promoted || retired {
             return Ok(PromoteResult::empty(meta.cell));
@@ -907,6 +908,9 @@ async fn promote_inner(
                     ),
                 ));
             }
+            // Durable bucket ownership is confirmed for this committed head; clear stale ephemeral
+            // provenance before fallible key-unwrap / recovery steps (review 293 finding 1710).
+            cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
             // Authoritative token already committed in the bucket head (board 15048, review 241
             // finding 1250).
             let committed_token = head.token;

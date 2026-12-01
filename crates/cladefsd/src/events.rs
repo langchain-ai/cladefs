@@ -42,6 +42,14 @@ const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(test)]
 const RECONCILE_CELL_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// Bounded timeout for root authority resolution and root `events` polling so an unavailable root
+/// bucket cannot block home/foreign `formats` polling, ephemeral pruning, or deferred scrub
+/// retries (review 293 finding 1708).
+#[cfg(not(test))]
+const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
+const ROOT_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Maximum concurrent head GETs during post-gap reconciliation.
 const RECONCILE_CONCURRENCY: usize = 16;
 
@@ -100,35 +108,52 @@ impl EventsRunner {
     }
 
     async fn tick(&mut self, daemon: &Daemon, bucket: &bucket_cell::object_bucket::RoutedBucket) {
-        // Poll root `events` FIRST so home/foreign `formats` timeouts never delay root shred
-        // events (review 291 finding 1681).
+        // Poll root `events` FIRST with bounded timeouts so a root outage cannot block home/foreign
+        // `formats` polling, ephemeral pruning, or deferred scrub retries, and a failed authority
+        // refresh never falls through to a stale provisional `(home, 0)` log (review 291 #1681,
+        // review 293 #1708/#1709).
         // board 11661: an unformatted bucket reports `my_bucket == 0`. Never permanently cache
         // `0`; re-resolve until the bucket has a formatted non-zero identity number, and reset the
         // conditional poller on the `0 -> non-zero` transition so `PeersUpdated` entries already
         // present in `events` are not skipped via 304 Not Modified.
+        let mut authority_ok = true;
         if self.resolved.as_ref().is_none_or(|(_, number)| *number == 0) {
             let was_zero = self.resolved.as_ref().is_some_and(|(_, number)| *number == 0);
-            match (events::authority(bucket).await, events::bucket_number(bucket).await) {
-                (Ok(auth), Ok(number)) => {
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, async {
+                let auth = events::authority(bucket).await?;
+                let number = events::bucket_number(bucket).await?;
+                Ok::<_, bucket_cell::Error>((auth, number))
+            })
+            .await
+            {
+                Ok(Ok((auth, number))) => {
                     if was_zero && number != 0 {
                         self.poller = Poller::new();
                     }
                     self.resolved = Some((auth, number));
                 }
-                (Err(err), _) | (_, Err(err)) => {
+                Ok(Err(err)) => {
+                    authority_ok = false;
                     log::warn!("cladefsd: resolving events authority bucket: {err}");
+                }
+                Err(_) => {
+                    authority_ok = false;
+                    log::warn!("cladefsd: resolving events authority bucket: timed out");
                 }
             }
         }
-        if let Some((auth, my_bucket)) = &self.resolved {
-            match self.poller.poll(&**auth).await {
-                Ok(Some(update)) => self.state.apply(daemon, bucket, update, *my_bucket).await,
-                Ok(None) if !self.state.reconcile_pending.is_empty() => {
+        if authority_ok && let Some((auth, my_bucket)) = &self.resolved {
+            match tokio::time::timeout(ROOT_POLL_TIMEOUT, self.poller.poll(&**auth)).await {
+                Ok(Ok(Some(update))) => self.state.apply(daemon, bucket, update, *my_bucket).await,
+                Ok(Ok(None)) if !self.state.reconcile_pending.is_empty() => {
                     self.state.reconcile(daemon, bucket).await;
                 }
-                Ok(None) => {}
-                Err(err) => {
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
                     log::warn!("cladefsd: polling events: {err}");
+                }
+                Err(_) => {
+                    log::warn!("cladefsd: polling events: timed out");
                 }
             }
         }
@@ -183,10 +208,15 @@ impl EventsRunner {
             cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live, snapshot_gen);
         }
         // Periodic fallback consumer for deferred slab scrubs in case spawning the dedicated retry
-        // thread failed transiently (review 291 finding 1684).
+        // thread failed transiently. Propagate panics into `cladefsd events` service supervision
+        // rather than discarding them (review 291 #1684, review 293 #1711).
         if daemon.host.slabs().has_pending_scrubs() {
             let slabs = Arc::clone(daemon.host.slabs());
-            let _ = crate::run::off_the_runtime(move || slabs.retry_pending_scrubs()).await;
+            if let Err(err) =
+                crate::run::off_the_runtime(move || slabs.retry_pending_scrubs()).await
+            {
+                panic!("cladefsd: deferred slab scrub retry panicked: {err}");
+            }
         }
     }
 }

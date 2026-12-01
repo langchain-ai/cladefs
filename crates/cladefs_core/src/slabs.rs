@@ -315,12 +315,57 @@ pub(super) struct Node {
     pending_scrub: Mutex<PendingScrubs>,
 }
 
-#[derive(Default)]
+/// Initial and maximum backoff for deferred slab scrub retries (review 293 finding 1707).
+const SCRUB_RETRY_INITIAL: std::time::Duration = std::time::Duration::from_millis(50);
+const SCRUB_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(1);
+
 struct PendingScrubs {
     slabs: Vec<Arc<Held>>,
     in_flight: usize,
+    next_retry: Option<std::time::Instant>,
+    retry_delay: std::time::Duration,
     #[cfg(not(any(feature = "shuttle", madsim)))]
     worker_active: bool,
+}
+
+impl Default for PendingScrubs {
+    fn default() -> Self {
+        Self {
+            slabs: Vec::new(),
+            in_flight: 0,
+            next_retry: None,
+            retry_delay: SCRUB_RETRY_INITIAL,
+            #[cfg(not(any(feature = "shuttle", madsim)))]
+            worker_active: false,
+        }
+    }
+}
+
+/// Panic-safe guard decrementing `PendingScrubs::in_flight` if a scrub retry unwinds (review 293
+/// finding 1711).
+struct ScrubInFlightGuard<'a> {
+    lock: &'a Mutex<PendingScrubs>,
+    active: bool,
+}
+
+impl<'a> ScrubInFlightGuard<'a> {
+    fn new(lock: &'a Mutex<PendingScrubs>) -> Self {
+        Self { lock, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for ScrubInFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.active
+            && let Ok(mut state) = self.lock.lock()
+        {
+            state.in_flight = state.in_flight.saturating_sub(1);
+        }
+    }
 }
 
 /// An arena (see the module docs): its memory object, and its slots, under its lock, which is
@@ -367,8 +412,11 @@ impl Node {
     }
 
     /// Ensures the background scrub retry thread is running whenever `pending_scrub.slabs` is
-    /// non-empty (review 290 finding 1670).
-    fn ensure_scrub_worker(self: &Arc<Self>) {
+    /// non-empty (review 290 #1670, review 293 #1707). When `signal_reliever` is `true` and
+    /// spawning fails, wakes the already-running eviction thread once so it arms its backoff timer;
+    /// retries originating from the eviction thread itself pass `false` so a sticky signal cannot
+    /// defeat the backoff delay.
+    fn ensure_scrub_worker(self: &Arc<Self>, signal_reliever: bool) {
         #[cfg(not(any(feature = "shuttle", madsim)))]
         {
             let should_spawn = {
@@ -386,7 +434,7 @@ impl Node {
             let weak = Arc::downgrade(self);
             let spawned =
                 std::thread::Builder::new().name("cladefs-scrub-retry".into()).spawn(move || {
-                    let mut delay = std::time::Duration::from_millis(50);
+                    let mut delay = SCRUB_RETRY_INITIAL;
                     loop {
                         std::thread::sleep(delay);
                         let Some(node) = weak.upgrade() else {
@@ -399,24 +447,71 @@ impl Node {
                             return;
                         }
                         drop(state);
-                        delay = (delay * 2).min(std::time::Duration::from_secs(1));
+                        delay = (delay * 2).min(SCRUB_RETRY_MAX);
                     }
                 });
             if spawned.is_err() {
                 self.pending_scrub.lock().unwrap().worker_active = false;
-                // Wake the already-running eviction thread if present so queued scrubs are still
-                // retried periodically without needing a new OS thread (review 291 finding 1684).
-                if let Some(reliever) = self.reliever() {
+                if signal_reliever && let Some(reliever) = self.reliever() {
                     reliever.signal();
                 }
             }
         }
+        #[cfg(any(feature = "shuttle", madsim))]
+        let _ = signal_reliever;
     }
 
-    /// Retries any revoked runs whose prior `depopulate` failed both `punch` and `zero_range`.
-    /// Always runs `held.depopulate()` before dropping even the last reference so failed punches
-    /// never abandon uncleared bytes (review 290 findings 1669 & 1670).
+    /// How long the eviction thread should wait before running a fallback scrub retry when no
+    /// dedicated retry thread is active (review 293 finding 1707).
+    pub(super) fn pending_scrub_wait(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        let state = self.pending_scrub.lock().unwrap();
+        if state.slabs.is_empty() {
+            return None;
+        }
+        #[cfg(not(any(feature = "shuttle", madsim)))]
+        if state.worker_active {
+            return None;
+        }
+        Some(
+            state
+                .next_retry
+                .map_or(std::time::Duration::ZERO, |at| at.saturating_duration_since(now)),
+        )
+    }
+
+    /// Runs a fallback scrub retry on the eviction thread only when its backoff deadline is due
+    /// and no dedicated scrub-retry thread is active (review 293 finding 1707).
+    pub(super) fn retry_pending_scrubs_if_due(self: &Arc<Self>, now: std::time::Instant) {
+        let due = {
+            let state = self.pending_scrub.lock().unwrap();
+            let active = {
+                #[cfg(not(any(feature = "shuttle", madsim)))]
+                {
+                    state.worker_active
+                }
+                #[cfg(any(feature = "shuttle", madsim))]
+                {
+                    false
+                }
+            };
+            !state.slabs.is_empty() && !active && state.next_retry.is_none_or(|at| now >= at)
+        };
+        if due {
+            self.retry_pending_scrubs_inner(true);
+        }
+    }
+
+    /// Retries any queued runs whose prior punch failed until `Punched` succeeds so neither
+    /// uncleared bytes nor permanently charged zeroed pages are abandoned (review 290 #1669/#1670,
+    /// review 293 #1706/#1707/#1711).
     pub(super) fn retry_pending_scrubs(self: &Arc<Self>) {
+        self.retry_pending_scrubs_inner(false);
+    }
+
+    fn retry_pending_scrubs_inner(self: &Arc<Self>, from_reliever: bool) {
         let pending = {
             let mut state = self.pending_scrub.lock().unwrap();
             let pending = std::mem::take(&mut state.slabs);
@@ -426,28 +521,49 @@ impl Node {
             state.in_flight += 1;
             pending
         };
-        let mut still_failed = Vec::new();
+        let mut in_flight_guard = ScrubInFlightGuard::new(&self.pending_scrub);
+        let mut still_unpunched = Vec::new();
         for held in pending {
-            if held.depopulate() == DepopulateOutcome::Failed {
-                still_failed.push(held);
+            if held.depopulate() != DepopulateOutcome::Punched {
+                still_unpunched.push(held);
             }
         }
         let need_worker = {
             let mut state = self.pending_scrub.lock().unwrap();
-            state.in_flight -= 1;
-            state.slabs.extend(still_failed);
-            !state.slabs.is_empty()
+            state.in_flight = state.in_flight.saturating_sub(1);
+            in_flight_guard.disarm();
+            state.slabs.extend(still_unpunched);
+            if state.slabs.is_empty() {
+                state.next_retry = None;
+                state.retry_delay = SCRUB_RETRY_INITIAL;
+                false
+            } else {
+                if from_reliever {
+                    let delay = state.retry_delay;
+                    state.next_retry = Some(std::time::Instant::now() + delay);
+                    state.retry_delay = (delay * 2).min(SCRUB_RETRY_MAX);
+                } else if state.next_retry.is_none() {
+                    let delay = state.retry_delay;
+                    state.next_retry = Some(std::time::Instant::now() + delay);
+                }
+                true
+            }
         };
         if need_worker {
-            self.ensure_scrub_worker();
+            self.ensure_scrub_worker(!from_reliever);
         }
     }
 
-    /// Enqueues a revoked run whose punch AND zero-overwrite both failed so scrubbing is retried
-    /// until `Punched` or `Zeroed` succeeds (review 289 finding 1661, review 290 finding 1670).
+    /// Enqueues a run whose punch failed so scrubbing and capacity reclamation are retried until
+    /// `Punched` succeeds (review 289 #1661, review 290 #1670, review 293 #1706/#1707).
     fn defer_failed_scrub(self: &Arc<Self>, held: Arc<Held>) {
-        self.pending_scrub.lock().unwrap().slabs.push(held);
-        self.ensure_scrub_worker();
+        {
+            let mut state = self.pending_scrub.lock().unwrap();
+            state.slabs.push(held);
+            state.retry_delay = SCRUB_RETRY_INITIAL;
+            state.next_retry = Some(std::time::Instant::now() + SCRUB_RETRY_INITIAL);
+        }
+        self.ensure_scrub_worker(true);
     }
 
     fn reliever(&self) -> Option<&relief::Reliever> {
@@ -665,13 +781,15 @@ impl Arena {
         Ok(())
     }
 
-    /// Outcome of [`Arena::depopulate`] / [`Held::depopulate`] (review 289 finding 1661).
+    /// Outcome of [`Arena::depopulate`] / [`Held::depopulate`] (review 289 #1661, review 293
+    /// #1706):
     /// - `Punched`: `FALLOC_FL_PUNCH_HOLE` succeeded and released pages from the arena.
-    /// - `Zeroed`: hole-punch failed, but in-place `write_at` zero-overwrite cleared the bytes;
-    ///   `run_populated` stays `true` so later depopulate/free retries punching.
+    /// - `Zeroed`: hole-punch failed, but in-place `write_at` zero-overwrite cleared the bytes
+    ///   (or had already cleared them on an earlier attempt); `run_populated` stays `true` so
+    ///   later retries keep attempting `punch` to reclaim arena capacity without rewriting zeros.
     /// - `Failed`: both hole-punch and zero-overwrite failed; caller must retain ownership for
     ///   retry via [`Node::defer_failed_scrub`].
-    fn depopulate(&self, run: Run) -> DepopulateOutcome {
+    fn depopulate(&self, run: Run, zeroed: &AtomicBool) -> DepopulateOutcome {
         let ps = page_size();
         let offset = Self::offset(run);
         let len = u64::from(run.pages) * ps;
@@ -682,13 +800,23 @@ impl Arena {
             }
         };
         if let Err(err) = &punched {
+            if zeroed.load(Ordering::Acquire) {
+                log::warn!(
+                    "cladefs: retrying punch of already-zeroed {run:?} of {:?}: {err}",
+                    self.id
+                );
+                return DepopulateOutcome::Zeroed;
+            }
             log::error!(
                 "cladefs: punching {run:?} of {:?} out: {err}: zeroing in place and retaining \
                  populated state for retry",
                 self.id
             );
             return match self.zero_range(offset, len) {
-                Ok(()) => DepopulateOutcome::Zeroed,
+                Ok(()) => {
+                    zeroed.store(true, Ordering::Release);
+                    DepopulateOutcome::Zeroed
+                }
                 Err(zero_err) => {
                     log::error!(
                         "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}",
@@ -698,6 +826,7 @@ impl Arena {
                 }
             };
         }
+        zeroed.store(false, Ordering::Release);
         // Room made, as a free makes it: relief's verdicts of before stand no more.
         let released = {
             let mut state = self.state.lock().unwrap();
@@ -812,11 +941,12 @@ impl Arena {
     }
 
     /// Punches `run`, which its state has being punched, out of its object, and tells its state.
-    /// When `populated` is `true` and hole-punching fails, falls back to overwriting the range
-    /// with zeros in place; if both punch and zero-overwrite fail, reclaims the slot back to held
-    /// state and enqueues it in [`Node::pending_scrub`] so uncleared bytes are never abandoned
-    /// (doc-26, Failure modes; review 291 findings 1683 & 1685). cladefs: a run not `populated`
-    /// was counted by nothing (board 14629). Returns `true` iff the punch freed the pages.
+    /// When `populated` is `true` and hole-punching fails, immediately overwrites the range with
+    /// zeros in place (to scrub plaintext) and reclaims the slot back to held state in
+    /// [`Node::pending_scrub`] so transient punch errors neither abandon uncleared bytes nor
+    /// permanently leak zeroed arena capacity (doc-26, Failure modes; review 291 #1683/#1685,
+    /// review 293 #1706). cladefs: a run not `populated` was counted by nothing (board 14629).
+    /// Returns `true` iff the punch freed the pages.
     fn punch(self: &Arc<Self>, run: Run, populated: bool) -> bool {
         let ps = page_size();
         let offset = Self::offset(run);
@@ -830,33 +960,38 @@ impl Arena {
         if let Err(err) = &punched {
             if populated {
                 log::error!(
-                    "cladefs: punching {run:?} of {:?} out: {err}: zeroing in place",
+                    "cladefs: punching {run:?} of {:?} out: {err}: zeroing in place and retaining \
+                     run for deferred punch retry",
                     self.id
                 );
-                if let Err(zero_err) = self.zero_range(offset, len) {
-                    log::error!(
-                        "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}: \
-                         retaining run for deferred scrub retry",
-                        self.id
-                    );
-                    self.state.lock().unwrap().reclaim_punching(run);
-                    self.node.punching.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
-                    self.node.pulse();
-                    let held = Arc::new(Held {
-                        arena: Arc::clone(self),
-                        run,
-                        run_populated: AtomicBool::new(true),
-                        listed: AtomicBool::new(true),
-                    });
-                    Arc::clone(&self.node).defer_failed_scrub(held);
-                    return false;
-                }
-            } else {
-                log::error!(
-                    "cladefs: punching {run:?} of {:?} out: {err}: its memory leaked",
-                    self.id
-                );
+                let zeroed = match self.zero_range(offset, len) {
+                    Ok(()) => true,
+                    Err(zero_err) => {
+                        log::error!(
+                            "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}",
+                            self.id
+                        );
+                        false
+                    }
+                };
+                self.state.lock().unwrap().reclaim_punching(run);
+                self.node.punching.fetch_sub(u64::from(run.pages), Ordering::Relaxed);
+                self.node.pulse();
+                let held = Arc::new(Held {
+                    arena: Arc::clone(self),
+                    run,
+                    run_populated: AtomicBool::new(true),
+                    listed: AtomicBool::new(true),
+                    zeroed: AtomicBool::new(zeroed),
+                    revoked_depopulate_claimed: AtomicBool::new(true),
+                });
+                Arc::clone(&self.node).defer_failed_scrub(held);
+                return false;
             }
+            log::error!(
+                "cladefs: punching unpopulated {run:?} of {:?} out: {err}: its memory leaked",
+                self.id
+            );
         }
         let released = self.state.lock().unwrap().punched(run, punched.is_ok(), populated);
         self.node.released(released);
@@ -924,6 +1059,14 @@ struct Held {
     /// cladefs: whether a VM process's memory backend installed its pages in the VM's page tables
     /// ([`PartSlab::list`], board 14630): freed, it is punched, which takes them out of those.
     listed: AtomicBool,
+    /// Whether this run's bytes have already been zero-overwritten after a failed punch, so
+    /// deferred retries only re-issue `punch` to reclaim arena capacity without rewriting zeros
+    /// (review 293 finding 1706).
+    zeroed: AtomicBool,
+    /// Single-owner claim ensuring revoked post-quarantine depopulation is scheduled at most once
+    /// per slab so a repeated `CachedExtent::revoke()` cannot bypass an in-flight quarantine wait
+    /// (review 293 finding 1705).
+    revoked_depopulate_claimed: AtomicBool,
 }
 
 /// Deferred depopulation handle captured under an extent lock via
@@ -954,7 +1097,7 @@ impl Held {
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            let outcome = self.arena.depopulate(self.run);
+            let outcome = self.arena.depopulate(self.run, &self.zeroed);
             if outcome != DepopulateOutcome::Punched {
                 self.run_populated.store(true, Ordering::Release);
             }
@@ -988,6 +1131,8 @@ impl PartSlab {
             run,
             run_populated: AtomicBool::new(populated),
             listed: AtomicBool::new(false),
+            zeroed: AtomicBool::new(false),
+            revoked_depopulate_claimed: AtomicBool::new(false),
         });
         Self { held: Some(held), staged: Default::default() }
     }
@@ -1004,9 +1149,11 @@ impl PartSlab {
     pub fn populate(&self, wait: Wait) -> Result<(), NoMemory> {
         let held = self.held();
         if held.run_populated.load(Ordering::Acquire) {
+            held.zeroed.store(false, Ordering::Release);
             return Ok(());
         }
         held.arena.populate(held.run, wait)?;
+        held.zeroed.store(false, Ordering::Release);
         held.run_populated.store(true, Ordering::Release);
         Ok(())
     }
@@ -1021,22 +1168,30 @@ impl PartSlab {
     }
 
     /// cladefs: punches this revoked slab's memory out once every staged VM process has
-    /// acknowledged unmapping it (via quarantine), retrying via `pending_scrub` if both punch and
-    /// zero-overwrite fail, while keeping the arena offset reserved by `self` until `self` is
-    /// dropped. Caller must guarantee this slab belongs to a permanently revoked extent that can
-    /// never be populated or refilled again (board 15260, review 283 #1632, review 291 #1677).
+    /// acknowledged unmapping it (via quarantine), retrying via `pending_scrub` until `Punched`
+    /// succeeds, while keeping the arena offset reserved by `self` until `self` is dropped.
+    /// Idempotent across repeated revocations via single-owner claim (board 15260, review 283
+    /// #1632, review 291 #1677, review 293 #1705).
     pub fn depopulate_after_quarantine(&self) {
+        let held = self.held();
+        if held.revoked_depopulate_claimed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let staged =
             std::mem::take(&mut *self.staged.lock().unwrap_or_else(|err| err.into_inner()));
-        quarantine::depopulate(Arc::clone(self.held()), staged);
+        quarantine::depopulate(Arc::clone(held), staged);
     }
 
     /// Captures the `(Held, staged)` pair of a still-populated revoked slab under a lock so the
     /// caller can execute [`PendingDepopulate::run`] outside the lock without risking concurrent
-    /// refill (review 291 finding 1677). Returns `None` if already depopulated.
+    /// refill or bypassing an already-scheduled quarantine handoff (review 291 #1677, review 293
+    /// #1705). Returns `None` if already depopulated or already claimed by an earlier revocation.
     pub fn prepare_revoked_depopulate(&self) -> Option<PendingDepopulate> {
         let held = self.held();
         if !held.run_populated.load(Ordering::Acquire) {
+            return None;
+        }
+        if held.revoked_depopulate_claimed.swap(true, Ordering::AcqRel) {
             return None;
         }
         let staged =
@@ -1222,6 +1377,15 @@ impl HostSlabs {
     /// Whether any deferred failed slab scrubs are currently queued for retry (review 291 #1684).
     pub fn has_pending_scrubs(&self) -> bool {
         self.node.get().is_some_and(|node| !node.pending_scrub.lock().unwrap().slabs.is_empty())
+    }
+
+    /// How long the eviction thread should wait before running a fallback scrub retry when no
+    /// dedicated scrub-retry thread is active (review 293 finding 1707).
+    pub(super) fn pending_scrub_wait(
+        &self,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        self.node.get().and_then(|node| node.pending_scrub_wait(now))
     }
 
     /// Retries any deferred failed slab scrubs on this host (review 291 finding 1684).
