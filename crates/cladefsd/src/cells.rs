@@ -1821,16 +1821,16 @@ async fn delete_alone(
     let _deleting = crate::migration::guard_delete(daemon, &key)?;
     let _deleting_promote = crate::promote::guard_delete(daemon, &key)?;
     // Refuse deleting a cell given up to a live migration, an unaccepted incoming migration
-    // (`Migrating::Receiving`), a forked ephemeral cell without a host journal entry, or a cell
-    // that already flipped to bucket-backed while `PROMOTING_MARKER` is still on disk (board
-    // 11530, board 14975, board 15089, review 323 #1893). An ephemeral cell still carrying
+    // (`Migrating::Receiving`), or a cell that already flipped to bucket-backed while
+    // `PROMOTING_MARKER` is still on disk (board 11530, board 14975, board 15089, review 323
+    // #1893, review 326 #1920, review 330 #1954). An ephemeral cell still carrying
     // `PROMOTING_MARKER` after a failed promotion proceeds into `OpenCell::delete_on`, which ends
     // any unpromoted `Head` (`end == 0`) or refuses with `EBUSY` if the bucket `Head` was already
     // promoted (`end > 0`) (board 15065).
     let check = path.clone();
     let host = daemon.host.clone();
     if blocking(move || {
-        check_ephemeral_owned(&host, &check, true)?;
+        check_ephemeral_owned(&host, &check, false)?;
         Ok(exists(&check.join(crate::migration::MARKER))?
             || (exists(&check.join(local_cell::PROMOTING_MARKER))?
                 && !local_cell::host_ephemeral(&check).unwrap_or(false)))
@@ -1891,14 +1891,16 @@ pub(super) async fn resize(
 }
 
 /// Refuses mutating or deleting an ephemeral cell directory whose host journal entry is still
-/// migrating (`Receiving` or `HandedOver`) or missing for a forked ephemeral cell (board 15089,
-/// review 323 #1893, review 326 #1922/#1923). Fails closed on description, checkpoint (including
-/// missing checkpoints), or journal I/O errors; when `allow_unmade` is true (deletion cleanup),
-/// incomplete unmade directories are allowed through.
+/// migrating (`Receiving` or `HandedOver`) or owned at another path (board 15089, review 323
+/// #1893, review 326 #1920/#1922/#1923, review 330 #1954). When `require_journal` is true
+/// (`PlaceCell`), also refuses forked ephemeral cells with no journal entry or missing checkpoints;
+/// when false (`DeleteCell` / `DropCell`), allows absent entries so deletion retries after
+/// `delete::cell` can remove the local directory and allows cleaning up `unmade` directories at a
+/// different path without touching another path's journal entry.
 fn check_ephemeral_owned(
     host: &cladefs_core::Host,
     path: &Path,
-    allow_unmade: bool,
+    require_journal: bool,
 ) -> Result<(), Errno> {
     let not_found = |err: &anyhow::Error| {
         err.chain().any(|cause| {
@@ -1907,13 +1909,24 @@ fn check_ephemeral_owned(
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
         })
     };
-    if allow_unmade {
+    let same_dir = |a: &Path, b: &Path| {
+        if a == b {
+            return true;
+        }
+        use host_fs::MetadataExt as _;
+        match (host_fs::metadata(a), host_fs::metadata(b)) {
+            (Ok(ma), Ok(mb)) => ma.dev() == mb.dev() && ma.ino() == mb.ino(),
+            _ => false,
+        }
+    };
+    let unmade = if require_journal {
+        false
+    } else {
         match local_cell::unmade_host_on(host.local(), path) {
-            Ok(true) => return Ok(()),
-            Ok(false) => {}
+            Ok(unmade) => unmade,
             Err(err) => return Err(stat_failed(path, err)),
         }
-    }
+    };
     let ephemeral = match local_cell::host_ephemeral(path) {
         Ok(ephemeral) => ephemeral,
         Err(err) if not_found(&err) => return Ok(()),
@@ -1952,8 +1965,16 @@ fn check_ephemeral_owned(
     };
     match cladefs_core::ephemeral_host::host_on(host) {
         Ok(eph) => match eph.entry(cell) {
-            Ok(Some(entry)) if entry.migrating.is_some() => Err(Errno::EBUSY),
-            Ok(Some(_)) => Ok(()),
+            Ok(Some(entry)) if same_dir(&entry.path, path) => {
+                if entry.migrating.is_some() {
+                    Err(Errno::EBUSY)
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(Some(_)) if unmade => Ok(()),
+            Ok(Some(_)) => Err(Errno::EBUSY),
+            Ok(None) if !require_journal => Ok(()),
             Ok(None) => {
                 if is_forked()? {
                     Err(Errno::EBUSY)
@@ -1966,6 +1987,7 @@ fn check_ephemeral_owned(
                 Err(Errno::EIO)
             }
         },
+        Err(_) if !require_journal => Ok(()),
         Err(_) => {
             if is_forked()? {
                 Err(Errno::EBUSY)
@@ -1985,7 +2007,7 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
         if exists(&path.join(crate::migration::MARKER))? {
             return Err(Errno::EBUSY);
         }
-        check_ephemeral_owned(&host, &path, false)?;
+        check_ephemeral_owned(&host, &path, true)?;
         OpenCell::place_on(&host, &path, token)
             .map_err(|err| errno_of(format_args!("placing {}", path.display()), err))
     })

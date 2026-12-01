@@ -302,6 +302,16 @@ impl IncomingEvents {
     }
 }
 
+/// Heartbeat state of one incoming migration under [`State::heard`] (board 5734, board 11653,
+/// review 330 #1955).
+enum Heard {
+    /// Active migration last heard at `at`, stamped with monotonic `prep_seq` `seq`.
+    Active { seq: u64, at: tokio::time::Instant },
+    /// Committed to refusal/retirement (reaper, abort, or supersede): `renew` must immediately
+    /// return `NOT_FOUND` even while `refuse` awaits bucket retirement.
+    Retiring,
+}
+
 /// Per-daemon migration state: outgoing ephemeral migrations from this host and incoming ephemeral
 /// migrations being taken here (Wave 4C.5, board 10774).
 pub(super) struct State {
@@ -315,8 +325,8 @@ pub(super) struct State {
     /// prunes entries prepared concurrently (board 11653).
     prep_seq: AtomicU64,
     /// When each migration being taken here was last heard of, by its ID, paired with its
-    /// `prep_seq` stamp (board 5734, board 11653).
-    heard: Mutex<HashMap<u64, (u64, tokio::time::Instant)>>,
+    /// `prep_seq` stamp (board 5734, board 11653, review 330 #1955).
+    heard: Mutex<HashMap<u64, Heard>>,
     /// The migrations this daemon, since it started, prepared to take, paired with their
     /// `prep_seq` stamp (board 5721, board 11653): what a migration staged before is written but
     /// not synced, which its host's restart may have lost part of, so that a migration being taken
@@ -1823,7 +1833,18 @@ pub(super) mod target {
     /// Notes migration `migration` heard of now (board 5734, board 11653).
     fn heard(daemon: &Daemon, migration: u64) {
         let seq = next_prep_seq(daemon);
-        daemon.migrations.heard.lock().unwrap().insert(migration, (seq, Instant::now()));
+        daemon
+            .migrations
+            .heard
+            .lock()
+            .unwrap()
+            .insert(migration, super::Heard::Active { seq, at: Instant::now() });
+    }
+
+    /// Marks `migration` committed to refusal/retirement under `heard` so concurrent `renew` calls
+    /// immediately return `NOT_FOUND` instead of acknowledging during retirement (review 330 #1955).
+    fn mark_retiring(daemon: &Daemon, migration: u64) {
+        daemon.migrations.heard.lock().unwrap().insert(migration, super::Heard::Retiring);
     }
 
     /// Runs `work`, a request's, to its end however its asker goes: a request cancelled leaves
@@ -2085,6 +2106,7 @@ pub(super) mod target {
                     )));
                 }
                 log::info!("cladefsd: migration {older:x} of {child} superseded by {migration:x}");
+                mark_retiring(&daemon, *older);
                 supersede(&host, found, origin, &bucket).await?;
                 superseded = Some((*older, found.path.clone(), staging(&found.path, *older)));
                 None
@@ -2546,6 +2568,7 @@ pub(super) mod target {
         let (moved_before, lacking) = checked.await?;
         if let Some(lacking) = lacking {
             log::warn!("cladefsd: refusing migration {migration:x}: {lacking}");
+            mark_retiring(&daemon, migration);
             refuse(&daemon, &host, &entry, Errno::EAGAIN, &format!("hand-over refused: {lacking}"))
                 .await?;
             return Ok(false);
@@ -2719,6 +2742,7 @@ pub(super) mod target {
         let _cell_hold = crate::cells::hold_cell_alone(&daemon, &entry.path)
             .await
             .map_err(|errno| status("holding the cell directory", errno))?;
+        mark_retiring(&daemon, migration);
         refuse(&daemon, &host, &entry, Errno::EAGAIN, "migration aborted by source").await?;
         count(&COUNTS.taken_given_up, 1);
         Ok(())
@@ -2790,16 +2814,21 @@ pub(super) mod target {
     }
 
     /// Notes migration `migration` goes on, its source there still: `NOT_FOUND` if this host
-    /// takes it no more (board 5734).
+    /// takes it no more or has already committed to retiring it (board 5734, review 330 #1955).
     pub(crate) fn renew(daemon: &Daemon, migration: u64) -> Result<(), Status> {
-        let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
-            return Err(Status::not_found(format!("no migration {migration:x}")));
-        };
-        if local_cell::upload::blocking(|| host.receiving(migration)).map_err(journal)?.is_none() {
+        if ephemeral_host::host_on(&daemon.host).is_err() {
             return Err(Status::not_found(format!("no migration {migration:x}")));
         }
-        heard(daemon, migration);
-        Ok(())
+        let mut heard = daemon.migrations.heard.lock().unwrap();
+        match heard.get_mut(&migration) {
+            Some(super::Heard::Active { at, .. }) => {
+                *at = tokio::time::Instant::now();
+                Ok(())
+            }
+            Some(super::Heard::Retiring) | None => {
+                Err(Status::not_found(format!("no migration {migration:x}")))
+            }
+        }
     }
 
     /// Forgets this host accepted migration `migration`: its source let the cell go, and asks no
@@ -2869,14 +2898,17 @@ pub(super) mod target {
             .retain(|migration, (seq, _)| *seq > cutoff || all_taken.contains(migration));
         let ephemeral_idle: Vec<u64> = {
             let mut heard = daemon.migrations.heard.lock().unwrap();
-            heard.retain(|migration, (seq, _)| *seq > cutoff || all_taken.contains(migration));
+            heard.retain(|migration, state| match state {
+                super::Heard::Active { seq, .. } => *seq > cutoff || all_taken.contains(migration),
+                super::Heard::Retiring => all_taken.contains(migration),
+            });
             let now = tokio::time::Instant::now();
-            let mut quiet = |migration: &u64| {
-                let (_, last) = heard.entry(*migration).or_insert_with(|| {
-                    let seq = next_prep_seq(daemon);
-                    (seq, now)
-                });
-                now - *last >= idle
+            let mut quiet = |migration: &u64| match heard.entry(*migration).or_insert_with(|| {
+                let seq = next_prep_seq(daemon);
+                super::Heard::Active { seq, at: now }
+            }) {
+                super::Heard::Active { at, .. } => now - *at >= idle,
+                super::Heard::Retiring => true,
             };
             ephemeral_taken.into_iter().filter(|m| quiet(m)).collect()
         };
@@ -2885,11 +2917,19 @@ pub(super) mod target {
             let _cell_hold = crate::cells::hold_cell_alone(daemon, &entry.path)
                 .await
                 .map_err(|errno| status("holding the cell directory", errno))?;
-            // Heard of while this waited its turn on `taking` or `hold_cell_alone` (review 326
-            // #1921).
-            let last = daemon.migrations.heard.lock().unwrap().get(&migration).map(|(_, t)| *t);
-            if last.is_some_and(|last| last.elapsed() < idle) {
-                continue;
+            // Atomically check whether `migration` was renewed while waiting for `taking` or
+            // `hold_cell_alone` (review 326 #1921) and mark it `Retiring` under the `heard` lock
+            // before awaiting bucket retirement in `refuse` so no concurrent `renew` can
+            // acknowledge it after expiry (review 330 #1955).
+            {
+                let mut heard = daemon.migrations.heard.lock().unwrap();
+                if matches!(
+                    heard.get(&migration),
+                    Some(super::Heard::Active { at, .. }) if at.elapsed() < idle
+                ) {
+                    continue;
+                }
+                heard.insert(migration, super::Heard::Retiring);
             }
             log::warn!(
                 "cladefsd: migration {migration:x} of {} idle {idle:?}: given up",
@@ -4014,7 +4054,12 @@ pub(super) mod target {
             let stale_id = 0xdead_beef;
             let stale_seq = next_prep_seq(&daemon);
             daemon.migrations.prepared.lock().unwrap().insert(stale_id, stale_seq);
-            daemon.migrations.heard.lock().unwrap().insert(stale_id, (stale_seq, Instant::now()));
+            daemon
+                .migrations
+                .heard
+                .lock()
+                .unwrap()
+                .insert(stale_id, super::Heard::Active { seq: stale_seq, at: Instant::now() });
 
             let eph_id = 0x11653_e;
             let eph_cell = root.join("vm-eph");
@@ -4328,8 +4373,9 @@ pub(super) mod target {
             );
             assert!(cell.exists(), "refused DropCell must leave Receiving cell directory intact");
             // A daemon restarted with a fresh ephemeral journal (missing the fork's ownership
-            // entry) must also refuse `PrepareEphemeralPromotion`, `DropCell`, and `PlaceCell`
-            // with `EBUSY` (review 323 #1894).
+            // entry) must also refuse `PrepareEphemeralPromotion` and `PlaceCell` with `EBUSY`
+            // (review 323 #1894; `DropCell` allows absent entries so deletion retries after
+            // `delete::cell` do not strand the local directory, review 326 #1920).
             let fresh_daemon = Daemon::new();
             let fresh_journal_dir = dir.path().join("fresh-ephemeral");
             let _fresh_eph =
@@ -4342,14 +4388,17 @@ pub(super) mod target {
                 "PrepareEphemeralPromotion must refuse a fork with no journal entry with EBUSY"
             );
             assert_eq!(
-                runtime.block_on(crate::cells::drop_here(&fresh_daemon, cell.clone())),
-                Err(Errno::EBUSY),
-                "DropCell must refuse a fork with no journal entry"
-            );
-            assert_eq!(
                 runtime.block_on(crate::cells::place(&fresh_daemon, cell.clone(), 99)),
                 Err(Errno::EBUSY),
                 "PlaceCell must refuse a fork with no journal entry"
+            );
+            // Renewing a migration already marked retiring must fail with `NOT_FOUND` (review 330
+            // #1955).
+            mark_retiring(&daemon, m1);
+            assert_eq!(
+                renew(&daemon, m1).err().map(|s| s.code()),
+                Some(tonic::Code::NotFound),
+                "renew must return NOT_FOUND once retirement begins"
             );
             let opened = runtime
                 .block_on(cladefs_core::Opening::here_on(daemon.host.clone()).unwrap().open(&cell));
