@@ -668,7 +668,7 @@ pub(crate) async fn list_delimited_page(
 
 /// cladefs: whether any direct child object immediately under `prefix` satisfies `matches`
 /// ([`Bucket::list_any`], review 344 #2058, review 346 #2062/#2063).
-pub(crate) async fn list_any(
+pub async fn list_any(
     bucket: &impl Bucket,
     prefix: &str,
     matches: &(dyn Fn(&str) -> bool + Send + Sync),
@@ -1550,18 +1550,6 @@ mod tests {
         assert_eq!(read("key", size..size + 1), Err(Unread::Past(past)));
         assert_eq!(read("key", 5..5), Ok(Some(Vec::new())));
         assert_eq!(read("gone", 0..10), Ok(None));
-    }
-
-    /// Review 346 #2062: `list_any` inspects only direct children of `prefix` across all backends
-    /// (never matching nested keys containing `/` after `prefix`).
-    #[test]
-    fn list_any_matches_only_immediate_level_keys() {
-        let memory = std::sync::Arc::new(object_store::memory::InMemory::new());
-        let bucket = crate::object_bucket::ObjectBucket::new(memory, "");
-        block_on(bucket.put("p/sub/k", Bytes::from_static(b"x"), PutMode::Create)).unwrap();
-        assert_eq!(block_on(list_any(&bucket, "p/", &|k| k == "p/sub/k")), Ok(false));
-        block_on(bucket.put("p/direct", Bytes::from_static(b"y"), PutMode::Create)).unwrap();
-        assert_eq!(block_on(list_any(&bucket, "p/", &|k| k == "p/direct")), Ok(true));
     }
 
     /// Review 346 #2063: a transient listing error on page 2 retries page 2 with its continuation

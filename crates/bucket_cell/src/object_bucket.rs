@@ -1695,34 +1695,38 @@ impl ObjectBucket {
             // cloud listings (review 344 #2058, review 346 #2062).
             let mut failures = 0;
             loop {
-                let backend = self.backend.clone();
-                let path = self.prefix_path(prefix);
-                let timed = self.counts.request(Request::List, path.as_ref());
-                let mut stream = backend.list(path.as_ref());
-                let mut seen = 0usize;
-                let mut found = false;
-                let mut err = None;
-                while let Some(item) = stream.next().await {
-                    let meta = match item {
-                        Ok(meta) => meta,
-                        Err(e) => {
-                            err = Some(e);
+                // Scope each attempt so `timed` and `stream` drop before retry backoff
+                // (review 347 #2066).
+                let step = {
+                    let backend = self.backend.clone();
+                    let path = self.prefix_path(prefix);
+                    let timed = self.counts.request(Request::List, path.as_ref());
+                    let mut stream = backend.list(path.as_ref());
+                    let mut seen = 0usize;
+                    let mut found = false;
+                    let mut err = None;
+                    while let Some(item) = stream.next().await {
+                        let meta = match item {
+                            Ok(meta) => meta,
+                            Err(e) => {
+                                err = Some(e);
+                                break;
+                            }
+                        };
+                        seen += 1;
+                        let key = self.key(meta.location.as_ref());
+                        if key.strip_prefix(prefix).is_some_and(|rest| !rest.contains('/'))
+                            && matches(key)
+                        {
+                            found = true;
                             break;
                         }
-                    };
-                    seen += 1;
-                    let key = self.key(meta.location.as_ref());
-                    if key.strip_prefix(prefix).is_some_and(|rest| !rest.contains('/'))
-                        && matches(key)
-                    {
-                        found = true;
-                        break;
                     }
-                }
-                timed.span.set_count(crate::trace::OBJECTS, seen as u64);
-                let step = match err {
-                    Some(e) => timed.answered(Err(e), |_| 0),
-                    None => timed.answered(Ok(found), |_| 0),
+                    timed.span.set_count(crate::trace::OBJECTS, seen as u64);
+                    match err {
+                        Some(e) => timed.answered(Err(e), |_| 0),
+                        None => timed.answered(Ok(found), |_| 0),
+                    }
                 };
                 match step {
                     Ok(found) => return Ok(found),
@@ -5310,5 +5314,24 @@ pub(crate) mod tests {
                 "cross-bucket evidence::write must encode v35 in storage-1 member bucket"
             );
         });
+    }
+
+    /// Review 346 #2062 / Review 347 #2065: `ObjectBucket::list_any` inspects only direct children
+    /// of `prefix` across all backends (never matching nested keys containing `/` after `prefix`).
+    #[test]
+    fn list_any_matches_only_immediate_level_keys() {
+        use futures::executor::block_on;
+        let memory = Arc::new(object_store::memory::InMemory::new());
+        let bucket = ObjectBucket::new(memory, "");
+        block_on(bucket.put("p/sub/k", bytes::Bytes::from_static(b"x"), PutMode::Create)).unwrap();
+        assert_eq!(
+            block_on(crate::bucket::list_any(&bucket, "p/", &|k| k == "p/sub/k")),
+            Ok(false)
+        );
+        block_on(bucket.put("p/direct", bytes::Bytes::from_static(b"y"), PutMode::Create)).unwrap();
+        assert_eq!(
+            block_on(crate::bucket::list_any(&bucket, "p/", &|k| k == "p/direct")),
+            Ok(true)
+        );
     }
 }

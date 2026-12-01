@@ -504,12 +504,16 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
     ) -> Result<bool, crate::bucket::Refused> {
-        let mut failures = 0;
-        let member = loop {
-            match self.member(prefix).await {
-                Ok(member) => break member,
-                Err(error) => crate::bucket::failed(self, &mut failures, error, prefix).await?,
+        // Resolve the target member through `own_number_answered` / `numbered_answered` so
+        // permanent resolution errors (such as `NoBucket`) fail fast rather than retrying forever
+        // (review 347 #2064).
+        let member = match (&self.route, layout::routed_to(prefix)) {
+            (Some(route), Some(number))
+                if self.own_number_answered(route).await? != Some(number) =>
+            {
+                Some(self.numbered_answered(number, prefix).await?)
             }
+            _ => None,
         };
         match member {
             Some(member) => member.list_any(prefix, matches).await,
@@ -1383,6 +1387,19 @@ mod tests {
         let routed = RoutedBucket::new(home, Arc::new(MissingMember));
         let unknown = layout::CellId { tenant: 1, id: (99u64 << 48) | 1 };
         let res = block_on(routed.storage_for(unknown));
+        assert!(res.is_err(), "expected fast error for unrecorded member bucket 99, got {res:?}");
+    }
+
+    /// Review 347 #2064: `RoutedBucket::list_any` must propagate permanent member-resolution
+    /// errors (`NoBucket`) immediately instead of retrying forever.
+    #[test]
+    fn list_any_fails_fast_on_unknown_member_bucket() {
+        let home = Arc::new(FailOnSpin(Scripted::new("")));
+        block_on(crate::identity::format(&home.0.objects, &Default::default())).unwrap();
+        let routed = RoutedBucket::new(home, Arc::new(MissingMember));
+        let unknown = layout::CellId { tenant: 1, id: (99u64 << 48) | 1 };
+        let prefix = layout::origin(unknown, 1);
+        let res = block_on(crate::bucket::list_any(&routed, &prefix, &|_| true));
         assert!(res.is_err(), "expected fast error for unrecorded member bucket 99, got {res:?}");
     }
 
