@@ -495,6 +495,52 @@ pub fn deleting_host(path: &Path) -> std::io::Result<bool> {
     host_fs::exists(path.join(DELETED))
 }
 
+/// cladefs: durably commits `cell_dir` to deletion by renaming `store` to `store.deleted` and
+/// syncing `cell_dir` before any external reference (e.g. an ephemeral cell's parent GC reference)
+/// is retired, so a crash or failure mid-retirement never leaves the cell openable (review 337
+/// #2006/#2007).
+pub fn commit_delete_host(cell_dir: &Path) -> std::io::Result<()> {
+    let from = cell_dir.join(DESCRIPTION);
+    let to = cell_dir.join(DELETED);
+    match host_fs::rename(&from, &to) {
+        Ok(()) => host_fs::sync_dir(cell_dir),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if host_fs::exists(&to)? {
+                host_fs::sync_dir(cell_dir)?;
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// cladefs: if `cell_dir` has a `store.deleted` description (a deletion committed by
+/// [`commit_delete_host`] or [`remove_cell_dir_on`]) for an ephemeral cell, returns its `CellId`;
+/// returns `Ok(None)` if `store.deleted` is absent or belongs to a bucket-backed cell. Refuses
+/// symlinks, non-regular files, and oversized descriptions (review 337 #2006/#2007).
+pub fn host_deleted_ephemeral_cell(cell_dir: &Path) -> Result<Option<CellId>, Error> {
+    let deleted = cell_dir.join(DELETED);
+    let text = match read_bounded_description(&deleted) {
+        Ok(text) => text,
+        Err(err)
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(
+                err.context(format!("reading {}'s deleted description", cell_dir.display()))
+            );
+        }
+    };
+    let parsed = CellFile::parse(&text)?;
+    Ok(parsed.ephemeral.then_some(parsed.cell))
+}
+
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;

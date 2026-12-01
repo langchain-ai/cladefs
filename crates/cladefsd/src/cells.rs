@@ -1142,6 +1142,12 @@ pub(super) fn unmade_on(host: &cladefs_core::Host, path: &Path) -> Result<bool, 
 
 /// Removes what a cell's making, or a fork's, left at `path` on `host`, unmade.
 pub(super) fn removed_if_unmade_on(host: &cladefs_core::Host, path: &Path) -> Result<(), Errno> {
+    // A directory carrying `store.deleted` is an in-progress deletion, not an unmade creation:
+    // keep it in place so `CreateCell` returns `EEXIST` until `DropCell`/`DeleteCell` finishes
+    // retirement and cleanup (review 337 #2005/#2006).
+    if local_cell::deleting_host(path).map_err(|err| stat_failed(path, err))? {
+        return Ok(());
+    }
     if !unmade_on(host, path)? {
         return Ok(());
     }
@@ -1807,9 +1813,10 @@ pub(super) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(),
     delete_alone(daemon, path, None).await
 }
 
-/// Peeks the ephemeral `CellId` of `path`, returning `Ok(None)` if absent or non-ephemeral. Used
-/// to acquire `migration::target::taking(child)` before `hold_alone(path)` without inverting lock
-/// order (review 331 #1953/#1957).
+/// Peeks the ephemeral `CellId` of `path` (from `store`, or from `store.deleted` when resuming an
+/// interrupted ephemeral deletion), returning `Ok(None)` if absent or non-ephemeral. Used to
+/// acquire `migration::target::taking(child)` before `hold_alone(path)` without inverting lock
+/// order (review 331 #1953/#1957, review 337 #2005/#2006).
 async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, Errno> {
     let peek = path.to_owned();
     blocking(move || {
@@ -1823,14 +1830,30 @@ async fn peek_ephemeral_child(path: &Path) -> Result<Option<CellId>, Errno> {
         match local_cell::host_ephemeral(&peek) {
             Ok(true) => match local_cell::host_cell(&peek) {
                 Ok(cell) => Ok(Some(cell)),
-                Err(err) if not_found(&err) => Ok(None),
+                Err(err) if not_found(&err) => match local_cell::host_deleted_ephemeral_cell(&peek)
+                {
+                    Ok(cell) => Ok(cell),
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: reading {} deleted description: {err:#}",
+                            peek.display()
+                        );
+                        Err(Errno::EIO)
+                    }
+                },
                 Err(err) => {
                     log::warn!("cladefsd: reading {} cell id: {err:#}", peek.display());
                     Err(Errno::EIO)
                 }
             },
             Ok(false) => Ok(None),
-            Err(err) if not_found(&err) => Ok(None),
+            Err(err) if not_found(&err) => match local_cell::host_deleted_ephemeral_cell(&peek) {
+                Ok(cell) => Ok(cell),
+                Err(err) => {
+                    log::warn!("cladefsd: reading {} deleted description: {err:#}", peek.display());
+                    Err(Errno::EIO)
+                }
+            },
             Err(err) => {
                 log::warn!("cladefsd: reading {} description: {err:#}", peek.display());
                 Err(Errno::EIO)
@@ -1877,9 +1900,25 @@ async fn delete_alone(
     let host = daemon.host.clone();
     if blocking(move || {
         check_ephemeral_owned(&host, &check, false)?;
-        Ok(exists(&check.join(crate::migration::MARKER))?
-            || (exists(&check.join(local_cell::PROMOTING_MARKER))?
-                && !local_cell::host_ephemeral(&check).unwrap_or(false)))
+        let promoting_blocks = if exists(&check.join(local_cell::PROMOTING_MARKER))? {
+            if exists(&check.join(local_cell::DESCRIPTION))? {
+                match local_cell::host_ephemeral(&check) {
+                    Ok(ephemeral) => !ephemeral,
+                    Err(err) => {
+                        log::warn!("cladefsd: reading {} description: {err:#}", check.display());
+                        return Err(Errno::EIO);
+                    }
+                }
+            } else {
+                // Once `delete_on` has passed `delete_unpromoted` and renamed `store` to
+                // `store.deleted`, a leftover `PROMOTING_MARKER` must not block retries from
+                // finishing removal (review 337 #2009).
+                !local_cell::deleting_host(&check).map_err(|err| stat_failed(&check, err))?
+            }
+        } else {
+            false
+        };
+        Ok(exists(&check.join(crate::migration::MARKER))? || promoting_blocks)
     })
     .await?
     {
@@ -1937,8 +1976,8 @@ pub(super) async fn resize(
 }
 
 /// Whether `a` and `b` refer to the same directory, propagating non-`NotFound` stat errors
-/// (review 331 #1960).
-fn same_dir_checked(a: &Path, b: &Path) -> Result<bool, Errno> {
+/// (review 331 #1960, review 337 #2008).
+pub(crate) fn same_dir_checked(a: &Path, b: &Path) -> Result<bool, Errno> {
     if a == b {
         return Ok(true);
     }
@@ -1957,12 +1996,11 @@ fn same_dir_checked(a: &Path, b: &Path) -> Result<bool, Errno> {
 }
 
 /// Refuses mutating or deleting an ephemeral cell directory whose host journal entry is still
-/// migrating (`Receiving` or `HandedOver`) or owned at another path (board 15089, review 323
-/// #1893, review 326 #1920/#1922/#1923, review 331 #1954/#1960). When `require_journal` is true
-/// (`PlaceCell`), also refuses forked ephemeral cells with no journal entry or missing checkpoints;
-/// when false (`DeleteCell` / `DropCell`), allows absent entries (matching `host_cell::delete_on`
-/// so retries after `delete::cell` succeed) and allows cleaning up `unmade` directories at another
-/// path without touching that path's journal entry.
+/// migrating (`Receiving` or `HandedOver`), owned at another path, or absent for an intact forked
+/// cell (board 15089, review 323 #1893, review 326 #1920/#1922/#1923, review 331 #1954/#1960,
+/// review 337 #2006/#2007). Interrupted deletions commit `store -> store.deleted` before retiring
+/// the journal entry so retries resume without an active `store`, while `unmade` directories
+/// (`require_journal == false`) remain removable without touching another path's journal entry.
 fn check_ephemeral_owned(
     host: &cladefs_core::Host,
     path: &Path,
@@ -1985,7 +2023,39 @@ fn check_ephemeral_owned(
     };
     let ephemeral = match local_cell::host_ephemeral(path) {
         Ok(ephemeral) => ephemeral,
-        Err(err) if not_found(&err) => return Ok(()),
+        Err(err) if not_found(&err) => {
+            if !require_journal {
+                match local_cell::host_deleted_ephemeral_cell(path) {
+                    Ok(Some(cell)) => {
+                        if let Ok(eph) = cladefs_core::ephemeral_host::host_on(host) {
+                            match eph.entry(cell) {
+                                Ok(Some(entry)) if same_dir_checked(&entry.path, path)? => {
+                                    if entry.migrating.is_some() {
+                                        return Err(Errno::EBUSY);
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(err) => {
+                                    log::warn!(
+                                        "cladefsd: reading ephemeral journal for {cell}: {err:#}"
+                                    );
+                                    return Err(Errno::EIO);
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: reading {} deleted description: {err:#}",
+                            path.display()
+                        );
+                        return Err(Errno::EIO);
+                    }
+                }
+            }
+            return Ok(());
+        }
         Err(err) => {
             log::warn!("cladefsd: reading {} description: {err:#}", path.display());
             return Err(Errno::EIO);
@@ -2026,7 +2096,7 @@ fn check_ephemeral_owned(
             }
             Ok(Some(_)) if unmade => Ok(()),
             Ok(Some(_)) => Err(Errno::EBUSY),
-            Ok(None) if !require_journal => Ok(()),
+            Ok(None) if unmade => Ok(()),
             Ok(None) => {
                 if is_forked()? {
                     Err(Errno::EBUSY)
@@ -2039,7 +2109,7 @@ fn check_ephemeral_owned(
                 Err(Errno::EIO)
             }
         },
-        Err(_) if !require_journal => Ok(()),
+        Err(_) if unmade => Ok(()),
         Err(_) => {
             if is_forked()? {
                 Err(Errno::EBUSY)

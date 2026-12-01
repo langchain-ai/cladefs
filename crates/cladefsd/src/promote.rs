@@ -349,13 +349,20 @@ fn read_meta(daemon: &Daemon, path: &Path) -> Result<EphemeralMeta, Status> {
                 control_errno(Errno::EIO)
             })?;
             match entry {
-                Some(e) if e.migrating.is_some() => {
+                Some(e)
+                    if crate::cells::same_dir_checked(&e.path, path).map_err(control_errno)? =>
+                {
+                    if e.migrating.is_some() {
+                        return Err(control_errno(Errno::EBUSY));
+                    }
+                }
+                Some(_) => {
                     return Err(control_errno(Errno::EBUSY));
                 }
                 None if origin.is_some() => {
                     return Err(control_errno(Errno::EBUSY));
                 }
-                _ => {}
+                None => {}
             }
         }
         Err(Errno::ENOTSUP) if origin.is_none() => {}

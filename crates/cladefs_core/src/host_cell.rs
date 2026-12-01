@@ -1458,10 +1458,14 @@ pub async fn open_ephemeral_on(
         match LocalCell::peek_bucket(&dir) {
             Ok((cell, _)) => match crate::ephemeral_host::host_on(host) {
                 Ok(eph) => match eph.entry(cell)? {
-                    Some(entry) if entry.migrating.is_some() => {
+                    Some(entry) if same_dir(&entry.path, path).map_err(anyhow::Error::from)? => {
+                        if entry.migrating.is_some() {
+                            return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
+                        }
+                    }
+                    Some(_) => {
                         return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
                     }
-                    Some(_) => {}
                     None if is_forked_ephemeral(&dir)? => {
                         return Err(Failure::from(anyhow::Error::new(Errno::EBUSY)));
                     }
@@ -1665,14 +1669,24 @@ pub async fn delete_on(
                 Err(err) => return Err(err.into()),
             };
             let standalone = checkpoint.as_ref().is_some_and(|c| c.parent().is_none());
-            if owned_entry.is_none()
-                && !standalone
-                && let Some(errno) = journal_err
-                && checkpoint.is_some()
-            {
-                return Err(Failure::msg(format!(
-                    "deleting ephemeral cell {cell}: no CLADEFSD_EPHEMERAL: {errno}"
-                )));
+            // An intact (`!unmade`) forked ephemeral cell without a matching owned journal entry
+            // (fresh journal or `CLADEFSD_EPHEMERAL` unset) must not be deleted: interrupted
+            // deletions commit `store -> store.deleted` before retiring the journal entry and
+            // resume through the `store.deleted` branch below (review 337 #2006/#2007).
+            if owned_entry.is_none() && !standalone && !unmade {
+                if let Some(errno) = journal_err {
+                    return Err(Failure::Local(Arc::new(
+                        anyhow::Error::new(Errno::EBUSY).context(format!(
+                            "deleting ephemeral cell {cell}: no CLADEFSD_EPHEMERAL: {errno}"
+                        )),
+                    )));
+                }
+                return Err(Failure::Local(Arc::new(anyhow::Error::new(Errno::EBUSY).context(
+                    format!(
+                        "ephemeral fork {cell} at {} has no owning journal entry",
+                        dir.display()
+                    ),
+                ))));
             }
             // 2. Clean up any unpromoted staged bucket head (ONLY for cells owned here: owned
             //    journal entry or standalone cell, review 331 #1959) and refuse deleting if
@@ -1736,14 +1750,65 @@ pub async fn delete_on(
                     None => {}
                 }
             }
-            // 3. Retire the owned journal entry's bucket reference and journal record before
-            //    `remove_cell_dir_on` deletes the local directory.
+            // 3. Durably commit `store -> store.deleted` BEFORE retiring the parent reference so a
+            //    failure or crash between `unrefer_ephemeral` and journal unlink can never leave a
+            //    fork openable after losing its parent GC protection (review 337 #2006/#2007).
             if let Some((eph, existing)) = owned_entry {
+                upload::blocking(|| local_cell::commit_delete_host(dir))
+                    .map_err(anyhow::Error::from)?;
                 eph.retire(&existing).await.map_err(|err| Failure::msg(format!("{err:#}")))?;
             }
             Ok(())
         })
         .await;
+    }
+    // Retry of an ephemeral deletion whose `store` was already renamed to `store.deleted` before
+    // retirement or `remove_cell_dir_on` finished: complete any pending journal/reference
+    // retirement for this directory before finishing directory removal (review 337 #2006/#2007).
+    let described = upload::blocking(|| host_fs::exists(path.join(local_cell::DESCRIPTION)))
+        .map_err(Error::new)?;
+    if !described
+        && let Some(cell) = upload::blocking(|| local_cell::host_deleted_ephemeral_cell(path))
+            .map_err(Error::new)?
+    {
+        match crate::ephemeral_host::host_on(host_ctx) {
+            Ok(eph) => {
+                let existing = upload::blocking(|| eph.entry(cell)).map_err(Error::new)?;
+                if let Some(existing) = existing
+                    && upload::blocking(|| same_dir(&existing.path, path)).map_err(Error::new)?
+                {
+                    if existing.migrating.is_some() {
+                        return Err(Errno::EBUSY.into());
+                    }
+                    eph.retire(&existing).await.map_err(Error::new)?;
+                }
+            }
+            Err(errno) => {
+                let checkpoint = upload::blocking(|| {
+                    local_cell::host_local_checkpoint_on(host_ctx.local(), path)
+                });
+                let forked = match checkpoint {
+                    Ok(Some(cp)) => cp.parent().is_some(),
+                    Ok(None) => false,
+                    Err(err)
+                        if err.chain().any(|cause| {
+                            cause
+                                .downcast_ref::<std::io::Error>()
+                                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                        }) =>
+                    {
+                        false
+                    }
+                    Err(err) => return Err(Error::new(err)),
+                };
+                if forked {
+                    return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
+                        "deleting ephemeral cell {cell}: no CLADEFSD_EPHEMERAL: {errno}"
+                    ))));
+                }
+            }
+        }
+        return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;
     }
     // As this copy's placement, or this host's, deletes it: not from under a later one (`ESTALE`).
     // A cell at a version deletes nothing in the bucket: the version is its cell's.
