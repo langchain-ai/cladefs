@@ -256,6 +256,14 @@ pub(crate) fn is_disk_io_error(err: &io::Error) -> bool {
     ) || matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe)
 }
 
+/// Number of per-key lock stripes coordinating `Cache::adopt` and `Cache::settle_superseding`
+/// across the full mark/drop/unmark lifecycle (review 354 #2082).
+const MARKER_LOCK_STRIPES: usize = 64;
+
+fn new_marker_locks() -> Box<[Mutex<()>; MARKER_LOCK_STRIPES]> {
+    Box::new(std::array::from_fn(|_| Mutex::new(())))
+}
+
 /// The cache's lock is held only to change what it keeps, not across its files' I/O: a part's
 /// write, or its eviction, is done outside it, the part busy meanwhile, and an object's file
 /// removed, or replaced by one adopted, so too, the object's key removing; neither is kept or read
@@ -265,14 +273,6 @@ pub(crate) fn is_disk_io_error(err: &io::Error) -> bool {
 /// [`HostDisk`]): bucket fetches distribute across healthy shards by capacity-weighted rendezvous
 /// hashing, while adoptions (`adopt`) route directly to the shard on the source file's filesystem
 /// so `rename(2)` never crosses filesystems (`EXDEV`), and lookups check shard indices in memory.
-/// Number of per-key lock stripes coordinating `Cache::adopt` and `Cache::settle_superseding`
-/// across the full mark/drop/unmark lifecycle (review 354 #2082).
-const MARKER_LOCK_STRIPES: usize = 64;
-
-fn new_marker_locks() -> Box<[Mutex<()>; MARKER_LOCK_STRIPES]> {
-    Box::new(std::array::from_fn(|_| Mutex::new(())))
-}
-
 #[derive(Debug)]
 pub struct Cache {
     shards: Vec<Shard>,
@@ -386,6 +386,11 @@ struct Index {
     by_use: BTreeMap<u64, (String, u64)>,
     /// The objects whose files are being removed, or replaced by one adopted.
     removing: HashSet<String>,
+    /// Keys currently owned by an in-flight `Evicted::Remove` inside [`Shard::evict`]:
+    /// [`Shard::drain_superseded`] treats these as busy so it never unlinks or clears `removing` /
+    /// `superseded` while the eviction still owns the path or its rollback payload (review 355
+    /// #2089).
+    evicting: HashSet<String>,
     /// Keys currently in `removing` that were superseded by another shard's adoption while an
     /// eviction was in flight: prevents failed-unlink rollback from restoring the stale copy and
     /// keeps `removing` held until durable removal drains (review 354 #2083).
@@ -469,6 +474,7 @@ impl Index {
             objects: HashMap::new(),
             by_use: BTreeMap::new(),
             removing: HashSet::new(),
+            evicting: HashSet::new(),
             superseded: HashSet::new(),
             clock: 0,
             epoch: 0,
@@ -574,6 +580,7 @@ impl Index {
     /// the shard was not invalidated meanwhile (board 15049, review 353 #2077).
     fn evict_object(&mut self, key: &str) -> Option<Evicted> {
         let (parts, kept_parts) = self.take_idle_object(key)?;
+        self.evicting.insert(key.to_owned());
         Some(Evicted::Remove {
             key: key.to_owned(),
             rollback: Some((self.epoch, parts, kept_parts)),
@@ -697,6 +704,7 @@ impl Index {
         }
         self.objects.remove(key);
         self.removing.insert(key.to_owned());
+        self.evicting.insert(key.to_owned());
         Some(Evicted::Remove { key: key.to_owned(), rollback: None })
     }
 }
@@ -1169,9 +1177,10 @@ impl Shard {
         for key in batch {
             let busy = {
                 let mut kept = self.kept.lock().unwrap();
-                // Busy: forgotten, its file goes once done (`Index::release`); or kept anew, once
-                // it was. Either way its marker stays until a later drain, or the next opening.
-                if kept.objects.contains_key(&key) {
+                // Busy: forgotten, its file goes once done (`Index::release`); kept anew; or owned
+                // by an in-flight `Evicted::Remove` inside `Shard::evict` (review 355 #2089).
+                // Either way its marker stays until a later drain, or the next opening.
+                if kept.objects.contains_key(&key) || kept.evicting.contains(&key) {
                     true
                 } else {
                     kept.removing.insert(key.clone());
@@ -1234,6 +1243,12 @@ impl Shard {
             self.needs_marker_settle.store(true, Ordering::Release);
             log::warn!("cladefs: removing {}: {err}", path.display());
         }
+    }
+
+    /// Whether this shard still carries a superseding marker for `key` on disk (review 355 #2090).
+    fn has_superseding_marker(&self, key: &str) -> bool {
+        let path = self.superseding.join(marker_name(key));
+        !matches!(host_fs::metadata(&path), Err(err) if err.kind() == io::ErrorKind::NotFound)
     }
 
     /// The keys it marked superseding ([`Shard::mark_superseding`]), those of names no marker's
@@ -1569,13 +1584,18 @@ impl Shard {
                             {
                                 self.health.on_io_error(&self.files.dir, &err);
                                 done = done.and(Err(err));
-                                self.kept.lock().unwrap().superseded.remove(&key);
+                                {
+                                    let mut kept = self.kept.lock().unwrap();
+                                    kept.evicting.remove(&key);
+                                    kept.superseded.remove(&key);
+                                }
                                 self.queue_pending_forget(&key);
                             } else {
                                 let mut kept = self.kept.lock().unwrap();
+                                kept.evicting.remove(&key);
                                 // If superseded while eviction was in flight, keep `removing`
                                 // until `drain_superseded` performs durable removal (review 354
-                                // #2083).
+                                // #2083, review 355 #2089).
                                 if !kept.superseded.remove(&key) {
                                     kept.removing.remove(&key);
                                 }
@@ -1586,20 +1606,26 @@ impl Shard {
                             done = done.and(Err(err));
                             if let Some((epoch, parts, kept_parts)) = rollback {
                                 let mut kept = self.kept.lock().unwrap();
+                                kept.evicting.remove(&key);
                                 let was_superseded = kept.superseded.remove(&key);
                                 if kept.epoch == epoch && !was_superseded {
                                     kept.restore_object(&key, parts, kept_parts);
                                 } else {
                                     // Invalidated or superseded while eviction was in flight: do
                                     // not resurrect the stale entry; leave it `removing` and retry
-                                    // unlink (review 353 #2077, review 354 #2083).
+                                    // unlink (review 353 #2077, review 354 #2083, review 355
+                                    // #2089).
                                     drop(kept);
                                     self.queue_pending_forget(&key);
                                 }
                             } else {
                                 // Leave `key` in `kept.removing` and queue a retry so the file is
                                 // unlinked once the disk recovers (board 15049).
-                                self.kept.lock().unwrap().superseded.remove(&key);
+                                {
+                                    let mut kept = self.kept.lock().unwrap();
+                                    kept.evicting.remove(&key);
+                                    kept.superseded.remove(&key);
+                                }
                                 self.queue_pending_forget(&key);
                             }
                         }
@@ -1790,6 +1816,13 @@ impl Cache {
             };
             for key in keys {
                 let _marker_guard = self.marker_lock(&key).lock().unwrap();
+                // Re-check under `marker_lock` that `shard` still carries this marker on disk:
+                // a newer adoption on another shard removes obsolete peer markers under the same
+                // lock so recovery never drops a fresher adoption using a stale listing
+                // (review 355 #2090).
+                if !shard.has_superseding_marker(&key) {
+                    continue;
+                }
                 for (other_at, other) in self.shards.iter().enumerate() {
                     if other_at != at && other.may_hold(&key) {
                         let defer = other.health.is_offline() && include_offline != Some(other_at);
@@ -1849,9 +1882,14 @@ impl Cache {
     /// `unmark_superseding` or offline skip during or after the scan re-sets it and is never lost
     /// (review 353 #2080, review 354 #2085).
     fn settle_shard_markers(&self, at: usize) {
+        self.settle_shard_markers_with_hook(at, || {});
+    }
+
+    fn settle_shard_markers_with_hook(&self, at: usize, after_list: impl FnOnce()) {
         self.shards[at].needs_marker_settle.store(false, Ordering::SeqCst);
         match self.shards[at].superseding() {
             Ok(keys) => {
+                after_list();
                 for key in keys {
                     self.settle_superseding(&key);
                 }
@@ -1881,6 +1919,15 @@ impl Cache {
     /// transitions shard `at` out of `Offline`, and settles processed markers (board 15150,
     /// review 352 #2073).
     fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
+        self.on_shard_recovered_with_hook(at, initialized_now, || {});
+    }
+
+    fn on_shard_recovered_with_hook(
+        &self,
+        at: usize,
+        initialized_now: bool,
+        after_budget: impl FnOnce(),
+    ) {
         if initialized_now {
             let processed = match self.drop_superseded_found_including(Some(at)) {
                 Ok(keys) => keys,
@@ -1908,6 +1955,7 @@ impl Cache {
             if let Err(err) = self.shards[at].set_budget(budget) {
                 log::warn!("cladefs: applying budget after shard {at} recovery: {err}");
             }
+            after_budget();
             self.drain(at);
             self.shards[at].health.on_io_success();
             for key in processed {
@@ -1956,10 +2004,16 @@ impl Cache {
         for (shard, limit) in self.shards.iter().zip(limits) {
             // Store `governed` (`SeqCst`) BEFORE checking `is_reconciled()` (`SeqCst`), paired
             // with `on_shard_recovered` storing `reconciled = true` BEFORE `set_budget`, so
-            // neither side can miss the handoff (review 353 #2077, review 354 #2084).
+            // neither side can miss the handoff (review 353 #2077, review 354 #2084). For an
+            // initialized shard still awaiting reconciliation, include its bounded retained bytes
+            // in the returned total (review 355 #2091).
             shard.governed.store(limit, Ordering::SeqCst);
-            if shard.is_initialized() && shard.is_reconciled() {
-                total += shard.set_limit(limit)?;
+            if shard.is_initialized() {
+                if shard.is_reconciled() {
+                    total += shard.set_limit(limit)?;
+                } else {
+                    total += shard.bytes().min(shard.capacity());
+                }
             }
         }
         Ok(total)
@@ -2001,6 +2055,8 @@ impl Cache {
             shard.governed.store(per, Ordering::SeqCst);
             if shard.is_reconciled() {
                 kept += shard.set_limit(per)?;
+            } else {
+                kept += shard.bytes().min(shard.capacity());
             }
         }
         Ok(Some(kept))
@@ -2318,6 +2374,14 @@ impl Cache {
                 // Never block a healthy disk's WAL adoption on an offline disk's unlink: put off
                 // until the shard passes health probes.
                 self.shards[i].drop_superseded(key, self.shards[i].health.is_offline());
+            }
+            // Clear any obsolete superseding markers for `key` on online peers now that
+            // `target`'s newer adoption (and marker, when holders existed) is durable, so
+            // concurrent recovery cannot act on a peer's stale listing (review 355 #2090).
+            for (i, shard) in self.shards.iter().enumerate() {
+                if i != target && shard.is_initialized() && !shard.health.is_offline() {
+                    shard.unmark_superseding(key);
+                }
             }
         }
         if !holders.is_empty() {
@@ -4404,9 +4468,16 @@ mod tests {
             !cache.shards[holder].has_key(OTHER),
             "eviction rollback after invalidation must not resurrect stale entry"
         );
-        // 3. Review 354 #2083: per-key `drop_superseded` during an in-flight whole-object
-        //    eviction must block failed-unlink rollback and keep `OTHER` queued as pending even
-        //    without `invalidate_all`.
+        // Review 355 #2096: epoch-mismatch rollback must also queue durable retry.
+        assert!(
+            cache.shards[holder].pending(OTHER),
+            "failed unlink after invalidation must stay queued in pending_forgets"
+        );
+
+        // 3. Review 354 #2083 & Review 355 #2089: per-key `drop_superseded` during an in-flight
+        //    whole-object eviction must block failed-unlink rollback and keep `OTHER` queued as
+        //    pending; a concurrent `drain_superseded` must NOT unlink or clear `removing` /
+        //    `superseded` while the eviction still owns `OTHER`.
         let dir_c = tempfile::tempdir().unwrap();
         let dir_d = tempfile::tempdir().unwrap();
         let cache2 =
@@ -4424,7 +4495,15 @@ mod tests {
             "per-key drop_superseded during in-flight eviction must return false and queue pending"
         );
         assert!(cache2.shards[holder2].pending(OTHER));
+        // #2089: drain while `evicting` still owns `OTHER` must defer without unlinking or
+        // clearing `removing` / `superseded`.
+        assert!(
+            cache2.shards[holder2].drain_superseded().is_empty(),
+            "drain_superseded must defer while eviction still owns key"
+        );
+        assert!(cache2.shards[holder2].kept.lock().unwrap().superseded.contains(OTHER));
         let path2 = cache2.shards[holder2].files.path(OTHER);
+        assert!(path2.exists(), "drain must not unlink file while eviction still owns it");
         let _ = std::fs::remove_file(&path2);
         std::fs::create_dir(&path2).unwrap();
         assert!(cache2.shards[holder2].evict(vec![evicted2]).is_err());
@@ -4434,10 +4513,15 @@ mod tests {
             "failed eviction rollback after per-key supersession must not resurrect stale object"
         );
         assert!(cache2.shards[holder2].pending(OTHER));
+        // Now that eviction released ownership, `drain_superseded` completes durable cleanup.
+        assert_eq!(cache2.shards[holder2].drain_superseded(), vec![OTHER.to_owned()]);
+        assert!(!cache2.shards[holder2].kept.lock().unwrap().removing.contains(OTHER));
 
-        // 4. Review 354 #2084: a `set_limit(0)` while a cold-recovering shard is still
-        //    unreconciled stores `governed = 0` so `on_shard_recovered` enforces it before
-        //    publishing the shard as readable.
+        // 4. Review 354 #2084, Review 355 #2091 & #2097:
+        //    - #2091: a generous `set_limit` while initialized & unreconciled reports the shard's
+        //      resident bytes rather than 0.
+        //    - #2084/#2097: a `set_limit(0)` paused right AFTER recovery's `set_budget` pass
+        //      observes `reconciled == true`, evicts the shard immediately, and returns 0.
         let dir_e = tempfile::tempdir().unwrap();
         let dir_f = tempfile::tempdir().unwrap();
         let cache3 =
@@ -4445,26 +4529,40 @@ mod tests {
                 .unwrap();
         obj.keep(&cache3);
         let holder3 = if cache3.shards[0].has_key(OTHER) { 0 } else { 1 };
+        let resident = cache3.shards[holder3].bytes();
+        assert!(resident > 0);
         cache3.shards[holder3].reconciled.store(false, Ordering::SeqCst);
-        cache3.set_limit(0).unwrap();
-        cache3.on_shard_recovered(holder3, true);
+        let reported_keep = cache3.set_limit(u64::MAX).unwrap();
+        assert_eq!(
+            reported_keep, resident,
+            "deferred set_limit(u64::MAX) must include unreconciled shard's resident bytes"
+        );
+        // Pause recovery right after its budget pass and run `set_limit(0)` before recovery
+        // publishes the shard online; `set_limit(0)` must see `reconciled == true` and evict.
+        let mut limit_result = None;
+        cache3.on_shard_recovered_with_hook(holder3, true, || {
+            limit_result = Some(cache3.set_limit(0).unwrap());
+        });
+        assert_eq!(limit_result, Some(0));
         assert!(
             !cache3.shards[holder3].has_key(OTHER),
-            "on_shard_recovered must enforce governed=0 stored before reconciled became true"
+            "set_limit(0) after recovery budget pass must still evict before shard is published"
         );
     }
 
-    /// Review 353 #2078 & #2080, Review 354 #2082 & #2085:
+    /// Review 353 #2078 & #2080, Review 354 #2082 & #2085, Review 355 #2090 & #2097:
     /// - #2078: `settle_superseding` must not clear markers while a peer's drain is in flight.
     /// - #2082: `settle_superseding` and `adopt` serialize on `marker_lock(key)` across the full
     ///   mark/drop/unmark lifecycle so settlement cannot unlink a fresh adoption's marker.
-    /// - #2080 & #2085: A failed `superseding()` scan during warm recovery stays marked in
-    ///   `needs_marker_settle` and is retried by `probe_unhealthy()` even once the shard is
-    ///   `Online`.
+    /// - #2090: A newer adoption clears obsolete peer markers so recovery skips stale listings.
+    /// - #2080, #2085 & #2097: `settle_shard_markers` clears `needs_marker_settle` BEFORE listing
+    ///   `superseding/`, preserving concurrent failed-unmark retry requests for keys absent from
+    ///   the listing, and `probe_unhealthy()` retries once online.
     #[test]
     fn marker_settlement_respects_in_flight_drain_adoption_and_retries_failed_scan() {
         let dir_a = tempfile::tempdir().unwrap();
         let dir_b = tempfile::tempdir().unwrap();
+        let wal = tempfile::tempdir().unwrap();
         let dirs = [dir_a.path().to_path_buf(), dir_b.path().to_path_buf()];
         let cache = Arc::new(Cache::open_all(&dirs, 8 * PART).unwrap());
         cache.shards[0].mark_superseding(OTHER).unwrap();
@@ -4499,8 +4597,60 @@ mod tests {
             cache.shards[1].pending_forgets.lock().unwrap().queued.remove(OTHER);
         }
 
+        // #2090: adopting `OTHER` onto the winning shard clears an online peer's obsolete marker
+        // even when a third shard is unreconciled, so `has_superseding_marker` is false on the
+        // peer and recovery skips any stale listing.
+        {
+            let host = crate::host::Host::new();
+            let s_fresh_a = tempfile::tempdir().unwrap();
+            let s_fresh_b = tempfile::tempdir().unwrap();
+            let s_fresh_c = tempfile::tempdir().unwrap();
+            let sa = Shard::open_on(&host, s_fresh_a.path(), 4 * PART).unwrap();
+            let sb = Shard::open_on(&host, s_fresh_b.path(), 4 * PART).unwrap();
+            let sc = Shard::open_offline(host.disks.clone(), s_fresh_c.path(), 4 * PART);
+            let jbod = Cache {
+                shards: vec![sa, sb, sc],
+                total_budget: 12 * PART,
+                versions_rr: AtomicUsize::new(0),
+                marker_locks: new_marker_locks(),
+            };
+            let v1 = Object::noise(OTHER, PART, 2);
+            let v2 = Object::noise(OTHER, PART, 3);
+            assert!(jbod.adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+            let winner = if jbod.shards[0].has_key(OTHER) { 0 } else { 1 };
+            let peer = 1 - winner;
+            // Plant an obsolete marker on `peer` and re-adopt `v2` on `winner`: `peer`'s obsolete
+            // marker must be removed while `winner` keeps its copy and durable marker.
+            jbod.shards[peer].mark_superseding(OTHER).unwrap();
+            assert!(jbod.adopt(OTHER, &v2.write_to(wal.path())).unwrap());
+            assert!(
+                !jbod.shards[peer].has_superseding_marker(OTHER),
+                "newer adoption on winner must clear obsolete marker on online peer"
+            );
+            assert!(jbod.shards[winner].has_key(OTHER));
+        }
+
+        // #2085 & #2097: simulate a failed `unmark_superseding` for a different key arriving
+        // right AFTER `superseding()` lists the directory; `needs_marker_settle` must stay `true`
+        // rather than being erased by the earlier scan.
+        cache.shards[0].needs_marker_settle.store(true, Ordering::SeqCst);
+        let extra_key = "concurrent-marker-key";
+        let extra_marker = cache.shards[0].superseding.join(marker_name(extra_key));
+        cache.settle_shard_markers_with_hook(0, || {
+            // Plant a non-empty directory at `extra_marker` so `unmark_superseding` fails and
+            // sets `needs_marker_settle = true` after `superseding()` already listed keys.
+            std::fs::create_dir(&extra_marker).unwrap();
+            cache.shards[0].unmark_superseding(extra_key);
+        });
+        std::fs::remove_dir(&extra_marker).unwrap();
+        assert!(
+            cache.shards[0].needs_marker_settle.load(Ordering::Acquire),
+            "settle_shard_markers must not erase a newer retry request set after directory listing"
+        );
+
         // #2080: warm recovery with a failing `superseding()` scan leaves `needs_marker_settle`
         // set so a later governor `probe_unhealthy()` pass clears the marker once healthy.
+        cache.shards[0].mark_superseding(OTHER).unwrap();
         let sup_dir = cache.shards[0].superseding.clone();
         let sup_backup = dir_a.path().join("superseding-backup");
         std::fs::rename(&sup_dir, &sup_backup).unwrap();

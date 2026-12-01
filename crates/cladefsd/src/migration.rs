@@ -1856,9 +1856,11 @@ pub(super) mod target {
     }
 
     /// Notes, durably, the cell migration `migration`, accepted, took as taken (caller holds
-    /// `taking` and the cell path lock): returns `(taken, from_receiving)` where `from_receiving`
-    /// is true when the journal entry still named `Migrating::Receiving { id: migration }` (proving
-    /// this entry belongs to `migration`, boards 5721, 5734, review 354 #2086, #2088).
+    /// `taking` and `Holding::Held` on `entry.path`): returns `(taken, from_receiving)` where
+    /// `from_receiving` is true when the journal entry still named `Migrating::Receiving { id:
+    /// migration }`. Returns `Ok(None)` if the cell departed, moved to another migration, or
+    /// already carries a durable outgoing hand-over `MARKER` on disk (boards 5721, 5734; review
+    /// 354 #2086, #2088; review 355 #2092).
     fn note_taken_held(
         host: &ephemeral_host::Host,
         child: CellId,
@@ -1873,6 +1875,15 @@ pub(super) mod target {
                     return Ok(None);
                 }
             };
+            // An unanswered outgoing `hand_over_on` leaves a durable `MARKER` on disk even while
+            // `entry.migrating` is still `None`; never rewrite the journal or reclaim promotion
+            // ownership once the cell has been given up (review 355 #2092).
+            if super::marker_at(&entry.path)
+                .map_err(|errno| status("checking outgoing hand-over marker", errno))?
+                .is_some()
+            {
+                return Ok(None);
+            }
             let taken = Entry { migrating: None, ..entry };
             host.note(&taken).map_err(|err| status("noting the cell", err))?;
             Ok(Some((taken, from_receiving)))
@@ -2734,25 +2745,26 @@ pub(super) mod target {
                 )));
             }
         }
-        complete_accepted(&daemon, migration, child, Some(into), true);
+        complete_accepted(&daemon, migration, child, Some(into), true, true);
         Ok(true)
     }
 
     /// Post-acceptance completion shared by `take_over`, `finish_accepted`, and
-    /// `refuse`-already-accepted (board 15206, review 352 #2072, review 354 #2086): registers the
-    /// accepted cell path in the disk pool when present, clears target-side migration staging
-    /// state, and records acceptance. Only updates the cell-wide `WaitEphemeralHandOver(cell, 0)`
-    /// outcome when `path.is_some()` and the migration is explicitly proved current (`was_active`,
-    /// `latest == migration`, or `from_receiving`).
+    /// `refuse`-already-accepted (board 15206, review 352 #2072, review 354 #2086, review 355
+    /// #2093): registers `register_path` in the disk pool when provided, clears target-side
+    /// migration staging state, and records acceptance. Only updates the cell-wide
+    /// `WaitEphemeralHandOver(cell, 0)` outcome when `update_cell_outcome` is true and the
+    /// migration is explicitly proved current (`was_active`, `latest == migration`, or
+    /// `from_receiving`).
     fn complete_accepted(
         daemon: &Daemon,
         migration: u64,
         child: CellId,
-        path: Option<PathBuf>,
+        register_path: Option<PathBuf>,
+        update_cell_outcome: bool,
         from_receiving: bool,
     ) {
-        let update_cell_outcome = path.is_some();
-        if let (Some(pool), Some(path)) = (daemon.disk_pool(), path) {
+        if let (Some(pool), Some(path)) = (daemon.disk_pool(), register_path) {
             pool.register_cell(child, path);
         }
         forget(daemon, migration);
@@ -2774,7 +2786,7 @@ pub(super) mod target {
 
     /// Completes durable acceptance finalization for a migration already recorded accepted in
     /// `host`'s journal (board 5721, board 15163, review 273 #1512, board 15206, review 354
-    /// #2086, #2088).
+    /// #2086, #2088, review 355 #2092, #2093).
     async fn finish_accepted(
         daemon: &Arc<Daemon>,
         host: &Arc<ephemeral_host::Host>,
@@ -2798,15 +2810,18 @@ pub(super) mod target {
         let Some(child) = accepted_child else {
             return Ok(());
         };
-        // Hold `taking(child)` -> `daemon.table.hold_async(path)` (same lock order as `take_over`
-        // and `cells::delete`, review 323 #1893, without refusing already-open local cells) across
-        // journal re-check, `transfer_promotion`, and `complete_accepted` so an outgoing
-        // `hand_over_on` or `delete::cell` cannot move ownership away before bucket transfer or
-        // `DiskPool` registration completes (review 354 #2088).
+        // Hold `taking(child)` -> `daemon.table.writer_or_hold_async(path)` (same lock order as
+        // `take_over` and `cells::delete`, review 323 #1893):
+        // - When `Holding::Held` is acquired, no outgoing `hand_over_on` or `delete::cell` can
+        //   race `note_taken_held` (which also checks for a durable outgoing `MARKER`, review 355
+        //   #2092), `transfer_promotion`, or `DiskPool` registration (review 354 #2088).
+        // - When `Holding::Writer` is returned, a live guest writer already owns this cell on this
+        //   host; acknowledge durable acceptance without failing `EBUSY` or running unlocked
+        //   journal/bucket mutations (review 355 #2093).
         let _taking = taking(daemon, child).await;
         let current = local_cell::upload::blocking(|| host.entry(child)).map_err(journal)?;
         let Some(entry) = current else {
-            complete_accepted(daemon, migration, child, None, false);
+            complete_accepted(daemon, migration, child, None, false, false);
             return Ok(());
         };
         let not_ours = match entry.migrating {
@@ -2815,39 +2830,56 @@ pub(super) mod target {
             Some(Migrating::HandedOver { .. }) => true,
         };
         if not_ours {
-            complete_accepted(daemon, migration, child, None, false);
+            complete_accepted(daemon, migration, child, None, false, false);
             return Ok(());
         }
         let path_key = crate::cells::cell_dir_key(&entry.path);
-        let _path_hold = daemon
+        match daemon
             .table
-            .hold_async(&path_key, crate::cells::CLOSING_WAIT)
+            .writer_or_hold_async(&path_key, crate::cells::CLOSING_WAIT)
             .await
-            .map_err(|errno| status("holding cell path", errno))?;
-        let Some((taken, from_receiving)) = note_taken_held(host, child, migration)? else {
-            complete_accepted(daemon, migration, child, None, false);
-            return Ok(());
-        };
-        // Complete staged-promotion ownership transfer while still holding `_taking` +
-        // `_path_hold` so no outgoing hand-over can transfer ownership elsewhere concurrently
-        // (board 15163, review 246 #1318, review 354 #2088).
-        let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &taken.bucket)
-            .await
-            .map_err(|err| status("its bucket", err))?;
-        let transferring =
-            bucket_cell::lifecycle::transfer_promotion(&*bucket, taken.child, host.incarnation());
-        match tokio::time::timeout(BUCKET_BOUND, transferring).await {
-            Ok(transferred) => {
-                transferred.map_err(|err| status("transferring staged promotion", err))?
+            .map_err(|errno| status("holding cell path", errno))?
+        {
+            cladefs_core::cell_table::Holding::Held(_path_hold) => {
+                let Some((taken, from_receiving)) = note_taken_held(host, child, migration)? else {
+                    complete_accepted(daemon, migration, child, None, false, false);
+                    return Ok(());
+                };
+                // Complete staged-promotion ownership transfer while still holding `_taking` +
+                // `_path_hold` so no outgoing hand-over can transfer ownership elsewhere
+                // concurrently (board 15163, review 246 #1318, review 354 #2088).
+                let bucket = cladefs_core::host_cell::bucket_loaded_on(&daemon.host, &taken.bucket)
+                    .await
+                    .map_err(|err| status("its bucket", err))?;
+                let transferring = bucket_cell::lifecycle::transfer_promotion(
+                    &*bucket,
+                    taken.child,
+                    host.incarnation(),
+                );
+                match tokio::time::timeout(BUCKET_BOUND, transferring).await {
+                    Ok(transferred) => {
+                        transferred.map_err(|err| status("transferring staged promotion", err))?
+                    }
+                    Err(_) => {
+                        return Err(Status::unavailable(format!(
+                            "transferring staged promotion for {} timed out",
+                            taken.child
+                        )));
+                    }
+                }
+                complete_accepted(
+                    daemon,
+                    migration,
+                    taken.child,
+                    Some(taken.path),
+                    true,
+                    from_receiving,
+                );
             }
-            Err(_) => {
-                return Err(Status::unavailable(format!(
-                    "transferring staged promotion for {} timed out",
-                    taken.child
-                )));
+            cladefs_core::cell_table::Holding::Writer(_writer) => {
+                complete_accepted(daemon, migration, child, None, true, false);
             }
         }
-        complete_accepted(daemon, migration, taken.child, Some(taken.path), from_receiving);
         Ok(())
     }
 
@@ -2940,20 +2972,35 @@ pub(super) mod target {
                     let taken = Entry { migrating: None, ..entry.clone() };
                     host.note(&taken).map_err(|err| status("noting the cell", err))
                 })?;
-                complete_accepted(daemon, migration, entry.child, Some(entry.path.clone()), true);
+                complete_accepted(
+                    daemon,
+                    migration,
+                    entry.child,
+                    Some(entry.path.clone()),
+                    true,
+                    true,
+                );
                 return Ok(());
             }
         }
-        host.drop_moved(entry).map_err(journal)?;
-        retire(host, entry).await?;
+        let retired = async {
+            host.drop_moved(entry).map_err(journal)?;
+            retire(host, entry).await
+        }
+        .await;
         if let Some((migration, _)) = entry.receiving() {
-            let staged = staging(&entry.path, migration);
             forget(daemon, migration);
-            if let Err(err) =
-                local_cell::upload::blocking(|| drop_staged(daemon.host.local(), &staged))
-            {
-                log::warn!("cladefsd: dropping {}, refused: {err}", staged.display());
+            if retired.is_ok() {
+                let staged = staging(&entry.path, migration);
+                if let Err(err) =
+                    local_cell::upload::blocking(|| drop_staged(daemon.host.local(), &staged))
+                {
+                    log::warn!("cladefsd: dropping {}, refused: {err}", staged.display());
+                }
             }
+            // Always clear `active` and publish the failure even if `drop_moved` or `retire`
+            // failed partway (e.g., `Host::forget` unlinked the entry before `sync_dir` failed),
+            // so `WaitEphemeralHandOver` cannot strand waiting forever (review 355 #2094).
             daemon.migrations.note_incoming_failed(
                 entry.child,
                 migration,
@@ -2961,7 +3008,7 @@ pub(super) mod target {
                 reason.to_owned(),
             );
         }
-        Ok(())
+        retired
     }
 
     /// Removes the directory `staged`, if there, durably: no crash brings it back. cladefs: as a
@@ -3008,7 +3055,27 @@ pub(super) mod target {
         if !local_cell::upload::blocking(|| host.accepted(migration)).map_err(journal)? {
             return Ok(());
         }
-        let _ = note_taken_held(&host, child, migration)?;
+        // Hold the cell path lock before calling `note_taken_held` so `release` cannot race an
+        // outgoing `hand_over_on` and rewrite a departed cell's journal entry back to
+        // `migrating = None` (review 355 #2095).
+        if let Some(entry) = local_cell::upload::blocking(|| host.entry(child)).map_err(journal)? {
+            let ours = match entry.migrating {
+                None => true,
+                Some(Migrating::Receiving { id, .. }) => id == migration,
+                Some(Migrating::HandedOver { .. }) => false,
+            };
+            if ours {
+                let path_key = crate::cells::cell_dir_key(&entry.path);
+                if let cladefs_core::cell_table::Holding::Held(_path_hold) = daemon
+                    .table
+                    .writer_or_hold_async(&path_key, crate::cells::CLOSING_WAIT)
+                    .await
+                    .map_err(|errno| status("holding cell path", errno))?
+                {
+                    let _ = note_taken_held(&host, child, migration)?;
+                }
+            }
+        }
         forget(daemon, migration);
         local_cell::upload::blocking(|| host.release(migration))
             .map_err(|err| status("forgetting it accepted", err))
@@ -4915,7 +4982,7 @@ pub(super) mod target {
             host.accept(new_migration, child).unwrap();
             let entry_b = Entry { migrating: None, ..host.entry(child).unwrap().unwrap() };
             host.note(&entry_b).unwrap();
-            complete_accepted(&daemon, new_migration, child, Some(cell.clone()), true);
+            complete_accepted(&daemon, new_migration, child, Some(cell.clone()), true, true);
 
             // Retrying historical migration A sees `entry.migrating == None`, completes promotion
             // transfer, and must NOT overwrite B's cell-wide outcome.
@@ -5091,6 +5158,145 @@ pub(super) mod target {
                     "departed cell retry must not publish cell-wide acceptance"
                 );
             });
+        }
+
+        /// Review 355 #2092, #2093, #2094:
+        /// - #2092: an unanswered outgoing hand-over leaves a durable `MARKER` on disk while
+        ///   `entry.migrating == None`; `finish_accepted` must detect `MARKER` and skip
+        ///   `transfer_promotion` and journal rewrites.
+        /// - #2093: a live guest writer (`Claim::Writer`) must NOT block `finish_accepted` with
+        ///   `EBUSY` when the source retries durable acceptance acknowledgement.
+        /// - #2094: if `refuse` fails partway during `retire`, it must still clear `active` and
+        ///   record `Failed` so `WaitEphemeralHandOver` does not strand waiting forever.
+        #[test]
+        fn finish_accepted_respects_outgoing_marker_and_live_writer_and_refuse_clears_active() {
+            struct LiveWriter;
+            impl cladefs_core::cell_table::Writer for LiveWriter {
+                fn going(&self) -> bool {
+                    false
+                }
+            }
+            impl crate::cells::CellWriter for LiveWriter {
+                fn cell(&self) -> Option<&Arc<cladefs_core::OpenCell>> {
+                    None
+                }
+                fn resize(
+                    &self,
+                    _capacity: u64,
+                ) -> std::pin::Pin<
+                    Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>,
+                > {
+                    Box::pin(async { Ok(()) })
+                }
+                fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {
+                    None
+                }
+            }
+
+            let daemon = Daemon::new();
+            daemon.serving.send_replace(true);
+            let dir = tempfile::tempdir().unwrap();
+            let (host, root) = target_host(&daemon, dir.path());
+            let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+
+            // #2092: outgoing hand-over marker on disk causes `finish_accepted` to skip
+            // `transfer_promotion` (proven by unreachable bucket URL).
+            let m_marked = 0xb1;
+            let cell_marked = root.join("vm-outgoing-marked");
+            std::fs::create_dir_all(&cell_marked).unwrap();
+            let req = prepare_of(m_marked, &cell_marked);
+            let child_marked = CellId { tenant: req.tenant, id: req.cell };
+            host.accept(m_marked, child_marked).unwrap();
+            let entry_marked = Entry {
+                child: child_marked,
+                path: cell_marked.clone(),
+                origin: Origin {
+                    parent: CellId { tenant: req.tenant, id: req.parent_cell },
+                    at: req.at,
+                    epoch: req.parent_epoch,
+                },
+                bucket: "not-a-real-bucket://unreachable".to_owned(),
+                epoch: req.epoch,
+                migrating: None,
+            };
+            host.note(&entry_marked).unwrap();
+            let outgoing_marker = super::super::Marker {
+                migration: 0xdead_beef,
+                peer: "127.0.0.1:9".to_owned(),
+                incarnation: 42,
+                token: 7,
+            };
+            std::fs::write(cell_marked.join(super::super::MARKER), outgoing_marker.bytes())
+                .unwrap();
+            runtime
+                .block_on(finish_accepted(&daemon, &host, m_marked))
+                .expect("#2092: finish_accepted must skip transfer_promotion when MARKER exists");
+
+            // #2093: a live guest writer holding `Claim::Writer` must not block `finish_accepted`
+            // with `EBUSY`.
+            let m_live = 0xb2;
+            let cell_live = root.join("vm-live-writer");
+            std::fs::create_dir_all(&cell_live).unwrap();
+            let child_live = CellId { tenant: req.tenant, id: req.cell + 1 };
+            host.accept(m_live, child_live).unwrap();
+            let entry_live = Entry {
+                child: child_live,
+                path: cell_live.clone(),
+                origin: entry_marked.origin,
+                bucket: "not-a-real-bucket://unreachable".to_owned(),
+                epoch: req.epoch,
+                migrating: None,
+            };
+            host.note(&entry_live).unwrap();
+            runtime.block_on(async {
+                let writer: Arc<dyn crate::cells::CellWriter> = Arc::new(LiveWriter);
+                let key = crate::cells::cell_dir_key(&cell_live);
+                let _writer_hold =
+                    crate::cells::hold_to_write(&daemon, &key, Arc::downgrade(&writer))
+                        .await
+                        .unwrap();
+                finish_accepted(&daemon, &host, m_live)
+                    .await
+                    .expect("#2093: live writer must not block durable acceptance ack");
+                assert!(
+                    daemon.migrations.incoming.lock().unwrap().outcomes_by_id.contains_key(&m_live)
+                );
+            });
+
+            // #2094: a partial failure inside `refuse` (`retire` fails on invalid bucket URL)
+            // still clears `active` and publishes `Failed`.
+            let m_refuse = 0xb3;
+            let cell_refuse = root.join("vm-partial-refuse");
+            let child_refuse = CellId { tenant: req.tenant, id: req.cell + 2 };
+            let entry_refuse = Entry {
+                child: child_refuse,
+                path: cell_refuse,
+                origin: entry_marked.origin,
+                bucket: "not-a-real-bucket://unreachable".to_owned(),
+                epoch: req.epoch,
+                migrating: Some(Migrating::Receiving { id: m_refuse, token: 9 }),
+            };
+            daemon.migrations.note_incoming_preparing(m_refuse, child_refuse);
+            let res = runtime.block_on(refuse(
+                &daemon,
+                &host,
+                &entry_refuse,
+                Errno::EIO,
+                "staging failed",
+            ));
+            assert!(res.is_err(), "retire must fail on unreachable bucket URL");
+            let incoming = daemon.migrations.incoming.lock().unwrap();
+            assert!(
+                !incoming.active.contains_key(&child_refuse),
+                "#2094: partial refuse failure must not strand active entry"
+            );
+            assert!(
+                matches!(
+                    incoming.outcomes.get(&child_refuse),
+                    Some((_, IncomingOutcome::Failed { .. }))
+                ),
+                "#2094: partial refuse failure must publish cell-wide Failed outcome"
+            );
         }
 
         /// Regression test for review 337 findings #2005-#2010:
