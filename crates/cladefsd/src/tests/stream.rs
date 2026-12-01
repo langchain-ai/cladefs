@@ -79,10 +79,11 @@ impl Rig {
         stream
     }
 
-    /// Connects and sends `token`, permitting `BrokenPipe`/`ConnectionReset` when the daemon
-    /// deliberately closes connections past `MAX_PENDING` (review 306 finding 1791).
+    /// Connects and sends `token`, asserting connection succeeds (`MAX_PENDING` is enforced after
+    /// `accept()`) while permitting `BrokenPipe`/`ConnectionReset` on token write if the daemon
+    /// deliberately closes connections past `MAX_PENDING` (review 306 #1791, review 308 #1805).
     fn try_stream_with_token(&self, token: &[u8; doc4::STREAM_TOKEN_LEN]) -> Option<UnixStream> {
-        let mut stream = UnixStream::connect(&self.listener).ok()?;
+        let mut stream = UnixStream::connect(&self.listener).unwrap();
         match stream.write_all(token) {
             Ok(()) => Some(stream),
             Err(err)
@@ -399,6 +400,10 @@ fn audit_authenticated_reconnects_spawn_unbounded_threads() {
             extra.push(stream);
         }
     }
+    assert!(
+        !extra.is_empty(),
+        "expected burst reconnects to connect and deliver tokens before enforcing MAX_PENDING"
+    );
     std::thread::sleep(Duration::from_millis(150));
     let threads = count_stream_threads();
 

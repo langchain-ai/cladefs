@@ -624,7 +624,10 @@ impl Tokens {
                     && going.ptr_eq(self.fetch)
                 {
                     *waiters = waiters.saturating_sub(1);
-                    if *waiters == 0 || std::thread::panicking() {
+                    // Inner fetch catches its own unwinds before `.shared()`, so another waiter
+                    // unwinding its enclosing future must not evict an active shared fetch while
+                    // surviving waiters remain (review 308 finding 1804).
+                    if *waiters == 0 {
                         slot.fetching = None;
                     }
                 }
