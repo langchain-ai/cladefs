@@ -821,7 +821,7 @@ impl OciImage {
     }
 
     fn open_layout(layout: &Path, reference: Option<&str>) -> anyhow::Result<Self> {
-        let index = read_small(&layout.join("index.json")).context("reading index.json")?;
+        let index = read_small(layout, &["index.json"]).context("reading index.json")?;
         let index: Blob = serde_json::from_slice(&index).context("parsing index.json")?;
         let manifests = index.manifests.context("index.json lists no manifests")?;
         let names = |descriptor: &Descriptor| -> Vec<String> {
@@ -877,49 +877,102 @@ fn platform(manifests: Vec<Descriptor>) -> anyhow::Result<Descriptor> {
         .with_context(|| format!("the image has no manifest for linux/{architecture}"))
 }
 
-/// The path of the blob `digest` names in `layout`. Only SHA-256 digests are supported.
-fn blob_path(layout: &Path, digest: &str) -> anyhow::Result<PathBuf> {
+/// Validates `digest` as `sha256:<64 hex digits>` and returns the hex filename component.
+fn blob_hex(digest: &str) -> anyhow::Result<&str> {
     let hex = digest.strip_prefix("sha256:").with_context(|| format!("the digest {digest:?}"))?;
     ensure!(
         hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
         "the digest {digest:?} is not a SHA-256 digest"
     );
-    Ok(layout.join("blobs/sha256").join(hex))
+    Ok(hex)
 }
 
 /// The most bytes `index.json`, a manifest or an index holds: what registries take
 /// (distribution-spec's 4 MiB), past which one is refused before it is read (board 8541).
 const MAX_MANIFEST: u64 = 4 << 20;
 
-/// The file at `path` in an image's layout, opened once, for what is read of it to be what is
-/// checked of it, whatever the layout holds there after (board 8541): refused (`EINVAL`) if a
-/// symlink, which may name any file of the host, or anything but a regular file. Opened without
-/// waiting, as a FIFO's opening would for a writer (hotbed review 57): reads of a regular file
-/// wait as ever.
-fn open_regular(path: &Path) -> anyhow::Result<std::fs::File> {
+/// Opens `components` (at least one component) relative to `layout` by stepping through every
+/// intermediate directory with `openat(..., O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)` and opening the
+/// final leaf with `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (board 8541, board 15182): refuses any
+/// intermediate or leaf symlink, non-directory intermediate, or non-regular leaf with `EINVAL`.
+fn open_regular_under(layout: &Path, components: &[&str]) -> anyhow::Result<std::fs::File> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::fs::OpenOptionsExt as _;
-    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
-    let opened = std::fs::File::options().read(true).custom_flags(flags).open(path);
-    let file = match opened {
-        Ok(file) => file,
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
-            return Err(refused(format!("{} is a symlink", path.display())));
+
+    let (&leaf, dirs) = components
+        .split_last()
+        .ok_or_else(|| refused(format!("empty path inside {}", layout.display())))?;
+
+    let mut cur: OwnedFd = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(layout)
+        .with_context(|| format!("opening {}", layout.display()))?
+        .into();
+
+    let mut walked = layout.to_path_buf();
+    for &dir in dirs {
+        walked.push(dir);
+        let c_name = CString::new(dir)
+            .map_err(|_| refused(format!("{} contains a NUL byte", walked.display())))?;
+        // SAFETY: `cur` is a valid open directory fd and `c_name` is a NUL-terminated C string.
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ELOOP) => Err(refused(format!("{} is a symlink", walked.display()))),
+                Some(libc::ENOTDIR) => {
+                    Err(refused(format!("{} is not a directory", walked.display())))
+                }
+                _ => Err(anyhow::Error::new(err).context(format!("opening {}", walked.display()))),
+            };
         }
-        Err(err) => {
-            return Err(anyhow::Error::new(err).context(format!("opening {}", path.display())));
-        }
+        // SAFETY: `openat` returned a newly allocated valid file descriptor.
+        cur = unsafe { OwnedFd::from_raw_fd(fd) };
+    }
+
+    walked.push(leaf);
+    let c_leaf = CString::new(leaf)
+        .map_err(|_| refused(format!("{} contains a NUL byte", walked.display())))?;
+    // SAFETY: `cur` is a valid open directory fd and `c_leaf` is a NUL-terminated C string.
+    let fd = unsafe {
+        libc::openat(
+            cur.as_raw_fd(),
+            c_leaf.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
     };
-    let metadata = file.metadata().with_context(|| format!("reading {}", path.display()))?;
+    if fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return match err.raw_os_error() {
+            Some(libc::ELOOP) => Err(refused(format!("{} is a symlink", walked.display()))),
+            _ => Err(anyhow::Error::new(err).context(format!("opening {}", walked.display()))),
+        };
+    }
+    // SAFETY: `openat` returned a newly allocated valid file descriptor.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    let metadata = file.metadata().with_context(|| format!("reading {}", walked.display()))?;
     if !metadata.is_file() {
-        return Err(refused(format!("{} is not a regular file", path.display())));
+        return Err(refused(format!("{} is not a regular file", walked.display())));
     }
     Ok(file)
 }
 
-/// The file at `path` in an image's layout, as [`open_regular`] opens it, read whole: refused
-/// (`EINVAL`) past [`MAX_MANIFEST`], before it is read, or as it is if it grows meanwhile.
-fn read_small(path: &Path) -> anyhow::Result<Vec<u8>> {
-    let file = open_regular(path)?;
+/// The file at `components` under `layout`, as [`open_regular_under`] opens it, read whole:
+/// refused (`EINVAL`) past [`MAX_MANIFEST`], before it is read, or as it is if it grows meanwhile.
+fn read_small(layout: &Path, components: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let mut path = layout.to_path_buf();
+    for component in components {
+        path.push(component);
+    }
+    let file = open_regular_under(layout, components)?;
     let len = file.metadata().with_context(|| format!("reading {}", path.display()))?.len();
     let too_large = || refused(format!("{} is larger than {MAX_MANIFEST} bytes", path.display()));
     if len > MAX_MANIFEST {
@@ -937,7 +990,8 @@ fn read_small(path: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// The blob `digest` names in `layout`, a manifest or an index, checked against it.
 fn read_blob(layout: &Path, digest: &str) -> anyhow::Result<Vec<u8>> {
-    let blob = read_small(&blob_path(layout, digest)?)?;
+    let hex = blob_hex(digest)?;
+    let blob = read_small(layout, &["blobs", "sha256", hex])?;
     check_digest(digest, Sha256::digest(&blob).as_slice())?;
     Ok(blob)
 }
@@ -965,11 +1019,12 @@ impl Read for Hashing {
 }
 
 /// The blob `digest` names in `layout`, a layer, opened once, its contents checked against it,
-/// and rewound: what is applied (board 8541).
+/// and rewound: what is applied (board 8541, board 15182).
 fn verified_blob(layout: &Path, digest: &str) -> anyhow::Result<Verified> {
     use std::io::Seek as _;
-    let path = blob_path(layout, digest)?;
-    let mut file = open_regular(&path)?;
+    let hex = blob_hex(digest)?;
+    let path = layout.join("blobs/sha256").join(hex);
+    let mut file = open_regular_under(layout, &["blobs", "sha256", hex])?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0; CHUNK];
     loop {
@@ -1203,7 +1258,6 @@ mod tests {
         }
     }
 
-    #[ignore = "board 15182: OciImage follows intermediate symlinks at blobs/ or blobs/sha256/"]
     #[test]
     fn oci_layout_with_symlinked_blobs_dir_is_refused_with_einval() {
         use crate::import::testing::{Entry, Kind, layer, oci_layout};
@@ -1222,6 +1276,22 @@ mod tests {
             err.errno(),
             Some(Errno::EINVAL),
             "expected EINVAL for symlinked blobs/ dir, got: {err:#}"
+        );
+
+        // Also refuse a symlinked `blobs/sha256` directory.
+        std::fs::remove_file(layout.join("blobs")).unwrap();
+        std::fs::rename(&outside, layout.join("blobs")).unwrap();
+        let outside_sha = dir.path().join("outside_sha256");
+        std::fs::rename(layout.join("blobs/sha256"), &outside_sha).unwrap();
+        std::os::unix::fs::symlink(&outside_sha, layout.join("blobs/sha256")).unwrap();
+
+        let opened = OciImage::open(&layout, Some("test:latest"));
+        let err =
+            opened.err().expect("OciImage::open followed symlinked blobs/sha256/ outside layout");
+        assert_eq!(
+            err.errno(),
+            Some(Errno::EINVAL),
+            "expected EINVAL for symlinked blobs/sha256/ dir, got: {err:#}"
         );
     }
 }

@@ -123,6 +123,7 @@ impl EventsRunner {
                 Ok(Ok((auth, number))) => {
                     if was_zero && number != 0 {
                         self.poller = Poller::new();
+                        self.state.peers_generation = None;
                     }
                     self.resolved = Some((auth, number));
                 }
@@ -219,7 +220,7 @@ impl EventsRunner {
 #[derive(Default)]
 struct Applied {
     shredded_tenants: BTreeSet<u64>,
-    peers_generation: u64,
+    peers_generation: Option<(u32, u64)>,
     decommissioned_logged: bool,
     seen_initial: bool,
     reconcile_pending: BTreeSet<cladefs_core::CellId>,
@@ -267,12 +268,17 @@ impl Applied {
                 cladefs_core::ephemeral_host::said(host.incarnation())
             );
         }
+        let seen_gen = self
+            .peers_generation
+            .and_then(|(bucket, generation)| (bucket == my_bucket).then_some(generation))
+            .unwrap_or(0);
         if let Some(peers) = update.log.peers_for(my_bucket)
-            && peers.generation > self.peers_generation
+            && peers.generation > seen_gen
         {
             if cladefs_core::bucket::peers_on(&daemon.host).is_some() {
                 match crate::peers::set_generation_on(
                     daemon,
+                    my_bucket,
                     peers.generation,
                     peers.addresses.clone(),
                 ) {
@@ -292,7 +298,7 @@ impl Applied {
                     }
                 }
             }
-            self.peers_generation = peers.generation;
+            self.peers_generation = Some((my_bucket, peers.generation));
         }
         // cladefs: `CellShredded` events are only retained in the bounded `events` tail, so when
         // events were trimmed between polls (or before our first poll), queue every live or cached
@@ -712,6 +718,100 @@ mod tests {
             assert!(
                 halt.is_halted(),
                 "post-gap reconciliation must fence a shredded cell even after GC removed its head"
+            );
+        });
+    }
+
+    /// Board 15442 (review 295 #1725): peer generations applied while the bucket is unformatted
+    /// (provisional bucket `0`) must not mask generation 1 after the bucket is formatted to a
+    /// non-zero identity number.
+    #[test]
+    fn provisional_bucket_zero_peer_generation_does_not_mask_formatted_bucket() {
+        struct NoopLink;
+        impl cladefs_core::bucket::peers::Link for NoopLink {
+            fn get(
+                &self,
+                _asked: cladefs_core::bucket::peers::Asked,
+            ) -> futures::future::BoxFuture<
+                'static,
+                Result<Option<Vec<u8>>, cladefs_core::bucket::peers::Refusal>,
+            > {
+                Box::pin(std::future::ready(Ok(None)))
+            }
+        }
+
+        let daemon = Daemon::new();
+        daemon.block_on(async {
+            let routed = Arc::new(
+                ObjectBucket::new(
+                    Arc::new(object_store::memory::InMemory::new()),
+                    "events-provisional-peers",
+                )
+                .unrouted(),
+            );
+            let home = routed.own();
+            let peers =
+                cladefs_core::bucket::peers::Peers::new("127.0.0.1:9000", |_| Arc::new(NoopLink));
+            cladefs_core::bucket::ask_peers_on(&daemon.host, routed.clone(), peers.clone())
+                .unwrap();
+
+            // Publish two updates on unformatted provisional bucket 0 (reaches generation 2).
+            bucket_cell::events::publish(
+                &*home,
+                bucket_cell::events::Publish::PeersUpdated {
+                    bucket: 0,
+                    addresses: vec!["127.0.0.1:9001".into()],
+                },
+            )
+            .await
+            .unwrap();
+            bucket_cell::events::publish(
+                &*home,
+                bucket_cell::events::Publish::PeersUpdated {
+                    bucket: 0,
+                    addresses: vec!["127.0.0.1:9002".into()],
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut runner = EventsRunner::new();
+            runner.tick(&daemon, &routed).await;
+            assert_eq!(
+                peers.addresses(),
+                vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9002".to_owned()]
+            );
+
+            // Format bucket to identity number 1 and publish generation 1 for bucket 1.
+            bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+            let log = bucket_cell::events::publish(
+                &*home,
+                bucket_cell::events::Publish::PeersUpdated {
+                    bucket: 1,
+                    addresses: vec!["127.0.0.1:9010".into()],
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(log.peers_for(1).map(|p| p.generation), Some(1));
+
+            runner.tick(&daemon, &routed).await;
+            assert_eq!(
+                peers.addresses(),
+                vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9010".to_owned()],
+                "generation 1 on formatted bucket 1 must not be masked by provisional bucket 0 generation 2"
+            );
+
+            // A stale racing provisional bucket 0 update must not overwrite formatted bucket 1.
+            assert_eq!(
+                crate::peers::set_generation_on(&daemon, 0, 99, vec!["127.0.0.1:9999".into()]),
+                Ok(false)
+            );
+            assert_eq!(
+                peers.addresses(),
+                vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9010".to_owned()]
             );
         });
     }

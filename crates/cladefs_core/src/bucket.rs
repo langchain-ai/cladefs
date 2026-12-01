@@ -909,6 +909,22 @@ pub fn shred_cell_bucket(url: &str, cell: crate::CellId) -> Result<usize, crate:
 
 /// cladefs: publishes a bucket-wide peer list update for the bucket at `url` to the root bucket's
 /// `events` object so every extent daemon on that bucket converges without host fan-out. Returns
+/// Publishes `PeersUpdated` for `bucket` using a single identity/authority resolution
+/// (`bucket_cell::events::resolve_authority`, board 15441) so concurrent bucket formatting cannot
+/// pair provisional number `0` with a formatted root authority.
+async fn publish_peers_on(
+    bucket: &bucket_cell::object_bucket::RoutedBucket,
+    addresses: Vec<String>,
+) -> Result<u64, bucket_cell::Error> {
+    let (auth, number) = bucket_cell::events::resolve_authority(bucket).await?;
+    let log = bucket_cell::events::publish(
+        &*auth,
+        bucket_cell::events::Publish::PeersUpdated { bucket: number, addresses },
+    )
+    .await?;
+    Ok(log.peers_for(number).map_or(0, |p| p.generation))
+}
+
 /// the new peer generation.
 #[cfg(not(madsim))]
 pub fn set_peers_bucket(url: &str, addresses: Vec<String>) -> Result<u64, crate::Error> {
@@ -925,16 +941,7 @@ pub fn set_peers_bucket(url: &str, addresses: Vec<String>) -> Result<u64, crate:
         }
     }
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    on_buckets(async move {
-        let number = bucket_cell::events::bucket_number(&bucket).await?;
-        let auth = bucket_cell::events::authority(&bucket).await?;
-        let log = bucket_cell::events::publish(
-            &*auth,
-            bucket_cell::events::Publish::PeersUpdated { bucket: number, addresses },
-        )
-        .await?;
-        Ok(log.peers_for(number).map_or(0, |p| p.generation))
-    })
+    on_buckets(async move { publish_peers_on(&bucket, addresses).await })
 }
 
 /// cladefs: reloads `host`'s live KMS configuration (board 8487).
@@ -5073,6 +5080,48 @@ mod tests {
                 "open cell remained unhalted and readable after bucket head was shredded and events \
                  publish failed: is_halted={halted}, read_after={read_after:?}, first_byte={:#x}",
                 after[0],
+            );
+        });
+    }
+
+    /// Board 15441 (review 295 #1724): `publish_peers_on` resolves bucket identity and authority
+    /// in a single `resolve_authority` call (reading `identity` once) rather than calling
+    /// `bucket_number` and `authority` separately.
+    #[test]
+    fn publish_peers_resolves_bucket_identity_once() {
+        use bucket_cell::object_bucket::{ObjectBucket, Request, RoutedBucket};
+        use object_store::memory::InMemory;
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let home = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), "peers-once"));
+            bucket_cell::identity::format(&*home, &bucket_cell::identity::Details::default())
+                .await
+                .unwrap();
+            let routed = RoutedBucket::unrouted(Arc::clone(&home));
+            let gets_before = home.stats().requests(Request::Get);
+
+            let generation =
+                super::publish_peers_on(&routed, vec!["127.0.0.1:9100".into()]).await.unwrap();
+            assert_eq!(generation, 1);
+
+            // Expect exactly 2 GETs on `home`: 1 for `identity` (via `resolve_authority`) + 1 for
+            // `events` (inside `events::publish`), never 2 `identity` reads.
+            let gets_after = home.stats().requests(Request::Get);
+            assert_eq!(
+                gets_after - gets_before,
+                2,
+                "publish_peers_on should read identity once plus events once (got {} GETs)",
+                gets_after - gets_before
+            );
+            let update = bucket_cell::events::Poller::new()
+                .poll(&*home)
+                .await
+                .unwrap()
+                .expect("events log must exist");
+            assert_eq!(
+                update.log.peers_for(1).map(|p| (&p.addresses, p.generation)),
+                Some((&vec!["127.0.0.1:9100".to_owned()], 1))
             );
         });
     }

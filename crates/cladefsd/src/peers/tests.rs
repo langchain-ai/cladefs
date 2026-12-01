@@ -764,18 +764,18 @@ fn set_generation_ignores_stale_peer_list() {
     cladefs_core::bucket::ask_peers_on(&daemon.host, bucket, peers.clone()).unwrap();
 
     assert_eq!(
-        super::set_generation_on(&daemon, 2, vec!["127.0.0.1:9002".into()]),
+        super::set_generation_on(&daemon, 1, 2, vec!["127.0.0.1:9002".into()]),
         Ok(true),
         "generation 2 should apply"
     );
     assert_eq!(
-        super::set_generation_on(&daemon, 1, vec!["127.0.0.1:9001".into()]),
+        super::set_generation_on(&daemon, 1, 1, vec!["127.0.0.1:9001".into()]),
         Ok(false),
         "stale generation 1 must be ignored"
     );
     assert_eq!(peers.addresses(), vec!["127.0.0.1:9000".to_owned(), "127.0.0.1:9002".to_owned()]);
     assert_eq!(
-        super::set_generation_on(&daemon, 3, vec!["127.0.0.1:9003".into()]),
+        super::set_generation_on(&daemon, 1, 3, vec!["127.0.0.1:9003".into()]),
         Ok(true),
         "newer generation 3 should apply"
     );

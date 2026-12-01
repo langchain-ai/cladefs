@@ -303,29 +303,40 @@ pub(super) fn check_on(daemon: &Daemon, addresses: &[String]) -> Result<(), clad
     Ok(())
 }
 
-/// Has the hosts sharing the bucket on `daemon` be those at `addresses` if `generation` is newer
-/// than the generation already installed locally (`SetPeers`, `events` poller; hotbed review 140
-/// finding 520). Serialized under `daemon.peers_generation` so a racing `SetPeers` RPC cannot
-/// overwrite a newer generation already applied by the poller. Returns `true` if applied.
+/// Has the hosts sharing the bucket on `daemon` be those at `addresses` if `(bucket, generation)`
+/// is newer than the generation already installed locally (`SetPeers`, `events` poller; hotbed
+/// review 140 finding 520, board 15442). Serialized under `daemon.peers_generation` so a racing
+/// `SetPeers` RPC cannot overwrite a newer generation already applied by the poller, and scoped to
+/// bucket identity so provisional bucket `0` generations cannot mask updates once formatted to a
+/// non-zero bucket (and a late provisional bucket `0` update cannot clobber a formatted bucket).
+/// Returns `true` if applied.
 pub(super) fn set_generation_on(
     daemon: &Daemon,
+    bucket: u32,
     generation: u64,
     addresses: Vec<String>,
 ) -> Result<bool, cladefs_core::Errno> {
     check_on(daemon, &addresses)?;
     let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let mut current = daemon.peers_generation.lock().unwrap();
-    if generation > 0 && generation <= *current {
-        return Ok(false);
+    if let Some((cur_bucket, cur_gen)) = *current {
+        if cur_bucket != 0 && bucket == 0 {
+            return Ok(false);
+        }
+        if cur_bucket == bucket && generation > 0 && generation <= cur_gen {
+            return Ok(false);
+        }
     }
     log::info!("cladefsd: peers: {}", addresses.join(","));
     peers.set(addresses.clone());
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
     }
-    if generation > *current {
-        *current = generation;
-    }
+    let next_gen = match *current {
+        Some((cur_bucket, cur_gen)) if cur_bucket == bucket => cur_gen.max(generation),
+        _ => generation,
+    };
+    *current = Some((bucket, next_gen));
     Ok(true)
 }
 

@@ -2691,12 +2691,20 @@ pub(super) mod target {
                 )));
             }
         }
-        if let Some(pool) = daemon.disk_pool() {
-            pool.register_cell(child, into);
-        }
-        forget(&daemon, migration);
-        daemon.migrations.note_incoming_accepted(migration, child);
+        complete_accepted(&daemon, migration, child, Some(into));
         Ok(true)
+    }
+
+    /// Post-acceptance completion shared by `take_over` and `finish_accepted` (board 15206):
+    /// registers the accepted cell path in the disk pool when present, clears target-side
+    /// migration staging state, and marks the incoming migration accepted so `WaitEphemeralHandOver`
+    /// waiters wake immediately.
+    fn complete_accepted(daemon: &Daemon, migration: u64, child: CellId, path: Option<PathBuf>) {
+        if let (Some(pool), Some(path)) = (daemon.disk_pool(), path) {
+            pool.register_cell(child, path);
+        }
+        forget(daemon, migration);
+        daemon.migrations.note_incoming_accepted(migration, child);
     }
 
     /// Removes any files in `staged` not named in `files`: segments pre-copied in an earlier round
@@ -2708,7 +2716,7 @@ pub(super) mod target {
     }
 
     /// Completes durable acceptance finalization for a migration already recorded accepted in
-    /// `host`'s journal (board 5721, board 15163, review 273 #1512).
+    /// `host`'s journal (board 5721, board 15163, review 273 #1512, board 15206).
     async fn finish_accepted(
         daemon: &Arc<Daemon>,
         host: &Arc<ephemeral_host::Host>,
@@ -2718,12 +2726,13 @@ pub(super) mod target {
         // 5721): its acceptance made durable again, and the cell noted taken. A failure past
         // the acceptance's writing left it there but not for good; answered yes at once, a
         // crash then lost it, and its entry, its cell's source having let the cell go.
-        local_cell::upload::blocking(|| -> Result<(), Status> {
-            if let Some(child) = host.accepted_cell(migration).map_err(journal)? {
+        let accepted_child = local_cell::upload::blocking(|| -> Result<Option<CellId>, Status> {
+            let child = host.accepted_cell(migration).map_err(journal)?;
+            if let Some(child) = child {
                 host.accept(migration, child)
                     .map_err(|err| status("remembering it accepted", err))?;
             }
-            Ok(())
+            Ok(child)
         })?;
         // Ensure renewable state is cleared even when resuming acceptance after a prior failure
         // (review 337 #2010).
@@ -2750,6 +2759,9 @@ pub(super) mod target {
                     )));
                 }
             }
+            complete_accepted(daemon, migration, taken.child, Some(taken.path));
+        } else if let Some(child) = accepted_child {
+            complete_accepted(daemon, migration, child, None);
         }
         Ok(())
     }
@@ -4608,7 +4620,6 @@ pub(super) mod target {
         /// `WaitEphemeralHandOver` call (both specific `migration` and `migration == 0`) skips the
         /// on-disk fallback and hangs forever.
         #[test]
-        #[ignore = "board 15206: target::take_over accepted retry skips note_incoming_accepted, permanently wedging WaitEphemeralHandOver"]
         fn accepted_retry_wakes_wait_hand_over_and_registers_cell() {
             use tonic::Code;
             let daemon = Daemon::new();

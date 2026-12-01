@@ -563,6 +563,62 @@ impl<B: Bucket> Writer<B> {
         self.inner().fast_wal_switch = Some((through_segment, fast_wal));
     }
 
+    /// Maximum consecutive local `EIO` retries when reading an admitted upload [`Body`]
+    /// (board 15186, matching `local_cell::upload::MAX_LOCAL_EIO_RETRIES`).
+    const MAX_BODY_EIO_RETRIES: u32 = 20;
+
+    /// Reads `body` for upload, retrying transient local resource shortages (`EMFILE`, `ENFILE`,
+    /// `ENOMEM`, `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) and bounded
+    /// local `EIO` without permanently stopping the writer (board 15186). When `acquire_budget` is
+    /// true, acquires the memory budget slot per attempt and drops it across retry pauses so other
+    /// uploads can make progress and free descriptors/memory.
+    async fn read_body_for_upload(
+        &self,
+        key: &str,
+        body: &Body,
+        acquire_budget: bool,
+    ) -> Result<(Vec<u8>, Option<crate::fetch::Slot>), Error> {
+        let mut failures: u32 = 0;
+        let mut eio_attempts: u32 = 0;
+        loop {
+            if let Some(error) = &self.inner().stopped {
+                return Err(error.clone());
+            }
+            let grant = if acquire_budget {
+                Some(self.budget.enter(Priority::Demand, body.len).1.await)
+            } else {
+                None
+            };
+            match body.read() {
+                Ok(bytes) => return Ok((bytes, grant)),
+                Err(err) => {
+                    drop(grant);
+                    if transient_local_resource(&err) {
+                        failures = failures.saturating_add(1);
+                        if failures == 1 {
+                            log::warn!(
+                                "cladefs: transient local error reading upload body for {key}: \
+                                 {err}; retrying"
+                            );
+                        }
+                        self.bucket.pause(failures).await;
+                    } else if is_local_eio(&err) && eio_attempts < Self::MAX_BODY_EIO_RETRIES {
+                        eio_attempts += 1;
+                        failures = failures.saturating_add(1);
+                        log::warn!(
+                            "cladefs: local EIO reading upload body for {key} \
+                             (attempt {eio_attempts}/{}): {err}; retrying",
+                            Self::MAX_BODY_EIO_RETRIES
+                        );
+                        self.bucket.pause(failures).await;
+                    } else {
+                        return Err(Error::Read(format!("{key}: {err}")));
+                    }
+                }
+            }
+        }
+    }
+
     /// Creates the object at `key` of `body`'s bytes, unless an object is there
     /// ([`bucket::create`]), once `check` passes them: read once the writer's budget has room for
     /// them, and held only until the create is done.
@@ -572,8 +628,9 @@ impl<B: Bucket> Writer<B> {
         body: &Body,
         check: impl FnOnce(&[u8]) -> Result<(), Error>,
     ) -> Result<Created, Error> {
-        let _grant = self.budget.enter(Priority::Demand, body.len).1.await;
-        self.create_pregranted(key, body, check).await
+        let (bytes, _grant) = self.read_body_for_upload(key, body, true).await?;
+        check(&bytes)?;
+        Ok(bucket::create(&*self.bucket, key, bytes).await?)
     }
 
     async fn create_pregranted(
@@ -582,7 +639,7 @@ impl<B: Bucket> Writer<B> {
         body: &Body,
         check: impl FnOnce(&[u8]) -> Result<(), Error>,
     ) -> Result<Created, Error> {
-        let bytes = body.read().map_err(|err| Error::Read(format!("{key}: {err}")))?;
+        let (bytes, _grant) = self.read_body_for_upload(key, body, false).await?;
         check(&bytes)?;
         Ok(bucket::create(&*self.bucket, key, bytes).await?)
     }
@@ -960,6 +1017,31 @@ impl<B: Bucket> Writer<B> {
         }
         Ok(inner.checkpoint)
     }
+}
+
+/// Whether `err` is a transient local host resource shortage (`EMFILE`, `ENFILE`, `ENOMEM`,
+/// `ENOSPC`, `EDQUOT`, `ENOBUFS`, `EAGAIN`, `Interrupted`, `WouldBlock`) that should be retried
+/// when reading an admitted upload [`Body`] (board 15186).
+fn transient_local_resource(err: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
+    matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)
+        || matches!(
+            err.raw_os_error(),
+            Some(
+                libc::ENOSPC
+                    | libc::EDQUOT
+                    | libc::EMFILE
+                    | libc::ENFILE
+                    | libc::ENOMEM
+                    | libc::ENOBUFS
+                    | libc::EAGAIN
+            )
+        )
+}
+
+/// Whether `err` is a local host `EIO` (retried up to `Writer::MAX_BODY_EIO_RETRIES`, board 15186).
+fn is_local_eio(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EIO)
 }
 
 #[cfg(test)]
@@ -1629,6 +1711,168 @@ mod tests {
                 res.is_err(),
                 "Writer::add_segment must refuse segment u64::MAX instead of wrapping next_segment to 0 (got {res:?}, next_segment={})",
                 writer.chain().next_segment()
+            );
+        });
+    }
+
+    /// Board 15186: transient `EMFILE` errors reading an own-extent `Body` during `Writer::upload`
+    /// must be retried without stopping the writer, while bounded `EIO` retries eventually fail
+    /// permanently after `MAX_BODY_EIO_RETRIES`.
+    #[test]
+    fn transient_emfile_on_own_extent_body_read_recovers_without_stopping_writer() {
+        use crate::layout::KeyArg as _;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        struct InstantPause(ObjectBucket);
+        impl Bucket for InstantPause {
+            fn get(
+                &self,
+                key: &str,
+            ) -> impl Future<Output = Result<bucket::Object, bucket::Error>> + Send {
+                self.0.get(key)
+            }
+            fn get_range(
+                &self,
+                key: &str,
+                range: bucket::ByteRange,
+            ) -> impl Future<Output = Result<Vec<u8>, bucket::Error>> + Send {
+                self.0.get_range(key, range)
+            }
+            fn head(
+                &self,
+                key: &str,
+            ) -> impl Future<Output = Result<bucket::Meta, bucket::Error>> + Send {
+                self.0.head(key)
+            }
+            fn list(
+                &self,
+                prefix: &str,
+            ) -> impl Future<Output = Result<Vec<bucket::Meta>, bucket::Error>> + Send {
+                self.0.list(prefix)
+            }
+            fn list_delimited(
+                &self,
+                prefix: &str,
+                page: bucket::Page<'_>,
+            ) -> impl Future<Output = Result<bucket::Listing, bucket::Error>> + Send {
+                self.0.list_delimited(prefix, page)
+            }
+            fn put(
+                &self,
+                key: &str,
+                bytes: bytes::Bytes,
+                mode: bucket::PutMode,
+            ) -> impl Future<Output = Result<bucket::Version, bucket::Error>> + Send {
+                self.0.put(key, bytes, mode)
+            }
+            fn delete(&self, key: &str) -> impl Future<Output = Result<(), bucket::Error>> + Send {
+                self.0.delete(key)
+            }
+            fn now(&self) -> u64 {
+                self.0.now()
+            }
+            fn pause(&self, _failures: u32) -> impl Future<Output = ()> + Send {
+                std::future::ready(())
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                self.0.ratchet()
+            }
+        }
+
+        futures::executor::block_on(async {
+            let bucket = Arc::new(InstantPause(ObjectBucket::new(Arc::new(InMemory::new()), "")));
+            let cell = test_cell(42);
+            lifecycle::create(&*bucket, cell, 1).await.unwrap();
+            let writer = Writer::open(bucket.clone(), cell, 1, 1).await.unwrap();
+            let encrypting = writer.keys().encrypting();
+
+            // Build a valid framed own-extent object and a segment referencing it.
+            let seg_num = writer.chain().next_segment();
+            let ext = ExtentId::new(cell.id, writer.chain().next_sequence());
+            let own_key = layout::extent(cell, writer.epoch(), seg_num, ext);
+            let own_bytes = layout::with_footer(b"own-extent-payload", &(), encrypting.as_key());
+            let own_len = own_bytes.len() as u64;
+            let emfile_left = Arc::new(AtomicU32::new(3));
+            let emfile_left_clone = Arc::clone(&emfile_left);
+            let own_bytes_clone = own_bytes.clone();
+            let flaky_own = Body::new(own_len, move || {
+                if emfile_left_clone
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return Err(std::io::Error::from_raw_os_error(libc::EMFILE));
+                }
+                Ok(own_bytes_clone.clone())
+            });
+
+            let mut chain = writer.chain();
+            let footer = chain.close(Contents {
+                commits: vec![1],
+                extents: vec![],
+                own: vec![(ext.sequence, 18)],
+                frees: vec![],
+                root: Some(b"root".to_vec()),
+                next_sequence: ext.sequence + 1,
+                capacity: None,
+                continued: None,
+                versions: vec![],
+            });
+            let seg_bytes =
+                Segment { data: Vec::new(), footer: footer.clone() }.encode(&encrypting);
+            let data_len = extent_frame::Frame::of(&seg_bytes).unwrap().data_len;
+            let seg = writer
+                .add_segment(Objects {
+                    footer,
+                    segment: seg_bytes.into(),
+                    own: vec![(own_key, flaky_own)],
+                    data_len,
+                })
+                .unwrap();
+
+            writer.upload(seg).await.expect("upload should recover after transient EMFILE");
+            assert_eq!(emfile_left.load(Ordering::SeqCst), 0);
+            assert!(writer.stopped().is_none(), "writer must not stop on transient EMFILE");
+            assert_eq!(writer.acknowledge().await.unwrap(), Some(seg));
+
+            // Permanent EIO past `MAX_BODY_EIO_RETRIES` must still fail cleanly (bounded).
+            let seg_num2 = writer.chain().next_segment();
+            let ext2 = ExtentId::new(cell.id, writer.chain().next_sequence());
+            let own_key2 = layout::extent(cell, writer.epoch(), seg_num2, ext2);
+            let eio_calls = Arc::new(AtomicU32::new(0));
+            let eio_calls_clone = Arc::clone(&eio_calls);
+            let eio_body = Body::new(own_len, move || {
+                eio_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Err(std::io::Error::from_raw_os_error(libc::EIO))
+            });
+            let mut chain2 = writer.chain();
+            let footer2 = chain2.close(Contents {
+                commits: vec![2],
+                extents: vec![],
+                own: vec![(ext2.sequence, 18)],
+                frees: vec![],
+                root: Some(b"root2".to_vec()),
+                next_sequence: ext2.sequence + 1,
+                capacity: None,
+                continued: None,
+                versions: vec![],
+            });
+            let seg_bytes2 =
+                Segment { data: Vec::new(), footer: footer2.clone() }.encode(&encrypting);
+            let data_len2 = extent_frame::Frame::of(&seg_bytes2).unwrap().data_len;
+            let seg2 = writer
+                .add_segment(Objects {
+                    footer: footer2,
+                    segment: seg_bytes2.into(),
+                    own: vec![(own_key2, eio_body)],
+                    data_len: data_len2,
+                })
+                .unwrap();
+            let err = writer.upload(seg2).await.expect_err("persistent EIO must eventually fail");
+            assert!(matches!(err, Error::Read(_)), "expected Error::Read, got {err:?}");
+            assert_eq!(
+                eio_calls.load(Ordering::SeqCst),
+                Writer::<InstantPause>::MAX_BODY_EIO_RETRIES + 1,
+                "EIO must retry exactly MAX_BODY_EIO_RETRIES times before failing"
             );
         });
     }

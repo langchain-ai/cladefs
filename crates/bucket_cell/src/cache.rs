@@ -291,6 +291,9 @@ struct Shard {
     /// wiping `cladefs-versions/`, walking `cladefs-parts/`). False only for a JBOD shard whose
     /// disk was dead at daemon boot (board 15027), until a health probe initializes it.
     initialized: AtomicBool,
+    /// Whether a shard that booted offline has completed post-initialization superseding
+    /// reconciliation before being exposed to reads (board 15150).
+    reconciled: AtomicBool,
     /// Last sampled filesystem size in bytes, used as placement weight for heterogeneous JBOD.
     disk_size: AtomicU64,
     /// The most it keeps, its budget, if it has one.
@@ -794,6 +797,7 @@ impl Shard {
             files,
             disk_id: AtomicU64::new(disk_id),
             initialized: AtomicBool::new(true),
+            reconciled: AtomicBool::new(true),
             disk_size: AtomicU64::new(sample_size),
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
@@ -823,6 +827,7 @@ impl Shard {
             files,
             disk_id: AtomicU64::new(0),
             initialized: AtomicBool::new(false),
+            reconciled: AtomicBool::new(false),
             disk_size: AtomicU64::new(1),
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
@@ -864,19 +869,29 @@ impl Shard {
         let mut found = Vec::new();
         self.files.walk(Path::new(""), &mut found)?;
         found.sort_by_key(|(_, found)| found.modified);
-        {
-            let mut kept = self.kept.lock().unwrap();
-            kept.disk = disk.clone();
-            for (key, found) in found {
-                kept.take(found.bytes());
-                kept.insert(&key, found);
-            }
-        }
-        self.files.set_disk(disk);
+        self.files.set_disk(disk.clone());
         self.disk_id.store(disk_id, Ordering::Relaxed);
         self.disk_size.store(sample_size, Ordering::Relaxed);
         *lock_slot = Some(flock);
-        self.initialized.store(true, Ordering::Release);
+        {
+            // Exclude any keys already queued in `pending_forgets` while offline so stale
+            // superseded copies are never indexed into `kept.objects` (board 15150). Keep lock
+            // order `kept -> pending_forgets` and publish `initialized` while holding both locks
+            // so concurrent `drop_superseded` calls either queue before this scan or observe
+            // `initialized == true` and forget from `kept`.
+            let mut kept = self.kept.lock().unwrap();
+            let pending = self.pending_forgets.lock().unwrap();
+            kept.disk = disk;
+            for (key, found) in found {
+                if pending.iter().any(|p| p == &key) {
+                    kept.removing.insert(key);
+                } else {
+                    kept.take(found.bytes());
+                    kept.insert(&key, found);
+                }
+            }
+            self.initialized.store(true, Ordering::Release);
+        }
         log::info!(
             "cladefs: initialized previously offline part cache shard {}",
             self.root.display()
@@ -956,12 +971,18 @@ impl Shard {
             if !self.is_initialized() {
                 return self.initialize();
             }
-            Ok(false)
+            Ok(!self.reconciled.load(Ordering::Acquire))
         })();
         match res {
-            Ok(initialized_now) => {
+            Ok(true) => {
+                // Keep a freshly initialized / unreconciled shard `Offline` until
+                // `Cache::on_shard_recovered` reconciles superseding markers and drains deferred
+                // forgets so concurrent reads never observe stale copies (board 15150).
+                Some(true)
+            }
+            Ok(false) => {
                 self.health.on_io_success();
-                (!self.health.is_offline()).then_some(initialized_now)
+                (!self.health.is_offline()).then_some(false)
             }
             Err(err) => {
                 self.health.on_probe_error(&self.files.dir, &err);
@@ -989,7 +1010,11 @@ impl Shard {
     fn drop_superseded(&self, key: &str, defer: bool) -> bool {
         if !self.is_initialized() {
             self.queue_pending_forget(key);
-            return false;
+            // Re-check `initialized` after queuing in case `Shard::initialize` raced and finished
+            // scanning `pending_forgets` before our push (board 15150).
+            if !self.is_initialized() {
+                return false;
+            }
         }
         let (unlink, busy) = {
             let mut kept = self.kept.lock().unwrap();
@@ -1573,26 +1598,52 @@ impl Cache {
     /// cache put off or failed to remove: its restart finds their files, indexed anew, beside the
     /// adopted objects (board 14755).
     fn drop_superseded_found(&self) -> io::Result<()> {
+        self.drop_superseded_found_including(None)
+    }
+
+    /// Reconciles superseding markers across initialized non-offline shards (plus an optional
+    /// newly initialized shard `include_offline` that is still held `Offline` until reconciliation
+    /// completes; board 15150). Queues superseded keys onto uninitialized shards via `may_hold`.
+    fn drop_superseded_found_including(&self, include_offline: Option<usize>) -> io::Result<()> {
+        let mut first_err: Option<io::Error> = None;
         for (at, shard) in self.shards.iter().enumerate() {
-            if !shard.is_initialized() || shard.health.is_offline() {
+            if !shard.is_initialized() || (shard.health.is_offline() && include_offline != Some(at))
+            {
                 continue;
             }
-            for key in shard.superseding()? {
+            let keys = match shard.superseding() {
+                Ok(keys) => keys,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                    continue;
+                }
+            };
+            for key in keys {
                 for (other_at, other) in self.shards.iter().enumerate() {
-                    if other_at != at && other.has_key(&key) {
-                        other.drop_superseded(&key, other.health.is_offline());
+                    if other_at != at && other.may_hold(&key) {
+                        let defer = other.health.is_offline() && include_offline != Some(other_at);
+                        other.drop_superseded(&key, defer);
                     }
                 }
                 self.settle_superseding(&key);
             }
         }
-        Ok(())
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     }
 
     /// Removes the markers of `key` ([`SUPERSEDING`]) once no shard has a copy it superseded
     /// pending, on the shards not offline (an offline disk's stale marker costs a refetch).
     fn settle_superseding(&self, key: &str) {
-        if self.shards.iter().any(|shard| shard.pending(key) || !shard.is_initialized()) {
+        if self.shards.iter().any(|shard| {
+            shard.pending(key)
+                || !shard.is_initialized()
+                || !shard.reconciled.load(Ordering::Acquire)
+        }) {
             return;
         }
         for shard in
@@ -1611,19 +1662,25 @@ impl Cache {
     }
 
     /// Post-probe recovery hook: if `at` just completed cold initialization from an offline boot,
-    /// reconciles superseding markers across shards and enforces its budget before draining any
-    /// deferred forgets.
+    /// reconciles superseding markers across shards, enforces its budget, and drains deferred
+    /// forgets BEFORE transitioning shard `at` out of `Offline` so concurrent reads never observe
+    /// stale superseded copies (board 15150).
     fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
         if initialized_now {
-            if let Err(err) = self.drop_superseded_found() {
+            if let Err(err) = self.drop_superseded_found_including(Some(at)) {
                 log::warn!(
                     "cladefs: reconciling superseded copies after shard {at} recovery: {err}"
                 );
+                return;
             }
             let budget = self.shards[at].budget.load(Ordering::Relaxed);
             if let Err(err) = self.shards[at].set_budget(budget) {
                 log::warn!("cladefs: applying budget after shard {at} recovery: {err}");
             }
+            self.shards[at].reconciled.store(true, Ordering::Release);
+            self.drain(at);
+            self.shards[at].health.on_io_success();
+            return;
         }
         self.drain(at);
     }
@@ -3910,7 +3967,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15150: degraded JBOD boot shard recovery indexes and serves stale superseded object"]
     fn jbod_degraded_boot_recovery_serves_stale_superseded_object() {
         let dir1 = tempfile::tempdir().unwrap();
         let dir2 = tempfile::tempdir().unwrap();

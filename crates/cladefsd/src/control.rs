@@ -641,6 +641,14 @@ async fn serve_memory(
     };
     let arena = owner.memory_arena().clone();
     let embedded = crate::embedded::embed_at(daemon, cell_dir, arena).await?;
+    if embedded.open_cell().kind() != Some(local_cell::Kind::Memory) {
+        log::warn!(
+            "cladefsd: ServeMemory refused non-Memory cell {} (kind {:?})",
+            cell_dir.display(),
+            embedded.open_cell().kind()
+        );
+        return Err(Errno::EINVAL);
+    }
     let diffs = if diff_files.is_empty() {
         None
     } else {
@@ -1768,21 +1776,12 @@ impl Cladefsd for Control {
         // cladefs: thin v1 gRPC shim over global `events` (board 11711): publish `PeersUpdated`
         // so all daemons sharing the bucket converge without fan-out, then apply locally.
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let number = cladefs_core::caller::until_gone(bucket_cell::events::bucket_number(&bucket))
-            .await
-            .ok_or_else(|| status(Errno::ECONNABORTED))?;
-        let auth = match number {
-            Ok(number) => {
-                let auth =
-                    cladefs_core::caller::until_gone(bucket_cell::events::authority(&bucket))
-                        .await
-                        .ok_or_else(|| status(Errno::ECONNABORTED))?;
-                auth.map(|auth| (number, auth))
-            }
-            Err(err) => Err(err),
-        };
-        let published = match auth {
-            Ok((number, auth)) => bucket_cell::events::publish(
+        let resolved =
+            cladefs_core::caller::until_gone(bucket_cell::events::resolve_authority(&bucket))
+                .await
+                .ok_or_else(|| status(Errno::ECONNABORTED))?;
+        let published = match resolved {
+            Ok((auth, number)) => bucket_cell::events::publish(
                 &*auth,
                 bucket_cell::events::Publish::PeersUpdated {
                     bucket: number,
@@ -1804,7 +1803,7 @@ impl Cladefsd for Control {
         };
         let generation = log.peers_for(number).map_or(0, |peers| peers.generation);
         reply(
-            crate::peers::set_generation_on(&self.daemon, generation, addresses)
+            crate::peers::set_generation_on(&self.daemon, number, generation, addresses)
                 .map(|_| SetPeersResponse {}),
         )
     }
@@ -2247,7 +2246,6 @@ mod tests {
 
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     #[tokio::test(flavor = "multi_thread")]
-    #[ignore = "board 15157: ServeMemory accepts non-Memory (Fxfs) cells without kind check"]
     async fn serve_memory_refuses_non_memory_cell_kind() {
         // SAFETY: Nextest runs each test in its own process; matches `crate::tests` setup.
         unsafe {

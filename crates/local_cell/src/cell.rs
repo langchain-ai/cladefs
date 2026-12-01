@@ -2440,11 +2440,21 @@ impl<D: Dir> LocalCell<D> {
                     if let Some((dirty_start, dirty_len)) = state.uncommitted.dirty_tail(extent)
                         && end > dirty_start
                     {
-                        let aligned_len = dirty_len.next_multiple_of(SECTOR) as usize;
-                        let zeros = Aligned::new(aligned_len);
-                        file.write_at(zeros.as_slice(), dirty_start)?;
+                        let dirty_end = dirty_start + dirty_len.next_multiple_of(SECTOR);
+                        write_encrypted_zeros(&file, dirty_start, dirty_end)?;
                         state.uncommitted.clear_dirty_tail(extent);
+                        state.uncommitted.mark_own_initialized(extent, dirty_start, dirty_end);
                     }
+                    // Initialize any unwritten sparse gap sectors in `0..offset` (excluding
+                    // concurrent in-flight writes) with encrypted zeros so XTS decryption reads
+                    // back exact zeros instead of garbage from filesystem zero holes (board 15198).
+                    for (gap_start, gap_end) in
+                        state.uncommitted.own_uninitialized_gaps(extent, offset, true)
+                    {
+                        write_encrypted_zeros(&file, gap_start, gap_end)?;
+                        state.uncommitted.mark_own_initialized(extent, gap_start, gap_end);
+                    }
+                    state.uncommitted.begin_own_write(extent, offset, end);
                     (file, offset, None)
                 }
                 Packing::Segment => {
@@ -2605,6 +2615,7 @@ impl<D: Dir> LocalCell<D> {
             }
             // Its file is the cell's to claim once it is sealed, and framed.
             (None, Data::Own) => {
+                state.uncommitted.end_own_write(extent, write.extent_offset, end, true);
                 state.uncommitted.push(Change::WriteOwn { extent, len: entry.len });
             }
             _ => unreachable!("an extent's data is in segments or its own file"),
@@ -2643,6 +2654,14 @@ impl<D: Dir> LocalCell<D> {
     /// next commit (TASK-79.2).
     fn drop_write(&self, state: &mut State<D::File>, write: &Write<'_, D>) {
         state.space.unreserve(write.grows);
+        if write.segment.is_none() && state.uncommitted.is_open_in(write.extent, write.opening) {
+            state.uncommitted.end_own_write(
+                write.extent,
+                write.extent_offset,
+                write.extent_offset + write.len,
+                false,
+            );
+        }
         if let Some(number) = write.segment {
             state.uncommitted.let_go(write.len);
             if state.segments.dropped(number, (write.offset, write.len)) {
@@ -2702,8 +2721,25 @@ impl<D: Dir> LocalCell<D> {
         match &entry.data {
             Data::Own => {
                 if held_end > offset {
-                    let source = self.own_source(state, extent)?;
-                    source.locate(offset, held_end - offset, &unpacked, &mut parts)?;
+                    if let Some(Packing::Own(file)) = state.uncommitted.packing(extent).cloned() {
+                        for (seg_start, seg_end, is_init) in
+                            state.uncommitted.own_read_ranges(extent, offset, held_end)
+                        {
+                            if is_init {
+                                Source::Raw(file.clone()).locate(
+                                    seg_start,
+                                    seg_end - seg_start,
+                                    &unpacked,
+                                    &mut parts,
+                                )?;
+                            } else {
+                                parts.push(Located::Zeros(seg_end - seg_start));
+                            }
+                        }
+                    } else {
+                        let source = self.own_source(state, extent)?;
+                        source.locate(offset, held_end - offset, &unpacked, &mut parts)?;
+                    }
                 }
             }
             Data::Bucket(location) => bail!(BucketData { extent, location: location.clone() }),
@@ -3578,6 +3614,15 @@ impl<D: Dir> LocalCell<D> {
             (Data::Bucket(_), _) => return Ok(0),
             // Written to a raw file of its own, which it is framed from, or in.
             (Data::Own, Some((Packing::Own(raw), opening))) => {
+                // Fill any remaining uninitialized sectors in `0..entry.len` (e.g. from an
+                // abandoned concurrent write before commit) with encrypted zeros before framing
+                // (board 15198).
+                for (gap_start, gap_end) in
+                    state.uncommitted.own_uninitialized_gaps(extent, entry.len, false)
+                {
+                    write_encrypted_zeros(&raw, gap_start, gap_end)?;
+                    state.uncommitted.mark_own_initialized(extent, gap_start, gap_end);
+                }
                 let (copied, item) = self.seal_own(extent, opening, raw, entry.len)?;
                 staged.own.push(item);
                 return Ok(copied);
@@ -5674,6 +5719,26 @@ fn paint(pieces: &[Piece], start: u64, end: u64) -> Vec<Span> {
     merged
 }
 
+/// Writes encrypted zeros across whole-sector range `start..end` of an open `Packing::Own`
+/// [`RawFile`] in bounded chunks so sparse gaps decrypt to exact zeros rather than ciphertext
+/// garbage (board 15198).
+fn write_encrypted_zeros<F: File>(file: &RawFile<F>, start: u64, end: u64) -> io::Result<()> {
+    const ZERO_CHUNK: u64 = 256 * 1024;
+    if start >= end {
+        return Ok(());
+    }
+    let mut buf = Aligned::new((end - start).min(ZERO_CHUNK) as usize);
+    let mut pos = start;
+    while pos < end {
+        let chunk = (end - pos).min(ZERO_CHUNK) as usize;
+        let slice = &mut buf.as_mut_slice()[..chunk];
+        slice.fill(0);
+        file.write_at_in_place(slice, pos)?;
+        pos += chunk as u64;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6301,5 +6366,49 @@ mod tests {
         cell.read(ext, 0, &mut got).unwrap();
         assert_eq!(got, data2);
         cell.close().await.unwrap();
+    }
+
+    /// Board 15198: sparse writes to an open `Packing::Own` `RawFile` must initialize unwritten
+    /// gap sectors with encrypted zeros so reads return exact zeros both before and after sealing
+    /// and reopening.
+    #[cfg(not(feature = "shuttle"))]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sparse_packing_own_unwritten_gaps_read_as_zeros_before_and_after_seal() {
+        let dir = crate::MemDir::new();
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let options = Options { large_extent: 4096, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+        let ext = ExtentId::new(cell_id.id, 1);
+
+        // 1. First write opens `Packing::Own` sparsely at offset 8192 (leaving 0..8192 unwritten).
+        let first = vec![0xA5u8; 4096];
+        cell.write(ext, 8192, &first).await.unwrap();
+        // 2. Second write extends sparsely at offset 24576 (leaving 12288..24576 unwritten).
+        let second = vec![0x5Au8; 4096];
+        cell.write(ext, 24576, &second).await.unwrap();
+
+        let mut expected = vec![0u8; 28672];
+        expected[8192..12288].copy_from_slice(&first);
+        expected[24576..28672].copy_from_slice(&second);
+
+        // Pre-seal read must see exact zeros across every unwritten gap sector.
+        let mut pre_seal = vec![0xFFu8; expected.len()];
+        cell.read(ext, 0, &mut pre_seal).unwrap();
+        assert_eq!(pre_seal, expected, "pre-seal read of sparse Packing::Own extent");
+
+        // Post-seal read must also see exact zeros across every unwritten gap sector.
+        cell.commit(None).await.unwrap();
+        let mut post_seal = vec![0xFFu8; expected.len()];
+        cell.read(ext, 0, &mut post_seal).unwrap();
+        assert_eq!(post_seal, expected, "post-seal read of sparse Packing::Own extent");
+        cell.close().await.unwrap();
+
+        // Reopen from disk and verify framed own-extent still reads exact zeros in all gaps.
+        let reopened = LocalCell::open(dir, options).unwrap();
+        let mut after_reopen = vec![0xFFu8; expected.len()];
+        reopened.read(ext, 0, &mut after_reopen).unwrap();
+        assert_eq!(after_reopen, expected, "post-reopen read of sparse Packing::Own extent");
+        reopened.close().await.unwrap();
     }
 }

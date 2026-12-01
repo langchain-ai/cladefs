@@ -1030,6 +1030,12 @@ struct Open<F> {
     /// attempted to write a framing tail past the extent's end, to be zeroed before any sparse
     /// extension reads through it (board 15015, review 250).
     dirty_tail: Option<(u64, u64)>,
+    /// Disjoint, coalesced `[start..end)` ranges in a `Packing::Own` raw file guaranteed to hold
+    /// valid encrypted ciphertext on disk (board 15198).
+    initialized: BTreeMap<u64, u64>,
+    /// Active in-flight write ranges `[start..end)` on a `Packing::Own` raw file so concurrent
+    /// sparse extensions never overwrite an in-progress write with zeros (board 15198).
+    in_flight: Vec<(u64, u64)>,
 }
 
 impl<F> Default for Uncommitted<F> {
@@ -1121,8 +1127,17 @@ impl<F> Uncommitted<F> {
         self.openings += 1;
         let opening = self.openings;
         self.own += usize::from(matches!(packing, Packing::Own(_)));
-        let replaced =
-            self.open.insert(extent, Open { packing, opening, overwritten: 0, dirty_tail: None });
+        let replaced = self.open.insert(
+            extent,
+            Open {
+                packing,
+                opening,
+                overwritten: 0,
+                dirty_tail: None,
+                initialized: BTreeMap::new(),
+                in_flight: Vec::new(),
+            },
+        );
         debug_assert!(replaced.is_none(), "{extent:?} opened while open");
         opening
     }
@@ -1139,7 +1154,165 @@ impl<F> Uncommitted<F> {
                 }
                 None => (offset, len),
             });
+            // Any tail range past the extent end is no longer valid encrypted plaintext.
+            let tail_end = offset.saturating_add(len);
+            let affected: Vec<(u64, u64)> = open
+                .initialized
+                .iter()
+                .filter(|&(&s, &e)| e > offset && s < tail_end)
+                .map(|(&s, &e)| (s, e))
+                .collect();
+            for (s, e) in affected {
+                open.initialized.remove(&s);
+                if s < offset {
+                    open.initialized.insert(s, offset);
+                }
+                if e > tail_end {
+                    open.initialized.insert(tail_end, e);
+                }
+            }
         }
+    }
+
+    /// Returns uninitialized gaps within `0..limit` for an open `Packing::Own` extent
+    /// (board 15198). When `skip_in_flight` is true, ranges currently being written by concurrent
+    /// `Write`s are treated as covered so gap-zeroing cannot overwrite in-progress writes.
+    pub fn own_uninitialized_gaps(
+        &self,
+        extent: ExtentId,
+        limit: u64,
+        skip_in_flight: bool,
+    ) -> Vec<(u64, u64)> {
+        if limit == 0 {
+            return Vec::new();
+        }
+        let Some(open) = self.open.get(&extent) else {
+            return Vec::new();
+        };
+        if open.initialized.get(&0).is_some_and(|&end| end >= limit) {
+            return Vec::new();
+        }
+        let mut covered: Vec<(u64, u64)> = open
+            .initialized
+            .range(..limit)
+            .filter_map(|(&s, &e)| (e > s).then_some((s, e.min(limit))))
+            .collect();
+        if skip_in_flight {
+            for &(s, e) in &open.in_flight {
+                if s < limit && e > s {
+                    covered.push((s, e.min(limit)));
+                }
+            }
+            covered.sort_unstable_by_key(|&(s, _)| s);
+        }
+        let mut gaps = Vec::new();
+        let mut cursor = 0u64;
+        for (s, e) in covered {
+            if s > cursor {
+                gaps.push((cursor, s));
+            }
+            cursor = cursor.max(e);
+            if cursor >= limit {
+                break;
+            }
+        }
+        if cursor < limit {
+            gaps.push((cursor, limit));
+        }
+        gaps
+    }
+
+    /// Records that `start..end` in an open `Packing::Own` raw file now holds valid encrypted
+    /// ciphertext on disk, coalescing adjacent or overlapping intervals (board 15198).
+    pub fn mark_own_initialized(&mut self, extent: ExtentId, start: u64, end: u64) {
+        if start >= end {
+            return;
+        }
+        let Some(open) = self.open.get_mut(&extent) else {
+            return;
+        };
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut to_remove = Vec::new();
+        if let Some((&prev_s, &prev_e)) = open.initialized.range(..=start).next_back()
+            && prev_e >= merged_start
+        {
+            merged_start = prev_s;
+            merged_end = merged_end.max(prev_e);
+            to_remove.push(prev_s);
+        }
+        for (&s, &e) in open.initialized.range(start..) {
+            if s > merged_end {
+                break;
+            }
+            merged_end = merged_end.max(e);
+            to_remove.push(s);
+        }
+        for s in to_remove {
+            open.initialized.remove(&s);
+        }
+        open.initialized.insert(merged_start, merged_end);
+    }
+
+    /// Registers an active in-flight write range on an open `Packing::Own` extent (board 15198).
+    pub fn begin_own_write(&mut self, extent: ExtentId, start: u64, end: u64) {
+        if let Some(open) = self.open.get_mut(&extent) {
+            open.in_flight.push((start, end));
+        }
+    }
+
+    /// Completes or abandons an in-flight write range on an open `Packing::Own` extent
+    /// (board 15198). Only a finished write is marked initialized.
+    pub fn end_own_write(&mut self, extent: ExtentId, start: u64, end: u64, succeeded: bool) {
+        if let Some(open) = self.open.get_mut(&extent)
+            && let Some(idx) = open.in_flight.iter().position(|&r| r == (start, end))
+        {
+            open.in_flight.swap_remove(idx);
+        }
+        if succeeded {
+            self.mark_own_initialized(extent, start, end);
+        }
+    }
+
+    /// Splits `start..end` of an open `Packing::Own` extent into initialized sub-ranges (`true`,
+    /// backed by encrypted ciphertext in the raw file) and uninitialized holes (`false`, returned
+    /// as zeros without XTS-decrypting unwritten disk blocks; board 15198).
+    pub fn own_read_ranges(&self, extent: ExtentId, start: u64, end: u64) -> Vec<(u64, u64, bool)> {
+        if start >= end {
+            return Vec::new();
+        }
+        let Some(open) = self.open.get(&extent) else {
+            return vec![(start, end, true)];
+        };
+        if open.initialized.get(&0).is_some_and(|&e| e >= end) {
+            return vec![(start, end, true)];
+        }
+        let mut out = Vec::new();
+        let mut cursor = start;
+        if let Some((&prev_s, &prev_e)) = open.initialized.range(..=start).next_back()
+            && prev_e > start
+        {
+            let seg_end = prev_e.min(end);
+            out.push((start.max(prev_s), seg_end, true));
+            cursor = seg_end;
+        }
+        for (&s, &e) in open.initialized.range(cursor..end) {
+            if s > cursor {
+                out.push((cursor, s, false));
+            }
+            let seg_end = e.min(end);
+            if seg_end > s {
+                out.push((s, seg_end, true));
+            }
+            cursor = cursor.max(seg_end);
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            out.push((cursor, end, false));
+        }
+        out
     }
 
     /// Returns any dirty tail range `(offset, len)` recorded on `extent`'s open raw file.

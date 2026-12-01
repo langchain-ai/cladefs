@@ -111,10 +111,11 @@ pub struct Daemon {
     /// Shared HTTP/2 peer gRPC channel pool across GetPart and migration (board
     /// 11713, board 11659).
     pub(super) peer_channels: OnceLock<peers::Channels>,
-    /// Highest `PeersUpdated` generation installed locally on this daemon, serialized with peer
-    /// list updates so a racing `SetPeers` RPC cannot overwrite a newer polled generation
-    /// (hotbed review 140 finding 520).
-    pub(super) peers_generation: Mutex<u64>,
+    /// Highest `PeersUpdated` `(bucket_number, generation)` installed locally on this daemon,
+    /// serialized with peer list updates so a racing `SetPeers` RPC cannot overwrite a newer
+    /// polled generation, and scoped to bucket identity so provisional bucket `0` generations
+    /// never mask formatted non-zero bucket updates (hotbed review 140 #520, board 15442).
+    pub(super) peers_generation: Mutex<Option<(u32, u64)>>,
     /// What this daemon's peers asked it, and it served them (`peers::PartsServed`).
     pub(super) peers_served: peers::PartsServed,
     /// Outgoing and incoming ephemeral cell migration state.
@@ -187,7 +188,7 @@ impl Daemon {
             disk_pool: OnceLock::new(),
             peer_credentials: Mutex::new(None),
             peer_channels: OnceLock::new(),
-            peers_generation: Mutex::new(0),
+            peers_generation: Mutex::new(None),
             peers_served: peers::PartsServed::default(),
             migrations: migration::State::new(),
             promotions: promote::State::new(),
