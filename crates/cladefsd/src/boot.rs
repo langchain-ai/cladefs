@@ -362,6 +362,9 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
     .await
     {
         Ok(Some(gates)) => {
+            if let Some(url) = cladefs_core::host_cell::host_bucket_url() {
+                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
+            }
             log::info!(
                 "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
                 gates.storage,
@@ -370,6 +373,9 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
             Ok(())
         }
         Ok(None) => {
+            if let Some(url) = cladefs_core::host_cell::host_bucket_url() {
+                cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
+            }
             let gates = daemon.host.bucket_host().ratchet().snapshot();
             if gates.storage < formats::gates::CURRENT_STORAGE {
                 log::warn!(

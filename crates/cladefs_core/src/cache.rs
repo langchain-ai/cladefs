@@ -315,7 +315,7 @@ impl ExtentCache {
         let mut cells = Vec::new();
         for cached in extents.values() {
             let holders = cached.holders.0.with(Mutex::lock);
-            for holder in holders.iter() {
+            for holder in holders.list.iter() {
                 cells.push(holder.cell);
             }
         }
@@ -360,7 +360,19 @@ pub struct Cached {
 /// keeps it, freed, for its uploader: a cell that frees an extent its siblings map, or closes,
 /// leaves them reading it through theirs. Each holds the same data by its ID, which its cell
 /// writes once (TASK-79.6).
-struct Holders(SharedLock<Mutex<Vec<Holder>>>);
+/// Upper bound on distinct closed-cell [`Holder`] entries retained per cached extent so shared
+/// extents accessed by many short-lived forks cannot grow metadata unboundedly (review 288
+/// finding 1657). Once exceeded, `closed_overflow` triggers conservative eviction on any
+/// subsequent `forget` once no live holders remain.
+const MAX_CLOSED_HOLDERS: usize = 64;
+
+#[derive(Default)]
+struct HoldersState {
+    list: Vec<Holder>,
+    closed_overflow: bool,
+}
+
+struct Holders(SharedLock<Mutex<HoldersState>>);
 
 impl Default for Holders {
     fn default() -> Self {
@@ -383,19 +395,33 @@ type OpenHolder = (Arc<LocalCell<HostDir>>, Option<Arc<crate::bucket::HostFetche
 
 impl Holders {
     /// Adds `local`, reading through `fetcher`, unless it is there, letting go of closed entries
-    /// for the same cell while preserving closed holders of other cells so later shreds still find
-    /// and revoke this cached extent (board 15155).
+    /// for the same cell while preserving up to [`MAX_CLOSED_HOLDERS`] closed holders of other
+    /// cells so later shreds still find and revoke this cached extent (board 15155, review 288
+    /// finding 1657).
     fn add(
         &self,
         local: &Arc<LocalCell<HostDir>>,
         fetcher: Option<&Arc<crate::bucket::HostFetcher>>,
     ) {
         let cell = local.description().cell;
-        let mut holders = self.0.with(Mutex::lock);
-        holders.retain(|holder| holder.local.strong_count() > 0 || holder.cell != cell);
-        if !holders.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local))) {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| holder.local.strong_count() > 0 || holder.cell != cell);
+        let closed = state.list.iter().filter(|h| h.local.strong_count() == 0).count();
+        if closed > MAX_CLOSED_HOLDERS {
+            let mut to_drop = closed - MAX_CLOSED_HOLDERS;
+            state.list.retain(|holder| {
+                if to_drop > 0 && holder.local.strong_count() == 0 {
+                    to_drop -= 1;
+                    return false;
+                }
+                true
+            });
+            state.closed_overflow = true;
+        }
+        if !state.list.iter().any(|holder| std::ptr::eq(holder.local.as_ptr(), Arc::as_ptr(local)))
+        {
             let (local, fetcher) = (Arc::downgrade(local), fetcher.map(Arc::downgrade));
-            holders.push(Holder { cell, local, fetcher });
+            state.list.push(Holder { cell, local, fetcher });
         }
     }
 
@@ -408,8 +434,8 @@ impl Holders {
 
     /// Those open still, in the order they asked, with their object storage.
     fn open(&self) -> Vec<OpenHolder> {
-        let holders = self.0.with(Mutex::lock);
-        (holders.iter())
+        let state = self.0.with(Mutex::lock);
+        (state.list.iter())
             .filter_map(|holder| {
                 Some((holder.local.upgrade()?, holder.fetcher.as_ref().and_then(Weak::upgrade)))
             })
@@ -420,22 +446,32 @@ impl Holders {
     /// reads through them again, and closed stores' cached extents are still evicted on forget
     /// (TASK-411.7, TASK-601, board 2598, board 2704). Closed holders outside `scope` are kept so
     /// an unrelated forget never hides another cell's cached plaintext from a subsequent shred
-    /// (board 15155). Returns whether it let go of one of `scope`.
+    /// (board 15155). If the closed-holder history previously overflowed [`MAX_CLOSED_HOLDERS`] and
+    /// no open holder remains, conservatively reports a match so the idle extent is evicted
+    /// (review 288 finding 1657). Returns whether it let go of one of `scope`.
     fn forget(&self, scope: &dyn Fn(crate::CellId) -> bool) -> bool {
         let mut forgot = false;
-        self.0.with(Mutex::lock).retain(|holder| {
+        let mut state = self.0.with(Mutex::lock);
+        state.list.retain(|holder| {
             if scope(holder.cell) {
                 forgot = true;
                 return false;
             }
             true
         });
+        if !forgot
+            && state.closed_overflow
+            && !state.list.iter().any(|holder| holder.local.strong_count() > 0)
+        {
+            state.closed_overflow = false;
+            forgot = true;
+        }
         forgot
     }
 
     /// Whether one is open still.
     fn any_open(&self) -> bool {
-        self.0.with(Mutex::lock).iter().any(|holder| holder.local.strong_count() > 0)
+        self.0.with(Mutex::lock).list.iter().any(|holder| holder.local.strong_count() > 0)
     }
 
     /// Whether one open still, but `local`, holds `extent`.
@@ -675,6 +711,9 @@ impl ExtentCache {
             doomed.iter().filter_map(|key| extents.remove(key)).collect()
         };
         let evicted = gone.iter().map(|cached| cached.extent.revoke()).sum();
+        // Also punch any full slabs already parked in `ArenaState::spares` by an earlier normal
+        // eviction before this forget/shred ran (board 15087, review 288 finding 1656).
+        let _ = self.slabs.release_all_spares();
         (evicted, gone.len() as u64)
     }
 
@@ -2074,21 +2113,21 @@ impl CachedExtent {
                             eviction.slab.list();
                         }
                         let staged = eviction.slab.is_staged();
-                        let depopulate_now = !staged
-                            && ((parts.placements[eviction.part] > 0 && !parts.revoked)
-                                || parts.pins[eviction.part] > 0);
-                        let depopulate_staged =
-                            staged && parts.revoked && parts.pins[eviction.part] > 0;
-                        let keep_home = depopulate_now || depopulate_staged;
-                        (depopulate_now, depopulate_staged, keep_home)
+                        let depopulate_non_revoked =
+                            !staged && parts.placements[eviction.part] > 0 && !parts.revoked;
+                        let depopulate_revoked_pinned =
+                            parts.revoked && parts.pins[eviction.part] > 0;
+                        let keep_home = depopulate_non_revoked || depopulate_revoked_pinned;
+                        (depopulate_non_revoked, depopulate_revoked_pinned, keep_home)
                     })
                     .collect()
             };
-            for (eviction, &(depopulate_now, depopulate_staged, _)) in evictions.iter().zip(&homing)
+            for (eviction, &(depopulate_non_revoked, depopulate_revoked_pinned, _)) in
+                evictions.iter().zip(&homing)
             {
-                if depopulate_now {
+                if depopulate_non_revoked {
                     eviction.slab.depopulate();
-                } else if depopulate_staged {
+                } else if depopulate_revoked_pinned {
                     eviction.slab.depopulate_after_quarantine();
                 }
             }
@@ -3039,6 +3078,41 @@ mod placement {
             );
         });
     }
+
+    /// Review 288 finding 1656: normal eviction before `ExtentCache::forget` can park a populated
+    /// full slab in `ArenaState::spares`; `forget` must punch prior spares too so old bytes do not
+    /// survive in the arena memfd after cell/tenant shred.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn evicted_spare_slab_must_be_punched_on_cache_forget() {
+        use std::os::unix::fs::FileExt as _;
+
+        let (arena, cached) = two_parts();
+        let ps = page_size() as usize;
+        let part_pages = extent_frame::PART / page_size();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            assert_eq!(cached.clone().bring_in(part_pages).await, Ok(true));
+            let loc = present_at(&cached, part_pages).expect("part 1 present in arena");
+            // Normal eviction parks the unlisted full slab as an arena spare.
+            assert_eq!(cached.evict(), extent_frame::PART);
+            assert_eq!(slabs::arena_bytes(arena), extent_frame::PART);
+
+            // Subsequent forget must punch already-parked spares.
+            let _ = crate::Host::process().cache().forget(|_| false);
+
+            let fd = slabs::arena_fd(arena).expect("arena memfd");
+            let file = std::fs::File::from(fd.try_clone().unwrap());
+            let mut page = vec![0u8; ps];
+            file.read_exact_at(&mut page, loc.offset).unwrap();
+            assert_eq!(slabs::arena_bytes(arena), 0, "spare slab remained populated after forget");
+            assert!(
+                page.iter().all(|&b| b == 0),
+                "prior spare slab plaintext (first byte {:#04x}) survived after forget",
+                page[0]
+            );
+        });
+    }
 }
 
 #[cfg(test)]
@@ -3168,7 +3242,11 @@ mod full_host {
             extent_frame::PART,
         ));
         let entry = Cached { extent: cached.clone(), holders: Arc::default() };
-        entry.holders.0.with(Mutex::lock).push(Holder { cell, local: Weak::new(), fetcher: None });
+        entry.holders.0.with(Mutex::lock).list.push(Holder {
+            cell,
+            local: Weak::new(),
+            fetcher: None,
+        });
         let cache = crate::Host::process().cache();
         cache.extents.with(Mutex::lock).insert((ArenaId::DEFAULT, extent), entry);
 
@@ -3238,7 +3316,11 @@ mod full_host {
             extent_frame::PART,
         ));
         let entry = Cached { extent: cached.clone(), holders: Arc::default() };
-        entry.holders.0.with(Mutex::lock).push(Holder { cell, local: Weak::new(), fetcher: None });
+        entry.holders.0.with(Mutex::lock).list.push(Holder {
+            cell,
+            local: Weak::new(),
+            fetcher: None,
+        });
         cache.extents.with(Mutex::lock).insert((tenant_id, extent), entry);
 
         let source: Arc<dyn Source> = cached.clone();

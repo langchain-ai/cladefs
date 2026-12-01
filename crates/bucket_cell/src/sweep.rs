@@ -751,6 +751,10 @@ impl<B: Bucket> Bucket for Counted<B> {
         self.bucket.storage_for(cell).await
     }
 
+    async fn storage_for_once(&self, cell: crate::layout::CellId) -> Result<u32, crate::Error> {
+        self.bucket.storage_for_once(cell).await
+    }
+
     fn mirrors(&self) -> Option<&dyn crate::mirror::Here> {
         self.bucket.mirrors()
     }

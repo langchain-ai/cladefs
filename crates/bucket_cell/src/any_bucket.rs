@@ -47,6 +47,10 @@ trait Erased: Send + Sync + 'static {
     fn random_u64(&self) -> u64;
     fn ratchet(&self) -> &formats::Ratchet;
     fn storage_for(&self, cell: crate::layout::CellId) -> BoxFuture<'_, Result<u32, crate::Error>>;
+    fn storage_for_once(
+        &self,
+        cell: crate::layout::CellId,
+    ) -> BoxFuture<'_, Result<u32, crate::Error>>;
 }
 
 impl<B: Bucket> Erased for B {
@@ -132,6 +136,13 @@ impl<B: Bucket> Erased for B {
 
     fn storage_for(&self, cell: crate::layout::CellId) -> BoxFuture<'_, Result<u32, crate::Error>> {
         Box::pin(async move { Bucket::storage_for(self, cell).await })
+    }
+
+    fn storage_for_once(
+        &self,
+        cell: crate::layout::CellId,
+    ) -> BoxFuture<'_, Result<u32, crate::Error>> {
+        Box::pin(async move { Bucket::storage_for_once(self, cell).await })
     }
 }
 
@@ -239,5 +250,12 @@ impl Bucket for AnyBucket {
         cell: crate::layout::CellId,
     ) -> impl Future<Output = Result<u32, crate::Error>> + Send {
         self.0.storage_for(cell)
+    }
+
+    fn storage_for_once(
+        &self,
+        cell: crate::layout::CellId,
+    ) -> impl Future<Output = Result<u32, crate::Error>> + Send {
+        self.0.storage_for_once(cell)
     }
 }

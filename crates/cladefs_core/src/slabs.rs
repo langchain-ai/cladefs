@@ -309,6 +309,13 @@ pub(super) struct Node {
     /// punched, a cap changed, relief's pass for an arena done, relief gone (TASK-50.3). Every
     /// waiter wakes, as the waiters of one arena's may not be those of the next's.
     room: Pulse,
+    /// Revoked runs whose quarantine depopulation failed both `punch` and in-place `zero_range`,
+    /// retained strongly so retries continue until scrubbed or the last pin drops (review 289
+    /// finding 1661).
+    pending_scrub: Mutex<Vec<Arc<Held>>>,
+    /// Whether a background scrub retry thread is currently active for `pending_scrub`.
+    #[cfg(not(any(feature = "shuttle", madsim)))]
+    scrub_worker_active: AtomicBool,
 }
 
 /// An arena (see the module docs): its memory object, and its slots, under its lock, which is
@@ -350,6 +357,74 @@ impl Node {
             keep_spares: AtomicBool::new(true),
             alloc_failed_no_mem: AtomicBool::new(false),
             room: Pulse::new(),
+            pending_scrub: Mutex::new(Vec::new()),
+            #[cfg(not(any(feature = "shuttle", madsim)))]
+            scrub_worker_active: AtomicBool::new(false),
+        }
+    }
+
+    /// Retries any revoked runs whose prior `depopulate` failed both `punch` and `zero_range`,
+    /// dropping entries once scrubbed (`Punched` or `Zeroed`) or once only this queue holds the
+    /// last reference (so `Held::drop` frees/punches it).
+    fn retry_pending_scrubs(&self) {
+        let pending = std::mem::take(&mut *self.pending_scrub.lock().unwrap());
+        if pending.is_empty() {
+            return;
+        }
+        let mut still_failed = Vec::new();
+        for held in pending {
+            if Arc::strong_count(&held) == 1 {
+                drop(held);
+                continue;
+            }
+            if held.depopulate() == DepopulateOutcome::Failed {
+                still_failed.push(held);
+            }
+        }
+        if !still_failed.is_empty() {
+            self.pending_scrub.lock().unwrap().extend(still_failed);
+        }
+    }
+
+    /// Enqueues a revoked run whose punch AND zero-overwrite both failed so scrubbing is retried
+    /// until it succeeds or the last pin drops (review 289 finding 1661).
+    fn defer_failed_scrub(self: &Arc<Self>, held: Arc<Held>) {
+        self.pending_scrub.lock().unwrap().push(held);
+        #[cfg(not(any(feature = "shuttle", madsim)))]
+        if self
+            .scrub_worker_active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let weak = Arc::downgrade(self);
+            let spawned =
+                std::thread::Builder::new().name("cladefs-scrub-retry".into()).spawn(move || {
+                    let mut delay = std::time::Duration::from_millis(50);
+                    loop {
+                        std::thread::sleep(delay);
+                        let Some(node) = weak.upgrade() else {
+                            return;
+                        };
+                        node.retry_pending_scrubs();
+                        if node.pending_scrub.lock().unwrap().is_empty() {
+                            node.scrub_worker_active.store(false, Ordering::Release);
+                            if node.pending_scrub.lock().unwrap().is_empty() {
+                                return;
+                            }
+                            if node
+                                .scrub_worker_active
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        delay = (delay * 2).min(std::time::Duration::from_secs(1));
+                    }
+                });
+            if spawned.is_err() {
+                self.scrub_worker_active.store(false, Ordering::Release);
+            }
         }
     }
 
@@ -567,12 +642,13 @@ impl Arena {
         Ok(())
     }
 
-    /// cladefs: punches `run`, held still, out of its object, its pages populating it no more and
-    /// its place kept (board 14629). Returns `true` if the punch succeeded and released the pages;
-    /// if the punch fails, overwrites the run with zeros in place so clean mappings cannot read
-    /// stale plaintext and leaves `run` populated so later depopulate/free retries punching
-    /// (review 286 finding 1645).
-    fn depopulate(&self, run: Run) -> bool {
+    /// Outcome of [`Arena::depopulate`] / [`Held::depopulate`] (review 289 finding 1661).
+    /// - `Punched`: `FALLOC_FL_PUNCH_HOLE` succeeded and released pages from the arena.
+    /// - `Zeroed`: hole-punch failed, but in-place `write_at` zero-overwrite cleared the bytes;
+    ///   `run_populated` stays `true` so later depopulate/free retries punching.
+    /// - `Failed`: both hole-punch and zero-overwrite failed; caller must retain ownership for
+    ///   retry via [`Node::defer_failed_scrub`].
+    fn depopulate(&self, run: Run) -> DepopulateOutcome {
         let ps = page_size();
         let offset = Self::offset(run);
         let len = u64::from(run.pages) * ps;
@@ -588,13 +664,16 @@ impl Arena {
                  populated state for retry",
                 self.id
             );
-            if let Err(zero_err) = self.zero_range(offset, len) {
-                log::error!(
-                    "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}",
-                    self.id
-                );
-            }
-            return false;
+            return match self.zero_range(offset, len) {
+                Ok(()) => DepopulateOutcome::Zeroed,
+                Err(zero_err) => {
+                    log::error!(
+                        "cladefs: zeroing {run:?} of {:?} after failed punch: {zero_err}",
+                        self.id
+                    );
+                    DepopulateOutcome::Failed
+                }
+            };
         }
         // Room made, as a free makes it: relief's verdicts of before stand no more.
         let released = {
@@ -607,7 +686,7 @@ impl Arena {
         self.node.total_exhausted.store(false, Ordering::Release);
         self.node.clear_total_backoff();
         self.node.pulse();
-        true
+        DepopulateOutcome::Punched
     }
 
     /// Does what `under_lock` does under its lock, which may find it starved for `pages`: one
@@ -778,19 +857,27 @@ struct Held {
     listed: AtomicBool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DepopulateOutcome {
+    Punched,
+    Zeroed,
+    Failed,
+}
+
 impl Held {
-    fn depopulate(&self) -> bool {
+    fn depopulate(&self) -> DepopulateOutcome {
         if self
             .run_populated
             .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            if !self.arena.depopulate(self.run) {
+            let outcome = self.arena.depopulate(self.run);
+            if outcome != DepopulateOutcome::Punched {
                 self.run_populated.store(true, Ordering::Release);
-                return false;
             }
+            return outcome;
         }
-        true
+        DepopulateOutcome::Punched
     }
 }
 
@@ -1031,6 +1118,18 @@ impl HostSlabs {
         removed.release_spares();
         // Its allocations waiting for room fail now.
         node.pulse();
+    }
+
+    /// cladefs: punches every spare slab across all arenas of this host (board 15087, review 288
+    /// finding 1656) and retries any deferred failed scrubs so no unpunched plaintext can survive
+    /// cell shred or key revocation.
+    pub fn release_all_spares(&self) -> usize {
+        let Some(node) = self.node.get() else {
+            return 0;
+        };
+        node.retry_pending_scrubs();
+        let arenas: Vec<Arc<Arena>> = node.arenas.lock().unwrap().0.values().cloned().collect();
+        arenas.into_iter().map(|arena| arena.release_spares()).sum()
     }
 
     pub fn arena_fd(&self, arena: ArenaId) -> Option<Arc<OwnedFd>> {

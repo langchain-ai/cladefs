@@ -434,6 +434,18 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         let storage = self.ratchet().storage();
         async move { Ok(storage) }
     }
+
+    /// cladefs: single-shot variant of [`Bucket::storage_for`] for best-effort cross-bucket
+    /// operations such as [`crate::evidence::write`] (board 15438): resolves the destination
+    /// member bucket and reads its `formats` gate once without retrying on transient outages, so
+    /// closing a healthy cell whose parent lives in an unreachable region never blocks.
+    fn storage_for_once(
+        &self,
+        _cell: crate::layout::CellId,
+    ) -> impl Future<Output = Result<u32, crate::Error>> + BucketSend {
+        let storage = self.ratchet().storage();
+        async move { Ok(storage) }
+    }
 }
 
 /// The object at `key`, if any, its reads retried while they fail; refused, [`Refused`].
@@ -1079,6 +1091,13 @@ macro_rules! delegate_bucket_methods {
         ) -> impl std::future::Future<Output = Result<u32, crate::Error>> + Send {
             self.$inner.storage_for(cell)
         }
+
+        fn storage_for_once(
+            &self,
+            cell: crate::layout::CellId,
+        ) -> impl std::future::Future<Output = Result<u32, crate::Error>> + Send {
+            self.$inner.storage_for_once(cell)
+        }
     };
     (except_put $inner:tt) => {
         fn get(
@@ -1138,6 +1157,13 @@ macro_rules! delegate_bucket_methods {
             cell: crate::layout::CellId,
         ) -> impl std::future::Future<Output = Result<u32, crate::Error>> + Send {
             self.$inner.storage_for(cell)
+        }
+
+        fn storage_for_once(
+            &self,
+            cell: crate::layout::CellId,
+        ) -> impl std::future::Future<Output = Result<u32, crate::Error>> + Send {
+            self.$inner.storage_for_once(cell)
         }
     };
 }

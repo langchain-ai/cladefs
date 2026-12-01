@@ -176,7 +176,7 @@ pub async fn write(
     encrypting: impl layout::KeyArg,
 ) -> Result<String, Error> {
     let key = layout::evidence(of.origin.parent, of.origin.at, of.tenant, bucket.random_u64());
-    let format = layout::format_for_storage(bucket.storage_for(of.origin.parent).await?);
+    let format = layout::format_for_storage(bucket.storage_for_once(of.origin.parent).await?);
     let bytes = encode_as(&key, &units[..units.len().min(MOST_UNITS)], encrypting.as_key(), format);
     bucket.put(&key, bytes.into(), PutMode::Create).await.map_err(|err| match err {
         bucket::Error::Refused(refusal) => {

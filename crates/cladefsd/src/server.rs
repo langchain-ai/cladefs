@@ -3353,8 +3353,8 @@ async fn flush_turn(daemon: &Daemon, open_cell: &OpenCell) -> FlushOutcome {
             FlushOutcome::Ok
         }
         Ok(Err(err)) => {
-            if open_cell.is_halted() {
-                log::error!("cladefsd: making a cell's commits durable (halted): {err:?}");
+            if open_cell.is_halted() || open_cell.is_failed() {
+                log::error!("cladefsd: making a cell's commits durable (halted/failed): {err:?}");
                 FlushOutcome::Stop
             } else {
                 log::warn!("cladefsd: transient error making a cell's commits durable: {err:?}");

@@ -3682,9 +3682,9 @@ impl Vm {
                         let base = region.described.base_host_virt_addr;
                         let size = region.described.size as u64;
                         if active.unregister(base, size).is_err() {
-                            for (&start, &(end, _)) in &region.layout.0 {
-                                if end > start {
-                                    let _ = active.unregister(base + start, end - start);
+                            for (&start, &(len, _)) in &region.layout.0 {
+                                if len > 0 {
+                                    let _ = active.unregister(base + start, len);
                                 }
                             }
                         }

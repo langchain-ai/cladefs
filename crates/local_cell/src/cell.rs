@@ -5305,6 +5305,12 @@ impl<D: Dir> LocalCell<D> {
         self.durability.with(Mutex::lock).pending()
     }
 
+    /// cladefs: whether this local cell has entered a permanent failed state (`state.fail()`,
+    /// review 288 finding 1655).
+    pub fn is_failed(&self) -> bool {
+        self.lock().standing.failed()
+    }
+
     /// Reads `buf.len()` bytes at `offset` in `extent`, as `locate` finds them.
     fn read_into(&self, extent: ExtentId, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         self.read_into_entry(extent, offset, buf, Reader::Own)

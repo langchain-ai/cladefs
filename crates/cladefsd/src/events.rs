@@ -123,6 +123,9 @@ impl EventsRunner {
                 log::warn!("cladefsd: polling home bucket format gates: {err}");
             }
         }
+        // Also poll cached non-home URL buckets so live operator ratchets advance their
+        // independent ratchets without daemon restarts (review 288 finding 1653).
+        cladefs_core::host_cell::poll_cached_gates_on(&daemon.host).await;
         // board 11661: an unformatted bucket reports `my_bucket == 0`. Never permanently cache
         // `0`; re-resolve until the bucket has a formatted non-zero identity number, and reset the
         // conditional poller on the `0 -> non-zero` transition so `PeersUpdated` entries already
@@ -260,11 +263,11 @@ impl Applied {
         bucket: &bucket_cell::object_bucket::RoutedBucket,
     ) {
         let live = Self::live_and_cached_cells(daemon);
+        cladefs_core::halt::prune_ephemeral_on(&daemon.host, &live);
         self.reconcile_pending.retain(|cell| live.contains(cell));
         if self.reconcile_pending.is_empty() {
             return;
         }
-        let ephemeral = cladefs_core::halt::live_ephemeral_cells_on(&daemon.host);
         let pending: Vec<cladefs_core::CellId> = self.reconcile_pending.iter().copied().collect();
         for chunk in pending.chunks(RECONCILE_CONCURRENCY) {
             let checks = chunk.iter().map(|&cell| async move {
@@ -284,9 +287,10 @@ impl Applied {
                     }
                     // A bucket-backed cell whose `Head` is gone was deleted and collected (and
                     // possibly shredded before GC removed its head, board 15202): fence it locally
-                    // so a missed `CellShredded` event cannot leave its handles/keys alive. Live
-                    // host-local ephemeral cells legitimately have no bucket `Head`.
-                    Ok(Ok(None)) if !ephemeral.contains(&cell) => {
+                    // so a missed `CellShredded` event cannot leave its handles/keys alive.
+                    // Host-local ephemeral cells (live, opening, or closed with cached extents or
+                    // rings, review 288 finding 1649) legitimately have no bucket `Head`.
+                    Ok(Ok(None)) if !cladefs_core::halt::is_ephemeral_on(&daemon.host, cell) => {
                         let why = format!("cell {cell}: head removed (events gap reconcile)");
                         cladefs_core::bucket::forget_on(&daemon.host, Scope::Cell(cell), &why);
                         self.reconcile_pending.remove(&cell);
@@ -386,6 +390,9 @@ mod tests {
             // healthy member rather than keeping `cell1` on `home`.
             let cell1 = cladefs_core::CellId { tenant: 0, id: (2u64 << 48) | 1 };
             let cell2 = cladefs_core::CellId { tenant: 0, id: (3u64 << 48) | 2 };
+            // Seed a healthy live head for `cell2` in member 2 so gap reconciliation leaves it
+            // unhalted until the follow-up `CellShredded` event arrives (review 288 finding 1658).
+            bucket_cell::lifecycle::create(&*member2, cell2, 0).await.unwrap();
             let _halt1 = cladefs_core::halt::Halt::new_on(
                 &daemon.host,
                 std::path::Path::new("/tmp/c1"),
@@ -413,6 +420,10 @@ mod tests {
             assert!(
                 !state.reconcile_pending.contains(&cell2),
                 "reachable member cell should have completed reconciliation"
+            );
+            assert!(
+                !halt2.is_halted(),
+                "healthy member cell with live head must stay unhalted before CellShredded"
             );
 
             // A subsequent `CellShredded` event for the healthy member must still fence `cell2`

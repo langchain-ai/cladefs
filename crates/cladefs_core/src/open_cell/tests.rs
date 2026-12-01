@@ -2221,20 +2221,30 @@ fn open_cell_assemble_after_concurrent_forget_must_not_return_unhalted_cell() {
 
         // Step 2 of `Opening::open`: `OpenCell::new` -> `OpenCell::assemble`.
         let res = OpenCell::new(&path, opened, Opening::keeping_on(host.clone(), keeping)).await;
-        if let Ok(open_cell) = res {
-            let halted = open_cell.is_halted();
-            let root = open_cell.root();
-            let freed = open_cell.free(ext);
-            let committed = open_cell.commit_ordered(Some(b"mutated-after-shred")).await;
-            open_cell.close().await;
-            assert!(
-                halted
-                    && root == Err(Errno::EACCES)
-                    && freed == Err(Errno::EACCES)
-                    && committed == Err(Errno::EACCES),
-                "OpenCell::assemble returned an unhalted cell after concurrent forget_on: \
-                 is_halted={halted}, root={root:?}, free={freed:?}, commit_ordered={committed:?}"
-            );
+        match res {
+            Ok(open_cell) => {
+                let halted = open_cell.is_halted();
+                let root = open_cell.root();
+                let freed = open_cell.free(ext);
+                let committed = open_cell.commit_ordered(Some(b"mutated-after-shred")).await;
+                open_cell.close().await;
+                assert!(
+                    halted
+                        && root == Err(Errno::EACCES)
+                        && freed == Err(Errno::EACCES)
+                        && committed == Err(Errno::EACCES),
+                    "OpenCell::assemble returned an unhalted cell after concurrent forget_on: \
+                     is_halted={halted}, root={root:?}, free={freed:?}, \
+                     commit_ordered={committed:?}"
+                );
+            }
+            Err(err) => {
+                assert_eq!(
+                    err.errno(),
+                    Some(Errno::EACCES),
+                    "expected EACCES refusing open after concurrent forget_on, got {err:#}"
+                );
+            }
         }
     });
 }

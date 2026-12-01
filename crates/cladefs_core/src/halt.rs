@@ -43,18 +43,27 @@ pub struct Halt(Arc<HaltState>);
 struct HaltState {
     /// The open cell's path, which its log names.
     cell_dir: PathBuf,
-    /// Whether this open cell is a host-local ephemeral cell (which has no bucket `Head` object;
-    /// board 15202).
-    ephemeral: bool,
     why: OnceLock<(Errno, String)>,
 }
 
+struct RegistryInner {
+    halts: Vec<(CellId, Weak<HaltState>)>,
+    /// Host-local ephemeral cells observed on this host (opening, open, or closed with cached
+    /// extents/rings), pruned during events reconciliation against active/cached/ring cells so
+    /// absent bucket heads are never misclassified as GC'd shredded cells (board 15202, review
+    /// 288 finding 1649).
+    ephemeral: std::collections::HashSet<CellId>,
+}
+
 /// cladefs: per-host weak registry of open cells' halts, owned by [`crate::Host`].
-pub struct Registry(Mutex<Vec<(CellId, Weak<HaltState>)>>);
+pub struct Registry(Mutex<RegistryInner>);
 
 impl Registry {
     pub fn new() -> Self {
-        Self(Mutex::new(Vec::new()))
+        Self(Mutex::new(RegistryInner {
+            halts: Vec::new(),
+            ephemeral: std::collections::HashSet::new(),
+        }))
     }
 }
 
@@ -73,11 +82,13 @@ impl Halt {
     }
 
     fn register_on(host: &crate::Host, cell_dir: &Path, cell: CellId, ephemeral: bool) -> Self {
-        let state =
-            Arc::new(HaltState { cell_dir: cell_dir.to_owned(), ephemeral, why: OnceLock::new() });
-        let mut halts = host.halts.0.lock().unwrap();
-        halts.retain(|(_, halt)| halt.strong_count() > 0);
-        halts.push((cell, Arc::downgrade(&state)));
+        let state = Arc::new(HaltState { cell_dir: cell_dir.to_owned(), why: OnceLock::new() });
+        let mut inner = host.halts.0.lock().unwrap();
+        inner.halts.retain(|(_, halt)| halt.strong_count() > 0);
+        inner.halts.push((cell, Arc::downgrade(&state)));
+        if ephemeral {
+            inner.ephemeral.insert(cell);
+        }
         Self(state)
     }
 
@@ -150,7 +161,7 @@ pub fn halt_cells_on(
     errno: Errno,
     why: &str,
 ) -> usize {
-    let halts: Vec<Arc<HaltState>> = (host.halts.0.lock().unwrap().iter())
+    let halts: Vec<Arc<HaltState>> = (host.halts.0.lock().unwrap().halts.iter())
         .filter(|(cell, _)| scope(*cell))
         .filter_map(|(_, halt)| halt.upgrade())
         .collect();
@@ -161,9 +172,9 @@ pub fn halt_cells_on(
 /// `cladefsd::events` to reconcile missed `CellShredded` events when the event tail was trimmed
 /// (board 11665).
 pub fn live_cells_on(host: &crate::Host) -> Vec<CellId> {
-    let mut halts = host.halts.0.lock().unwrap();
+    let mut inner = host.halts.0.lock().unwrap();
     let mut cells = Vec::new();
-    halts.retain(|(cell, halt)| match halt.upgrade() {
+    inner.halts.retain(|(cell, halt)| match halt.upgrade() {
         Some(state) => {
             if state.why.get().is_none() {
                 cells.push(*cell);
@@ -175,21 +186,23 @@ pub fn live_cells_on(host: &crate::Host) -> Vec<CellId> {
     cells
 }
 
-/// cladefs: the [`CellId`]s of currently open, unhalted host-local ephemeral cells on `host`,
-/// which intentionally have no bucket `Head` object (board 15202).
-pub fn live_ephemeral_cells_on(host: &crate::Host) -> std::collections::HashSet<CellId> {
-    let mut halts = host.halts.0.lock().unwrap();
-    let mut cells = std::collections::HashSet::new();
-    halts.retain(|(cell, halt)| match halt.upgrade() {
-        Some(state) => {
-            if state.ephemeral && state.why.get().is_none() {
-                cells.insert(*cell);
-            }
-            true
-        }
-        None => false,
-    });
-    cells
+/// cladefs: records `cell` as a host-local ephemeral cell on `host` before its ring or cache
+/// entries become visible, so post-gap bucket `events` reconciliation never treats its absent
+/// bucket `Head` as a GC'd shredded cell (board 15202, review 288 finding 1649).
+pub fn note_ephemeral_on(host: &crate::Host, cell: CellId) {
+    host.halts.0.lock().unwrap().ephemeral.insert(cell);
+}
+
+/// cladefs: whether `cell` was created or opened as a host-local ephemeral cell on `host`
+/// (board 15202, review 288 finding 1649).
+pub fn is_ephemeral_on(host: &crate::Host, cell: CellId) -> bool {
+    host.halts.0.lock().unwrap().ephemeral.contains(&cell)
+}
+
+/// cladefs: drops tracked ephemeral cell IDs that are no longer live, cached, or in key rings on
+/// `host`, keeping the provenance set bounded (review 288 finding 1649).
+pub fn prune_ephemeral_on(host: &crate::Host, keep: &std::collections::BTreeSet<CellId>) {
+    host.halts.0.lock().unwrap().ephemeral.retain(|cell| keep.contains(cell));
 }
 
 /// A guard of an open cell's lock: which halts the open cell if a panic drops it, holding the lock.

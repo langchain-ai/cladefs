@@ -2191,23 +2191,26 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
                 let _ = first_sent_tx.send(());
             }
         }
-        (sent, max_gap)
+        (sent, max_gap, last)
     });
     first_sent_rx
         .recv_timeout(std::time::Duration::from_secs(1))
         .expect("trickler failed to write first body byte");
     let ended1 = joined_within(serving1, std::time::Duration::from_secs(2));
+    let finished_at = std::time::Instant::now();
     let elapsed = started.elapsed();
     stop_trickle.store(true, std::sync::atomic::Ordering::Release);
-    let (sent, max_gap) = trickler.join().unwrap();
+    let (sent, max_gap, last_write) = trickler.join().unwrap();
+    let final_gap = finished_at.saturating_duration_since(last_write);
     assert!(
         ended1.as_ref().is_err_and(|e| e.contains("timed out")),
         "trickled partial handshake must time out at limits.connect, got {ended1:?} in {elapsed:?}"
     );
     assert!(
-        (3..200).contains(&sent) && max_gap < connect_limit,
-        "expected timeout during active sub-deadline trickle (3 <= sent < 200 and max_gap < \
-         {connect_limit:?}), got sent={sent}, max_gap={max_gap:?}, elapsed={elapsed:?}"
+        (3..200).contains(&sent) && max_gap < connect_limit && final_gap < connect_limit,
+        "expected timeout during active sub-deadline trickle (3 <= sent < 200, max_gap < \
+         {connect_limit:?}, final_gap < {connect_limit:?}), got sent={sent}, max_gap={max_gap:?}, \
+         final_gap={final_gap:?}, elapsed={elapsed:?}"
     );
 
     // Case 2: Valid handshake frame split by a 250 ms gap inside a 2 s `limits.connect` must succeed.

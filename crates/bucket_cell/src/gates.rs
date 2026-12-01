@@ -186,17 +186,27 @@ pub async fn load_once_or_empty(
             Ok(Some(gates))
         }
         Err(bucket::Error::NotFound) => {
-            match bucket.list_delimited("", bucket::Page { after: None, max: 1 }).await {
-                Ok(listed) => {
-                    if !listed.objects.is_empty() || !listed.prefixes.is_empty() {
-                        ratchet.load(pre_ratchet_gates())?;
+            let mut after: Option<String> = None;
+            loop {
+                let page = bucket::Page { after: after.as_deref(), max: 1 };
+                match bucket.list_delimited("", page).await {
+                    Ok(listed) => {
+                        if !listed.objects.is_empty() || !listed.prefixes.is_empty() {
+                            ratchet.load(pre_ratchet_gates())?;
+                            return Ok(None);
+                        }
+                        match listed.next {
+                            Some(next) => after = Some(next),
+                            None => return Ok(None),
+                        }
                     }
-                    Ok(None)
+                    Err(bucket::Error::Refused(refusal)) => {
+                        return Err(bucket::Refused { key: String::new(), refusal }.into());
+                    }
+                    Err(err) => {
+                        return Err(Error::Read(format!("listing bucket for format gates: {err}")));
+                    }
                 }
-                Err(bucket::Error::Refused(refusal)) => {
-                    Err(bucket::Refused { key: String::new(), refusal }.into())
-                }
-                Err(err) => Err(Error::Read(format!("listing bucket for format gates: {err}"))),
             }
         }
         Err(bucket::Error::Refused(refusal)) => {

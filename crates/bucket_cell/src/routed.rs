@@ -368,6 +368,37 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         }
     }
 
+    async fn storage_for_once(&self, cell: layout::CellId) -> Result<u32, crate::Error> {
+        let Some(route) = &self.route else {
+            return Ok(self.home.ratchet().storage());
+        };
+        let key = layout::head(cell);
+        let Some(number) = layout::routed_to(&key) else {
+            return Ok(self.home.ratchet().storage());
+        };
+        match self.own_number(route).await {
+            Ok(Some(own)) if own == number => return Ok(self.home.ratchet().storage()),
+            Ok(_) => {}
+            Err(Error::Refused(refusal)) => {
+                return Err(crate::bucket::Refused::of(layout::IDENTITY, refusal).into());
+            }
+            Err(err) => return Err(crate::Error::Read(format!("{}: {err}", layout::IDENTITY))),
+        }
+        let member = self.numbered(number).await?;
+        match member.get(layout::FORMATS).await {
+            Ok(object) => {
+                let gates = formats::Gates::decode(&object.bytes)?;
+                gates.validate()?;
+                Ok(gates.storage)
+            }
+            Err(Error::NotFound) => Ok(formats::gates::OLDEST_STORAGE),
+            Err(Error::Refused(refusal)) => {
+                Err(crate::bucket::Refused::of(layout::FORMATS, refusal).into())
+            }
+            Err(err) => Err(crate::Error::Read(format!("{}: {err}", layout::FORMATS))),
+        }
+    }
+
     async fn get(&self, key: &str) -> Result<Object, Error> {
         // cladefs: the cell's bucket asked only where the mirror copied not what is asked, never
         // as this bucket fails (board 8547): its failure is the read's, asked again as it is.
@@ -1468,6 +1499,73 @@ mod tests {
                 ckpt_ver,
                 layout::FORMAT_STORAGE_V1,
                 "Writer::checkpoint() in storage-1 member bucket must be v35, got v{ckpt_ver}"
+            );
+        });
+    }
+
+    /// Board 15438: `evidence::write` must use single-shot `storage_for_once` so closing a healthy
+    /// child cell whose parent lives in an unreachable member bucket never hangs retrying member
+    /// resolution or `formats` GETs forever.
+    #[test]
+    fn evidence_write_fails_fast_when_member_bucket_is_unavailable() {
+        struct Unreachable(Arc<AtomicUsize>);
+        impl Resolve<Scripted> for Unreachable {
+            fn open<'a>(
+                &'a self,
+                _: &'a Scripted,
+                _: u16,
+            ) -> futures::future::BoxFuture<'a, Result<Arc<Scripted>, crate::Error>> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(crate::Error::Read("member bucket out of reach".into())) })
+            }
+        }
+
+        let origin = layout::Origin { parent: PARENT, at: 1, epoch: 1 };
+        let of = crate::evidence::Of { origin, tenant: PARENT.tenant };
+        let units = [crate::evidence::Unit {
+            extent: storage_device::ExtentId::new(PARENT.id, 1),
+            mib: 0,
+            first: 0,
+        }];
+        let secret = extent_frame::Secret::from_bytes(&[9u8; 32]);
+        let encrypting = (&secret, extent_frame::KeyId { cell: PARENT.id, generation: 1 });
+
+        block_on(async {
+            // 1. Uncached unreachable member: single resolve attempt, no retry loop.
+            let home = Arc::new(Scripted::new(""));
+            crate::identity::format(&home.objects, &Default::default()).await.unwrap();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let routed = RoutedBucket::new(home, Arc::new(Unreachable(attempts.clone())));
+            let err = crate::evidence::write(&routed, of, &units, encrypting)
+                .await
+                .expect_err("unreachable member must fail fast");
+            assert!(
+                matches!(err, crate::Error::Read(_)),
+                "expected Error::Read on unreachable member, got {err:?}"
+            );
+            assert_eq!(
+                attempts.load(Ordering::Relaxed),
+                1,
+                "evidence::write must not retry unreachable member resolution"
+            );
+
+            // 2. Cached member whose `formats` GET is unavailable: single GET, no retry loop.
+            let home = Arc::new(Scripted::new(""));
+            crate::identity::format(&home.objects, &Default::default()).await.unwrap();
+            let member = Arc::new(Scripted::new(layout::FORMATS));
+            member.fails.lock().unwrap().push_back(Error::Unavailable);
+            let routed = RoutedBucket::new(home, Arc::new(Opens(member.clone())));
+            let err = crate::evidence::write(&routed, of, &units, encrypting)
+                .await
+                .expect_err("unavailable member formats GET must fail fast");
+            assert!(
+                matches!(err, crate::Error::Read(_)),
+                "expected Error::Read on unavailable member formats, got {err:?}"
+            );
+            assert_eq!(
+                member.requests.load(Ordering::Relaxed),
+                1,
+                "evidence::write must issue at most one formats GET per attempt"
             );
         });
     }

@@ -169,6 +169,8 @@ pub fn ratchet_bucket(
 ) -> Result<(formats::Gates, bool), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     let (gates, changed) = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, fxfs))?;
+    // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
+    let _ = bucket_cell::Bucket::ratchet(&*bucket).advance(gates);
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
         for entry in &registry.buckets {
             if let Some(member_url) = &entry.details.url
@@ -177,6 +179,7 @@ pub fn ratchet_bucket(
                 let member = crate::host_cell::bucket_of(member_url, entry.number)
                     .map_err(crate::Error::new)?;
                 on_buckets(bucket_cell::gates::spread(gates, &*member))?;
+                let _ = bucket_cell::Bucket::ratchet(&*member).advance(gates);
             }
         }
     }
@@ -204,22 +207,22 @@ pub async fn bucket_numbered(number: u16) -> Result<Arc<ObjectBucket>, crate::Er
 /// (TASK-395.7). None for
 /// what the open cell failed to read or write, here or in object storage, which is the caller's
 /// `EIO`, logged.
-pub fn errno(failure: &Failure) -> Option<crate::Errno> {
+/// Maps a [`bucket_cell::Error`] to its POSIX [`crate::Errno`], if any.
+pub(crate) fn bucket_error_errno(err: &bucket_cell::Error) -> Option<crate::Errno> {
     use crate::Errno;
     use bucket_cell::Error;
-    match failure {
-        Failure::Bucket(Error::Fenced | Error::Deleted) => Some(Errno::EROFS),
-        Failure::Bucket(Error::Stale | Error::Diverged) => Some(Errno::ESTALE),
-        Failure::Bucket(Error::NoCell) | Failure::VersionDropped => Some(Errno::ENOENT),
-        Failure::Cancelled => Some(Errno::ECONNABORTED),
-        Failure::Bucket(Error::IdTaken(_) | Error::OtherKind(_)) => Some(Errno::EEXIST),
-        Failure::Bucket(Error::NotShared(_)) => Some(Errno::EACCES),
+    match err {
+        Error::Fenced | Error::Deleted => Some(Errno::EROFS),
+        Error::Stale | Error::Diverged => Some(Errno::ESTALE),
+        Error::NoCell => Some(Errno::ENOENT),
+        Error::IdTaken(_) | Error::OtherKind(_) => Some(Errno::EEXIST),
+        Error::NotShared(_) => Some(Errno::EACCES),
         // cladefs: an ephemeral fork of a host decommissioned, its incarnation's references
         // retired, which forks no more until started of a new one (board 8519).
-        Failure::Bucket(Error::Decommissioned(_)) => Some(Errno::ESTALE),
+        Error::Decommissioned(_) => Some(Errno::ESTALE),
         // cladefs: a bucket refusing the host's credentials, for good, or a request of its own, or
         // answering what this build can't read: never retried (boards 5861, 5534).
-        Failure::Bucket(Error::Refused(refused)) => Some(match refused.refusal {
+        Error::Refused(refused) => Some(match refused.refusal {
             bucket_cell::bucket::Refusal::Denied => Errno::EACCES,
             bucket_cell::bucket::Refusal::Request | bucket_cell::bucket::Refusal::Unreadable => {
                 Errno::EIO
@@ -227,19 +230,17 @@ pub fn errno(failure: &Failure) -> Option<crate::Errno> {
         }),
         // cladefs: a tenant's KEK the KMS refused, revoked, destroyed, or unreached: its open cells
         // open no more until it is given back (TASK-411.3).
-        Failure::Bucket(Error::Kms(_)) => Some(Errno::EACCES),
+        Error::Kms(_) => Some(Errno::EACCES),
         // cladefs: an encrypted cell inherited by one whose record holds not its keys (TASK-411.4).
-        Failure::Bucket(Error::Inherited { .. }) => Some(Errno::ENOTSUP),
+        Error::Inherited { .. } => Some(Errno::ENOTSUP),
         // A cell, or a bucket, of a newer format than this host reads, until it is upgraded
         // (doc-11).
         // cladefs: read evidence of another format, which its reader skips (TASK-702.2).
-        Failure::Bucket(
-            Error::Format { .. }
-            | Error::BucketFormat(_)
-            | Error::EvidenceFormat(_)
-            | Error::FormatGated { .. },
-        ) => Some(Errno::ENOTSUP),
-        Failure::Bucket(Error::Gates(err)) => Some(match err {
+        Error::Format { .. }
+        | Error::BucketFormat(_)
+        | Error::EvidenceFormat(_)
+        | Error::FormatGated { .. } => Some(Errno::ENOTSUP),
+        Error::Gates(err) => Some(match err {
             formats::GateError::UnsupportedHeader(_)
             | formats::GateError::IncompatibleGate { .. }
             | formats::GateError::BeyondBuild { .. } => Errno::ENOTSUP,
@@ -249,24 +250,33 @@ pub fn errno(failure: &Failure) -> Option<crate::Errno> {
         }),
         // cladefs: a bucket to add that is a bucket already, buckets added to one not the root,
         // and no bucket number left (TASK-633.9).
-        Failure::Bucket(Error::Formatted(_)) => Some(Errno::EEXIST),
-        Failure::Bucket(Error::NotRoot(_)) => Some(Errno::EINVAL),
-        Failure::Bucket(Error::NoNumbers) => Some(Errno::ENOSPC),
+        Error::Formatted(_) => Some(Errno::EEXIST),
+        Error::NotRoot(_) => Some(Errno::EINVAL),
+        Error::NoNumbers => Some(Errno::ENOSPC),
         // cladefs: a bucket no registry records, or one other than the registry says (TASK-633.3).
-        Failure::Bucket(Error::NoBucket(_)) => Some(Errno::ENOENT),
-        Failure::Bucket(Error::Mismatched { .. }) => Some(Errno::ESTALE),
+        Error::NoBucket(_) => Some(Errno::ENOENT),
+        Error::Mismatched { .. } => Some(Errno::ESTALE),
         // The collector's alone (TASK-395.5). cladefs: data encrypted under a key the host doesn't
         // hold is unread, as data it failed to read is (TASK-411.2); and a taking's race for the
         // cell's keys, which it takes again (`bucket_cell::keys::taking`).
-        Failure::Bucket(
-            Error::Lost(_)
-            | Error::Corrupt(_)
-            | Error::Read(_)
-            | Error::Left(_)
-            | Error::NoKey(_)
-            | Error::Raced,
-        )
-        | Failure::Local(_) => None,
+        Error::Lost(_)
+        | Error::Corrupt(_)
+        | Error::Read(_)
+        | Error::Left(_)
+        | Error::NoKey(_)
+        | Error::Raced => None,
+    }
+}
+
+pub fn errno(failure: &Failure) -> Option<crate::Errno> {
+    use crate::Errno;
+    match failure {
+        Failure::Bucket(err) => bucket_error_errno(err),
+        Failure::VersionDropped => Some(Errno::ENOENT),
+        Failure::Cancelled => Some(Errno::ECONNABORTED),
+        Failure::Local(err) => err.chain().find_map(|cause| {
+            cause.downcast_ref::<bucket_cell::Error>().and_then(bucket_error_errno)
+        }),
     }
 }
 
@@ -544,15 +554,16 @@ fn on_kms_revoked_on(
         cell.tenant == tenant
             && (all_buckets || buckets.contains(&bucket_cell::objectid::bucket_of(cell.id)))
     };
-    let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
-    let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
-    invoke_forget_cells(Arc::new(matches.clone()));
-    let (bytes, extents) = host.cache().forget(matches.clone());
     let state = host.bucket_state();
     let (rings, kept) = (
         state.memory.keys().forget_where(matches.clone()),
-        state.memory.forget_kept_where(matches),
+        state.memory.forget_kept_where(matches.clone()),
     );
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+    let halted = format!("as tenant {tenant}'s keys were revoked by its KMS: {why}");
+    let stores = crate::halt::halt_cells_on(host, matches.clone(), Errno::EACCES, &halted);
+    invoke_forget_cells(Arc::new(matches.clone()));
+    let (bytes, extents) = host.cache().forget(matches);
     if stores > 0 || bytes > 0 || rings > 0 || kept > 0 {
         log::warn!(
             "cladefs: tenant {tenant}'s KMS revoked keys ({why}): halted {stores} stores, \
@@ -646,21 +657,11 @@ pub struct Forgotten {
 
 /// cladefs: has `host` forget what it holds of `scope`'s keys (doc-16, Shredding; TASK-411.7).
 pub fn forget_on(host: &crate::Host, scope: keys::Scope, why: &str) -> Forgotten {
-    let halted = format!("as {scope}'s keys are forgotten: {why}");
-    let stores =
-        crate::halt::halt_cells_on(host, |cell| scope.covers(cell), Errno::EACCES, &halted);
-    // cladefs: halt any FUSE mount slots serving cells in `scope` and invalidate their kernel
-    // inodes and dentries so cached file pages are dropped immediately (TASK-562, board 2520,
-    // board 2704).
-    invoke_forget_cells(Arc::new(move |cell| scope.covers(cell)));
-    let (bytes, extents) = host.cache().forget(|cell| scope.covers(cell));
-    // Forget keys before bumping `forget_kept`'s generation so no concurrent read can re-open or
-    // re-insert plaintext after `forget_kept` runs (board 6026).
     let state = host.bucket_state();
-    let rings = state.memory.keys().forget(scope);
-    let kept = state.memory.forget_kept(scope);
-    // Record into `CachingKms` if already initialized, or queue into `early_forgets` so the first
-    // `kms_on` replays it before serving any unwrap/refusal check (board 15152).
+    // Publish the revocation into `CachingKms` / `early_forgets` and revoke live `HostRing` keys
+    // BEFORE scanning `host.halts` (paired with a `SeqCst` fence against `OpenCell::assemble`,
+    // which registers `Halt` first and then checks revocation; board 15152, board 15153, review
+    // 288 finding 1648).
     let kms = {
         let mut pending = state.early_forgets.lock().unwrap();
         match pending.as_mut() {
@@ -674,6 +675,20 @@ pub fn forget_on(host: &crate::Host, scope: keys::Scope, why: &str) -> Forgotten
     if let Some(kms) = kms {
         kms.forget(scope, why);
     }
+    // Forget keys before bumping `forget_kept`'s generation so no concurrent read can re-open or
+    // re-insert plaintext after `forget_kept` runs (board 6026).
+    let rings = state.memory.keys().forget(scope);
+    let kept = state.memory.forget_kept(scope);
+    std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+
+    let halted = format!("as {scope}'s keys are forgotten: {why}");
+    let stores =
+        crate::halt::halt_cells_on(host, |cell| scope.covers(cell), Errno::EACCES, &halted);
+    // cladefs: halt any FUSE mount slots serving cells in `scope` and invalidate their kernel
+    // inodes and dentries so cached file pages are dropped immediately (TASK-562, board 2520,
+    // board 2704).
+    invoke_forget_cells(Arc::new(move |cell| scope.covers(cell)));
+    let (bytes, extents) = host.cache().forget(|cell| scope.covers(cell));
     let forgotten = Forgotten { stores, rings, kept, extents, bytes };
     log::warn!("cladefs: {scope}'s keys forgotten, {why}: {forgotten:?}");
     forgotten
@@ -687,6 +702,7 @@ pub fn forget(scope: keys::Scope, why: &str) -> Forgotten {
 
 /// cladefs: strips wrapped KEKs from `cell`'s head in `bucket` and publishes `CellShredded` to the
 /// root bucket's `events` object so every host forgets its keys without fan-out (board 11711).
+#[cfg(not(madsim))]
 async fn shred_cell_in_bucket(
     bucket: &RoutedBucket,
     cell: crate::CellId,

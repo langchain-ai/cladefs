@@ -90,14 +90,47 @@ fn crafted_segment_footer_extent_offset_overflow_must_not_panic_before_mac() {
         extent_frame::KeyId { cell: test_cell(1).id, generation: crate::keys::FIRST };
     let crafted = layout::Segment { data, footer }.encode((&attacker_key, attacker_key_id));
 
-    let bucket = holding(crafted);
+    let bucket = holding(crafted.clone());
     let fetcher = Rc::new(Fetcher::new(bucket.clone(), limits(4), memory(), None));
     let mut reads = Reads::new();
     let read = reads.read(&fetcher, location(8192), 4096, 4096, Priority::Demand);
     complete_all(&bucket, &mut reads);
-    assert!(
-        matches!(reads.result(read), Some(Err(_))),
-        "crafted segment footer with overflowing extent offset must return Err, got {:?}",
-        reads.result(read)
-    );
+    // Assert structural corruption error specifically (NOT a MAC authentication error, which
+    // could still fire with a wrong key even if offset arithmetic wrapped in release builds;
+    // review 288 finding 1659).
+    match reads.result(read) {
+        Some(Err(err)) => {
+            let msg = format!("{err:#}");
+            assert!(
+                matches!(err, crate::Error::Corrupt(_)) && msg.contains("overflow"),
+                "expected structural Corrupt overflow error before MAC verification, got {err:?} \
+                 ({msg})"
+            );
+        }
+        other => panic!("expected Corrupt overflow error, got {other:?}"),
+    }
+
+    // Also verify a non-overflowing sum that still exceeds `data_len` is rejected structurally
+    // before MAC verification (review 288 finding 1659).
+    let oob_contents =
+        layout::Contents { extents: vec![(EXTENT, 4096, 8192)], ..layout::Contents::default() };
+    let oob_footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(oob_contents);
+    let oob_crafted = layout::Segment { data: noise(8192), footer: oob_footer }
+        .encode((&attacker_key, attacker_key_id));
+    let oob_bucket = holding(oob_crafted);
+    let oob_fetcher = Rc::new(Fetcher::new(oob_bucket.clone(), limits(4), memory(), None));
+    let mut oob_reads = Reads::new();
+    let oob_read = oob_reads.read(&oob_fetcher, location(8192), 4096, 4096, Priority::Demand);
+    complete_all(&oob_bucket, &mut oob_reads);
+    match oob_reads.result(oob_read) {
+        Some(Err(err)) => {
+            let msg = format!("{err:#}");
+            assert!(
+                matches!(err, crate::Error::Corrupt(_)) && msg.contains("past data_len"),
+                "expected structural Corrupt out-of-bounds error before MAC verification, got \
+                 {err:?} ({msg})"
+            );
+        }
+        other => panic!("expected Corrupt out-of-bounds error, got {other:?}"),
+    }
 }

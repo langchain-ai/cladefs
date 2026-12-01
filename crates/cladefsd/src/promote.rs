@@ -371,10 +371,11 @@ fn read_meta(daemon: &Daemon, path: &Path, rpc: &str) -> Result<EphemeralMeta, S
     })
 }
 
-fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> {
-    cladefs_core::host_cell::bucket_on(&daemon.host, url).map_err(|err| {
+async fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> {
+    cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url).await.map_err(|err| {
         log::warn!("cladefsd: opening bucket {url}: {err:#}");
-        control_errno(Errno::EIO)
+        let errno = cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO);
+        control_errno(errno)
     })
 }
 
@@ -505,7 +506,7 @@ async fn prepare_inner(
         return Err(control_errno(Errno::EBUSY));
     }
 
-    let bucket = open_bucket(daemon, &meta.bucket_url)?;
+    let bucket = open_bucket(daemon, &meta.bucket_url).await?;
     check_storage_gate(&bucket, meta.cell, &format!("preparing promotion of {}", meta.cell))
         .await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
@@ -848,7 +849,7 @@ async fn promote_inner(
         .await
         .map_err(control_errno)??;
 
-    let bucket = open_bucket(&daemon, &meta.bucket_url)?;
+    let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
     check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)

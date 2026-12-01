@@ -414,9 +414,10 @@ impl OpenCell {
             Halt::new_on(&host, path, cell)
         };
         // Close the TOCTOU window between `host_cell::open_on` / `open_ephemeral_on` and
-        // registering `halt` in `host.halts` (board 15153): if `bucket::forget_on` revoked this
-        // cell or its tenant before `halt` was registered, refuse the open with `EACCES` rather
-        // than returning an unhalted handle.
+        // registering `halt` in `host.halts` (board 15153, review 288 finding 1648): paired with
+        // `bucket::forget_on` / `on_kms_revoked_on`, which publish refusal + revoke rings and run
+        // a `SeqCst` fence BEFORE scanning `host.halts`.
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
             drop((evidence, local, bucket));
             if let Some(uploader) = uploader {

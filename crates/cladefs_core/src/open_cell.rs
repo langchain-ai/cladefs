@@ -617,6 +617,12 @@ impl OpenCell {
         self.halt.is_halted()
     }
 
+    /// cladefs: whether the underlying [`LocalCell`] has entered a permanent failed state
+    /// (review 288 finding 1655).
+    pub fn is_failed(&self) -> bool {
+        self.local.is_failed()
+    }
+
     /// cladefs: the errno the open cell's requests fail with, if it is halted
     /// ([`OpenCell::is_halted`]).
     // The extent daemon's (Linux).
