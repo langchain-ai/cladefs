@@ -4845,3 +4845,78 @@ fn live_promote_ephemeral_memory_abort_safety_and_bucket_refusal() {
     let _ = vmm_e.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving_e, std::time::Duration::from_secs(30)).unwrap();
 }
+
+/// board 15444: on Linux < 6.10, `preadv2(..., RWF_NOWAIT)` on a userfaultfd fails with
+/// `EOPNOTSUPP`. Simulate that kernel via seccomp and verify `F_DISK` window attachment
+/// (`UFFD_EVENT_REMAP` while waiting for the map), lazy guest RAM and disk faults, persist, and
+/// blocking-fd rejection all succeed via the `read(2)` fallback.
+#[test]
+fn rwf_nowait_eopnotsupp_falls_back_for_faults_and_disk_attach() {
+    use std::os::fd::AsFd;
+
+    fault_injection::seccomp::refuse_system_call(
+        libc::SYS_preadv2,
+        &[(5, libc::RWF_NOWAIT as u32)],
+        libc::EOPNOTSUPP as u16,
+    );
+
+    let ps = page_size();
+    let ram_image = pattern(0x42, (16 * ps) as usize);
+    let versions = Versions::of(&ram_image, 4..8);
+    let disk_path = versions.dir.path().join("root-disk");
+    let disk_size = 16 * ps;
+    let disk_page0 = pattern(0x7c, ps as usize);
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        blocks.write(0, &disk_page0).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "rwf-nowait-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let persisted = vmm.serve_maps();
+
+    // Attach the F_DISK window: this issues `ToVmm::Map` which `FakeVmm` applies via `mremap`
+    // with `UFFD_FEATURE_EVENT_REMAP`, forcing `Uffd::next` to read from the uffd while waiting
+    // for the map answer (the exact path that failed with `EOPNOTSUPP` / `EIO` on Linux < 6.10).
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell)), Ok(disk_size));
+
+    // Lazy faults on both guest RAM and the attached disk window must resolve cleanly.
+    assert_eq!(vmm.read(0, ps), &ram_image[..ps as usize]);
+    assert_eq!(vmm.read(4 * ps, 5 * ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, 0, ps), disk_page0);
+    assert_eq!(vmm.read_window(0, ps, 2 * ps), vec![0u8; ps as usize]);
+
+    // Store to guest RAM and persist to exercise the persist-time fault loop as well.
+    let updated = pattern(0x99, ps as usize);
+    vmm.store(0, &updated);
+    let snap = vmm.persist(&persisted);
+    assert_ne!(snap["version"].as_u64(), Some(0));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
+
+    // A blocking userfaultfd must still end the memory backend promptly under the fallback.
+    let (vmm2, serving2) = versions.restore("rwf-nowait-blocking");
+    // SAFETY: Clears O_NONBLOCK on the test's own userfaultfd.
+    assert_eq!(unsafe { libc::fcntl(vmm2.uffd().as_raw_fd(), libc::F_SETFL, 0) }, 0);
+    assert_eq!(
+        joined_within(serving2, std::time::Duration::from_secs(30)),
+        Err("its faults: the userfaultfd polls as an error: made blocking".into())
+    );
+}
