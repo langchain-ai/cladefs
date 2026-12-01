@@ -1717,6 +1717,11 @@ impl CachedExtent {
         Self::new_on(crate::Host::process().cache(), arena, extent, contents, len)
     }
 
+    /// The extent this cached entry holds.
+    pub fn extent(&self) -> ExtentId {
+        self.extent
+    }
+
     /// Notes that it is in use now: asked for, or faulted on, as a guest keeping its mapping asks
     /// for it only once (TASK-92.32).
     fn used(&self) {

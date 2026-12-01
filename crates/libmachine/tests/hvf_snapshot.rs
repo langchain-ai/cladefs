@@ -304,3 +304,70 @@ fn every_clone_answers() {
         assert_eq!(running.sh("taskset -c 0 sleep 0.05; taskset -c 1 sleep 0.05; echo ok"), "ok\n");
     }
 }
+
+/// A networked machine snapshots cleanly and restores with a fresh host userspace TCP/IP stack:
+/// pre-snapshot host sockets drop, `eth0` remains configured, and new outbound TCP connections
+/// succeed under the restored egress policy.
+#[test]
+fn networked_machine_snapshots_and_restores() {
+    use libmachine::net::{Action, EgressPolicy, HostPattern, NetworkConfig, Ports, Rule};
+    use std::io::Write as _;
+    use std::net::TcpListener;
+
+    let Some(guest) = guest() else { return };
+    let _one = one_machine();
+    let dir = Dir::new("hvf-net-snapshot");
+    let path = dir.file("snapshot");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        for stream in listener.incoming().take(2) {
+            let mut s = stream.unwrap();
+            let _ = s.write_all(b"hello-from-host\n");
+        }
+    });
+
+    let mut policy = EgressPolicy::deny_all();
+    policy.push(Rule {
+        action: Action::Allow,
+        host: HostPattern::Ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)),
+        ports: Ports::range(port, port).unwrap(),
+    });
+    let net_cfg = NetworkConfig::new(policy);
+
+    let boot = LinuxBoot {
+        kernel: guest.0,
+        initrd: Some(guest.1),
+        cmdline: "quiet libmachine_action=agent".into(),
+    };
+    let config = MachineConfig {
+        mem_size: MEM,
+        vcpus: 2,
+        network: Some(net_cfg.clone()),
+        ..Default::default()
+    };
+    let running = Running::start(Machine::boot_linux(config, &boot).expect("boot")).ready("booted");
+    let before = running.sh(&format!("nc 10.0.2.1 {port}"));
+    assert_eq!(before, "hello-from-host\n");
+    running.sh("echo net-kept > /tmp/net-mark");
+
+    let (exit, mut m) = running.stop();
+    assert_eq!(exit, ExitReason::Stopped);
+    m.snapshot(&path).expect("snapshot networked machine");
+    drop(m);
+
+    let snapshot = Snapshot::open(&path).unwrap();
+    assert!(snapshot.has_network());
+    // Restoring without a network must be refused.
+    assert!(Machine::restore(&snapshot, snapshot.config()).is_err());
+
+    let restore_cfg = MachineConfig { network: Some(net_cfg), ..snapshot.config() };
+    let restored = Running::start(Machine::restore(&snapshot, restore_cfg).expect("restore"))
+        .ready("restored");
+    assert_eq!(restored.sh("cat /tmp/net-mark"), "net-kept\n");
+    let after = restored.sh(&format!("nc 10.0.2.1 {port}"));
+    assert_eq!(after, "hello-from-host\n");
+    drop(restored);
+    server.join().unwrap();
+}

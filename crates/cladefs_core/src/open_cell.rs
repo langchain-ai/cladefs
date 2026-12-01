@@ -577,6 +577,26 @@ impl OpenCell {
         Opening::here()?.create(path, capacity, CellOf::New(host_cell::DEFAULT_TENANT)).await
     }
 
+    /// cladefs: where this open cell lives on the host.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// cladefs: registers this open cell (`local` and `fetcher`) as an active holder of `extent`
+    /// in the host's extent cache if `extent` is held sealed here. Used after a live `ServeMemory`
+    /// handler swaps an ephemeral memory cell for its promoted bucket-backed cell so already-placed
+    /// `CachedExtent`s continue paging in after eviction.
+    pub async fn rebind_cached(&self, extent: ExtentId) -> Result<()> {
+        match self.local.extent(extent).map_err(errno)? {
+            Some((len, false)) => {
+                let _ = self.cached(extent, len).await?;
+                Ok(())
+            }
+            Some((_, true)) => Err(Errno::EPERM),
+            None => Err(Errno::ENOENT),
+        }
+    }
+
     /// cladefs: runs `callback` once the open cell finishes dropping, after `local` and `uploader`
     /// have closed: notifies the daemon's cell table that a departing writer's cell is closed
     /// (`crate::cell_table::CellTable::closed`, board 8237, board 11701).

@@ -67,6 +67,25 @@ service Machined {
   // What a machine's guest wrote to its console (its UART), from an offset, and, if asked, what
   // it writes after, as it does. machined keeps the last 1 MiB of it, across starts.
   rpc StreamConsole(StreamConsoleRequest) returns (stream StreamConsoleResponse);
+  // Pauses a RUNNING machine's vCPUs and device thread: SUSPENDED. Used before SnapshotMachine
+  // and ReleaseMachineCells for live migration.
+  rpc PauseMachine(PauseMachineRequest) returns (PauseMachineResponse);
+  // Resumes a SUSPENDED machine back to RUNNING. Refused with FAILED_PRECONDITION while its
+  // cells are released (call ReopenMachineCells first).
+  rpc ResumeMachine(ResumeMachineRequest) returns (ResumeMachineResponse);
+  // Writes a snapshot of a SUSPENDED machine's CPU/device state to `snapshot_path`, and either
+  // persists its guest RAM via its ServeMemory memory backend (when `memory_backend_socket` was
+  // configured and `memory_path` is empty) or writes flat sparse RAM to `memory_path`.
+  rpc SnapshotMachine(SnapshotMachineRequest) returns (SnapshotMachineResponse);
+  // Lets go of a SUSPENDED machine's extent store cells (its root) while keeping the VM process
+  // and guest RAM alive for abort-safe live migration hand-over.
+  rpc ReleaseMachineCells(ReleaseMachineCellsRequest) returns (ReleaseMachineCellsResponse);
+  // Reopens extent store cells released by ReleaseMachineCells so a SUSPENDED machine can resume
+  // if live migration aborts.
+  rpc ReopenMachineCells(ReopenMachineCellsRequest) returns (ReopenMachineCellsResponse);
+  // Creates and starts a new machine restored from a snapshot (`snapshot_path`) backed by either
+  // a ServeMemory socket (`memory_backend_socket`) or a split RAM file (`memory_path`).
+  rpc RestoreMachine(RestoreMachineRequest) returns (RestoreMachineResponse);
 }
 
 // What a machine is: its guest's size, what it boots, its network, its root.
@@ -104,6 +123,9 @@ message MachineSpec {
   // boots at EL2 and, built with KVM, has /dev/kvm, to run VMs of its own. Refused with
   // FAILED_PRECONDITION on a host without it (Apple M3 and later, macOS 15 and later).
   bool nested_virtualization = 10;
+  // Optional Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving this
+  // machine's guest RAM. Empty uses anonymous host RAM.
+  string memory_backend_socket = 11;
 }
 
 // A Linux kernel and how it boots.
@@ -188,6 +210,10 @@ message Machine {
   // The process its VM runs in while it runs, a helper of machined's own (one per machine, its
   // child, which ends with it): 0 while it doesn't run.
   uint32 pid = 5;
+  // The host Apple Silicon CPU fingerprint (lowercase hex SHA-256 of `hvf-arm64:<brand>`) while
+  // the machine has a live helper process; empty when created or stopped. Snapshots require a
+  // matching fingerprint on the target host.
+  string cpu_fingerprint = 6;
 }
 
 // What a machine does now, and how it last ended.
@@ -208,7 +234,7 @@ enum MachineState {
   MACHINE_STATE_STARTING = 2;
   // Its vCPUs run.
   MACHINE_STATE_RUNNING = 3;
-  // Never a machine's: no machine is suspended now. Kept for the clients that name it.
+  // Its vCPUs and device thread are paused (PauseMachine, or RestoreMachine with `resume` false).
   MACHINE_STATE_SUSPENDED = 4;
   // Asked to stop, its VM ending.
   MACHINE_STATE_STOPPING = 5;
@@ -318,4 +344,107 @@ message StreamConsoleResponse {
   uint64 offset = 1;
   // What it wrote there, at most 64 KiB.
   bytes data = 2;
+}
+
+// PauseMachine's request.
+message PauseMachineRequest {
+  // The machine's name.
+  string name = 1;
+}
+
+// PauseMachine's answer.
+message PauseMachineResponse {
+  // The machine, now SUSPENDED.
+  Machine machine = 1;
+}
+
+// ResumeMachine's request.
+message ResumeMachineRequest {
+  // The machine's name.
+  string name = 1;
+}
+
+// ResumeMachine's answer.
+message ResumeMachineResponse {
+  // The machine, now RUNNING.
+  Machine machine = 1;
+}
+
+// SnapshotMachine's request.
+message SnapshotMachineRequest {
+  // The machine's name.
+  string name = 1;
+  // Host path where the libmachine VM state snapshot file is written.
+  string snapshot_path = 2;
+  // Optional host path where flat sparse guest RAM is written (split snapshot). Leave empty when
+  // the machine was started with `memory_backend_socket` to persist RAM into its memory cell via
+  // cladefsd's ServeMemory backend instead.
+  string memory_path = 3;
+  // When true, records extent-store DAX mappings for live migration without creating a disk cell
+  // version or requiring guest fsfreeze (matching Firecracker's `for_migration`).
+  bool for_migration = 4;
+}
+
+// SnapshotMachine's answer.
+message SnapshotMachineResponse {
+  // The memory cell's tenant (populated when persisted via `memory_backend_socket`).
+  uint64 memory_tenant = 1;
+  // The memory cell's ID (populated when persisted via `memory_backend_socket`).
+  uint64 memory_cell = 2;
+  // The memory cell's version created by persist (0 when ephemeral or when using `memory_path`).
+  uint64 memory_version = 3;
+  // True if the memory cell was still ephemeral when persisted.
+  bool memory_ephemeral = 4;
+  // The host CPU fingerprint recorded in the snapshot.
+  string cpu_fingerprint = 5;
+}
+
+// ReleaseMachineCells's request.
+message ReleaseMachineCellsRequest {
+  // The machine's name.
+  string name = 1;
+}
+
+// ReleaseMachineCells's answer.
+message ReleaseMachineCellsResponse {}
+
+// ReopenMachineCells's request.
+message ReopenMachineCellsRequest {
+  // The machine's name.
+  string name = 1;
+}
+
+// ReopenMachineCells's answer.
+message ReopenMachineCellsResponse {}
+
+// RestoreMachine's request.
+message RestoreMachineRequest {
+  // The new machine's name.
+  string name = 1;
+  // Host path of the libmachine VM state snapshot file.
+  string snapshot_path = 2;
+  // Host path of the split RAM file (mutually exclusive with `memory_backend_socket`).
+  string memory_path = 3;
+  // Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving the restored
+  // guest RAM (mutually exclusive with `memory_path`).
+  string memory_backend_socket = 4;
+  // Replacement root cell on this host's cladefsd (if unset, uses the cell recorded in the
+  // snapshot).
+  Cell root = 5;
+  // Network egress policy for the restored machine. Required when the snapshotted machine had a
+  // network; must be unset otherwise.
+  Network network = 6;
+  // Guest vsock ports forwarded to `<vsock_socket>_<port>`, as in CreateMachine.
+  repeated uint32 vsock_listen_ports = 7;
+  // Caller labels for the restored machine, as in CreateMachine.
+  map<string, string> labels = 8;
+  // When true, starts the restored machine RUNNING immediately; when false, leaves it SUSPENDED
+  // until ResumeMachine is called.
+  bool resume = 9;
+}
+
+// RestoreMachine's answer.
+message RestoreMachineResponse {
+  // The restored machine, RUNNING or SUSPENDED per `resume`.
+  Machine machine = 1;
 }

@@ -821,13 +821,6 @@ impl Machine {
                 "only board machines (Machine::boot_linux) can be snapshotted".into(),
             ));
         }
-        if self.network.is_some() {
-            return Err(Error::Snapshot(
-                "a machine with a network cannot be snapshotted: its connections are host \
-                 sockets that no restored machine could share"
-                    .into(),
-            ));
-        }
         if self.nested {
             return Err(Error::Snapshot(
                 "a machine with nested virtualization is not snapshotted yet: its EL2 state is \
@@ -914,6 +907,7 @@ impl Machine {
             mem_size: self.mem_size as u64,
             layout,
             balloon: self.balloon.is_some(),
+            network: self.network.is_some(),
             disks: self.disks.clone(),
             extent_stores: Vec::new(),
             caller_data: Vec::new(),
@@ -969,6 +963,8 @@ impl Machine {
             ));
         }
         snapshot.check(&config, &layout::memory_layout(config.mem_size as u64))?;
+        let network =
+            config.network.as_ref().map(|n| crate::net::Network::new(n.clone())).transpose()?;
         let ram = match &ram {
             Some(ram) => backend::Ram::Given(ram),
             None => {
@@ -1008,6 +1004,10 @@ impl Machine {
         let balloon = balloon_device(&config, &vm, &mut devices)?;
         let (vsock_device, vsock) = VsockDevice::new(GUEST_CID)?;
         devices.extend([Box::new(Rng) as Box<dyn VirtioDevice>, Box::new(vsock_device)]);
+        if let Some(network) = &network {
+            use crate::devices::virtio::net::NetDevice;
+            devices.push(Box::new(NetDevice::new(network.shared())?));
+        }
         let pci = Arc::new(crate::devices::Pci::new(devices, vm.guest_memory(), &vm, bars)?);
         let output = serial::output(config.serial_capture_limit);
         let uart = IrqLine::Spi(vm.shared().clone(), layout::UART_SPI);
@@ -1050,6 +1050,7 @@ impl Machine {
         }
         machine.vsock = Some(vsock);
         machine.balloon = balloon;
+        machine.network = network;
         machine.disks = config.disks;
         machine.extent_stores = config.extent_stores.len();
         machine.extent_streams = extent_streams;

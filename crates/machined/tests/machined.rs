@@ -679,3 +679,275 @@ async fn shutdown_still_drains_cladefsd_when_socket_already_removed() {
         "shutdown should tolerate an already-absent Unix socket instead of returning an error: {res:?}"
     );
 }
+
+/// Live-migration RPCs validate arguments and refuse machines in the wrong state.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_migration_rpcs_refuse_invalid_states_and_arguments() {
+    let scratch = tempfile::tempdir().unwrap();
+    let kernel = scratch.path().join("kernel");
+    std::fs::write(&kernel, b"k").unwrap();
+    let daemon = Daemon::start(&[("kernel", &kernel)]).await;
+    let mut client = daemon.client.clone();
+
+    let spec = proto::MachineSpec {
+        boot: Some(proto::Boot { kernel: "kernel".into(), ..Default::default() }),
+        root: Some(proto::Cell { tenant: 0, cell: 1 }),
+        ..Default::default()
+    };
+    create(&mut client, "m", spec).await;
+
+    assert_eq!(
+        client
+            .pause_machine(proto::PauseMachineRequest { name: "m".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .resume_machine(proto::ResumeMachineRequest { name: "m".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .snapshot_machine(proto::SnapshotMachineRequest {
+                name: "m".into(),
+                snapshot_path: scratch.path().join("s.snap").to_string_lossy().into_owned(),
+                memory_path: scratch.path().join("s.mem").to_string_lossy().into_owned(),
+                for_migration: true,
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .release_machine_cells(proto::ReleaseMachineCellsRequest { name: "m".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .reopen_machine_cells(proto::ReopenMachineCellsRequest { name: "m".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    // RestoreMachine requires exactly one of memory_path or memory_backend_socket.
+    assert_eq!(
+        client
+            .restore_machine(proto::RestoreMachineRequest {
+                name: "r".into(),
+                snapshot_path: scratch.path().join("s.snap").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument,
+    );
+    assert_eq!(
+        client
+            .restore_machine(proto::RestoreMachineRequest {
+                name: "r".into(),
+                snapshot_path: scratch.path().join("s.snap").to_string_lossy().into_owned(),
+                memory_path: scratch.path().join("a").to_string_lossy().into_owned(),
+                memory_backend_socket: scratch.path().join("b").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument,
+    );
+    daemon.shutdown().await;
+}
+
+/// Full Hypervisor.framework live-migration flow through `machined`: networked VM backed by
+/// `cladefsd`'s `ServeMemory` (`memory_backend_socket`), pause -> release/reopen abort path ->
+/// resume -> pause -> snapshot (`for_migration: true`) -> release root cell -> fork memory cell ->
+/// `RestoreMachine(resume: false)` -> delete source -> `ResumeMachine` -> verify RAM, root cell,
+/// and `eth0` survive intact.
+#[tokio::test(flavor = "multi_thread")]
+async fn live_migration_pause_snapshot_release_and_restore_with_network_and_memory_backend() {
+    use cladefsd::control::proto::{
+        CellKind, CreateCellRequest, ForkCellRequest, ServeMemoryRequest,
+    };
+
+    let Some((kernel, initramfs)) = guest() else { return };
+    let daemon = Daemon::start_guest(&kernel, &initramfs).await;
+    let mut client = daemon.client.clone();
+    let mut cfs = common::cladefsd(&daemon.socket).await;
+
+    // Create and serve a memory cell on machined's embedded cladefsd.
+    let mem1 = cfs
+        .create_cell(CreateCellRequest {
+            kind: CellKind::Memory.into(),
+            capacity: 512 << 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mem_sock_1 = daemon._dir.path().join("mem1.sock");
+    cfs.serve_memory(ServeMemoryRequest {
+        tenant: mem1.tenant,
+        cell: mem1.cell,
+        socket: mem_sock_1.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let net = proto::Network {
+        egress: vec![proto::EgressRule {
+            action: proto::EgressAction::Allow.into(),
+            host: "*".into(),
+            first_port: 0,
+            last_port: 0,
+        }],
+        ..Default::default()
+    };
+    let script = "SECRET=migrated-ok-42; echo persisted-on-root > /migrated-marker && sync; \
+        i=0; while true; do i=$((i+1)); has_net=0; [ -d /sys/class/net/eth0 ] && has_net=1; \
+        echo \"tick $i $SECRET net=$has_net root=$(cat /migrated-marker)\"; sleep 1; done";
+    let mut spec = daemon.spec(&sh(script)).await;
+    spec.network = Some(net.clone());
+    spec.memory_backend_socket = mem_sock_1.to_string_lossy().into_owned();
+    let root = spec.root.unwrap();
+
+    create(&mut client, "src", spec).await;
+    let started = start(&mut client, "src").await;
+    assert!(!started.cpu_fingerprint.is_empty(), "cpu_fingerprint populated");
+    console_has(&mut client, "src", "migrated-ok-42 net=1 root=persisted-on-root").await;
+
+    // 1. Pause -> release -> verify resume refused -> reopen -> resume (abort path).
+    let paused = client
+        .pause_machine(proto::PauseMachineRequest { name: "src".into() })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    assert_eq!(state_of(&paused), proto::MachineState::Suspended);
+    client
+        .release_machine_cells(proto::ReleaseMachineCellsRequest { name: "src".into() })
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .resume_machine(proto::ResumeMachineRequest { name: "src".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+        "resuming with released cells must be refused",
+    );
+    client
+        .reopen_machine_cells(proto::ReopenMachineCellsRequest { name: "src".into() })
+        .await
+        .unwrap();
+    let resumed = client
+        .resume_machine(proto::ResumeMachineRequest { name: "src".into() })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    assert_eq!(state_of(&resumed), proto::MachineState::Running);
+
+    // 2. Pause -> SnapshotMachine(for_migration: true) -> ReleaseMachineCells.
+    client.pause_machine(proto::PauseMachineRequest { name: "src".into() }).await.unwrap();
+    let snap_path = daemon._dir.path().join("vm.snap");
+    let snap = client
+        .snapshot_machine(proto::SnapshotMachineRequest {
+            name: "src".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            for_migration: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(snap.memory_tenant, mem1.tenant);
+    assert_eq!(snap.memory_cell, mem1.cell);
+    assert!(snap.memory_version > 0, "ServeMemory persist created a version: {snap:?}");
+    assert!(!snap.memory_ephemeral);
+    assert_eq!(snap.cpu_fingerprint, started.cpu_fingerprint);
+
+    client
+        .release_machine_cells(proto::ReleaseMachineCellsRequest { name: "src".into() })
+        .await
+        .unwrap();
+
+    // 3. Fork memory cell from persisted version, serve on mem2.sock, restore paused, delete src,
+    //    resume target, and verify guest continues ticking with intact RAM, root cell, and eth0.
+    let mem2 = cfs
+        .fork_cell(ForkCellRequest {
+            tenant: snap.memory_tenant,
+            cell: snap.memory_cell,
+            version: snap.memory_version,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let mem_sock_2 = daemon._dir.path().join("mem2.sock");
+    cfs.serve_memory(ServeMemoryRequest {
+        tenant: mem2.tenant,
+        cell: mem2.cell,
+        socket: mem_sock_2.to_string_lossy().into_owned(),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+
+    let restored = client
+        .restore_machine(proto::RestoreMachineRequest {
+            name: "dst".into(),
+            snapshot_path: snap_path.to_string_lossy().into_owned(),
+            memory_path: String::new(),
+            memory_backend_socket: mem_sock_2.to_string_lossy().into_owned(),
+            root: Some(root),
+            network: Some(net),
+            vsock_listen_ports: Vec::new(),
+            labels: [("role".into(), "migrated".into())].into_iter().collect(),
+            resume: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    assert_eq!(state_of(&restored), proto::MachineState::Suspended);
+    assert_eq!(restored.cpu_fingerprint, started.cpu_fingerprint);
+    assert_eq!(
+        restored.spec.as_ref().unwrap().labels.get("role").map(String::as_str),
+        Some("migrated")
+    );
+
+    client
+        .delete_machine(proto::DeleteMachineRequest { name: "src".into(), force: true })
+        .await
+        .unwrap();
+
+    let running = client
+        .resume_machine(proto::ResumeMachineRequest { name: "dst".into() })
+        .await
+        .unwrap()
+        .into_inner()
+        .machine
+        .unwrap();
+    assert_eq!(state_of(&running), proto::MachineState::Running);
+    console_has(&mut client, "dst", "migrated-ok-42 net=1 root=persisted-on-root").await;
+
+    daemon.shutdown().await;
+}

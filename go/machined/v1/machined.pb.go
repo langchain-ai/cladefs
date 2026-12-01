@@ -132,7 +132,7 @@ const (
 	MachineState_MACHINE_STATE_STARTING MachineState = 2
 	// Its vCPUs run.
 	MachineState_MACHINE_STATE_RUNNING MachineState = 3
-	// Never a machine's: no machine is suspended now. Kept for the clients that name it.
+	// Its vCPUs and device thread are paused (PauseMachine, or RestoreMachine with `resume` false).
 	MachineState_MACHINE_STATE_SUSPENDED MachineState = 4
 	// Asked to stop, its VM ending.
 	MachineState_MACHINE_STATE_STOPPING MachineState = 5
@@ -294,8 +294,11 @@ type MachineSpec struct {
 	// boots at EL2 and, built with KVM, has /dev/kvm, to run VMs of its own. Refused with
 	// FAILED_PRECONDITION on a host without it (Apple M3 and later, macOS 15 and later).
 	NestedVirtualization bool `protobuf:"varint,10,opt,name=nested_virtualization,json=nestedVirtualization,proto3" json:"nested_virtualization,omitempty"`
-	unknownFields        protoimpl.UnknownFields
-	sizeCache            protoimpl.SizeCache
+	// Optional Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving this
+	// machine's guest RAM. Empty uses anonymous host RAM.
+	MemoryBackendSocket string `protobuf:"bytes,11,opt,name=memory_backend_socket,json=memoryBackendSocket,proto3" json:"memory_backend_socket,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
 }
 
 func (x *MachineSpec) Reset() {
@@ -396,6 +399,13 @@ func (x *MachineSpec) GetNestedVirtualization() bool {
 		return x.NestedVirtualization
 	}
 	return false
+}
+
+func (x *MachineSpec) GetMemoryBackendSocket() string {
+	if x != nil {
+		return x.MemoryBackendSocket
+	}
+	return ""
 }
 
 // A Linux kernel and how it boots.
@@ -726,9 +736,13 @@ type Machine struct {
 	VsockSocket string `protobuf:"bytes,4,opt,name=vsock_socket,json=vsockSocket,proto3" json:"vsock_socket,omitempty"`
 	// The process its VM runs in while it runs, a helper of machined's own (one per machine, its
 	// child, which ends with it): 0 while it doesn't run.
-	Pid           uint32 `protobuf:"varint,5,opt,name=pid,proto3" json:"pid,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	Pid uint32 `protobuf:"varint,5,opt,name=pid,proto3" json:"pid,omitempty"`
+	// The host Apple Silicon CPU fingerprint (lowercase hex SHA-256 of `hvf-arm64:<brand>`) while
+	// the machine has a live helper process; empty when created or stopped. Snapshots require a
+	// matching fingerprint on the target host.
+	CpuFingerprint string `protobuf:"bytes,6,opt,name=cpu_fingerprint,json=cpuFingerprint,proto3" json:"cpu_fingerprint,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *Machine) Reset() {
@@ -794,6 +808,13 @@ func (x *Machine) GetPid() uint32 {
 		return x.Pid
 	}
 	return 0
+}
+
+func (x *Machine) GetCpuFingerprint() string {
+	if x != nil {
+		return x.CpuFingerprint
+	}
+	return ""
 }
 
 // What a machine does now, and how it last ended.
@@ -1487,11 +1508,687 @@ func (x *StreamConsoleResponse) GetData() []byte {
 	return nil
 }
 
+// PauseMachine's request.
+type PauseMachineRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine's name.
+	Name          string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseMachineRequest) Reset() {
+	*x = PauseMachineRequest{}
+	mi := &file_machined_v1_machined_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseMachineRequest) ProtoMessage() {}
+
+func (x *PauseMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseMachineRequest.ProtoReflect.Descriptor instead.
+func (*PauseMachineRequest) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *PauseMachineRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+// PauseMachine's answer.
+type PauseMachineResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine, now SUSPENDED.
+	Machine       *Machine `protobuf:"bytes,1,opt,name=machine,proto3" json:"machine,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PauseMachineResponse) Reset() {
+	*x = PauseMachineResponse{}
+	mi := &file_machined_v1_machined_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PauseMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PauseMachineResponse) ProtoMessage() {}
+
+func (x *PauseMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PauseMachineResponse.ProtoReflect.Descriptor instead.
+func (*PauseMachineResponse) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *PauseMachineResponse) GetMachine() *Machine {
+	if x != nil {
+		return x.Machine
+	}
+	return nil
+}
+
+// ResumeMachine's request.
+type ResumeMachineRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine's name.
+	Name          string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeMachineRequest) Reset() {
+	*x = ResumeMachineRequest{}
+	mi := &file_machined_v1_machined_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeMachineRequest) ProtoMessage() {}
+
+func (x *ResumeMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeMachineRequest.ProtoReflect.Descriptor instead.
+func (*ResumeMachineRequest) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ResumeMachineRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+// ResumeMachine's answer.
+type ResumeMachineResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine, now RUNNING.
+	Machine       *Machine `protobuf:"bytes,1,opt,name=machine,proto3" json:"machine,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ResumeMachineResponse) Reset() {
+	*x = ResumeMachineResponse{}
+	mi := &file_machined_v1_machined_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ResumeMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ResumeMachineResponse) ProtoMessage() {}
+
+func (x *ResumeMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ResumeMachineResponse.ProtoReflect.Descriptor instead.
+func (*ResumeMachineResponse) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *ResumeMachineResponse) GetMachine() *Machine {
+	if x != nil {
+		return x.Machine
+	}
+	return nil
+}
+
+// SnapshotMachine's request.
+type SnapshotMachineRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine's name.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Host path where the libmachine VM state snapshot file is written.
+	SnapshotPath string `protobuf:"bytes,2,opt,name=snapshot_path,json=snapshotPath,proto3" json:"snapshot_path,omitempty"`
+	// Optional host path where flat sparse guest RAM is written (split snapshot). Leave empty when
+	// the machine was started with `memory_backend_socket` to persist RAM into its memory cell via
+	// cladefsd's ServeMemory backend instead.
+	MemoryPath string `protobuf:"bytes,3,opt,name=memory_path,json=memoryPath,proto3" json:"memory_path,omitempty"`
+	// When true, records extent-store DAX mappings for live migration without creating a disk cell
+	// version or requiring guest fsfreeze (matching Firecracker's `for_migration`).
+	ForMigration  bool `protobuf:"varint,4,opt,name=for_migration,json=forMigration,proto3" json:"for_migration,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SnapshotMachineRequest) Reset() {
+	*x = SnapshotMachineRequest{}
+	mi := &file_machined_v1_machined_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotMachineRequest) ProtoMessage() {}
+
+func (x *SnapshotMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotMachineRequest.ProtoReflect.Descriptor instead.
+func (*SnapshotMachineRequest) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{25}
+}
+
+func (x *SnapshotMachineRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *SnapshotMachineRequest) GetSnapshotPath() string {
+	if x != nil {
+		return x.SnapshotPath
+	}
+	return ""
+}
+
+func (x *SnapshotMachineRequest) GetMemoryPath() string {
+	if x != nil {
+		return x.MemoryPath
+	}
+	return ""
+}
+
+func (x *SnapshotMachineRequest) GetForMigration() bool {
+	if x != nil {
+		return x.ForMigration
+	}
+	return false
+}
+
+// SnapshotMachine's answer.
+type SnapshotMachineResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The memory cell's tenant (populated when persisted via `memory_backend_socket`).
+	MemoryTenant uint64 `protobuf:"varint,1,opt,name=memory_tenant,json=memoryTenant,proto3" json:"memory_tenant,omitempty"`
+	// The memory cell's ID (populated when persisted via `memory_backend_socket`).
+	MemoryCell uint64 `protobuf:"varint,2,opt,name=memory_cell,json=memoryCell,proto3" json:"memory_cell,omitempty"`
+	// The memory cell's version created by persist (0 when ephemeral or when using `memory_path`).
+	MemoryVersion uint64 `protobuf:"varint,3,opt,name=memory_version,json=memoryVersion,proto3" json:"memory_version,omitempty"`
+	// True if the memory cell was still ephemeral when persisted.
+	MemoryEphemeral bool `protobuf:"varint,4,opt,name=memory_ephemeral,json=memoryEphemeral,proto3" json:"memory_ephemeral,omitempty"`
+	// The host CPU fingerprint recorded in the snapshot.
+	CpuFingerprint string `protobuf:"bytes,5,opt,name=cpu_fingerprint,json=cpuFingerprint,proto3" json:"cpu_fingerprint,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *SnapshotMachineResponse) Reset() {
+	*x = SnapshotMachineResponse{}
+	mi := &file_machined_v1_machined_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SnapshotMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SnapshotMachineResponse) ProtoMessage() {}
+
+func (x *SnapshotMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SnapshotMachineResponse.ProtoReflect.Descriptor instead.
+func (*SnapshotMachineResponse) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *SnapshotMachineResponse) GetMemoryTenant() uint64 {
+	if x != nil {
+		return x.MemoryTenant
+	}
+	return 0
+}
+
+func (x *SnapshotMachineResponse) GetMemoryCell() uint64 {
+	if x != nil {
+		return x.MemoryCell
+	}
+	return 0
+}
+
+func (x *SnapshotMachineResponse) GetMemoryVersion() uint64 {
+	if x != nil {
+		return x.MemoryVersion
+	}
+	return 0
+}
+
+func (x *SnapshotMachineResponse) GetMemoryEphemeral() bool {
+	if x != nil {
+		return x.MemoryEphemeral
+	}
+	return false
+}
+
+func (x *SnapshotMachineResponse) GetCpuFingerprint() string {
+	if x != nil {
+		return x.CpuFingerprint
+	}
+	return ""
+}
+
+// ReleaseMachineCells's request.
+type ReleaseMachineCellsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine's name.
+	Name          string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseMachineCellsRequest) Reset() {
+	*x = ReleaseMachineCellsRequest{}
+	mi := &file_machined_v1_machined_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseMachineCellsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseMachineCellsRequest) ProtoMessage() {}
+
+func (x *ReleaseMachineCellsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseMachineCellsRequest.ProtoReflect.Descriptor instead.
+func (*ReleaseMachineCellsRequest) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *ReleaseMachineCellsRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+// ReleaseMachineCells's answer.
+type ReleaseMachineCellsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReleaseMachineCellsResponse) Reset() {
+	*x = ReleaseMachineCellsResponse{}
+	mi := &file_machined_v1_machined_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReleaseMachineCellsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReleaseMachineCellsResponse) ProtoMessage() {}
+
+func (x *ReleaseMachineCellsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReleaseMachineCellsResponse.ProtoReflect.Descriptor instead.
+func (*ReleaseMachineCellsResponse) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{28}
+}
+
+// ReopenMachineCells's request.
+type ReopenMachineCellsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The machine's name.
+	Name          string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReopenMachineCellsRequest) Reset() {
+	*x = ReopenMachineCellsRequest{}
+	mi := &file_machined_v1_machined_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReopenMachineCellsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReopenMachineCellsRequest) ProtoMessage() {}
+
+func (x *ReopenMachineCellsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReopenMachineCellsRequest.ProtoReflect.Descriptor instead.
+func (*ReopenMachineCellsRequest) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *ReopenMachineCellsRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+// ReopenMachineCells's answer.
+type ReopenMachineCellsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReopenMachineCellsResponse) Reset() {
+	*x = ReopenMachineCellsResponse{}
+	mi := &file_machined_v1_machined_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReopenMachineCellsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReopenMachineCellsResponse) ProtoMessage() {}
+
+func (x *ReopenMachineCellsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReopenMachineCellsResponse.ProtoReflect.Descriptor instead.
+func (*ReopenMachineCellsResponse) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{30}
+}
+
+// RestoreMachine's request.
+type RestoreMachineRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The new machine's name.
+	Name string `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	// Host path of the libmachine VM state snapshot file.
+	SnapshotPath string `protobuf:"bytes,2,opt,name=snapshot_path,json=snapshotPath,proto3" json:"snapshot_path,omitempty"`
+	// Host path of the split RAM file (mutually exclusive with `memory_backend_socket`).
+	MemoryPath string `protobuf:"bytes,3,opt,name=memory_path,json=memoryPath,proto3" json:"memory_path,omitempty"`
+	// Unix socket path of cladefsd's ServeMemory (`Mappings`) memory backend serving the restored
+	// guest RAM (mutually exclusive with `memory_path`).
+	MemoryBackendSocket string `protobuf:"bytes,4,opt,name=memory_backend_socket,json=memoryBackendSocket,proto3" json:"memory_backend_socket,omitempty"`
+	// Replacement root cell on this host's cladefsd (if unset, uses the cell recorded in the
+	// snapshot).
+	Root *Cell `protobuf:"bytes,5,opt,name=root,proto3" json:"root,omitempty"`
+	// Network egress policy for the restored machine. Required when the snapshotted machine had a
+	// network; must be unset otherwise.
+	Network *Network `protobuf:"bytes,6,opt,name=network,proto3" json:"network,omitempty"`
+	// Guest vsock ports forwarded to `<vsock_socket>_<port>`, as in CreateMachine.
+	VsockListenPorts []uint32 `protobuf:"varint,7,rep,packed,name=vsock_listen_ports,json=vsockListenPorts,proto3" json:"vsock_listen_ports,omitempty"`
+	// Caller labels for the restored machine, as in CreateMachine.
+	Labels map[string]string `protobuf:"bytes,8,rep,name=labels,proto3" json:"labels,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// When true, starts the restored machine RUNNING immediately; when false, leaves it SUSPENDED
+	// until ResumeMachine is called.
+	Resume        bool `protobuf:"varint,9,opt,name=resume,proto3" json:"resume,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestoreMachineRequest) Reset() {
+	*x = RestoreMachineRequest{}
+	mi := &file_machined_v1_machined_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreMachineRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreMachineRequest) ProtoMessage() {}
+
+func (x *RestoreMachineRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreMachineRequest.ProtoReflect.Descriptor instead.
+func (*RestoreMachineRequest) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{31}
+}
+
+func (x *RestoreMachineRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RestoreMachineRequest) GetSnapshotPath() string {
+	if x != nil {
+		return x.SnapshotPath
+	}
+	return ""
+}
+
+func (x *RestoreMachineRequest) GetMemoryPath() string {
+	if x != nil {
+		return x.MemoryPath
+	}
+	return ""
+}
+
+func (x *RestoreMachineRequest) GetMemoryBackendSocket() string {
+	if x != nil {
+		return x.MemoryBackendSocket
+	}
+	return ""
+}
+
+func (x *RestoreMachineRequest) GetRoot() *Cell {
+	if x != nil {
+		return x.Root
+	}
+	return nil
+}
+
+func (x *RestoreMachineRequest) GetNetwork() *Network {
+	if x != nil {
+		return x.Network
+	}
+	return nil
+}
+
+func (x *RestoreMachineRequest) GetVsockListenPorts() []uint32 {
+	if x != nil {
+		return x.VsockListenPorts
+	}
+	return nil
+}
+
+func (x *RestoreMachineRequest) GetLabels() map[string]string {
+	if x != nil {
+		return x.Labels
+	}
+	return nil
+}
+
+func (x *RestoreMachineRequest) GetResume() bool {
+	if x != nil {
+		return x.Resume
+	}
+	return false
+}
+
+// RestoreMachine's answer.
+type RestoreMachineResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The restored machine, RUNNING or SUSPENDED per `resume`.
+	Machine       *Machine `protobuf:"bytes,1,opt,name=machine,proto3" json:"machine,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RestoreMachineResponse) Reset() {
+	*x = RestoreMachineResponse{}
+	mi := &file_machined_v1_machined_proto_msgTypes[32]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RestoreMachineResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RestoreMachineResponse) ProtoMessage() {}
+
+func (x *RestoreMachineResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_machined_v1_machined_proto_msgTypes[32]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RestoreMachineResponse.ProtoReflect.Descriptor instead.
+func (*RestoreMachineResponse) Descriptor() ([]byte, []int) {
+	return file_machined_v1_machined_proto_rawDescGZIP(), []int{32}
+}
+
+func (x *RestoreMachineResponse) GetMachine() *Machine {
+	if x != nil {
+		return x.Machine
+	}
+	return nil
+}
+
 var File_machined_v1_machined_proto protoreflect.FileDescriptor
 
 const file_machined_v1_machined_proto_rawDesc = "" +
 	"\n" +
-	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xed\x03\n" +
+	"\x1amachined/v1/machined.proto\x12\vmachined.v1\"\xa1\x04\n" +
 	"\vMachineSpec\x12\x14\n" +
 	"\x05vcpus\x18\x01 \x01(\rR\x05vcpus\x12!\n" +
 	"\fmemory_bytes\x18\x02 \x01(\x04R\vmemoryBytes\x12%\n" +
@@ -1503,7 +2200,8 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\x15root_dax_window_bytes\x18\b \x01(\x04R\x12rootDaxWindowBytes\x12\x18\n" +
 	"\aballoon\x18\t \x01(\bR\aballoon\x123\n" +
 	"\x15nested_virtualization\x18\n" +
-	" \x01(\bR\x14nestedVirtualization\x1a9\n" +
+	" \x01(\bR\x14nestedVirtualization\x122\n" +
+	"\x15memory_backend_socket\x18\v \x01(\tR\x13memoryBackendSocket\x1a9\n" +
 	"\vLabelsEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"_\n" +
@@ -1527,13 +2225,14 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"guest_port\x18\x02 \x01(\rR\tguestPort\"2\n" +
 	"\x04Cell\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x02 \x01(\x04R\x04cell\"\xb4\x01\n" +
+	"\x04cell\x18\x02 \x01(\x04R\x04cell\"\xdd\x01\n" +
 	"\aMachine\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12,\n" +
 	"\x04spec\x18\x02 \x01(\v2\x18.machined.v1.MachineSpecR\x04spec\x122\n" +
 	"\x06status\x18\x03 \x01(\v2\x1a.machined.v1.MachineStatusR\x06status\x12!\n" +
 	"\fvsock_socket\x18\x04 \x01(\tR\vvsockSocket\x12\x10\n" +
-	"\x03pid\x18\x05 \x01(\rR\x03pid\"p\n" +
+	"\x03pid\x18\x05 \x01(\rR\x03pid\x12'\n" +
+	"\x0fcpu_fingerprint\x18\x06 \x01(\tR\x0ecpuFingerprint\"p\n" +
 	"\rMachineStatus\x12/\n" +
 	"\x05state\x18\x01 \x01(\x0e2\x19.machined.v1.MachineStateR\x05state\x12.\n" +
 	"\tlast_exit\x18\x02 \x01(\v2\x11.machined.v1.ExitR\blastExit\"O\n" +
@@ -1566,7 +2265,50 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\x06follow\x18\x03 \x01(\bR\x06follow\"C\n" +
 	"\x15StreamConsoleResponse\x12\x16\n" +
 	"\x06offset\x18\x01 \x01(\x04R\x06offset\x12\x12\n" +
-	"\x04data\x18\x02 \x01(\fR\x04data*^\n" +
+	"\x04data\x18\x02 \x01(\fR\x04data\")\n" +
+	"\x13PauseMachineRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"F\n" +
+	"\x14PauseMachineResponse\x12.\n" +
+	"\amachine\x18\x01 \x01(\v2\x14.machined.v1.MachineR\amachine\"*\n" +
+	"\x14ResumeMachineRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"G\n" +
+	"\x15ResumeMachineResponse\x12.\n" +
+	"\amachine\x18\x01 \x01(\v2\x14.machined.v1.MachineR\amachine\"\x97\x01\n" +
+	"\x16SnapshotMachineRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
+	"\rsnapshot_path\x18\x02 \x01(\tR\fsnapshotPath\x12\x1f\n" +
+	"\vmemory_path\x18\x03 \x01(\tR\n" +
+	"memoryPath\x12#\n" +
+	"\rfor_migration\x18\x04 \x01(\bR\fforMigration\"\xda\x01\n" +
+	"\x17SnapshotMachineResponse\x12#\n" +
+	"\rmemory_tenant\x18\x01 \x01(\x04R\fmemoryTenant\x12\x1f\n" +
+	"\vmemory_cell\x18\x02 \x01(\x04R\n" +
+	"memoryCell\x12%\n" +
+	"\x0ememory_version\x18\x03 \x01(\x04R\rmemoryVersion\x12)\n" +
+	"\x10memory_ephemeral\x18\x04 \x01(\bR\x0fmemoryEphemeral\x12'\n" +
+	"\x0fcpu_fingerprint\x18\x05 \x01(\tR\x0ecpuFingerprint\"0\n" +
+	"\x1aReleaseMachineCellsRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"\x1d\n" +
+	"\x1bReleaseMachineCellsResponse\"/\n" +
+	"\x19ReopenMachineCellsRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\"\x1c\n" +
+	"\x1aReopenMachineCellsResponse\"\xc5\x03\n" +
+	"\x15RestoreMachineRequest\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12#\n" +
+	"\rsnapshot_path\x18\x02 \x01(\tR\fsnapshotPath\x12\x1f\n" +
+	"\vmemory_path\x18\x03 \x01(\tR\n" +
+	"memoryPath\x122\n" +
+	"\x15memory_backend_socket\x18\x04 \x01(\tR\x13memoryBackendSocket\x12%\n" +
+	"\x04root\x18\x05 \x01(\v2\x11.machined.v1.CellR\x04root\x12.\n" +
+	"\anetwork\x18\x06 \x01(\v2\x14.machined.v1.NetworkR\anetwork\x12,\n" +
+	"\x12vsock_listen_ports\x18\a \x03(\rR\x10vsockListenPorts\x12F\n" +
+	"\x06labels\x18\b \x03(\v2..machined.v1.RestoreMachineRequest.LabelsEntryR\x06labels\x12\x16\n" +
+	"\x06resume\x18\t \x01(\bR\x06resume\x1a9\n" +
+	"\vLabelsEntry\x12\x10\n" +
+	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"H\n" +
+	"\x16RestoreMachineResponse\x12.\n" +
+	"\amachine\x18\x01 \x01(\v2\x14.machined.v1.MachineR\amachine*^\n" +
 	"\fEgressAction\x12\x1d\n" +
 	"\x19EGRESS_ACTION_UNSPECIFIED\x10\x00\x12\x17\n" +
 	"\x13EGRESS_ACTION_ALLOW\x10\x01\x12\x16\n" +
@@ -1587,7 +2329,7 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\x11EXIT_REASON_RESET\x10\x03\x12\x18\n" +
 	"\x14EXIT_REASON_SHUTDOWN\x10\x04\x12\x1b\n" +
 	"\x17EXIT_REASON_BOOT_FAILED\x10\x05\x12\x16\n" +
-	"\x12EXIT_REASON_FAILED\x10\x062\x8d\x04\n" +
+	"\x12EXIT_REASON_FAILED\x10\x062\xc4\b\n" +
 	"\bMachined\x12V\n" +
 	"\rCreateMachine\x12!.machined.v1.CreateMachineRequest\x1a\".machined.v1.CreateMachineResponse\x12S\n" +
 	"\fStartMachine\x12 .machined.v1.StartMachineRequest\x1a!.machined.v1.StartMachineResponse\x12V\n" +
@@ -1595,7 +2337,13 @@ const file_machined_v1_machined_proto_rawDesc = "" +
 	"\n" +
 	"GetMachine\x12\x1e.machined.v1.GetMachineRequest\x1a\x1f.machined.v1.GetMachineResponse\x12S\n" +
 	"\fListMachines\x12 .machined.v1.ListMachinesRequest\x1a!.machined.v1.ListMachinesResponse\x12X\n" +
-	"\rStreamConsole\x12!.machined.v1.StreamConsoleRequest\x1a\".machined.v1.StreamConsoleResponse0\x01B9Z7github.com/semistrict/cladefs/go/machined/v1;machinedv1b\x06proto3"
+	"\rStreamConsole\x12!.machined.v1.StreamConsoleRequest\x1a\".machined.v1.StreamConsoleResponse0\x01\x12S\n" +
+	"\fPauseMachine\x12 .machined.v1.PauseMachineRequest\x1a!.machined.v1.PauseMachineResponse\x12V\n" +
+	"\rResumeMachine\x12!.machined.v1.ResumeMachineRequest\x1a\".machined.v1.ResumeMachineResponse\x12\\\n" +
+	"\x0fSnapshotMachine\x12#.machined.v1.SnapshotMachineRequest\x1a$.machined.v1.SnapshotMachineResponse\x12h\n" +
+	"\x13ReleaseMachineCells\x12'.machined.v1.ReleaseMachineCellsRequest\x1a(.machined.v1.ReleaseMachineCellsResponse\x12e\n" +
+	"\x12ReopenMachineCells\x12&.machined.v1.ReopenMachineCellsRequest\x1a'.machined.v1.ReopenMachineCellsResponse\x12Y\n" +
+	"\x0eRestoreMachine\x12\".machined.v1.RestoreMachineRequest\x1a#.machined.v1.RestoreMachineResponseB9Z7github.com/semistrict/cladefs/go/machined/v1;machinedv1b\x06proto3"
 
 var (
 	file_machined_v1_machined_proto_rawDescOnce sync.Once
@@ -1610,39 +2358,52 @@ func file_machined_v1_machined_proto_rawDescGZIP() []byte {
 }
 
 var file_machined_v1_machined_proto_enumTypes = make([]protoimpl.EnumInfo, 3)
-var file_machined_v1_machined_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_machined_v1_machined_proto_msgTypes = make([]protoimpl.MessageInfo, 35)
 var file_machined_v1_machined_proto_goTypes = []any{
-	(EgressAction)(0),             // 0: machined.v1.EgressAction
-	(MachineState)(0),             // 1: machined.v1.MachineState
-	(ExitReason)(0),               // 2: machined.v1.ExitReason
-	(*MachineSpec)(nil),           // 3: machined.v1.MachineSpec
-	(*Boot)(nil),                  // 4: machined.v1.Boot
-	(*Network)(nil),               // 5: machined.v1.Network
-	(*EgressRule)(nil),            // 6: machined.v1.EgressRule
-	(*PortForward)(nil),           // 7: machined.v1.PortForward
-	(*Cell)(nil),                  // 8: machined.v1.Cell
-	(*Machine)(nil),               // 9: machined.v1.Machine
-	(*MachineStatus)(nil),         // 10: machined.v1.MachineStatus
-	(*Exit)(nil),                  // 11: machined.v1.Exit
-	(*CreateMachineRequest)(nil),  // 12: machined.v1.CreateMachineRequest
-	(*CreateMachineResponse)(nil), // 13: machined.v1.CreateMachineResponse
-	(*StartMachineRequest)(nil),   // 14: machined.v1.StartMachineRequest
-	(*StartMachineResponse)(nil),  // 15: machined.v1.StartMachineResponse
-	(*DeleteMachineRequest)(nil),  // 16: machined.v1.DeleteMachineRequest
-	(*DeleteMachineResponse)(nil), // 17: machined.v1.DeleteMachineResponse
-	(*GetMachineRequest)(nil),     // 18: machined.v1.GetMachineRequest
-	(*GetMachineResponse)(nil),    // 19: machined.v1.GetMachineResponse
-	(*ListMachinesRequest)(nil),   // 20: machined.v1.ListMachinesRequest
-	(*ListMachinesResponse)(nil),  // 21: machined.v1.ListMachinesResponse
-	(*StreamConsoleRequest)(nil),  // 22: machined.v1.StreamConsoleRequest
-	(*StreamConsoleResponse)(nil), // 23: machined.v1.StreamConsoleResponse
-	nil,                           // 24: machined.v1.MachineSpec.LabelsEntry
+	(EgressAction)(0),                   // 0: machined.v1.EgressAction
+	(MachineState)(0),                   // 1: machined.v1.MachineState
+	(ExitReason)(0),                     // 2: machined.v1.ExitReason
+	(*MachineSpec)(nil),                 // 3: machined.v1.MachineSpec
+	(*Boot)(nil),                        // 4: machined.v1.Boot
+	(*Network)(nil),                     // 5: machined.v1.Network
+	(*EgressRule)(nil),                  // 6: machined.v1.EgressRule
+	(*PortForward)(nil),                 // 7: machined.v1.PortForward
+	(*Cell)(nil),                        // 8: machined.v1.Cell
+	(*Machine)(nil),                     // 9: machined.v1.Machine
+	(*MachineStatus)(nil),               // 10: machined.v1.MachineStatus
+	(*Exit)(nil),                        // 11: machined.v1.Exit
+	(*CreateMachineRequest)(nil),        // 12: machined.v1.CreateMachineRequest
+	(*CreateMachineResponse)(nil),       // 13: machined.v1.CreateMachineResponse
+	(*StartMachineRequest)(nil),         // 14: machined.v1.StartMachineRequest
+	(*StartMachineResponse)(nil),        // 15: machined.v1.StartMachineResponse
+	(*DeleteMachineRequest)(nil),        // 16: machined.v1.DeleteMachineRequest
+	(*DeleteMachineResponse)(nil),       // 17: machined.v1.DeleteMachineResponse
+	(*GetMachineRequest)(nil),           // 18: machined.v1.GetMachineRequest
+	(*GetMachineResponse)(nil),          // 19: machined.v1.GetMachineResponse
+	(*ListMachinesRequest)(nil),         // 20: machined.v1.ListMachinesRequest
+	(*ListMachinesResponse)(nil),        // 21: machined.v1.ListMachinesResponse
+	(*StreamConsoleRequest)(nil),        // 22: machined.v1.StreamConsoleRequest
+	(*StreamConsoleResponse)(nil),       // 23: machined.v1.StreamConsoleResponse
+	(*PauseMachineRequest)(nil),         // 24: machined.v1.PauseMachineRequest
+	(*PauseMachineResponse)(nil),        // 25: machined.v1.PauseMachineResponse
+	(*ResumeMachineRequest)(nil),        // 26: machined.v1.ResumeMachineRequest
+	(*ResumeMachineResponse)(nil),       // 27: machined.v1.ResumeMachineResponse
+	(*SnapshotMachineRequest)(nil),      // 28: machined.v1.SnapshotMachineRequest
+	(*SnapshotMachineResponse)(nil),     // 29: machined.v1.SnapshotMachineResponse
+	(*ReleaseMachineCellsRequest)(nil),  // 30: machined.v1.ReleaseMachineCellsRequest
+	(*ReleaseMachineCellsResponse)(nil), // 31: machined.v1.ReleaseMachineCellsResponse
+	(*ReopenMachineCellsRequest)(nil),   // 32: machined.v1.ReopenMachineCellsRequest
+	(*ReopenMachineCellsResponse)(nil),  // 33: machined.v1.ReopenMachineCellsResponse
+	(*RestoreMachineRequest)(nil),       // 34: machined.v1.RestoreMachineRequest
+	(*RestoreMachineResponse)(nil),      // 35: machined.v1.RestoreMachineResponse
+	nil,                                 // 36: machined.v1.MachineSpec.LabelsEntry
+	nil,                                 // 37: machined.v1.RestoreMachineRequest.LabelsEntry
 }
 var file_machined_v1_machined_proto_depIdxs = []int32{
 	4,  // 0: machined.v1.MachineSpec.boot:type_name -> machined.v1.Boot
 	5,  // 1: machined.v1.MachineSpec.network:type_name -> machined.v1.Network
 	8,  // 2: machined.v1.MachineSpec.root:type_name -> machined.v1.Cell
-	24, // 3: machined.v1.MachineSpec.labels:type_name -> machined.v1.MachineSpec.LabelsEntry
+	36, // 3: machined.v1.MachineSpec.labels:type_name -> machined.v1.MachineSpec.LabelsEntry
 	6,  // 4: machined.v1.Network.egress:type_name -> machined.v1.EgressRule
 	7,  // 5: machined.v1.Network.port_forwards:type_name -> machined.v1.PortForward
 	0,  // 6: machined.v1.EgressRule.action:type_name -> machined.v1.EgressAction
@@ -1656,23 +2417,41 @@ var file_machined_v1_machined_proto_depIdxs = []int32{
 	9,  // 14: machined.v1.StartMachineResponse.machine:type_name -> machined.v1.Machine
 	9,  // 15: machined.v1.GetMachineResponse.machine:type_name -> machined.v1.Machine
 	9,  // 16: machined.v1.ListMachinesResponse.machines:type_name -> machined.v1.Machine
-	12, // 17: machined.v1.Machined.CreateMachine:input_type -> machined.v1.CreateMachineRequest
-	14, // 18: machined.v1.Machined.StartMachine:input_type -> machined.v1.StartMachineRequest
-	16, // 19: machined.v1.Machined.DeleteMachine:input_type -> machined.v1.DeleteMachineRequest
-	18, // 20: machined.v1.Machined.GetMachine:input_type -> machined.v1.GetMachineRequest
-	20, // 21: machined.v1.Machined.ListMachines:input_type -> machined.v1.ListMachinesRequest
-	22, // 22: machined.v1.Machined.StreamConsole:input_type -> machined.v1.StreamConsoleRequest
-	13, // 23: machined.v1.Machined.CreateMachine:output_type -> machined.v1.CreateMachineResponse
-	15, // 24: machined.v1.Machined.StartMachine:output_type -> machined.v1.StartMachineResponse
-	17, // 25: machined.v1.Machined.DeleteMachine:output_type -> machined.v1.DeleteMachineResponse
-	19, // 26: machined.v1.Machined.GetMachine:output_type -> machined.v1.GetMachineResponse
-	21, // 27: machined.v1.Machined.ListMachines:output_type -> machined.v1.ListMachinesResponse
-	23, // 28: machined.v1.Machined.StreamConsole:output_type -> machined.v1.StreamConsoleResponse
-	23, // [23:29] is the sub-list for method output_type
-	17, // [17:23] is the sub-list for method input_type
-	17, // [17:17] is the sub-list for extension type_name
-	17, // [17:17] is the sub-list for extension extendee
-	0,  // [0:17] is the sub-list for field type_name
+	9,  // 17: machined.v1.PauseMachineResponse.machine:type_name -> machined.v1.Machine
+	9,  // 18: machined.v1.ResumeMachineResponse.machine:type_name -> machined.v1.Machine
+	8,  // 19: machined.v1.RestoreMachineRequest.root:type_name -> machined.v1.Cell
+	5,  // 20: machined.v1.RestoreMachineRequest.network:type_name -> machined.v1.Network
+	37, // 21: machined.v1.RestoreMachineRequest.labels:type_name -> machined.v1.RestoreMachineRequest.LabelsEntry
+	9,  // 22: machined.v1.RestoreMachineResponse.machine:type_name -> machined.v1.Machine
+	12, // 23: machined.v1.Machined.CreateMachine:input_type -> machined.v1.CreateMachineRequest
+	14, // 24: machined.v1.Machined.StartMachine:input_type -> machined.v1.StartMachineRequest
+	16, // 25: machined.v1.Machined.DeleteMachine:input_type -> machined.v1.DeleteMachineRequest
+	18, // 26: machined.v1.Machined.GetMachine:input_type -> machined.v1.GetMachineRequest
+	20, // 27: machined.v1.Machined.ListMachines:input_type -> machined.v1.ListMachinesRequest
+	22, // 28: machined.v1.Machined.StreamConsole:input_type -> machined.v1.StreamConsoleRequest
+	24, // 29: machined.v1.Machined.PauseMachine:input_type -> machined.v1.PauseMachineRequest
+	26, // 30: machined.v1.Machined.ResumeMachine:input_type -> machined.v1.ResumeMachineRequest
+	28, // 31: machined.v1.Machined.SnapshotMachine:input_type -> machined.v1.SnapshotMachineRequest
+	30, // 32: machined.v1.Machined.ReleaseMachineCells:input_type -> machined.v1.ReleaseMachineCellsRequest
+	32, // 33: machined.v1.Machined.ReopenMachineCells:input_type -> machined.v1.ReopenMachineCellsRequest
+	34, // 34: machined.v1.Machined.RestoreMachine:input_type -> machined.v1.RestoreMachineRequest
+	13, // 35: machined.v1.Machined.CreateMachine:output_type -> machined.v1.CreateMachineResponse
+	15, // 36: machined.v1.Machined.StartMachine:output_type -> machined.v1.StartMachineResponse
+	17, // 37: machined.v1.Machined.DeleteMachine:output_type -> machined.v1.DeleteMachineResponse
+	19, // 38: machined.v1.Machined.GetMachine:output_type -> machined.v1.GetMachineResponse
+	21, // 39: machined.v1.Machined.ListMachines:output_type -> machined.v1.ListMachinesResponse
+	23, // 40: machined.v1.Machined.StreamConsole:output_type -> machined.v1.StreamConsoleResponse
+	25, // 41: machined.v1.Machined.PauseMachine:output_type -> machined.v1.PauseMachineResponse
+	27, // 42: machined.v1.Machined.ResumeMachine:output_type -> machined.v1.ResumeMachineResponse
+	29, // 43: machined.v1.Machined.SnapshotMachine:output_type -> machined.v1.SnapshotMachineResponse
+	31, // 44: machined.v1.Machined.ReleaseMachineCells:output_type -> machined.v1.ReleaseMachineCellsResponse
+	33, // 45: machined.v1.Machined.ReopenMachineCells:output_type -> machined.v1.ReopenMachineCellsResponse
+	35, // 46: machined.v1.Machined.RestoreMachine:output_type -> machined.v1.RestoreMachineResponse
+	35, // [35:47] is the sub-list for method output_type
+	23, // [23:35] is the sub-list for method input_type
+	23, // [23:23] is the sub-list for extension type_name
+	23, // [23:23] is the sub-list for extension extendee
+	0,  // [0:23] is the sub-list for field type_name
 }
 
 func init() { file_machined_v1_machined_proto_init() }
@@ -1686,7 +2465,7 @@ func file_machined_v1_machined_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_machined_v1_machined_proto_rawDesc), len(file_machined_v1_machined_proto_rawDesc)),
 			NumEnums:      3,
-			NumMessages:   22,
+			NumMessages:   35,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

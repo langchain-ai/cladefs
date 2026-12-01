@@ -65,12 +65,18 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Machined_CreateMachine_FullMethodName = "/machined.v1.Machined/CreateMachine"
-	Machined_StartMachine_FullMethodName  = "/machined.v1.Machined/StartMachine"
-	Machined_DeleteMachine_FullMethodName = "/machined.v1.Machined/DeleteMachine"
-	Machined_GetMachine_FullMethodName    = "/machined.v1.Machined/GetMachine"
-	Machined_ListMachines_FullMethodName  = "/machined.v1.Machined/ListMachines"
-	Machined_StreamConsole_FullMethodName = "/machined.v1.Machined/StreamConsole"
+	Machined_CreateMachine_FullMethodName       = "/machined.v1.Machined/CreateMachine"
+	Machined_StartMachine_FullMethodName        = "/machined.v1.Machined/StartMachine"
+	Machined_DeleteMachine_FullMethodName       = "/machined.v1.Machined/DeleteMachine"
+	Machined_GetMachine_FullMethodName          = "/machined.v1.Machined/GetMachine"
+	Machined_ListMachines_FullMethodName        = "/machined.v1.Machined/ListMachines"
+	Machined_StreamConsole_FullMethodName       = "/machined.v1.Machined/StreamConsole"
+	Machined_PauseMachine_FullMethodName        = "/machined.v1.Machined/PauseMachine"
+	Machined_ResumeMachine_FullMethodName       = "/machined.v1.Machined/ResumeMachine"
+	Machined_SnapshotMachine_FullMethodName     = "/machined.v1.Machined/SnapshotMachine"
+	Machined_ReleaseMachineCells_FullMethodName = "/machined.v1.Machined/ReleaseMachineCells"
+	Machined_ReopenMachineCells_FullMethodName  = "/machined.v1.Machined/ReopenMachineCells"
+	Machined_RestoreMachine_FullMethodName      = "/machined.v1.Machined/RestoreMachine"
 )
 
 // MachinedClient is the client API for Machined service.
@@ -93,6 +99,25 @@ type MachinedClient interface {
 	// What a machine's guest wrote to its console (its UART), from an offset, and, if asked, what
 	// it writes after, as it does. machined keeps the last 1 MiB of it, across starts.
 	StreamConsole(ctx context.Context, in *StreamConsoleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[StreamConsoleResponse], error)
+	// Pauses a RUNNING machine's vCPUs and device thread: SUSPENDED. Used before SnapshotMachine
+	// and ReleaseMachineCells for live migration.
+	PauseMachine(ctx context.Context, in *PauseMachineRequest, opts ...grpc.CallOption) (*PauseMachineResponse, error)
+	// Resumes a SUSPENDED machine back to RUNNING. Refused with FAILED_PRECONDITION while its
+	// cells are released (call ReopenMachineCells first).
+	ResumeMachine(ctx context.Context, in *ResumeMachineRequest, opts ...grpc.CallOption) (*ResumeMachineResponse, error)
+	// Writes a snapshot of a SUSPENDED machine's CPU/device state to `snapshot_path`, and either
+	// persists its guest RAM via its ServeMemory memory backend (when `memory_backend_socket` was
+	// configured and `memory_path` is empty) or writes flat sparse RAM to `memory_path`.
+	SnapshotMachine(ctx context.Context, in *SnapshotMachineRequest, opts ...grpc.CallOption) (*SnapshotMachineResponse, error)
+	// Lets go of a SUSPENDED machine's extent store cells (its root) while keeping the VM process
+	// and guest RAM alive for abort-safe live migration hand-over.
+	ReleaseMachineCells(ctx context.Context, in *ReleaseMachineCellsRequest, opts ...grpc.CallOption) (*ReleaseMachineCellsResponse, error)
+	// Reopens extent store cells released by ReleaseMachineCells so a SUSPENDED machine can resume
+	// if live migration aborts.
+	ReopenMachineCells(ctx context.Context, in *ReopenMachineCellsRequest, opts ...grpc.CallOption) (*ReopenMachineCellsResponse, error)
+	// Creates and starts a new machine restored from a snapshot (`snapshot_path`) backed by either
+	// a ServeMemory socket (`memory_backend_socket`) or a split RAM file (`memory_path`).
+	RestoreMachine(ctx context.Context, in *RestoreMachineRequest, opts ...grpc.CallOption) (*RestoreMachineResponse, error)
 }
 
 type machinedClient struct {
@@ -172,6 +197,66 @@ func (c *machinedClient) StreamConsole(ctx context.Context, in *StreamConsoleReq
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Machined_StreamConsoleClient = grpc.ServerStreamingClient[StreamConsoleResponse]
 
+func (c *machinedClient) PauseMachine(ctx context.Context, in *PauseMachineRequest, opts ...grpc.CallOption) (*PauseMachineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PauseMachineResponse)
+	err := c.cc.Invoke(ctx, Machined_PauseMachine_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *machinedClient) ResumeMachine(ctx context.Context, in *ResumeMachineRequest, opts ...grpc.CallOption) (*ResumeMachineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ResumeMachineResponse)
+	err := c.cc.Invoke(ctx, Machined_ResumeMachine_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *machinedClient) SnapshotMachine(ctx context.Context, in *SnapshotMachineRequest, opts ...grpc.CallOption) (*SnapshotMachineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(SnapshotMachineResponse)
+	err := c.cc.Invoke(ctx, Machined_SnapshotMachine_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *machinedClient) ReleaseMachineCells(ctx context.Context, in *ReleaseMachineCellsRequest, opts ...grpc.CallOption) (*ReleaseMachineCellsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReleaseMachineCellsResponse)
+	err := c.cc.Invoke(ctx, Machined_ReleaseMachineCells_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *machinedClient) ReopenMachineCells(ctx context.Context, in *ReopenMachineCellsRequest, opts ...grpc.CallOption) (*ReopenMachineCellsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReopenMachineCellsResponse)
+	err := c.cc.Invoke(ctx, Machined_ReopenMachineCells_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *machinedClient) RestoreMachine(ctx context.Context, in *RestoreMachineRequest, opts ...grpc.CallOption) (*RestoreMachineResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RestoreMachineResponse)
+	err := c.cc.Invoke(ctx, Machined_RestoreMachine_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // MachinedServer is the server API for Machined service.
 // All implementations must embed UnimplementedMachinedServer
 // for forward compatibility.
@@ -192,6 +277,25 @@ type MachinedServer interface {
 	// What a machine's guest wrote to its console (its UART), from an offset, and, if asked, what
 	// it writes after, as it does. machined keeps the last 1 MiB of it, across starts.
 	StreamConsole(*StreamConsoleRequest, grpc.ServerStreamingServer[StreamConsoleResponse]) error
+	// Pauses a RUNNING machine's vCPUs and device thread: SUSPENDED. Used before SnapshotMachine
+	// and ReleaseMachineCells for live migration.
+	PauseMachine(context.Context, *PauseMachineRequest) (*PauseMachineResponse, error)
+	// Resumes a SUSPENDED machine back to RUNNING. Refused with FAILED_PRECONDITION while its
+	// cells are released (call ReopenMachineCells first).
+	ResumeMachine(context.Context, *ResumeMachineRequest) (*ResumeMachineResponse, error)
+	// Writes a snapshot of a SUSPENDED machine's CPU/device state to `snapshot_path`, and either
+	// persists its guest RAM via its ServeMemory memory backend (when `memory_backend_socket` was
+	// configured and `memory_path` is empty) or writes flat sparse RAM to `memory_path`.
+	SnapshotMachine(context.Context, *SnapshotMachineRequest) (*SnapshotMachineResponse, error)
+	// Lets go of a SUSPENDED machine's extent store cells (its root) while keeping the VM process
+	// and guest RAM alive for abort-safe live migration hand-over.
+	ReleaseMachineCells(context.Context, *ReleaseMachineCellsRequest) (*ReleaseMachineCellsResponse, error)
+	// Reopens extent store cells released by ReleaseMachineCells so a SUSPENDED machine can resume
+	// if live migration aborts.
+	ReopenMachineCells(context.Context, *ReopenMachineCellsRequest) (*ReopenMachineCellsResponse, error)
+	// Creates and starts a new machine restored from a snapshot (`snapshot_path`) backed by either
+	// a ServeMemory socket (`memory_backend_socket`) or a split RAM file (`memory_path`).
+	RestoreMachine(context.Context, *RestoreMachineRequest) (*RestoreMachineResponse, error)
 	mustEmbedUnimplementedMachinedServer()
 }
 
@@ -219,6 +323,24 @@ func (UnimplementedMachinedServer) ListMachines(context.Context, *ListMachinesRe
 }
 func (UnimplementedMachinedServer) StreamConsole(*StreamConsoleRequest, grpc.ServerStreamingServer[StreamConsoleResponse]) error {
 	return status.Error(codes.Unimplemented, "method StreamConsole not implemented")
+}
+func (UnimplementedMachinedServer) PauseMachine(context.Context, *PauseMachineRequest) (*PauseMachineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PauseMachine not implemented")
+}
+func (UnimplementedMachinedServer) ResumeMachine(context.Context, *ResumeMachineRequest) (*ResumeMachineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ResumeMachine not implemented")
+}
+func (UnimplementedMachinedServer) SnapshotMachine(context.Context, *SnapshotMachineRequest) (*SnapshotMachineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method SnapshotMachine not implemented")
+}
+func (UnimplementedMachinedServer) ReleaseMachineCells(context.Context, *ReleaseMachineCellsRequest) (*ReleaseMachineCellsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReleaseMachineCells not implemented")
+}
+func (UnimplementedMachinedServer) ReopenMachineCells(context.Context, *ReopenMachineCellsRequest) (*ReopenMachineCellsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReopenMachineCells not implemented")
+}
+func (UnimplementedMachinedServer) RestoreMachine(context.Context, *RestoreMachineRequest) (*RestoreMachineResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RestoreMachine not implemented")
 }
 func (UnimplementedMachinedServer) mustEmbedUnimplementedMachinedServer() {}
 func (UnimplementedMachinedServer) testEmbeddedByValue()                  {}
@@ -342,6 +464,114 @@ func _Machined_StreamConsole_Handler(srv interface{}, stream grpc.ServerStream) 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Machined_StreamConsoleServer = grpc.ServerStreamingServer[StreamConsoleResponse]
 
+func _Machined_PauseMachine_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PauseMachineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinedServer).PauseMachine(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Machined_PauseMachine_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinedServer).PauseMachine(ctx, req.(*PauseMachineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Machined_ResumeMachine_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ResumeMachineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinedServer).ResumeMachine(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Machined_ResumeMachine_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinedServer).ResumeMachine(ctx, req.(*ResumeMachineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Machined_SnapshotMachine_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(SnapshotMachineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinedServer).SnapshotMachine(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Machined_SnapshotMachine_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinedServer).SnapshotMachine(ctx, req.(*SnapshotMachineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Machined_ReleaseMachineCells_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseMachineCellsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinedServer).ReleaseMachineCells(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Machined_ReleaseMachineCells_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinedServer).ReleaseMachineCells(ctx, req.(*ReleaseMachineCellsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Machined_ReopenMachineCells_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReopenMachineCellsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinedServer).ReopenMachineCells(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Machined_ReopenMachineCells_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinedServer).ReopenMachineCells(ctx, req.(*ReopenMachineCellsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Machined_RestoreMachine_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RestoreMachineRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(MachinedServer).RestoreMachine(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Machined_RestoreMachine_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(MachinedServer).RestoreMachine(ctx, req.(*RestoreMachineRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Machined_ServiceDesc is the grpc.ServiceDesc for Machined service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -368,6 +598,30 @@ var Machined_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListMachines",
 			Handler:    _Machined_ListMachines_Handler,
+		},
+		{
+			MethodName: "PauseMachine",
+			Handler:    _Machined_PauseMachine_Handler,
+		},
+		{
+			MethodName: "ResumeMachine",
+			Handler:    _Machined_ResumeMachine_Handler,
+		},
+		{
+			MethodName: "SnapshotMachine",
+			Handler:    _Machined_SnapshotMachine_Handler,
+		},
+		{
+			MethodName: "ReleaseMachineCells",
+			Handler:    _Machined_ReleaseMachineCells_Handler,
+		},
+		{
+			MethodName: "ReopenMachineCells",
+			Handler:    _Machined_ReopenMachineCells_Handler,
+		},
+		{
+			MethodName: "RestoreMachine",
+			Handler:    _Machined_RestoreMachine_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

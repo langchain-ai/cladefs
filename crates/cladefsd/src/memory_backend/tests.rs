@@ -4530,3 +4530,318 @@ fn guest_dirty_commit_snapshot_and_reclaim_preserves_uncommitted() {
         assert_eq!(&got, expected, "mismatch at {off:#x}");
     }
 }
+
+/// Live-promoting an ephemeral `Kind::Memory` cell while `ServeMemory` holds it open:
+/// 1. Cold-booted standalone ephemeral memory cell -> write pages -> promote live -> `persist`
+///    returns real bucket version `v1`, then dirty delta -> `v2` + `SyncCell`.
+/// 2. Target forks `v2` ephemerally (`mem2`) + `ServeMemory` -> source exits + `DeleteCell(mem1)`
+///    -> target lazily faults all pages from `v2` after `mem1` is deleted.
+/// 3. Target promotes its forked ephemeral `mem2` live (with `mem1` already deleted), evicts the
+///    extent cache, verifies re-faults through the rebound bucket-backed `OpenCell`, persists
+///    `v3`, and migrates a second hop to `mem3`.
+/// 4. After `mem2` and `mem3` are deleted, `collector::collect` reaps all bucket objects cleanly.
+#[test]
+fn live_promote_ephemeral_memory_multi_hop_delete_and_gc() {
+    use bucket_cell::Bucket as _;
+
+    let _ = crate::logging::to_stderr();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+    // the environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///live-mem-promote");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let daemon = crate::Daemon::process();
+    let tenant = default_tenant().unwrap();
+    let runtime = daemon.runtime().handle().clone();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+    let ps = page_size();
+    let ram_size = 16 * ps;
+
+    let p0 = pattern(0x11, ps as usize);
+    let p2_v1 = pattern(0x22, ps as usize);
+    let p4 = pattern(0x44, ps as usize);
+    let p2_v2 = pattern(0x33, ps as usize);
+    let p6 = pattern(0x66, ps as usize);
+    let p8 = pattern(0x88, ps as usize);
+
+    // 1. Cold-boot standalone ephemeral `Kind::Memory` cell and serve via `ServeMemory`.
+    let mem1_path = dir.path().join("mem1");
+    let mem1_id = runtime
+        .block_on(cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &mem1_path,
+            ram_size,
+            0,
+            bucket_cell::cell::Kind::Memory,
+            &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+        ))
+        .unwrap();
+    let mem1_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &mem1_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock1 = dir.path().join("mem1.sock");
+    let listening1 =
+        super::Listening { listener: UnixListener::bind(&sock1).unwrap(), socket: sock1.clone() };
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..Default::default() };
+    let serving1 = super::serve(listening1, tenant.clone(), mem1_embedded, limits);
+    let vmm1 = std::sync::Arc::new(FakeVmm::start(&sock1, ram_size));
+    let results1 = vmm1.serve_maps();
+
+    // Write pages while still ephemeral; verify pre-promotion persist stays ephemeral (`version: 0`)
+    // and produces own extents that live promotion must carry into the bucket.
+    vmm1.store(0, &p0);
+    vmm1.store(2 * ps, &p2_v1);
+    let eph_snap = vmm1.persist(&results1);
+    assert_eq!(eph_snap["version"].as_u64(), Some(0));
+    assert_eq!(eph_snap["ephemeral"].as_bool(), Some(true));
+
+    // Live-promote `mem1` while `ServeMemory` holds it open.
+    let res1 = runtime.block_on(crate::promote::promote_on(daemon, mem1_path.clone(), 0)).unwrap();
+    assert_eq!(res1.cell, mem1_id);
+    assert!(res1.segments_uploaded >= 1);
+    assert!(!local_cell::host_ephemeral(&mem1_path).unwrap());
+
+    // Idempotent retry on already-promoted live memory cell succeeds with 0 uploads and does not
+    // kill the VM.
+    let retry1 =
+        runtime.block_on(crate::promote::promote_on(daemon, mem1_path.clone(), 0)).unwrap();
+    assert_eq!(retry1.cell, mem1_id);
+    assert_eq!(retry1.segments_uploaded, 0);
+
+    // Pre-copy persist: write another page and take real bucket version `v1`.
+    vmm1.store(4 * ps, &p4);
+    let v1_json = vmm1.persist(&results1);
+    assert_eq!(v1_json["ephemeral"].as_bool(), Some(false));
+    let v1: cladefs_core::CellVersion = serde_json::from_value(v1_json).unwrap();
+    assert_ne!(v1.version, 0);
+    assert_eq!(v1.cell, mem1_id.id);
+    runtime.block_on(crate::cells::sync(daemon, mem1_path.clone())).unwrap();
+
+    // Cutover persist: overwrite page 2 and write page 6 -> real bucket version `v2`.
+    vmm1.store(2 * ps, &p2_v2);
+    vmm1.store(6 * ps, &p6);
+    let v2_json = vmm1.persist(&results1);
+    assert_eq!(v2_json["ephemeral"].as_bool(), Some(false));
+    let v2: cladefs_core::CellVersion = serde_json::from_value(v2_json).unwrap();
+    assert_ne!(v2.version, 0);
+    assert_ne!(v2.version, v1.version);
+    runtime.block_on(crate::cells::sync(daemon, mem1_path.clone())).unwrap();
+
+    // 2. Target forks `v2` ephemerally (`mem2`) and serves via `ServeMemory`.
+    let hop2_root = dir.path().join("hop2-cells");
+    std::fs::create_dir_all(&hop2_root).unwrap();
+    let (mem2_id, mem2_path) = runtime
+        .block_on(crate::cells::fork_ephemeral_of_version_in(
+            daemon,
+            mem1_id,
+            v2.version,
+            hop2_root,
+            Some(0),
+        ))
+        .unwrap();
+    assert!(local_cell::host_ephemeral(&mem2_path).unwrap());
+
+    // Source VM exits and source deletes `mem1` while `mem2` holds an ephemeral ref on `v2`.
+    let _ = vmm1.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving1, std::time::Duration::from_secs(30)).unwrap();
+    runtime.block_on(crate::cells::delete(daemon, mem1_path.clone())).unwrap();
+    let mem1_head = runtime.block_on(bucket_cell::head::get(&*bucket, mem1_id)).unwrap().unwrap();
+    assert!(mem1_head.deleted(), "mem1 head must be marked deleted after DeleteCell");
+
+    // Start target `ServeMemory` on `mem2` and lazily fault in pages AFTER `mem1` was deleted.
+    let mem2_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &mem2_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock2 = dir.path().join("mem2.sock");
+    let listening2 =
+        super::Listening { listener: UnixListener::bind(&sock2).unwrap(), socket: sock2.clone() };
+    let serving2 = super::serve(listening2, tenant.clone(), mem2_embedded, limits);
+    let vmm2 = std::sync::Arc::new(FakeVmm::start(&sock2, ram_size));
+    let results2 = vmm2.serve_maps();
+
+    // Fault page 0 BEFORE live promotion so its `CachedExtent` is already placed in `Vm`'s
+    // `Region.pieces`, while leaving page 6 unmapped until AFTER live promotion.
+    assert_eq!(vmm2.read(0, ps), p0);
+    assert_eq!(vmm2.read(2 * ps, 3 * ps), p2_v2);
+
+    // 3. Hop 2: live-promote forked ephemeral `mem2` while `mem1` is already deleted!
+    let res2 = runtime.block_on(crate::promote::promote_on(daemon, mem2_path.clone(), 0)).unwrap();
+    assert_eq!(res2.cell, mem2_id);
+    assert!(!local_cell::host_ephemeral(&mem2_path).unwrap());
+
+    // Evict all cached extents so subsequent reads/faults MUST page in through the rebound
+    // bucket-backed `OpenCell` (verifying `rebind_memory_extents`).
+    daemon.host.cache().evict_least_used(None, |_| false);
+    assert_eq!(vmm2.read(0, ps), p0);
+    assert_eq!(vmm2.read(4 * ps, 5 * ps), p4);
+    assert_eq!(vmm2.read(6 * ps, 7 * ps), p6);
+
+    // Dirty another page on hop 2 and persist -> real bucket version `v3` + `SyncCell`.
+    vmm2.store(8 * ps, &p8);
+    let v3_json = vmm2.persist(&results2);
+    assert_eq!(v3_json["ephemeral"].as_bool(), Some(false));
+    let v3: cladefs_core::CellVersion = serde_json::from_value(v3_json).unwrap();
+    assert_ne!(v3.version, 0);
+    runtime.block_on(crate::cells::sync(daemon, mem2_path.clone())).unwrap();
+
+    // Hop 3: fork `(mem2, v3)` ephemerally, shut down + delete `mem2`, verify all pages on `mem3`.
+    let hop3_root = dir.path().join("hop3-cells");
+    std::fs::create_dir_all(&hop3_root).unwrap();
+    let (_mem3_id, mem3_path) = runtime
+        .block_on(crate::cells::fork_ephemeral_of_version_in(
+            daemon,
+            mem2_id,
+            v3.version,
+            hop3_root,
+            Some(0),
+        ))
+        .unwrap();
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving2, std::time::Duration::from_secs(30)).unwrap();
+    runtime.block_on(crate::cells::delete(daemon, mem2_path.clone())).unwrap();
+
+    let mem3_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &mem3_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock3 = dir.path().join("mem3.sock");
+    let listening3 =
+        super::Listening { listener: UnixListener::bind(&sock3).unwrap(), socket: sock3.clone() };
+    let serving3 = super::serve(listening3, tenant.clone(), mem3_embedded, limits);
+    let vmm3 = std::sync::Arc::new(FakeVmm::start(&sock3, ram_size));
+    let _results3 = vmm3.serve_maps();
+    assert_eq!(vmm3.read(0, ps), p0);
+    assert_eq!(vmm3.read(2 * ps, 3 * ps), p2_v2);
+    assert_eq!(vmm3.read(4 * ps, 5 * ps), p4);
+    assert_eq!(vmm3.read(6 * ps, 7 * ps), p6);
+    assert_eq!(vmm3.read(8 * ps, 9 * ps), p8);
+
+    // 4. Exit hop 3 and delete `mem3`; run GC sweeps and confirm zero leaked cell objects remain.
+    let _ = vmm3.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving3, std::time::Duration::from_secs(30)).unwrap();
+    runtime.block_on(crate::cells::delete(daemon, mem3_path.clone())).unwrap();
+
+    // Two sweeps: first reaps `mem2` and retires its clone ref on `mem1`; second reaps `mem1`.
+    runtime.block_on(bucket_cell::collector::collect(&*bucket, 1)).unwrap();
+    runtime.block_on(bucket_cell::collector::collect(&*bucket, 1)).unwrap();
+    let remaining = runtime.block_on(bucket.list("")).unwrap();
+    let cell_objects: Vec<_> = remaining
+        .into_iter()
+        .filter(|meta| {
+            meta.key.starts_with("cells/")
+                || meta.key.starts_with("refs/")
+                || meta.key.starts_with("ephemeral/")
+        })
+        .collect();
+    assert!(
+        cell_objects.is_empty(),
+        "GC leaked bucket objects after 3-hop live migration cleanup: {cell_objects:?}"
+    );
+}
+
+/// Verifies abort safety of live `Kind::Memory` promotion:
+/// - Promoting a natively bucket-backed live memory cell returns `ENOTSUP` without killing the VM.
+/// - Failing before the commit barrier (e.g. `ephemeral::promote_head` failpoint or
+///   `PrepareEphemeralPromotion` + `AbortEphemeralPromotion`) leaves the VM running unharmed and a
+///   subsequent retry succeeds.
+#[test]
+fn live_promote_ephemeral_memory_abort_safety_and_bucket_refusal() {
+    let _ = crate::logging::to_stderr();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+    // the environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///live-mem-abort");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let daemon = crate::Daemon::process();
+    let tenant = default_tenant().unwrap();
+    let runtime = daemon.runtime().handle().clone();
+    let ps = page_size();
+    let ram_size = 8 * ps;
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..Default::default() };
+
+    // 1. Natively bucket-backed live memory cell returns ENOTSUP without killing the VM.
+    let bucket_path = dir.path().join("native-bucket-mem");
+    let bucket_open = runtime
+        .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+            &bucket_path,
+            ram_size,
+            cladefs_core::CellOf::New(0),
+            bucket_cell::cell::Kind::Memory,
+        ))
+        .unwrap();
+    runtime.block_on(bucket_open.close());
+    let embedded_b = runtime
+        .block_on(crate::embedded::embed_at(daemon, &bucket_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock_b = dir.path().join("native-bucket.sock");
+    let serving_b = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock_b).unwrap(), socket: sock_b.clone() },
+        tenant.clone(),
+        embedded_b,
+        limits,
+    );
+    let vmm_b = std::sync::Arc::new(FakeVmm::start(&sock_b, ram_size));
+    let results_b = vmm_b.serve_maps();
+    vmm_b.store(0, &pattern(0xaa, ps as usize));
+    let err =
+        runtime.block_on(crate::promote::promote_on(daemon, bucket_path.clone(), 0)).unwrap_err();
+    assert_eq!(crate::control::errno(&err), Some(Errno::ENOTSUP));
+    // VM stayed alive and can still persist a real bucket version.
+    let snap_b = vmm_b.persist(&results_b);
+    assert_eq!(snap_b["ephemeral"].as_bool(), Some(false));
+    assert_ne!(snap_b["version"].as_u64(), Some(0));
+    let _ = vmm_b.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving_b, std::time::Duration::from_secs(30)).unwrap();
+
+    // 2. Ephemeral live memory cell: Prepare -> Abort -> Promote succeeds without interrupting VM.
+    let eph_path = dir.path().join("abort-eph-mem");
+    let eph_id = runtime
+        .block_on(cladefs_core::OpenCell::create_ephemeral_closed_on(
+            &daemon.host,
+            &eph_path,
+            ram_size,
+            0,
+            bucket_cell::cell::Kind::Memory,
+            &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
+        ))
+        .unwrap();
+    let embedded_e = runtime
+        .block_on(crate::embedded::embed_at(daemon, &eph_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock_e = dir.path().join("abort-eph.sock");
+    let serving_e = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock_e).unwrap(), socket: sock_e.clone() },
+        tenant.clone(),
+        embedded_e,
+        limits,
+    );
+    let vmm_e = std::sync::Arc::new(FakeVmm::start(&sock_e, ram_size));
+    let results_e = vmm_e.serve_maps();
+    let p0 = pattern(0x55, ps as usize);
+    vmm_e.store(0, &p0);
+
+    // Prepare + Abort leaves the VM live and ephemeral.
+    assert_eq!(
+        runtime.block_on(crate::promote::prepare_on(daemon, eph_path.clone(), 0)).unwrap(),
+        eph_id
+    );
+    runtime.block_on(crate::promote::abort_on(daemon, eph_path.clone())).unwrap();
+    assert!(local_cell::host_ephemeral(&eph_path).unwrap());
+    assert_eq!(vmm_e.read(0, ps), p0);
+
+    // Now promote live and verify real bucket version.
+    let promoted =
+        runtime.block_on(crate::promote::promote_on(daemon, eph_path.clone(), 0)).unwrap();
+    assert_eq!(promoted.cell, eph_id);
+    assert!(!local_cell::host_ephemeral(&eph_path).unwrap());
+    let v1 = vmm_e.persist(&results_e);
+    assert_eq!(v1["ephemeral"].as_bool(), Some(false));
+    assert_ne!(v1["version"].as_u64(), Some(0));
+    let _ = vmm_e.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving_e, std::time::Duration::from_secs(30)).unwrap();
+}
