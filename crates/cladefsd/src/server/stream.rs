@@ -1715,14 +1715,19 @@ impl Backend for Connection {
     }
 
     /// A disk's commits what its window was written since its last into its image, of no root
-    /// (board 14870), as an ordered commit: what a commit of its image is.
+    /// (board 14870): drains any queued async ordered commits, flushes its `BlockDevice`, and when
+    /// `Commit::Uploaded` is requested waits for the cell's uploaded/replicated/fast-WAL barrier.
     async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Errno> {
         let open_cell = self.serving()?;
         if self.is_disk() {
             if root.is_some() {
                 return Err(Errno::EINVAL);
             }
-            return self.disk_commit(open_cell.clone()).await;
+            self.disk_commit(open_cell.clone()).await?;
+            if commit == Commit::Uploaded {
+                open_cell.commit(None).await?;
+            }
+            return Ok(());
         }
         match commit {
             Commit::Uploaded => open_cell.commit(root).await,
@@ -1733,13 +1738,18 @@ impl Backend for Connection {
     async fn commit_dirty(
         &self,
         runs: &[std::ops::Range<u64>],
-        _commit: Commit,
+        commit: Commit,
     ) -> Result<(), Errno> {
         let open_cell = self.serving()?;
         if !self.is_disk() {
             return Err(Errno::EINVAL);
         }
-        self.disk_commit_dirty(open_cell.clone(), runs.to_vec()).await
+        let sync = commit == Commit::Uploaded;
+        self.disk_commit_dirty(open_cell.clone(), runs.to_vec(), sync).await?;
+        if sync {
+            open_cell.commit(None).await?;
+        }
+        Ok(())
     }
 
     async fn root(&self) -> Result<Vec<u8>, Errno> {
@@ -1821,16 +1831,21 @@ impl Connection {
     }
 
     /// Commits its guest's disk with guest-reported dirty byte runs
-    /// ([`crate::memory_backend::Window::commit_dirty`]).
+    /// ([`crate::memory_backend::Window::commit_dirty`] / `commit_dirty_sync`).
     #[cfg(target_os = "linux")]
     async fn disk_commit_dirty(
         &self,
         open_cell: Arc<OpenCell>,
         runs: Vec<std::ops::Range<u64>>,
+        sync: bool,
     ) -> Result<(), Errno> {
         let (window, _) = self.window()?;
         let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
-        window.commit_dirty(device, open_cell, runs).await
+        if sync {
+            window.commit_dirty_sync(device, open_cell, runs).await
+        } else {
+            window.commit_dirty(device, open_cell, runs).await
+        }
     }
 
     /// Detaches an attached pmem-window disk from its VM's memory backend during connection
@@ -2131,6 +2146,7 @@ impl Connection {
         &self,
         open_cell: Arc<OpenCell>,
         _runs: Vec<std::ops::Range<u64>>,
+        _sync: bool,
     ) -> Result<(), Errno> {
         self.disk_commit(open_cell).await
     }

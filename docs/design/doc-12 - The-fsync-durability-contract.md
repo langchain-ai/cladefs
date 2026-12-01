@@ -147,6 +147,27 @@ as asked. Every row keeps ordering, as above.
 | Live migration, the target lost mid-migration | kept on the source: it serves the cell again once the target, restarted, refuses the hand-over; given up and not answered, it opens the cell nowhere until asked again | kept | cladefs's `hand_overs_refused_leave_the_source_serving` |
 | Live migration accepted | kept on the target: it accepts only holding every file the source named, the source having stopped serving before | kept | cladefs's `ephemeral_cells_migrate_live_between_hosts` |
 
+### An `F_DISK` block device's (doc-4, board 14870, board 15487)
+
+*Added 2026-12-01 (board 15487):* on an `F_DISK` device (`virtio_extent/disk.c` backing a stock
+guest filesystem such as XFS or ext4), Linux's block layer turns every flush (`fsync`, `fdatasync`,
+`sync`, `syncfs`, filesystem freeze, and unmount) into `REQ_PREFLUSH`/`REQ_FUA`, which the guest
+driver sends as `VIRTIO_EXTENT_T_COMMIT | VIRTIO_EXTENT_COMMIT_DIRTY` (never `COMMIT_UPLOADED`).
+
+- **Guest flush (`Ordered`)**: `cladefsd` copies the reported dirty pages out of guest RAM via
+  `process_vm_readv` into a bounded per-VM queue (`MAX_QUEUED_DISK_COMMIT_BYTES = 32 MiB`) before
+  replying `Ok(())`, then coalesces and flushes queued commits asynchronously into `BlockDevice`
+  (and drains all remaining acknowledged commits on detach, resize, discard, reclaim, snapshot,
+  and VM exit/kill). So an acknowledged flush survives guest panic and VMM `SIGKILL` (tested by
+  `memory_backend::tests::disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop`), while
+  a `cladefsd` or host crash recovers to an earlier consistent commit prefix (up to the 1 s crash
+  bound).
+- **Stronger barriers (`Uploaded` / `Replicated` / `FastWal`)**: because `disk.c` never sets
+  `VIRTIO_EXTENT_COMMIT_UPLOADED`, the device's `CacheType` does not affect stock guest flushes on
+  `F_DISK`. Explicit `COMMIT_UPLOADED` requests, host-side `SyncCell`, and cell snapshots
+  (`Version` / `Mappings { quiescent }`) drain all queued async commits synchronously into
+  `BlockDevice` and wait for the cell's uploaded, replicated, or fast-WAL barrier.
+
 ## What a guest sees meanwhile
 
 - **A write through a mapping, or a `write(2)`,** is in the page, not in a commit: a private page of

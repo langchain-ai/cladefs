@@ -4268,18 +4268,141 @@ fn disk_commits_update_live_metrics_and_batched_faults() {
         Ok(())
     );
 
-    // Live metrics must reflect the commit immediately while the disk is still attached.
+    // Live commit counters must reflect the commit immediately while the disk is still attached.
     let after = crate::metrics::render_on(daemon);
     assert!(parse_counter(&after, "cladefsd_disk_commits_total") > commits_before);
     assert!(parse_counter(&after, "cladefsd_disk_committed_bytes_total") >= bytes_before + 8 * ps);
-    assert!(parse_counter(&after, "cladefsd_disk_flushes_total") > flushes_before);
-    assert!(after.contains("cladefsd_disk_flush_phase_seconds_total{phase=\"write_commit\"} "));
 
-    // Detach and re-attach to confirm committed bytes survive cleanly.
+    // Detach drains any queued async commit and re-attach confirms committed bytes survive cleanly.
     assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell.clone())), Ok(()));
+    let drained = crate::metrics::render_on(daemon);
+    assert!(parse_counter(&drained, "cladefsd_disk_flushes_total") > flushes_before);
+    assert!(drained.contains("cladefsd_disk_flush_phase_seconds_total{phase=\"write_commit\"} "));
     assert_eq!(runtime.block_on(window.disk("root", disk_cell)), Ok(disk_size));
     assert_eq!(vmm.read_window(0, 0, 10 * ps), expected);
 
     let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
     joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
+}
+
+/// board 15487: Async coalesced `Ordered` commits on `F_DISK`:
+/// 1. Rapid `commit_dirty` calls snapshot dirty pages before returning, so an immediate
+///    uncommitted guest store afterwards never leaks into the acknowledged commit.
+/// 2. `discard` and `resize_disk` fence earlier queued async commits in strict order.
+/// 3. Abrupt VMM disconnect right after `commit_dirty` returns `Ok(())` still drains and flushes
+///    every acknowledged `Ordered` commit into `BlockDevice` (`doc-12`).
+#[test]
+fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
+    use std::os::fd::AsFd;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x22, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("async-ordered-disk");
+    let window_size = 16 * ps;
+    let initial_size = 8 * ps;
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0x01u8; (4 * ps) as usize]).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(window_size)))
+        .unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "disk-async-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", window_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(initial_size));
+    // Fault in the first 4 pages so writes land on materialized nodes.
+    let _ = vmm.read_window(0, 0, 4 * ps);
+    let base = vmm.window_addr(0, 0) as *mut u8;
+
+    // 1. Rapid sequential `commit_dirty` overwrites on page 0 + adjacent page 1.
+    for byte in [0x11u8, 0x22, 0x33] {
+        // SAFETY: `FakeVmm` owns the window mapping.
+        unsafe { std::ptr::write_bytes(base, byte, ps as usize) };
+        assert_eq!(
+            runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![0..ps])),
+            Ok(())
+        );
+    }
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe { std::ptr::write_bytes(base.add(ps as usize), 0x44, ps as usize) };
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![ps..2 * ps])),
+        Ok(())
+    );
+
+    // 2. Fence: `discard` page 0 right after async commits — must drain first so `0x33` never
+    //    overwrites the discard. Then grow the disk and commit the discard + grown page.
+    assert_eq!(runtime.block_on(window.discard("root", disk_cell.clone(), 0, ps)), Ok(()));
+    assert_eq!(runtime.block_on(window.resize_disk("root", disk_cell.clone(), 12 * ps)), Ok(()));
+    // Commit with pending discard (synchronous barrier) + write page 9 in the grown tail.
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe { std::ptr::write_bytes(base.add((9 * ps) as usize), 0x99, ps as usize) };
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![9 * ps..10 * ps])),
+        Ok(())
+    );
+
+    // 2b. `commit_dirty_sync` drains and flushes synchronously before returning (used by
+    //     `COMMIT_UPLOADED`).
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe { std::ptr::write_bytes(base.add((8 * ps) as usize), 0x77, ps as usize) };
+    assert_eq!(
+        runtime.block_on(window.commit_dirty_sync("root", disk_cell.clone(), vec![8 * ps..9 * ps])),
+        Ok(())
+    );
+    {
+        let dev = storage_device::DeviceHolder::new(
+            cladefs_fs::OpenCellDevice::new(disk_cell.clone(), None).unwrap(),
+        );
+        let mid = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        let mut got = vec![0u8; ps as usize];
+        assert_eq!(mid.read(8 * ps, &mut got).unwrap(), ps as usize);
+        assert_eq!(got, vec![0x77u8; ps as usize]);
+    }
+
+    // 3. Snapshot isolation + abrupt VMM exit survival: write `0x55` to page 2, ack via async
+    //    `commit_dirty`, IMMEDIATELY overwrite page 2 with uncommitted `0xBB`, and drop the VMM
+    //    stream without calling `detach_disk` or `commit`.
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe { std::ptr::write_bytes(base.add((2 * ps) as usize), 0x55, ps as usize) };
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![2 * ps..3 * ps])),
+        Ok(())
+    );
+    // SAFETY: `FakeVmm` owns the window mapping.
+    unsafe { std::ptr::write_bytes(base.add((2 * ps) as usize), 0xBB, ps as usize) };
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, std::time::Duration::from_secs(30)).unwrap();
+
+    // Reopen `BlockDevice` directly on `disk_cell` and verify every invariant:
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    assert_eq!(reopened.size().unwrap(), 12 * ps);
+    let mut got = vec![0u8; ps as usize];
+    for (page, expected) in [(0u64, 0x00u8), (1, 0x44), (2, 0x55), (3, 0x01), (9, 0x99)] {
+        assert_eq!(reopened.read(page * ps, &mut got).unwrap(), ps as usize);
+        assert_eq!(
+            got,
+            vec![expected; ps as usize],
+            "reopened F_DISK mismatch at page {page}: expected {expected:#x}"
+        );
+    }
 }

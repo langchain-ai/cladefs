@@ -365,6 +365,19 @@ pub(crate) fn record_disk_flush(delta: block_device::FlushStats) {
     DISK.apply_ns.fetch_add(delta.apply_ns, Ordering::Relaxed);
 }
 
+/// Records the asynchronous write+flush phase timings and `BlockDevice::flush` delta of a
+/// coalesced `F_DISK` batch into live Prometheus metrics (board 15487).
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn record_disk_flush_phases(
+    write_ns: u64,
+    flush_ns: u64,
+    delta: block_device::FlushStats,
+) {
+    DISK.write_ns.fetch_add(write_ns, Ordering::Relaxed);
+    DISK.flush_ns.fetch_add(flush_ns, Ordering::Relaxed);
+    record_disk_flush(delta);
+}
+
 /// Each kind's requests, in [`KINDS`]' order.
 // The process's count, every simulated host's together, as a process's metrics are.
 static REQUESTS: LazyLock<[Timed; KINDS.len()]> =

@@ -42,8 +42,11 @@ pub(super) enum Change {
     Disk,
     /// Grows its attached disk to `new_size` bytes ([`Window::resize_disk`]).
     ResizeDisk { new_size: u64 },
-    /// Commits its disk ([`Window::commit`] or [`Window::commit_dirty`]).
-    Commit { runs: Option<Vec<std::ops::Range<u64>>> },
+    /// Commits its disk ([`Window::commit`], [`Window::commit_dirty`], or
+    /// [`Window::commit_dirty_sync`]). When `sync` is `false` and `runs` is `Some`, the backend
+    /// snapshots dirty pages from guest RAM before replying and coalesces/flushes them
+    /// asynchronously into the disk's `BlockDevice` (board 15487).
+    Commit { runs: Option<Vec<std::ops::Range<u64>>>, sync: bool },
     /// Discards its disk's `len` bytes at `at` ([`Window::discard`]).
     Discard { at: u64, len: u64 },
     /// Detaches its disk, remapping the window to `Entry::None` and dropping its `OpenCell` and
@@ -112,22 +115,36 @@ impl Window {
         self.ask(device, cell, Change::ResizeDisk { new_size }).await
     }
 
-    /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): what its
-    /// guest wrote in its window since the last, written into its image, which is committed.
-    /// `EINVAL` if the window is no disk.
+    /// Commits the disk of extent device `device`, serving `cell` ([`Window::disk`]): drains any
+    /// queued asynchronous ordered commits, scans all materialized private pages, writes them into
+    /// its image, and flushes synchronously. `EINVAL` if the window is no disk.
     pub async fn commit(&self, device: &str, cell: Arc<OpenCell>) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Commit { runs: None }).await
+        self.ask(device, cell, Change::Commit { runs: None, sync: true }).await
     }
 
     /// Commits the disk of extent device `device`, serving `cell`, persisting the guest-reported
-    /// dirty byte ranges `runs` (and any pending discards).
+    /// dirty byte ranges `runs` (and any pending discards). Snapshots the dirty bytes out of guest
+    /// RAM before replying and coalesces/flushes them asynchronously into `BlockDevice` when
+    /// eligible (board 15487).
     pub async fn commit_dirty(
         &self,
         device: &str,
         cell: Arc<OpenCell>,
         runs: Vec<std::ops::Range<u64>>,
     ) -> Result<(), Errno> {
-        self.ask(device, cell, Change::Commit { runs: Some(runs) }).await
+        self.ask(device, cell, Change::Commit { runs: Some(runs), sync: false }).await
+    }
+
+    /// Like [`Window::commit_dirty`], but waits until `runs` (and any earlier queued async
+    /// commits) have been flushed into `BlockDevice` before returning (used before
+    /// `COMMIT_UPLOADED` barriers).
+    pub async fn commit_dirty_sync(
+        &self,
+        device: &str,
+        cell: Arc<OpenCell>,
+        runs: Vec<std::ops::Range<u64>>,
+    ) -> Result<(), Errno> {
+        self.ask(device, cell, Change::Commit { runs: Some(runs), sync: true }).await
     }
 
     /// Discards `len` bytes at `at` of the disk of extent device `device`, serving `cell`, whole

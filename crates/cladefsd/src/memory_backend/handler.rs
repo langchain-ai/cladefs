@@ -33,6 +33,8 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+#[cfg(target_os = "linux")]
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -50,6 +52,30 @@ const DEFAULT_DISK_PRIVATE_BYTES: u64 = 2 << 30;
 /// so workloads that outgrow the private-page cap reclaim smoothly instead of stalling one commit.
 #[cfg(target_os = "linux")]
 const MAX_RECLAIM_NODES_PER_COMMIT: usize = 64;
+
+/// Maximum dirty byte span for a single asynchronous `Ordered` `F_DISK` commit (board 15487).
+/// Larger single commits stream synchronously in `PERSIST_CHUNK` pieces to avoid large temporary
+/// allocations.
+#[cfg(target_os = "linux")]
+const MAX_ASYNC_DISK_COMMIT_BYTES: usize = 4 << 20;
+
+/// High-water cap on buffered + in-flight bytes queued for asynchronous `Ordered` `F_DISK` flushes
+/// per VM. Bounds daemon memory under a fast/hostile guest by applying backpressure in
+/// `commit_disk` while still serving `userfaultfd` faults.
+#[cfg(target_os = "linux")]
+const MAX_QUEUED_DISK_COMMIT_BYTES: usize = 32 << 20;
+
+/// Maximum number of queued asynchronous `Ordered` `F_DISK` commits per VM before backpressure.
+#[cfg(target_os = "linux")]
+const MAX_QUEUED_DISK_COMMITS: usize = 256;
+
+/// Maximum capacity of a pooled async-commit snapshot buffer kept for reuse.
+#[cfg(target_os = "linux")]
+const MAX_POOLED_DISK_BUF_BYTES: usize = 1 << 20;
+
+/// Maximum number of pooled async-commit snapshot buffers retained per VM.
+#[cfg(target_os = "linux")]
+const MAX_POOLED_DISK_BUFS: usize = 8;
 
 /// How long a VM's memory backend waits for its VM process, how long a persist may take, how many
 /// mappings it lists, and how many private disk window bytes it retains before reclaiming clean
@@ -447,6 +473,10 @@ enum RegionKind {
 /// guest driver and sent via `VIRTIO_EXTENT_COMMIT_DIRTY` (zero UFFD-WP faults on commits);
 /// snapshot/quiesce commits scan all non-lazy spans via `PAGEMAP_SCAN`.
 struct Disk {
+    /// Monotonic per-VM disk identity so async commit queue entries and errors never cross between
+    /// a detached disk and a newly attached disk on the same window region (board 15487).
+    #[cfg(target_os = "linux")]
+    id: u64,
     cell: Arc<OpenCell>,
     blocks: Arc<BlockDevice>,
     /// The disk image's nodes mapped, by index, and the parts each placed.
@@ -939,11 +969,19 @@ struct Vm {
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
     runtime: tokio::runtime::Handle,
-    /// Persistent worker thread for disk commits (board 14870), spawned lazily on first disk attach.
-    /// Dropped after `Vm::drop` shuts down the socket and after `filling` closes the userfaultfd,
-    /// so joining cannot block on a stuck `peer.read`.
+    /// Persistent worker threads for disk commits (board 14870, board 15487), spawned lazily on
+    /// first disk attach. Dropped after `Vm::drop` shuts down the socket and after `filling` closes
+    /// the userfaultfd, so joining the copy worker cannot block on a stuck `peer.read`, while the
+    /// flush worker still drains every already-snapshotted async `Ordered` commit before returning.
     #[cfg(target_os = "linux")]
     committer: Option<CommitWorker>,
+    /// Reusable dirty-run scratch buffer for `commit_disk` (kept on `Vm` rather than inside
+    /// `CommitWorker` so `self.committer` stays borrowed across fault loops).
+    #[cfg(target_os = "linux")]
+    commit_runs_buf: Vec<Range<u64>>,
+    /// Next per-VM monotonic `Disk::id`.
+    #[cfg(target_os = "linux")]
+    next_disk_id: u64,
 }
 
 impl Vm {
@@ -1124,6 +1162,10 @@ impl Vm {
             runtime,
             #[cfg(target_os = "linux")]
             committer: None,
+            #[cfg(target_os = "linux")]
+            commit_runs_buf: Vec::new(),
+            #[cfg(target_os = "linux")]
+            next_disk_id: 1,
         };
         // Its regions listed before anything reads its socket but this thread: guest memory's
         // all-hole top-level spans as contiguous `Entry::Zeros` (avoiding per-node UFFD faults and
@@ -1459,7 +1501,16 @@ impl Vm {
                 _ => None,
             })
             .collect();
+        #[cfg(target_os = "linux")]
+        let disk_id = {
+            let id = self.next_disk_id;
+            self.next_disk_id = self.next_disk_id.wrapping_add(1).max(1);
+            id
+        };
+        let private_budget_pages = self.disk_private_bytes / ps;
         let disk = Disk {
+            #[cfg(target_os = "linux")]
+            id: disk_id,
             cell: cell.clone(),
             blocks,
             nodes: HashMap::new(),
@@ -1467,9 +1518,9 @@ impl Vm {
             size,
             dirty: BTreeSet::new(),
             node_last_gen: HashMap::new(),
-            private_budget_pages: self.disk_private_bytes / ps,
+            private_budget_pages,
             #[cfg(target_os = "linux")]
-            last_rss_scan: None,
+            last_rss_scan: (private_budget_pages > 0).then(Instant::now),
             commit_gen: 0,
             pending_discards: Vec::new(),
             failed: false,
@@ -1491,10 +1542,13 @@ impl Vm {
         new_size: u64,
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
-        let (index, disk) = match self.disk_mut(device, cell) {
-            Ok(found) => found,
+        let index = match self.disk_mut(device, cell) {
+            Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
+        #[cfg(target_os = "linux")]
+        self.drain_disk(index)?;
+        let disk = self.regions[index].disk_mut().expect("disk verified above");
         if disk.failed {
             return Ok(Err(Errno::EIO));
         }
@@ -1552,19 +1606,25 @@ impl Vm {
         Ok(Ok(()))
     }
 
-    /// Commits extent device `device`'s disk (board 14870): the pages its guest dirtied in its
-    /// window since its last commit (recorded by synchronous uffd-wp faults), re-armed for write
-    /// protection before reading so any subsequent store faults into the next commit, written into
-    /// its image, and the image committed. Its vCPUs run meanwhile: the reads and image commit run
-    /// on the VM's persistent commit worker thread, this one serving faults (including WP faults on
-    /// re-armed pages). `EINVAL` if the window is no disk, `EBUSY` if `cell` does not own it,
-    /// `EIO` if the image fails to be written, which fails the disk.
+    /// Commits extent device `device`'s disk (board 14870, board 15487):
+    /// - For guest-tracked `Ordered` commits (`guest_runs: Some(_)` and `!sync`, with no pending
+    ///   discards, `private_budget_pages > 0`, and `<= MAX_ASYNC_DISK_COMMIT_BYTES`), copies the
+    ///   dirty pages out of guest RAM via `CopyWorker` (while this thread keeps serving
+    ///   userfaultfd faults), appends the snapshot to the bounded async coalescing queue, and
+    ///   replies immediately; `CommitWorker` coalesces and flushes queued commits into
+    ///   `BlockDevice` asynchronously.
+    /// - Otherwise (`guest_runs: None` snapshot/quiesce, `sync: true` for `COMMIT_UPLOADED`,
+    ///   pending discards, `private_budget_pages == 0`, or large commits), drains any queued async
+    ///   commits for this disk first and streams + flushes synchronously.
+    /// `EINVAL` if the window is no disk, `EBUSY` if `cell` does not own it, `EIO` if the image
+    /// fails to be written, which fails the disk.
     #[cfg(not(target_os = "linux"))]
     fn commit_disk(
         &mut self,
         _device: &str,
         _cell: &Arc<OpenCell>,
         _guest_runs: Option<Vec<Range<u64>>>,
+        _sync: bool,
     ) -> Result<Result<(), Errno>, String> {
         Ok(Err(Errno::ENOTSUP))
     }
@@ -1575,6 +1635,7 @@ impl Vm {
         device: &str,
         cell: &Arc<OpenCell>,
         guest_runs: Option<Vec<Range<u64>>>,
+        sync: bool,
     ) -> Result<Result<(), Errno>, String> {
         /// Claims above this size are intersected with `PAGEMAP_SCAN` so a hostile guest claiming
         /// an untouched multi-GiB zero span cannot trigger unbounded reads or allocations.
@@ -1583,29 +1644,38 @@ impl Vm {
         /// 2 MiB THP folios and unreported `mmap(MAP_SHARED)` stores).
         const RSS_SCAN_INTERVAL: Duration = Duration::from_secs(1);
 
-        let (index, disk) = match self.disk_mut(device, cell) {
-            Ok(found) => found,
+        let index = match self.disk_mut(device, cell) {
+            Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
-        if disk.failed {
-            return Ok(Err(Errno::EIO));
-        }
-        let blocks = disk.blocks.clone();
-        let disk_size = disk.size;
-        let nb = node_bytes(&blocks);
-        let commit_gen = disk.commit_gen.saturating_add(1);
-        let dirty = std::mem::take(&mut disk.dirty);
+        self.harvest_disk_outcomes(index)?;
+        let (disk_id, blocks, disk_size, nb, commit_gen, dirty, pending_discards_empty, budget) = {
+            let disk = self.regions[index].disk_mut().expect("disk verified above");
+            if disk.failed {
+                return Ok(Err(Errno::EIO));
+            }
+            let blocks = disk.blocks.clone();
+            let nb = node_bytes(&blocks);
+            (
+                disk.id,
+                blocks,
+                disk.size,
+                nb,
+                disk.commit_gen.saturating_add(1),
+                std::mem::take(&mut disk.dirty),
+                disk.pending_discards.is_empty(),
+                disk.private_budget_pages,
+            )
+        };
         let described = self.regions[index].described.clone();
         if self.committer.is_none() {
             self.committer = Some(CommitWorker::spawn(&self.peer)?);
         }
         let ps = page_size();
-        let mut runs = self
-            .committer
-            .as_mut()
-            .map_or_else(Vec::new, |worker| std::mem::take(&mut worker.runs));
+        let mut runs = std::mem::take(&mut self.commit_runs_buf);
         runs.clear();
         let base = described.base_host_virt_addr;
+        let is_guest_runs = guest_runs.is_some();
         let wp_ns = match guest_runs {
             Some(raw_runs) => {
                 let disk = self.regions[index].disk().expect("disk verified above");
@@ -1661,49 +1731,102 @@ impl Vm {
                 elapsed
             }
         };
-        let mut worker = self.committer.take().expect("commit worker spawned above");
-        let bell = worker.bell.clone();
-        bell.answer();
-        let mut disconnected = false;
-        let (committed, served) = if worker.submit(CommitJob { blocks, base, wp_ns }, runs) {
-            let mut served = Ok(());
-            let committed = loop {
-                match worker.try_recv() {
-                    Ok((result, runs)) => {
-                        worker.runs = runs;
-                        break Some(result);
-                    }
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break Some(Err("it panicked".into()));
-                    }
-                    Err(TryRecvError::Empty) => {}
-                }
-                if served.is_err() {
-                    break None;
-                }
-                served = match self.uffd().next(100, Some(bell.fd())) {
-                    Ok(Next::Fault(fault)) => self.fault(fault),
-                    Ok(Next::Also) => {
-                        bell.answer();
-                        Ok(())
-                    }
-                    Ok(Next::Nothing) => Ok(()),
-                    Err(err) => Err(format!("its faults: {err}")),
+        let total_bytes: u64 = runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
+        let can_async = is_guest_runs
+            && !sync
+            && pending_discards_empty
+            && budget > 0
+            && total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64;
+        if can_async {
+            if runs.is_empty() {
+                self.commit_runs_buf = runs;
+                let Some(disk) = self.regions[index].disk_mut() else {
+                    return Err("a disk gone as it committed".into());
                 };
+                disk.commit_gen = disk.commit_gen.saturating_add(1);
+                disk.stats.commits += 1;
+                disk.stats.wp_ns += wp_ns;
+                crate::metrics::record_disk_commit(0, wp_ns, 0, 0, 0);
+                let should_check_rss =
+                    disk.last_rss_scan.is_none_or(|t| t.elapsed() >= RSS_SCAN_INTERVAL);
+                if should_check_rss {
+                    self.reclaim_disk_private(index)?;
+                }
+                return Ok(Ok(()));
+            }
+            let total_len = total_bytes as usize;
+            self.wait_for_flush_condition(|s| {
+                (s.queued_bytes.saturating_add(s.in_flight_bytes).saturating_add(total_len)
+                    <= MAX_QUEUED_DISK_COMMIT_BYTES
+                    && s.queue.len() < MAX_QUEUED_DISK_COMMITS)
+                    || (s.queue.is_empty() && s.in_flight.is_none())
+            })?;
+            let buf =
+                self.committer.as_ref().expect("commit worker spawned above").take_buf(total_len);
+            let done = self.run_copy_task(CopyTask::Snapshot { base, runs, buf })?;
+            let (snapshotted, returned_runs) = match done {
+                Some((CopyOutcome::Snapshot(res), runs)) => (res, runs),
+                Some((CopyOutcome::Sync(_), _)) => {
+                    unreachable!("snapshot task returned sync outcome")
+                }
+                None => (Err("it panicked".into()), Vec::new()),
             };
-            (committed, served)
-        } else {
-            disconnected = true;
-            (Some(Err("it panicked".into())), Ok(()))
-        };
-        if !disconnected {
-            // Put back before `served?` so on a fault error `Vm::drop` shuts down the socket and
-            // closes the userfaultfd before `CommitWorker::drop` joins the worker thread.
-            self.committer = Some(worker);
+            self.commit_runs_buf = returned_runs;
+            self.harvest_disk_outcomes(index)?;
+            let Some(disk) = self.regions[index].disk_mut() else {
+                return Err("a disk gone as it committed".into());
+            };
+            if disk.failed {
+                if let Ok((_, bytes, _)) = snapshotted
+                    && let Some(worker) = self.committer.as_ref()
+                {
+                    worker.recycle_buf(bytes);
+                }
+                return Ok(Err(Errno::EIO));
+            }
+            let (slices, bytes, read_ns) = match snapshotted {
+                Ok(snap) => snap,
+                Err(err) => {
+                    log::error!("cladefsd: reading dirty disk pages, failing disk: {err}");
+                    disk.failed = true;
+                    return Ok(Err(Errno::EIO));
+                }
+            };
+            let Some(worker) = self.committer.as_ref() else {
+                disk.failed = true;
+                return Ok(Err(Errno::EIO));
+            };
+            worker.enqueue(QueuedCommit { disk_id, blocks, slices, bytes });
+            disk.commit_gen = disk.commit_gen.saturating_add(1);
+            disk.stats.commits += 1;
+            disk.stats.pages += total_bytes / ps;
+            disk.stats.wp_ns += wp_ns;
+            disk.stats.read_ns += read_ns;
+            crate::metrics::record_disk_commit(total_bytes, wp_ns, read_ns, 0, 0);
+            let should_check_rss =
+                disk.last_rss_scan.is_none_or(|t| t.elapsed() >= RSS_SCAN_INTERVAL);
+            if should_check_rss {
+                self.reclaim_disk_private(index)?;
+            }
+            return Ok(Ok(()));
         }
-        served?;
-        let committed = committed.expect("commit result when fault loop succeeded");
+
+        // Synchronous path: drain any earlier queued async commits for this disk first so every
+        // earlier commit lands before this barrier, then stream and flush synchronously.
+        self.drain_disk(index)?;
+        if self.regions[index].disk().is_some_and(|disk| disk.failed) {
+            self.commit_runs_buf = runs;
+            return Ok(Err(Errno::EIO));
+        }
+        let done = self.run_copy_task(CopyTask::SyncCommit { blocks, base, runs, wp_ns })?;
+        let (committed, returned_runs) = match done {
+            Some((CopyOutcome::Sync(res), runs)) => (res, runs),
+            Some((CopyOutcome::Snapshot(_), _)) => {
+                unreachable!("sync commit task returned snapshot outcome")
+            }
+            None => (Err("it panicked".into()), Vec::new()),
+        };
+        self.commit_runs_buf = returned_runs;
         let Some(disk) = self.regions[index].disk_mut() else {
             return Err("a disk gone as it committed".into());
         };
@@ -1725,6 +1848,154 @@ impl Vm {
             self.reclaim_disk_private(index)?;
         }
         Ok(Ok(()))
+    }
+
+    /// Runs `task` on the VM's persistent copy worker while continuing to serve `userfaultfd`
+    /// faults (so `process_vm_readv` on unpopulated pages can never deadlock). Returns `Ok(None)`
+    /// if the copy worker disconnected/panicked.
+    #[cfg(target_os = "linux")]
+    fn run_copy_task(
+        &mut self,
+        task: CopyTask,
+    ) -> Result<Option<(CopyOutcome, Vec<Range<u64>>)>, String> {
+        let Some(worker) = self.committer.as_ref() else {
+            return Ok(None);
+        };
+        let bell = worker.copy_bell.clone();
+        bell.answer();
+        if !worker.submit_copy(task) {
+            self.committer = None;
+            return Ok(None);
+        }
+        loop {
+            let recv = match self.committer.as_ref() {
+                Some(worker) => worker.try_recv_copy(),
+                None => return Ok(None),
+            };
+            match recv {
+                Ok(done) => return Ok(Some(done)),
+                Err(TryRecvError::Disconnected) => {
+                    self.committer = None;
+                    return Ok(None);
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+            match self.uffd().next(100, Some(bell.fd())) {
+                Ok(Next::Fault(fault)) => self.fault(fault)?,
+                Ok(Next::Also) => bell.answer(),
+                Ok(Next::Nothing) => {}
+                Err(err) => return Err(format!("its faults: {err}")),
+            }
+        }
+    }
+
+    /// Waits for `pred` on the async flush worker's shared state while continuing to serve
+    /// `userfaultfd` faults.
+    #[cfg(target_os = "linux")]
+    fn wait_for_flush_condition<F>(&mut self, mut pred: F) -> Result<(), String>
+    where
+        F: FnMut(&FlushState) -> bool,
+    {
+        let Some(shared) = self.committer.as_ref().map(CommitWorker::flush_shared) else {
+            return Ok(());
+        };
+        shared.bell.answer();
+        loop {
+            {
+                let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.panicked {
+                    return Err("disk commit worker panicked".into());
+                }
+                if pred(&state) {
+                    return Ok(());
+                }
+            }
+            match self.uffd().next(100, Some(shared.bell.fd())) {
+                Ok(Next::Fault(fault)) => self.fault(fault)?,
+                Ok(Next::Also) => shared.bell.answer(),
+                Ok(Next::Nothing) => {}
+                Err(err) => return Err(format!("its faults: {err}")),
+            }
+        }
+    }
+
+    /// Applies any completed async flush stats/errors for disk region `index`.
+    #[cfg(target_os = "linux")]
+    fn harvest_disk_outcomes(&mut self, index: usize) -> Result<(), String> {
+        let Some(worker) = self.committer.as_ref() else {
+            return Ok(());
+        };
+        let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
+            return Ok(());
+        };
+        let Some(outcome) = worker.take_outcome(disk_id)? else {
+            return Ok(());
+        };
+        if let Some(disk) = self.regions[index].disk_mut() {
+            disk.stats.add(&outcome.stats);
+            if let Some(err) = outcome.error {
+                log::error!("cladefsd: async committing disk {disk_id}, failing disk: {err}");
+                disk.failed = true;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns true if disk region `index` currently has queued or in-flight async commits.
+    #[cfg(target_os = "linux")]
+    fn has_pending_disk_commits(&self, index: usize) -> bool {
+        let Some(worker) = self.committer.as_ref() else {
+            return false;
+        };
+        let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
+            return false;
+        };
+        worker.has_pending(disk_id)
+    }
+
+    /// Drains all queued and in-flight async commits for disk region `index` (while serving
+    /// `userfaultfd` faults) and harvests their stats and error state.
+    #[cfg(target_os = "linux")]
+    fn drain_disk(&mut self, index: usize) -> Result<(), String> {
+        let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
+            return Ok(());
+        };
+        if self.committer.is_none() {
+            return Ok(());
+        }
+        self.wait_for_flush_condition(|s| {
+            s.in_flight != Some(disk_id) && !s.queue.iter().any(|c| c.disk_id == disk_id)
+        })?;
+        self.harvest_disk_outcomes(index)
+    }
+
+    /// Drains all queued and in-flight async commits across every attached disk (while serving
+    /// `userfaultfd` faults) and harvests their outcomes.
+    #[cfg(target_os = "linux")]
+    fn drain_all_disks(&mut self) -> Result<(), String> {
+        if self.committer.is_none() {
+            return Ok(());
+        }
+        self.wait_for_flush_condition(|s| s.in_flight.is_none() && s.queue.is_empty())?;
+        for index in 0..self.regions.len() {
+            if self.regions[index].disk().is_some() {
+                self.harvest_disk_outcomes(index)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drains any remaining async commits blocking on the flush worker when the VM process has
+    /// already gone (`self.gone == true`), harvesting final stats before `Disk::drop` logs them.
+    #[cfg(target_os = "linux")]
+    fn finish_disk_commits(&mut self) {
+        let Some(worker) = self.committer.as_ref() else {
+            return;
+        };
+        worker.drain_blocking();
+        for index in 0..self.regions.len() {
+            let _ = self.harvest_disk_outcomes(index);
+        }
     }
 
     /// Probes `chosen` `Entry::Lazy` replacements against `self.budget.windows`, returning
@@ -1810,10 +2081,16 @@ impl Vm {
         if total_private_pages <= budget_pages {
             return Ok(());
         }
+        // Fence: drain any queued async `Ordered` commits for this disk before reading
+        // `blocks.read(...)` to decide which private pages are clean and safe to reclaim.
+        self.drain_disk(index)?;
         let target = budget_pages - budget_pages / 4;
         let Some(disk) = self.regions[index].disk() else {
             return Ok(());
         };
+        if disk.failed {
+            return Ok(());
+        }
         let mut candidates: Vec<(u64, u64, u64)> = node_pages
             .into_iter()
             .filter_map(|(node, pages)| {
@@ -1990,10 +2267,15 @@ impl Vm {
         len: u64,
     ) -> Result<Result<(), Errno>, String> {
         let ps = page_size();
-        let (index, disk) = match self.disk_mut(device, cell) {
-            Ok(found) => found,
+        let index = match self.disk_mut(device, cell) {
+            Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
         };
+        // Fence: drain queued async `Ordered` commits before staging a discard so an earlier
+        // commit cannot overwrite a later discard in `BlockDevice`.
+        #[cfg(target_os = "linux")]
+        self.drain_disk(index)?;
+        let disk = self.regions[index].disk_mut().expect("disk verified above");
         let size = disk.size;
         if disk.failed {
             return Ok(Err(Errno::EIO));
@@ -2266,6 +2548,10 @@ impl Vm {
             Err(Errno::ENOENT | Errno::EINVAL) => return Ok(Ok(())),
             Err(errno) => return Ok(Err(errno)),
         };
+        // Fence: drain queued async `Ordered` commits before dropping `Disk` and its `OpenCell`
+        // so every acknowledged commit reaches `BlockDevice` before teardown or live migration.
+        #[cfg(target_os = "linux")]
+        self.drain_disk(index)?;
         let window_len = self.regions[index].described.size as u64;
         let entries = vec![Entry::None { offset: 0, len: window_len }];
         drop(self.lay_out(index, &entries));
@@ -2354,10 +2640,11 @@ impl Vm {
                             && Arc::ptr_eq(&next.cell, &request.cell)
                         {
                             if let (
-                                window::Change::Commit { runs: base_runs },
-                                window::Change::Commit { runs: next_runs },
+                                window::Change::Commit { runs: base_runs, sync: base_sync },
+                                window::Change::Commit { runs: next_runs, sync: next_sync },
                             ) = (&mut request.change, next.change)
                             {
+                                *base_sync |= next_sync;
                                 match (base_runs.as_mut(), next_runs) {
                                     (Some(a), Some(b)) => a.extend(b),
                                     // Either request asks for a full snapshot/quiesce commit.
@@ -2379,6 +2666,8 @@ impl Vm {
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        self.finish_disk_commits();
         Ok(())
     }
 
@@ -2609,6 +2898,9 @@ impl Vm {
                 // over-budget disk node or a persist-time fault, review 281 finding 1611) and
                 // this page was later discarded (`MADV_DONTNEED`): copy the single backing page
                 // rather than calling `map_node` over sibling guest-written pages.
+                if self.has_pending_disk_commits(index) {
+                    self.drain_disk(index)?;
+                }
                 let (_, blocks, from) = self.image_of(index);
                 let mut page = vec![0u8; ps as usize];
                 let read = blocks.read(from + offset, &mut page).map_err(|err| {
@@ -2955,7 +3247,9 @@ impl Vm {
             window::Change::ResizeDisk { new_size } => {
                 unit(self.resize_disk(&device, &cell, new_size))
             }
-            window::Change::Commit { runs } => unit(self.commit_disk(&device, &cell, runs)),
+            window::Change::Commit { runs, sync } => {
+                unit(self.commit_disk(&device, &cell, runs, sync))
+            }
             window::Change::Discard { at, len } => unit(self.discard_disk(&device, &cell, at, len)),
             window::Change::DetachDisk => unit(self.detach_disk(&device, &cell)),
         };
@@ -3109,10 +3403,14 @@ impl Vm {
     fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
         let _deadline = Deadline::arm(&self.peer, &self.writer, self.persist_deadline)
             .map_err(|err| format!("a persist's deadline: {err}"))?;
+        // Drain any queued async `Ordered` disk commits before persist-time faults read disk
+        // `BlockDevice`s.
+        #[cfg(target_os = "linux")]
+        self.drain_all_disks()?;
         let committed = self.keep_private(asked).and_then(|kept| {
-            self.blocks()
-                .flush()
-                .map_err(|err| PersistError::Recoverable(format!("committing its image: {err:#}")))?;
+            self.blocks().flush().map_err(|err| {
+                PersistError::Recoverable(format!("committing its image: {err:#}"))
+            })?;
             Ok(kept)
         });
         let result = match committed {
@@ -4445,51 +4743,139 @@ fn node_bytes(blocks: &BlockDevice) -> u64 {
     blocks.node_bytes().next_multiple_of(page_size())
 }
 
-/// One disk commit sent to [`CommitWorker`] (board 14870): window-relative dirty ranges in the
-/// VM process's memory from `base`, and the disk's image, `blocks`.
+/// Work submitted to the copy stage of [`CommitWorker`] (board 14870, board 15487).
 #[cfg(target_os = "linux")]
-struct CommitJob {
-    blocks: Arc<BlockDevice>,
-    base: u64,
-    wp_ns: u64,
-}
-
-/// Persistent worker thread that reads dirty disk runs from the VM process, writes them into the
-/// disk's image, and flushes it while the `Vm` thread keeps serving `userfaultfd` faults. Owns a
-/// cloned [`Peer`] and a reusable read buffer so flushes avoid per-commit thread spawns, fd dups,
-/// and buffer allocations.
-#[cfg(target_os = "linux")]
-struct CommitWorker<J = CommitJob> {
-    jobs: Option<mpsc::Sender<(J, Vec<Range<u64>>)>>,
-    done: Receiver<(Result<DiskStats, String>, Vec<Range<u64>>)>,
-    bell: Arc<Bell>,
-    runs: Vec<Range<u64>>,
-    thread: Option<std::thread::JoinHandle<()>>,
+enum CopyTask {
+    /// Snapshot dirty runs from guest RAM via `process_vm_readv` into `buf` for asynchronous
+    /// coalesced `Ordered` flushing.
+    Snapshot { base: u64, runs: Vec<Range<u64>>, buf: Vec<u8> },
+    /// Stream dirty runs from guest RAM directly into `blocks` and flush synchronously (used for
+    /// snapshot/quiesce commits, `COMMIT_UPLOADED`, pending discards, `private_budget_pages == 0`,
+    /// or single commits larger than [`MAX_ASYNC_DISK_COMMIT_BYTES`]).
+    SyncCommit { blocks: Arc<BlockDevice>, base: u64, runs: Vec<Range<u64>>, wp_ns: u64 },
 }
 
 #[cfg(target_os = "linux")]
-impl CommitWorker<CommitJob> {
-    fn spawn(peer: &Peer) -> Result<Self, String> {
-        let peer = peer.try_clone().map_err(|err| format!("its VM process: {err}"))?;
-        Self::spawn_with(move |buf, job, runs| {
-            commit_runs(&peer, buf, &job.blocks, job.base, runs, job.wp_ns)
-        })
+enum CopyOutcome {
+    Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
+    Sync(Result<DiskStats, String>),
+}
+
+/// One guest `Ordered` commit whose dirty pages have already been copied out of guest RAM and are
+/// waiting to be coalesced and flushed into `blocks` (board 15487).
+#[cfg(target_os = "linux")]
+struct QueuedCommit<B = Arc<BlockDevice>> {
+    disk_id: u64,
+    blocks: B,
+    slices: Vec<(u64, usize)>,
+    bytes: Vec<u8>,
+}
+
+/// Completed async flush stats and sticky error for one disk, awaiting harvest by `Vm`.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct DiskOutcome {
+    stats: DiskStats,
+    error: Option<String>,
+}
+
+/// Shared state between `Vm` and the async flush thread of [`CommitWorker`].
+#[cfg(target_os = "linux")]
+struct FlushState<B = Arc<BlockDevice>> {
+    queue: std::collections::VecDeque<QueuedCommit<B>>,
+    queued_bytes: usize,
+    in_flight: Option<u64>,
+    in_flight_bytes: usize,
+    outcomes: HashMap<u64, DiskOutcome>,
+    failed_disks: BTreeSet<u64>,
+    buf_pool: Vec<Vec<u8>>,
+    closed: bool,
+    panicked: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl<B> Default for FlushState<B> {
+    fn default() -> Self {
+        Self {
+            queue: std::collections::VecDeque::new(),
+            queued_bytes: 0,
+            in_flight: None,
+            in_flight_bytes: 0,
+            outcomes: HashMap::new(),
+            failed_disks: BTreeSet::new(),
+            buf_pool: Vec::new(),
+            closed: false,
+            panicked: false,
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-impl<J: Send + 'static> CommitWorker<J> {
-    fn spawn_with<F>(mut run: F) -> Result<Self, String>
+struct FlushShared<B = Arc<BlockDevice>> {
+    state: Mutex<FlushState<B>>,
+    condvar: Condvar,
+    bell: Arc<Bell>,
+}
+
+#[cfg(target_os = "linux")]
+fn recycle_buf_locked(pool: &mut Vec<Vec<u8>>, mut buf: Vec<u8>) {
+    if pool.len() < MAX_POOLED_DISK_BUFS && buf.capacity() <= MAX_POOLED_DISK_BUF_BYTES {
+        buf.clear();
+        pool.push(buf);
+    }
+}
+
+/// Persistent two-stage worker threads for `F_DISK` commits (board 14870, board 15487):
+/// 1. `copy_thread` owns a cloned [`Peer`] and reads dirty guest pages via `process_vm_readv`
+///    (and runs streaming sync commits) while `Vm` keeps serving `userfaultfd` faults.
+/// 2. `flush_thread` drains and coalesces queued [`QueuedCommit`] batches per `disk_id` into
+///    single `BlockDevice::flush()` calls asynchronously, draining any remaining acknowledged
+///    commits on drop (even if the VMM is `SIGKILL`ed).
+#[cfg(target_os = "linux")]
+struct CommitWorker<J = CopyTask, O = CopyOutcome, B = Arc<BlockDevice>> {
+    copy_jobs: Option<mpsc::Sender<J>>,
+    copy_done: Receiver<(O, Vec<Range<u64>>)>,
+    copy_bell: Arc<Bell>,
+    copy_thread: Option<std::thread::JoinHandle<()>>,
+    flush: Arc<FlushShared<B>>,
+    flush_thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "linux")]
+impl CommitWorker<CopyTask, CopyOutcome, Arc<BlockDevice>> {
+    fn spawn(peer: &Peer) -> Result<Self, String> {
+        let peer = peer.try_clone().map_err(|err| format!("its VM process: {err}"))?;
+        Self::spawn_with_handlers(
+            move |scratch, task| match task {
+                CopyTask::Snapshot { base, runs, buf } => {
+                    let res = read_runs_snapshot(&peer, base, &runs, buf);
+                    (CopyOutcome::Snapshot(res), runs)
+                }
+                CopyTask::SyncCommit { blocks, base, runs, wp_ns } => {
+                    let res = commit_runs(&peer, scratch, &blocks, base, &runs, wp_ns);
+                    (CopyOutcome::Sync(res), runs)
+                }
+            },
+            |coalesce_buf, batch| flush_queued_batch(batch, coalesce_buf),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<J: Send + 'static, O: Send + 'static, B: Send + 'static> CommitWorker<J, O, B> {
+    fn spawn_with_handlers<FC, FF>(mut run_copy: FC, mut run_flush: FF) -> Result<Self, String>
     where
-        F: FnMut(&mut Vec<u8>, &J, &[Range<u64>]) -> Result<DiskStats, String> + Send + 'static,
+        FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
+        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> Result<DiskStats, String> + Send + 'static,
     {
-        let bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
-        let (jobs_tx, jobs_rx) = mpsc::channel::<(J, Vec<Range<u64>>)>();
-        let (done_tx, done_rx) = mpsc::channel();
-        let bell_worker = bell.clone();
+        let copy_bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+        let flush_bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+        let (jobs_tx, jobs_rx) = mpsc::channel::<J>();
+        let (done_tx, done_rx) = mpsc::channel::<(O, Vec<Range<u64>>)>();
+        let copy_bell_worker = copy_bell.clone();
         // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
-        let thread = std::thread::Builder::new()
-            .name("cladefsd disk commit".into())
+        let copy_thread = std::thread::Builder::new()
+            .name("cladefsd disk copy".into())
             .spawn(move || {
                 struct RingOnExit(Arc<Bell>);
                 impl Drop for RingOnExit {
@@ -4498,46 +4884,325 @@ impl<J: Send + 'static> CommitWorker<J> {
                     }
                 }
                 // Declared before `done_tx` so on panic `done_tx` drops (disconnecting `done_rx`)
-                // before `RingOnExit` rings `bell`, waking the fault loop immediately.
-                let _on_exit = RingOnExit(bell_worker.clone());
+                // before `RingOnExit` rings `copy_bell`, waking the fault loop immediately.
+                let _on_exit = RingOnExit(copy_bell_worker.clone());
                 let done_tx = done_tx;
-                let mut buf = Vec::new();
-                while let Ok((job, runs)) = jobs_rx.recv() {
-                    let result = run(&mut buf, &job, &runs);
-                    let sent = done_tx.send((result, runs)).is_ok();
-                    bell_worker.ring();
+                let mut scratch = Vec::new();
+                while let Ok(job) = jobs_rx.recv() {
+                    let result = run_copy(&mut scratch, job);
+                    let sent = done_tx.send(result).is_ok();
+                    copy_bell_worker.ring();
                     if !sent {
                         break;
                     }
                 }
             })
-            .map_err(|err| format!("spawning disk commit worker: {err}"))?;
+            .map_err(|err| format!("spawning disk copy worker: {err}"))?;
+
+        let flush = Arc::new(FlushShared {
+            state: Mutex::new(FlushState::default()),
+            condvar: Condvar::new(),
+            bell: flush_bell,
+        });
+        let flush_worker = flush.clone();
+        // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
+        let flush_thread = std::thread::Builder::new()
+            .name("cladefsd disk flush".into())
+            .spawn(move || {
+                struct FlushExitGuard<B> {
+                    shared: Arc<FlushShared<B>>,
+                    clean: bool,
+                }
+                impl<B> Drop for FlushExitGuard<B> {
+                    fn drop(&mut self) {
+                        if !self.clean {
+                            let mut s =
+                                self.shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                            s.panicked = true;
+                            s.in_flight = None;
+                            s.in_flight_bytes = 0;
+                            self.shared.condvar.notify_all();
+                        }
+                        self.shared.bell.ring();
+                    }
+                }
+                let mut guard = FlushExitGuard { shared: flush_worker.clone(), clean: false };
+                let mut coalesce_buf = Vec::new();
+                let mut batch: Vec<QueuedCommit<B>> = Vec::new();
+                loop {
+                    let disk_id = {
+                        let mut s =
+                            flush_worker.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        while s.queue.is_empty() && !s.closed {
+                            s = flush_worker
+                                .condvar
+                                .wait(s)
+                                .unwrap_or_else(PoisonError::into_inner);
+                        }
+                        let Some(front) = s.queue.front() else {
+                            // `s.closed && s.queue.is_empty()`
+                            break;
+                        };
+                        let target = front.disk_id;
+                        batch.clear();
+                        let mut batch_bytes = 0usize;
+                        let mut kept = std::collections::VecDeque::with_capacity(s.queue.len());
+                        while let Some(item) = s.queue.pop_front() {
+                            if item.disk_id == target {
+                                let len = item.bytes.len();
+                                s.queued_bytes = s.queued_bytes.saturating_sub(len);
+                                batch_bytes = batch_bytes.saturating_add(len);
+                                batch.push(item);
+                            } else {
+                                kept.push_back(item);
+                            }
+                        }
+                        s.queue = kept;
+                        if s.failed_disks.contains(&target) {
+                            for item in batch.drain(..) {
+                                recycle_buf_locked(&mut s.buf_pool, item.bytes);
+                            }
+                            flush_worker.condvar.notify_all();
+                            flush_worker.bell.ring();
+                            continue;
+                        }
+                        s.in_flight = Some(target);
+                        s.in_flight_bytes = batch_bytes;
+                        target
+                    };
+                    let res = run_flush(&mut coalesce_buf, &batch);
+                    {
+                        let mut s =
+                            flush_worker.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        s.in_flight = None;
+                        s.in_flight_bytes = 0;
+                        for item in batch.drain(..) {
+                            recycle_buf_locked(&mut s.buf_pool, item.bytes);
+                        }
+                        match res {
+                            Ok(stats) => {
+                                s.outcomes.entry(disk_id).or_default().stats.add(&stats);
+                            }
+                            Err(err) => {
+                                s.failed_disks.insert(disk_id);
+                                let entry = s.outcomes.entry(disk_id).or_default();
+                                if entry.error.is_none() {
+                                    entry.error = Some(err);
+                                }
+                                let mut kept =
+                                    std::collections::VecDeque::with_capacity(s.queue.len());
+                                while let Some(item) = s.queue.pop_front() {
+                                    if item.disk_id == disk_id {
+                                        s.queued_bytes =
+                                            s.queued_bytes.saturating_sub(item.bytes.len());
+                                        recycle_buf_locked(&mut s.buf_pool, item.bytes);
+                                    } else {
+                                        kept.push_back(item);
+                                    }
+                                }
+                                s.queue = kept;
+                            }
+                        }
+                        flush_worker.condvar.notify_all();
+                    }
+                    flush_worker.bell.ring();
+                }
+                guard.clean = true;
+            })
+            .map_err(|err| format!("spawning disk flush worker: {err}"))?;
+
         Ok(Self {
-            jobs: Some(jobs_tx),
-            done: done_rx,
-            bell,
-            runs: Vec::new(),
-            thread: Some(thread),
+            copy_jobs: Some(jobs_tx),
+            copy_done: done_rx,
+            copy_bell,
+            copy_thread: Some(copy_thread),
+            flush,
+            flush_thread: Some(flush_thread),
         })
     }
 
-    fn submit(&self, job: J, runs: Vec<Range<u64>>) -> bool {
-        self.jobs.as_ref().is_some_and(|jobs| jobs.send((job, runs)).is_ok())
+    fn flush_shared(&self) -> Arc<FlushShared<B>> {
+        self.flush.clone()
     }
 
-    fn try_recv(&self) -> Result<(Result<DiskStats, String>, Vec<Range<u64>>), TryRecvError> {
-        self.done.try_recv()
+    fn submit_copy(&self, job: J) -> bool {
+        self.copy_jobs.as_ref().is_some_and(|jobs| jobs.send(job).is_ok())
+    }
+
+    fn try_recv_copy(&self) -> Result<(O, Vec<Range<u64>>), TryRecvError> {
+        self.copy_done.try_recv()
+    }
+
+    fn take_buf(&self, min_cap: usize) -> Vec<u8> {
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(mut buf) = s.buf_pool.pop() {
+            if buf.capacity() < min_cap {
+                buf.reserve(min_cap - buf.len());
+            }
+            buf
+        } else {
+            Vec::with_capacity(min_cap)
+        }
+    }
+
+    fn recycle_buf(&self, buf: Vec<u8>) {
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        recycle_buf_locked(&mut s.buf_pool, buf);
+    }
+
+    fn enqueue(&self, commit: QueuedCommit<B>) {
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.queued_bytes = s.queued_bytes.saturating_add(commit.bytes.len());
+        s.queue.push_back(commit);
+        self.flush.condvar.notify_one();
+    }
+
+    fn take_outcome(&self, disk_id: u64) -> Result<Option<DiskOutcome>, String> {
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if s.panicked {
+            return Err("disk commit worker panicked".into());
+        }
+        Ok(s.outcomes.remove(&disk_id))
+    }
+
+    fn has_pending(&self, disk_id: u64) -> bool {
+        let s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.in_flight == Some(disk_id) || s.queue.iter().any(|c| c.disk_id == disk_id)
+    }
+
+    fn drain_blocking(&self) {
+        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+        while !s.panicked && (s.in_flight.is_some() || !s.queue.is_empty()) {
+            s = self.flush.condvar.wait(s).unwrap_or_else(PoisonError::into_inner);
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-impl<J> Drop for CommitWorker<J> {
+impl<J, O, B> Drop for CommitWorker<J, O, B> {
     fn drop(&mut self) {
-        self.jobs.take();
-        if let Some(thread) = self.thread.take() {
+        // Join copy worker first (after `Vm::drop` shut down the socket and `filling` closed the
+        // userfaultfd), then signal and join flush worker so every already-snapshotted `Ordered`
+        // commit is flushed to `BlockDevice` before `Vm` drops.
+        self.copy_jobs.take();
+        if let Some(thread) = self.copy_thread.take() {
+            let _ = thread.join();
+        }
+        {
+            let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.closed = true;
+            self.flush.condvar.notify_all();
+        }
+        if let Some(thread) = self.flush_thread.take() {
             let _ = thread.join();
         }
     }
+}
+
+/// Snapshots `runs` from `peer` at `base` into `buf` via `process_vm_readv`, returning
+/// `(slices, buf, read_ns)` for asynchronous coalesced flushing (board 15487).
+#[cfg(target_os = "linux")]
+fn read_runs_snapshot(
+    peer: &Peer,
+    base: u64,
+    runs: &[Range<u64>],
+    mut buf: Vec<u8>,
+) -> Result<(Vec<(u64, usize)>, Vec<u8>, u64), String> {
+    const MAX_IOV: usize = 64;
+    let total_bytes: usize =
+        runs.iter().map(|run| (run.end - run.start) as usize).fold(0usize, usize::saturating_add);
+    buf.resize(total_bytes, 0);
+    let mut slices = Vec::with_capacity(runs.len());
+    let mut remote: Vec<(u64, usize)> = Vec::with_capacity(runs.len().min(MAX_IOV));
+    let mut off = 0usize;
+    let mut batch_start = 0usize;
+    let mut read_ns = 0u64;
+    for run in runs {
+        let len = (run.end - run.start) as usize;
+        slices.push((run.start, len));
+        remote.push((base + run.start, len));
+        off += len;
+        if remote.len() == MAX_IOV {
+            let t = Instant::now();
+            peer.read_vectored(&remote, &mut buf[batch_start..off])
+                .map_err(|err| format!("reading its memory ({} runs): {err}", remote.len()))?;
+            read_ns += t.elapsed().as_nanos() as u64;
+            remote.clear();
+            batch_start = off;
+        }
+    }
+    if !remote.is_empty() {
+        let t = Instant::now();
+        peer.read_vectored(&remote, &mut buf[batch_start..off])
+            .map_err(|err| format!("reading its memory ({} runs): {err}", remote.len()))?;
+        read_ns += t.elapsed().as_nanos() as u64;
+    }
+    Ok((slices, buf, read_ns))
+}
+
+/// Coalesces `batch` of FIFO-ordered [`QueuedCommit`]s for one disk (later commits overwriting
+/// earlier bytes for the same page; adjacent pages merged into contiguous `write_pages` calls up
+/// to `PERSIST_CHUNK`) and flushes `BlockDevice` once for the entire batch (board 15487).
+#[cfg(target_os = "linux")]
+fn flush_queued_batch(
+    batch: &[QueuedCommit<Arc<BlockDevice>>],
+    coalesce_buf: &mut Vec<u8>,
+) -> Result<DiskStats, String> {
+    if batch.is_empty() {
+        return Ok(DiskStats::default());
+    }
+    let blocks = &batch[0].blocks;
+    let ps = page_size();
+    let ps_usize = ps as usize;
+    let t_write = Instant::now();
+    if batch.len() == 1 {
+        let commit = &batch[0];
+        let mut off = 0usize;
+        for &(at, len) in &commit.slices {
+            write_pages(blocks, at, &commit.bytes[off..off + len], ps)?;
+            off += len;
+        }
+    } else {
+        let mut latest: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for (bi, commit) in batch.iter().enumerate() {
+            let mut off = 0usize;
+            for &(at, len) in &commit.slices {
+                for p in (0..len).step_by(ps_usize) {
+                    latest.insert(at + p as u64, (bi, off + p));
+                }
+                off += len;
+            }
+        }
+        coalesce_buf.clear();
+        let mut run_start = 0u64;
+        let mut run_end = 0u64;
+        for (disk_off, (bi, byte_off)) in latest {
+            if !coalesce_buf.is_empty()
+                && (disk_off != run_end || coalesce_buf.len() + ps_usize > PERSIST_CHUNK)
+            {
+                write_pages(blocks, run_start, coalesce_buf, ps)?;
+                coalesce_buf.clear();
+            }
+            if coalesce_buf.is_empty() {
+                run_start = disk_off;
+                run_end = disk_off;
+            }
+            coalesce_buf.extend_from_slice(&batch[bi].bytes[byte_off..byte_off + ps_usize]);
+            run_end += ps;
+        }
+        if !coalesce_buf.is_empty() {
+            write_pages(blocks, run_start, coalesce_buf, ps)?;
+            coalesce_buf.clear();
+        }
+    }
+    let write_ns = t_write.elapsed().as_nanos() as u64;
+    let flush_before = blocks.flush_stats();
+    let t_flush = Instant::now();
+    blocks.flush().map_err(|err| format!("committing its image: {err:#}"))?;
+    let flush_ns = t_flush.elapsed().as_nanos() as u64;
+    let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
+    crate::metrics::record_disk_flush_phases(write_ns, flush_ns, flush_delta);
+    Ok(DiskStats { write_ns, flush_ns, ..DiskStats::default() })
 }
 
 /// Reads `runs` from `peer` at `base`, writes them into `blocks` (all-zero pages as holes), and
@@ -4972,36 +5637,40 @@ mod commit_worker_tests {
     fn commit_worker_reuses_thread_buffer_and_runs() {
         let seen_threads: Arc<Mutex<Vec<(ThreadId, usize)>>> = Arc::default();
         let seen = seen_threads.clone();
-        let mut worker = CommitWorker::<u64>::spawn_with(move |buf, &wp_ns, runs| {
-            let need = runs.iter().map(|r| (r.end - r.start) as usize).max().unwrap_or(0);
-            if buf.len() < need {
-                buf.resize(need, 0);
-            }
-            seen.lock().unwrap().push((std::thread::current().id(), buf.capacity()));
-            Ok(DiskStats {
-                commits: 1,
-                pages: runs.len() as u64,
-                wp_faults: 0,
-                wp_ns,
-                read_ns: 0,
-                write_ns: 0,
-                flush_ns: 0,
-                ..DiskStats::default()
-            })
-        })
+        let worker = CommitWorker::<(u64, Vec<Range<u64>>), Result<DiskStats, String>, ()>::spawn_with_handlers(
+            move |buf, (wp_ns, runs)| {
+                let need = runs.iter().map(|r| (r.end - r.start) as usize).max().unwrap_or(0);
+                if buf.len() < need {
+                    buf.resize(need, 0);
+                }
+                seen.lock().unwrap().push((std::thread::current().id(), buf.capacity()));
+                let res = Ok(DiskStats {
+                    commits: 1,
+                    pages: runs.len() as u64,
+                    wp_faults: 0,
+                    wp_ns,
+                    read_ns: 0,
+                    write_ns: 0,
+                    flush_ns: 0,
+                    ..DiskStats::default()
+                });
+                (res, runs)
+            },
+            |_, _| Ok(DiskStats::default()),
+        )
         .unwrap();
 
         let mut prev_runs_cap = 0;
+        let mut runs = Vec::new();
         for i in 1..=3u64 {
-            let mut runs = std::mem::take(&mut worker.runs);
             runs.clear();
             runs.push(0..4096 * i);
-            worker.bell.answer();
-            assert!(worker.submit(i * 10, runs));
-            let (res, runs) = loop {
-                match worker.try_recv() {
+            worker.copy_bell.answer();
+            assert!(worker.submit_copy((i * 10, runs)));
+            let (res, returned) = loop {
+                match worker.try_recv_copy() {
                     Ok(done) => break done,
-                    Err(TryRecvError::Empty) => worker.bell.wait(1000).unwrap(),
+                    Err(TryRecvError::Empty) => worker.copy_bell.wait(1000).unwrap(),
                     Err(TryRecvError::Disconnected) => panic!("worker disconnected"),
                 }
             };
@@ -5009,9 +5678,9 @@ mod commit_worker_tests {
             assert_eq!(stats.commits, 1);
             assert_eq!(stats.pages, 1);
             assert_eq!(stats.wp_ns, i * 10);
-            assert!(runs.capacity() >= prev_runs_cap);
-            prev_runs_cap = runs.capacity();
-            worker.runs = runs;
+            assert!(returned.capacity() >= prev_runs_cap);
+            prev_runs_cap = returned.capacity();
+            runs = returned;
         }
 
         let log = seen_threads.lock().unwrap();
@@ -5023,19 +5692,135 @@ mod commit_worker_tests {
 
     #[test]
     fn commit_worker_panic_rings_bell_and_disconnects() {
-        let worker = CommitWorker::<()>::spawn_with(|_, _, _| -> Result<DiskStats, String> {
-            panic!("boom");
-        })
+        let worker = CommitWorker::<Vec<Range<u64>>, (), ()>::spawn_with_handlers(
+            |_, _| -> ((), Vec<Range<u64>>) {
+                panic!("boom");
+            },
+            |_, _| Ok(DiskStats::default()),
+        )
         .unwrap();
-        worker.bell.answer();
-        assert!(worker.submit((), vec![0..4096]));
+        worker.copy_bell.answer();
+        assert!(worker.submit_copy(vec![0..4096]));
         loop {
-            match worker.try_recv() {
+            match worker.try_recv_copy() {
                 Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => worker.bell.wait(1000).unwrap(),
+                Err(TryRecvError::Empty) => worker.copy_bell.wait(1000).unwrap(),
                 Ok(_) => panic!("expected disconnect after panic"),
             }
         }
+    }
+
+    #[test]
+    fn async_flush_worker_coalesces_batches_drains_on_drop_and_isolates_errors() {
+        use std::sync::Barrier;
+
+        let ps = page_size() as usize;
+        let gate = Arc::new(Barrier::new(2));
+        let gate_worker = gate.clone();
+        let batches: Arc<Mutex<Vec<(u64, Vec<Vec<(u64, u8)>>)>>> = Arc::default();
+        let batches_worker = batches.clone();
+        let first = Arc::new(AtomicBool::new(true));
+        let first_worker = first.clone();
+
+        let worker = CommitWorker::<(), (), ()>::spawn_with_handlers(
+            |_, ()| ((), Vec::new()),
+            move |_, batch| {
+                let disk_id = batch[0].disk_id;
+                if first_worker.swap(false, Ordering::AcqRel) {
+                    // Hold batch 0 so commits 1..=3 queue up and coalesce into one batch.
+                    gate_worker.wait();
+                }
+                if disk_id == 99 {
+                    return Err("injected disk 99 error".into());
+                }
+                let recorded: Vec<Vec<(u64, u8)>> = batch
+                    .iter()
+                    .map(|c| {
+                        let mut off = 0usize;
+                        c.slices
+                            .iter()
+                            .map(|&(at, len)| {
+                                let b = c.bytes[off];
+                                off += len;
+                                (at, b)
+                            })
+                            .collect()
+                    })
+                    .collect();
+                batches_worker.lock().unwrap().push((disk_id, recorded));
+                Ok(DiskStats { flush_ns: 42, ..DiskStats::default() })
+            },
+        )
+        .unwrap();
+
+        // Batch 0 blocks on `gate` while commits 1..=3 enqueue for disk 1.
+        worker.enqueue(QueuedCommit {
+            disk_id: 1,
+            blocks: (),
+            slices: vec![(0, ps)],
+            bytes: vec![0x10; ps],
+        });
+        // Wait until commit 0 is in-flight so commits 1..=3 are guaranteed to coalesce.
+        while {
+            let s = worker.flush.state.lock().unwrap();
+            s.in_flight != Some(1)
+        } {
+            std::thread::yield_now();
+        }
+        for (off, byte) in [(0u64, 0x20u8), (0, 0x30), (ps as u64, 0x40)] {
+            worker.enqueue(QueuedCommit {
+                disk_id: 1,
+                blocks: (),
+                slices: vec![(off, ps)],
+                bytes: vec![byte; ps],
+            });
+        }
+        // Also enqueue two commits for disk 99 (which fails) and one for disk 2 (which must still
+        // succeed even after disk 99 fails).
+        worker.enqueue(QueuedCommit {
+            disk_id: 99,
+            blocks: (),
+            slices: vec![(0, ps)],
+            bytes: vec![0x99; ps],
+        });
+        worker.enqueue(QueuedCommit {
+            disk_id: 99,
+            blocks: (),
+            slices: vec![(0, ps)],
+            bytes: vec![0x9A; ps],
+        });
+        worker.enqueue(QueuedCommit {
+            disk_id: 2,
+            blocks: (),
+            slices: vec![(0, ps)],
+            bytes: vec![0x77; ps],
+        });
+        gate.wait();
+        worker.drain_blocking();
+
+        let err99 = worker.take_outcome(99).unwrap().expect("disk 99 outcome");
+        assert!(err99.error.as_deref().is_some_and(|e| e.contains("injected")));
+        let ok1 = worker.take_outcome(1).unwrap().expect("disk 1 outcome");
+        assert!(ok1.error.is_none());
+        assert_eq!(ok1.stats.flush_ns, 84); // 2 flushes: batch 0 + coalesced batch (1,2,3)
+        let ok2 = worker.take_outcome(2).unwrap().expect("disk 2 outcome");
+        assert!(ok2.error.is_none());
+
+        // Enqueue one final commit and immediately drop the worker without calling drain_blocking:
+        // Drop must flush it before returning.
+        worker.enqueue(QueuedCommit {
+            disk_id: 2,
+            blocks: (),
+            slices: vec![(ps as u64, ps)],
+            bytes: vec![0x88; ps],
+        });
+        drop(worker);
+
+        let log = batches.lock().unwrap();
+        assert_eq!(log[0], (1, vec![vec![(0, 0x10)]]));
+        assert_eq!(log[1], (1, vec![vec![(0, 0x20)], vec![(0, 0x30)], vec![(ps as u64, 0x40)]]));
+        assert_eq!(log[2], (2, vec![vec![(0, 0x77)]]));
+        assert_eq!(log[3], (2, vec![vec![(ps as u64, 0x88)]]));
     }
 
     #[test]
