@@ -138,6 +138,9 @@ struct Inner {
     /// subsequent remap or unmap succeeds (review 306 finding 1786, review 308 #1801, #1802).
     stale_phys: Vec<Range<u64>>,
     flush_stats: FlushStats,
+    /// Configured sparse-extent compaction denominator, restored across `abort_staged` rollbacks
+    /// (review 299).
+    sparse_denom: u64,
 }
 
 /// Inserts `range` into a sorted, non-overlapping coalesced range list (review 308 finding 1802).
@@ -309,6 +312,7 @@ impl BlockDevice {
             fetches: 0,
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
+            sparse_denom: 2,
         })
     }
 
@@ -331,6 +335,7 @@ impl BlockDevice {
             fetches: 0,
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
+            sparse_denom: 2,
         };
         let Some(root) = root else {
             let made = Root { minted: inner.mint, ..Root::default() };
@@ -703,11 +708,14 @@ impl BlockDevice {
         self.inner.lock().unwrap().flush_stats
     }
 
-    /// Sets the sparse-extent compaction denominator (`live * denom < blocks`, default 2 = < 50%
-    /// live). Higher values (e.g. 4 = < 25% live) cut compaction read-back and write amplification
-    /// on hot random-write disks while keeping space overhead bounded.
+    /// Sets the sparse-extent compaction denominator: an extent is scheduled for compaction on the
+    /// next commit when `live * denom < blocks` (default 2 = < 50% live; F_DISK raises this to 8 =
+    /// < 12.5% live to cut compaction read-back churn, board 15418).
     pub fn set_sparse_denom(&self, denom: u64) {
-        self.inner.lock().unwrap().pages.set_sparse_denom(denom);
+        let mut inner = self.inner.lock().unwrap();
+        let denom = denom.max(2);
+        inner.sparse_denom = denom;
+        inner.pages.set_sparse_denom(denom);
     }
 
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
@@ -799,10 +807,12 @@ impl BlockDevice {
             }
             inner.pages = Pages::open(block_size, &staged.base_root)
                 .context("restoring the committed tree after aborting staged changes")?;
+            inner.pages.set_sparse_denom(inner.sparse_denom);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
             inner.pages = Pages::open(block_size, &base_root)
                 .context("restoring the committed tree after aborting uncommitted changes")?;
+            inner.pages.set_sparse_denom(inner.sparse_denom);
         }
         Ok(())
     }
@@ -929,9 +939,14 @@ impl BlockDevice {
         let t_write = std::time::Instant::now();
         let written = block_on(async {
             if let Some((extent, bytes)) = &list {
-                let mut buffer = device.allocate_buffer(bytes.len()).await;
-                buffer.as_mut().copy_from_slice(bytes);
-                let listed = device.write(*extent, 0, buffer.as_ref()).await;
+                let listed = device
+                    .write_slices_with_opts(
+                        *extent,
+                        0,
+                        &[bytes.as_slice()],
+                        storage_device::WriteOptions::default(),
+                    )
+                    .await;
                 listed.context("writing the dying extents' list").map_err(Failure::Writing)?;
             }
             plan.write(device, Some(&encoded)).await
@@ -1631,5 +1646,34 @@ mod tests {
         assert!(ro.flush().is_err());
         ro.close().unwrap();
         assert_eq!(ro.device().extents(), staged_extents);
+    }
+
+    #[test]
+    fn sparse_denom_persists_across_abort_staged() {
+        let device = FakeDevice::new(1 << 16, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        blocks.set_sparse_denom(8);
+        blocks.write(0, &vec![1u8; BLOCK * 16]).unwrap();
+        blocks.flush().unwrap();
+
+        // Branch 1: abort uncommitted writes (no staged_base); sparse_denom must stay 8.
+        blocks.write(0, &vec![2u8; BLOCK * 14]).unwrap();
+        blocks.abort_staged().unwrap();
+        // Overwriting 14 of 16 blocks leaves 2/16 (= 1/8, not < 1/8) live: must NOT schedule
+        // compaction if sparse_denom=8 was preserved (default denom=2 would compact immediately).
+        blocks.write(0, &vec![3u8; BLOCK * 14]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock().unwrap().pages.root().sparse, Vec::new());
+
+        // Branch 2: abort a staged batch (reopen rollback); sparse_denom must also stay 8.
+        let off = (BLOCK * 16) as u64;
+        blocks.write(off, &vec![4u8; BLOCK * 16]).unwrap();
+        blocks.flush().unwrap();
+        blocks.write(off, &vec![5u8; BLOCK * 14]).unwrap();
+        blocks.stage().unwrap();
+        blocks.abort_staged().unwrap();
+        blocks.write(off, &vec![6u8; BLOCK * 14]).unwrap();
+        blocks.flush().unwrap();
+        assert_eq!(blocks.inner.lock().unwrap().pages.root().sparse, Vec::new());
     }
 }

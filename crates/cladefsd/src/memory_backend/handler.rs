@@ -1636,8 +1636,10 @@ impl Vm {
                     block_device::Options { max_extent_blocks: 512 },
                 )?;
                 // F_DISK workloads (e.g. XFS/Postgres) overwrite random blocks in mixed extents;
-                // compacting only below 25% live avoids constant rewrite churn on warm extents.
-                blocks.set_sparse_denom(4);
+                // compact immediately only when < 12.5% live and >= 256 KiB dead (64 blocks),
+                // while letting smaller sparse extents die naturally up to a 256 MiB deferred
+                // dead cap (board 15418).
+                blocks.set_sparse_denom(8);
                 let size = blocks.size()?;
                 if size == 0 {
                     anyhow::ensure!(

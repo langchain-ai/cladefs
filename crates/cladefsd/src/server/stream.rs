@@ -2149,7 +2149,7 @@ impl Connection {
                 storage_device::DeviceHolder::new(device),
                 block_device::Options { max_extent_blocks: 512 },
             )?;
-            blocks.set_sparse_denom(4);
+            blocks.set_sparse_denom(8);
             let size = blocks.size()?;
             if size == 0 {
                 anyhow::ensure!(
