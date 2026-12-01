@@ -503,8 +503,15 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> Result<bool, Error> {
-        match self.member(prefix).await? {
+    ) -> Result<bool, crate::bucket::Refused> {
+        let mut failures = 0;
+        let member = loop {
+            match self.member(prefix).await {
+                Ok(member) => break member,
+                Err(error) => crate::bucket::failed(self, &mut failures, error, prefix).await?,
+            }
+        };
+        match member {
             Some(member) => member.list_any(prefix, matches).await,
             None => self.home.list_any(prefix, matches).await,
         }

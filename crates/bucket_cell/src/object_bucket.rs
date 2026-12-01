@@ -1672,13 +1672,16 @@ impl ObjectBucket {
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> impl Future<Output = Result<bool, Error>> + Send + 'a {
+    ) -> impl Future<Output = Result<bool, crate::bucket::Refused>> + Send + 'a {
         async move {
             if self.pages.is_some() {
+                // Paginated cloud backends (S3/GCS/Azure): retry each page individually with its
+                // continuation token preserved so a transient failure never restarts from page 1
+                // (review 346 #2063).
                 let mut after = None;
                 loop {
                     let page = Page { after: after.as_deref(), ..Page::FIRST };
-                    let listing = self.object_list_delimited(prefix, page).await?;
+                    let listing = crate::bucket::list_delimited_page(self, prefix, page).await?;
                     if listing.objects.iter().any(|meta| matches(&meta.key)) {
                         return Ok(true);
                     }
@@ -1686,29 +1689,46 @@ impl ObjectBucket {
                     after = Some(next);
                 }
             }
-            // Non-paginated backends (`file://`, `memory://`): stream entries once and stop at
-            // the first match instead of relisting and sorting the entire level on every page
-            // (review 344 #2058).
-            let backend = self.backend.clone();
-            let path = self.prefix_path(prefix);
-            let timed = self.counts.request(Request::List, path.as_ref());
-            let mut stream = backend.list(path.as_ref());
-            let mut seen = 0usize;
-            let mut found = false;
-            while let Some(item) = stream.next().await {
-                let meta = match item {
-                    Ok(meta) => meta,
-                    Err(err) => return timed.answered(Err(err), |_| 0),
+            // Non-paginated backends (`file://` streams lazily via `LocalFileSystem::list`;
+            // test-only `memory://` scans `InMemory` once instead of relisting per page): filter
+            // strictly to direct children of `prefix` (no `/` after `prefix`) to match delimited
+            // cloud listings (review 344 #2058, review 346 #2062).
+            let mut failures = 0;
+            loop {
+                let backend = self.backend.clone();
+                let path = self.prefix_path(prefix);
+                let timed = self.counts.request(Request::List, path.as_ref());
+                let mut stream = backend.list(path.as_ref());
+                let mut seen = 0usize;
+                let mut found = false;
+                let mut err = None;
+                while let Some(item) = stream.next().await {
+                    let meta = match item {
+                        Ok(meta) => meta,
+                        Err(e) => {
+                            err = Some(e);
+                            break;
+                        }
+                    };
+                    seen += 1;
+                    let key = self.key(meta.location.as_ref());
+                    if key.strip_prefix(prefix).is_some_and(|rest| !rest.contains('/'))
+                        && matches(key)
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                timed.span.set_count(crate::trace::OBJECTS, seen as u64);
+                let step = match err {
+                    Some(e) => timed.answered(Err(e), |_| 0),
+                    None => timed.answered(Ok(found), |_| 0),
                 };
-                seen += 1;
-                let key = self.key(meta.location.as_ref());
-                if matches(&key) {
-                    found = true;
-                    break;
+                match step {
+                    Ok(found) => return Ok(found),
+                    Err(error) => crate::bucket::failed(self, &mut failures, error, prefix).await?,
                 }
             }
-            timed.span.set_count(crate::trace::OBJECTS, seen as u64);
-            timed.answered(Ok(found), |_| 0)
         }
     }
 
@@ -2105,7 +2125,7 @@ impl Bucket for ObjectBucket {
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> impl Future<Output = Result<bool, Error>> + Send + 'a {
+    ) -> impl Future<Output = Result<bool, crate::bucket::Refused>> + Send + 'a {
         self.object_list_any(prefix, matches)
     }
 

@@ -8,7 +8,9 @@
 //! in the simulated world. Each request costs a box more than its bucket's own: nothing next to a
 //! request over the network.
 
-use crate::bucket::{Bucket, ByteRange, Error, Listing, Meta, Object, Page, PutMode, Version};
+use crate::bucket::{
+    Bucket, ByteRange, Error, Listing, Meta, Object, Page, PutMode, Refused, Version,
+};
 use bytes::Bytes;
 use futures::future::BoxFuture;
 use std::future::Future;
@@ -36,7 +38,7 @@ trait Erased: Send + Sync + 'static {
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> BoxFuture<'a, Result<bool, Error>>;
+    ) -> BoxFuture<'a, Result<bool, Refused>>;
     fn put(
         &self,
         key: String,
@@ -99,7 +101,7 @@ impl<B: Bucket> Erased for B {
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> BoxFuture<'a, Result<bool, Error>> {
+    ) -> BoxFuture<'a, Result<bool, Refused>> {
         Box::pin(async move { Bucket::list_any(self, prefix, matches).await })
     }
 
@@ -216,7 +218,7 @@ impl Bucket for AnyBucket {
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> impl Future<Output = Result<bool, Error>> + Send + 'a {
+    ) -> impl Future<Output = Result<bool, Refused>> + Send + 'a {
         self.0.list_any(prefix, matches)
     }
 

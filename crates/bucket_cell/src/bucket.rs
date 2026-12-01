@@ -312,19 +312,23 @@ pub trait Bucket: BucketSend + BucketSync + 'static {
         page: Page<'_>,
     ) -> impl Future<Output = Result<Listing, Error>> + BucketSend;
 
-    /// cladefs: whether any object under `prefix` satisfies `matches`, streaming where the
-    /// backend supports it and stopping at the first match without buffering every sibling or
-    /// relisting non-paginated backends (review 344 #2058).
+    /// cladefs: whether any direct child object immediately under `prefix` (empty or ending with
+    /// `/`, excluding nested keys containing `/` after `prefix`) satisfies `matches`, paginating
+    /// with per-page retries on paginated backends and single-pass streaming on non-paginated
+    /// backends while stopping at the first match (review 344 #2058, review 346 #2062/#2063).
     fn list_any<'a>(
         &'a self,
         prefix: &'a str,
         matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-    ) -> impl Future<Output = Result<bool, Error>> + BucketSend + 'a {
+    ) -> impl Future<Output = Result<bool, Refused>> + BucketSend + 'a
+    where
+        Self: Sized,
+    {
         async move {
             let mut after = None;
             loop {
                 let page = Page { after: after.as_deref(), ..Page::FIRST };
-                let listing = self.list_delimited(prefix, page).await?;
+                let listing = list_delimited_page(self, prefix, page).await?;
                 if listing.objects.iter().any(|meta| matches(&meta.key)) {
                     return Ok(true);
                 }
@@ -662,20 +666,14 @@ pub(crate) async fn list_delimited_page(
     }
 }
 
-/// cladefs: whether any object under `prefix` satisfies `matches` ([`Bucket::list_any`]),
-/// retried while it fails (review 344 #2058).
+/// cladefs: whether any direct child object immediately under `prefix` satisfies `matches`
+/// ([`Bucket::list_any`], review 344 #2058, review 346 #2062/#2063).
 pub(crate) async fn list_any(
     bucket: &impl Bucket,
     prefix: &str,
     matches: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<bool, Refused> {
-    let mut failures = 0;
-    loop {
-        match bucket.list_any(prefix, matches).await {
-            Ok(found) => return Ok(found),
-            Err(error) => failed(bucket, &mut failures, error, prefix).await?,
-        }
-    }
+    bucket.list_any(prefix, matches).await
 }
 
 /// cladefs: the prefixes of the listing of `prefix` by delimiter ([`Bucket::list_delimited`]), in
@@ -1103,7 +1101,7 @@ macro_rules! delegate_bucket_methods {
             &'a self,
             prefix: &'a str,
             matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-        ) -> impl std::future::Future<Output = Result<bool, crate::bucket::Error>> + Send + 'a {
+        ) -> impl std::future::Future<Output = Result<bool, crate::bucket::Refused>> + Send + 'a {
             self.$inner.list_any(prefix, matches)
         }
 
@@ -1187,7 +1185,7 @@ macro_rules! delegate_bucket_methods {
             &'a self,
             prefix: &'a str,
             matches: &'a (dyn Fn(&str) -> bool + Send + Sync),
-        ) -> impl std::future::Future<Output = Result<bool, crate::bucket::Error>> + Send + 'a {
+        ) -> impl std::future::Future<Output = Result<bool, crate::bucket::Refused>> + Send + 'a {
             self.$inner.list_any(prefix, matches)
         }
 
@@ -1552,5 +1550,119 @@ mod tests {
         assert_eq!(read("key", size..size + 1), Err(Unread::Past(past)));
         assert_eq!(read("key", 5..5), Ok(Some(Vec::new())));
         assert_eq!(read("gone", 0..10), Ok(None));
+    }
+
+    /// Review 346 #2062: `list_any` inspects only direct children of `prefix` across all backends
+    /// (never matching nested keys containing `/` after `prefix`).
+    #[test]
+    fn list_any_matches_only_immediate_level_keys() {
+        let memory = std::sync::Arc::new(object_store::memory::InMemory::new());
+        let bucket = crate::object_bucket::ObjectBucket::new(memory, "");
+        block_on(bucket.put("p/sub/k", Bytes::from_static(b"x"), PutMode::Create)).unwrap();
+        assert_eq!(block_on(list_any(&bucket, "p/", &|k| k == "p/sub/k")), Ok(false));
+        block_on(bucket.put("p/direct", Bytes::from_static(b"y"), PutMode::Create)).unwrap();
+        assert_eq!(block_on(list_any(&bucket, "p/", &|k| k == "p/direct")), Ok(true));
+    }
+
+    /// Review 346 #2063: a transient listing error on page 2 retries page 2 with its continuation
+    /// token preserved instead of restarting the scan from page 1.
+    #[test]
+    fn list_any_retries_failing_page_without_restarting_from_page_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct FlakyPage {
+            page1_calls: AtomicUsize,
+            page2_calls: AtomicUsize,
+            ratchet: formats::Ratchet,
+        }
+        impl Bucket for FlakyPage {
+            fn get(&self, _: &str) -> impl Future<Output = Result<Object, Error>> + Send {
+                async { Err(Error::NotFound) }
+            }
+            fn get_range(
+                &self,
+                _: &str,
+                _: ByteRange,
+            ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
+                async { Err(Error::NotFound) }
+            }
+            fn head(&self, _: &str) -> impl Future<Output = Result<Meta, Error>> + Send {
+                async { Err(Error::NotFound) }
+            }
+            fn list(&self, _: &str) -> impl Future<Output = Result<Vec<Meta>, Error>> + Send {
+                async { Ok(Vec::new()) }
+            }
+            fn list_delimited(
+                &self,
+                _: &str,
+                page: Page<'_>,
+            ) -> impl Future<Output = Result<Listing, Error>> + Send {
+                let after = page.after.map(str::to_owned);
+                async move {
+                    match after.as_deref() {
+                        None => {
+                            self.page1_calls.fetch_add(1, Ordering::Relaxed);
+                            Ok(Listing {
+                                prefixes: Vec::new(),
+                                objects: vec![Meta {
+                                    key: "p/a".into(),
+                                    version: Version::default(),
+                                    size: 0,
+                                    modified: 0,
+                                }],
+                                next: Some("p2".into()),
+                            })
+                        }
+                        Some("p2") => {
+                            if self.page2_calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                                return Err(Error::Unavailable);
+                            }
+                            Ok(Listing {
+                                prefixes: Vec::new(),
+                                objects: vec![Meta {
+                                    key: "p/target".into(),
+                                    version: Version::default(),
+                                    size: 0,
+                                    modified: 0,
+                                }],
+                                next: None,
+                            })
+                        }
+                        other => panic!("unexpected cursor {other:?}"),
+                    }
+                }
+            }
+            fn put(
+                &self,
+                _: &str,
+                _: Bytes,
+                _: PutMode,
+            ) -> impl Future<Output = Result<Version, Error>> + Send {
+                async { Err(Error::Unavailable) }
+            }
+            fn delete(&self, _: &str) -> impl Future<Output = Result<(), Error>> + Send {
+                async { Ok(()) }
+            }
+            fn now(&self) -> u64 {
+                0
+            }
+            fn pause(&self, _: u32) -> impl Future<Output = ()> + Send {
+                async {}
+            }
+            fn ratchet(&self) -> &formats::Ratchet {
+                &self.ratchet
+            }
+        }
+        let bucket = FlakyPage {
+            page1_calls: AtomicUsize::new(0),
+            page2_calls: AtomicUsize::new(0),
+            ratchet: formats::Ratchet::current(),
+        };
+        assert_eq!(block_on(list_any(&bucket, "p/", &|k| k == "p/target")), Ok(true));
+        assert_eq!(
+            bucket.page1_calls.load(Ordering::Relaxed),
+            1,
+            "page 1 must not be re-fetched when page 2 fails transiently"
+        );
+        assert_eq!(bucket.page2_calls.load(Ordering::Relaxed), 2);
     }
 }
