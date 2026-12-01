@@ -1854,25 +1854,24 @@ pub async fn delete_on(
                 upload::blocking(|| deleted_ephemeral_parent_origin(host_ctx, path))
                     .map_err(Error::new)?
         {
-            let opened_bucket = match bucket {
-                Some(_) => None,
-                None => match bucket_url {
-                    Some(url) => Some(
-                        bucket_loaded_on(host_ctx, &url)
-                            .await
-                            .with_context(|| format!("opening bucket {url}"))
-                            .map_err(Error::new)?,
-                    ),
-                    None => {
-                        return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
-                            "ephemeral fork {cell} at {} has pending checkpoint and no bucket URL",
-                            path.display()
-                        ))));
-                    }
-                },
+            // Always prefer the bucket URL recorded in `store.deleted` over any caller-supplied
+            // fallback bucket (e.g. `DeleteCell`'s default bucket after `store` was renamed away)
+            // so we never check the wrong bucket for an active reference (review 342 #2048).
+            let opened_bucket = match bucket_url {
+                Some(url) => Some(
+                    bucket_loaded_on(host_ctx, &url)
+                        .await
+                        .with_context(|| format!("opening bucket {url}"))
+                        .map_err(Error::new)?,
+                ),
+                None => None,
             };
-            let target_bucket =
-                bucket.or(opened_bucket.as_deref()).expect("bucket or opened_bucket is present");
+            let Some(target_bucket) = opened_bucket.as_deref().or(bucket) else {
+                return Err(Error::new(anyhow::Error::new(Errno::EBUSY).context(format!(
+                    "ephemeral fork {cell} at {} has pending checkpoint and no bucket URL",
+                    path.display()
+                ))));
+            };
             let has_ref =
                 bucket_cell::lifecycle::has_ephemeral_reference(target_bucket, origin, cell)
                     .await

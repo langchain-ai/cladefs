@@ -701,6 +701,7 @@ fn cell_id(tenant: u64, cell: u64) -> Result<cladefs_core::CellId, Status> {
 
 /// Best-effort removal of a failed staging directory under `daemon`.
 async fn cleanup_staging(daemon: &Daemon, staging: PathBuf) {
+    cells::remove_upload_interval(daemon, &staging);
     let local = Arc::clone(daemon.host.local());
     // Best-effort cleanup after an earlier failure; the primary error is returned to the caller.
     let _ = cells::blocking(move || {
@@ -825,6 +826,7 @@ async fn commit_staged(
     staging: PathBuf,
 ) -> Result<PathBuf, Status> {
     let pool = Arc::clone(disk_pool_of(daemon)?);
+    let final_path = crate::disks::DiskPool::cell_path(&disk, made);
     let staging_for_commit = staging.clone();
     match cells::blocking(move || pool.commit_staged(&disk, made, &staging_for_commit)).await {
         Ok(final_path) => {
@@ -832,7 +834,22 @@ async fn commit_staged(
             Ok(final_path)
         }
         Err(err) => {
-            cleanup_staging(daemon, staging).await;
+            // If the atomic rename succeeded before parent-dir `sync_dir` failed, migrate the
+            // upload interval override to `final_path` so the published cell does not lose it;
+            // otherwise remove the staging override when discarding `staging` (review 342 #2049).
+            let staging_check = staging.clone();
+            let final_check = final_path.clone();
+            let published = cells::blocking(move || {
+                Ok(!cells::exists(&staging_check)? && cells::exists(&final_check)?)
+            })
+            .await
+            // Best-effort probe during error recovery; primary `commit_staged` error is returned.
+            .unwrap_or(false);
+            if published {
+                cells::move_upload_interval(daemon, &staging, &final_path);
+            } else {
+                cleanup_staging(daemon, staging).await;
+            }
             Err(status(err))
         }
     }

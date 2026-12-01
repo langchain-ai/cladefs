@@ -4848,6 +4848,27 @@ pub(super) mod target {
                 Err(Errno::EBUSY),
                 "store.deleted fork with pending local-checkpoint must be refused with fresh journal"
             );
+            // #2048: `DeleteCell` passing a different default bucket (e.g. an empty fallback
+            // bucket B after `store` was renamed) must still check the bucket URL recorded in
+            // `store.deleted` and refuse with `EBUSY`.
+            let other_bucket_dir = root.join("other-bucket");
+            std::fs::create_dir_all(&other_bucket_dir).unwrap();
+            let other_bucket = runtime
+                .block_on(cladefs_core::host_cell::bucket_loaded_on(
+                    &fresh_daemon.host,
+                    &format!("file://{}", other_bucket_dir.display()),
+                ))
+                .unwrap();
+            let del_wrong_bucket = runtime.block_on(cladefs_core::OpenCell::delete_on(
+                &fresh_daemon.host,
+                &other_copy,
+                Some(&other_bucket),
+            ));
+            assert_eq!(
+                del_wrong_bucket.err().and_then(|err| err.errno()),
+                Some(Errno::EBUSY),
+                "DeleteCell with a different default bucket must still check store.deleted's bucket"
+            );
             assert!(other_copy.exists(), "refused pending-retirement fork must stay on disk");
 
             // #2023: An empty unmarked directory (as left by a failed final `rmdir` in

@@ -1423,6 +1423,16 @@ pub(super) fn move_upload_interval(daemon: &Daemon, from: &Path, to: &Path) {
     }
 }
 
+/// Removes any per-cell upload interval override recorded under `path` (e.g. when a staged cell
+/// creation is discarded on error, review 342 #2049).
+pub(super) fn remove_upload_interval(daemon: &Daemon, path: &Path) {
+    daemon
+        .upload_intervals
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&cell_dir_key(path));
+}
+
 /// cladefs: forks the version `version` of `cell` on `daemon` directly into
 /// `parent_dir/<CHILD_PADDED>`, returning the new ephemeral cell ID and its final path.
 pub(super) async fn fork_ephemeral_of_version_in(
