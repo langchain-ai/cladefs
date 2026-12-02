@@ -3014,9 +3014,10 @@ impl Connection {
         let open_cell = match (there, how) {
             (Some(open_cell), _) => open_cell,
             // cladefs: or where a cell's making was left unmade, its host crashing, which is no
-            // cell: removed first, as deleting it would (TASK-79.84).
+            // cell: retire any published bucket child and remove it first (TASK-79.84, review 425
+            // #2631).
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
-                local_cell::upload::blocking(|| cells::removed_if_unmade_on(&daemon.host, path))?;
+                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
                 // cladefs: a restore's fork, made and opened syncing nothing: durable by its first
                 // flush or its close, before any commit of its VM is (board 7420, the user's
@@ -3080,7 +3081,7 @@ impl Connection {
                 open_cell
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
-                local_cell::upload::blocking(|| cells::removed_if_unmade_on(&daemon.host, path))?;
+                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let new = cells::New {
                     capacity: *capacity,
                     kind: *kind,

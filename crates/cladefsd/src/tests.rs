@@ -2662,6 +2662,49 @@ fn restores_are_of_the_capacity_they_ask_for() {
         live_heads_after, live_heads_before,
         "failed restore growth must retire the bucket child head instead of leaving it live"
     );
+
+    // Review 425 #2631: if a previous failed fork left both `store` (a live published bucket
+    // child) and an `unmade` marker on disk (e.g. local FS went read-only before close/cleanup),
+    // retrying `OPEN_FORK` at that path must retire the orphaned bucket child BEFORE creating the
+    // replacement fork.
+    let unmade_retry_dst = dir.path().join("disk-unmade-retry");
+    let first_child =
+        CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 24).unwrap();
+    let old_child_id =
+        cladefs_core::CellId { tenant: first_child.tenant(), id: first_child.cell() };
+    drop(first_child);
+    control(async {
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&unmade_retry_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        // Simulate an unsettled `unmade` marker left behind alongside the published `store`.
+        std::fs::write(unmade_retry_dst.join("unmade"), b"").unwrap();
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_some(),
+            "old published child head must be live before retry"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let replacement =
+        CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
+    assert_eq!(replacement.capacity(), 1 << 25);
+    assert_ne!(replacement.cell(), old_child_id.id);
+    drop(replacement);
+    control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_none(),
+            "retrying OPEN_FORK over an unmade published child must retire the old bucket head"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
 }
 
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
