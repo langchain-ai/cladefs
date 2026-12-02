@@ -97,19 +97,33 @@ pub struct UnkernelRuntime {
 
 impl UnkernelRuntime {
     /// Resolves runtime paths from environment variables (`CLADEFS_NODE_BIN`, `UNKERNEL_DIR`,
-    /// optional `CLADEFS_UNKERNEL_WORKER` and `CLADEFS_NODE_DAX_ADDON`), defaulting
-    /// `worker_script` to this workspace's `crates/cladefs_node_dax/libmachine-worker.mjs`.
+    /// optional `CLADEFS_UNKERNEL_WORKER` and `CLADEFS_NODE_DAX_ADDON`), automatically falling
+    /// back to this workspace's in-tree patched Node binary (`target/node-wasm-dax/out/node`,
+    /// built by `scripts/build-node-wasm-dax.sh`) and `crates/cladefs_node_dax/libmachine-worker.mjs`.
     pub fn from_env() -> Result<Self, UnkernelError> {
-        let node_bin = std::env::var_os("CLADEFS_NODE_BIN")
-            .map(PathBuf::from)
-            .ok_or_else(|| UnkernelError::InvalidConfig("CLADEFS_NODE_BIN is not set".into()))?;
+        let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let node_bin = match std::env::var_os("CLADEFS_NODE_BIN") {
+            Some(p) => PathBuf::from(p),
+            None => {
+                let candidates = [
+                    workspace_root.join("target/node-wasm-dax/out/node"),
+                    workspace_root.join("target/node-wasm-dax/src/out/Release/node"),
+                ];
+                candidates.into_iter().find(|p| p.exists()).ok_or_else(|| {
+                    UnkernelError::InvalidConfig(
+                        "CLADEFS_NODE_BIN is not set and target/node-wasm-dax/out/node does not \
+                         exist (build it with scripts/build-node-wasm-dax.sh)"
+                            .into(),
+                    )
+                })?
+            }
+        };
         let unkernel_dir = std::env::var_os("UNKERNEL_DIR")
             .map(PathBuf::from)
             .ok_or_else(|| UnkernelError::InvalidConfig("UNKERNEL_DIR is not set".into()))?;
         let worker_script = match std::env::var_os("CLADEFS_UNKERNEL_WORKER") {
             Some(p) => PathBuf::from(p),
-            None => PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../cladefs_node_dax/libmachine-worker.mjs"),
+            None => workspace_root.join("crates/cladefs_node_dax/libmachine-worker.mjs"),
         };
         let addon_path = std::env::var_os("CLADEFS_NODE_DAX_ADDON").map(PathBuf::from);
         Ok(Self { node_bin, unkernel_dir, worker_script, addon_path })
