@@ -128,6 +128,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         );
     }
     daemon.draining.send_replace(true);
+    daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {

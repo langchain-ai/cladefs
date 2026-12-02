@@ -379,6 +379,10 @@ impl OpenCell {
         opening: Opening,
     ) -> Result<Self, Error> {
         let origin = forked.as_ref().filter(|_| opening.guest).map(|f| f.origin);
+        let forked_origin = forked
+            .as_ref()
+            .map(|f| f.origin)
+            .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
         let made = local_cell::upload::blocking(|| -> Result<_, Error> {
             opening.host.cache().relieve_pressure();
@@ -439,6 +443,7 @@ impl OpenCell {
             host,
             evidence,
             hydration,
+            forked_origin,
             arenas,
             forked_from,
             local,

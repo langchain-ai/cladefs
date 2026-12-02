@@ -238,6 +238,10 @@ pub struct OpenCell {
     /// cladefs: RAII membership guard for the host-wide adaptive [`crate::hydrate::HostHydrator`]
     /// keyed by parent version [`bucket_cell::layout::Origin`] (board 15562).
     hydration: Option<crate::hydrate::ForkGuard>,
+    /// cladefs: parent/version [`bucket_cell::layout::Origin`] for forks and read-only version
+    /// stores (even when `guest == false`), enabling explicit [`OpenCell::warm_base`] pre-warming
+    /// ahead of guest opens (board 15656).
+    forked_origin: Option<bucket_cell::layout::Origin>,
     /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
     /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
     opening: CellRwLock<()>,
@@ -562,13 +566,18 @@ impl OpenCell {
         self.closed = true;
     }
 
-    /// Best-effort control hook: pushes this forked cell's parent version `Origin` straight to
+    /// Best-effort control hook: pushes this forked cell's or kept version's `Origin` straight to
     /// Stage 2 full `PartCache` hydration (subject to disk-pressure and capacity guardrails,
-    /// board 15562). Returns `false` if this cell is not a guest fork or has no `PartCache`.
+    /// board 15562, board 15656). Returns `false` if this cell has no version origin or no
+    /// `PartCache`.
     pub fn warm_base(&self) -> bool {
-        self.hydration
-            .as_ref()
-            .is_some_and(|guard| self.host.hydrator().warm_origin(guard.origin()))
+        if let Some(guard) = self.hydration.as_ref() {
+            return self.host.hydrator().warm_origin(guard.origin());
+        }
+        if let Some(origin) = self.forked_origin {
+            return self.host.hydrator().warm_origin_with(origin, &self.local, &self.fetcher);
+        }
+        false
     }
 
     /// The size of the blocks extents are read and written in.

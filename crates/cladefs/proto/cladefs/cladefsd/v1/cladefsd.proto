@@ -98,6 +98,10 @@ service Cladefsd {
   // made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
   // full, as CreateCell.
   rpc ForkCell(ForkCellRequest) returns (ForkCellResponse);
+  // Best-effort hint: schedules background Stage 2 whole-segment hydration of a version's parent
+  // segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
+  // and capacity guardrails; returns immediately once scheduled.
+  rpc WarmVersion(WarmVersionRequest) returns (WarmVersionResponse);
   // cladefs: serves a VM's guest memory as Firecracker's `Mappings` memory backend (board 14698):
   // listens at `socket`, a path made for that VM alone, which Firecracker's `backend_path` names;
   // takes the one VM process that connects; and serves its memory from the memory cell
@@ -712,6 +716,32 @@ message ForkCellRequest {
   // lost with the host's disk, with no versions of its own. Of `version` alone
   // (INVALID_ARGUMENT otherwise); refused by a daemon keeping no ephemeral cells (ENOTSUP).
   optional bool persistent = 11;
+  // Best-effort hint: when true (and `version != 0`), schedules background Stage 2 whole-segment
+  // hydration of `(tenant, cell, version)` into this host's PartCache immediately (subject to
+  // disk-pressure and capacity guardrails; board 15656). Ignored when `version == 0` or no
+  // PartCache is configured.
+  optional bool warm = 12;
+}
+
+// Schedules best-effort background Stage 2 hydration of a version into this host's PartCache
+// (board 15656).
+message WarmVersionRequest {
+  // The cell's tenant (0 for the default tenant).
+  uint64 tenant = 1;
+  // The cell's ID.
+  uint64 cell = 2;
+  // The version to warm (must be non-zero).
+  uint64 version = 3;
+  // Optional target tenant for cross-tenant shared version access checks (0 / unset inherits
+  // `tenant`).
+  optional uint64 target_tenant = 4;
+}
+
+// Result of a best-effort WarmVersion request.
+message WarmVersionResponse {
+  // True if Stage 2 hydration was scheduled or is already active for this version; false if no
+  // PartCache is configured or the hydrator declined (e.g. origin table full).
+  bool scheduled = 1;
 }
 
 // Serves a VM's guest memory (ServeMemory).

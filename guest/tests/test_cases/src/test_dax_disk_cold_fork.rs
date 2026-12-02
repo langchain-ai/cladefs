@@ -368,6 +368,7 @@ RUN apk add --no-cache xfsprogs util-linux
         cladefsd: &Path,
         base: cladefs::CellId,
         version: u64,
+        warm: bool,
     ) -> anyhow::Result<cladefs::CellId> {
         let control = crate::common::control(cladefsd)?;
         let resp = control.call(async |client| {
@@ -376,6 +377,7 @@ RUN apk add --no-cache xfsprogs util-linux
                     tenant: base.tenant,
                     cell: base.id,
                     version,
+                    warm: warm.then_some(true),
                     ..Default::default()
                 })
                 .await
@@ -383,6 +385,7 @@ RUN apk add --no-cache xfsprogs util-linux
         Ok(cladefs::CellId { tenant: resp.tenant, id: resp.cell })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_phase_on_daemon(
         test_setup: &TestSetup,
         root: &Path,
@@ -393,10 +396,11 @@ RUN apk add --no-cache xfsprogs util-linux
         role: &str,
         files: usize,
         scatter_reads: usize,
+        warm: bool,
     ) -> anyhow::Result<()> {
         let before = scrape_metrics(daemon.metrics)?;
         let fork_start = Instant::now();
-        let fork = fork_version(&daemon.socket, base, version)?;
+        let fork = fork_version(&daemon.socket, base, version, warm)?;
         let fork_ms = fork_start.elapsed().as_secs_f64() * 1e3;
         let vm_elapsed =
             boot_vm(test_setup, root, phase, role, fork, &daemon.socket, files, scatter_reads)?;
@@ -596,6 +600,7 @@ RUN apk add --no-cache xfsprogs util-linux
                 "seq-1t",
                 files,
                 scatter_reads,
+                false,
             )?;
             d1.stop()?;
 
@@ -618,6 +623,7 @@ RUN apk add --no-cache xfsprogs util-linux
                 "scat-1t",
                 files,
                 scatter_reads,
+                false,
             )?;
             d2.stop()?;
 
@@ -640,8 +646,32 @@ RUN apk add --no-cache xfsprogs util-linux
                 "scat-4t",
                 files,
                 scatter_reads,
+                false,
             )?;
             d3.stop()?;
+
+            // --- Phase 3b: Fresh cold daemon, 4-thread scattered with ForkCell(warm=true) (board 15656) ---
+            let warmed_scat4_cache = dir.join("part-cache-cold-warmed-scat-4t");
+            let d3b = RunningDaemon::spawn(
+                &test_setup,
+                "cold-warmed-scat-4t-daemon",
+                &bucket_url,
+                &warmed_scat4_cache,
+                &latency_ms,
+            )?;
+            run_phase_on_daemon(
+                &test_setup,
+                &root,
+                &d3b,
+                base,
+                version,
+                "cold-warmed-scat-4t",
+                "scat-4t",
+                files,
+                scatter_reads,
+                true,
+            )?;
+            d3b.stop()?;
 
             // --- Phase 4a: Warm NVMe PartCache (from Phase 1), cold ExtentCache RAM, scattered 4t ---
             let d4a = RunningDaemon::spawn(
@@ -661,6 +691,7 @@ RUN apk add --no-cache xfsprogs util-linux
                 "scat-4t",
                 files,
                 scatter_reads,
+                false,
             )?;
             d4a.stop()?;
 
@@ -682,6 +713,7 @@ RUN apk add --no-cache xfsprogs util-linux
                 "seq-1t",
                 files,
                 scatter_reads,
+                false,
             )?;
 
             // --- Phase 5: Hot ExtentCache RAM (reusing running d4b daemon) ---
@@ -695,6 +727,7 @@ RUN apk add --no-cache xfsprogs util-linux
                 "scat-4t",
                 files,
                 scatter_reads,
+                false,
             )?;
             run_phase_on_daemon(
                 &test_setup,
@@ -706,6 +739,7 @@ RUN apk add --no-cache xfsprogs util-linux
                 "seq-1t",
                 files,
                 scatter_reads,
+                false,
             )?;
             d4b.stop()?;
 

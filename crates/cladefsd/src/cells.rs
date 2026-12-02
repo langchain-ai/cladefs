@@ -1429,6 +1429,20 @@ pub(super) async fn fork_of_version(
     local_cell::upload::blocking(|| local_cell::host_cell(&to)).map_err(|_| Errno::EIO)
 }
 
+/// Best-effort control hook: opens (or reuses) the kept version store for `(cell, version)` on
+/// `daemon` and schedules Stage 2 whole-segment hydration into this host's `PartCache` ahead of
+/// guest forks/VMs (board 15656).
+pub(super) async fn warm_version(
+    daemon: &Arc<Daemon>,
+    cell: CellId,
+    version: u64,
+    tenant: Option<u64>,
+) -> Result<bool, Errno> {
+    let (_dir, kept, _opened) =
+        kept_version(daemon, (cell, version), OpenCell::BLOCK_SIZE as u64, tenant).await?;
+    Ok(kept.open_cell.warm_base())
+}
+
 /// Moves a per-cell upload-interval override from `from` to `to` after a staged cell directory is
 /// renamed into its canonical `DiskPool` path.
 pub(super) fn move_upload_interval(daemon: &Daemon, from: &Path, to: &Path) {

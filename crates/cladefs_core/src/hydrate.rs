@@ -344,8 +344,18 @@ struct OriginState {
     cancel_tx: watch::Sender<u64>,
     /// Set by `forget` (shredding/revocation) to abort active hydration immediately.
     cancelled: bool,
-    /// Explicit warm hint (`warm_origin`) bypassing demand-miss thresholds.
+    /// Explicit warm hint (`warm_origin` / `warm_origin_with`) bypassing demand-miss thresholds.
     warm_hint: bool,
+    /// Temporary `(LocalCell, HostFetcher)` hold for explicit `WarmVersion` / `ForkCell(warm)`
+    /// pre-warming started when `active_forks == 0` (board 15656). `local` is dropped as soon as
+    /// `BuildStage2Plan` snapshots the segment list; the whole hold clears in `reset_run` and
+    /// `forget`.
+    warm_hold: Option<WarmHold>,
+}
+
+struct WarmHold {
+    local: Option<Arc<LocalCell<HostDir>>>,
+    fetcher: Arc<HostFetcher>,
 }
 
 impl OriginState {
@@ -378,6 +388,7 @@ impl OriginState {
             cancel_tx,
             cancelled: false,
             warm_hint: false,
+            warm_hold: None,
         }
     }
 
@@ -405,8 +416,20 @@ impl OriginState {
         found
     }
 
+    /// Live `(LocalCell, HostFetcher)` suitable for building a Stage 2 segment plan: prefers an
+    /// active guest fork, falling back to an explicit `warm_hold` (board 15656).
+    fn live_plan_source(&mut self) -> Option<(Arc<LocalCell<HostDir>>, Arc<HostFetcher>)> {
+        self.live_fork().or_else(|| {
+            self.warm_hold
+                .as_ref()
+                .and_then(|h| h.local.as_ref().map(|l| (Arc::clone(l), Arc::clone(&h.fetcher))))
+        })
+    }
+
     fn live_fetcher(&mut self) -> Option<Arc<HostFetcher>> {
-        self.live_fork().map(|(_, fetcher)| fetcher)
+        self.live_fork()
+            .map(|(_, fetcher)| fetcher)
+            .or_else(|| self.warm_hold.as_ref().map(|h| Arc::clone(&h.fetcher)))
     }
 
     /// Returns decayed carry-over `(bytes, segments)` from previously closed forks without
@@ -508,6 +531,7 @@ impl OriginState {
         self.stage2_all_keys.clear();
         self.stage2_incomplete = false;
         self.warm_hint = false;
+        self.warm_hold = None;
     }
 
     /// Resets the run AND clears accumulated miss history after completing hydration or hitting a
@@ -665,7 +689,9 @@ impl HostHydrator {
             if entry.active_forks == 0 {
                 entry.closed_at = Some(now);
                 entry.snapshot_carry_on_close(now, config);
-                entry.bump_cancel();
+                if entry.warm_hold.is_none() {
+                    entry.bump_cancel();
+                }
                 entry.notify.notify_one();
             }
         }
@@ -791,13 +817,81 @@ impl HostHydrator {
         true
     }
 
+    /// Best-effort control hook: schedules Stage 2 full `PartCache` hydration for `origin` even
+    /// when no guest fork is open yet (`active_forks == 0`, e.g. `WarmVersion` or
+    /// `ForkCell(warm = true)` at `t = 0`; board 15656). Holds `local` only until
+    /// `BuildStage2Plan` snapshots the segment list and `fetcher` until Stage 2 finishes, stops,
+    /// or is forgotten. Returns `true` if hydration was scheduled or is already active.
+    pub fn warm_origin_with(
+        self: &Arc<Self>,
+        origin: Origin,
+        local: &Arc<LocalCell<HostDir>>,
+        fetcher: &Arc<HostFetcher>,
+    ) -> bool {
+        if !fetcher.keeps_parts() || local.keys().is_revoked() {
+            return false;
+        }
+        let now = Instant::now();
+        let spawn_worker = {
+            let mut state = self.state.lock().unwrap();
+            let max_origins = state.config.max_origins;
+            let history_ttl = state.config.history_ttl;
+            if !state.origins.contains_key(&origin) {
+                if state.origins.len() >= max_origins {
+                    prune_inactive_origins(&mut state.origins, now, history_ttl, max_origins);
+                }
+                if state.origins.len() >= max_origins {
+                    return false;
+                }
+            }
+            let entry = state.origins.entry(origin).or_insert_with(OriginState::new);
+            if entry.cancelled && entry.worker_running {
+                return false;
+            }
+            entry.cancelled = false;
+            if entry.worker_running && (entry.stage == Stage::Full || entry.stage2_requested) {
+                return true;
+            }
+            entry.warm_hold =
+                Some(WarmHold { local: Some(Arc::clone(local)), fetcher: Arc::clone(fetcher) });
+            entry.warm_hint = true;
+            entry.stage2_requested = true;
+            entry.stage2_denied_capacity = false;
+            if entry.stage == Stage::Cold {
+                entry.stage = Stage::Ramp;
+                entry.stage1_started = Some(now);
+                self.metrics.promotions_stage1.fetch_add(1, Ordering::Relaxed);
+            }
+            entry.notify.notify_one();
+            if !entry.worker_running {
+                entry.worker_running = true;
+                Some(fetcher.runtime().clone())
+            } else {
+                None
+            }
+        };
+        if let Some(runtime) = spawn_worker {
+            let this = Arc::clone(self);
+            drop(runtime.spawn(async move {
+                this.run_origin_worker(origin).await;
+            }));
+        }
+        true
+    }
+
     /// Immediately cancels any active hydration for parent cells matching `scope` (called on key
     /// shredding / tenant revocation in `crate::bucket::forget_on` and `on_kms_revoked_on`).
     pub fn forget(&self, scope: impl Fn(CellId) -> bool) {
         let mut state = self.state.lock().unwrap();
         for (origin, entry) in state.origins.iter_mut() {
-            if scope(origin.parent) {
+            let matches_hold = entry
+                .warm_hold
+                .as_ref()
+                .and_then(|h| h.local.as_ref())
+                .is_some_and(|l| scope(l.description().cell));
+            if scope(origin.parent) || matches_hold {
                 entry.cancelled = true;
+                entry.warm_hold = None;
                 entry.bump_cancel();
                 entry.notify.notify_one();
             }
@@ -860,7 +954,7 @@ impl HostHydrator {
                 if entry.cancelled {
                     Self::finish_worker_locked(entry, &mut active_guard, true);
                     Action::Stop(StopReason::Forgotten)
-                } else if entry.active_forks == 0 {
+                } else if entry.active_forks == 0 && entry.warm_hold.is_none() {
                     let now = Instant::now();
                     let closed_at = entry.closed_at.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(*closed_at);
@@ -870,21 +964,12 @@ impl HostHydrator {
                     } else {
                         Action::SleepFor(config.close_grace - elapsed, entry.notify.clone())
                     }
-                } else {
-                    match entry.live_fork() {
-                        None => {
-                            Self::finish_worker_locked(entry, &mut active_guard, false);
-                            Action::ExitSilent
-                        }
-                        Some((_, fetcher)) if !fetcher.keeps_parts() => {
-                            Self::finish_worker_locked(entry, &mut active_guard, false);
-                            Action::ExitSilent
-                        }
-                        Some((local, fetcher))
-                            if entry.stage2_requested
-                                && !entry.stage2_denied_capacity
-                                && entry.stage2_plan.is_none() =>
-                        {
+                } else if entry.stage2_requested
+                    && !entry.stage2_denied_capacity
+                    && entry.stage2_plan.is_none()
+                {
+                    match entry.live_plan_source() {
+                        Some((local, fetcher)) if fetcher.keeps_parts() => {
                             let recent = entry.recent_segments.iter().cloned().collect();
                             Action::BuildStage2Plan {
                                 local,
@@ -894,7 +979,22 @@ impl HostHydrator {
                                 max_cache_pct: config.max_cache_pct,
                             }
                         }
-                        Some((_, fetcher)) if entry.stage == Stage::Full => {
+                        _ => {
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
+                            Action::ExitSilent
+                        }
+                    }
+                } else {
+                    match entry.live_fetcher() {
+                        None => {
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
+                            Action::ExitSilent
+                        }
+                        Some(fetcher) if !fetcher.keeps_parts() => {
+                            Self::finish_worker_locked(entry, &mut active_guard, false);
+                            Action::ExitSilent
+                        }
+                        Some(fetcher) if entry.stage == Stage::Full => {
                             let mut items = Vec::new();
                             if let Some(plan) = entry.stage2_plan.as_mut() {
                                 while items.len() < config.stage2_concurrency {
@@ -924,7 +1024,7 @@ impl HostHydrator {
                                 }
                             }
                         }
-                        Some((_, fetcher)) => {
+                        Some(fetcher) => {
                             // Stage 1: exponential concurrency ramp over recently touched segments.
                             let now = Instant::now();
                             let started = entry.stage1_started.get_or_insert(now);
@@ -1047,12 +1147,18 @@ impl HostHydrator {
                         self.metrics.record_stop(reason);
                         break;
                     }
-                    let segments = match local.inherited_bucket_segments() {
+                    // A kept version snapshot (`local.cell == origin.parent`) includes the
+                    // version's own segments; a live fork (`local.cell != origin.parent`) hydrates
+                    // only inherited parent/ancestor segments (board 15656).
+                    let segments_res = if local.description().cell == origin.parent {
+                        local.all_bucket_segments()
+                    } else {
+                        local.inherited_bucket_segments()
+                    };
+                    let segments = match segments_res {
                         Ok(segments) => segments,
                         Err(err) => {
-                            log::debug!(
-                                "cladefs: hydrator snapshot inherited_bucket_segments: {err}"
-                            );
+                            log::debug!("cladefs: hydrator snapshot bucket segments: {err}");
                             let mut state = self.state.lock().unwrap();
                             if let Some(entry) = state.origins.get_mut(&origin) {
                                 Self::finish_worker_locked(entry, &mut active_guard, false);
@@ -1119,6 +1225,11 @@ impl HostHydrator {
                     entry.stage2_all_keys = all_keys;
                     entry.stage2_incomplete = false;
                     entry.stage2_plan = Some(ordered.into_iter().collect());
+                    // Release the `LocalCell` hold immediately once the Stage 2 plan is built so
+                    // explicit `WarmVersion` never pins a closing version directory (board 15656).
+                    if let Some(hold) = entry.warm_hold.as_mut() {
+                        hold.local = None;
+                    }
                     entry.stage = Stage::Full;
                     self.metrics.promotions_stage2.fetch_add(1, Ordering::Relaxed);
                     active_guard.set_stage(Stage::Full);
@@ -1303,7 +1414,7 @@ impl HostHydrator {
             .unwrap()
             .origins
             .get(&origin)
-            .is_some_and(|e| !e.cancelled && e.active_forks > 0)
+            .is_some_and(|e| !e.cancelled && (e.active_forks > 0 || e.warm_hold.is_some()))
     }
 }
 
@@ -1455,12 +1566,13 @@ fn prune_inactive_origins(
     origins.retain(|_, entry| {
         entry.active_forks > 0
             || entry.worker_running
+            || entry.warm_hold.is_some()
             || entry.last_miss_at.is_some_and(|t| now.saturating_duration_since(t) < ttl)
     });
     if origins.len() >= max_origins {
         let mut inactive: Vec<(Option<Instant>, Origin)> = origins
             .iter()
-            .filter(|(_, e)| e.active_forks == 0 && !e.worker_running)
+            .filter(|(_, e)| e.active_forks == 0 && !e.worker_running && e.warm_hold.is_none())
             .map(|(&origin, e)| (e.last_miss_at, origin))
             .collect();
         inactive.sort_by_key(|(at, _)| *at);

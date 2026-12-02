@@ -1173,6 +1173,7 @@ impl Cladefsd for Control {
             ephemeral,
             target_tenant,
             persistent,
+            warm,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
@@ -1208,6 +1209,9 @@ impl Cladefsd for Control {
             .await
             .map_err(status)?;
             pool.register_cell(forked, final_path);
+            if warm == Some(true) {
+                let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+            }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
         let (disk, staging) = stage_for(&self.daemon, dest_tenant).await?;
@@ -1229,7 +1233,27 @@ impl Cladefsd for Control {
             }
         };
         let _ = commit_staged(&self.daemon, disk, forked, staging).await?;
+        if warm == Some(true) && version != 0 {
+            let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+        }
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
+    }
+
+    async fn warm_version(
+        &self,
+        request: Request<WarmVersionRequest>,
+    ) -> Result<Response<WarmVersionResponse>, Status> {
+        let WarmVersionRequest { tenant: of_tenant, cell, version, target_tenant } =
+            request.into_inner();
+        let of = cell_id(of_tenant, cell)?;
+        if version == 0 {
+            return Err(status(Errno::EINVAL));
+        }
+        let explicit_tenant = target_tenant.filter(|&t| t != 0);
+        let scheduled = cells::warm_version(&self.daemon, of, version, explicit_tenant)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(WarmVersionResponse { scheduled }))
     }
 
     async fn migrate_ephemeral_cell(

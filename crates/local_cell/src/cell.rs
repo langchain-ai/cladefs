@@ -1968,12 +1968,25 @@ impl<D: Dir> LocalCell<D> {
     /// holds, ordered by each key's earliest [`ExtentId`] (board 15562, review 372 #2225).
     /// Excludes private extents written by this child cell itself, performs zero disk I/O, and
     /// issues zero bucket `LIST`s.
+    /// Returns `(segment_key, live_extent_bytes)` for every bucket segment referenced by this
+    /// cell's inherited (parent/ancestor) extents, ordered by lowest extent ID (board 15562).
     pub fn inherited_bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+        self.bucket_segments(false)
+    }
+
+    /// Returns `(segment_key, live_extent_bytes)` for every bucket segment referenced by this
+    /// cell's extents (including the cell's own extents, for read-only version snapshots warmed
+    /// ahead of forks via `WarmVersion`; board 15656).
+    pub fn all_bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+        self.bucket_segments(true)
+    }
+
+    fn bucket_segments(&self, include_own: bool) -> Result<Vec<(String, u64)>, Error> {
         let own_cell_id = self.description().cell.id;
         let state = self.state()?;
         let mut by_key: HashMap<String, (ExtentId, u64)> = HashMap::new();
         for (extent, entry) in state.extents.iter() {
-            if extent.cell == own_cell_id {
+            if !include_own && extent.cell == own_cell_id {
                 continue;
             }
             if let Place::Bucket(location) = place_of(entry) {
