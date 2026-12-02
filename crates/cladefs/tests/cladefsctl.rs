@@ -372,17 +372,32 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
         let args: Vec<&Path> = args.iter().map(Path::new).collect();
         cladefsctl.run(&args)
     };
+    let west_key = "33".repeat(32);
+    let west_mk_id = extent_keys::kms::master::MasterKeys::parse(&west_key, "test")
+        .unwrap()
+        .newest()
+        .id()
+        .to_string();
     let root_details = ["--region", "home", "--master-key-id", "mk1"];
     let formatted = run(&[&["format-bucket", root.as_str()][..], &root_details].concat());
     assert_eq!(formatted, Ok("1\n".to_owned()));
     let east_details = ["--region", "us-east-1", "--kms", "aws-kms://us-east-1"];
     let added = run(&[&["add-bucket", root.as_str(), east.as_str()][..], &east_details].concat());
     assert_eq!(added, Ok("2\n".to_owned()));
-    let added =
-        run(&["add-bucket", &root, &west, "--region", "eu-west-1", "--endpoint", "https://e"]);
+    let added = run(&[
+        "add-bucket",
+        &root,
+        &west,
+        "--region",
+        "eu-west-1",
+        "--endpoint",
+        "https://e",
+        "--master-key-id",
+        &west_mk_id,
+    ]);
     assert_eq!(added, Ok("3\n".to_owned()));
     assert_eq!(run(&["add-bucket", &root, &east]), Ok("2\n".to_owned()));
-    run(&["format-bucket", &other]).unwrap();
+    run(&["format-bucket", &other, "--master-key-id", "mk-other"]).unwrap();
     let refused = run(&["add-bucket", &root, &other]).unwrap_err();
     assert!(refused.contains("the bucket is bucket 1 already"), "{refused}");
     assert!(refused.contains("EEXIST (errno 17)"), "{refused}");
@@ -396,7 +411,7 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
         "version 3\n\
          1 provider=file region=home url={root} master_key_id=mk1\n\
          2 provider=file region=us-east-1 url={east} kms=aws-kms://us-east-1\n\
-         3 provider=file region=eu-west-1 url={west} endpoint=https://e\n"
+         3 provider=file region=eu-west-1 url={west} endpoint=https://e master_key_id={west_mk_id}\n"
     );
     for bucket in [&root, &east, &west] {
         assert_eq!(run(&["buckets", bucket]), Ok(expected.clone()), "{bucket}");
@@ -407,15 +422,18 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
     assert_eq!(with_socket.run(&[Path::new("buckets"), Path::new(&root)]), Ok(expected));
     // A cell imported into `west`, through a daemon whose bucket it is, carries bucket 3 in its
     // ID's high bits (`east` pins an external aws-kms URL, which boot enforcement refuses without
-    // a matching KMS; `west` has no pinned KMS). Use a small 64 KiB raw image (`--fs raw`, aligned
-    // to 4 KiB / 16 KiB / 64 KiB host page sizes) so this test runs on both Linux and macOS
-    // (hotbed review 301 finding 1763).
+    // a matching KMS; `west` pins `west_mk_id`, satisfied by `CLADEFS_MASTER_KEY`). Use a small
+    // 64 KiB raw image (`--fs raw`, aligned to 4 KiB / 16 KiB / 64 KiB host page sizes) so this
+    // test runs on both Linux and macOS (hotbed review 301 finding 1763).
     {
         let image = dir.path().join("raw.img");
         std::fs::write(&image, vec![0x5Au8; 64 << 10]).unwrap();
         let host = dir.path().join("host");
         std::fs::create_dir(&host).unwrap();
-        let daemon = Cladefsctl::through_daemon(&host, &[("CLADEFSD_BUCKET", &west)]);
+        let daemon = Cladefsctl::through_daemon(
+            &host,
+            &[("CLADEFSD_BUCKET", &west), ("CLADEFS_MASTER_KEY", &west_key)],
+        );
         let imported = daemon
             .run(&[
                 Path::new("import"),
@@ -1361,6 +1379,170 @@ fn home_bucket_kms_pinning_and_mismatch_refusal() {
         &[("CLADEFSD_BUCKET", &bucket_mk_url), ("CLADEFS_MASTER_KEY", &key_a)],
         std::process::Stdio::inherit(),
     );
+}
+
+/// Hotbed review #424 regressions:
+/// - #2638: `format-bucket` refuses to create an unpinned root when no KMS/master key is given.
+/// - #2639: `format-bucket` refuses host-local `ca=`/`keys=` on `--kms` and strips them when
+///   auto-pinning from `[kms].url`.
+/// - #2637: `add-bucket` auto-pins `[buckets.<N>].CLADEFS_KMS` for the new member instead of the
+///   host default `[kms].url`.
+/// - #2634: `cladefsd` boot refuses a formatted bucket whose `buckets` registry is missing.
+/// - #2632: standalone `cladefsctl shred-tenant` respects TOML `[kms].url` on an unpinned bucket.
+#[test]
+fn review_424_kms_pinning_registry_and_standalone_shred() {
+    let dir = tempfile::tempdir().unwrap();
+    let mk_dir = |name: &str| {
+        let p = dir.path().join(name);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    };
+    let unpinned_bucket = mk_dir("unpinned");
+    let root_bucket = mk_dir("root");
+    let member_bucket = mk_dir("member");
+    let stripped_bucket = mk_dir("stripped");
+    let broken_bucket = mk_dir("broken");
+    let host_kms = mk_dir("host-kms");
+    let member_kms = mk_dir("member-kms");
+    let override_keys = dir.path().join("override-keys.txt");
+    std::fs::write(&override_keys, "").unwrap();
+
+    let file_url = |p: &Path| format!("file://{}", p.display());
+    let host_kms_url = format!("local://{}", host_kms.display());
+    let member_kms_url = format!("local://{}", member_kms.display());
+
+    // #2638: format-bucket with no KMS pin and no configured KMS must fail hard.
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args(["format-bucket", &file_url(&unpinned_bucket)])
+        .env_remove("CLADEFS_CONFIG")
+        .env_remove("CLADEFS_KMS")
+        .env_remove("CLADEFS_MASTER_KEY")
+        .env_remove("CLADEFS_MASTER_KEY_FILE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "unpinned format-bucket must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no KMS pin configured"), "{stderr}");
+
+    // #2639: explicit --kms with host-local ca=/keys= is refused.
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args([
+            "format-bucket",
+            &file_url(&stripped_bucket),
+            "--kms",
+            "openbao://vault.internal:8200/transit?ca=/etc/cladefs/ca.pem",
+        ])
+        .env_remove("CLADEFS_CONFIG")
+        .env_remove("CLADEFS_KMS")
+        .env_remove("CLADEFS_MASTER_KEY")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "explicit --kms with ca= must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("host-local file options"), "{stderr}");
+
+    // #2639: auto-pinning from [kms].url strips host-local keys= before storing in the registry.
+    let mut strip_cfg = cladefs::config::Config::default();
+    strip_cfg.kms.url = Some(format!("{host_kms_url}?keys={}", override_keys.display()));
+    let strip_cfg_path = common::write_config(&dir.path().join("strip.toml"), &strip_cfg);
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args([
+            "--config",
+            strip_cfg_path.to_str().unwrap(),
+            "format-bucket",
+            &file_url(&stripped_bucket),
+        ])
+        .env_remove("CLADEFS_KMS")
+        .env_remove("CLADEFS_MASTER_KEY")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "auto-pin strip failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed = Cladefsctl::with_env(&[])
+        .run(&[Path::new("buckets"), Path::new(&file_url(&stripped_bucket))])
+        .unwrap();
+    assert!(listed.contains(&format!("kms={host_kms_url}")), "{listed}");
+    assert!(!listed.contains("keys="), "host-local keys= leaked into registry: {listed}");
+
+    // #2637: add-bucket uses [buckets.2].CLADEFS_KMS rather than host default [kms].url.
+    let mut multi_cfg = cladefs::config::Config::default();
+    multi_cfg.kms.url = Some(host_kms_url.clone());
+    multi_cfg.buckets.insert(
+        2,
+        cladefs::config::BucketOverrideConfig {
+            env: [("CLADEFS_KMS".to_owned(), member_kms_url.clone())].into_iter().collect(),
+        },
+    );
+    let multi_cfg_path = common::write_config(&dir.path().join("multi.toml"), &multi_cfg);
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args([
+            "--config",
+            multi_cfg_path.to_str().unwrap(),
+            "add-bucket",
+            &file_url(&root_bucket),
+            &file_url(&member_bucket),
+        ])
+        .env_remove("CLADEFS_KMS")
+        .env_remove("CLADEFS_MASTER_KEY")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "add-bucket failed: {}", String::from_utf8_lossy(&out.stderr));
+    let listed = Cladefsctl::with_env(&[])
+        .run(&[Path::new("buckets"), Path::new(&file_url(&root_bucket))])
+        .unwrap();
+    assert!(
+        listed.contains(&format!(
+            "1 provider=file url={} kms={host_kms_url}",
+            file_url(&root_bucket)
+        )) && listed.contains(&format!(
+            "2 provider=file url={} kms={member_kms_url}",
+            file_url(&member_bucket)
+        )),
+        "expected root pinned to host_kms and member pinned to member_kms: {listed}"
+    );
+
+    // #2634: formatted bucket whose `buckets` registry is missing must fail hard at daemon boot.
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args(["format-bucket", &file_url(&broken_bucket), "--kms", &host_kms_url])
+        .env_remove("CLADEFS_CONFIG")
+        .env_remove("CLADEFS_KMS")
+        .env_remove("CLADEFS_MASTER_KEY")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "format broken failed: {}", String::from_utf8_lossy(&out.stderr));
+    std::fs::remove_file(broken_bucket.join("buckets")).unwrap();
+    let broken_host = mk_dir("broken-host");
+    let err = refused_to_start(
+        &broken_host,
+        &[("CLADEFSD_BUCKET", &file_url(&broken_bucket)), ("CLADEFS_KMS", &host_kms_url)],
+        None,
+    );
+    assert!(err.contains("no buckets registry"), "expected registry refusal: {err}");
+
+    // #2632: standalone shred-tenant with TOML [kms].url refuses to claim success on an unpinned
+    // external-KMS bucket (instead of ignoring [kms].url and publishing TenantShredded).
+    let mut shred_cfg = cladefs::config::Config::default();
+    shred_cfg.kms.url = Some(host_kms_url.clone());
+    let shred_cfg_path = common::write_config(&dir.path().join("shred.toml"), &shred_cfg);
+    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+        .args([
+            "--config",
+            shred_cfg_path.to_str().unwrap(),
+            "shred-tenant",
+            "--bucket",
+            &file_url(&unpinned_bucket),
+            "1",
+        ])
+        .env_remove("CLADEFS_KMS")
+        .env_remove("CLADEFS_MASTER_KEY")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "standalone shred-tenant on external-KMS bucket must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("is not under the bucket KMS"), "{stderr}");
 }
 
 /// board 14217: `cladefsd --doctor` says what the daemon's doctor finds of the host, a line a

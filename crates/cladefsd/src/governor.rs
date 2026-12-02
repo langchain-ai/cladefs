@@ -883,7 +883,7 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 /// and sets `min_ttl_ms` if zero, and provisions a zstd zram swap device (`MemTotal / 2`) if host
 /// swap is below the governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn setup_host() -> Result<(), String> {
+pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     use std::process::Command;
 
     struct ZramCleanup(Option<u32>);
@@ -922,7 +922,7 @@ pub fn setup_host() -> Result<(), String> {
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
         .ok_or_else(|| "setup-host: /proc/meminfo missing MemTotal/MemAvailable".to_owned())?;
-    let required = floor_for(limit(total), None);
+    let required = floor_for(limit(total), floor);
     let swap_total = swap_total_of(&meminfo);
     if swap_total >= required {
         log::info!(

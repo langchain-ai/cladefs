@@ -158,25 +158,32 @@ static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> anyhow::Result<()> {
     use anyhow::Context;
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    if raw_args.first().map(String::as_str) == Some("--setup-host") {
-        cladefs::cladefsd::logging::to_stderr()?;
-        return setup_host();
-    }
     if raw_args.first().map(String::as_str) == Some("--doctor") {
         cladefs::cladefsd::logging::to_stderr()?;
         return doctor(&raw_args[1..]);
     }
-    let (config_path, token_override) = parse_args(&raw_args)?;
-    let config_path = config_path
-        .or_else(|| {
-            std::env::var_os(cladefs_config::CONFIG_ENV)
-                .filter(|v| !v.is_empty())
-                .map(std::path::PathBuf::from)
-        })
-        .context(
-            "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host | \
-             cladefsd --doctor [--config PATH | MEMORY_BYTES] (or set CLADEFS_CONFIG=PATH)",
-        )?;
+    let (config_path, token_override, is_setup_host) = parse_args(&raw_args)?;
+    let config_path = config_path.or_else(|| {
+        std::env::var_os(cladefs_config::CONFIG_ENV)
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    if is_setup_host {
+        cladefs::cladefsd::logging::to_stderr()?;
+        let floor = match config_path {
+            Some(path) => {
+                let cfg =
+                    cladefs_config::Config::from_toml_file(&path).map_err(anyhow::Error::msg)?;
+                cfg.memory.floor.map(cladefs_config::ByteSize::bytes)
+            }
+            None => None,
+        };
+        return setup_host(floor);
+    }
+    let config_path = config_path.context(
+        "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host [--config PATH] | \
+         cladefsd --doctor [--config PATH | MEMORY_BYTES] (or set CLADEFS_CONFIG=PATH)",
+    )?;
     let mut cfg =
         cladefs_config::Config::from_toml_file(&config_path).map_err(anyhow::Error::msg)?;
     if let Some(token) = token_override {
@@ -228,13 +235,18 @@ fn main() -> anyhow::Result<()> {
 }
 
 #[cfg(not(madsim))]
-fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Option<u64>)> {
+fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Option<u64>, bool)> {
     use anyhow::Context as _;
     let mut config_path = None;
     let mut token = None;
+    let mut is_setup_host = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--setup-host" => {
+                is_setup_host = true;
+                i += 1;
+            }
             "--config" | "-c" => {
                 let path = args.get(i + 1).context("--config requires a TOML file path")?;
                 config_path = Some(std::path::PathBuf::from(path));
@@ -265,21 +277,24 @@ fn parse_args(args: &[String]) -> anyhow::Result<(Option<std::path::PathBuf>, Op
             other => {
                 anyhow::bail!(
                     "unexpected argument {other:?}; usage: cladefsd --config PATH [--token N] | \
-                     cladefsd --setup-host | cladefsd --doctor [--config PATH | MEMORY_BYTES]"
+                     cladefsd --setup-host [--config PATH] | cladefsd --doctor [--config PATH | MEMORY_BYTES]"
                 );
             }
         }
     }
-    Ok((config_path, token))
+    Ok((config_path, token, is_setup_host))
 }
 
-/// `cladefsd --setup-host`: the host's settings the memory governor needs (Linux's).
+/// `cladefsd --setup-host [--config PATH]`: the host's settings the memory governor needs (Linux's).
 #[cfg(not(madsim))]
-fn setup_host() -> anyhow::Result<()> {
+fn setup_host(floor: Option<u64>) -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    return cladefs::cladefsd::governor::setup_host().map_err(anyhow::Error::msg);
+    return cladefs::cladefsd::governor::setup_host(floor).map_err(anyhow::Error::msg);
     #[cfg(not(target_os = "linux"))]
-    anyhow::bail!("cladefsd --setup-host: the memory governor's host settings are Linux's")
+    {
+        let _ = floor;
+        anyhow::bail!("cladefsd --setup-host: the memory governor's host settings are Linux's")
+    }
 }
 
 #[cfg(not(madsim))]

@@ -77,23 +77,40 @@ impl Vars {
         Ok(Self { vars, process: true, own: Vec::new() })
     }
 
-    /// Combines the process's external/secret environment variables with structured TOML
-    /// overrides from [`cladefs_config::Config`] (`[kms]` and `[buckets.<N>]`), without mutating
-    /// the process environment.
+    /// Combines the process's secret and cloud-credential environment variables with structured
+    /// TOML overrides from [`cladefs_config::Config`] (`[kms]` and `[buckets.<N>]`), without
+    /// mutating the process environment (board 15645, review 424 #2636).
     ///
-    /// TOML values override any ambient variable of the same name (last-entry-wins in
-    /// [`Vars::get`]); omitted TOML fields inherit from the ambient environment (for example
-    /// `CLADEFS_MASTER_KEY`, `CLADEFS_MASTER_KEY_FILE` via systemd `LoadCredential`,
-    /// `CLADEFS_KMS_OPENBAO_TOKEN`, `AWS_*`, `GOOGLE_*`, `AZURE_*`, and
-    /// `CLADEFSD_BUCKET_<N>_<CRED>`).
+    /// Retired non-secret selector and trust-policy variables (`CLADEFS_KMS`, `CLADEFSD_KMS_LOCAL`,
+    /// `CLADEFSD_KMS_HOSTS`, `CLADEFSD_KMS_GCP_PROJECTS`, `CLADEFSD_KMS_AWS_ACCOUNTS`) are NOT
+    /// inherited from the ambient environment here — they come exclusively from TOML `[kms]` /
+    /// `[buckets.<N>]`, so empty TOML allowlists or a TOML bucket-KMS config can never be widened
+    /// or overridden by stale environment variables.
     pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Result<Self, String> {
-        let mut out = Self::from_env()?;
+        Self::from_config_and_iter(cfg, node_local::env::vars_os())
+    }
+
+    fn from_config_and_iter(
+        cfg: &cladefs_config::Config,
+        ambient: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> Result<Self, String> {
+        let mut vars = Vec::new();
+        for (name, value) in ambient {
+            let Some(name) = name.to_str().filter(|name| kept_ambient_for_config(name)) else {
+                continue;
+            };
+            let value = value.into_string().map_err(|value| {
+                value.into_encoded_bytes().zeroize();
+                format!("{name}: not text")
+            })?;
+            vars.push((name.to_owned(), Zeroizing::new(value)));
+        }
         for (name, value) in cfg.kms_and_bucket_vars() {
             if kept(&name) {
-                out.vars.push((name, Zeroizing::new(value)));
+                vars.push((name, Zeroizing::new(value)));
             }
         }
-        Ok(out)
+        Ok(Self { vars, process: true, own: Vec::new() })
     }
 
     /// `vars`, none of the process's: tests'.
@@ -180,6 +197,17 @@ impl std::fmt::Debug for Vars {
 fn kept(name: &str) -> bool {
     let name = unnumbered(name);
     GROUPS.iter().any(|group| group.contains(&name)) || OTHERS.contains(&name)
+}
+
+/// Whether ambient environment variable `name` is allowed to be inherited when loading from TOML
+/// ([`Vars::from_config_and_env`]): secrets and cloud credentials only, excluding retired KMS URL
+/// selectors (`CLADEFS_KMS`) and trust allowlists (`CLADEFSD_KMS_*`; review 424 #2636).
+fn kept_ambient_for_config(name: &str) -> bool {
+    let bare = unnumbered(name);
+    if bare == KMS_VAR || OTHERS.contains(&bare) {
+        return false;
+    }
+    GROUPS.iter().any(|group| group.contains(&bare))
 }
 
 /// `name` without a numbered bucket's prefix (`CLADEFSD_BUCKET_<digits>_`), if it has one.
@@ -320,5 +348,30 @@ mod tests {
         assert!(two.owns(GROUPS[0]) && two.owns(GROUPS[4]) && !two.owns(GROUPS[1]));
         assert!(three.owns(GROUPS[1]) && !three.owns(GROUPS[0]) && !three.owns(GROUPS[4]));
         assert!(!two.reads_process(GROUPS[1]), "not the process's: Vars::new's");
+    }
+
+    #[test]
+    fn from_config_and_env_ignores_retired_kms_trust_and_url_env_vars() {
+        let mut cfg = cladefs_config::Config::default();
+        cfg.kms.allowed_hosts = vec!["vault.trusted:8200".to_owned()];
+        let ambient = [
+            ("CLADEFS_KMS", "local:///evil"),
+            ("CLADEFSD_KMS_LOCAL", "1"),
+            ("CLADEFSD_KMS_HOSTS", "vault.evil:8200"),
+            ("CLADEFSD_KMS_GCP_PROJECTS", "evil-proj"),
+            ("CLADEFSD_KMS_AWS_ACCOUNTS", "999999999999"),
+            ("CLADEFS_MASTER_KEY", "aa"),
+            ("AWS_SECRET_ACCESS_KEY", "sec"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
+        let vars = Vars::from_config_and_iter(&cfg, ambient).unwrap();
+        assert_eq!(vars.get("CLADEFS_KMS"), None);
+        assert_eq!(vars.get("CLADEFSD_KMS_LOCAL"), None);
+        assert_eq!(vars.get("CLADEFSD_KMS_HOSTS"), Some("vault.trusted:8200"));
+        assert_eq!(vars.get("CLADEFSD_KMS_GCP_PROJECTS"), None);
+        assert_eq!(vars.get("CLADEFSD_KMS_AWS_ACCOUNTS"), None);
+        assert_eq!(vars.get("CLADEFS_MASTER_KEY"), Some("aa"));
+        assert_eq!(vars.get("AWS_SECRET_ACCESS_KEY"), Some("sec"));
     }
 }

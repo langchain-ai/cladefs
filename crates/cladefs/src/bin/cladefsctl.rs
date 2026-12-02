@@ -1717,18 +1717,28 @@ mod cli {
         }
 
         /// cladefs: does what it does to buckets, and prints what it says (TASK-633.9).
-        fn on_buckets(self, cfg: &cladefs_config::Config) -> anyhow::Result<()> {
+        fn on_buckets(self, _cfg: &cladefs_config::Config) -> anyhow::Result<()> {
             let printable = |err: cladefs::Error| anyhow::anyhow!("{err:#}");
             match self {
-                Self::FormatBucket { url, mut details } => {
-                    fill_kms_pin(&mut details, cfg)?;
-                    let identity = cladefs::bucket::format_bucket(&url, details).map_err(printable);
+                Self::FormatBucket { url, details } => {
+                    let identity = cladefs::bucket::format_bucket_on(
+                        cladefs::Host::process(),
+                        &url,
+                        details,
+                        true,
+                    )
+                    .map_err(printable);
                     println!("{}", identity.with_context(|| format!("formatting {url}"))?.number);
                 }
-                Self::AddBucket { root, url, mut details } => {
-                    fill_kms_pin(&mut details, cfg)?;
-                    let identity =
-                        cladefs::bucket::add_bucket(&root, &url, details).map_err(printable);
+                Self::AddBucket { root, url, details } => {
+                    let identity = cladefs::bucket::add_bucket_on(
+                        cladefs::Host::process(),
+                        &root,
+                        &url,
+                        details,
+                        true,
+                    )
+                    .map_err(printable);
                     let added =
                         identity.with_context(|| format!("adding {url} to {root}'s buckets"))?;
                     println!("{}", added.number);
@@ -2205,29 +2215,6 @@ mod cli {
             "under_pressure": disk.under_pressure,
             "dirty_budget_bytes": opt(disk.dirty_budget_bytes),
         })
-    }
-
-    /// Auto-populates `details.kms` or `details.master_key_id` from the loaded config/secret env
-    /// when neither `--kms` nor `--master-key-id` was explicitly passed on the CLI (board 15645).
-    fn fill_kms_pin(
-        details: &mut bucket_cell::identity::Details,
-        cfg: &cladefs_config::Config,
-    ) -> anyhow::Result<()> {
-        if details.kms.is_some() && details.master_key_id.is_some() {
-            bail!("--kms and --master-key-id are mutually exclusive");
-        }
-        if details.kms.is_some() || details.master_key_id.is_some() {
-            return Ok(());
-        }
-        let vars = extent_keys::kms::Vars::from_config_and_env(cfg).map_err(anyhow::Error::msg)?;
-        if let Some(url) = vars.get(extent_keys::kms::KMS_VAR) {
-            details.kms = Some(url.to_owned());
-        } else if let Some(keys) =
-            extent_keys::kms::master::MasterKeys::from_vars(&vars).map_err(anyhow::Error::msg)?
-        {
-            details.master_key_id = Some(keys.newest().id().to_string());
-        }
-        Ok(())
     }
 
     pub(super) fn main() -> anyhow::Result<()> {

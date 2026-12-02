@@ -87,7 +87,10 @@ for pair in "$@"; do
     out=$results/$label.tsv
     : > "$out"
     echo "== $label: timing" >&2
-    cat > "$dir/cladefs.toml" <<EOF
+    if grep -qa -- '--socket' "$bin/cladefsctl"; then
+        # Post-cutover unified TOML daemon and cladefsctl (board 15645).
+        {
+            cat <<EOF
 [daemon]
 vm_socket = "$dir/cladefsd.sock"
 control_socket = "$dir/cladefsd.control"
@@ -109,14 +112,28 @@ path = "$dir/stores"
 [telemetry]
 stats_file = "$results/$label-stats.txt"
 EOF
-    "$bin/cladefsd" --config "$dir/cladefs.toml" > "$results/$label-cladefsd.log" 2>&1 &
-    daemon=$!
+            if [[ -n ${CLADEFS_KMS:-} ]]; then
+                printf '\n[kms]\nurl = "%s"\n' "$CLADEFS_KMS"
+            fi
+        } > "$dir/cladefs.toml"
+        "$bin/cladefsd" --config "$dir/cladefs.toml" > "$results/$label-cladefsd.log" 2>&1 &
+        daemon=$!
+        ctl=("$bin/cladefsctl" --config "$dir/cladefs.toml")
+    else
+        # Pre-cutover baseline binary (env-var daemon and CLADEFSD_GRPC cladefsctl).
+        CLADEFSD_BUCKET="file://$dir/bucket/" CLADEFSD_TOKEN=1 \
+            CLADEFSD_ROOTS="$dir/stores" \
+            CLADEFSD_PART_CACHE="$dir/cache" CLADEFSD_GRPC="$dir/cladefsd.control" \
+            CLADEFSD_STATS="$results/$label-stats.txt" \
+            "$bin/cladefsd" "$dir/cladefsd.sock" $(( 8 << 30 )) > "$results/$label-cladefsd.log" 2>&1 &
+        daemon=$!
+        ctl=(env "CLADEFSD_GRPC=$dir/cladefsd.control" "$bin/cladefsctl")
+    fi
     for _ in {1..600}; do
         [[ -S $dir/cladefsd.control ]] && break
         kill -0 "$daemon" || { echo "$label: the daemon exited" >&2; exit 1; }
         sleep 0.1
     done
-    ctl=("$bin/cladefsctl" --socket "$dir/cladefsd.control")
     # timed STEP ITERATION COMMAND... runs COMMAND and records how long it took.
     timed() {
         local step=$1 iteration=$2 start end

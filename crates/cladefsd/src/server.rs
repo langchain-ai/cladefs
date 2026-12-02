@@ -1664,8 +1664,12 @@ fn roots(daemon: &Daemon) -> Option<Arc<[PathBuf]>> {
 }
 
 /// cladefs: returns the daemon's configured cell roots (populated from `[[disks]]` via
-/// `DiskPool` at boot, or `Daemon::configure_disks` in tests).
+/// `DiskPool` at boot, or `Daemon::configure_disks` in tests). Reads live roots from the
+/// `DiskPool` when present so disks that recover after a degraded boot become servable.
 pub(super) fn resolve_roots_on(daemon: &Daemon) -> Result<Option<Arc<[PathBuf]>>, String> {
+    if let Some(pool) = daemon.disk_pool() {
+        return Ok(Some(pool.cell_roots().into()));
+    }
     daemon.roots.get().cloned().unwrap_or(Ok(None))
 }
 

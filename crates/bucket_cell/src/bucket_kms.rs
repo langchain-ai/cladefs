@@ -705,6 +705,56 @@ impl<B: Bucket> HostKms<B> {
             Self::Bucket(kms) => Some(kms),
         }
     }
+
+    /// Verifies this already-selected host KMS against a formatted home bucket's registry entry
+    /// (review 424 #2635, #2639).
+    pub fn verify_home_entry(&self, entry: &identity::Entry) -> Result<(), String> {
+        match (entry.details.kms.as_deref(), entry.details.master_key_id.as_deref()) {
+            (Some(url), Some(master)) => Err(format!(
+                "bucket {} registry entry sets both kms ({url}) and master_key_id ({master})",
+                entry.number
+            )),
+            (Some(recorded_kms), None) => match self {
+                Self::Named(host_kms, _) => {
+                    if kms::portable_url(host_kms) != kms::portable_url(recorded_kms) {
+                        Err(format!(
+                            "home bucket {} pins KMS {recorded_kms:?}, but host configured \
+                             {host_kms:?}",
+                            entry.number
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Self::Bucket(_) => Err(format!(
+                    "home bucket {} pins external KMS {recorded_kms:?}, but host configured \
+                     bucket KMS (master key)",
+                    entry.number
+                )),
+            },
+            (None, Some(recorded_master)) => match self {
+                Self::Named(host_kms, _) => Err(format!(
+                    "home bucket {} pins bucket KMS master key {recorded_master:?}, but host \
+                     configured external KMS {host_kms:?}",
+                    entry.number
+                )),
+                Self::Bucket(bk) => {
+                    let keys = bk.keys();
+                    if keys.ids().iter().any(|held| held.to_string() == recorded_master) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "home bucket {} pins master key {recorded_master}, which this host has \
+                             not (it has {})",
+                            entry.number,
+                            keys.named_ids()
+                        ))
+                    }
+                }
+            },
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 /// Why a host has no KMS ([`from_env`]): neither variable gives one. Every cell is encrypted
@@ -760,7 +810,7 @@ pub fn for_home_bucket<B: Bucket>(
         )),
         (Some(recorded_kms), None) => {
             if let Some(host_kms) = vars.get(KMS_VAR) {
-                if host_kms != recorded_kms {
+                if kms::portable_url(host_kms) != kms::portable_url(recorded_kms) {
                     return Err(format!(
                         "home bucket {} pins KMS {recorded_kms:?}, but host configured {host_kms:?}",
                         entry.number
@@ -3087,9 +3137,23 @@ mod tests {
         let unpinned = entry_with(None, None);
         assert!(for_home_bucket(Some(&unpinned), &vars_of(&[]), open_bucket).is_err());
         let vars = vars_of(&[(MASTER_KEY_VAR.to_owned(), key_a)]);
-        assert!(matches!(
-            for_home_bucket(Some(&unpinned), &vars, open_bucket).unwrap(),
-            HostKms::Bucket(_)
-        ));
+        let host_bucket_kms = for_home_bucket(Some(&unpinned), &vars, open_bucket).unwrap();
+        assert!(matches!(host_bucket_kms, HostKms::Bucket(_)));
+
+        // 11. Host URL with host-local `keys=` option matches portable pin (review 424 #2639),
+        //     and `verify_home_entry` enforces matching/mismatched pins on an already-opened HostKms (#2635).
+        let keys_file = dir.path().join("override-keys.txt");
+        std::fs::write(&keys_file, "").unwrap();
+        let kms_a_with_local_opt = format!("{kms_a_url}?keys={}", keys_file.display());
+        let vars_local_opt = vars_of(&[(KMS_VAR.to_owned(), kms_a_with_local_opt)]);
+        let opened = for_home_bucket(Some(&pinned_kms), &vars_local_opt, open_bucket).unwrap();
+        assert!(matches!(opened, HostKms::Named(_, _)));
+        opened.verify_home_entry(&pinned_kms).unwrap();
+        assert!(opened.verify_home_entry(&entry_with(Some(&kms_b_url), None)).is_err());
+        assert!(opened.verify_home_entry(&pinned_key).is_err());
+        host_bucket_kms.verify_home_entry(&pinned_key).unwrap();
+        let id_b = MasterKeys::parse(&key_b, "test").unwrap().newest().id().to_string();
+        assert!(host_bucket_kms.verify_home_entry(&entry_with(None, Some(&id_b))).is_err());
+        assert!(host_bucket_kms.verify_home_entry(&pinned_kms).is_err());
     }
 }

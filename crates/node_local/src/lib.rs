@@ -17,6 +17,71 @@
 
 pub mod env;
 
+/// An `i32` configuration slot that is process-wide outside `--cfg madsim` and scoped per
+/// simulated node incarnation under `--cfg madsim` so co-located simulated hosts never overwrite
+/// each other's settings (review 424 #2646).
+pub struct NodeAtomicI32 {
+    #[cfg(not(madsim))]
+    value: std::sync::atomic::AtomicI32,
+    #[cfg(madsim)]
+    default: i32,
+    #[cfg(madsim)]
+    by_node:
+        std::sync::Mutex<Vec<((std::thread::ThreadId, Option<madsim::task::NodeId>, u64), i32)>>,
+}
+
+impl NodeAtomicI32 {
+    pub const fn new(default: i32) -> Self {
+        Self {
+            #[cfg(not(madsim))]
+            value: std::sync::atomic::AtomicI32::new(default),
+            #[cfg(madsim)]
+            default,
+            #[cfg(madsim)]
+            by_node: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn load(&self) -> i32 {
+        #[cfg(not(madsim))]
+        {
+            self.value.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        #[cfg(madsim)]
+        {
+            let key = Self::key();
+            self.by_node
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map_or(self.default, |(_, v)| *v)
+        }
+    }
+
+    pub fn store(&self, value: i32) {
+        #[cfg(not(madsim))]
+        {
+            self.value.store(value, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(madsim)]
+        {
+            let key = Self::key();
+            let mut map = self.by_node.lock().unwrap();
+            match map.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, slot)) => *slot = value,
+                None => map.push((key, value)),
+            }
+        }
+    }
+
+    #[cfg(madsim)]
+    fn key() -> (std::thread::ThreadId, Option<madsim::task::NodeId>, u64) {
+        let node = madsim::runtime::Handle::try_current().ok().map(|_| madsim::plugin::node());
+        (std::thread::current().id(), node, generation())
+    }
+}
+
 /// A simulated node, among those of every simulation the process ran: the thread its simulation
 /// runs on, and its node there.
 #[cfg(madsim)]

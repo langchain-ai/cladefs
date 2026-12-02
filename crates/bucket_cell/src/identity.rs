@@ -311,9 +311,23 @@ pub async fn add(
     new: &impl Bucket,
     details: Details,
 ) -> Result<(Identity, Registry), Error> {
+    let url = details.url.clone();
+    add_with::<Error>(root, root_details, new, url.as_deref(), |_| Ok(details.clone())).await
+}
+
+/// Like [`add`], resolving the new member's [`Details`] via `make_details(number)` for the exact
+/// allocated bucket number inside the registry CAS loop (review 424 #2637).
+#[cfg(feature = "full")]
+pub async fn add_with<E: From<Error>>(
+    root: &impl Bucket,
+    root_details: &Details,
+    new: &impl Bucket,
+    url: Option<&str>,
+    mut make_details: impl FnMut(u16) -> Result<Details, E>,
+) -> Result<(Identity, Registry), E> {
     let ours = format(root, root_details).await?;
     if ours.number != ROOT {
-        return Err(Error::NotRoot(ours.number));
+        return Err(Error::NotRoot(ours.number).into());
     }
     let root_gates = crate::gates::ensure_formatted(root).await?;
     let found = get(new).await?;
@@ -325,16 +339,17 @@ pub async fn add(
         let added = match found {
             Some(found) => (registry.buckets.iter())
                 .find(|entry| (entry.number, entry.id) == (found.number, found.id)),
-            None => registry.added(details.url.as_deref()),
+            None => registry.added(url),
         };
         if let Some(entry) = added {
             break (entry.clone(), registry);
         }
         if let Some(found) = found {
-            return Err(Error::Formatted(found.number));
+            return Err(Error::Formatted(found.number).into());
         }
         let number = registry.next()?;
-        let entry = Entry { number, id: root.random_u64(), details: details.clone() };
+        let details = make_details(number)?;
+        let entry = Entry { number, id: root.random_u64(), details };
         let mut changed = registry.clone();
         changed.format = layout::format_for_storage(root_gates.storage);
         changed.version = changed.version.checked_add(1).ok_or_else(|| {
@@ -345,7 +360,7 @@ pub async fn add(
         }
         changed.buckets.push(entry.clone());
         let bytes = layout::encode(&changed);
-        match bucket::update(root, layout::BUCKETS, bytes, &version).await? {
+        match bucket::update(root, layout::BUCKETS, bytes, &version).await.map_err(Error::from)? {
             Updated::Updated(_) => break (entry, changed),
             // Another's addition, first: the next number.
             Updated::Changed => {}
@@ -358,13 +373,16 @@ pub async fn add(
         number: entry.number,
         id: entry.id,
     };
-    match bucket::create(new, layout::IDENTITY, layout::encode(&identity)).await? {
+    match bucket::create(new, layout::IDENTITY, layout::encode(&identity))
+        .await
+        .map_err(Error::from)?
+    {
         Created::Created(_) => Ok((identity, registry)),
         Created::Exists(object) => match parse(&object.bytes)? {
             found if (found.number, found.id) == (identity.number, identity.id) => {
                 Ok((found, registry))
             }
-            found => Err(Error::Formatted(found.number)),
+            found => Err(Error::Formatted(found.number).into()),
         },
     }
 }

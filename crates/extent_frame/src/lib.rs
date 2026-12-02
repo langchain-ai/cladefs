@@ -184,25 +184,28 @@ const MAGIC_OF: [u8; 7] = *b"cladefs";
 /// named one, which names a frame of 3 or later as of 3, newer than its own.
 const MAGIC: [u8; 8] = *b"cladefs3";
 
-/// The zstd level parts are compressed at, unless configured via [`set_zstd_level`]
+/// The default zstd level parts are compressed at, unless configured via [`set_zstd_level`]
 /// (from TOML `[bucket].zstd_level`, TASK-29.4): the fastest, as sealing and closing segments
 /// wait for it. At 0, parts are stored raw, as before compression.
 #[cfg(feature = "crypto")]
-const LEVEL: i32 = 1;
+pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
 
 #[cfg(feature = "crypto")]
-static ZSTD_LEVEL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(LEVEL);
+const LEVEL: i32 = DEFAULT_ZSTD_LEVEL;
 
-/// Configures the zstd compression level for newly framed segments (0 = raw/uncompressed).
+#[cfg(feature = "crypto")]
+static ZSTD_LEVEL: node_local::NodeAtomicI32 = node_local::NodeAtomicI32::new(LEVEL);
+
+/// Configures the zstd compression level for newly framed segments on this host/node (0 = raw/uncompressed).
 #[cfg(feature = "crypto")]
 pub fn set_zstd_level(level: i32) {
-    ZSTD_LEVEL.store(level, std::sync::atomic::Ordering::Relaxed);
+    ZSTD_LEVEL.store(level);
 }
 
-/// The zstd level parts are compressed at ([`set_zstd_level`], or [`LEVEL`]).
+/// The zstd level parts are compressed at on this host/node ([`set_zstd_level`], or [`LEVEL`]).
 #[cfg(feature = "crypto")]
 fn level() -> i32 {
-    ZSTD_LEVEL.load(std::sync::atomic::Ordering::Relaxed)
+    ZSTD_LEVEL.load()
 }
 
 /// Pure-Rust Castagnoli (iSCSI) CRC32C lookup table, used in keyless wasm32 builds without
@@ -1054,21 +1057,35 @@ mod packing {
     /// a cell packs a segment's parts on threads of its own, each part read there, rather than all its
     /// data read on one thread first (TASK-336).
     pub struct PartPacker {
+        /// Compression level this packer's compressor was built for.
+        level: i32,
         /// None at level 0, which stores parts raw.
         compressor: Option<zstd::bulk::Compressor<'static>>,
     }
 
     impl Default for PartPacker {
         fn default() -> Self {
-            let compressor = (level() != 0)
-                .then(|| zstd::bulk::Compressor::new(level()).expect("zstd makes a compressor"));
-            Self { compressor }
+            let lvl = level();
+            let compressor = (lvl != 0)
+                .then(|| zstd::bulk::Compressor::new(lvl).expect("zstd makes a compressor"));
+            Self { level: lvl, compressor }
         }
     }
 
     impl PartPacker {
         pub fn new() -> Self {
             Self::default()
+        }
+
+        /// Rebuilds the cached zstd compressor if this node's configured zstd level changed
+        /// (review 424 #2646: pooled packers must track per-node compression settings).
+        fn sync_level(&mut self) {
+            let target = level();
+            if self.level != target {
+                self.level = target;
+                self.compressor = (target != 0)
+                    .then(|| zstd::bulk::Compressor::new(target).expect("zstd makes a compressor"));
+            }
         }
 
         /// `part`, part `index` of an object's data, packed, as [`Packer::push`] packs it: encrypted
@@ -1106,6 +1123,7 @@ mod packing {
 
         /// How `part` is stored, and its bytes compressed, if compressing shrinks it.
         fn compressed(&mut self, part: &[u8]) -> (Encoding, Option<Vec<u8>>) {
+            self.sync_level();
             let compressed =
                 self.compressor.as_mut().and_then(|compressor| pack_part(part, compressor));
             let encoding = if compressed.is_some() { Encoding::Zstd } else { Encoding::Raw };
@@ -1116,6 +1134,7 @@ mod packing {
         /// compressed, or raw if that is no smaller. What a cell samples a segment's parts by, to tell
         /// whether compressing them is worth writing it again (TASK-310). Encryption adds no byte.
         pub fn packed_len(&mut self, part: &[u8]) -> u64 {
+            self.sync_level();
             let compressor = self.compressor.as_mut();
             let packed = compressor.and_then(|compressor| pack_part(part, compressor));
             packed.map_or(part.len(), |packed| packed.len()) as u64

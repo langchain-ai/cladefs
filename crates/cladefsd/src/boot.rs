@@ -237,7 +237,9 @@ async fn load_home_bucket_metadata(
         Err(err) => anyhow::bail!("loading home bucket format gates: {err}"),
     }
 
-    // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645).
+    // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
+    // review 424 #2634): once an identity object exists, require a matching registry entry (both
+    // number and random ID) rather than silently treating incomplete metadata as unformatted.
     let identity = bucket_cell::identity::get(&*home_bucket.own())
         .await
         .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
@@ -246,8 +248,30 @@ async fn load_home_bucket_metadata(
     };
     let registry = bucket_cell::identity::registry(&*home_bucket.own())
         .await
-        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?;
-    Ok(registry.and_then(|reg| reg.bucket(identity.number).cloned()))
+        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
+                 refusing to boot with incomplete cluster metadata",
+                identity.number,
+                identity.id
+            )
+        })?;
+    let entry = registry.bucket(identity.number).ok_or_else(|| {
+        anyhow::anyhow!(
+            "home bucket {} has an identity object ({}) missing from its buckets registry: \
+             finish `cladefsctl add-bucket` before booting",
+            identity.number,
+            identity.id
+        )
+    })?;
+    bucket_cell::identity::verified(entry, Some(identity)).map_err(|err| {
+        anyhow::anyhow!(
+            "home bucket {} identity does not match its registry entry: {err}",
+            identity.number
+        )
+    })?;
+    Ok(Some(entry.clone()))
 }
 
 /// cladefs: what serves at `address`: a TCP listener bound there; under madsim, the address itself,

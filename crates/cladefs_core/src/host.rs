@@ -75,9 +75,9 @@ impl Host {
         if let Some(token) = cfg.daemon.token {
             self.token.store(token, Ordering::Relaxed);
         }
-        if let Some(level) = cfg.bucket.zstd_level {
-            extent_frame::set_zstd_level(level);
-        }
+        extent_frame::set_zstd_level(
+            cfg.bucket.zstd_level.unwrap_or(extent_frame::DEFAULT_ZSTD_LEVEL),
+        );
         if let Some(threads) = cfg.bucket.threads {
             self.local.set_bucket_threads(threads);
         }

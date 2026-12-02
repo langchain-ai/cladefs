@@ -207,6 +207,31 @@ pub fn from_url_with_files(
     }
 }
 
+/// Returns whether `url` carries host-local file query options (`ca=` or `keys=`) that
+/// [`Origin::Recorded`] rejects when read from a shared bucket registry (review 424 #2639).
+pub fn has_host_local_options(url: &str) -> bool {
+    let Some((_, query)) = url.split_once('?') else { return false };
+    query.split('&').any(|pair| {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        matches!(key, "ca" | "keys")
+    })
+}
+
+/// Strips host-local file query options (`ca=` and `keys=`) from a KMS URL so the remaining
+/// portable URL can be pinned in a shared bucket registry and matched against each host's local
+/// `[kms].url` (which may supply its own host-local `ca=`/`keys=` paths; review 424 #2639).
+pub fn portable_url(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else { return url.to_owned() };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(k, _)| k);
+            !matches!(key, "ca" | "keys")
+        })
+        .collect();
+    if kept.is_empty() { base.to_owned() } else { format!("{base}?{}", kept.join("&")) }
+}
+
 /// Checks whether a registry entry may reuse an already-open KMS of the same URL and credentials.
 /// The same URL parsers enforce the recorded origin on both a new instance and a reused one.
 pub fn check_recorded_url(url: &str, trust: &Trust) -> Result<(), String> {
@@ -271,4 +296,27 @@ pub enum Error {
     /// The KMS failed. What was asked may or may not have taken effect.
     #[error("tenant {tenant}: the KMS failed: {source}")]
     Io { tenant: u64, source: io::Error },
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::{has_host_local_options, portable_url};
+
+    #[test]
+    fn portable_url_strips_host_local_options_and_detects_them() {
+        assert!(!has_host_local_options("aws-kms://us-east-1"));
+        assert!(!has_host_local_options("openbao://vault:8200/transit?mount=cladefs"));
+        assert!(has_host_local_options("openbao://vault:8200/transit?ca=/etc/cladefs/ca.pem"));
+        assert!(has_host_local_options("aws-kms://us-east-1?keys=/etc/cladefs/keys.toml"));
+        assert_eq!(
+            portable_url("openbao://vault:8200/transit?ca=/etc/cladefs/ca.pem"),
+            "openbao://vault:8200/transit"
+        );
+        assert_eq!(
+            portable_url(
+                "openbao://vault:8200/transit?mount=cladefs&ca=/etc/ca.pem&keys=/etc/k.toml&key=t-{tenant}"
+            ),
+            "openbao://vault:8200/transit?mount=cladefs&key=t-{tenant}"
+        );
+    }
 }

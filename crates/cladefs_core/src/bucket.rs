@@ -112,18 +112,91 @@ fn on_buckets<T>(
     Ok(local_cell::upload::block_on(work)?.map_err(Failure::from)?)
 }
 
+/// Validates and (when omitted) auto-populates `details.kms` or `details.master_key_id` for
+/// bucket `number` from `vars` (board 15645, review 424 #2637, #2638, #2639).
+///
+/// - Rejects `--kms` + `--master-key-id` together.
+/// - Rejects explicit `--kms` URLs carrying host-local `ca=` or `keys=` file options (which
+///   `Origin::Recorded` refuses on member hosts).
+/// - When auto-pinning from `[kms].url` / `[buckets.<N>].CLADEFS_KMS`, strips host-local
+///   `ca=`/`keys=` options so the stored registry pin is portable across hosts.
+/// - When `require_pin` is true and neither explicit flags nor host/bucket config yields a KMS,
+///   refuses with `EINVAL` so new buckets cannot be created unpinned.
+#[cfg(not(madsim))]
+fn resolve_kms_pin(
+    details: &mut Details,
+    vars: &extent_keys::kms::Vars,
+    number: u16,
+    what: &str,
+    require_pin: bool,
+) -> Result<(), crate::Error> {
+    if details.kms.is_some() && details.master_key_id.is_some() {
+        let refused = anyhow::anyhow!("{what}: --kms and --master-key-id are mutually exclusive");
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
+    if let Some(url) = details.kms.as_deref() {
+        if extent_keys::kms::has_host_local_options(url) {
+            let refused = anyhow::anyhow!(
+                "{what}: KMS URL {url:?} contains host-local file options (ca=/keys=), which \
+                 cannot be recorded in the shared bucket registry; omit them from --kms and \
+                 configure them per host in [kms].url"
+            );
+            return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+        }
+        return Ok(());
+    }
+    if details.master_key_id.is_some() {
+        return Ok(());
+    }
+    let scoped = vars.numbered(number);
+    if let Some(url) = scoped.get(extent_keys::kms::KMS_VAR) {
+        details.kms = Some(extent_keys::kms::portable_url(url));
+    } else if let Some(keys) = extent_keys::kms::master::MasterKeys::from_vars(&scoped)
+        .map_err(|why| crate::Error::new(anyhow::anyhow!("{what}: {why}").context(Errno::EINVAL)))?
+    {
+        details.master_key_id = Some(keys.newest().id().to_string());
+    } else if require_pin {
+        let refused = anyhow::anyhow!(
+            "{what}: no KMS pin configured for bucket {number}: pass --kms or --master-key-id, \
+             or configure [kms].url / CLADEFS_MASTER_KEY*"
+        );
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
+    Ok(())
+}
+
 /// cladefs: formats the bucket at `url` (`cladefsctl format-bucket`; `bucket_cell::identity`,
 /// TASK-633.9): unless it was formatted or added, the root of buckets of its own, number 1, its
 /// registry recording it, with `details`. Its identity either way.
 #[cfg(not(madsim))]
 pub fn format_bucket(url: &str, details: Details) -> Result<Identity, crate::Error> {
-    if details.kms.is_some() && details.master_key_id.is_some() {
-        let refused =
-            anyhow::anyhow!("format-bucket: --kms and --master-key-id are mutually exclusive");
-        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
-    }
+    format_bucket_on(crate::Host::process(), url, details, false)
+}
+
+/// cladefs: formats the bucket at `url` using `host`'s configured KMS/bucket snapshot, optionally
+/// requiring a KMS pin when creating a new root bucket (board 15645, review 424 #2638, #2639).
+#[cfg(not(madsim))]
+pub fn format_bucket_on(
+    host: &crate::Host,
+    url: &str,
+    mut details: Details,
+    require_pin: bool,
+) -> Result<Identity, crate::Error> {
+    let vars = host
+        .kms_vars()
+        .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
+    let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
+    // Only require a KMS pin if the bucket is not already formatted (re-running `format-bucket`
+    // idempotently on an existing bucket returns its existing identity).
+    let already_formatted = on_buckets(bucket_cell::identity::get(&*bucket))?.is_some();
+    resolve_kms_pin(
+        &mut details,
+        &vars,
+        bucket_cell::identity::ROOT,
+        "format-bucket",
+        require_pin && !already_formatted,
+    )?;
     let details = located(url, details)?;
-    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
     on_buckets(bucket_cell::identity::format(&*bucket, &details))
 }
 
@@ -137,12 +210,39 @@ pub fn format_bucket(url: &str, details: Details) -> Result<Identity, crate::Err
 /// first, added under the next, which an addition again finishes.
 #[cfg(not(madsim))]
 pub fn add_bucket(root_url: &str, url: &str, details: Details) -> Result<Identity, crate::Error> {
+    add_bucket_on(crate::Host::process(), root_url, url, details, false)
+}
+
+/// cladefs: adds `url` to `root_url`'s bucket cluster using `host`'s configured KMS/bucket
+/// snapshot, resolving the root's and new member's KMS pins against their allocated bucket
+/// numbers (board 15645, review 424 #2637, #2638, #2639).
+#[cfg(not(madsim))]
+pub fn add_bucket_on(
+    host: &crate::Host,
+    root_url: &str,
+    url: &str,
+    details: Details,
+    require_pin: bool,
+) -> Result<Identity, crate::Error> {
     if details.kms.is_some() && details.master_key_id.is_some() {
         let refused =
             anyhow::anyhow!("add-bucket: --kms and --master-key-id are mutually exclusive");
         return Err(crate::Error::new(refused.context(Errno::EINVAL)));
     }
-    let (root_details, details) = (located(root_url, Details::default())?, located(url, details)?);
+    if let Some(kms_url) = details.kms.as_deref()
+        && extent_keys::kms::has_host_local_options(kms_url)
+    {
+        let refused = anyhow::anyhow!(
+            "add-bucket: KMS URL {kms_url:?} contains host-local file options (ca=/keys=), \
+             which cannot be recorded in the shared bucket registry; omit them from --kms and \
+             configure them per host in [kms].url"
+        );
+        return Err(crate::Error::new(refused.context(Errno::EINVAL)));
+    }
+    let vars = host
+        .kms_vars()
+        .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
+    let details = located(url, details)?;
     // A memory bucket is its process's alone: no other host, nor a later process, reaches it at
     // its URL, as the registry records it (TASK-633.3).
     if details.provider.as_deref() == Some("memory") {
@@ -150,13 +250,48 @@ pub fn add_bucket(root_url: &str, url: &str, details: Details) -> Result<Identit
         return Err(crate::Error::new(refused.context(Errno::EINVAL)));
     }
     use bucket_cell::identity::{self, ROOT};
-    let open =
-        |url: &str, number| crate::host_cell::bucket_of(url, number).map_err(crate::Error::new);
+    let open = |url: &str, number| {
+        crate::host_cell::bucket_of_on(host, url, number).map_err(crate::Error::new)
+    };
     let root = open(root_url, ROOT)?;
+    let root_formatted = on_buckets(identity::get(&*root))?.is_some();
+    let mut root_details = located(root_url, Details::default())?;
+    resolve_kms_pin(
+        &mut root_details,
+        &vars,
+        ROOT,
+        "add-bucket (root)",
+        require_pin && !root_formatted,
+    )?;
     let found = on_buckets(identity::registry(&*root))?;
     let number = identity::number_for(found.as_ref(), url).map_err(Failure::from)?;
     let new = open(url, number)?;
-    let (identity, registry) = on_buckets(identity::add(&*root, &root_details, &*new, details))?;
+    let member_url = details.url.clone();
+    enum AddErr {
+        Bucket(bucket_cell::Error),
+        Core(crate::Error),
+    }
+    impl From<bucket_cell::Error> for AddErr {
+        fn from(err: bucket_cell::Error) -> Self {
+            Self::Bucket(err)
+        }
+    }
+    let (identity, registry) = local_cell::upload::block_on(identity::add_with(
+        &*root,
+        &root_details,
+        &*new,
+        member_url.as_deref(),
+        |allocated| {
+            let mut d = details.clone();
+            resolve_kms_pin(&mut d, &vars, allocated, "add-bucket", require_pin)
+                .map_err(AddErr::Core)?;
+            Ok(d)
+        },
+    ))?
+    .map_err(|err| match err {
+        AddErr::Bucket(err) => crate::Error::from(Failure::from(err)),
+        AddErr::Core(err) => err,
+    })?;
     if identity.number != number {
         let raced = anyhow::anyhow!(
             "{url}: added as bucket {}, another addition taking {number} first: give it its \
@@ -451,15 +586,24 @@ pub fn kms() -> Result<Arc<keys::CachingKms>, Failure> {
 }
 
 /// cladefs: initializes and verifies `host`'s KMS against the home bucket's registry entry
-/// (`home_entry`, if formatted and present in the registry; board 15645). Must be called at
-/// daemon boot before any cell opens; fails hard if the host's configured KMS contradicts what
-/// the home bucket pinned at format/add time.
+/// (`home_entry`, if formatted and present in the registry; board 15645, review 424 #2635). Must
+/// be called at daemon boot before any cell opens; fails hard if the host's configured KMS
+/// contradicts what the home bucket pinned at format/add time — even when `host`'s KMS was
+/// already initialized earlier (for example via `require_kms_on`).
 pub fn initialize_kms_on(
     host: &crate::Host,
     home_entry: Option<&bucket_cell::identity::Entry>,
 ) -> Result<(), String> {
-    let result = host.bucket_state().kms.get_or_init(|| build_host_keys_on(host, home_entry));
-    result.as_ref().map(drop).map_err(|why| format!("the host's KMS: {why}"))
+    let mut initialized_here = false;
+    let result = host.bucket_state().kms.get_or_init(|| {
+        initialized_here = true;
+        build_host_keys_on(host, home_entry)
+    });
+    let keys = result.as_ref().map_err(|why| format!("the host's KMS: {why}"))?;
+    if !initialized_here && let Some(entry) = home_entry {
+        keys.verify_home_entry(entry).map_err(|why| format!("the host's KMS: {why}"))?;
+    }
+    Ok(())
 }
 
 /// cladefs: whether `host` has a KMS ([`kms_on`]).
@@ -512,6 +656,10 @@ fn build_host_keys_on(
         home_entry.is_some_and(|e| e.details.kms.is_some() || e.details.master_key_id.is_some());
     match bucket_cell::bucket_kms::for_home_bucket(home_entry, &vars, own) {
         Ok(chosen) => {
+            let own_mode = match &chosen {
+                bucket_cell::bucket_kms::HostKms::Named(url, _) => OwnKmsMode::Named(url.clone()),
+                bucket_cell::bucket_kms::HostKms::Bucket(bk) => OwnKmsMode::Bucket(Arc::clone(bk)),
+            };
             let bucket = chosen.bucket().cloned();
             // cladefs: each other bucket's cells under that bucket's KMS (TASK-633.6), given the
             // host's bucket to reach them by; the host's alone without one. One named that
@@ -528,7 +676,7 @@ fn build_host_keys_on(
                 }
                 None => (one(chosen.shared()), None),
             };
-            Ok(HostKeys { kmses, bucket, by_bucket })
+            Ok(HostKeys { kmses, bucket, by_bucket, own_mode })
         }
         // cladefs: this crate's own unit tests, given no KMS and an unpinned bucket, encrypt under
         // the tests' KMS, each tenant's KEK made on its first use, which the tests' readers share
@@ -538,6 +686,7 @@ fn build_host_keys_on(
             kmses: one(bucket_cell::keys::testing::kms()),
             bucket: None,
             by_bucket: None,
+            own_mode: OwnKmsMode::Custom,
         }),
         // cladefs: its integration tests, and the processes they start, given no KMS and an
         // unpinned bucket, encrypt under the tests' KMS, every tenant's KEK one known key
@@ -558,6 +707,12 @@ fn host_bucket_on(host: &crate::Host) -> Result<Arc<RoutedBucket>, String> {
     crate::host_cell::bucket_on(host, &url).map_err(|err| format!("{url}: {err:#}"))
 }
 
+enum OwnKmsMode {
+    Named(String),
+    Bucket(Arc<BucketKms<ObjectBucket>>),
+    Custom,
+}
+
 /// cladefs: the host's KMSes, a bucket's each (TASK-633.6), its own as its environment chose it,
 /// and the bucket KMS that is over its own bucket, if it is that.
 struct HostKeys {
@@ -565,6 +720,69 @@ struct HostKeys {
     bucket: Option<Arc<BucketKms<ObjectBucket>>>,
     /// Its KMSes, if it has a bucket to reach others by: what shreds a tenant in every bucket.
     by_bucket: Option<Arc<ByBucket>>,
+    own_mode: OwnKmsMode,
+}
+
+impl HostKeys {
+    fn verify_home_entry(&self, entry: &bucket_cell::identity::Entry) -> Result<(), String> {
+        match (entry.details.kms.as_deref(), entry.details.master_key_id.as_deref()) {
+            (Some(url), Some(master)) => Err(format!(
+                "bucket {} registry entry sets both kms ({url}) and master_key_id ({master})",
+                entry.number
+            )),
+            (Some(recorded_kms), None) => match &self.own_mode {
+                OwnKmsMode::Named(host_kms) => {
+                    if extent_keys::kms::portable_url(host_kms)
+                        != extent_keys::kms::portable_url(recorded_kms)
+                    {
+                        Err(format!(
+                            "home bucket {} pins KMS {recorded_kms:?}, but host configured \
+                             {host_kms:?}",
+                            entry.number
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                OwnKmsMode::Bucket(_) => Err(format!(
+                    "home bucket {} pins external KMS {recorded_kms:?}, but host configured \
+                     bucket KMS (master key)",
+                    entry.number
+                )),
+                OwnKmsMode::Custom => Err(format!(
+                    "home bucket {} pins external KMS {recorded_kms:?}, but host initialized \
+                     without a matching configured KMS",
+                    entry.number
+                )),
+            },
+            (None, Some(recorded_master)) => match &self.own_mode {
+                OwnKmsMode::Named(host_kms) => Err(format!(
+                    "home bucket {} pins bucket KMS master key {recorded_master:?}, but host \
+                     configured external KMS {host_kms:?}",
+                    entry.number
+                )),
+                OwnKmsMode::Bucket(bk) => {
+                    let keys = bk.keys();
+                    if keys.ids().iter().any(|held| held.to_string() == recorded_master) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "home bucket {} pins master key {recorded_master}, which this host has \
+                             not (it has {})",
+                            entry.number,
+                            keys.named_ids()
+                        ))
+                    }
+                }
+                OwnKmsMode::Custom => Err(format!(
+                    "home bucket {} pins master key {recorded_master}, but host initialized \
+                     without a matching master key",
+                    entry.number
+                )),
+            },
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 /// cladefs: `kms`, for every bucket's cells.
@@ -631,7 +849,12 @@ fn on_kms_revoked_on(
 pub fn set_kms_on(host: &crate::Host, kms: extent_keys::kms::Shared) -> Result<(), String> {
     host.bucket_state()
         .kms
-        .set(Ok(HostKeys { kmses: one(kms), bucket: None, by_bucket: None }))
+        .set(Ok(HostKeys {
+            kmses: one(kms),
+            bucket: None,
+            by_bucket: None,
+            own_mode: OwnKmsMode::Custom,
+        }))
         .map_err(|_| "the host's KMS is set already".to_owned())
 }
 
@@ -670,7 +893,7 @@ pub mod testing {
     /// starts, whatever bucket each keeps its open cells in.
     pub(super) fn host_keys() -> HostKeys {
         let kmses = super::one(Arc::new(extent_keys::testing::KnownKms));
-        HostKeys { kmses, bucket: None, by_bucket: None }
+        HostKeys { kmses, bucket: None, by_bucket: None, own_mode: super::OwnKmsMode::Custom }
     }
 }
 
@@ -908,15 +1131,27 @@ pub fn shred_tenant_bucket(
     url: &str,
     tenant: u64,
 ) -> Result<bucket_cell::bucket_kms::Destroyed, crate::Error> {
+    shred_tenant_bucket_on(crate::Host::process(), url, tenant)
+}
+
+/// cladefs: standalone, keyless tenant shred directly against `url` using `host`'s configured
+/// KMS/bucket snapshot (review 424 #2632).
+#[cfg(not(madsim))]
+pub fn shred_tenant_bucket_on(
+    host: &crate::Host,
+    url: &str,
+    tenant: u64,
+) -> Result<bucket_cell::bucket_kms::Destroyed, crate::Error> {
     use bucket_cell::bucket_kms::{SHRED_WITHIN, shred_buckets};
     if tenant == bucket_cell::layout::DEFAULT_TENANT {
         return Err(crate::Error::new(
             anyhow::anyhow!("cannot shred the default tenant (0)").context(Errno::EINVAL),
         ));
     }
-    let vars = extent_keys::kms::Vars::from_env()
+    let vars = host
+        .kms_vars()
         .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
-    let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
+    let bucket = crate::host_cell::bucket_on(host, url).map_err(crate::Error::new)?;
     let shredded =
         local_cell::upload::block_on(shred_buckets(&bucket, &vars, tenant, SHRED_WITHIN))?;
     let (destroyed, ()) = finish_tenant_shred(
@@ -5255,5 +5490,38 @@ mod tests {
                 Some((&vec!["127.0.0.1:9100".to_owned()], 1))
             );
         });
+    }
+
+    #[test]
+    fn initialize_kms_on_enforces_pin_even_after_require_kms_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let kms_a = dir.path().join("kms-a");
+        let kms_b = dir.path().join("kms-b");
+        std::fs::create_dir_all(&kms_a).unwrap();
+        std::fs::create_dir_all(&kms_b).unwrap();
+        let url_a = format!("local://{}", kms_a.display());
+        let url_b = format!("local://{}", kms_b.display());
+
+        let host = crate::Host::new();
+        let mut cfg = cladefs_config::Config::default();
+        cfg.kms.url = Some(url_a.clone());
+        host.configure(&cfg).unwrap();
+
+        // Pre-initialize Host KMS without home_entry (e.g. an earlier lookup).
+        super::require_kms_on(&host).unwrap();
+
+        let entry_with = |kms: &str| bucket_cell::identity::Entry {
+            number: 1,
+            id: 42,
+            details: bucket_cell::identity::Details {
+                kms: Some(kms.to_owned()),
+                ..Default::default()
+            },
+        };
+        // Matching pin succeeds.
+        super::initialize_kms_on(&host, Some(&entry_with(&url_a))).unwrap();
+        // Mismatched pin must still be refused even though OnceLock was already populated.
+        let err = super::initialize_kms_on(&host, Some(&entry_with(&url_b))).unwrap_err();
+        assert!(err.contains("pins KMS") && err.contains("but host configured"), "{err}");
     }
 }

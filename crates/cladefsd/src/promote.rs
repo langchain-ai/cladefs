@@ -238,11 +238,12 @@ fn bucket_err_status(what: &str, err: bucket_cell::Error) -> Status {
     failure_status(what, Failure::Bucket(err))
 }
 
-fn resolve_token(requested: u64) -> Result<u64, Status> {
+fn resolve_token(daemon: &Daemon, requested: u64) -> Result<u64, Status> {
     if requested != 0 {
         return Ok(requested);
     }
-    cladefs_core::host_cell::token().map_err(|err| failure_status("resolving placement token", err))
+    cladefs_core::host_cell::token_on(&daemon.host)
+        .map_err(|err| failure_status("resolving placement token", err))
 }
 
 /// Verifies up front that `path` shares a filesystem with one of `daemon`'s part-cache shards
@@ -491,7 +492,7 @@ async fn prepare_inner(
     // Serialize against outgoing peer migrations.
     let mig_guard = crate::migration::guard_delete(daemon, &path).map_err(control_errno)?;
     let slot = SlotGuard::new(daemon, path.clone(), Entry::Preparing).map_err(control_errno)?;
-    let _token = resolve_token(requested_token)?;
+    let _token = resolve_token(daemon, requested_token)?;
 
     let read_path = path.clone();
     let d_check = Arc::clone(daemon);
@@ -811,7 +812,7 @@ async fn resolve_effective_token(
         .map_err(control_errno)?
         .unwrap_or(0)
     };
-    let token = resolve_token(effective_requested)?;
+    let token = resolve_token(daemon, effective_requested)?;
     Ok((effective_requested, token))
 }
 
