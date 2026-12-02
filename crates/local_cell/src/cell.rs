@@ -3235,11 +3235,18 @@ impl<D: Dir> LocalCell<D> {
         capacity: Option<u64>,
     ) -> Result<(), Error> {
         let mut state = self.between_writes(committing).await?;
-        if let Some(target) = capacity {
-            let block_size = self.block_size as u64;
-            ensure!(target >= block_size, "a capacity of {target} is less than a block");
-            state.space.check_capacity(target)?;
-        }
+        let effective_capacity = match capacity {
+            Some(target) => {
+                let block_size = self.block_size as u64;
+                ensure!(target >= block_size, "a capacity of {target} is less than a block");
+                target
+            }
+            None => state.space.capacity(),
+        };
+        // Refuse any commit (including an unrelated commit while `stage_capacity_growth` holds
+        // temporary in-memory headroom) that would durably persist extents exceeding the commit's
+        // durable capacity (hotbed review 432 #2702).
+        state.space.check_capacity(effective_capacity)?;
         // Transient host I/O/resource failures in `commit_in` leave `state` consistent and
         // retryable (board 15015, hotbed question 666); non-transient failures fail the cell.
         let committed = crate::upload::blocking(|| self.commit_in(&mut state, root, capacity));
@@ -7149,18 +7156,20 @@ mod tests {
         assert!(err.downcast_ref::<NoSpace>().is_some(), "headroom must revert on drop");
 
         // Now stage growth, write a new extent past `initial_cap`, and verify an unrelated
-        // `commit(Some(..))` does NOT publish `grown_cap` (hotbed review 429 #2689), while
+        // `commit(Some(..))` is refused (hotbed review 429 #2689, review 432 #2702) so it can
+        // neither publish `grown_cap` nor durably persist 16 KiB under a 12 KiB quota, while
         // `commit_ordered_with_capacity` + `flush` atomically persists both `root-v2` and
         // `grown_cap`.
         let growth = cell.stage_capacity_growth(grown_cap).unwrap().expect("growth staged");
         cell.write(ext2, 0, &vec![0x33u8; 4096]).await.unwrap();
         assert_eq!(cell.info().unwrap().capacity, initial_cap);
-        cell.commit(Some(b"root-v1-unrelated")).await.unwrap();
-        assert_eq!(
-            cell.info().unwrap().capacity,
-            initial_cap,
-            "unrelated root commit must not promote staged capacity"
+        let unrelated = cell.commit(Some(b"root-v1-unrelated")).await.unwrap_err();
+        assert!(
+            unrelated.downcast_ref::<TooSmall>().is_some(),
+            "unrelated commit exceeding durable quota must fail with TooSmall, got {unrelated:#}"
         );
+        assert_eq!(cell.info().unwrap().capacity, initial_cap);
+        assert_eq!(cell.root().unwrap(), b"root-v1");
         cell.commit_ordered_with_capacity(Some(b"root-v2"), grown_cap).await.unwrap();
         cell.flush().await.unwrap();
         drop(growth);

@@ -1774,19 +1774,20 @@ async fn let_go(
                     });
                 }
                 Action::TryRemoveEmptyDir => {
-                    let removed =
-                        local_cell::remove_empty_cell_dir_on(&local, &path).map_err(|err| {
-                            log::warn!(
-                                "cladefsd: removing empty {}, handed over: {err:#}",
-                                path.display()
-                            );
-                            Errno::EIO
-                        })?;
-                    if removed {
-                        return Ok(());
+                    match local_cell::remove_empty_cell_dir_on(&local, &path).map_err(|err| {
+                        log::warn!(
+                            "cladefsd: removing empty {}, handed over: {err:#}",
+                            path.display()
+                        );
+                        Errno::EIO
+                    })? {
+                        local_cell::EmptyDirRemoval::Removed => return Ok(()),
+                        local_cell::EmptyDirRemoval::Gone => return sync_parent(),
+                        // Positively identified live `store` or non-empty directory: re-evaluate
+                        // once so we remove if it is `child`'s own cell/tombstone or leave a
+                        // replacement untouched (hotbed review 432 #2703).
+                        local_cell::EmptyDirRemoval::NotEmpty => {}
                     }
-                    // Either already gone or another creator populated/claimed `path`; re-evaluate
-                    // once so we sync the parent if gone or leave a replacement untouched.
                 }
             }
         }
