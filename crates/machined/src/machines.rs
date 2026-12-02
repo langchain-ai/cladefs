@@ -767,8 +767,13 @@ mod tests {
         let machines = Machines {
             images: dir.path().to_owned(),
             helper: dir.path().join("machined-vm"),
+            state: dir.path().to_owned(),
             cladefs_socket: dir.path().join("cladefs"),
             vsock_dir: dir.path().join("vsock"),
+            #[cfg(target_os = "linux")]
+            cladefs: None,
+            #[cfg(target_os = "linux")]
+            cgroup_base: None,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         };
@@ -834,8 +839,13 @@ mod tests {
         let machines = Arc::new(Machines {
             images: dir.path().to_owned(),
             helper: dir.path().join("machined-vm"),
+            state: dir.path().to_owned(),
             cladefs_socket: dir.path().join("cladefs"),
             vsock_dir: dir.path().join("vsock"),
+            #[cfg(target_os = "linux")]
+            cladefs: None,
+            #[cfg(target_os = "linux")]
+            cgroup_base: None,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         });
