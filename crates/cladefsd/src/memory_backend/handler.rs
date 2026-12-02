@@ -5533,7 +5533,8 @@ impl Vm {
                     let woken = self.map_node(index, node)?;
                     #[cfg(target_os = "linux")]
                     if let Filling::Faults(uffd) = &self.filling {
-                        let _ = uffd.wake(woken.start, woken.end - woken.start);
+                        uffd.wake(woken.start, woken.end - woken.start)
+                            .map_err(|err| format!("waking persisted node {node}: {err}"))?;
                     }
                     #[cfg(not(target_os = "linux"))]
                     let _ = woken;
