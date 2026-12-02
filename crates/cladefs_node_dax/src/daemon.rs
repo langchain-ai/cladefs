@@ -2,17 +2,22 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Process-global embedded `libcladefs::Daemon` and `BlockDevice` cell lifecycle.
+//! Process-global embedded `libcladefs::Daemon` and external `cladefsd` Unix-socket `BlockDevice`
+//! cell lifecycle.
 //!
-//! Keeps a clean [`DiskBackend`] seam so connecting to an external `cladefsd` over
-//! `cladefs_wire::CellClient` can be added without reshaping the DAX layer.
+//! [`DiskBackend`] abstracts both modes so `cladefs_node_dax` can run either in-process (embedded
+//! `libcladefs::Daemon`) or connected to a shared host `cladefsd` Unix socket alongside HVF / KVM
+//! VMs, mapping the exact same shared host arena page cache zero-copy into V8 `memory64`.
 
 use anyhow::{Context, Result, bail, ensure};
 use block_device::BlockDevice;
+use cladefs_core::pages::ArenaId;
 use cladefs_core::{CellId, CellVersion, OpenCell};
+use cladefs_wire::{CellClient, DaemonConnection, DaemonDevice};
 use cladefsd::{DiskFs, DiskImportOptions};
 use libcladefs::{Config, Daemon, EmbeddedCell, Kind};
 use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -27,8 +32,11 @@ const DEFAULT_DAEMON_MEMORY_BYTES: u64 = 256 << 20;
 /// 4 MiB large-extent threshold, matching `cladefsd` `F_DISK`).
 const MAX_EXTENT_BLOCKS: u32 = 512;
 
-/// Tracks the process's active daemon handle and whether it has been stopped.
+/// Tracks the process's active embedded daemon handle and whether it has been stopped.
 static DAEMON_STATE: Mutex<DaemonSlot> = Mutex::new(DaemonSlot::Unstarted);
+
+/// Optional process-wide default external `cladefsd` Unix socket path (set via `connectDaemon`).
+static EXTERNAL_SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 enum DaemonSlot {
     Unstarted,
@@ -140,6 +148,32 @@ pub fn start_from_file(path: &Path) -> Result<Daemon> {
     Ok(daemon)
 }
 
+/// Exposes this process's embedded `libcladefs::Daemon` on a VM-process Unix socket so external
+/// VMs (HVF, KVM, or other Node `unkernel` sandboxes) share its exact page cache.
+pub fn serve_vm_socket(socket: &Path) -> Result<()> {
+    let daemon = running()?;
+    daemon
+        .serve_vm_processes(socket)
+        .map_err(|err| anyhow::anyhow!("serving VM processes on {}: {err:#}", socket.display()))
+}
+
+/// Sets the process-default external `cladefsd` Unix socket path.
+pub fn connect_socket(socket: PathBuf) -> Result<()> {
+    ensure!(socket.exists(), "cladefsd socket does not exist: {}", socket.display());
+    *EXTERNAL_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = Some(socket);
+    Ok(())
+}
+
+/// Clears the process-default external `cladefsd` Unix socket path.
+pub fn disconnect_socket() {
+    *EXTERNAL_SOCKET.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Returns the currently configured process-default external `cladefsd` Unix socket, if any.
+pub fn connected_socket() -> Option<PathBuf> {
+    EXTERNAL_SOCKET.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Returns the process's running embedded daemon, or an error if not started.
 pub fn running() -> Result<Daemon> {
     let mut slot = DAEMON_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -151,7 +185,9 @@ pub fn running() -> Result<Daemon> {
                 *slot = DaemonSlot::Running(existing.clone());
                 Ok(existing)
             } else {
-                bail!("cladefs daemon has not been started yet; call startDaemon() first")
+                bail!(
+                    "cladefs daemon has not been started yet; call startDaemon() or connectDaemon() first"
+                )
             }
         }
     }
@@ -180,13 +216,24 @@ pub fn stop(within: Duration) -> Result<()> {
         .map_err(|err| anyhow::anyhow!("stopping cladefs daemon: {err:#}"))
 }
 
-/// Backing storage seam for a DAX disk.
-///
-/// Today this runs directly in-process against an embedded [`EmbeddedCell`] (zero-copy arena
-/// `mmap` via `OpenCell` + `BlockDevice`). External `cladefsd` support over
-/// `cladefs_wire::CellClient` can be added as a second variant here.
+fn fd_ino(fd: std::os::fd::RawFd) -> Option<u64> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fstat` writes to `st` for an open file descriptor `fd`.
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } == 0 {
+        // SAFETY: `fstat` returned 0, so `st` is initialized.
+        let st = unsafe { st.assume_init() };
+        Some(st.st_ino)
+    } else {
+        None
+    }
+}
+
+/// Backing storage seam for a DAX disk: either an in-process embedded [`EmbeddedCell`] or an
+/// external `cladefsd` [`CellClient`] over a shared Unix socket (sharing the host arena page cache
+/// with HVF / KVM / other `unkernel` VMs).
 pub enum DiskBackend {
     Embedded { daemon: Daemon, cell: Arc<EmbeddedCell>, blocks: Arc<BlockDevice> },
+    External { client: Arc<CellClient>, blocks: Arc<BlockDevice>, socket: PathBuf },
 }
 
 impl DiskBackend {
@@ -219,28 +266,105 @@ impl DiskBackend {
         Ok(Self::Embedded { daemon, cell, blocks })
     }
 
+    /// Opens a [`BlockDevice`] over an external `cladefsd` [`CellClient`] (`DaemonDevice`),
+    /// initializing its logical size to `initial_size` if brand new (`blocks.size() == 0`).
+    pub fn from_external(
+        client: Arc<CellClient>,
+        socket: PathBuf,
+        initial_size: Option<u64>,
+    ) -> Result<Self> {
+        let device =
+            DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over client")?;
+        let blocks = BlockDevice::open(
+            DeviceHolder::new(device),
+            block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS },
+        )
+        .context("opening BlockDevice over external cladefsd cell")?;
+        blocks.set_sparse_denom(8);
+        let current = blocks.size()?;
+        if current == 0
+            && let Some(size) = initial_size
+        {
+            ensure!(
+                size > 0 && size.is_multiple_of(4096),
+                "initial disk size must be a positive multiple of 4096"
+            );
+            blocks.resize(size)?;
+            blocks.flush()?;
+        }
+        Ok(Self::External { client, blocks, socket })
+    }
+
     pub fn cell_id(&self) -> CellId {
         match self {
             Self::Embedded { cell, .. } => cell.id(),
+            Self::External { client, .. } => CellId { tenant: client.tenant(), id: client.cell() },
         }
     }
 
     pub fn blocks(&self) -> &Arc<BlockDevice> {
         match self {
-            Self::Embedded { blocks, .. } => blocks,
+            Self::Embedded { blocks, .. } | Self::External { blocks, .. } => blocks,
         }
     }
 
-    pub fn open_cell(&self) -> &Arc<OpenCell> {
+    pub fn open_cell(&self) -> Option<&Arc<OpenCell>> {
         match self {
-            Self::Embedded { cell, .. } => cell.open_cell(),
+            Self::Embedded { cell, .. } => Some(cell.open_cell()),
+            Self::External { .. } => None,
         }
     }
 
-    pub fn daemon(&self) -> &Daemon {
+    pub fn daemon(&self) -> Option<&Daemon> {
         match self {
-            Self::Embedded { daemon, .. } => daemon,
+            Self::Embedded { daemon, .. } => Some(daemon),
+            Self::External { .. } => None,
         }
+    }
+
+    pub fn client(&self) -> Option<&Arc<CellClient>> {
+        match self {
+            Self::Embedded { .. } => None,
+            Self::External { client, .. } => Some(client),
+        }
+    }
+
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External { .. })
+    }
+
+    pub fn socket(&self) -> Option<&Path> {
+        match self {
+            Self::Embedded { .. } => None,
+            Self::External { socket, .. } => Some(socket.as_path()),
+        }
+    }
+
+    /// Returns the sorted, deduplicated kernel inode numbers (`st_ino`) of this cell's physical
+    /// memory arena FDs. Identical `st_ino` values across two VMs (e.g. an HVF/KVM VM and an
+    /// `unkernel` Node VM) prove both map the exact same `cladefsd` host page-cache arena.
+    pub fn arena_inos(&self) -> Vec<u64> {
+        let mut inos = Vec::new();
+        match self {
+            Self::Embedded { cell, .. } => {
+                if let Some(fd) = cell.open_cell().host.slabs().arena_fd(ArenaId::DEFAULT)
+                    && let Some(ino) = fd_ino(fd.as_raw_fd())
+                {
+                    inos.push(ino);
+                }
+            }
+            Self::External { client, .. } => {
+                if let Some(ino) = fd_ino(client.physical_memory().as_raw_fd()) {
+                    inos.push(ino);
+                }
+                if let Some(ino) = fd_ino(client.public_memory().as_raw_fd()) {
+                    inos.push(ino);
+                }
+            }
+        }
+        inos.sort_unstable();
+        inos.dedup();
+        inos
     }
 
     pub fn make_version(&self, keep_last: Option<u32>) -> Result<CellVersion> {
@@ -251,47 +375,120 @@ impl DiskBackend {
                 futures::executor::block_on(cell.make_version(keep_last))
                     .map_err(|errno| anyhow::anyhow!("making cell version: {errno}"))
             }
+            Self::External { client, blocks, .. } => {
+                blocks.flush().context("flushing BlockDevice before external make_version")?;
+                // Seal any uncommitted dying frees left by BlockDevice::flush so `cladefsd` sees
+                // `open_cell.is_quiescent() == true` before minting the immutable version.
+                client
+                    .commit(None)
+                    .map_err(|errno| anyhow::anyhow!("committing external cell: {errno}"))?;
+                client
+                    .make_version()
+                    .map_err(|errno| anyhow::anyhow!("making external cell version: {errno}"))
+            }
         }
     }
 
     pub fn close(&self) -> Result<()> {
         match self {
-            Self::Embedded { blocks, .. } => blocks.close().context("closing BlockDevice"),
+            Self::Embedded { blocks, .. } | Self::External { blocks, .. } => {
+                blocks.close().context("closing BlockDevice")
+            }
         }
     }
 }
 
-/// Creates a new `Kind::Disk` cell on the embedded daemon and opens its `BlockDevice`.
-pub fn create_disk_cell(tenant: u64, capacity: u64, disk_size: u64) -> Result<DiskBackend> {
+fn resolve_socket(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(s) = explicit { Some(s.to_path_buf()) } else { connected_socket() }
+}
+
+/// Creates a new `Kind::Disk` cell on either an external `cladefsd` Unix socket (if `socket` or
+/// `connect_socket` is set) or the embedded daemon, and opens its `BlockDevice`.
+pub fn create_disk_cell_with_socket(
+    socket: Option<&Path>,
+    tenant: u64,
+    capacity: u64,
+    disk_size: u64,
+) -> Result<DiskBackend> {
     ensure!(
         disk_size > 0 && disk_size.is_multiple_of(4096),
         "disk_size must be a positive multiple of 4096"
     );
     ensure!(capacity >= disk_size, "cell capacity ({capacity}) must be >= disk_size ({disk_size})");
+    if let Some(sock) = resolve_socket(socket) {
+        let client = DaemonConnection::connect(&sock)
+            .map_err(|err| {
+                anyhow::anyhow!("connecting to cladefsd at {}: {err:#}", sock.display())
+            })?
+            .create_disk_cell(tenant, capacity)
+            .map_err(|err| anyhow::anyhow!("creating external disk cell: {err:#}"))?;
+        return DiskBackend::from_external(Arc::new(client), sock, Some(disk_size));
+    }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.create_embedded(tenant, capacity, Kind::Disk))
         .map_err(|err| anyhow::anyhow!("creating disk cell: {err:#}"))?;
     DiskBackend::from_embedded(daemon, cell, Some(disk_size))
 }
 
-/// Opens an existing `Kind::Disk` cell on the embedded daemon.
-pub fn open_disk_cell(cell_id: CellId) -> Result<DiskBackend> {
+/// Creates a new `Kind::Disk` cell using the default backend (external socket if connected, else
+/// embedded daemon).
+pub fn create_disk_cell(tenant: u64, capacity: u64, disk_size: u64) -> Result<DiskBackend> {
+    create_disk_cell_with_socket(None, tenant, capacity, disk_size)
+}
+
+/// Opens an existing `Kind::Disk` cell on an external `cladefsd` Unix socket or embedded daemon.
+pub fn open_disk_cell_with_socket(socket: Option<&Path>, cell_id: CellId) -> Result<DiskBackend> {
+    if let Some(sock) = resolve_socket(socket) {
+        let client = DaemonConnection::connect(&sock)
+            .map_err(|err| {
+                anyhow::anyhow!("connecting to cladefsd at {}: {err:#}", sock.display())
+            })?
+            .open_cell(cell_id)
+            .map_err(|err| anyhow::anyhow!("opening external disk cell {cell_id}: {err:#}"))?;
+        return DiskBackend::from_external(Arc::new(client), sock, None);
+    }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.open_embedded(cell_id))
         .map_err(|err| anyhow::anyhow!("opening disk cell {cell_id}: {err:#}"))?;
     DiskBackend::from_embedded(daemon, cell, None)
 }
 
-/// Forks an immutable `CellVersion` into a new writable embedded `BlockDevice` cell.
-pub fn fork_disk_cell(tenant: u64, from: CellVersion, capacity: u64) -> Result<DiskBackend> {
+/// Opens an existing `Kind::Disk` cell using the default backend.
+pub fn open_disk_cell(cell_id: CellId) -> Result<DiskBackend> {
+    open_disk_cell_with_socket(None, cell_id)
+}
+
+/// Forks an immutable `CellVersion` into a new writable `BlockDevice` cell on an external
+/// `cladefsd` Unix socket or the embedded daemon.
+pub fn fork_disk_cell_with_socket(
+    socket: Option<&Path>,
+    tenant: u64,
+    from: CellVersion,
+    capacity: u64,
+) -> Result<DiskBackend> {
+    if let Some(sock) = resolve_socket(socket) {
+        let client = DaemonConnection::connect(&sock)
+            .map_err(|err| {
+                anyhow::anyhow!("connecting to cladefsd at {}: {err:#}", sock.display())
+            })?
+            .open_forked_cell(tenant, from, capacity)
+            .map_err(|err| anyhow::anyhow!("forking external disk cell from {from:?}: {err:#}"))?;
+        return DiskBackend::from_external(Arc::new(client), sock, None);
+    }
     let daemon = running()?;
     let cell = futures::executor::block_on(daemon.fork_embedded(tenant, from, capacity))
         .map_err(|err| anyhow::anyhow!("forking disk cell from {from:?}: {err:#}"))?;
     DiskBackend::from_embedded(daemon, cell, None)
 }
 
+/// Forks an immutable `CellVersion` into a new writable `BlockDevice` cell using the default
+/// backend.
+pub fn fork_disk_cell(tenant: u64, from: CellVersion, capacity: u64) -> Result<DiskBackend> {
+    fork_disk_cell_with_socket(None, tenant, from, capacity)
+}
+
 /// Imports an OCI layout, tar archive, host directory, or raw sparse disk image into a new
-/// managed `Kind::Disk` cell.
+/// managed `Kind::Disk` cell on the embedded daemon.
 pub fn import_disk_cell(
     tenant: u64,
     capacity: u64,

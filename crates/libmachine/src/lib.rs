@@ -35,37 +35,72 @@
 //!
 //! A machine counts the vCPU exits it takes, by kind ([`Machine::exit_counts`]), so that tests
 //! can bound them.
-#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+//!
+//! On all Unix platforms (macOS and Linux), [`unkernel`] provides an `unkernel` Wasm/Linux sandbox
+//! backend that connects its DAX disks to the same `cladefsd` Unix socket as HVF or KVM VMs,
+//! sharing the exact same host arena page cache.
 
+#[cfg(unix)]
+pub mod unkernel;
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod agent;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod arch;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod backend;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod devices;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod error;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod exits;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod extent;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod machine;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod memory;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod memory_backend;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod net;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod snapshot;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod stop;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod sys;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod vcpus;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub mod vsock_unix;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use backend::{Backing, GuestRam};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use devices::virtio::balloon::Balloon;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use devices::virtio::blk::Disk;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use devices::virtio::pmem::Pmem;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use devices::virtio::vsock::{
     GuestStopped, Vsock, VsockListener, VsockStream, is_guest_stopped,
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use error::{Error, Result};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use exits::ExitCounts;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use extent::{CellId, ExtentCache, ExtentCell, ExtentDaemon, ExtentDaemonConfig, ExtentStore};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use machine::{ExitReason, LinuxBoot, Machine, MachineConfig, Run, SnapshotOptions, Waited};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use memory::{MemoryLayout, MemoryRegion, RegionKind};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use memory_backend::{MemoryBackend, PersistedMemory};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use snapshot::{FORMAT_VERSION as SNAPSHOT_FORMAT_VERSION, Snapshot, SnapshotRam};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use stop::StopHandle;

@@ -9,15 +9,17 @@ use crate::dax_ffi::NodeWasmDaxOptions;
 use anyhow::{Context, Result, ensure};
 use block_device::Contents;
 use cladefs_core::cache::CachedExtent;
-use cladefs_core::dax::Source as _;
-use cladefs_core::slabs;
+use cladefs_core::dax::{Anew, Private, Source as _};
+use cladefs_core::pages::{ArenaId, PhysLocation};
+use cladefs_core::{MappingContents, WindowMapping, slabs};
+use cladefs_wire::CustomStage;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::c_void;
 use std::ops::Range;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// V8 DAX state-table granularity (4 KiB).
 pub const DAX_PAGE_SIZE: u64 = 4096;
@@ -111,8 +113,8 @@ impl Drop for PlacedGuard {
     }
 }
 
-/// Snapshot of DAX demand-paging, zero-copy arena mmap, commit, and reclaim counters.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+/// Snapshot of DAX demand-paging, zero-copy arena mmap, commit, reclaim, and eviction counters.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DaxStatsSnapshot {
     pub arena_mmap_pages: u64,
     pub read_copy_pages: u64,
@@ -121,8 +123,283 @@ pub struct DaxStatsSnapshot {
     pub dirty_pages_committed: u64,
     pub commits: u64,
     pub reclaimed_pages: u64,
+    pub evicted_pages: u64,
     pub pinned_host_pages: u64,
     pub host_page_size: u64,
+    pub external_daemon: bool,
+    pub arena_inos: Vec<u64>,
+}
+
+#[derive(Default)]
+struct V8StageState {
+    /// Host pages currently backed by `cladefsd`'s shared arena FD, keyed by
+    /// `hp_idx = window_offset / host_ps`.
+    mapped_hps: HashMap<u64, PhysLocation>,
+    released: bool,
+}
+
+/// Cross-platform [`CustomStage`] bridging `cladefsd`'s `STAGE_MAP` / `STAGE_REMAP` /
+/// `STAGE_UNMAP` messages directly into a V8 `memory64` DAX window.
+///
+/// Lock ordering rule: `state` is a strictly leaf lock. It MUST NEVER lock `DaxAttachment::inner`
+/// and MUST NEVER be held across blocking IPC (`client.*`), preventing any deadlock with
+/// `CellClient`'s receiver thread.
+pub(crate) struct V8CustomStage {
+    att: Weak<DaxAttachment>,
+    arenas: HashMap<ArenaId, OwnedFd>,
+    window_len: u64,
+    host_ps: u64,
+    read_only: bool,
+    state: Mutex<V8StageState>,
+    evicted_pages: AtomicU64,
+}
+
+impl V8CustomStage {
+    fn new(
+        att: Weak<DaxAttachment>,
+        arenas: HashMap<ArenaId, OwnedFd>,
+        window_len: u64,
+        host_ps: u64,
+        read_only: bool,
+    ) -> Self {
+        Self {
+            att,
+            arenas,
+            window_len,
+            host_ps,
+            read_only,
+            state: Mutex::new(V8StageState::default()),
+            evicted_pages: AtomicU64::new(0),
+        }
+    }
+
+    fn all_mapped(&self, disk_off: u64, len: u64) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.released {
+            return false;
+        }
+        let first_hp = disk_off / self.host_ps;
+        let hp_count = len / self.host_ps;
+        (first_hp..first_hp + hp_count).all(|hp| state.mapped_hps.contains_key(&hp))
+    }
+
+    fn mapped_phys(&self, disk_off: u64) -> Option<PhysLocation> {
+        let hp_idx = disk_off / self.host_ps;
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).mapped_hps.get(&hp_idx).copied()
+    }
+
+    fn remove_mapped_range(&self, disk_off: u64, len: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first_hp = disk_off / self.host_ps;
+        let hp_count = len / self.host_ps;
+        for hp_idx in first_hp..first_hp + hp_count {
+            state.mapped_hps.remove(&hp_idx);
+        }
+    }
+
+    fn map_locked(
+        &self,
+        att: &DaxAttachment,
+        state: &mut V8StageState,
+        offset: u64,
+        phys: PhysLocation,
+        len: u64,
+    ) {
+        if state.released || len == 0 {
+            return;
+        }
+        let host_ps = self.host_ps;
+        if !att.window_aligned_to_host_page()
+            || !offset.is_multiple_of(host_ps)
+            || !phys.offset.is_multiple_of(host_ps)
+            || !len.is_multiple_of(host_ps)
+        {
+            return;
+        }
+        let Some(end) = offset.checked_add(len) else {
+            return;
+        };
+        if end > self.window_len {
+            return;
+        }
+        let Some(arena_fd) = self.arenas.get(&phys.arena) else {
+            log::warn!("cladefs_node_dax: STAGE_MAP for unknown arena {:?}", phys.arena);
+            return;
+        };
+        let Ok(dest) = att.window_ptr(offset) else {
+            return;
+        };
+        let prot =
+            if self.read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
+        // SAFETY: `dest` is host-page-aligned inside our reserved external `memory64` window,
+        // `len` lies within `[phys_base, phys_base + window_len)`, `arena_fd` is an open arena fd
+        // owned by `self.arenas`, and `phys.offset` is host-page-aligned.
+        let mapped = unsafe {
+            libc::mmap(
+                dest.cast::<c_void>(),
+                len as usize,
+                prot,
+                libc::MAP_PRIVATE | libc::MAP_FIXED,
+                arena_fd.as_raw_fd(),
+                phys.offset as libc::off_t,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            let err = std::io::Error::last_os_error();
+            log::error!(
+                "cladefs_node_dax: STAGE_MAP mmap(off={offset:#x}, phys={:?}, len={len:#x}) failed: {err}",
+                phys
+            );
+            return;
+        }
+        let first_hp = offset / host_ps;
+        let hp_count = len / host_ps;
+        for i in 0..hp_count {
+            state.mapped_hps.insert(
+                first_hp + i,
+                PhysLocation { arena: phys.arena, offset: phys.offset + i * host_ps },
+            );
+        }
+    }
+
+    fn unmap_locked(
+        &self,
+        att: &DaxAttachment,
+        state: &mut V8StageState,
+        offset: u64,
+        len: u64,
+        private: Private,
+    ) {
+        if state.released || len == 0 || !att.window_aligned_to_host_page() {
+            return;
+        }
+        let host_ps = self.host_ps;
+        let sub_pages = (host_ps / DAX_PAGE_SIZE) as usize;
+        let start = (offset / host_ps) * host_ps;
+        let end = offset.saturating_add(len).min(self.window_len);
+        let aligned_end = (end / host_ps) * host_ps;
+
+        let mut hp = start;
+        let mut flipped = vec![false; sub_pages];
+        while hp < aligned_end {
+            let hp_idx = hp / host_ps;
+            match private {
+                Private::Keep => {
+                    flipped.fill(false);
+                    let mut has_dirty = false;
+                    let mut any_flipped = false;
+                    for (sub, slot) in flipped.iter_mut().enumerate() {
+                        let pfn = att.disk_to_pfn(hp + (sub as u64) * DAX_PAGE_SIZE);
+                        if pfn >= att.state_table.len() {
+                            continue;
+                        }
+                        let st = att.state_table[pfn].load(Ordering::Acquire);
+                        if st == 2 {
+                            has_dirty = true;
+                            break;
+                        }
+                        if st == 1 {
+                            if att.state_table[pfn]
+                                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                *slot = true;
+                                any_flipped = true;
+                            } else {
+                                // Concurrent writer promoted 1 -> 2; keep this dirty COW host page.
+                                has_dirty = true;
+                                break;
+                            }
+                        }
+                    }
+                    if has_dirty {
+                        for (sub, &was_flipped) in flipped.iter().enumerate() {
+                            if was_flipped {
+                                let pfn = att.disk_to_pfn(hp + (sub as u64) * DAX_PAGE_SIZE);
+                                att.state_table[pfn].store(1, Ordering::Release);
+                            }
+                        }
+                        // Dirty COW page already broke away from arena_fd onto private anon RAM.
+                        state.mapped_hps.remove(&hp_idx);
+                    } else {
+                        let was_mapped = state.mapped_hps.remove(&hp_idx).is_some();
+                        if was_mapped || any_flipped {
+                            if let Err(err) = att.map_prot_none(hp, host_ps) {
+                                log::error!(
+                                    "cladefs_node_dax: STAGE_UNMAP(Keep) PROT_NONE at {hp:#x}: {err:#}"
+                                );
+                            } else if any_flipped {
+                                self.evicted_pages.fetch_add(sub_pages as u64, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                }
+                Private::End => {
+                    for sub in 0..sub_pages {
+                        let pfn = att.disk_to_pfn(hp + (sub as u64) * DAX_PAGE_SIZE);
+                        if pfn < att.state_table.len() {
+                            att.state_table[pfn].store(0, Ordering::Release);
+                        }
+                    }
+                    state.mapped_hps.remove(&hp_idx);
+                    if let Err(err) = att.map_prot_none(hp, host_ps) {
+                        log::error!(
+                            "cladefs_node_dax: STAGE_UNMAP(End) PROT_NONE at {hp:#x}: {err:#}"
+                        );
+                    }
+                }
+            }
+            hp += host_ps;
+        }
+    }
+}
+
+impl CustomStage for V8CustomStage {
+    fn size(&self) -> u64 {
+        self.window_len
+    }
+
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+        let Some(att) = self.att.upgrade() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.map_locked(&att, &mut state, offset, phys, len);
+    }
+
+    fn unmap(&self, offset: u64, len: u64, private: Private) {
+        let Some(att) = self.att.upgrade() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.unmap_locked(&att, &mut state, offset, len, private);
+    }
+
+    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
+        let Some(att) = self.att.upgrade() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.released {
+            return;
+        }
+        self.unmap_locked(&att, &mut state, offset, len, private);
+        for entry in anew {
+            if let Anew::Map { offset, phys, len } = *entry {
+                self.map_locked(&att, &mut state, offset, phys, len);
+            }
+        }
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.released = true;
+        state.mapped_hps.clear();
+    }
+
+    fn installed(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).mapped_hps.len() as u64
+    }
 }
 
 #[derive(Default)]
@@ -181,6 +458,7 @@ pub struct DaxAttachment {
     dirty_cap: u32,
     inner: Mutex<AttachmentInner>,
     counters: DaxCounters,
+    custom_stage: OnceLock<Arc<V8CustomStage>>,
 }
 
 // SAFETY: `DaxAttachment` synchronizes all mutable window metadata under `inner: Mutex<_>`,
@@ -193,11 +471,16 @@ unsafe impl Sync for DaxAttachment {}
 
 impl DaxAttachment {
     /// Creates a new `DaxAttachment` ready to be registered with `node_wasm_dax_attach`.
+    ///
+    /// When `backend` is [`DiskBackend::External`], this automatically registers a
+    /// [`V8CustomStage`] with `cladefsd` via [`cladefs_wire::CellClient::attach_custom_window`]
+    /// so shared arena `STAGE_MAP` / `STAGE_REMAP` / `STAGE_UNMAP` updates flow directly into
+    /// this `memory64` window.
     pub fn new(
         backend: Arc<DiskBackend>,
         base_ptr: *mut u8,
         cfg: AttachConfig,
-    ) -> Result<Box<Self>> {
+    ) -> Result<Arc<Self>> {
         ensure!(!base_ptr.is_null(), "WebAssembly.Memory backing pointer is null");
         ensure!(cfg.ram_limit.is_multiple_of(DAX_PAGE_SIZE), "ramLimit must be 4 KiB aligned");
         ensure!(cfg.phys_base.is_multiple_of(DAX_PAGE_SIZE), "physBase must be 4 KiB aligned");
@@ -252,7 +535,7 @@ impl DaxAttachment {
             .into_boxed_slice();
         let dirty_count = Box::new(AtomicU32::new(0));
 
-        Ok(Box::new(Self {
+        let att = Arc::new(Self {
             backend,
             base_ptr,
             total_bytes: cfg.total_bytes,
@@ -274,7 +557,29 @@ impl DaxAttachment {
                 private_pages_est: 0,
             }),
             counters: DaxCounters::default(),
-        }))
+            custom_stage: OnceLock::new(),
+        });
+
+        if let Some(client) = att.backend.client() {
+            let arenas: HashMap<ArenaId, OwnedFd> = client
+                .arena_memories()
+                .map_err(|err| anyhow::anyhow!("cloning external arena FDs: {err:#}"))?
+                .into_iter()
+                .collect();
+            let stage = Arc::new(V8CustomStage::new(
+                Arc::downgrade(&att),
+                arenas,
+                cfg.window_len,
+                host_ps,
+                cfg.read_only,
+            ));
+            client.attach_custom_window(stage.clone()).map_err(|err| {
+                anyhow::anyhow!("attaching custom DAX window to cladefsd: {err:#}")
+            })?;
+            let _ = att.custom_stage.set(stage);
+        }
+
+        Ok(att)
     }
 
     /// Builds the `NodeWasmDaxOptions` struct pointing to this pinned `DaxAttachment`.
@@ -314,8 +619,11 @@ impl DaxAttachment {
     }
 
     pub fn stats(&self) -> DaxStatsSnapshot {
-        let pinned_host_pages =
-            self.inner.lock().unwrap_or_else(|e| e.into_inner()).pins.len() as u64;
+        let embedded_pins = self.inner.lock().unwrap_or_else(|e| e.into_inner()).pins.len() as u64;
+        let (pinned_host_pages, evicted_pages) = match self.custom_stage.get() {
+            Some(stage) => (stage.installed(), stage.evicted_pages.load(Ordering::Relaxed)),
+            None => (embedded_pins, 0),
+        };
         DaxStatsSnapshot {
             arena_mmap_pages: self.counters.arena_mmap_pages.load(Ordering::Relaxed),
             read_copy_pages: self.counters.read_copy_pages.load(Ordering::Relaxed),
@@ -324,9 +632,18 @@ impl DaxAttachment {
             dirty_pages_committed: self.counters.dirty_pages_committed.load(Ordering::Relaxed),
             commits: self.counters.commits.load(Ordering::Relaxed),
             reclaimed_pages: self.counters.reclaimed_pages.load(Ordering::Relaxed),
+            evicted_pages,
             pinned_host_pages,
             host_page_size: self.host_ps,
+            external_daemon: self.backend.is_external(),
+            arena_inos: self.backend.arena_inos(),
         }
+    }
+
+    /// Returns the shared arena [`PhysLocation`] currently mapped at `disk_off`, if backed by an
+    /// external `cladefsd` [`V8CustomStage`].
+    pub fn mapped_phys(&self, disk_off: u64) -> Option<PhysLocation> {
+        self.custom_stage.get()?.mapped_phys(disk_off)
     }
 
     /// Pure-Rust missing-page fault handler invoked directly by V8 (zero JS round-trips).
@@ -366,38 +683,92 @@ impl DaxAttachment {
         let hp_start = (disk_off / host_ps) * host_ps;
         let hp_end = hp_start + host_ps;
 
-        // Determine the host-page-aligned chunk to populate.
-        let (chunk_start, chunk_end) = self.pick_fault_chunk(&inner, hp_start, hp_end);
+        // Retry once if an asynchronous external `STAGE_UNMAP` evicted the faulting host page
+        // between `map_many_warm` and acquiring the leaf `V8CustomStage::state` lock to publish
+        // `state_table`.
+        for attempt in 0..2u8 {
+            let (chunk_start, chunk_end) = if attempt == 0 {
+                self.pick_fault_chunk(&inner, hp_start, hp_end)
+            } else {
+                (hp_start, hp_end)
+            };
 
-        if let Err(err) = self.populate_chunk(&mut inner, chunk_start, chunk_end) {
-            log::error!(
-                "cladefs_node_dax: fault at disk_off={disk_off:#x} chunk={chunk_start:#x}..{chunk_end:#x}: {err:#}"
-            );
-            return;
-        }
+            let arena_hps = match self.populate_chunk(&mut inner, chunk_start, chunk_end) {
+                Ok(hps) => hps,
+                Err(err) => {
+                    log::error!(
+                        "cladefs_node_dax: fault at disk_off={disk_off:#x} chunk={chunk_start:#x}..{chunk_end:#x}: {err:#}"
+                    );
+                    return;
+                }
+            };
 
-        // Publish state_table entries AFTER the mappings are installed so other threads never
-        // observe state >= 1 before the underlying pages are readable/writable.
-        let valid_end = chunk_end.min(inner.disk_size);
-        let mut off = chunk_start;
-        while off < valid_end {
-            let pfn = self.disk_to_pfn(off);
-            if is_write && pfn == fault_pfn {
-                if self.state_table[pfn]
-                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    self.record_dirty_list(pfn as u32);
+            // Publish state_table entries AFTER the mappings are installed so other threads never
+            // observe state >= 1 before the underlying pages are readable/writable.
+            let valid_end = chunk_end.min(inner.disk_size);
+            if let Some(stage) = self.custom_stage.get() {
+                let state = stage.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut fault_published = false;
+                let mut hp = chunk_start;
+                while hp < valid_end {
+                    let hp_idx = hp / host_ps;
+                    let rel_hp = ((hp - chunk_start) / host_ps) as usize;
+                    let is_arena = arena_hps.get(rel_hp).copied().unwrap_or(false);
+                    if !is_arena || state.mapped_hps.contains_key(&hp_idx) {
+                        let hp_valid_end = (hp + host_ps).min(valid_end);
+                        let mut off = hp;
+                        while off < hp_valid_end {
+                            let pfn = self.disk_to_pfn(off);
+                            if is_write && pfn == fault_pfn {
+                                if self.state_table[pfn]
+                                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                                    .is_ok()
+                                {
+                                    self.record_dirty_list(pfn as u32);
+                                }
+                                fault_published = true;
+                            } else {
+                                let _ = self.state_table[pfn].compare_exchange(
+                                    0,
+                                    1,
+                                    Ordering::Release,
+                                    Ordering::Relaxed,
+                                );
+                                if pfn == fault_pfn {
+                                    fault_published = true;
+                                }
+                            }
+                            off += DAX_PAGE_SIZE;
+                        }
+                    }
+                    hp += host_ps;
+                }
+                if fault_published {
+                    return;
                 }
             } else {
-                let _ = self.state_table[pfn].compare_exchange(
-                    0,
-                    1,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+                let mut off = chunk_start;
+                while off < valid_end {
+                    let pfn = self.disk_to_pfn(off);
+                    if is_write && pfn == fault_pfn {
+                        if self.state_table[pfn]
+                            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            self.record_dirty_list(pfn as u32);
+                        }
+                    } else {
+                        let _ = self.state_table[pfn].compare_exchange(
+                            0,
+                            1,
+                            Ordering::Release,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    off += DAX_PAGE_SIZE;
+                }
+                return;
             }
-            off += DAX_PAGE_SIZE;
         }
     }
 
@@ -441,17 +812,21 @@ impl DaxAttachment {
     /// Populates `[chunk_start, chunk_end)` (host-page-aligned) using zero-copy shared-arena
     /// `mmap(MAP_PRIVATE | MAP_FIXED)` wherever sealed extents are host-page-aligned, falling
     /// back to anonymous `mmap` + `BlockDevice::read` for unaligned/mixed/discarded host pages.
+    ///
+    /// Returns a per-host-page mask (`arena_mapped[i] == true` iff host page `i` was mapped via
+    /// zero-copy shared arena mmap).
     fn populate_chunk(
         &self,
         inner: &mut AttachmentInner,
         chunk_start: u64,
         chunk_end: u64,
-    ) -> Result<()> {
+    ) -> Result<Vec<bool>> {
         let host_ps = self.host_ps;
         debug_assert!(chunk_start.is_multiple_of(host_ps) && chunk_end.is_multiple_of(host_ps));
         let num_hps = ((chunk_end - chunk_start) / host_ps) as usize;
+        let mut arena_mapped = vec![false; num_hps];
         if num_hps == 0 {
-            return Ok(());
+            return Ok(arena_mapped);
         }
 
         // If the window itself isn't aligned to host page size, or this chunk extends past
@@ -466,13 +841,16 @@ impl DaxAttachment {
                 if range_contained_in_any(&inner.pending_discards, hp..hp_end) {
                     self.map_anon_rw(hp, host_ps)?;
                     inner.pins.remove(&(hp / host_ps));
+                    if let Some(stage) = self.custom_stage.get() {
+                        stage.remove_mapped_range(hp, host_ps);
+                    }
                     let valid = hp_end.min(inner.disk_size).saturating_sub(hp);
                     self.counters.zero_pages.fetch_add(valid / DAX_PAGE_SIZE, Ordering::Relaxed);
                 } else {
                     self.populate_read_copy_host_page(inner, hp)?;
                 }
             }
-            return Ok(());
+            return Ok(arena_mapped);
         }
 
         let runs = self.backend.blocks().runs(chunk_start, chunk_end - chunk_start).with_context(
@@ -498,6 +876,9 @@ impl DaxAttachment {
                         inner.pins.remove(&((aligned_start / host_ps) + i as u64));
                         handled[first_hp + i] = true;
                     }
+                    if let Some(stage) = self.custom_stage.get() {
+                        stage.remove_mapped_range(aligned_start, len);
+                    }
                     self.counters.zero_pages.fetch_add(len / DAX_PAGE_SIZE, Ordering::Relaxed);
                 }
                 Some(Contents::Extent { extent, offset }) => {
@@ -509,6 +890,7 @@ impl DaxAttachment {
                         Ok(true) => {
                             for i in 0..count_hp {
                                 handled[first_hp + i] = true;
+                                arena_mapped[first_hp + i] = true;
                             }
                             self.counters
                                 .arena_mmap_pages
@@ -532,11 +914,13 @@ impl DaxAttachment {
             }
         }
 
-        Ok(())
+        Ok(arena_mapped)
     }
 
     /// Attempts to zero-copy `mmap(PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED)` a
-    /// host-page-aligned sealed extent slice directly from its shared arena fd.
+    /// host-page-aligned sealed extent slice directly from its shared arena fd (in-process for
+    /// [`DiskBackend::Embedded`], or via `cladefsd` `MAP_WARM` + [`V8CustomStage`] for
+    /// [`DiskBackend::External`]).
     ///
     /// Returns `Ok(true)` if the entire `len` range was mapped from arena memory, or `Ok(false)`
     /// if the extent ended short of a full host page and requires a `read_copy` fallback.
@@ -549,8 +933,36 @@ impl DaxAttachment {
         len: u64,
     ) -> Result<bool> {
         let host_ps = self.host_ps;
-        let open_cell = self.backend.open_cell();
-        let daemon = self.backend.daemon();
+        if let Some(client) = self.backend.client() {
+            let Some(stage) = self.custom_stage.get() else {
+                return Ok(false);
+            };
+            let mapping = WindowMapping {
+                window_offset: disk_at,
+                len,
+                contents: MappingContents::Extent { extent, offset: ext_off },
+            };
+            client
+                .map_many_warm(std::slice::from_ref(&mapping))
+                .map_err(|errno| anyhow::anyhow!("external map_many_warm({extent:?}): {errno}"))?;
+            if !stage.all_mapped(disk_at, len) {
+                let mut hp = disk_at;
+                while hp < disk_at + len {
+                    if !stage.all_mapped(hp, host_ps) {
+                        let _ = client.fault_in(hp);
+                    }
+                    hp += host_ps;
+                }
+            }
+            return Ok(stage.all_mapped(disk_at, len));
+        }
+
+        let Some(open_cell) = self.backend.open_cell() else {
+            return Ok(false);
+        };
+        let Some(daemon) = self.backend.daemon() else {
+            return Ok(false);
+        };
 
         let (cached, within) = daemon
             .block_on(open_cell.extent_for_list(extent, ext_off, len))
@@ -655,6 +1067,9 @@ impl DaxAttachment {
         let host_ps = self.host_ps;
         self.map_anon_rw(hp_start, host_ps)?;
         inner.pins.remove(&(hp_start / host_ps));
+        if let Some(stage) = self.custom_stage.get() {
+            stage.remove_mapped_range(hp_start, host_ps);
+        }
 
         let valid_bytes = (hp_start + host_ps).min(inner.disk_size).saturating_sub(hp_start);
         if valid_bytes > 0 {
@@ -836,6 +1251,7 @@ impl DaxAttachment {
         let limit = max_pages.unwrap_or(u64::MAX);
 
         let mut reclaimed_4k = 0u64;
+        let mut reclaimed_runs: Vec<(u64, u64)> = Vec::new();
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
 
@@ -872,11 +1288,15 @@ impl DaxAttachment {
                 }
                 if reverted_all {
                     inner.pins.remove(&(hp / host_ps));
+                    if let Some(stage) = self.custom_stage.get() {
+                        stage.remove_mapped_range(hp, host_ps);
+                    }
                     reclaimed_4k += sub_pages;
                     match run_start {
                         Some(start) if start + run_len == hp => run_len += host_ps,
                         Some(start) => {
                             self.map_prot_none(start, run_len)?;
+                            reclaimed_runs.push((start, run_len));
                             run_start = Some(hp);
                             run_len = host_ps;
                         }
@@ -892,6 +1312,13 @@ impl DaxAttachment {
 
         if let Some(start) = run_start {
             self.map_prot_none(start, run_len)?;
+            reclaimed_runs.push((start, run_len));
+        }
+
+        if let Some(client) = self.backend.client() {
+            for (start, len) in reclaimed_runs {
+                let _ = client.unmap(start, len);
+            }
         }
 
         if reclaimed_4k > 0 {
@@ -958,7 +1385,14 @@ impl DaxAttachment {
             for hp_idx in aligned_start / host_ps..aligned_end / host_ps {
                 inner.pins.remove(&hp_idx);
             }
-            self.map_prot_none(aligned_start, aligned_end - aligned_start)?;
+            let unmap_len = aligned_end - aligned_start;
+            if let Some(stage) = self.custom_stage.get() {
+                stage.remove_mapped_range(aligned_start, unmap_len);
+            }
+            self.map_prot_none(aligned_start, unmap_len)?;
+            if let Some(client) = self.backend.client() {
+                let _ = client.unmap(aligned_start, unmap_len);
+            }
         } else if aligned_start < aligned_end {
             self.zero_partial_4k_range(&mut inner, aligned_start, aligned_end)?;
         }
@@ -1058,15 +1492,25 @@ impl DaxAttachment {
         }
 
         // Grow cell capacity if needed before resizing the BlockDevice.
-        let open_cell = self.backend.open_cell();
-        let info = open_cell
-            .info()
-            .map_err(|errno| anyhow::anyhow!("reading cell info for resize: {errno}"))?;
-        if new_size > info.capacity {
-            self.backend
-                .daemon()
-                .block_on(open_cell.set_capacity(new_size))
-                .map_err(|errno| anyhow::anyhow!("growing cell capacity to {new_size}: {errno}"))?;
+        match &*self.backend {
+            DiskBackend::Embedded { daemon, cell, .. } => {
+                let open_cell = cell.open_cell();
+                let info = open_cell
+                    .info()
+                    .map_err(|errno| anyhow::anyhow!("reading cell info for resize: {errno}"))?;
+                if new_size > info.capacity {
+                    daemon.block_on(open_cell.set_capacity(new_size)).map_err(|errno| {
+                        anyhow::anyhow!("growing cell capacity to {new_size}: {errno}")
+                    })?;
+                }
+            }
+            DiskBackend::External { client, .. } => {
+                let cap = client.capacity();
+                ensure!(
+                    new_size <= cap,
+                    "newSize ({new_size}) exceeds external cladefsd cell capacity ({cap})"
+                );
+            }
         }
 
         // Never flush pending uncommitted discards prematurely during resize (mirrors cladefsd
@@ -1084,6 +1528,9 @@ impl DaxAttachment {
 
     /// Drops all held arena slab pins (called during detach / close / Drop).
     pub fn release_pins(&self) {
+        if let Some(stage) = self.custom_stage.get() {
+            stage.release();
+        }
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).pins.clear();
     }
 }
@@ -1232,18 +1679,30 @@ mod tests {
         assert_eq!(runs, vec![0..4 * DAX_PAGE_SIZE, 10 * DAX_PAGE_SIZE..12 * DAX_PAGE_SIZE]);
     }
 
+    /// Shared process-global test daemon whose backing `TempDir` stays alive for the entire test
+    /// binary so sibling tests running in parallel never delete the daemon's data directory.
+    fn test_daemon() -> &'static libcladefs::Daemon {
+        static DAEMON: OnceLock<(tempfile::TempDir, libcladefs::Daemon)> = OnceLock::new();
+        &DAEMON
+            .get_or_init(|| {
+                let dir = tempfile::tempdir().unwrap();
+                let daemon = start_local(LocalDaemonOptions {
+                    dir: dir.path().to_path_buf(),
+                    memory_bytes: Some(256 << 20),
+                    master_key_file: None,
+                    kms_url: None,
+                    disk_headroom_bytes: Some(1 << 20),
+                    cache_cap_bytes: None,
+                })
+                .unwrap();
+                (dir, daemon)
+            })
+            .1
+    }
+
     #[test]
     fn embedded_dax_arena_mmap_cow_commit_unmap_resize_reclaim() {
-        let dir = tempfile::tempdir().unwrap();
-        let _daemon = start_local(LocalDaemonOptions {
-            dir: dir.path().to_path_buf(),
-            memory_bytes: Some(256 << 20),
-            master_key_file: None,
-            kms_url: None,
-            disk_headroom_bytes: Some(1 << 20),
-            cache_cap_bytes: None,
-        })
-        .unwrap();
+        let _daemon = test_daemon();
 
         let disk_size = 512 * 1024; // 512 KiB
         let window_len = 2 * 1024 * 1024; // 2 MiB
@@ -1397,5 +1856,242 @@ mod tests {
         reopened.blocks().read(512 * 1024, &mut check_tail).unwrap();
         assert_eq!(check_tail[0], 0x77);
         reopened.close().unwrap();
+    }
+
+    /// Recording `CustomStage` representing a peer HVF/KVM VM connected to the same `cladefsd`
+    /// Unix socket as a `cladefs_node_dax` `unkernel` sandbox.
+    struct PeerRecordingStage {
+        window_len: u64,
+        host_ps: u64,
+        mapped: Mutex<HashMap<u64, PhysLocation>>,
+    }
+
+    impl CustomStage for PeerRecordingStage {
+        fn size(&self) -> u64 {
+            self.window_len
+        }
+
+        fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+            let mut m = self.mapped.lock().unwrap();
+            let first = offset / self.host_ps;
+            let count = len / self.host_ps;
+            for i in 0..count {
+                m.insert(
+                    first + i,
+                    PhysLocation { arena: phys.arena, offset: phys.offset + i * self.host_ps },
+                );
+            }
+        }
+
+        fn unmap(&self, offset: u64, len: u64, _private: Private) {
+            let mut m = self.mapped.lock().unwrap();
+            let first = offset / self.host_ps;
+            let count = len / self.host_ps;
+            for i in 0..count {
+                m.remove(&(first + i));
+            }
+        }
+
+        fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
+            self.unmap(offset, len, private);
+            for entry in anew {
+                if let Anew::Map { offset, phys, len } = *entry {
+                    self.map(offset, phys, len);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn external_cladefsd_shared_page_cache_and_eviction() {
+        use crate::daemon::{
+            create_disk_cell_with_socket, fork_disk_cell_with_socket, open_disk_cell_with_socket,
+        };
+        use cladefs_wire::DaemonConnection;
+
+        let daemon = test_daemon();
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock_path = sock_dir.path().join("cladefsd.sock");
+        daemon.serve_vm_processes(&sock_path).unwrap();
+
+        let disk_size = 512 * 1024;
+        let window_len = 2 * 1024 * 1024;
+        let capacity = 4 * 1024 * 1024;
+
+        // 1. Seed a base disk cell over `cladefsd.sock` and mint immutable version `v1`.
+        let base =
+            create_disk_cell_with_socket(Some(&sock_path), DEFAULT_TENANT, capacity, disk_size)
+                .unwrap();
+        let pattern = vec![0xC3u8; 64 * 1024];
+        base.blocks().write(0, &pattern).unwrap();
+        base.blocks().flush().unwrap();
+        let v1 = base.make_version(None).unwrap();
+        base.close().unwrap();
+        drop(base);
+
+        // 2. Fork `v1` into TWO clients on the SAME `cladefsd.sock`:
+        //    - VM A: `cladefs_node_dax` (`unkernel` memory64 DAX via `DiskBackend::External`)
+        //    - VM B: peer `CellClient` (simulating an HVF or KVM VM sharing the same `cladefsd`)
+        let fork_a = Arc::new(
+            fork_disk_cell_with_socket(Some(&sock_path), DEFAULT_TENANT, v1, capacity).unwrap(),
+        );
+        let cell_a = fork_a.cell_id();
+
+        let peer_backend = Arc::new(
+            fork_disk_cell_with_socket(Some(&sock_path), DEFAULT_TENANT, v1, capacity).unwrap(),
+        );
+        let peer_client = peer_backend.client().unwrap().clone();
+        let host_ps = slabs::page_size();
+        let peer_stage = Arc::new(PeerRecordingStage {
+            window_len,
+            host_ps,
+            mapped: Mutex::new(HashMap::new()),
+        });
+        peer_client.attach_custom_window(peer_stage.clone()).unwrap();
+
+        // 3. Prove both VMs received the EXACT SAME kernel arena inode (`st_ino`)!
+        assert!(!fork_a.arena_inos().is_empty());
+        assert_eq!(
+            fork_a.arena_inos(),
+            peer_backend.arena_inos(),
+            "unkernel VM and HVF/KVM peer must map the exact same cladefsd arena inode"
+        );
+
+        let ram_bytes = 64 * 1024usize;
+        let phys_base = 128 * 1024u64;
+        let total_bytes = (phys_base + window_len) as usize;
+        let mem_a = reserve_external_memory64(ram_bytes, total_bytes).unwrap();
+        let att_a = DaxAttachment::new(
+            Arc::clone(&fork_a),
+            mem_a,
+            AttachConfig {
+                ram_limit: ram_bytes as u64,
+                phys_base,
+                window_len,
+                total_bytes: total_bytes as u64,
+                disk_size,
+                read_only: false,
+                private_budget_bytes: 0,
+                dirty_cap: None,
+            },
+        )
+        .unwrap();
+
+        let dax_off_0 = phys_base - ram_bytes as u64;
+
+        // 4. Demand-fault offset 0 in VM A and warm-map the same extent in peer VM B.
+        att_a.handle_fault(dax_off_0, 8, false);
+        let stats_a = att_a.stats();
+        assert!(stats_a.external_daemon);
+        assert!(stats_a.arena_mmap_pages > 0, "external unkernel DAX must map arena pages");
+
+        // Map the exact same extent into peer VM B via `map_many_warm`.
+        let runs_b = peer_backend.blocks().runs(0, 64 * 1024).unwrap();
+        let (extent_b, ext_off_b) = match runs_b.first() {
+            Some((_, Some(Contents::Extent { extent, offset }))) => (*extent, *offset),
+            other => panic!("expected extent run at offset 0, got {other:?}"),
+        };
+        peer_client
+            .map_many_warm(&[WindowMapping {
+                window_offset: 0,
+                len: 64 * 1024,
+                contents: MappingContents::Extent { extent: extent_b, offset: ext_off_b },
+            }])
+            .unwrap();
+
+        // 5. Prove BOTH VMs map the EXACT SAME `(arena_id, phys_offset)` physical host page!
+        let phys_a = att_a.mapped_phys(0).expect("VM A must have a mapped PhysLocation at 0");
+        let phys_b = peer_stage
+            .mapped
+            .lock()
+            .unwrap()
+            .get(&0)
+            .copied()
+            .expect("peer VM B must have a mapped PhysLocation at 0");
+        assert_eq!(
+            phys_a, phys_b,
+            "unkernel VM A and peer VM B must share the exact same physical host page cache frame"
+        );
+
+        // Verify bytes read from VM A match the seeded pattern.
+        // SAFETY: Faulted 64 KiB at phys_base + 0.
+        let slice_a =
+            unsafe { std::slice::from_raw_parts(mem_a.add(phys_base as usize), 64 * 1024) };
+        assert_eq!(slice_a, pattern.as_slice());
+
+        // 6. COW write in VM A at offset 0 -> verify arena bytes in peer VM B stay untouched!
+        att_a.handle_fault(dax_off_0, 8, true);
+        // SAFETY: Offset 0 is mapped RW and marked dirty.
+        unsafe {
+            *mem_a.add(phys_base as usize) = 0x7E;
+        }
+        let mut peer_arena_byte = [0u8; 1];
+        // SAFETY: Reading 1 byte at `phys_b.offset` from peer's open arena fd.
+        let pread_n = unsafe {
+            libc::pread(
+                peer_client.physical_memory().as_raw_fd(),
+                peer_arena_byte.as_mut_ptr().cast(),
+                1,
+                phys_b.offset as libc::off_t,
+            )
+        };
+        assert_eq!(pread_n, 1);
+        assert_eq!(
+            peer_arena_byte[0], 0xC3,
+            "COW write in unkernel VM A must NOT mutate shared arena page seen by peer VM B"
+        );
+
+        // 7. Simulate `cladefsd` memory-governor eviction (`STAGE_UNMAP` with `Private::Keep`):
+        //    - Host page 0 has dirty 4 KiB page 0 -> MUST be preserved!
+        //    - Host page 1 (at `host_ps`) is clean -> MUST be evicted (`state == 0`, `evicted_pages > 0`)!
+        let stage_a = att_a.custom_stage.get().unwrap();
+        stage_a.unmap(0, 64 * 1024, Private::Keep);
+        assert_eq!(
+            att_a.state_table[att_a.disk_to_pfn(0)].load(Ordering::Acquire),
+            2,
+            "dirty COW page 0 must survive STAGE_UNMAP(Private::Keep)"
+        );
+        // SAFETY: Dirty COW page 0 is still mapped RW.
+        assert_eq!(unsafe { *mem_a.add(phys_base as usize) }, 0x7E);
+        assert_eq!(
+            att_a.state_table[att_a.disk_to_pfn(host_ps)].load(Ordering::Acquire),
+            0,
+            "clean host page 1 must be evicted to state 0 on STAGE_UNMAP(Private::Keep)"
+        );
+        assert!(att_a.stats().evicted_pages > 0, "evicted_pages counter must increment");
+
+        // Re-faulting evicted clean page 1 transparently reloads 0xC3 from `cladefsd`.
+        att_a.handle_fault(dax_off_0 + host_ps, 8, false);
+        // SAFETY: Re-faulted host page 1.
+        assert_eq!(unsafe { *mem_a.add(phys_base as usize + host_ps as usize) }, 0xC3);
+
+        // 8. Commit VM A, reclaim clean pages, close, reopen via `cladefsd.sock`, verify 0x7E!
+        let committed = att_a.commit_with_rearm(|buf| emulate_rearm_dirty(&att_a, buf)).unwrap();
+        assert_eq!(committed, 1);
+        let reclaimed = att_a.reclaim(None).unwrap();
+        assert!(reclaimed > 0);
+
+        drop(att_a);
+        fork_a.close().unwrap();
+        drop(fork_a);
+        peer_backend.close().unwrap();
+        drop(peer_client);
+        drop(peer_backend);
+        // Verify another raw DaemonConnection still reaches the daemon cleanly.
+        let reopened = open_disk_cell_with_socket(Some(&sock_path), cell_a).unwrap();
+        let mut verify_buf = [0u8; 16];
+        reopened.blocks().read(0, &mut verify_buf).unwrap();
+        assert_eq!(verify_buf[0], 0x7E);
+        assert_eq!(verify_buf[1], 0xC3);
+        reopened.close().unwrap();
+        drop(reopened);
+
+        // Also ensure a fresh DaemonConnection::connect works cleanly.
+        let _conn = DaemonConnection::connect(&sock_path).unwrap();
+
+        // SAFETY: Releasing external mmap reservation after `att_a` dropped.
+        unsafe {
+            external_memory_deleter(mem_a.cast(), total_bytes, total_bytes as *mut c_void);
+        }
     }
 }

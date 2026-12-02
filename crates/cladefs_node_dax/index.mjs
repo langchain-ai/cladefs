@@ -57,6 +57,32 @@ export function isDaemonRunning() {
   return native.isDaemonRunning();
 }
 
+/**
+ * Expose this process's embedded `libcladefs::Daemon` on a VM-process Unix socket so external
+ * HVF / KVM / Node `unkernel` VMs can connect and share its exact host arena page cache.
+ */
+export function serveVmSocket(socketPath) {
+  return native.serveVmSocket(socketPath);
+}
+
+/**
+ * Connect subsequent `CladefsDaxDisk` operations to a shared external `cladefsd` Unix socket
+ * (e.g. shared with HVF `libmachine` or KVM Firecracker VMs).
+ */
+export function connectDaemon(socketOrOpts) {
+  return native.connectDaemon(socketOrOpts);
+}
+
+/** Clear the process-default external `cladefsd` Unix socket. */
+export function disconnectDaemon() {
+  return native.disconnectDaemon();
+}
+
+/** Return the currently connected external `cladefsd` socket path, or `null`. */
+export function connectedDaemonSocket() {
+  return native.connectedDaemonSocket();
+}
+
 /** Host OS page size in bytes (16384 on macOS arm64, 4096 on Linux x86-64). */
 export function hostPageSize() {
   return native.hostPageSize();
@@ -117,13 +143,14 @@ export class CladefsDaxDisk {
     this.#privateBudgetBytes = internal.privateBudgetBytes ?? 0;
   }
 
-  /** Create a new sparse `BlockDevice` disk cell on the embedded daemon. */
+  /** Create a new sparse `BlockDevice` disk cell on the embedded or external daemon. */
   static create(opts) {
     const res = native.createDiskCell({
       tenant: opts.tenant,
       capacity: opts.capacity,
       diskSize: opts.diskSize,
       readOnly: opts.readOnly,
+      socket: opts.socket,
     });
     return new CladefsDaxDisk({
       handle: res.handle,
@@ -137,12 +164,13 @@ export class CladefsDaxDisk {
     });
   }
 
-  /** Open an existing `BlockDevice` disk cell by `{ tenant?, cell }`. */
+  /** Open an existing `BlockDevice` disk cell by `{ tenant?, cell, socket? }`. */
   static open(opts) {
     const res = native.openDiskCell({
       tenant: opts.tenant,
       cell: opts.cell,
       readOnly: opts.readOnly,
+      socket: opts.socket,
     });
     return new CladefsDaxDisk({
       handle: res.handle,
@@ -163,6 +191,7 @@ export class CladefsDaxDisk {
       from: opts.from,
       capacity: opts.capacity,
       readOnly: opts.readOnly,
+      socket: opts.socket,
     });
     return new CladefsDaxDisk({
       handle: res.handle,

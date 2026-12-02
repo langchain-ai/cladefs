@@ -5,8 +5,8 @@
 //! N-API v8 module registration and exported bindings for `cladefs_node_dax`.
 
 use crate::daemon::{
-    self, DiskBackend, LocalDaemonOptions, create_disk_cell, fork_disk_cell, import_disk_cell,
-    open_disk_cell,
+    self, DiskBackend, LocalDaemonOptions, create_disk_cell_with_socket,
+    fork_disk_cell_with_socket, import_disk_cell, open_disk_cell_with_socket,
 };
 use crate::dax::{AttachConfig, DaxAttachment, external_memory_deleter, reserve_external_memory64};
 use crate::dax_ffi::{
@@ -37,7 +37,7 @@ struct DiskHandle {
 
 struct AttachedMemory {
     memory_ref: NapiRef,
-    dax: Box<DaxAttachment>,
+    dax: Arc<DaxAttachment>,
 }
 
 impl DiskHandle {
@@ -222,6 +222,60 @@ unsafe extern "C" fn js_is_daemon_running(env: NapiEnv, _info: NapiCallbackInfo)
     wrap_callback(env, |env| env.boolean(daemon::is_running()))
 }
 
+/// `serveVmSocket(socketPath)` — exposes the embedded daemon on a VM-process Unix socket.
+unsafe extern "C" fn js_serve_vm_socket(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_callback(env, |env| {
+        let (argv, argc) = env.get_args::<1>(info)?;
+        ensure!(argc >= 1 && !env.is_nullish(argv[0])?, "serveVmSocket(socketPath) requires 1 arg");
+        let path = PathBuf::from(env.get_string(argv[0])?);
+        daemon::serve_vm_socket(&path)?;
+        env.undefined()
+    })
+}
+
+/// `connectDaemon(socketPath | { socket })` — connects subsequent disk cell operations to a shared
+/// external `cladefsd` Unix socket.
+unsafe extern "C" fn js_connect_daemon(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
+    wrap_callback(env, |env| {
+        let (argv, argc) = env.get_args::<1>(info)?;
+        ensure!(
+            argc >= 1 && !env.is_nullish(argv[0])?,
+            "connectDaemon(socket | {{ socket }}) requires a socket path or options object"
+        );
+        let socket_path = match env.typeof_val(argv[0])? {
+            crate::napi::NapiValueType::String => PathBuf::from(env.get_string(argv[0])?),
+            crate::napi::NapiValueType::Object => {
+                let s = env
+                    .get_opt_prop(argv[0], "socket")?
+                    .context("connectDaemon({ socket }): options.socket is required")?;
+                PathBuf::from(env.get_string(s)?)
+            }
+            other => bail!("connectDaemon: expected string or {{ socket }}, got {other:?}"),
+        };
+        daemon::connect_socket(socket_path)?;
+        env.boolean(true)
+    })
+}
+
+/// `disconnectDaemon()` — clears the default external `cladefsd` Unix socket.
+unsafe extern "C" fn js_disconnect_daemon(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
+    wrap_callback(env, |env| {
+        daemon::disconnect_socket();
+        env.undefined()
+    })
+}
+
+/// `connectedDaemonSocket() -> string | null`
+unsafe extern "C" fn js_connected_daemon_socket(
+    env: NapiEnv,
+    _info: NapiCallbackInfo,
+) -> NapiValue {
+    wrap_callback(env, |env| match daemon::connected_socket() {
+        Some(path) => env.string(&path.to_string_lossy()),
+        None => env.null(),
+    })
+}
+
 /// `hostPageSize()`
 unsafe extern "C" fn js_host_page_size(env: NapiEnv, _info: NapiCallbackInfo) -> NapiValue {
     wrap_callback(env, |env| env.u32(cladefs_core::slabs::page_size() as u32))
@@ -303,8 +357,12 @@ unsafe extern "C" fn js_create_disk_cell(env: NapiEnv, info: NapiCallbackInfo) -
             Some(v) => env.get_bool(v)?,
             None => false,
         };
+        let socket = match env.get_opt_prop(opts, "socket")? {
+            Some(v) => Some(PathBuf::from(env.get_string(v)?)),
+            None => None,
+        };
 
-        let backend = create_disk_cell(tenant, capacity, disk_size)?;
+        let backend = create_disk_cell_with_socket(socket.as_deref(), tenant, capacity, disk_size)?;
         let cell_id = backend.cell_id();
         let actual_size = backend.blocks().size()?;
         let handle = make_disk_external(env, backend, read_only)?;
@@ -335,8 +393,12 @@ unsafe extern "C" fn js_open_disk_cell(env: NapiEnv, info: NapiCallbackInfo) -> 
             Some(v) => env.get_bool(v)?,
             None => false,
         };
+        let socket = match env.get_opt_prop(opts, "socket")? {
+            Some(v) => Some(PathBuf::from(env.get_string(v)?)),
+            None => None,
+        };
 
-        let backend = open_disk_cell(CellId { tenant, id: cell })?;
+        let backend = open_disk_cell_with_socket(socket.as_deref(), CellId { tenant, id: cell })?;
         let cell_id = backend.cell_id();
         let actual_size = backend.blocks().size()?;
         let handle = make_disk_external(env, backend, read_only)?;
@@ -382,8 +444,13 @@ unsafe extern "C" fn js_fork_disk_cell(env: NapiEnv, info: NapiCallbackInfo) -> 
             Some(v) => env.get_bool(v)?,
             None => false,
         };
+        let socket = match env.get_opt_prop(opts, "socket")? {
+            Some(v) => Some(PathBuf::from(env.get_string(v)?)),
+            None => None,
+        };
 
-        let backend = fork_disk_cell(
+        let backend = fork_disk_cell_with_socket(
+            socket.as_deref(),
             tenant,
             CellVersion { tenant: from_tenant, cell: from_cell, version: from_version },
             capacity,
@@ -714,6 +781,8 @@ unsafe extern "C" fn js_disk_stats(env: NapiEnv, info: NapiCallbackInfo) -> Napi
             Some(attached) => attached.dax.stats(),
             None => crate::dax::DaxStatsSnapshot {
                 host_page_size: cladefs_core::slabs::page_size(),
+                external_daemon: handle.backend.as_ref().is_some_and(|b| b.is_external()),
+                arena_inos: handle.backend.as_ref().map_or_else(Vec::new, |b| b.arena_inos()),
                 ..Default::default()
             },
         };
@@ -725,8 +794,11 @@ unsafe extern "C" fn js_disk_stats(env: NapiEnv, info: NapiCallbackInfo) -> Napi
         env.set_prop(obj, "dirtyPagesCommitted", env.f64(stats.dirty_pages_committed as f64)?)?;
         env.set_prop(obj, "commits", env.f64(stats.commits as f64)?)?;
         env.set_prop(obj, "reclaimedPages", env.f64(stats.reclaimed_pages as f64)?)?;
+        env.set_prop(obj, "evictedPages", env.f64(stats.evicted_pages as f64)?)?;
         env.set_prop(obj, "pinnedHostPages", env.f64(stats.pinned_host_pages as f64)?)?;
         env.set_prop(obj, "hostPageSize", env.u32(stats.host_page_size as u32)?)?;
+        env.set_prop(obj, "externalDaemon", env.boolean(stats.external_daemon)?)?;
+        env.set_prop(obj, "arenaInos", env.array_of_bigints(&stats.arena_inos)?)?;
         Ok(obj)
     })
 }
@@ -775,6 +847,10 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         env.export_fn(exports, "startDaemon", Some(js_start_daemon))?;
         env.export_fn(exports, "stopDaemon", Some(js_stop_daemon))?;
         env.export_fn(exports, "isDaemonRunning", Some(js_is_daemon_running))?;
+        env.export_fn(exports, "serveVmSocket", Some(js_serve_vm_socket))?;
+        env.export_fn(exports, "connectDaemon", Some(js_connect_daemon))?;
+        env.export_fn(exports, "disconnectDaemon", Some(js_disconnect_daemon))?;
+        env.export_fn(exports, "connectedDaemonSocket", Some(js_connected_daemon_socket))?;
         env.export_fn(exports, "hostPageSize", Some(js_host_page_size))?;
         env.export_fn(exports, "createExternalMemory64", Some(js_create_external_memory64))?;
         env.export_fn(exports, "createDiskCell", Some(js_create_disk_cell))?;

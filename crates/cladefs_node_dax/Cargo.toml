@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 anyhow.workspace = true
 block_device.workspace = true
 cladefs_core.workspace = true
+cladefs_wire.workspace = true
 cladefsd.workspace = true
 futures.workspace = true
 libc.workspace = true

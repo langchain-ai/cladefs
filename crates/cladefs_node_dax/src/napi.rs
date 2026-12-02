@@ -124,6 +124,12 @@ unsafe extern "C" {
         result: *mut u64,
         lossless: *mut bool,
     ) -> NapiStatus;
+    pub fn napi_create_string_utf8(
+        env: NapiEnv,
+        str_: *const c_char,
+        length: usize,
+        result: *mut NapiValue,
+    ) -> NapiStatus;
     pub fn napi_get_value_string_utf8(
         env: NapiEnv,
         value: NapiValue,
@@ -132,6 +138,17 @@ unsafe extern "C" {
         result: *mut usize,
     ) -> NapiStatus;
     pub fn napi_create_object(env: NapiEnv, result: *mut NapiValue) -> NapiStatus;
+    pub fn napi_create_array_with_length(
+        env: NapiEnv,
+        length: usize,
+        result: *mut NapiValue,
+    ) -> NapiStatus;
+    pub fn napi_set_element(
+        env: NapiEnv,
+        object: NapiValue,
+        index: u32,
+        value: NapiValue,
+    ) -> NapiStatus;
     pub fn napi_set_named_property(
         env: NapiEnv,
         object: NapiValue,
@@ -255,6 +272,29 @@ impl Env {
         // SAFETY: `self.0` is a valid `napi_env` and `out` is a valid out-pointer.
         Self::check(unsafe { napi_create_object(self.0, &mut out) }, "napi_create_object")?;
         Ok(out)
+    }
+
+    pub fn string(self, s: &str) -> Result<NapiValue> {
+        let mut out = ptr::null_mut();
+        // SAFETY: `s.as_ptr()` is valid for `s.len()` UTF-8 bytes during the call.
+        let status =
+            unsafe { napi_create_string_utf8(self.0, s.as_ptr().cast(), s.len(), &mut out) };
+        Self::check(status, "napi_create_string_utf8")?;
+        Ok(out)
+    }
+
+    pub fn array_of_bigints(self, values: &[u64]) -> Result<NapiValue> {
+        let mut arr = ptr::null_mut();
+        // SAFETY: `self.0` is a valid `napi_env` and `arr` is a valid out-pointer.
+        let status = unsafe { napi_create_array_with_length(self.0, values.len(), &mut arr) };
+        Self::check(status, "napi_create_array_with_length")?;
+        for (i, &v) in values.iter().enumerate() {
+            let elem = self.bigint_u64(v)?;
+            // SAFETY: `arr` is a valid JS array created above and `i` fits in u32.
+            let st = unsafe { napi_set_element(self.0, arr, i as u32, elem) };
+            Self::check(st, "napi_set_element")?;
+        }
+        Ok(arr)
     }
 
     pub fn set_prop(self, obj: NapiValue, name: &str, val: NapiValue) -> Result<()> {

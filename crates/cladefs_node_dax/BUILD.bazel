@@ -13,7 +13,15 @@ exports_files(["Cargo.toml"])
 filegroup(
     name = "crate_files",
     srcs = glob(
-        ["Cargo.toml", "build.rs", "index.mjs", "patches/**/*", "src/**/*", "test/**/*"],
+        [
+            "Cargo.toml",
+            "build.rs",
+            "index.mjs",
+            "libmachine-worker.mjs",
+            "patches/**/*",
+            "src/**/*",
+            "test/**/*",
+        ],
         allow_empty = True,
     ),
 )
@@ -28,6 +36,7 @@ _COMPAT = select({
 _DEPS = [
     "//crates/block_device",
     "//crates/cladefs_core",
+    "//crates/cladefs_wire",
     "//crates/cladefsd",
     "//crates/libcladefs",
     "//crates/storage_device",
@@ -53,11 +62,5 @@ cladefs_rust_test(
     name = "cladefs_node_dax_test",
     crate = ":cladefs_node_dax",
     target_compatible_with = _COMPAT,
-    deps = [
-        "//crates/block_device",
-        "//crates/cladefs_core:cladefs_core_for_test",
-        "//crates/cladefsd:cladefsd_for_test",
-        "//crates/libcladefs:libcladefs_for_test",
-        "//crates/storage_device",
-    ] + all_crate_deps(normal = True, normal_dev = True),
+    deps = all_crate_deps(normal_dev = True),
 )

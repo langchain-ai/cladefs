@@ -23,8 +23,12 @@ import {
   DAX_DEFAULT_BASE,
   DAX_PAGE_SIZE,
   addonPath,
+  connectDaemon,
+  connectedDaemonSocket,
+  disconnectDaemon,
   hostPageSize,
   isDaemonRunning,
+  serveVmSocket,
   startDaemon,
   stopDaemon,
 } from '../index.mjs';
@@ -605,6 +609,78 @@ async function main() {
       );
       recoveredAfterGc.close();
       console.log('[test] 3d PASS: abrupt drop (close({commit:false}) + GC abandon) preserves committed state');
+    }
+
+    // =========================================================================
+    // 4. Shared external `cladefsd` Unix socket (`serveVmSocket` + `connectDaemon`)
+    // =========================================================================
+    {
+      const sockPath = `/tmp/cladefs-dax-test-${process.pid}.sock`;
+      rmSync(sockPath, { force: true });
+      try {
+        serveVmSocket(sockPath);
+
+        // Open an embedded disk first to record the host daemon's arena inode.
+        const embRef = CladefsDaxDisk.fork({
+          from: v1,
+          capacity: CELL_CAPACITY,
+          windowLen: WINDOW_LEN,
+          physBase: PHYS_BASE,
+        });
+        const embInos = embRef.stats().arenaInos;
+        assert.ok(embInos.length > 0, 'embedded disk should report arenaInos');
+        assert.equal(embRef.stats().externalDaemon, false);
+
+        // Connect over the Unix socket (`connectDaemon`) as an external VM client (the exact path
+        // an `unkernel` worker uses when sharing a single `cladefsd` with HVF or KVM VMs).
+        connectDaemon({ socket: sockPath });
+        assert.equal(connectedDaemonSocket(), sockPath);
+
+        const extDisk = CladefsDaxDisk.fork({
+          from: v1,
+          capacity: CELL_CAPACITY,
+          windowLen: WINDOW_LEN,
+          physBase: PHYS_BASE,
+        });
+        const extCell = extDisk.cellId;
+        const extVm = instantiateVm(wasmModule, extDisk, RAM_BYTES, PHYS_BASE, WINDOW_LEN);
+
+        // Demand-fault offset 0 via external `cladefsd` `MAP_WARM` + `V8CustomStage`
+        assert.equal(BigInt.asUintN(64, extVm.ex.load64(baseAddr + 0n)), 0xba5e_0000_0000_0000n);
+        const sExt = extDisk.stats();
+        assert.equal(sExt.externalDaemon, true);
+        assert.ok(sExt.arenaMmapPages > 0, `expected external arenaMmapPages > 0, got ${sExt.arenaMmapPages}`);
+        assert.ok(
+          sExt.arenaInos.some((ino) => embInos.includes(ino)),
+          `external arenaInos ${sExt.arenaInos} must share inode with embedded ${embInos}`
+        );
+
+        // Isolated COW write + commit + reclaim + re-fault over external socket
+        extVm.ex.store64(baseAddr + 0n, 0x54a7_edca_c4e0_0001n);
+        assert.equal(extDisk.commit(), 1);
+        assert.ok(extDisk.reclaim() > 0);
+        assert.equal(BigInt.asUintN(64, extVm.ex.load64(baseAddr + 0n)), 0x54a7_edca_c4e0_0001n);
+        extDisk.close();
+        embRef.close();
+
+        // Reopen over external socket and verify persistence
+        const extReopen = CladefsDaxDisk.open({
+          tenant: extCell.tenant,
+          cell: extCell.cell,
+          windowLen: WINDOW_LEN,
+          physBase: PHYS_BASE,
+        });
+        const extVm2 = instantiateVm(wasmModule, extReopen, RAM_BYTES, PHYS_BASE, WINDOW_LEN);
+        assert.equal(BigInt.asUintN(64, extVm2.ex.load64(baseAddr + 0n)), 0x54a7_edca_c4e0_0001n);
+        extReopen.close();
+
+        disconnectDaemon();
+        assert.equal(connectedDaemonSocket(), null);
+        console.log('[test] 4 PASS: external cladefsd Unix socket shares arena inode & page cache:', sExt);
+      } finally {
+        disconnectDaemon();
+        rmSync(sockPath, { force: true });
+      }
     }
 
     // Trigger GC if exposed, then drain & stop daemon cleanly.

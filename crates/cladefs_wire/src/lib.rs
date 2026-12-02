@@ -20,5 +20,5 @@ pub mod memory_backend;
 pub mod memory_cell;
 pub mod wire;
 
-pub use client::{CellClient, DaemonConnection, Unmapped, spawn_on_replies};
+pub use client::{CellClient, CustomStage, DaemonConnection, Unmapped, spawn_on_replies};
 pub use device::DaemonDevice;

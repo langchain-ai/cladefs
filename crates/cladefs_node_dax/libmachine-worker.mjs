@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright 2026 The cladefs Authors. All rights reserved.
+//
+// Newline-delimited JSON-RPC worker spawned by Rust's `libmachine::unkernel::UnkernelMachine`.
+// Connects `CladefsDaxDisk` directly to a shared `cladefsd` Unix socket (`connectDaemon`) so
+// an `unkernel` Wasm sandbox shares the exact same host page cache (arena FDs & ExtentCache)
+// as HVF (`libmachine::Machine`) or KVM (Firecracker) VMs running against that `cladefsd`.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import readline from 'node:readline';
+import { pathToFileURL } from 'node:url';
+
+import { CladefsDaxDisk, connectDaemon } from './index.mjs';
+
+// Keep stdout strictly for JSON-RPC response frames; redirect any incidental logs to stderr.
+const rpcOut = process.stdout;
+console.log = (...args) => console.error(...args);
+console.info = (...args) => console.error(...args);
+
+function send(msg) {
+  rpcOut.write(`${JSON.stringify(msg)}\n`);
+}
+
+function serializeStats(stats) {
+  return {
+    arenaMmapPages: stats.arenaMmapPages,
+    readCopyPages: stats.readCopyPages,
+    zeroPages: stats.zeroPages,
+    missingFaults: stats.missingFaults,
+    dirtyPagesCommitted: stats.dirtyPagesCommitted,
+    commits: stats.commits,
+    reclaimedPages: stats.reclaimedPages,
+    evictedPages: stats.evictedPages,
+    pinnedHostPages: stats.pinnedHostPages,
+    hostPageSize: stats.hostPageSize,
+    externalDaemon: stats.externalDaemon,
+    arenaInos: (stats.arenaInos ?? []).map((ino) => ino.toString()),
+  };
+}
+
+let vm = null;
+let disks = [];
+
+function openDiskSpec(spec, socketPath) {
+  const common = {
+    socket: socketPath,
+    windowLen: spec.windowLen ?? undefined,
+    physBase: spec.physBase ?? undefined,
+    readOnly: !!spec.readOnly,
+    privateBudgetBytes: spec.privateBudgetBytes ?? undefined,
+  };
+  const src = spec.source;
+  if (src.kind === 'create') {
+    return CladefsDaxDisk.create({
+      ...common,
+      tenant: BigInt(src.tenant),
+      capacity: src.capacity,
+      diskSize: src.diskSize,
+    });
+  }
+  if (src.kind === 'open') {
+    return CladefsDaxDisk.open({
+      ...common,
+      tenant: BigInt(src.tenant),
+      cell: BigInt(src.cell),
+    });
+  }
+  if (src.kind === 'fork') {
+    return CladefsDaxDisk.fork({
+      ...common,
+      tenant: BigInt(src.tenant),
+      capacity: src.capacity,
+      from: {
+        tenant: BigInt(src.from.tenant),
+        cell: BigInt(src.from.cell),
+        version: BigInt(src.from.version),
+      },
+    });
+  }
+  throw new Error(`unknown UnkernelDiskSource kind: ${String(src?.kind)}`);
+}
+
+async function handleRequest(req) {
+  const { op, params = {} } = req;
+
+  if (op === 'boot') {
+    if (vm) {
+      throw new Error('unkernel machine is already booted');
+    }
+    const unkernelDir = path.resolve(params.unkernelDir);
+    const unkernelEntry = path.join(unkernelDir, 'js', 'node.ts');
+    if (!fs.existsSync(unkernelEntry)) {
+      throw new Error(`unkernel entrypoint not found: ${unkernelEntry}`);
+    }
+    const { createKernel, loadKernelModule, nodeFs } = await import(
+      pathToFileURL(unkernelEntry).href
+    );
+
+    const socketPath = path.resolve(params.cladefsSocket);
+    connectDaemon({ socket: socketPath });
+
+    const openedDisks = [];
+    try {
+      for (const spec of params.dax ?? []) {
+        openedDisks.push(openDiskSpec(spec, socketPath));
+      }
+
+      const mod = await loadKernelModule(fs.readFileSync(path.resolve(params.kernel)));
+      const initrd = fs.readFileSync(path.resolve(params.initrd));
+
+      const mounts = {};
+      for (const m of params.mounts ?? []) {
+        mounts[m.guestPath] = {
+          fs: nodeFs(path.resolve(m.hostPath)),
+          readOnly: !!m.readOnly,
+        };
+      }
+
+      vm = await createKernel({
+        kernel: mod,
+        initrd,
+        cmdline: params.cmdline ?? 'console=hvc0 rdinit=/init',
+        memoryMiB: params.memoryMiB ?? 512,
+        dax: openedDisks,
+        mounts,
+        vsock: params.vsock !== false,
+      });
+      disks = openedDisks;
+    } catch (err) {
+      for (const d of openedDisks) {
+        try {
+          d.close({ commit: false });
+        } catch {
+          // best-effort cleanup
+        }
+      }
+      throw err;
+    }
+
+    return {
+      disks: disks.map((d) => {
+        const s = d.stats();
+        return {
+          tenant: d.cellId.tenant.toString(),
+          cell: d.cellId.cell.toString(),
+          diskSize: d.diskSize,
+          arenaInos: (s.arenaInos ?? []).map((ino) => ino.toString()),
+        };
+      }),
+    };
+  }
+
+  if (!vm) {
+    throw new Error(`machine not booted before op '${op}'`);
+  }
+
+  if (op === 'exec') {
+    const res = await vm.exec(params.program, params.args ?? []);
+    return {
+      exitCode: res.exitCode ?? 0,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+    };
+  }
+
+  if (op === 'diskStats') {
+    const disk = disks[params.index ?? 0];
+    if (!disk) throw new Error(`no DAX disk at index ${params.index ?? 0}`);
+    return serializeStats(disk.stats());
+  }
+
+  if (op === 'commit') {
+    const disk = disks[params.index ?? 0];
+    if (!disk) throw new Error(`no DAX disk at index ${params.index ?? 0}`);
+    const dirtyPagesCommitted = disk.commit();
+    return { dirtyPagesCommitted };
+  }
+
+  if (op === 'reclaim') {
+    const disk = disks[params.index ?? 0];
+    if (!disk) throw new Error(`no DAX disk at index ${params.index ?? 0}`);
+    const reclaimedPages = disk.reclaim(params.maxPages ?? undefined);
+    return { reclaimedPages };
+  }
+
+  if (op === 'resize') {
+    const idx = params.index ?? 0;
+    const disk = disks[idx];
+    if (!disk) throw new Error(`no DAX disk at index ${idx}`);
+    vm.dax.resize(idx, params.newSize);
+    return { diskSize: disk.diskSize };
+  }
+
+  if (op === 'makeVersion') {
+    const disk = disks[params.index ?? 0];
+    if (!disk) throw new Error(`no DAX disk at index ${params.index ?? 0}`);
+    const ver = disk.makeVersion(params.keepLast ?? undefined);
+    return {
+      tenant: ver.tenant.toString(),
+      cell: ver.cell.toString(),
+      version: ver.version.toString(),
+    };
+  }
+
+  if (op === 'stop') {
+    const active = vm;
+    vm = null;
+    disks = [];
+    if (active) {
+      await active.stop();
+    }
+    return { stopped: true };
+  }
+
+  throw new Error(`unknown op: ${op}`);
+}
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let chain = Promise.resolve();
+
+rl.on('line', (line) => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  chain = chain.then(async () => {
+    let id = 0;
+    try {
+      const req = JSON.parse(trimmed);
+      id = req.id ?? 0;
+      const result = await handleRequest(req);
+      send({ id, ok: true, result });
+      if (req.op === 'stop') {
+        rl.close();
+        process.exit(0);
+      }
+    } catch (err) {
+      send({ id, ok: false, error: err?.stack || err?.message || String(err) });
+    }
+  });
+});
+
+rl.on('close', () => {
+  chain.finally(async () => {
+    if (vm) {
+      const active = vm;
+      vm = null;
+      disks = [];
+      try {
+        await active.stop();
+      } catch {
+        // best-effort shutdown on stdin EOF
+      }
+    }
+    process.exit(0);
+  });
+});

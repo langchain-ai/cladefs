@@ -17,12 +17,14 @@ use cladefs_core::Prefault;
 use cladefs_core::dax::Faults;
 #[cfg(target_os = "macos")]
 use cladefs_core::dax::hvf::{
-    FaultThread, GuestMemory, GuestRam, HvfRamStage, HvfSecondStage, HvfStage as WindowStage,
+    FaultThread, GuestMemory, GuestRam, HvfRamStage, HvfSecondStage, HvfStage as PlatformStage,
 };
 #[cfg(target_os = "linux")]
-use cladefs_core::dax::uffd::{FaultThread, UffdSecondStage as WindowStage};
+use cladefs_core::dax::uffd::{FaultThread, UffdSecondStage as PlatformStage};
+use cladefs_core::dax::{Anew, Private};
 use cladefs_core::error::{Errno, Error, Result};
 use cladefs_core::hearing::Occurrence;
+use cladefs_core::pages::{ArenaId, PhysLocation};
 use cladefs_core::{
     CellId, CellSnapshot, CellVersion, Commit, ExtentId, ExtentInfo, MappingContents, SecondStage,
     VolatileSlice, VolatileSliceMut, WindowMapping, WriteBarriers,
@@ -38,6 +40,161 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+/// Custom cross-platform DAX second stage attached to a [`CellClient`]
+/// ([`CellClient::attach_custom_window`]), e.g. for `cladefs_node_dax` mapping `cladefsd`'s
+/// shared arena pages directly into a V8 `memory64` DAX window on both macOS and Linux.
+pub trait CustomStage: Send + Sync {
+    /// Total DAX window size in bytes.
+    fn size(&self) -> u64;
+    /// Maps `len` bytes of arena physical memory at `phys` into `offset` in the window.
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64);
+    /// Unmaps `len` bytes at `offset` (`Private::Keep` preserves dirty/private COW pages).
+    fn unmap(&self, offset: u64, len: u64, private: Private);
+    /// Atomically unmaps `offset..offset + len` and applies `anew`.
+    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]);
+    /// Records that `offset..offset + len` is logically mapped in the window.
+    fn window_mapped(&self, _offset: u64, _len: u64) {}
+    /// Releases all arena mappings when the [`CellClient`] disconnects or drops.
+    fn release(&self) {}
+    /// Current count of installed shared mappings.
+    fn installed(&self) -> u64 {
+        0
+    }
+    /// Current count of private COW pages.
+    fn private_pages(&self) -> u64 {
+        0
+    }
+    /// Mapping count budget reported to `cladefsd`.
+    fn budget(&self) -> usize {
+        1 << 20
+    }
+}
+
+/// Platform (`HvfStage` / `Arc<UffdSecondStage>`) or custom (`CustomStage`) second stage held by a
+/// [`CellClient`].
+enum WindowStage {
+    #[cfg(target_os = "macos")]
+    Platform(PlatformStage),
+    #[cfg(target_os = "linux")]
+    Platform(Arc<PlatformStage>),
+    Custom(Arc<dyn CustomStage>),
+}
+
+impl WindowStage {
+    fn size(&self) -> u64 {
+        match self {
+            Self::Platform(s) => s.size(),
+            Self::Custom(s) => s.size(),
+        }
+    }
+
+    fn budget(&self) -> usize {
+        match self {
+            Self::Platform(s) => s.budget(),
+            Self::Custom(s) => s.budget(),
+        }
+    }
+
+    fn taken(&self) -> [u64; 2] {
+        match self {
+            Self::Platform(s) => s.taken(),
+            Self::Custom(_) => [0; 2],
+        }
+    }
+
+    fn installed(&self) -> u64 {
+        match self {
+            Self::Platform(s) => s.installed(),
+            Self::Custom(s) => s.installed(),
+        }
+    }
+
+    fn private_pages(&self) -> u64 {
+        match self {
+            Self::Platform(s) => s.private_pages(),
+            Self::Custom(s) => s.private_pages(),
+        }
+    }
+
+    fn private_costs(&self) -> [u64; 3] {
+        match self {
+            Self::Platform(s) => s.private_costs(),
+            Self::Custom(_) => [0; 3],
+        }
+    }
+
+    fn private_runs(&self) -> Result<Vec<std::ops::Range<u64>>> {
+        match self {
+            Self::Platform(s) => s.private_runs(),
+            Self::Custom(_) => Ok(Vec::new()),
+        }
+    }
+
+    fn prefault(&self, offset: u64, len: u64) {
+        if let Self::Platform(s) = self {
+            s.prefault(offset, len);
+        }
+    }
+
+    async fn make_private(&self, faults: &dyn Faults, offset: u64, len: u64) -> Result<()> {
+        match self {
+            Self::Platform(s) => s.make_private(faults, offset, len).await,
+            Self::Custom(_) => Err(Errno::ENOTSUP),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn snapshot_dirty_disk(&self) -> std::result::Result<(u64, Option<OwnedFd>), Errno> {
+        match self {
+            Self::Platform(s) => s.snapshot_dirty_disk(),
+            Self::Custom(_) => Err(Errno::ENOTSUP),
+        }
+    }
+
+    fn release(&self) {
+        match self {
+            Self::Platform(s) => s.release(),
+            Self::Custom(s) => s.release(),
+        }
+    }
+
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+        match self {
+            Self::Platform(s) => s.map(offset, phys, len),
+            Self::Custom(s) => s.map(offset, phys, len),
+        }
+    }
+
+    fn unmap(&self, offset: u64, len: u64, private: Private) {
+        match self {
+            Self::Platform(s) => s.unmap(offset, len, private),
+            Self::Custom(s) => s.unmap(offset, len, private),
+        }
+    }
+
+    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
+        match self {
+            Self::Platform(s) => s.remap(offset, len, private, anew),
+            Self::Custom(s) => s.remap(offset, len, private, anew),
+        }
+    }
+
+    fn window_mapped(&self, offset: u64, len: u64) {
+        match self {
+            Self::Platform(s) => s.window_mapped(offset, len),
+            Self::Custom(s) => s.window_mapped(offset, len),
+        }
+    }
+}
+
+/// Fault-serving handle held while a window is attached (`External` when the caller drives faults
+/// itself, such as V8's `fault_cb`).
+enum FaultHandle {
+    #[allow(dead_code, reason = "held for its drop")]
+    Thread(FaultThread),
+    External,
+}
+
 /// An extent store that an extent daemon serves this process. See the module docs.
 pub struct CellClient {
     client: Arc<Client>,
@@ -49,7 +206,7 @@ pub struct CellClient {
     /// TASK-79.17).
     memories: Vec<(cladefs_core::pages::ArenaId, OwnedFd)>,
     /// The thread serving the guest's faults on the window, once it is created.
-    faults: Mutex<Option<FaultThread>>,
+    faults: Mutex<Option<FaultHandle>>,
     /// cladefs: worker thread serving daemon-forwarded `Told::MakePrivate` operations for the
     /// window off the receiving thread so `stage.make_private` can await `FAULT` replies without
     /// deadlocking (board 15014).
@@ -871,7 +1028,7 @@ impl CellClient {
         let phys = cladefs_core::dax::uffd::Memories::Given(memories);
         // SAFETY: As the caller promises.
         let stage = unsafe {
-            WindowStage::new(base.as_ptr() as usize, size, phys, prefault, self.max_map_count)
+            PlatformStage::new(base.as_ptr() as usize, size, phys, prefault, self.max_map_count)
         }?;
         stage.copy_on_write(private_max)?;
         // cladefs: a VM's memory's window, every write a guest's (TASK-456.3).
@@ -879,29 +1036,23 @@ impl CellClient {
             stage.writes_are_guests();
         }
         // cladefs: one of an attempt that failed before holds it: refused, never served stale.
-        self.client.stage.set(stage.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        // cladefs: and the runs of pages it keeps installed, which the daemon's metrics show
-        // (TASK-111.5): its share of this process's windows' as it is made, which another window
-        // coming or going changes (board 8493), said again then, below.
         let budget = stage.budget() as u64;
-        self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
-        // cladefs: and again as another window of its process comes or goes, changing it, which
-        // the daemon's metrics show as it is (board 10098): and once now, as it is now, which a
-        // window that came and went since may have changed and changed back, the daemon keeping
-        // WINDOW's, served apart, after a STAGE_COUNTS between (hotbed review 133).
-        let client = Arc::downgrade(&self.client);
+        let client_weak = Arc::downgrade(&self.client);
         stage.on_shared(move || {
-            if let Some(client) = client.upgrade() {
+            if let Some(client) = client_weak.upgrade() {
                 client.tell_budget();
             }
         });
+        let faults_of = Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped });
+        let fault_thread = stage.serve(faults_of.clone())?;
+        let wrapped = Arc::new(WindowStage::Platform(stage));
+        self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
+        self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
         self.client.tell_budget();
         self.copying.store(true, Ordering::Release);
-        let faults_of = Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped });
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        let fault_thread = stage.serve(faults_of.clone())?;
-        self.start_window_worker(stage, faults_of)?;
-        *faults = Some(fault_thread);
+        self.start_window_worker(wrapped, faults_of)?;
+        *faults = Some(FaultHandle::Thread(fault_thread));
         Ok(())
     }
 
@@ -966,6 +1117,45 @@ impl CellClient {
     }
 }
 
+impl CellClient {
+    /// Cloned arena memory objects `(ArenaId, OwnedFd)` received from `cladefsd` via `SCM_RIGHTS`.
+    pub fn arena_memories(&self) -> Result<Vec<(ArenaId, OwnedFd)>, Error> {
+        (self.memories.iter())
+            .map(|(arena, fd)| Ok((*arena, fd.as_fd().try_clone_to_owned()?)))
+            .collect::<std::io::Result<_>>()
+            .map_err(Error::new)
+    }
+
+    /// Attaches a custom cross-platform DAX second stage (e.g. `cladefs_node_dax`'s V8 `memory64`
+    /// stage) to this cell's `cladefsd` connection so `cladefsd` serves `STAGE_MAP`, `STAGE_REMAP`,
+    /// and `STAGE_UNMAP` directly out of its shared `ExtentCache` and arena FDs.
+    pub fn attach_custom_window(&self, stage: Arc<dyn CustomStage>) -> Result<(), Error> {
+        let mut faults = self.faults.lock().unwrap();
+        if faults.is_some() {
+            return Err(Error::new(Errno::EEXIST));
+        }
+        let size = stage.size();
+        let budget = stage.budget() as u64;
+        let wrapped = Arc::new(WindowStage::Custom(stage));
+        self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
+        self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
+        self.copying.store(true, Ordering::Release);
+        let faults_of =
+            Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
+        self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
+        self.start_window_worker(wrapped, faults_of)?;
+        *faults = Some(FaultHandle::External);
+        Ok(())
+    }
+
+    /// Faults the window's page at `offset` in through the daemon, as a guest's access would:
+    /// its mapping comes back before the reply. `EINVAL` without a window.
+    pub fn fault_in(&self, offset: u64) -> Result<()> {
+        let faults = self.window_faults.get().ok_or(Errno::EINVAL)?;
+        blocking(cladefs_core::dax::Faults::fault_page(faults.as_ref(), offset))
+    }
+}
+
 #[cfg(target_os = "macos")]
 impl CellClient {
     /// Creates the cell's window in the guest memory of a VMM that maps it itself, as
@@ -983,9 +1173,9 @@ impl CellClient {
         if private_max == 0 {
             return Err(Error::new(Errno::EINVAL));
         }
-        let stage = HvfSecondStage::new(size, self.memories()?, guest)?;
+        let stage = HvfSecondStage::new(size, self.arena_memories()?, guest)?;
         stage.copy_on_write(private_max)?;
-        self.serve_window(WindowStage::Window(stage.clone()))?;
+        self.serve_window(PlatformStage::Window(stage.clone()))?;
         Ok(stage)
     }
 
@@ -997,8 +1187,8 @@ impl CellClient {
         &self,
         ram: Arc<dyn GuestRam>,
     ) -> Result<Arc<HvfRamStage>, Error> {
-        let stage = HvfRamStage::new(ram, self.memories()?)?;
-        self.serve_window(WindowStage::Ram(stage.clone()))?;
+        let stage = HvfRamStage::new(ram, self.arena_memories()?)?;
+        self.serve_window(PlatformStage::Ram(stage.clone()))?;
         Ok(stage)
     }
 
@@ -1006,49 +1196,34 @@ impl CellClient {
     /// ([`Self::create_memory_window_in_guest_ram`]).
     pub fn guest_ram_stage(&self) -> Option<&Arc<HvfRamStage>> {
         match self.client.stage.get().map(|stage| &**stage) {
-            Some(WindowStage::Ram(stage)) => Some(stage),
+            Some(WindowStage::Platform(PlatformStage::Ram(stage))) => Some(stage),
             _ => None,
         }
     }
 
-    /// Faults the window's page at `offset` in through the daemon, as a guest's access would:
-    /// its mapping comes back before the reply. `EINVAL` without a window.
-    pub fn fault_in(&self, offset: u64) -> Result<()> {
-        let faults = self.window_faults.get().ok_or(Errno::EINVAL)?;
-        blocking(cladefs_core::dax::Faults::fault_page(faults.as_ref(), offset))
-    }
-
-    /// The daemon's memory objects, which the window maps pages of, for a stage of its own.
-    fn memories(&self) -> Result<Vec<(cladefs_core::pages::ArenaId, OwnedFd)>, Error> {
-        (self.memories.iter())
-            .map(|(arena, fd)| Ok((*arena, fd.as_fd().try_clone_to_owned()?)))
-            .collect::<std::io::Result<_>>()
-            .map_err(Error::new)
-    }
-
     /// Makes `stage` the cell's window, which the daemon is told of, its faults served.
-    fn serve_window(&self, stage: WindowStage) -> Result<(), Error> {
+    fn serve_window(&self, stage: PlatformStage) -> Result<(), Error> {
         let mut faults = self.faults.lock().unwrap();
         if faults.is_some() {
             return Err(Error::new(Errno::EEXIST));
         }
-        let stage = Arc::new(stage);
         let size = stage.size();
-        self.client.stage.set(stage.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
         let budget = stage.budget() as u64;
+        let faults_of =
+            Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
+        let fault_thread = match &stage {
+            PlatformStage::Window(window) => window.serve(faults_of.clone())?,
+            // Its faults are the VMM's to serve, every page there before the guest runs.
+            PlatformStage::Ram(_) => FaultThread,
+        };
+        let wrapped = Arc::new(WindowStage::Platform(stage));
+        self.client.stage.set(wrapped.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
         self.client.request_blocking(&Request::Window { size, copying: true, budget })?;
         self.client.tell_budget();
         self.copying.store(true, Ordering::Release);
-        let faults_of =
-            Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
         self.window_faults.set(faults_of.clone()).map_err(|_| Error::new(Errno::EEXIST))?;
-        let fault_thread = match &*stage {
-            WindowStage::Window(window) => window.serve(faults_of.clone())?,
-            // Its faults are the VMM's to serve, every page there before the guest runs.
-            WindowStage::Ram(_) => FaultThread,
-        };
-        self.start_window_worker(stage, faults_of)?;
-        *faults = Some(fault_thread);
+        self.start_window_worker(wrapped, faults_of)?;
+        *faults = Some(FaultHandle::Thread(fault_thread));
         Ok(())
     }
 }
