@@ -191,6 +191,9 @@ fn serve_as_guarded(
                 return;
             }
         }
+        if stop.is_stopped() {
+            return;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 failing = false;
@@ -199,11 +202,19 @@ fn serve_as_guarded(
                 }
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return,
-            // Another descriptor's accept took it, or none was there: waited for again.
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            // Another descriptor's accept took it, or none was there: waited for again unless
+            // stopped (board 15746).
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if stop.is_stopped() {
+                    return;
+                }
+            }
             // That connection's, gone before it was accepted.
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {}
             Err(err) => {
+                if stop.is_stopped() {
+                    return;
+                }
                 if !failing {
                     log::error!(
                         "cladefsd: accepting a VM process's connection: {err}: trying again"
@@ -212,6 +223,9 @@ fn serve_as_guarded(
                 }
                 std::thread::sleep(ACCEPT_AGAIN);
             }
+        }
+        if stop.is_stopped() {
+            return;
         }
     }
 }
@@ -275,6 +289,10 @@ pub(super) fn stop_listener(daemon: &Daemon, stop: &Arc<StopAccepting>) {
 /// does nothing (`ENOTCONN`): the thread returns, its listener closed, and a connection refused
 /// then (board 13065).
 pub(crate) struct StopAccepting {
+    /// Set before the stop pipe is written or the listener is shut down so the accepting thread
+    /// exits immediately rather than racing `shutdown(2)`'s `POLLHUP` against `accept(2)`
+    /// (board 15746).
+    stopping: AtomicBool,
     /// The pipe's ends: readable once stopped.
     stopped: std::os::fd::OwnedFd,
     stop: std::os::fd::OwnedFd,
@@ -329,12 +347,18 @@ impl StopAccepting {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        Ok(Arc::new(Self { stopped, stop }))
+        Ok(Arc::new(Self { stopping: AtomicBool::new(false), stopped, stop }))
+    }
+
+    /// Whether this listener has been asked to stop accepting connections.
+    fn is_stopped(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// Wakes the accepting thread's stop pipe without shutting down a descriptor directly.
     fn wake(&self) {
         use std::os::fd::AsRawFd;
+        self.stopping.store(true, Ordering::Release);
         // SAFETY: Writes a byte to the pipe's end this owns. Full, it was written before: stopped.
         if unsafe { libc::write(self.stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) } < 0 {
             let err = std::io::Error::last_os_error();
@@ -344,14 +368,20 @@ impl StopAccepting {
 
     /// Stops the accepts of `listener`, a descriptor of the socket they accept on.
     pub(crate) fn stop(&self, listener: std::os::fd::BorrowedFd<'_>) {
-        crate::shut_down(listener);
+        // Wake first (setting `stopping` and writing the stop pipe) before `shutdown(2)` so Linux
+        // `af_unix` `POLLHUP` cannot wake `poll(2)` while the stop signal is still unseen
+        // (board 15746).
         self.wake();
+        crate::shut_down(listener);
     }
 
-    /// Waits until `listener` has a connection to accept, or is shut down: `true`; or until
-    /// stopped: `false`.
+    /// Waits until `listener` has a connection to accept: `true`; or until stopped or shut down:
+    /// `false`.
     fn accepting(&self, listener: &UnixListener) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
+        if self.is_stopped() {
+            return Ok(false);
+        }
         let mut polled = [
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.stopped.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -359,11 +389,16 @@ impl StopAccepting {
         loop {
             // SAFETY: Polls descriptors the caller and this keep open, until one is ready.
             if unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) } >= 0 {
-                return Ok(polled[1].revents == 0);
+                let listener_closed =
+                    (polled[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+                return Ok(!self.is_stopped() && polled[1].revents == 0 && !listener_closed);
             }
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
                 return Err(err);
+            }
+            if self.is_stopped() {
+                return Ok(false);
             }
         }
     }
@@ -5012,5 +5047,93 @@ mod in_dir_tests {
         ] {
             assert!(!in_dir(&path, &ours), "{}", path.display());
         }
+    }
+}
+
+/// board 15746: stopping or shutting down a VM socket's listener must exit `accepting` /
+/// `serve_as_guarded` immediately rather than spinning `poll -> accept4 -> WouldBlock`.
+#[cfg(all(test, not(madsim)))]
+mod stop_accepting_tests {
+    use super::{Daemon, StopAccepting, serve_default_guarded, stop_accepting};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, mpsc};
+
+    fn wait_for_accepting(daemon: &Daemon) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while daemon.accepting.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener was not registered in daemon.accepting"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn stop_ends_accepting_and_serve_without_spinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("direct.sock")).unwrap();
+        let stop = StopAccepting::new().unwrap();
+        assert!(!stop.is_stopped());
+
+        stop.stop(listener.as_fd());
+        assert!(stop.is_stopped());
+        assert!(!stop.accepting(&listener).unwrap());
+
+        let daemon = Daemon::new();
+        let accepting = daemon.accepting_work.begin(&daemon).unwrap();
+        let listener = UnixListener::bind(dir.path().join("serve.sock")).unwrap();
+        let stop = StopAccepting::new().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let serving = Arc::clone(&daemon);
+        let serving_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            serve_default_guarded(&serving, listener, serving_stop, accepting);
+            let _ = done_tx.send(());
+        });
+        wait_for_accepting(&daemon);
+        stop_accepting(&daemon);
+        assert!(stop.is_stopped());
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "serve_default_guarded did not exit after stop_accepting"
+        );
+        handle.join().unwrap();
+        assert!(daemon.accepting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shutdown_before_wake_stops_accepting_instead_of_spinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("direct.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = StopAccepting::new().unwrap();
+
+        // Even if `shutdown(2)` races ahead of `wake()`, Linux `af_unix` `POLLHUP` on the
+        // listening socket must make `accepting()` return `Ok(false)` rather than `Ok(true)`.
+        crate::shut_down(listener.as_fd());
+        assert!(!stop.is_stopped());
+        assert!(!stop.accepting(&listener).unwrap());
+
+        let daemon = Daemon::new();
+        let accepting = daemon.accepting_work.begin(&daemon).unwrap();
+        let listener = UnixListener::bind(dir.path().join("serve.sock")).unwrap();
+        let dup = listener.try_clone().unwrap();
+        let stop = StopAccepting::new().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let serving = Arc::clone(&daemon);
+        let handle = std::thread::spawn(move || {
+            serve_default_guarded(&serving, listener, stop, accepting);
+            let _ = done_tx.send(());
+        });
+        wait_for_accepting(&daemon);
+        crate::shut_down(dup.as_fd());
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "serve_default_guarded spun instead of exiting after shutdown(2)"
+        );
+        handle.join().unwrap();
     }
 }
