@@ -2962,11 +2962,13 @@ impl Connection {
                 Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
             })?
         {
+            let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
             let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
             if let Err(err) = cells::at_version(
                 daemon,
                 (cladefs_core::CellId { tenant, id: cell }, version),
                 capacity,
+                caller_tenant,
                 path,
                 &open_cell,
             )
@@ -2998,6 +3000,23 @@ impl Connection {
                 .await?;
                 let open_cell = open_cell_at(daemon, path, None, Some(arena)).await?;
                 deferring.opened();
+                // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
+                // question 631); smaller nonzero capacities were already refused before forking.
+                if capacity > 0 {
+                    let current = match open_cell.info() {
+                        Ok(info) => info.capacity,
+                        Err(err) => {
+                            cladefs_core::open_cell::release(Arc::new(open_cell)).await;
+                            return Err(err);
+                        }
+                    };
+                    if capacity > current
+                        && let Err(err) = open_cell.set_capacity(capacity).await
+                    {
+                        cladefs_core::open_cell::release(Arc::new(open_cell)).await;
+                        return Err(err);
+                    }
+                }
                 Arc::new(open_cell)
             }
             (None, codec::Opening::Create(capacity, kind)) => {
@@ -3200,7 +3219,7 @@ impl TransferArea {
         if len == 0 || len > MAX_TRANSFER_AREA || !len.is_multiple_of(page) {
             return Err(Errno::EINVAL);
         }
-        if !seals::against_shrinking(fd) {
+        if !seals::is_shmem(fd) || !seals::against_shrinking(fd) {
             return Err(Errno::EINVAL);
         }
         // SAFETY: A stat buffer the call fills.
@@ -3286,6 +3305,27 @@ impl TransferArea {
 /// there, nor does [`TransferArea::map`] ask after holes (board 13065, hotbed question 566).
 mod seals {
     use std::os::fd::BorrowedFd;
+
+    /// Whether `fd` is backed by tmpfs/shmem (`TMPFS_MAGIC`), rejecting hugetlbfs (whose
+    /// `default_llseek` reports no holes even on untouched huge pages, allowing a VM process to
+    /// force the daemon to fault huge pages charged to itself; board 14711).
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_shmem(fd: BorrowedFd<'_>) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: A statfs buffer filled by `fstatfs` on a descriptor the caller keeps open.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: Reads the filesystem type of a descriptor the caller keeps open.
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+            return false;
+        }
+        fs.f_type as u64 == libc::TMPFS_MAGIC as u64
+    }
+
+    /// On macOS, `against_shrinking` already verifies a POSIX shared memory object (`S_IFMT == 0`).
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn is_shmem(_: BorrowedFd<'_>) -> bool {
+        true
+    }
 
     /// Whether the memory `fd` is sealed against shrinking.
     #[cfg(target_os = "linux")]

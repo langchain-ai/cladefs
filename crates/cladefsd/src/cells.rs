@@ -1222,6 +1222,30 @@ async fn opened_version(
     tenant: Option<u64>,
 ) -> Result<PathBuf, Errno> {
     let capacity = capacity.max(OpenCell::BLOCK_SIZE as u64);
+    let crossing = tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant));
+    let mut preloaded_head = None;
+    if crossing {
+        // Cross-tenant restore/fork: authorize against the immutable bucket head BEFORE touching
+        // any kept cache entry, syncing the victim's live writers, waiting for victim closes, or
+        // mutating host directories (TASK-664, board 2770). A version can only become shared via
+        // `share_version`, which writes `named.shared = true` directly to the bucket head; any
+        // missing cell, un-uploaded local version, or unshared version returns `EACCES` without
+        // leaking existence or triggering victim I/O.
+        let bucket = daemon_bucket_on(daemon)?;
+        let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
+            .await
+            .ok_or(Errno::ECONNABORTED)?;
+        let Some(object) = found.map_err(|_| Errno::EIO)? else {
+            return Err(Errno::EACCES);
+        };
+        let Some(named) = object.version(version) else {
+            return Err(Errno::EACCES);
+        };
+        if !named.shared {
+            return Err(Errno::EACCES);
+        }
+        preloaded_head = Some(object);
+    }
     let dir = version_dir(daemon, cell, version)?;
     let key = cell_dir_key(&dir);
     // Fast path: if the version store is already kept open, its directory exists and is made
@@ -1260,47 +1284,54 @@ async fn opened_version(
         return Ok(dir);
     }
     let held = close_kept_for_caller(daemon, held).await?;
-    // Their paths alone: a reference to a cell kept across its sync would keep it from closing
-    // (TASK-648).
-    let writers: Vec<PathBuf> = (daemon.table.instances().into_iter())
-        .filter_map(|(path, open_cell)| {
-            inspect(daemon, open_cell, |open| (open.cell() == cell).then_some(path))
-        })
-        .collect();
-    for path in writers {
-        match sync(daemon, path.clone()).await {
-            // Fenced: a later placement took the cell, on another host, recovering from what this
-            // copy uploaded, the rest lost with it. What it uploaded is in the bucket, which the
-            // version is read from, or found not named there (`ENOENT`): a version the cell's head
-            // names forks on any host, its stale copy here or not.
-            Err(Errno::EROFS) => log::info!(
-                "cladefsd: {} fenced, a later placement's: version {version:x} read from the bucket",
-                path.display()
-            ),
-            synced => synced?,
+    let object = match preloaded_head {
+        Some(object) => object,
+        None => {
+            // Their paths alone: a reference to a cell kept across its sync would keep it from
+            // closing (TASK-648).
+            let writers: Vec<PathBuf> = (daemon.table.instances().into_iter())
+                .filter_map(|(path, open_cell)| {
+                    inspect(daemon, open_cell, |open| (open.cell() == cell).then_some(path))
+                })
+                .collect();
+            for path in writers {
+                match sync(daemon, path.clone()).await {
+                    // Fenced: a later placement took the cell, on another host, recovering from
+                    // what this copy uploaded, the rest lost with it. What it uploaded is in the
+                    // bucket, which the version is read from, or found not named there (`ENOENT`):
+                    // a version the cell's head names forks on any host, its stale copy here or
+                    // not.
+                    Err(Errno::EROFS) => log::info!(
+                        "cladefsd: {} fenced, a later placement's: version {version:x} read from \
+                         the bucket",
+                        path.display()
+                    ),
+                    synced => synced?,
+                }
+            }
+            // A cell its connection let go of is none of those, while it closes on a blocking
+            // thread, uploading its last commits, the version's among them: its close waited for,
+            // if the version was made here, before the bucket is read for it (TASK-644).
+            if let Some(of) =
+                cladefs_core::host_cell::version_made_of_on(&daemon.host, cell, version)
+            {
+                cladefs_core::caller::until_gone(local_cell::closed_on(daemon.host.local(), &of))
+                    .await
+                    .ok_or(Errno::ECONNABORTED)?
+                    .map_err(|err| {
+                        log::warn!("cladefsd: waiting for {} to close: {err}", of.display());
+                        Errno::EBUSY
+                    })?;
+            }
+            let bucket = daemon_bucket_on(daemon)?;
+            let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
+                .await
+                .ok_or(Errno::ECONNABORTED)?;
+            let object = found.map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
+            let _named = object.version(version).ok_or(Errno::ENOENT)?;
+            object
         }
-    }
-    // A cell its connection let go of is none of those, while it closes on a blocking thread,
-    // uploading its last commits, the version's among them: its close waited for, if the version
-    // was made here, before the bucket is read for it (TASK-644).
-    if let Some(of) = cladefs_core::host_cell::version_made_of_on(&daemon.host, cell, version) {
-        cladefs_core::caller::until_gone(local_cell::closed_on(daemon.host.local(), &of))
-            .await
-            .ok_or(Errno::ECONNABORTED)?
-            .map_err(|err| {
-                log::warn!("cladefsd: waiting for {} to close: {err}", of.display());
-                Errno::EBUSY
-            })?;
-    }
-    let bucket = daemon_bucket_on(daemon)?;
-    let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
-        .await
-        .ok_or(Errno::ECONNABORTED)?;
-    let object = found.map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
-    let named = object.version(version).ok_or(Errno::ENOENT)?;
-    if tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant)) && !named.shared {
-        return Err(Errno::EACCES);
-    }
+    };
     let kind = object.kind.ok_or(Errno::ENOENT)?;
     let made = dir.clone();
     let made_key = key;
@@ -1374,14 +1405,14 @@ pub(super) async fn fork_version(
 ) -> Result<(), Errno> {
     let child_tenant = named.map(|named| named.tenant).or(tenant);
     let kept = kept_version(daemon, (cell, version), capacity, child_tenant).await?;
-    match fork_kept(daemon, kept, (path, tenant, named)).await {
+    match fork_kept(daemon, kept, capacity, (path, tenant, named)).await {
         (Err(errno), Opened::Before) if cell_at_fault(errno) => {
             // What a crash left at `path` goes first, as before any restore's.
             local_cell::upload::blocking(|| removed_if_unmade_on(&daemon.host, path))?;
             // The version opened anew: the kept one, let go of as its fork failed, went with
             // its directory (board 14767).
             let kept = kept_version(daemon, (cell, version), capacity, child_tenant).await?;
-            fork_kept(daemon, kept, (path, tenant, named)).await.0
+            fork_kept(daemon, kept, capacity, (path, tenant, named)).await.0
         }
         (forked, _) => forked,
     }
@@ -1425,7 +1456,7 @@ pub(super) async fn fork_of_version(
     tenant: Option<u64>,
 ) -> Result<CellId, Errno> {
     let _child = hold_to_fork(daemon, &to).await?;
-    fork_version(daemon, (cell, version), OpenCell::BLOCK_SIZE as u64, (&to, tenant, None)).await?;
+    fork_version(daemon, (cell, version), 0, (&to, tenant, None)).await?;
     local_cell::upload::blocking(|| local_cell::host_cell(&to)).map_err(|_| Errno::EIO)
 }
 
@@ -1513,11 +1544,13 @@ pub(super) async fn fork_ephemeral_of_version(
 }
 
 /// cladefs: `Ok` if `open_cell`, at a restore's `path` already on `daemon`, holds what the version
-/// `version` of `cell` does ([`OpenCell::holds_what`]).
+/// `version` of `cell` does ([`OpenCell::holds_what`]). Authorizes cross-tenant restores via
+/// `tenant` before opening or recovering the version (TASK-664, board 2770).
 pub(super) async fn at_version<S>(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     capacity: u64,
+    tenant: Option<u64>,
     path: &Path,
     open_cell: &Arc<S>,
 ) -> Result<(), Errno>
@@ -1531,7 +1564,7 @@ where
             .await
             .ok_or(Errno::ECONNABORTED)??;
     }
-    let (_, kept, _) = kept_version(daemon, (cell, version), capacity, None).await?;
+    let (_, kept, _) = kept_version(daemon, (cell, version), capacity, tenant).await?;
     let holds = (**open_cell).borrow().holds_what(&kept.open_cell);
     release_held(kept).await;
     if holds? {
@@ -1545,12 +1578,28 @@ where
     Err(Errno::EEXIST)
 }
 
-/// cladefs: forks the kept cell at `from` to `path` on `daemon`, once.
+/// cladefs: forks the kept cell at `from` to `path` on `daemon`, once. Refuses a nonzero
+/// `capacity` smaller than the version's own capacity before creating anything on disk (board
+/// 14805, hotbed question 631).
 async fn fork_kept(
     daemon: &Arc<Daemon>,
     (from, kept, opened): (PathBuf, Arc<HeldCell>, Opened),
+    capacity: u64,
     (path, tenant, named): (&Path, Option<u64>, Option<CellId>),
 ) -> (Result<(), Errno>, Opened) {
+    if capacity > 0 {
+        let source_capacity = match kept.open_cell.info() {
+            Ok(info) => info.capacity,
+            Err(errno) => {
+                release_held(kept).await;
+                return (Err(errno), opened);
+            }
+        };
+        if capacity < source_capacity {
+            release_held(kept).await;
+            return (Err(Errno::EINVAL), opened);
+        }
+    }
     let from = from.as_path();
     // A new cell of `tenant`'s, or of the kept cell's tenant's (TASK-364).
     let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
@@ -1570,7 +1619,7 @@ async fn fork_kept(
 
 /// cladefs: whether a fork that failed with `errno` may have failed by the cell it forks.
 fn cell_at_fault(errno: Errno) -> bool {
-    !matches!(errno, Errno::EEXIST | Errno::EACCES | Errno::ECONNABORTED)
+    !matches!(errno, Errno::EEXIST | Errno::EACCES | Errno::EINVAL | Errno::ECONNABORTED)
 }
 
 /// cladefs: when a restore's kept cell was opened ([`kept_or_open`]).

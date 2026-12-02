@@ -2286,7 +2286,6 @@ fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
 /// sees the larger one, its fresh cell's and its `INFO`'s, rather than its version's cell's.
 /// (Hotbed question 631: honour it.)
 #[test]
-#[ignore = "board 14805: a restore ignores the capacity it asks for, taking its version's cell's"]
 fn restores_are_of_the_capacity_they_ask_for() {
     host();
     let dir = tempfile::tempdir().unwrap();
@@ -2304,7 +2303,17 @@ fn restores_are_of_the_capacity_they_ask_for() {
         (1 << 25, 1 << 25),
         "a restore asking for 32 MiB of a 16 MiB cell's version"
     );
-    drop((restored, client));
+    // Asking for a nonzero capacity smaller than the source version's is refused (`EINVAL`)
+    // without creating the cell (board 14805, hotbed question 631).
+    let smaller_path = dir.path().join("smaller");
+    let smaller = CellClient::connect_forked(&socket, &smaller_path, version, 1 << 23);
+    assert_eq!(smaller.err().and_then(|e| e.errno()), Some(Errno::EINVAL));
+    assert!(!smaller_path.exists());
+    // Asking for 0 inherits the source version's capacity.
+    let inherited =
+        CellClient::connect_forked(&socket, dir.path().join("inherited"), version, 0).unwrap();
+    assert_eq!((inherited.capacity(), inherited.info().unwrap().capacity), (1 << 24, 1 << 24));
+    drop((inherited, restored, client));
 }
 
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
@@ -4677,7 +4686,6 @@ fn tenants_take_no_cell_by_naming_it() {
 /// alone): it opens and recovers the other tenant's version, and answers `Ok` if the cell holds
 /// what the version does and `EEXIST` if not, an oracle of another tenant's state.
 #[test]
-#[ignore = "board 2770: a restore into an existing cell opens another tenant's unshared version, answering whether it holds it"]
 fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
     host();
     let dir = tempfile::tempdir().unwrap();
@@ -4689,6 +4697,7 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
     theirs.commit(Some(b"theirs")).unwrap();
     let version = theirs.make_version().unwrap();
     assert_eq!(version.tenant, 1);
+    let their_cell = cladefs_core::CellId { tenant: version.tenant, id: version.cell };
     // Tenant 2's cells: one holding what the version does, one another state.
     let ours = |root: &[u8]| {
         let client = CellClient::connect(&our_socket, "0/0", 1 << 24).unwrap();
@@ -4712,6 +4721,23 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         "(restores into the cell holding the version's state, into the other), the version's \
          cell opened"
     );
+
+    // Even after tenant 1 opens its own unshared version (populating the daemon's kept-version
+    // cache), tenant 2 must still be refused with EACCES rather than hitting the kept fast path.
+    let own_restore = CellClient::connect_forked(&their_socket, "0/0", version, 1 << 24).unwrap();
+    drop(own_restore);
+    assert_eq!(
+        (restored(&same), restored(&other)),
+        (Err(Some(Errno::EACCES)), Err(Some(Errno::EACCES))),
+        "kept unshared version must still be refused cross-tenant"
+    );
+
+    // Positive control: once tenant 1 shares the version, tenant 2's restore into the matching
+    // cell succeeds and into the diverging cell returns EEXIST.
+    let their_path =
+        daemon.disk_pool().unwrap().find_cell(their_cell).unwrap().expect("victim cell path");
+    control(crate::cells::share_version(daemon, their_path, version.version, true)).unwrap();
+    assert_eq!((restored(&same), restored(&other)), (Ok(()), Err(Some(Errno::EEXIST))));
     drop(theirs);
 }
 
@@ -6437,7 +6463,6 @@ async fn frozen_vm_processes_hold_no_other_tenants_memory() {
 /// allowed to shrink by a slab evicts the frozen one's extent, held, and one of the live one's
 /// to make up for it: not all four.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14813: past PARKED_WAIT a governor look evicts live VMs' extents without waiting"]
 async fn governor_looks_past_their_parked_wait_still_wait_for_live_vm_processes() {
     use crate::governor::ReclaimMode;
     use crate::wire::*;

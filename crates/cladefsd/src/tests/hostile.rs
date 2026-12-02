@@ -213,6 +213,9 @@ enum Area {
     Sealed(u64),
     /// Sealed against shrinking, but pages never written (hole-checked at `TRANSFER`, board 11707).
     Sparse(u64),
+    /// Untouched hugetlbfs memfd sealed against shrinking (must be refused by `fstatfs` check,
+    /// board 14711).
+    Hugetlb(u64),
     /// Not sealed against shrinking.
     Unsealed(u64),
     /// Of half the bytes it says.
@@ -459,6 +462,7 @@ fn area() -> BoxedStrategy<Area> {
         2 => Just(Area::Sealed(MAX_TRANSFER_AREA)),
         1 => Just(Area::Sealed(MAX_TRANSFER_AREA + page_size())),
         2 => Just(Area::Sparse(1 << 20)),
+        1 => Just(Area::Hugetlb(2 << 20)),
         1 => Just(Area::Unsealed(1 << 20)),
         1 => Just(Area::Short(1 << 20)),
         1 => Just(Area::Pipe),
@@ -1362,6 +1366,30 @@ fn area_fd(area: Area, given: &Mutex<Vec<OwnedFd>>) -> Option<OwnedFd> {
     Some(match area {
         Area::Sealed(len) => memfd(len, true, true),
         Area::Sparse(len) => memfd(len, true, false),
+        Area::Hugetlb(len) => {
+            // SAFETY: Makes a hugetlbfs memfd if the host supports hugetlbfs; skipped cleanly if
+            // the kernel refuses `MFD_HUGETLB`.
+            let fd = unsafe {
+                libc::memfd_create(
+                    c"transfer".as_ptr(),
+                    libc::MFD_ALLOW_SEALING | libc::MFD_HUGETLB,
+                )
+            };
+            if fd < 0 {
+                return None;
+            }
+            // SAFETY: Just made, and owned here.
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            // SAFETY: Sizes and shrink-seals a descriptor owned here.
+            let ok = unsafe {
+                libc::ftruncate(fd.as_raw_fd(), len as i64) == 0
+                    && libc::fcntl(fd.as_raw_fd(), libc::F_ADD_SEALS, libc::F_SEAL_SHRINK) == 0
+            };
+            if !ok {
+                return None;
+            }
+            fd
+        }
         Area::Unsealed(len) => memfd(len, false, false),
         Area::Short(len) => memfd(len / 2, true, true),
         Area::Pipe => {
@@ -1382,6 +1410,7 @@ fn area_len(area: Area) -> u64 {
     match area {
         Area::Sealed(len)
         | Area::Sparse(len)
+        | Area::Hugetlb(len)
         | Area::Unsealed(len)
         | Area::Short(len)
         | Area::Given(_, len) => len,
@@ -3641,7 +3670,6 @@ fn a_tenant_filling_its_disk_leaves_others_committing() {
 /// (`default_llseek`), so the hole check passes on a memfd of no pages at all. Needs a pool of
 /// huge pages (`sysctl vm.nr_hugepages=8`): without one the daemon's `mmap` fails, `ENOMEM`.
 #[test]
-#[ignore = "board 14711: a transfer area of untouched hugetlbfs memory is accepted (needs vm.nr_hugepages >= 1)"]
 fn transfer_areas_of_hugetlbfs_memory_never_touched_are_refused() {
     host();
     let dir = tempfile::tempdir().unwrap();
