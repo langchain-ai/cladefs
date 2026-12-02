@@ -1022,13 +1022,25 @@ pub async fn open_on(
     path: &Path,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
+    open_with_head_on(host, path, keeping, None).await
+}
+
+/// Like [`open_on`], passing an already-fetched [`bucket_cell::head::Read`] to the uploader so
+/// callers that already read the head (such as `cladefsd::cells::opened_version`) avoid a
+/// redundant bucket GET (board 15702).
+pub async fn open_with_head_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+    initial_head: Option<bucket_cell::head::Read>,
+) -> Result<Opened, Failure> {
     // cladefs: a close of it on this host waited for first, holding no thread (doc-24).
     closed_on(host, path).await?;
     let recovered = upload::blocking(|| -> Result<_, Failure> {
         Ok(LocalCell::recover(host_dir_on(host, path)?)?)
     });
     match recovered {
-        Ok(recovering) => opened_on(host, recovering, keeping).await,
+        Ok(recovering) => opened_with_head_on(host, recovering, keeping, initial_head).await,
         Err(recover_err) => {
             // cladefs: for an active Fast WAL cell, local disk is cache-only (doc-29, Hotbed
             // review 118): if local WAL recovery fails (e.g. damaged cache files), peek the cell's
@@ -1093,7 +1105,18 @@ pub async fn take_on(
     path: &Path,
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
-    match open_on(host, path, keeping.clone()).await {
+    take_with_head_on(host, path, keeping, None).await
+}
+
+/// Like [`take_on`], forwarding an already-fetched [`bucket_cell::head::Read`] on the initial
+/// open attempt (board 15702).
+pub async fn take_with_head_on(
+    host: &crate::Host,
+    path: &Path,
+    keeping: upload::Options,
+    initial_head: Option<bucket_cell::head::Read>,
+) -> Result<Opened, Failure> {
+    match open_with_head_on(host, path, keeping.clone(), initial_head).await {
         Err(Failure::Bucket(bucket_cell::Error::Diverged)) => {
             let recovering = upload::blocking(|| -> Result<_, Failure> {
                 let mut recovering = LocalCell::recover(host_dir_on(host, path)?)?;

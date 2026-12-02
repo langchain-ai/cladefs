@@ -1402,6 +1402,7 @@ async fn take_cell(
     path: &Path,
     cell: Option<CellId>,
     capacity: u64,
+    initial_head: Option<bucket_cell::head::Read>,
 ) -> Result<OpenCell, Errno> {
     let cell = match cell {
         Some(cell) => cell,
@@ -1414,7 +1415,7 @@ async fn take_cell(
     };
     attached(daemon, path, async |keeping| {
         let opening = Opening::keeping_on(daemon.host.clone(), keeping).guest(false);
-        OpenCell::take_with(path, (capacity, cell, None), opening).await
+        OpenCell::take_with_head(path, (capacity, cell, None), opening, initial_head).await
     })
     .await
 }
@@ -1546,7 +1547,7 @@ async fn opened_version(
     version: u64,
     capacity: u64,
     tenant: Option<u64>,
-) -> Result<PathBuf, Errno> {
+) -> Result<(PathBuf, Option<bucket_cell::head::Read>), Errno> {
     let capacity = capacity.max(OpenCell::BLOCK_SIZE as u64);
     let preloaded_head = authorize_cross_tenant_version(daemon, cell, version, tenant).await?;
     let dir = version_dir(daemon, cell, version)?;
@@ -1554,7 +1555,7 @@ async fn opened_version(
     // Fast path: if the version store is already kept open, its directory exists and is made
     // whole; return without taking a hold or closing it (TASK-549, board 2494).
     if kept(daemon, &key).is_some() {
-        return Ok(dir);
+        return Ok((dir, None));
     }
     let held = hold_to_fork_within(daemon, &dir, VERSION_WAIT).await?;
     let pending_discard = daemon
@@ -1584,11 +1585,11 @@ async fn opened_version(
     } else if local_cell::upload::blocking(|| {
         Ok::<_, Errno>(exists(&dir)? && !unmade_on(&daemon.host, &dir)?)
     })? {
-        return Ok(dir);
+        return Ok((dir, None));
     }
     let held = close_kept_for_caller(daemon, held).await?;
-    let object = match preloaded_head {
-        Some(object) => object,
+    let (object, initial_head) = match preloaded_head {
+        Some(object) => (object, None),
         None => {
             // Their paths alone: a reference to a cell kept across its sync would keep it from
             // closing (TASK-648).
@@ -1627,12 +1628,13 @@ async fn opened_version(
                     })?;
             }
             let bucket = daemon_bucket_on(daemon)?;
-            let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
+            let read = cladefs_core::caller::until_gone(bucket_cell::head::read(&*bucket, cell))
                 .await
-                .ok_or(Errno::ECONNABORTED)?;
-            let object = found.map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
+                .ok_or(Errno::ECONNABORTED)?
+                .map_err(|_| Errno::EIO)?;
+            let object = read.head().map_err(|_| Errno::EIO)?.ok_or(Errno::ENOENT)?;
             let _named = object.version(version).ok_or(Errno::ENOENT)?;
-            object
+            (object, Some(read))
         }
     };
     let kind = object.kind.ok_or(Errno::ENOENT)?;
@@ -1696,7 +1698,7 @@ async fn opened_version(
         }
     })
     .await?;
-    Ok(dir)
+    Ok((dir, initial_head))
 }
 
 /// Forks the version `version` of `cell` on `daemon`, a VM snapshot's, to a new cell at `path`.
@@ -1736,8 +1738,8 @@ async fn kept_version(
 ) -> Result<(PathBuf, Arc<HeldCell>, Opened), Errno> {
     const TRIES: usize = 3;
     for tried in 1.. {
-        let from = opened_version(daemon, cell, version, capacity, tenant).await?;
-        match kept_or_open(daemon, &from, capacity).await {
+        let (from, initial_head) = opened_version(daemon, cell, version, capacity, tenant).await?;
+        match kept_or_open(daemon, &from, capacity, initial_head).await {
             Ok((kept, opened)) => return Ok((from, kept, opened)),
             Err(Errno::ENOENT) if tried < TRIES => {
                 let checked = from.clone();
@@ -2030,6 +2032,7 @@ async fn kept_or_open(
     daemon: &Arc<Daemon>,
     from: &Path,
     capacity: u64,
+    initial_head: Option<bucket_cell::head::Read>,
 ) -> Result<(Arc<HeldCell>, Opened), Errno> {
     if let Some(kept) = kept(daemon, &cell_dir_key(from)) {
         return Ok((kept, Opened::Before));
@@ -2046,7 +2049,7 @@ async fn kept_or_open(
     // cladefs: awaited, holding no worker of the control runtime's (TASK-688).
     #[cfg(test)]
     daemon.kept_opens.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    match take_cell(daemon, from, None, capacity).await {
+    match take_cell(daemon, from, None, capacity, initial_head).await {
         Ok(open_cell) => Ok((keep(daemon, &hold, open_cell, Of::Version), Opened::Now)),
         // What failed to open goes, its hold held: its version dropped since it was made, or the
         // bucket failing, the next fork of it starts afresh (board 14767).

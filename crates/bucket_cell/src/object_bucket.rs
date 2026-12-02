@@ -60,6 +60,9 @@ pub struct ObjectBucket {
     counts: Counts,
     /// Whether [`ObjectBucket::probed`] found it honours conditional writes: what it found holds.
     honoured: std::sync::atomic::AtomicBool,
+    /// Single-flight gate for [`ObjectBucket::probed`] so concurrent opens or daemon boot warm-up
+    /// share one in-flight conditional-write probe instead of running duplicates (board 15702).
+    probe_gate: tokio::sync::Mutex<()>,
     /// cladefs: the checkpoints' states its recoveries decoded ([`Bucket::decoded`]).
     decoded: crate::recovery::Decoded,
     /// cladefs: what gives this process's new cells their IDs, out of blocks of the bucket's
@@ -671,6 +674,7 @@ impl ObjectBucket {
             prefix,
             counts,
             honoured,
+            probe_gate: tokio::sync::Mutex::new(()),
             decoded,
             objectids,
             rewrites,
@@ -727,13 +731,22 @@ impl ObjectBucket {
         self.objectids.next(self).await
     }
 
+    /// Pre-warms this bucket's object-ID allocator block without consuming an ID (board 15702).
+    pub async fn warm_objectid(&self) -> Result<(), crate::Error> {
+        self.objectids.warm(self).await
+    }
+
     /// Checks that it honours the conditional writes cells rely on ([`probe`]), with an object
     /// of `nonce`'s, unless it found it does before: a host's cells share their bucket, which it
     /// checks once, at their first attach, not at each (doc-7, The head).
     pub async fn probed(&self, nonce: u64) -> Result<(), String> {
-        if !self.honoured.load(Ordering::Relaxed) {
+        if self.honoured.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.probe_gate.lock().await;
+        if !self.honoured.load(Ordering::Acquire) {
             probe(self, nonce).await?;
-            self.honoured.store(true, Ordering::Relaxed);
+            self.honoured.store(true, Ordering::Release);
         }
         Ok(())
     }

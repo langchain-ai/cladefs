@@ -105,6 +105,9 @@ mod alloc {
         number: Mutex<Option<(u16, u32)>>,
         /// Its block, if it took one, and the number in it of the next ID it gives.
         pub(super) block: Mutex<Option<(u64, u64)>>,
+        /// Single-flight gate for refilling a block so concurrent callers or daemon boot warm-up
+        /// share one allocation instead of wasting duplicate blocks (board 15702).
+        refill: tokio::sync::Mutex<()>,
     }
 
     impl Default for Allocator {
@@ -116,13 +119,40 @@ mod alloc {
     impl Allocator {
         /// One with no block yet.
         pub const fn new() -> Self {
-            Self { number: Mutex::new(None), block: Mutex::new(None) }
+            Self {
+                number: Mutex::new(None),
+                block: Mutex::new(None),
+                refill: tokio::sync::Mutex::const_new(()),
+            }
+        }
+
+        /// Ensures this allocator holds an ID block with at least one unused ID without consuming
+        /// one (board 15702).
+        pub async fn warm(&self, bucket: &impl Bucket) -> Result<(), Error> {
+            if self.has_room() {
+                return Ok(());
+            }
+            let _guard = self.refill.lock().await;
+            if self.has_room() {
+                return Ok(());
+            }
+            let (number, storage) = self.number_and_storage(bucket).await?;
+            let taken = take_for_storage(bucket, number, storage).await?;
+            let mut block = self.block.lock().unwrap();
+            if block.is_none_or(|(_, next)| next == ID_BLOCK) {
+                *block = Some((taken, 0));
+            }
+            Ok(())
         }
 
         /// A new ID of `bucket`'s, given by no other: the next of its block, or the first of a block it
         /// takes, its last given. Refused if `bucket` is of another format.
         pub async fn next(&self, bucket: &impl Bucket) -> Result<u64, Error> {
             loop {
+                if let Some(id) = self.given() {
+                    return Ok(id);
+                }
+                let _guard = self.refill.lock().await;
                 if let Some(id) = self.given() {
                     return Ok(id);
                 }
@@ -135,6 +165,10 @@ mod alloc {
                     *block = Some((taken, 0));
                 }
             }
+        }
+
+        fn has_room(&self) -> bool {
+            self.block.lock().unwrap().is_some_and(|(_, next)| next < ID_BLOCK)
         }
 
         /// Its bucket's number and validated storage gate: learned once, formatting a new root (or

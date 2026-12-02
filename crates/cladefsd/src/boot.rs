@@ -193,7 +193,7 @@ async fn load_home_bucket_metadata(
 ) -> anyhow::Result<Option<bucket_cell::identity::Entry>> {
     let home_bucket = crate::storage::daemon_bucket_on(daemon)
         .map_err(|errno| anyhow::anyhow!("opening home bucket for format gates: {errno}"))?;
-    match bucket_cell::gates::load_for_host(
+    let has_formats = match bucket_cell::gates::load_for_host(
         &*home_bucket.own(),
         daemon.host.bucket_host().ratchet(),
     )
@@ -214,6 +214,7 @@ async fn load_home_bucket_metadata(
                 gates.storage,
                 gates.removed_fxfs
             );
+            true
         }
         Ok(None) => {
             let gates = daemon.host.bucket_host().ratchet().snapshot();
@@ -233,9 +234,10 @@ async fn load_home_bucket_metadata(
                     gates.removed_fxfs
                 );
             }
+            false
         }
         Err(err) => anyhow::bail!("loading home bucket format gates: {err}"),
-    }
+    };
 
     // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
     // review 424 #2634): once an identity object exists, require a matching registry entry (both
@@ -271,7 +273,47 @@ async fn load_home_bucket_metadata(
             identity.number
         )
     })?;
+    // Only pre-warm once the home bucket already carries validated `formats`, `identity`, and
+    // `buckets` registry metadata so boot never writes `probes/` or `objectids/` into an
+    // unformatted empty or pre-ratchet bucket (board 15702).
+    if has_formats {
+        #[cfg(not(madsim))]
+        spawn_bucket_warm(daemon);
+    }
     Ok(Some(entry.clone()))
+}
+
+/// Best-effort background warm-up of the home bucket's conditional-write probe and initial
+/// object-ID allocator block at daemon boot so the first `ForkCell` / `CreateCell` does not pay
+/// one-time bucket initialization RTTs on its critical path (board 15702). Both `probed()` and
+/// `warm_objectid()` coalesce in flight with foreground callers.
+#[cfg(not(madsim))]
+fn spawn_bucket_warm(daemon: &Arc<Daemon>) {
+    let Ok(bucket) = crate::storage::daemon_bucket_on(daemon) else {
+        return;
+    };
+    let mut draining = daemon.draining.subscribe();
+    if *draining.borrow() {
+        return;
+    }
+    let work = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _work = work;
+        let warm = async {
+            let (probed, ids) =
+                futures::future::join(bucket.probed(rand::random()), bucket.warm_objectid()).await;
+            if let Err(err) = probed {
+                log::debug!("cladefsd: background bucket probe deferred: {err}");
+            }
+            if let Err(err) = ids {
+                log::debug!("cladefsd: background objectid warm deferred: {err}");
+            }
+        };
+        tokio::select! {
+            _ = warm => {}
+            _ = draining.wait_for(|&d| d) => {}
+        }
+    }));
 }
 
 /// cladefs: what serves at `address`: a TCP listener bound there; under madsim, the address itself,
