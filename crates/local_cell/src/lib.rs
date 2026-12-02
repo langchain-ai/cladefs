@@ -246,14 +246,14 @@ pub use host::{
     create_host_at_version_on, create_host_ephemeral_on, create_host_on,
     create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
     delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
-    host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_ephemeral, host_kind,
-    host_local_checkpoint_on, host_token, host_version, left_unmade_on,
+    host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
+    host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
     left_unmade_with_ownership_on, local_removed_despite_error, made_host_on,
     mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, mark_unmade_owned_on,
     place, place_host_on, preserve_created_unmade_with_store_on, promote_host_dir_on,
     read_promote_prepared_token_on, remove_cell_dir_on, remove_empty_cell_dir_on,
     remove_local_checkpoint_host, remove_unmade_local_only_force_on, remove_unmade_local_only_on,
-    unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
+    remove_verified_unmade_dir_on, unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
 };
 #[cfg(not(madsim))]
 pub use host::{

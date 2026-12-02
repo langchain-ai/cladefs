@@ -118,6 +118,20 @@ impl Deferring {
     pub fn opened(mut self) {
         self.opened = true;
     }
+
+    /// Abandons a deferred creation that failed before becoming visible, forgetting the deferral
+    /// without settling it so `UNMADE` stays on disk for cleanup (review 446 #2817).
+    pub fn abandon(mut self) {
+        self.opened = true;
+        let mut stage = self.deferral.state.lock().unwrap();
+        while stage.state == State::Settling {
+            stage = self.deferral.settled.wait(stage).unwrap();
+        }
+        stage.state = State::Settled;
+        drop(stage);
+        self.deferral.settled.notify_all();
+        self.deferral.forget();
+    }
 }
 
 impl Drop for Deferring {

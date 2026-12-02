@@ -508,9 +508,41 @@ impl OpenCell {
         kind: Kind,
         keeping: local_cell::upload::Options,
     ) -> Result<CellId, Error> {
-        let opened =
-            Self::made_placed_on(host, path.as_ref(), (capacity, of, token), Some(kind), keeping)
-                .await?;
+        let opened = Self::made_placed_with_mode_on(
+            host,
+            path.as_ref(),
+            (capacity, of, token),
+            Some(kind),
+            keeping,
+            true,
+        )
+        .await?;
+        let cell = opened.local.description().cell;
+        opened.close().await;
+        Ok(cell)
+    }
+
+    /// Like [`OpenCell::create_placed_on`], keeping `UNMADE` (carrying `owned-holder:<hex>`) on
+    /// disk when a newly minted bucket cell is staged prior to atomic publication rename so a
+    /// crash or failed rename before publication retains its retirement identity for cleanup and
+    /// startup reaping; the caller invokes `local_cell::made_host_on` once published (review 446
+    /// #2820).
+    pub async fn create_placed_staged_on(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        kind: Kind,
+        keeping: local_cell::upload::Options,
+    ) -> Result<CellId, Error> {
+        let opened = Self::made_placed_with_mode_on(
+            host,
+            path.as_ref(),
+            (capacity, of, token),
+            Some(kind),
+            keeping,
+            false,
+        )
+        .await?;
         let cell = opened.local.description().cell;
         opened.close().await;
         Ok(cell)
@@ -525,6 +557,25 @@ impl OpenCell {
         (capacity, of, token): (u64, CellOf, Option<u64>),
         expected_kind: Option<Kind>,
         keeping: local_cell::upload::Options,
+    ) -> Result<host_cell::Opened, Error> {
+        Self::made_placed_with_mode_on(
+            host,
+            path,
+            (capacity, of, token),
+            expected_kind,
+            keeping,
+            true,
+        )
+        .await
+    }
+
+    async fn made_placed_with_mode_on(
+        host: &crate::Host,
+        path: &Path,
+        (capacity, of, token): (u64, CellOf, Option<u64>),
+        expected_kind: Option<Kind>,
+        keeping: local_cell::upload::Options,
+        mark_made: bool,
     ) -> Result<host_cell::Opened, Error> {
         let keeping =
             local_cell::upload::Options { token: token.unwrap_or(keeping.token), ..keeping };
@@ -558,7 +609,10 @@ impl OpenCell {
             if let Some(token) = token {
                 Self::place_on(host, path, token)?;
             }
-            opened.made().map_err(Error::new)
+            if mark_made || !opened.owned_bucket_child {
+                opened.made().map_err(Error::new)?;
+            }
+            Ok(())
         });
         if let Err(err) = placed {
             opened.close().await;

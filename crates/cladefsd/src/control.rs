@@ -836,6 +836,21 @@ async fn commit_staged(
         .map_err(status)?
     {
         Ok(final_path) => {
+            // Clear any `UNMADE` ownership marker carried through staging publication now that
+            // `final_path` is durably published (review 446 #2820).
+            let local = Arc::clone(daemon.host.local());
+            let made_path = final_path.clone();
+            cells::blocking(move || {
+                local_cell::made_host_on(&local, &made_path).map_err(|err| {
+                    log::warn!(
+                        "cladefsd: finalizing published cell at {}: {err:#}",
+                        made_path.display()
+                    );
+                    Errno::EIO
+                })
+            })
+            .await
+            .map_err(status)?;
             cells::move_upload_interval(daemon, &staging, &final_path);
             Ok(final_path)
         }

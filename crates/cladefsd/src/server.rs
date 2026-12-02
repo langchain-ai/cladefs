@@ -3059,11 +3059,13 @@ impl Connection {
                     let source_capacity = match open_cell.info() {
                         Ok(info) => info.capacity,
                         Err(err) => {
+                            // Abandon deferral BEFORE releasing `open_cell` so neither
+                            // `LocalCell::close` nor `Drop for Deferring` settles/unlinks
+                            // `UNMADE` (carrying `owned-holder:<holder>`); cleanup retires via
+                            // holder-bound `delete_unmade_child` without writing `store.deleted`
+                            // (review 446 #2817).
+                            deferring.abandon();
                             cladefs_core::open_cell::release(open_cell).await;
-                            // Clear `unmade` before bucket+local deletion so a failed bucket
-                            // retirement is never blindly wiped by `removed_if_unmade_on`
-                            // (review 421 #2620).
-                            deferring.opened();
                             cells::delete_held_bucket_cell(daemon, path, expected_head).await;
                             return Err(err);
                         }
@@ -3071,8 +3073,8 @@ impl Connection {
                     if let Err(err) =
                         cells::ensure_capacity(&open_cell, capacity, source_capacity).await
                     {
+                        deferring.abandon();
                         cladefs_core::open_cell::release(open_cell).await;
-                        deferring.opened();
                         cells::delete_held_bucket_cell(daemon, path, expected_head).await;
                         return Err(err);
                     }
