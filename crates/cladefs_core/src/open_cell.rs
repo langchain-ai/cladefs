@@ -1803,7 +1803,10 @@ impl OpenCell {
                             }
                             warmed.map(|()| {
                                 if within > 0 {
-                                    let cached = cached.current();
+                                    // Preserve the exact `cached` identity that was warmed so
+                                    // `warm` reconciliation below always detects a promotion that
+                                    // happened right after `warm()` returned (hotbed review 414
+                                    // #2554).
                                     let source: Arc<dyn Source> = cached.clone();
                                     piece_extents.push((pieces.len(), at, cached, offset, within));
                                     pieces.push(DaxMapping {
@@ -1864,61 +1867,83 @@ impl OpenCell {
                     piece_extents.retain(|(p_idx, _, _, _, _)| *p_idx < prefix);
                 }
             }
-            let mut dax_guard = self.dax.lock(&self.halt)?;
-            let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
-            // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723): the
-            // first freed since it was looked up fails there, as its lookup would have.
-            let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
-            let mut kept = pieces.len();
-            for (at, mapping) in mappings[..looked_up].iter().enumerate() {
-                if let MappingContents::Extent { extent, .. } = mapping.contents
-                    && let Err(errno) = self.held_sealed(extent)
-                {
-                    failed = Some((at, errno));
-                    kept = starts[at];
-                    break;
-                }
-            }
-            pieces.truncate(kept);
-            piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
-            // If `warm` is requested and any kept piece was promoted right before acquiring
-            // `self.dax`, release the lock and warm the promoted default-arena source before
-            // installing (hotbed review 410 #2517).
-            if warm
-                && piece_extents.iter().any(|(_, _, cached, _, _)| cached.promoted_to().is_some())
-            {
-                drop(dax_guard);
-                continue;
-            }
-            // Resolve any tenant-to-public promotions that happened while collecting a non-warm
-            // batch before installing into the window (hotbed review 409 #2501).
-            for (idx, _, cached, _, _) in &mut piece_extents {
-                if let Some(promoted) = cached.promoted_to() {
-                    if let Some((source, _)) = &mut pieces[*idx].source {
-                        *source = promoted.clone();
+            let post_warm: Option<Vec<(Arc<CachedExtent>, u64, u64)>> = {
+                let mut dax_guard = self.dax.lock(&self.halt)?;
+                let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
+                // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723):
+                // the first freed since it was looked up fails there, as its lookup would have.
+                let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
+                let mut kept = pieces.len();
+                for (at, mapping) in mappings[..looked_up].iter().enumerate() {
+                    if let MappingContents::Extent { extent, .. } = mapping.contents
+                        && let Err(errno) = self.held_sealed(extent)
+                    {
+                        failed = Some((at, errno));
+                        kept = starts[at];
+                        break;
                     }
-                    *cached = promoted;
                 }
-            }
-            match private {
-                crate::dax::Private::End => dax.map_many(&pieces),
-                crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
-            }
-            // If any kept piece's source was promoted concurrently after `promoted_to()` above and
-            // after the promoter snapshotted `from.windows()`, rebind immediately under the window
-            // lock so no stale tenant source stays installed past promotion (hotbed review 409
-            // #2501).
-            let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
-            for (_, _, cached, _, _) in &piece_extents {
-                if let Some(promoted) = cached.promoted_to()
-                    && rebound
-                        .get_or_insert_with(std::collections::BTreeSet::new)
-                        .insert(Arc::as_ptr(cached) as usize)
+                pieces.truncate(kept);
+                piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
+                // If `warm` is requested and any kept piece was promoted right before acquiring
+                // `self.dax`, release the lock and warm the promoted default-arena source before
+                // installing (hotbed review 410 #2517).
+                if warm
+                    && piece_extents
+                        .iter()
+                        .any(|(_, _, cached, _, _)| cached.promoted_to().is_some())
                 {
-                    let from_source: Arc<dyn Source> = cached.clone();
-                    let to_source: Arc<dyn Source> = promoted;
-                    dax.rebind(&from_source, to_source);
+                    None
+                } else {
+                    // Resolve any tenant-to-public promotions that happened while collecting a
+                    // non-warm batch before installing into the window (hotbed review 409 #2501;
+                    // warm batches already looped above so they never substitute an unwarmed
+                    // source, review 414 #2554).
+                    if !warm {
+                        for (idx, _, cached, _, _) in &mut piece_extents {
+                            if let Some(promoted) = cached.promoted_to() {
+                                if let Some((source, _)) = &mut pieces[*idx].source {
+                                    *source = promoted.clone();
+                                }
+                                *cached = promoted;
+                            }
+                        }
+                    }
+                    match private {
+                        crate::dax::Private::End => dax.map_many(&pieces),
+                        crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                    }
+                    // If any kept piece's source was promoted concurrently after `promoted_to()`
+                    // above and after the promoter snapshotted `from.windows()`, rebind
+                    // immediately under the window lock so no stale tenant source stays installed
+                    // past promotion (hotbed review 409 #2501). For `MAP_MANY_WARM`, also record
+                    // those newly rebound default ranges and warm them after releasing `dax_guard`
+                    // before returning (hotbed review 414 #2554).
+                    let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
+                    let mut post_warm: Vec<(Arc<CachedExtent>, u64, u64)> = Vec::new();
+                    for (_, _, cached, offset, within) in &piece_extents {
+                        if let Some(promoted) = cached.promoted_to() {
+                            if rebound
+                                .get_or_insert_with(std::collections::BTreeSet::new)
+                                .insert(Arc::as_ptr(cached) as usize)
+                            {
+                                let from_source: Arc<dyn Source> = cached.clone();
+                                let to_source: Arc<dyn Source> = promoted.clone();
+                                dax.rebind(&from_source, to_source);
+                            }
+                            if warm {
+                                post_warm.push((promoted, *offset, *within));
+                            }
+                        }
+                    }
+                    Some(post_warm)
                 }
+            };
+            let Some(post_warm) = post_warm else {
+                continue;
+            };
+            for (promoted, offset, within) in post_warm {
+                let _ = promoted.warm(offset, within).await;
             }
             break;
         }

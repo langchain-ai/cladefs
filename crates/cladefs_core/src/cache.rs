@@ -605,13 +605,10 @@ impl Holders {
         let mut state = self.0.with(Mutex::lock);
         state.closed_overflow |= incoming_overflow;
         let total = state.list.len() + incoming_count;
-        let mut live_local_cells: HashSet<crate::CellId> = HashSet::with_capacity(total);
-        for holder in state.list.iter().chain(incoming_lists.iter().flat_map(|l| l.iter())) {
-            if holder.swap_hold.is_none() && holder.local.strong_count() > 0 {
-                live_local_cells.insert(holder.cell);
-            }
-        }
-        let mut seen_locals: HashSet<usize> = HashSet::with_capacity(live_local_cells.len());
+        // Classify each holder once (single `strong_count()` read) so a cell closing mid-adoption
+        // cannot be skipped from both `merged` and `closed_buf` (hotbed review 414 #2553).
+        let mut retained_live_local_cells: HashSet<crate::CellId> = HashSet::new();
+        let mut seen_locals: HashSet<usize> = HashSet::new();
         let mut seen_swaps: HashSet<(crate::CellId, usize)> = HashSet::new();
         let mut seen_closed_cells: HashSet<crate::CellId> = HashSet::new();
         let mut merged: Vec<Holder> = Vec::with_capacity(total);
@@ -626,15 +623,15 @@ impl Holders {
                     merged.push(holder);
                 }
             } else if holder.local.strong_count() > 0 {
+                retained_live_local_cells.insert(holder.cell);
                 if seen_locals.insert(holder.local.as_ptr() as usize) {
                     merged.push(holder);
                 }
-            } else if !live_local_cells.contains(&holder.cell)
-                && seen_closed_cells.insert(holder.cell)
-            {
+            } else if seen_closed_cells.insert(holder.cell) {
                 closed_buf.push(holder);
             }
         }
+        closed_buf.retain(|holder| !retained_live_local_cells.contains(&holder.cell));
         if closed_buf.len() > MAX_CLOSED_HOLDERS {
             let skip = closed_buf.len() - MAX_CLOSED_HOLDERS;
             merged.extend(closed_buf.into_iter().skip(skip));
@@ -1041,28 +1038,33 @@ impl ExtentCache {
             // What of it any promoted tenant arena holds, moved before the caller maps it, so that
             // its MAP maps those pages: moved as asked for, each was a fault of the guest's, and
             // the first sandbox's cold read of the Linux tree took 13.7 s, paging nothing in,
-            // 4,422 faults, against the next sandbox's 5.7 s and none (GCE r991). Deduplicate
-            // across all promoted tenant copies (board 14750).
-            let pages: std::collections::BTreeSet<u64> =
-                moved.iter().flat_map(|from| from.present_parts()).collect();
-            for page in &pages {
+            // 4,422 faults, against the next sandbox's 5.7 s and none (GCE r991). Collect EVERY
+            // destination part overlapping any resident source part so differing part phases
+            // between tenant and default copies migrate the full range before eviction (board
+            // 14750, hotbed review 414 #2556).
+            let mut dst_pages: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            for from in &moved {
+                for src_range in from.present_page_ranges() {
+                    for dst_part in found.parts_of(src_range) {
+                        dst_pages.insert(found.part_pages(dst_part).start);
+                    }
+                }
+            }
+            for page in &dst_pages {
                 if let Err(errno) = found.clone().bring_in(*page).await {
                     log::warn!("cladefs: moving {:?}'s page {page}: {errno:?}", found.extent);
                 }
             }
-            // If `found` already existed before publication and already held some of `pages`
-            // `Present`, `bring_in` returned immediately without calling `fill`, so evict any
-            // duplicate resident pages from `moved` now (each emptied source releases its own
-            // `resident` slot in O(1); hotbed review 408 #2495, #2498; review 410 #2519, #2520).
-            for page in &pages {
-                if let Some(part_pages) = found.present_part_pages(*page) {
-                    for from in &moved {
-                        from.evict_pages(part_pages.clone());
+            // Evict each resident source part from `moved` once every overlapping destination part
+            // in `found` is `Present` (covers both pre-existing `found` parts and straddling part
+            // phases; hotbed review 408 #2495/#2498, review 410 #2519/#2520, review 414 #2556).
+            for from in &moved {
+                for src_range in from.present_page_ranges() {
+                    if found.all_parts_present(src_range.clone()) {
+                        from.evict_pages(src_range);
                     }
                 }
-            }
-            for from in &moved {
-                if from.present.load(Ordering::Acquire) == 0 {
+                if from.present.load(Ordering::SeqCst) == 0 {
                     found.release_promoted_resident(from.eviction_id);
                 }
             }
@@ -2057,6 +2059,17 @@ impl CachedExtent {
         }
     }
 
+    /// Registers a promoted tenant source whose `present` count just transitioned `0 -> 1` (e.g.
+    /// from an in-flight `read_part` finishing after promotion) into `promoted_from.resident` so
+    /// subsequent public fills can copy from it and evict it (hotbed review 414 #2555).
+    fn register_promoted_resident(&self, source: &Arc<Self>) {
+        let mut promoted = self.promoted_from.with(Mutex::lock);
+        if source.present.load(Ordering::SeqCst) > 0 {
+            promoted.tracked.entry(source.eviction_id).or_insert_with(|| Arc::downgrade(source));
+            promoted.resident.insert(source.eviction_id, Arc::clone(source));
+        }
+    }
+
     /// Releases the strong reference for promoted tenant source `eviction_id` in O(1) once it no
     /// longer holds any resident parts, dropping the `Arc` outside `self.promoted_from` (hotbed
     /// review 410 #2519).
@@ -2087,13 +2100,12 @@ impl CachedExtent {
         (promoted.resident.len(), promoted.tracked.len())
     }
 
-    /// If `page`'s part is currently `Present`, returns its page range (used to evict duplicate
-    /// resident pages from newly promoted tenant copies when `self` already held the part before
-    /// publication; hotbed review 408 #2495).
-    fn present_part_pages(&self, page: u64) -> Option<Range<u64>> {
-        let part = part_index(page, self.contents.phase());
+    /// Whether every part of `self` overlapping `pages` is currently `PartSlot::Present` (used to
+    /// ensure straddling tenant parts are only evicted once every overlapping default part has
+    /// been migrated; hotbed review 414 #2556).
+    fn all_parts_present(&self, pages: Range<u64>) -> bool {
         let parts = self.parts.with(Mutex::lock);
-        matches!(parts.slots.get(part), Some(PartSlot::Present(_))).then(|| self.part_pages(part))
+        self.parts_of(pages).all(|part| matches!(parts.slots.get(part), Some(PartSlot::Present(_))))
     }
 
     /// The extent this cached entry holds.
@@ -2577,13 +2589,27 @@ impl CachedExtent {
         parts.windows.values().filter_map(Weak::upgrade).collect()
     }
 
-    /// The first pages of its parts in memory (TASK-234).
-    fn present_parts(&self) -> Vec<u64> {
+    /// The page ranges of its parts currently in memory (TASK-234, hotbed review 414 #2556).
+    fn present_page_ranges(&self) -> Vec<Range<u64>> {
         let parts = self.parts.with(Mutex::lock);
         (parts.slots.iter().enumerate())
             .filter(|(_, slot)| matches!(slot, PartSlot::Present(_)))
-            .map(|(part, _)| self.part_pages(part).start)
+            .map(|(part, _)| self.part_pages(part))
             .collect()
+    }
+
+    /// Evicts only those parts of `self` whose entire page range is contained within `pages`,
+    /// avoiding premature eviction of a straddling source part when tenant and default part phases
+    /// differ (hotbed review 414 #2556).
+    fn evict_parts_within(&self, pages: Range<u64>) -> u64 {
+        let mut evicted = 0;
+        for part in self.parts_of(pages.clone()) {
+            let part_range = self.part_pages(part);
+            if part_range.start >= pages.start && part_range.end <= pages.end {
+                evicted += self.evict_pages(part_range);
+            }
+        }
+        evicted
     }
 
     /// Evicts its parts in memory: unmaps them from the windows that map them, then frees their
@@ -2904,6 +2930,7 @@ impl CachedExtent {
         let entered = span.enter();
         let mut revoked_pinned_slab: Option<PartSlab> = None;
         let mut revoked_drop_slab: Option<PartSlab> = None;
+        let mut became_resident = false;
         let mut table = self.parts.with(Mutex::lock);
         let revoked = table.revoked;
         let pinned = table.pins[part] > 0;
@@ -2939,7 +2966,7 @@ impl CachedExtent {
                     if let Some(cache) = &upgraded {
                         cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
                     }
-                    self.present.fetch_add(1, Ordering::AcqRel);
+                    became_resident = self.present.fetch_add(1, Ordering::SeqCst) == 0;
                     if table.pins[part] == 0 {
                         table.evictable += 1;
                         if table.evictable == 1 {
@@ -2972,6 +2999,9 @@ impl CachedExtent {
             }
         }
         drop(table);
+        if became_resident && let Some(promoted) = self.promoted_to() {
+            promoted.register_promoted_resident(&self);
+        }
         drop(revoked_drop_slab);
         if let Some(slab) = revoked_pinned_slab {
             self.home_again(part, slab, true);
@@ -3055,7 +3085,7 @@ impl CachedExtent {
         }
         if !froms.is_empty() {
             for from in &froms {
-                from.evict_pages(pages.clone());
+                from.evict_parts_within(pages.clone());
             }
         }
         Ok(slab)
