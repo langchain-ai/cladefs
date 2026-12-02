@@ -4811,7 +4811,7 @@ impl Vm {
                     other => return Ok(other),
                 }
             } else {
-                self.install(index, offset, ps)?;
+                self.install_dontwake(index, offset, ps)?;
             }
             self.uffd().wake(address, ps).map_err(|err| format!("waking a fault: {err}"))?;
             return Ok(FaultOutcome::Resolved(Some(address..address + ps)));
@@ -4854,7 +4854,7 @@ impl Vm {
                     }
                 } else {
                     self.check_image_healthy(index, "installing image pages")?;
-                    self.install(index, offset, ps)?;
+                    self.install_dontwake(index, offset, ps)?;
                     self.check_image_healthy(index, "installing image pages")?;
                 }
             } else if !self.regions[index].layout.is_unregistered_zeros(offset) {
@@ -5056,7 +5056,7 @@ impl Vm {
             self.prefetch_pieces(index, &installs)?;
             self.check_image_healthy(index, &format!("installing node {node}"))?;
             for (offset, len) in installs {
-                self.install(index, offset, len)?;
+                self.install_dontwake(index, offset, len)?;
             }
             self.check_image_healthy(index, &format!("mapping node {node}"))?;
             drop(lease);
@@ -5530,7 +5530,13 @@ impl Vm {
                 // with the committed root on disk (board 15173, review 281 finding 1613).
                 let version = self.version();
                 for (index, node) in kept.nodes {
-                    self.map_node(index, node)?;
+                    let woken = self.map_node(index, node)?;
+                    #[cfg(target_os = "linux")]
+                    if let Filling::Faults(uffd) = &self.filling {
+                        let _ = uffd.wake(woken.start, woken.end - woken.start);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    let _ = woken;
                 }
                 match version {
                     Ok(version) => version,
@@ -5640,7 +5646,9 @@ impl Vm {
             .next_back()
             .is_some_and(|(&piece_off, piece)| offset < piece_off + piece.len);
         if has_piece {
-            self.install_with(uffd, index, offset, ps)?;
+            self.check_image_healthy(index, "installing persist fault pages")?;
+            self.install_with(uffd, index, offset, ps, true)?;
+            self.check_image_healthy(index, "installing persist fault pages")?;
             uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
             return Ok(!is_disk);
         }
@@ -5904,7 +5912,23 @@ impl Vm {
     fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
         match &self.filling {
             #[cfg(target_os = "linux")]
-            Filling::Faults(uffd) => self.install_with(uffd, index, offset, len),
+            Filling::Faults(uffd) => self.install_with(uffd, index, offset, len, false),
+            // Already paged in before `send_map` by `page_in_pieces`.
+            Filling::Eager => Ok(()),
+        }
+    }
+
+    /// Like [`Vm::install`], but uses `UFFDIO_CONTINUE_MODE_DONTWAKE` / `UFFDIO_COPY_MODE_DONTWAKE`
+    /// so parked readers stay blocked until the caller finishes post-install health validation and
+    /// explicitly invokes `uffd.wake(...)` (review 399 finding 2433).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(unused_variables, reason = "eager parts are paged in before send_map")
+    )]
+    fn install_dontwake(&self, index: usize, offset: u64, len: u64) -> Result<(), String> {
+        match &self.filling {
+            #[cfg(target_os = "linux")]
+            Filling::Faults(uffd) => self.install_with(uffd, index, offset, len, true),
             // Already paged in before `send_map` by `page_in_pieces`.
             Filling::Eager => Ok(()),
         }
@@ -7060,7 +7084,7 @@ impl Vm {
                 DeferredWork::BringIn { index, installs, lease } => (|| {
                     self.check_image_healthy(index, "installing deferred pages")?;
                     for (offset, len) in installs {
-                        self.install(index, offset, len)?;
+                        self.install_dontwake(index, offset, len)?;
                     }
                     self.check_image_healthy(index, "installing deferred pages")?;
                     drop(lease);
@@ -7517,15 +7541,23 @@ impl Vm {
         let Filling::Faults(uffd) = &self.filling else {
             return Ok(None);
         };
-        self.install_inner(uffd, index, offset, len, false)
+        self.install_inner(uffd, index, offset, len, false, true)
     }
 
-    /// [`Vm::install`] through `uffd`: fast-paths already-present runs and batches contiguous
-    /// pages into one `UFFDIO_CONTINUE` ioctl per run (falling back page-by-page on `EEXIST`)
-    /// rather than issuing one `block_on` and one ioctl per 4 KiB page (board 15486).
+    /// [`Vm::install`] / [`Vm::install_dontwake`] through `uffd`: fast-paths already-present runs
+    /// and batches contiguous pages into one `UFFDIO_CONTINUE` ioctl per run (falling back
+    /// page-by-page on `EEXIST`) rather than issuing one `block_on` and one ioctl per 4 KiB page
+    /// (board 15486, review 399 finding 2433).
     #[cfg(target_os = "linux")]
-    fn install_with(&self, uffd: &Uffd, index: usize, offset: u64, len: u64) -> Result<(), String> {
-        let missing = self.install_inner(uffd, index, offset, len, true)?;
+    fn install_with(
+        &self,
+        uffd: &Uffd,
+        index: usize,
+        offset: u64,
+        len: u64,
+        dontwake: bool,
+    ) -> Result<(), String> {
+        let missing = self.install_inner(uffd, index, offset, len, true, dontwake)?;
         debug_assert!(missing.is_none());
         Ok(())
     }
@@ -7538,6 +7570,7 @@ impl Vm {
         offset: u64,
         len: u64,
         allow_sync_refetch: bool,
+        dontwake: bool,
     ) -> Result<Option<(u64, u64)>, String> {
         let ps = page_size();
         let region = &self.regions[index];
@@ -7576,10 +7609,10 @@ impl Vm {
                             // In the VM's page tables from now on: punched as it is freed.
                             slab.list();
                             let do_continue = |addr: u64, bytes: u64| {
-                                if allow_sync_refetch {
-                                    uffd.continue_(addr, bytes, wp)
-                                } else {
+                                if dontwake {
                                     uffd.continue_dontwake(addr, bytes, wp)
+                                } else {
+                                    uffd.continue_(addr, bytes, wp)
                                 }
                             };
                             match do_continue(address, run_bytes) {
@@ -7616,10 +7649,10 @@ impl Vm {
                                     )
                                 })
                                 .and_then(|()| {
-                                    let res = if allow_sync_refetch {
-                                        uffd.copy(address, &bytes, wp)
-                                    } else {
+                                    let res = if dontwake {
                                         uffd.copy_dontwake(address, &bytes, wp)
+                                    } else {
+                                        uffd.copy(address, &bytes, wp)
                                     };
                                     match res {
                                         Ok(()) => Ok(ps),
