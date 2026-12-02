@@ -58,13 +58,40 @@ impl EmbeddedCell {
     }
 
     /// Its cell.
-    pub(crate) fn open_cell(&self) -> &Arc<OpenCell> {
+    pub fn open_cell(&self) -> &Arc<OpenCell> {
         self.open_cell.get().expect("an embedded cell is open")
+    }
+
+    /// Its daemon.
+    pub fn daemon(&self) -> &Arc<Daemon> {
+        &self.daemon
     }
 
     /// A device over its cell, which holds it (see the module docs): its database's.
     pub fn device(self: &Arc<Self>) -> anyhow::Result<cladefs_fs::OpenCellDevice> {
         cladefs_fs::OpenCellDevice::holding(self.open_cell().clone(), self.clone())
+    }
+
+    /// An extent-cached device over its cell, which holds it: for in-process DAX `BlockDevice`
+    /// cells.
+    pub fn cached_device(self: &Arc<Self>) -> anyhow::Result<cladefs_fs::OpenCellDevice> {
+        cladefs_fs::OpenCellDevice::holding_cached(self.open_cell().clone(), self.clone())
+    }
+
+    /// Makes an immutable version of this embedded cell ([`OpenCell::make_version`]), returning
+    /// its [`cladefs_core::CellVersion`] for forking.
+    pub async fn make_version(
+        &self,
+        keep_last: Option<u32>,
+    ) -> Result<cladefs_core::CellVersion, Errno> {
+        let open_cell = self.open_cell().clone();
+        let id = open_cell.cell();
+        let version = self
+            .daemon
+            .run(async move { open_cell.make_version(keep_last).await })
+            .await
+            .map_err(|err| err.errno().unwrap_or(Errno::EIO))?;
+        Ok(cladefs_core::CellVersion { tenant: id.tenant, cell: id.id, version })
     }
 }
 
@@ -154,6 +181,28 @@ impl Daemon {
             let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
             let path = cells::managed_cell_dir(&pool, cell).await?;
             embed(&daemon, &path, None, arena_of(&daemon, cell.tenant)?).await
+        })
+        .await
+    }
+
+    /// cladefs: a new managed cell of `tenant`'s, of `capacity` bytes, forked from `from` and
+    /// opened in this process with no VM-process wire.
+    pub async fn fork_embedded(
+        self: &Arc<Self>,
+        tenant: u64,
+        from: cladefs_core::CellVersion,
+        capacity: u64,
+    ) -> Result<Arc<EmbeddedCell>, Errno> {
+        let daemon = Arc::clone(self);
+        self.run(async move {
+            let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?.clone();
+            let disk = pool.pick_disk()?;
+            let (path, id) = cells::new_managed_cell(&daemon, &disk, tenant).await?;
+            let forked = (CellId { tenant: from.tenant, id: from.cell }, from.version);
+            cells::fork_version(&daemon, forked, capacity, (&path, Some(tenant), Some(id))).await?;
+            let embedded = embed(&daemon, &path, None, arena_of(&daemon, tenant)?).await?;
+            pool.register_cell(id, path);
+            Ok(embedded)
         })
         .await
     }

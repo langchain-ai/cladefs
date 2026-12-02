@@ -1,0 +1,30 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+[package]
+name = "cladefs_node_dax"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow.workspace = true
+block_device.workspace = true
+cladefs_core.workspace = true
+cladefsd.workspace = true
+futures.workspace = true
+libc.workspace = true
+libcladefs.workspace = true
+log.workspace = true
+storage_device.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

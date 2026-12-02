@@ -92,6 +92,15 @@ impl OpenCellDevice {
         Ok(Self { holder: Some(holder), ..Self::new(cell, None)? })
     }
 
+    /// cladefs: [`OpenCellDevice::holding`] with extent-cached reads ([`OpenCellDevice::new_cached`]),
+    /// for in-process DAX `BlockDevice` cells.
+    pub fn holding_cached(
+        cell: Arc<OpenCell>,
+        holder: Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Result<Self, Error> {
+        Ok(Self { holder: Some(holder), ..Self::new_cached(cell, None)? })
+    }
+
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
     /// starts a pass of the image's own bucket's collector, if one is due.
     async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Error> {

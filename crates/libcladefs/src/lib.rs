@@ -167,6 +167,11 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    /// Returns this process's embedded daemon if one has already been created.
+    pub fn current() -> Option<Self> {
+        PROCESS.get().cloned()
+    }
+
     /// Boots a daemon serving from `config` ([`Daemon::new`], then [`Daemon::boot`]).
     pub async fn start(config: Config) -> Result<Self, Error> {
         let daemon = Self::new()?;
@@ -259,6 +264,27 @@ impl Daemon {
         opened.map_err(|errno| {
             Error::new(anyhow::Error::new(errno).context(format!("opening cell {cell}")))
         })
+    }
+
+    /// A new managed cell of `tenant`'s, forked from `from` with `capacity` bytes, open in this
+    /// process with no VM-process wire.
+    pub async fn fork_embedded(
+        &self,
+        tenant: u64,
+        from: CellVersion,
+        capacity: u64,
+    ) -> Result<Arc<EmbeddedCell>, Error> {
+        let forked = self.daemon.fork_embedded(tenant, from, capacity).await;
+        forked.map_err(|errno| {
+            Error::new(
+                anyhow::Error::new(errno).context(format!("forking cell version {from:?}")),
+            )
+        })
+    }
+
+    /// Runs `future` to completion on the daemon's runtime from a synchronous thread.
+    pub fn block_on<F: std::future::Future>(&self, future: F) -> F::Output {
+        self.daemon.block_on(future)
     }
 
     /// Imports an OCI image layout, tar archive, host directory, or raw disk image into a new
