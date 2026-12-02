@@ -372,11 +372,6 @@ impl DiskDir {
         Self::new_on(crate::Host::process(), path)
     }
 
-    /// The `(dev, ino)` directory identity captured when this handle opened.
-    pub(crate) fn id(&self) -> DirId {
-        self.id
-    }
-
     /// cladefs: a rename of a file in it, in flight until what is returned goes, if its
     /// durability is deferred: begun once no settling is, and waited for by the next
     /// ([`crate::defer_durability`]).
@@ -521,30 +516,16 @@ impl Dir for DiskDir {
     /// which cell is open here, its claim says ([`Dir::claim`], TASK-165.7). No other process's
     /// taking is waited for: none takes it (see [`Dir::take`]).
     fn take(&self) -> io::Result<()> {
-        *self.host.dirs.taken.lock().unwrap().entry(self.id).or_default() += 1;
+        self.host.dirs.take_id(self.id);
         Ok(())
     }
 
     fn let_go(&self) {
-        let mut taken = self.host.dirs.taken.lock().unwrap();
-        let Some(count) = taken.get_mut(&self.id) else { return };
-        *count -= 1;
-        if *count == 0 {
-            taken.remove(&self.id);
-        }
+        self.host.dirs.let_go_id(self.id);
     }
 
     fn claim(&self) -> io::Result<()> {
-        let mut claimed =
-            closed_in(&self.host.dirs, self.host.dirs.claimed.lock().unwrap(), self.id)?;
-        if claimed.contains_key(&self.id) {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "this process has the cell open",
-            ));
-        }
-        claimed.insert(self.id, false);
-        Ok(())
+        self.host.dirs.claim_id(self.id)
     }
 
     fn closing(&self) {
@@ -554,9 +535,7 @@ impl Dir for DiskDir {
     }
 
     fn unclaim(&self) {
-        self.host.dirs.claimed.lock().unwrap().remove(&self.id);
-        self.host.dirs.unclaimed.notify_all();
-        self.host.dirs.unclaimed_event.notify(usize::MAX);
+        self.host.dirs.unclaim_id(self.id);
     }
 
     fn barrier(&self) -> io::Result<()> {
@@ -617,6 +596,37 @@ impl Locks {
             unclaimed: std::sync::Condvar::new(),
             unclaimed_event: event_listener::Event::new(),
         }
+    }
+
+    pub(crate) fn take_id(&self, id: DirId) {
+        *self.taken.lock().unwrap().entry(id).or_default() += 1;
+    }
+
+    pub(crate) fn let_go_id(&self, id: DirId) {
+        let mut taken = self.taken.lock().unwrap();
+        let Some(count) = taken.get_mut(&id) else { return };
+        *count -= 1;
+        if *count == 0 {
+            taken.remove(&id);
+        }
+    }
+
+    pub(crate) fn claim_id(&self, id: DirId) -> io::Result<()> {
+        let mut claimed = closed_in(self, self.claimed.lock().unwrap(), id)?;
+        if claimed.contains_key(&id) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "this process has the cell open",
+            ));
+        }
+        claimed.insert(id, false);
+        Ok(())
+    }
+
+    pub(crate) fn unclaim_id(&self, id: DirId) {
+        self.claimed.lock().unwrap().remove(&id);
+        self.unclaimed.notify_all();
+        self.unclaimed_event.notify(usize::MAX);
     }
 }
 

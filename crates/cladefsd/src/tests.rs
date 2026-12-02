@@ -10585,16 +10585,23 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
     });
 }
 
-/// Board 15614 (hotbed review 404 #2469, review 405 #2475, #2476): real gRPC `ImportMemory` and
-/// `ImportImage` (`Raw`, plus `Ext4` on Linux) through the `Drained` control service reject a FIFO
-/// immediately with `InvalidArgument` (`EINVAL`) and allow `drain_daemon` to complete promptly.
-/// Bounded by an independent OS-thread watchdog so a blocking `open(2)` fails fast.
+/// Board 15614 (hotbed review 404 #2469, review 405 #2475, #2476, review 406 #2484, #2485): real
+/// gRPC `ImportMemory` and `ImportImage` (`Raw`, plus `Ext4` on Linux) through the `Drained`
+/// control service succeed on regular files (proving token/bucket/importer setup is active),
+/// reject a FIFO immediately with `InvalidArgument` (`EINVAL`), allow `drain_daemon` to complete
+/// promptly, and cleanly stop the control listener task on teardown. Bounded by an independent
+/// OS-thread watchdog so a blocking `open(2)` fails fast.
 #[cfg(all(unix, not(madsim)))]
 #[test]
 fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
     use crate::control::proto::{ImportFilesystem, ImportImageRequest, ImportMemoryRequest};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    // Initialize `CLADEFSD_BUCKET` and `CLADEFSD_TOKEN` BEFORE spawning any threads so
+    // `keeping(daemon)` succeeds and the RPC handlers genuinely reach the filesystem importers
+    // (hotbed review 406 #2484).
+    host();
 
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let worker = std::thread::spawn(move || {
@@ -10605,6 +10612,10 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
         std::fs::create_dir(&disk_root).unwrap();
         std::fs::create_dir(&grants_dir).unwrap();
 
+        let valid_file = dir.path().join("valid-import.bin");
+        std::fs::write(&valid_file, vec![0x5Au8; 4096]).unwrap();
+        let valid_str = valid_file.to_string_lossy().into_owned();
+
         let fifo = dir.path().join("daemon-evil.fifo");
         let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
         // SAFETY: `c_fifo` is a valid NUL-terminated path string.
@@ -10613,15 +10624,17 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
 
         let daemon = crate::Daemon::new();
         daemon.configure_disks(&[disk_root]).unwrap();
-        let listener = UnixListener::bind(&control_sock).unwrap();
-        let daemon_serve = Arc::clone(&daemon);
-        let grants_serve = grants_dir.clone();
-        std::thread::spawn(move || {
-            let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
-        });
 
         let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         runtime.block_on(async {
+            let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+            let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+            let serving = tokio::spawn(crate::control::serve_control_with(
+                Arc::clone(&daemon),
+                incoming,
+                grants_dir.clone(),
+            ));
+
             let mut client = {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 loop {
@@ -10633,6 +10646,34 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
                 }
             };
 
+            // 1. Positive control: valid regular files succeed through both RPCs, proving
+            //    `keeping(daemon)` passed and the importers are actually reached (#2484).
+            let mem_ok = client
+                .import_memory(ImportMemoryRequest {
+                    file: valid_str.clone(),
+                    tenant: 0,
+                    make_version: false,
+                    ephemeral: true,
+                })
+                .await
+                .expect("valid ImportMemory must succeed so FIFO rejection is not an auth/token error");
+            assert_ne!(mem_ok.into_inner().cell, 0);
+
+            let raw_ok = client
+                .import_image(ImportImageRequest {
+                    capacity: 4 << 20,
+                    image: valid_str,
+                    reference: String::new(),
+                    tenant: 0,
+                    filesystem: ImportFilesystem::Raw as i32,
+                    make_version: false,
+                    ephemeral: true,
+                })
+                .await
+                .expect("valid ImportImage(Raw) must succeed so FIFO rejection is not an auth/token error");
+            assert_ne!(raw_ok.into_inner().cell, 0);
+
+            // 2. FIFO inputs are rejected immediately with `InvalidArgument` without blocking.
             let mem_status = client
                 .import_memory(ImportMemoryRequest {
                     file: fifo_str.clone(),
@@ -10671,22 +10712,112 @@ fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
                 );
             }
             drop(client);
+
+            let drained = crate::drain::drain_daemon(&daemon, Duration::from_secs(5)).await;
+            assert_eq!(
+                drained,
+                Ok(()),
+                "drain_daemon must complete cleanly after FIFO import refusals: {drained:?}"
+            );
+            assert_eq!(daemon.calls_work.count(), 0);
+            assert_eq!(daemon.cleanup_work.count(), 0);
+
+            // Explicitly stop the owned control listener task during teardown (#2485).
+            serving.abort();
+            let _ = serving.await;
         });
 
-        let drained = daemon.block_on(crate::drain::drain_daemon(&daemon, Duration::from_secs(5)));
-        assert_eq!(
-            drained,
-            Ok(()),
-            "drain_daemon must complete cleanly after FIFO import refusals: {drained:?}"
-        );
-        assert_eq!(daemon.calls_work.count(), 0);
-        assert_eq!(daemon.cleanup_work.count(), 0);
         let _ = done_tx.send(());
     });
     done_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("daemon FIFO import + drain test blocked past 10s watchdog");
     worker.join().unwrap();
+}
+
+/// Hotbed review 406 #2483: if syncing the parent directory fails after `rmdir` already removed
+/// the cell directory, `DeleteCell` still propagates the error while clearing `upload_intervals`
+/// and `DiskPool` bookkeeping so no stale index entry outlives path reuse.
+#[cfg(all(unix, not(madsim)))]
+#[test]
+fn board_15630_parent_sync_failure_after_rmdir_clears_daemon_bookkeeping() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DeleteCellRequest};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let grants_dir = dir.path().join("grants");
+    let control_sock = dir.path().join("control.sock");
+    std::fs::create_dir(&disk_root).unwrap();
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::new();
+    daemon.configure_disks(&[disk_root]).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        let serving = tokio::spawn(crate::control::serve_control_with(
+            Arc::clone(&daemon),
+            incoming,
+            grants_dir.clone(),
+        ));
+
+        let mut client = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(c) = crate::control::connect(&control_sock).await {
+                    break c;
+                }
+                assert!(Instant::now() < deadline, "control socket never ready");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        let created = client
+            .create_cell(CreateCellRequest {
+                capacity: 4 << 20,
+                tenant: 0,
+                cell: 0,
+                kind: CellKind::Disk as i32,
+                upload_interval_ms: Some(15_000),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+        let pool = daemon.disk_pool().unwrap();
+        let cell_dir = local_cell::upload::blocking(|| pool.find_cell(id))
+            .unwrap()
+            .expect("created cell must be in disk pool");
+        let key = crate::cells::cell_dir_key(&cell_dir);
+        daemon.upload_intervals.lock().unwrap().insert(key.clone(), Duration::from_secs(15));
+
+        fail::cfg("local_cell::sync_parent_after_rmdir", "1*return").unwrap();
+        let status = client
+            .delete_cell(DeleteCellRequest { tenant: created.tenant, cell: created.cell })
+            .await
+            .unwrap_err();
+        fail::remove("local_cell::sync_parent_after_rmdir");
+
+        assert_eq!(status.code(), tonic::Code::Internal, "expected EIO/Internal: {status}");
+        assert!(!cell_dir.exists(), "cell directory was unlinked before parent sync failed");
+        assert!(
+            !daemon.upload_intervals.lock().unwrap().contains_key(&key),
+            "upload_intervals must be cleared when parent sync fails after rmdir"
+        );
+        assert!(
+            local_cell::upload::blocking(|| pool.find_cell(id)).unwrap().is_none(),
+            "disk pool index must forget cell when parent sync fails after rmdir"
+        );
+
+        drop(client);
+        serving.abort();
+        let _ = serving.await;
+    });
 }
 
 /// Hotbed review 292 finding 1692: the VM wire refuses both persistent and ephemeral `Kind::RemovedFxfs`

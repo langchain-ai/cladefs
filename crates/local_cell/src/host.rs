@@ -8,7 +8,7 @@
 //! a version ([`LocalCell::commit_version`]).
 
 use crate::cell::{LocalCell, UNMADE};
-use crate::dir::{Dir, DiskDir, File as _, HostDir};
+use crate::dir::{Dir, File as _, HostDir};
 use crate::layout::{CellFile, DESCRIPTION, Description};
 use anyhow::{Context as _, Error};
 use bucket_cell::cell::Kind;
@@ -436,6 +436,29 @@ pub async fn delete_host_on(
     path: &Path,
     before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
 ) -> Result<(), Error> {
+    let _ = delete_host_inner(host, path, before, true).await?;
+    Ok(())
+}
+
+/// Like [`delete_host_on`], but only deletes a live cell whose [`DESCRIPTION`] (`store`) still
+/// exists when claimed. Returns `Ok(true)` if the live cell was deleted, or `Ok(false)` without
+/// modifying `path` if `store` is already absent (so a bucket-deleting caller can handle any
+/// `store.deleted` tombstone through [`TombstonedDir`] instead of skipping bucket deletion; hotbed
+/// review 406 #2478).
+pub async fn delete_live_host_on(
+    host: &Arc<Host>,
+    path: &Path,
+    before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
+) -> Result<bool, Error> {
+    delete_host_inner(host, path, before, false).await
+}
+
+async fn delete_host_inner(
+    host: &Arc<Host>,
+    path: &Path,
+    before: impl AsyncFnOnce(CellId) -> Result<(), Error>,
+    remove_if_undescribed: bool,
+) -> Result<bool, Error> {
     // cladefs: its disk work off the runtime's threads, `before` awaited between (TASK-685.3).
     use crate::upload::blocking;
     // A `stat` of its description that fails is no deletion part way: the cell's bucket side
@@ -443,7 +466,20 @@ pub async fn delete_host_on(
     let described = blocking(|| host_fs::exists(path.join(DESCRIPTION)))
         .with_context(|| format!("a stat of {}'s description", path.display()))?;
     if !described {
-        return blocking(|| remove_cell_dir_on(host, path));
+        if !remove_if_undescribed {
+            return Ok(false);
+        }
+        // Acquire the same descriptor-bound `TombstonedDir` lock (`flock` + in-process claim +
+        // parent-locked `rmdir`) as resumed bucket deletions so a local-only or direct retry can
+        // never bypass an active tombstone deleter or delete a replacement (hotbed review 406
+        // #2478, #2479).
+        blocking(|| -> Result<(), Error> {
+            let Some(tombstoned) = TombstonedDir::lock_on(host, path)? else {
+                return Ok(());
+            };
+            tombstoned.remove(host, ExpectedTombstone::Any)
+        })?;
+        return Ok(false);
     }
     let (cell, dir) = blocking(|| -> Result<_, Error> {
         let cell = host_cell(path)?;
@@ -469,7 +505,7 @@ pub async fn delete_host_on(
         }
     };
     dir.let_go();
-    removed
+    removed.map(|()| true)
 }
 
 /// [`delete_host_on`] on the process's default host outside `madsim`.
@@ -613,28 +649,83 @@ pub enum DeletedKind {
     Bucket { cell: CellId, token: Option<u64>, version: Option<u64>, bucket: Option<String> },
 }
 
-/// Exclusively locked, descriptor-bound handle to a tombstoned or unmarked cell directory lacking
-/// a live `store` (board 15630, hotbed review 404 #2462, hotbed review 405 #2472).
+/// Which tombstone state [`TombstonedDir::remove`] allows inside the locked directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedTombstone {
+    /// Any non-live tombstone state (used by direct `delete_host_on` / ephemeral cleanup after
+    /// retirement).
+    Any,
+    /// No `store.deleted` marker present.
+    NoneOnly,
+    /// A bucket-backed `store.deleted` matching this exact [`CellId`] (or already absent).
+    BucketCell(CellId),
+}
+
+/// Error indicating that the local cell directory was already unlinked from the running host, and
+/// only a subsequent durability step (syncing the parent directory) failed (hotbed review 406
+/// #2483).
 ///
-/// On Unix outside `madsim`, holds an open `O_DIRECTORY | O_NOFOLLOW` descriptor with a
-/// non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` plus an in-process [`HostDir`] claim across
-/// bucket I/O. All metadata reads (`store`, `store.deleted`, `unmade`) and entry removals operate
-/// directly via `openat`/`fstatat`/`unlinkat` on that descriptor so a concurrent replacement cell
-/// at the same path can never have its files renamed or unlinked.
+/// Callers must still clear path-local in-memory bookkeeping (`versions_made`, upload intervals,
+/// managed disk-pool index) while propagating this error to their caller.
+#[derive(Debug)]
+pub struct RemovedAfterSyncError(pub std::io::Error);
+
+impl std::fmt::Display for RemovedAfterSyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "syncing parent directory after local removal: {}", self.0)
+    }
+}
+
+impl std::error::Error for RemovedAfterSyncError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Returns whether `err` reports that the local directory was already removed from the running
+/// host before a final parent-directory sync failed (hotbed review 406 #2483).
+pub fn local_removed_despite_error(err: &Error) -> bool {
+    err.chain().any(|cause| cause.downcast_ref::<RemovedAfterSyncError>().is_some())
+}
+
+/// Creates a new empty cell directory at `path`, serialized against [`TombstonedDir::remove`]'s
+/// final `fstatat` + `unlinkat(AT_REMOVEDIR)` via an exclusive `flock` on `path`'s parent
+/// directory so a stale deletion can never `rmdir` a freshly created empty replacement directory
+/// (hotbed review 406 #2479).
+pub fn create_cell_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(all(unix, not(madsim)))]
+    {
+        with_parent_dir_lock(path, |parent_fd, name| mkdirat_checked(parent_fd, name))
+    }
+    #[cfg(not(all(unix, not(madsim))))]
+    {
+        host_fs::create_dir(path)
+    }
+}
+
+/// Exclusively locked, descriptor-bound handle to a tombstoned or unmarked cell directory lacking
+/// a live `store` (board 15630, hotbed review 404 #2462, review 405 #2472, review 406 #2478–#2487).
+///
+/// On Unix outside `madsim`, holds a single `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`
+/// descriptor with a non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` plus an in-process
+/// `Host::dirs` claim across bucket I/O. Never re-opens `path` with blocking `File::open`, never
+/// deletes a displaced/renamed directory, bounds cleanup traversal depth and entry batch memory,
+/// and serializes the final `fstatat` + `unlinkat(AT_REMOVEDIR)` against [`create_cell_dir`] via
+/// the parent directory's exclusive `flock`.
 pub struct TombstonedDir {
+    host: Arc<Host>,
     path: PathBuf,
     id: (u64, u64),
     #[cfg(all(unix, not(madsim)))]
     fd: std::os::fd::OwnedFd,
-    dir: DiskDir,
     claimed: bool,
 }
 
 impl Drop for TombstonedDir {
     fn drop(&mut self) {
         if self.claimed {
-            self.dir.unclaim();
-            self.dir.let_go();
+            self.host.dirs.unclaim_id(self.id);
+            self.host.dirs.let_go_id(self.id);
             self.claimed = false;
         }
     }
@@ -654,30 +745,26 @@ impl TombstonedDir {
                 return Ok(None);
             };
             flock_exclusive_nb(fd.as_raw_fd())?;
-            let id = fstat_dev_ino(fd.as_raw_fd())?;
+            let (dev, ino, _) = fstat_dev_ino_nlink(fd.as_raw_fd())?;
+            let id = (dev, ino);
             match host_fs::symlink_metadata(path) {
                 Ok(meta) if (meta.dev(), meta.ino()) == id => {}
                 Ok(_) => return Err(io_ebusy("directory was replaced before locking").into()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err.into()),
             }
-            let dir = match DiskDir::new_on(host, path) {
-                Ok(dir) => dir,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
-            if dir.id() != id {
-                return Err(io_ebusy("directory was replaced before claim").into());
-            }
-            dir.take().context("taking tombstoned cell directory")?;
-            if let Err(err) = dir.claim() {
-                dir.let_go();
+            // Claim in-process directly by `(dev, ino)` from the already-open directory fd rather
+            // than re-opening `path` via blocking `File::open` (hotbed review 406 #2487).
+            host.dirs.take_id(id);
+            if let Err(err) = host.dirs.claim_id(id) {
+                host.dirs.let_go_id(id);
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     return Err(io_ebusy("cell directory is claimed in this process").into());
                 }
                 return Err(Error::from(err).context("claiming tombstoned cell directory"));
             }
-            let handle = Self { path: path.to_owned(), id, fd, dir, claimed: true };
+            let handle =
+                Self { host: Arc::clone(host), path: path.to_owned(), id, fd, claimed: true };
             if fstatat_exists(handle.fd.as_raw_fd(), c"store")? {
                 return Err(io_ebusy("live store exists in directory").into());
             }
@@ -688,27 +775,24 @@ impl TombstonedDir {
             use host_fs::MetadataExt as _;
 
             let id = match host_fs::symlink_metadata(path) {
-                Ok(meta) => (meta.dev(), meta.ino()),
+                Ok(meta) => {
+                    if !meta.is_dir() {
+                        return Err(std::io::Error::from_raw_os_error(libc::ENOTDIR).into());
+                    }
+                    (meta.dev(), meta.ino())
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(err) => return Err(err.into()),
             };
-            let dir = match DiskDir::new_on(host, path) {
-                Ok(dir) => dir,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err.into()),
-            };
-            if dir.id() != id {
-                return Err(io_ebusy("directory was replaced before claim").into());
-            }
-            dir.take().context("taking tombstoned cell directory")?;
-            if let Err(err) = dir.claim() {
-                dir.let_go();
+            host.dirs.take_id(id);
+            if let Err(err) = host.dirs.claim_id(id) {
+                host.dirs.let_go_id(id);
                 if err.kind() == std::io::ErrorKind::WouldBlock {
                     return Err(io_ebusy("cell directory is claimed in this process").into());
                 }
                 return Err(Error::from(err).context("claiming tombstoned cell directory"));
             }
-            let handle = Self { path: path.to_owned(), id, dir, claimed: true };
+            let handle = Self { host: Arc::clone(host), path: path.to_owned(), id, claimed: true };
             if host_fs::exists(path.join(DESCRIPTION))? {
                 return Err(io_ebusy("live store exists in directory").into());
             }
@@ -783,10 +867,10 @@ impl TombstonedDir {
 
     /// Removes all contents of this locked directory descriptor (without ever re-resolving or
     /// renaming any file by path) and then unlinks the directory itself only if `self.path` still
-    /// refers to the exact same `(dev, ino)`. Refuses with `EBUSY` if a live `store` appeared, if
-    /// the tombstone does not match `expected_cell`, or if `self.path` was replaced by another
-    /// directory inode.
-    pub fn remove(self, host: &Host, expected_cell: Option<CellId>) -> Result<(), Error> {
+    /// refers to the exact same `(dev, ino)` under the parent directory's exclusive lock. Refuses
+    /// with `EBUSY` if a live `store` appeared, if the tombstone does not match `expected`, or if
+    /// `self.path` was replaced or moved away (leaving displaced directories intact).
+    pub fn remove(self, host: &Host, expected: ExpectedTombstone) -> Result<(), Error> {
         #[cfg(all(unix, not(madsim)))]
         {
             use host_fs::MetadataExt as _;
@@ -796,63 +880,78 @@ impl TombstonedDir {
             if fstatat_exists(fd, c"store")? {
                 return Err(io_ebusy("live store appeared in locked directory").into());
             }
-            match (expected_cell, self.deleted_kind()?) {
-                (Some(cell), DeletedKind::Bucket { cell: found, .. }) if found == cell => {}
-                (Some(_), DeletedKind::None) => {}
-                (None, DeletedKind::None) => {}
+            match (expected, self.deleted_kind()?) {
+                (ExpectedTombstone::Any, _) => {}
+                (ExpectedTombstone::BucketCell(cell), DeletedKind::Bucket { cell: found, .. })
+                    if found == cell => {}
+                (ExpectedTombstone::BucketCell(_), DeletedKind::None) => {}
+                (ExpectedTombstone::NoneOnly, DeletedKind::None) => {}
                 _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
             }
-            // Check path identity BEFORE mutating footprint/deferral so a replacement at
-            // `self.path` never loses its deferral or footprint tracking.
-            let mut path_matches = match host_fs::symlink_metadata(&self.path) {
+            // Check path identity BEFORE clearing deferral/footprint or modifying any entries
+            // inside `fd` (hotbed review 406 #2482). If `self.path` was replaced or our directory
+            // was moved away (`nlink > 0`), leave the displaced directory intact and return
+            // `EBUSY`; only report `Ok(())` when `self.path` is gone and our directory is already
+            // unlinked (`nlink == 0`).
+            let path_matches = match host_fs::symlink_metadata(&self.path) {
                 Ok(meta) if (meta.dev(), meta.ino()) == self.id => true,
                 Ok(_) => false,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
                 Err(err) => return Err(err.into()),
             };
             if !path_matches {
-                // Still unlink any residual entries inside our own locked directory fd (never
-                // touching the replacement path), then report `EBUSY` if a replacement exists at
-                // `self.path` (or `Ok(())` if `self.path` is already gone).
-                let _ = remove_dir_entries_at(fd, Some(c"store.deleted"));
-                let _ = unlinkat_ignore_enoent(fd, c"store.deleted", 0);
+                let (_, _, nlink) = fstat_dev_ino_nlink(fd)?;
                 return match host_fs::symlink_metadata(&self.path) {
                     Ok(_) => Err(io_ebusy("directory at path was replaced").into()),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound && nlink == 0 => {
+                        host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+                        Ok(())
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        Err(io_ebusy("directory was moved away from path").into())
+                    }
                     Err(err) => Err(err.into()),
                 };
             }
             crate::deferral::forget_on(host, &self.path);
+            let mut local_removed = false;
             let removed = crate::footprint::removing_on(host, &self.path, || {
                 remove_dir_entries_at(fd, Some(c"store.deleted"))?;
                 unlinkat_ignore_enoent(fd, c"store.deleted", 0)?;
-                // Re-verify `(dev, ino)` right before `rmdir`; POSIX guarantees `rmdir` never
-                // removes a non-empty directory even if a replacement raced in after this check.
-                match host_fs::symlink_metadata(&self.path) {
-                    Ok(meta) if (meta.dev(), meta.ino()) == self.id => {}
-                    Ok(_) => {
-                        path_matches = false;
-                        return Err(io_ebusy("directory at path was replaced").into());
+                // Hold the parent directory's exclusive `flock` across `fstatat` +
+                // `unlinkat(AT_REMOVEDIR)` so `create_cell_dir` can never race an empty
+                // replacement directory into `self.path` between the identity check and `rmdir`
+                // (hotbed review 406 #2479).
+                let unlinked = with_parent_dir_lock(&self.path, |parent_fd, name| {
+                    match fstatat_dev_ino(parent_fd, name)? {
+                        Some(found) if found == self.id => {}
+                        Some(_) => return Err(io_ebusy("directory at path was replaced")),
+                        None => {
+                            let (_, _, nlink) = fstat_dev_ino_nlink(fd)?;
+                            if nlink == 0 {
+                                return Ok(true);
+                            }
+                            return Err(io_ebusy("directory was moved away from path"));
+                        }
                     }
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        return Ok(());
+                    match unlinkat_rmdir(parent_fd, name) {
+                        Ok(()) => Ok(true),
+                        Err(err)
+                            if err.raw_os_error() == Some(libc::ENOTEMPTY)
+                                || err.raw_os_error() == Some(libc::EEXIST) =>
+                        {
+                            Err(io_ebusy("replacement directory is non-empty"))
+                        }
+                        Err(err) => Err(err),
                     }
-                    Err(err) => return Err(err.into()),
+                })?;
+                local_removed = unlinked;
+                if let Err(err) = sync_parent_after_rmdir(parent(&self.path)) {
+                    return Err(Error::new(RemovedAfterSyncError(err)));
                 }
-                match host_fs::remove_dir(&self.path) {
-                    Ok(()) => {}
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(err)
-                        if err.raw_os_error() == Some(libc::ENOTEMPTY)
-                            || err.raw_os_error() == Some(libc::EEXIST) =>
-                    {
-                        return Err(io_ebusy("replacement directory is non-empty").into());
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                host_fs::sync_dir(parent(&self.path)).map_err(Error::from)
+                Ok(())
             });
-            if path_matches && matches!(host_fs::exists(&self.path), Ok(false)) {
+            if local_removed {
                 host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
             }
             removed
@@ -869,10 +968,12 @@ impl TombstonedDir {
             if host_fs::exists(self.path.join(DESCRIPTION))? {
                 return Err(io_ebusy("live store appeared in locked directory").into());
             }
-            match (expected_cell, self.deleted_kind()?) {
-                (Some(cell), DeletedKind::Bucket { cell: found, .. }) if found == cell => {}
-                (Some(_), DeletedKind::None) => {}
-                (None, DeletedKind::None) => {}
+            match (expected, self.deleted_kind()?) {
+                (ExpectedTombstone::Any, _) => {}
+                (ExpectedTombstone::BucketCell(cell), DeletedKind::Bucket { cell: found, .. })
+                    if found == cell => {}
+                (ExpectedTombstone::BucketCell(_), DeletedKind::None) => {}
+                (ExpectedTombstone::NoneOnly, DeletedKind::None) => {}
                 _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
             }
             remove_cell_dir_on(host, &self.path)
@@ -888,6 +989,98 @@ fn io_ebusy(msg: &'static str) -> std::io::Error {
 }
 
 #[cfg(all(unix, not(madsim)))]
+fn sync_parent_after_rmdir(dir: &Path) -> std::io::Result<()> {
+    fail::fail_point!("local_cell::sync_parent_after_rmdir", |_| Err(std::io::Error::other(
+        "failpoint local_cell::sync_parent_after_rmdir"
+    )));
+    host_fs::sync_dir(dir)
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn with_parent_dir_lock<T>(
+    path: &Path,
+    f: impl FnOnce(std::os::fd::RawFd, &std::ffi::CStr) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    let name = path.file_name().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("cell path {} has no file name", path.display()),
+        )
+    })?;
+    let c_name = CString::new(name.as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "file name contains NUL byte")
+    })?;
+    let parent_path = parent(path);
+    let c_parent = CString::new(parent_path.as_os_str().as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "parent path contains NUL byte")
+    })?;
+    // SAFETY: `c_parent` is a valid NUL-terminated path string.
+    let raw = unsafe {
+        libc::open(c_parent.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw` is a freshly opened valid file descriptor.
+    let parent_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+    loop {
+        // SAFETY: `parent_fd` is a valid open directory descriptor.
+        if unsafe { libc::flock(parent_fd.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+    f(parent_fd.as_raw_fd(), &c_name)
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn mkdirat_checked(parent_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: `parent_fd` is a valid open directory fd and `name` is NUL-terminated.
+    if unsafe { libc::mkdirat(parent_fd, name.as_ptr(), 0o777) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn fstatat_dev_ino(
+    parent_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+) -> std::io::Result<Option<(u64, u64)>> {
+    // SAFETY: `libc::stat` is plain old data.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `parent_fd` is valid, `name` is NUL-terminated, and `st` is valid mutable storage.
+    if unsafe { libc::fstatat(parent_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(Some((st.st_dev as u64, st.st_ino as u64)))
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn unlinkat_rmdir(parent_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> std::io::Result<()> {
+    // SAFETY: `parent_fd` is a valid open directory fd and `name` is NUL-terminated.
+    if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(madsim)))]
 fn open_dir_fd(path: &Path) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
     use std::ffi::CString;
     use std::os::fd::FromRawFd as _;
@@ -899,7 +1092,11 @@ fn open_dir_fd(path: &Path) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
     let raw = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
         )
     };
     if raw < 0 {
@@ -930,14 +1127,28 @@ fn flock_exclusive_nb(fd: std::os::fd::RawFd) -> std::io::Result<()> {
 }
 
 #[cfg(all(unix, not(madsim)))]
-fn fstat_dev_ino(fd: std::os::fd::RawFd) -> std::io::Result<(u64, u64)> {
+fn fstat_dev_ino_nlink(fd: std::os::fd::RawFd) -> std::io::Result<(u64, u64, u64)> {
     // SAFETY: `libc::stat` is plain old data.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is a valid open descriptor and `st` is a valid mutable `libc::stat`.
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok((st.st_dev as u64, st.st_ino as u64))
+    Ok((st.st_dev as u64, st.st_ino as u64, u64::from(st.st_nlink)))
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn clear_errno() {
+    #[cfg(target_os = "linux")]
+    // SAFETY: `__errno_location()` returns the current thread's mutable `errno` storage.
+    unsafe {
+        *libc::__errno_location() = 0;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+    // SAFETY: `__error()` returns the current thread's mutable `errno` storage.
+    unsafe {
+        *libc::__error() = 0;
+    }
 }
 
 #[cfg(all(unix, not(madsim)))]
@@ -1027,13 +1238,22 @@ fn unlinkat_ignore_enoent(
     Ok(())
 }
 
+/// Maximum subdirectory nesting depth traversed by [`remove_dir_entries_at`] (hotbed review 406
+/// #2486). Cell directories only contain 1–2 levels (`logs/`, `segments/`, `framed/`).
 #[cfg(all(unix, not(madsim)))]
-fn remove_dir_entries_at(
+const MAX_CLEANUP_DEPTH: usize = 32;
+
+/// Maximum directory entries buffered per pass in [`remove_dir_entries_at`] (hotbed review 406
+/// #2486), bounding heap allocation independently of directory size.
+#[cfg(all(unix, not(madsim)))]
+const CLEANUP_ENTRY_BATCH: usize = 64;
+
+#[cfg(all(unix, not(madsim)))]
+fn read_dir_batch(
     dir_fd: std::os::fd::RawFd,
     skip: Option<&std::ffi::CStr>,
-) -> std::io::Result<()> {
-    use std::ffi::{CStr, CString};
-    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+) -> std::io::Result<Vec<std::ffi::CString>> {
+    use std::ffi::CStr;
 
     // SAFETY: `dir_fd` is a valid open directory fd.
     let duped = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
@@ -1059,11 +1279,18 @@ fn remove_dir_entries_at(
         }
     }
     let guard = DirGuard(dirp);
-    let mut names: Vec<CString> = Vec::new();
-    loop {
+    let mut names = Vec::with_capacity(CLEANUP_ENTRY_BATCH);
+    while names.len() < CLEANUP_ENTRY_BATCH {
+        // Distinguish POSIX `readdir` errors from EOF by clearing `errno` before every call
+        // (hotbed review 406 #2481).
+        clear_errno();
         // SAFETY: `guard.0` is a valid open `DIR*`.
         let entry = unsafe { libc::readdir(guard.0) };
         if entry.is_null() {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(0) {
+                return Err(err);
+            }
             break;
         }
         // SAFETY: `d_name` is a NUL-terminated entry name inside `entry`.
@@ -1073,41 +1300,94 @@ fn remove_dir_entries_at(
         }
         names.push(name.to_owned());
     }
-    drop(guard);
+    Ok(names)
+}
 
-    for name in names {
-        // SAFETY: `libc::stat` is plain old data.
-        let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, and `st` is valid mutable storage.
-        if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::NotFound {
-                continue;
+#[cfg(all(unix, not(madsim)))]
+fn remove_dir_entries_at(
+    root_fd: std::os::fd::RawFd,
+    root_skip: Option<&std::ffi::CStr>,
+) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    // Explicit iterative stack bounded to `MAX_CLEANUP_DEPTH` frames and `CLEANUP_ENTRY_BATCH`
+    // buffered names per pass so deep or huge directories never blow the stack, exhaust fds, or
+    // allocate unbounded heap (hotbed review 406 #2486).
+    struct Frame {
+        fd: std::os::fd::OwnedFd,
+        name_in_parent: Option<CString>,
+    }
+
+    // SAFETY: `root_fd` is a valid open directory fd.
+    let root_dup = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if root_dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `root_dup` is a freshly duplicated valid file descriptor.
+    let root_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(root_dup) };
+    let mut stack = vec![Frame { fd: root_fd, name_in_parent: None }];
+
+    'outer: while let Some(top) = stack.last() {
+        let dir_fd = top.fd.as_raw_fd();
+        let skip = if stack.len() == 1 { root_skip } else { None };
+        let batch = read_dir_batch(dir_fd, skip)?;
+        if batch.is_empty() {
+            let done = stack.pop().unwrap();
+            drop(done.fd);
+            if let (Some(name), Some(parent_frame)) = (done.name_in_parent, stack.last()) {
+                unlinkat_ignore_enoent(parent_frame.fd.as_raw_fd(), &name, libc::AT_REMOVEDIR)?;
             }
-            return Err(err);
+            continue;
         }
-        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-            // SAFETY: `dir_fd` and `name` are valid; `O_NOFOLLOW | O_DIRECTORY` avoids symlinks.
-            let child = unsafe {
-                libc::openat(
-                    dir_fd,
-                    name.as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                )
-            };
-            if child < 0 {
+        for name in batch {
+            // SAFETY: `libc::stat` is plain old data.
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, and `st` is valid mutable
+            // storage.
+            if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) }
+                < 0
+            {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == std::io::ErrorKind::NotFound {
                     continue;
                 }
                 return Err(err);
             }
-            // SAFETY: `child` is a freshly opened valid directory descriptor.
-            let child = unsafe { std::os::fd::OwnedFd::from_raw_fd(child) };
-            remove_dir_entries_at(child.as_raw_fd(), None)?;
-            drop(child);
-            unlinkat_ignore_enoent(dir_fd, &name, libc::AT_REMOVEDIR)?;
-        } else {
+            if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+                if stack.len() >= MAX_CLEANUP_DEPTH {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("cell directory nesting exceeds depth limit ({MAX_CLEANUP_DEPTH})"),
+                    ));
+                }
+                // SAFETY: `dir_fd` and `name` are valid; `O_NOFOLLOW | O_DIRECTORY | O_NONBLOCK`
+                // avoids symlinks and FIFOs.
+                let child = unsafe {
+                    libc::openat(
+                        dir_fd,
+                        name.as_ptr(),
+                        libc::O_RDONLY
+                            | libc::O_DIRECTORY
+                            | libc::O_NOFOLLOW
+                            | libc::O_NONBLOCK
+                            | libc::O_CLOEXEC,
+                    )
+                };
+                if child < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.kind() == std::io::ErrorKind::NotFound {
+                        continue;
+                    }
+                    return Err(err);
+                }
+                // SAFETY: `child` is a freshly opened valid directory descriptor.
+                let child = unsafe { std::os::fd::OwnedFd::from_raw_fd(child) };
+                // Push child and drop the rest of the parent's batch immediately so siblings are
+                // not retained across frames.
+                stack.push(Frame { fd: child, name_in_parent: Some(name) });
+                continue 'outer;
+            }
             unlinkat_ignore_enoent(dir_fd, &name, 0)?;
         }
     }
@@ -1118,12 +1398,12 @@ fn remove_dir_entries_at(
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;
     let deleted = cell_dir.join(name);
-    let removing = || -> std::io::Result<()> {
+    let removing = || -> Result<(), Error> {
         match removals::rename(&cell_dir.join(DESCRIPTION), &deleted) {
             Ok(()) => removals::sync_dir(cell_dir)?,
             // Going already, or no cell: a deletion that stopped, or a making that did.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
         let entries = match host_fs::read_dir(cell_dir) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
@@ -1141,8 +1421,16 @@ fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
         }
         remove(removals::remove_file(&deleted))?;
         remove(removals::remove_dir(cell_dir))?;
-        // Gone durably, the directory it was in synced.
-        removals::sync_dir(parent(cell_dir))
+        // Gone durably, the directory it was in synced. If syncing the parent fails after the
+        // directory itself was already removed, mark it with `RemovedAfterSyncError` so callers
+        // still clear path-local in-memory bookkeeping while propagating the error (hotbed review
+        // 406 #2483).
+        fail::fail_point!("local_cell::sync_parent_after_rmdir", |_| Err(Error::new(
+            RemovedAfterSyncError(std::io::Error::other(
+                "failpoint local_cell::sync_parent_after_rmdir"
+            ))
+        )));
+        removals::sync_dir(parent(cell_dir)).map_err(|err| Error::new(RemovedAfterSyncError(err)))
     };
     removing().with_context(|| format!("removing {}", cell_dir.display()))
 }
@@ -1583,5 +1871,159 @@ mod tests {
         );
         let (segments, description) = (path.join("segments"), path.join("store.deleted"));
         assert!(removed(segments).unwrap() < removed(description).unwrap());
+    }
+
+    /// Hotbed review 406 #2487: `TombstonedDir::lock_on` opens the pathname once with
+    /// `O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK`, so a FIFO at the path fails immediately without
+    /// blocking.
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn tombstoned_dir_lock_on_fifo_fails_without_blocking() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+        let fifo = temp.path().join("cell.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+        let err = TombstonedDir::lock_on(&host, &fifo)
+            .err()
+            .expect("FIFO at cell path must fail immediately");
+        assert!(
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.raw_os_error() == Some(libc::ENOTDIR))
+            }),
+            "expected ENOTDIR for FIFO, got {err:#}"
+        );
+    }
+
+    /// Hotbed review 406 #2479 & #2482: if a locked tombstoned directory is moved aside and
+    /// replaced with an empty directory created by `create_cell_dir` (or simply moved aside with no
+    /// replacement), `TombstonedDir::remove` refuses with `EBUSY`, leaves the empty replacement
+    /// directory untouched, and leaves the moved directory and its `store.deleted` marker intact.
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn tombstoned_dir_remove_preserves_empty_replacement_and_displaced_dir() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+        let cell_path = temp.path().join("cell");
+        let displaced = temp.path().join("cell.moved");
+        create_cell_dir(&cell_path).unwrap();
+        let cell = bucket_cell::layout::test_cell(41);
+        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell };
+        create_host_on(&host, &cell_path, description, BUCKET, Kind::Disk).unwrap();
+        host_fs::rename(cell_path.join(DESCRIPTION), cell_path.join(DELETED)).unwrap();
+
+        // 1. Displaced with an empty replacement at `cell_path`: neither is removed.
+        let locked = TombstonedDir::lock_on(&host, &cell_path).unwrap().unwrap();
+        host_fs::rename(&cell_path, &displaced).unwrap();
+        create_cell_dir(&cell_path).unwrap();
+        let err = locked.remove(&host, ExpectedTombstone::BucketCell(cell)).unwrap_err();
+        assert!(
+            err.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+            }),
+            "expected EBUSY/WouldBlock, got {err:#}"
+        );
+        assert!(cell_path.is_dir(), "empty replacement directory must stay intact");
+        assert!(
+            displaced.join(DELETED).is_file(),
+            "displaced directory's store.deleted must stay intact"
+        );
+
+        // 2. Displaced with `cell_path` absent (`nlink > 0`): moved directory stays intact and
+        //    `remove` returns `EBUSY` rather than falsely succeeding.
+        host_fs::remove_dir(&cell_path).unwrap();
+        host_fs::rename(&displaced, &cell_path).unwrap();
+        let locked = TombstonedDir::lock_on(&host, &cell_path).unwrap().unwrap();
+        host_fs::rename(&cell_path, &displaced).unwrap();
+        let err = locked.remove(&host, ExpectedTombstone::BucketCell(cell)).unwrap_err();
+        assert!(
+            err.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::WouldBlock)
+            }),
+            "expected EBUSY/WouldBlock when moved away, got {err:#}"
+        );
+        assert!(
+            displaced.join(DELETED).is_file(),
+            "moved directory's store.deleted must stay intact when path is absent"
+        );
+    }
+
+    /// Hotbed review 406 #2486: cleanup traversal rejects excessive directory nesting while
+    /// preserving `store.deleted`, and cleans multi-batch directories (> CLEANUP_ENTRY_BATCH)
+    /// across subdirectories without unbounded buffering or recursion.
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn tombstoned_dir_remove_enforces_depth_bound_and_multi_batch_cleanup() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Nesting beyond MAX_CLEANUP_DEPTH fails cleanly and preserves `store.deleted`.
+        let deep = temp.path().join("deep");
+        create_cell_dir(&deep).unwrap();
+        let cell = bucket_cell::layout::test_cell(42);
+        let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell };
+        create_host_on(&host, &deep, description, BUCKET, Kind::Disk).unwrap();
+        host_fs::rename(deep.join(DESCRIPTION), deep.join(DELETED)).unwrap();
+        let mut cursor = deep.clone();
+        for level in 0..=MAX_CLEANUP_DEPTH {
+            cursor = cursor.join(format!("d{level}"));
+            host_fs::create_dir(&cursor).unwrap();
+        }
+        let locked = TombstonedDir::lock_on(&host, &deep).unwrap().unwrap();
+        let err = locked.remove(&host, ExpectedTombstone::BucketCell(cell)).unwrap_err();
+        assert!(
+            err.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::InvalidData)
+            }),
+            "expected InvalidData on excessive nesting, got {err:#}"
+        );
+        assert!(
+            deep.join(DELETED).is_file(),
+            "store.deleted must remain intact when cleanup aborts on depth limit"
+        );
+
+        // 2. Multi-batch directory (> CLEANUP_ENTRY_BATCH files across nested subdirs) succeeds.
+        let wide = temp.path().join("wide");
+        create_cell_dir(&wide).unwrap();
+        let sub = wide.join("extents").join("bucket0");
+        host_fs::create_dir_all(&sub).unwrap();
+        for i in 0..(CLEANUP_ENTRY_BATCH * 2 + 17) {
+            host_fs::write(sub.join(format!("e{i:04}")), b"x").unwrap();
+        }
+        let locked = TombstonedDir::lock_on(&host, &wide).unwrap().unwrap();
+        locked.remove(&host, ExpectedTombstone::NoneOnly).unwrap();
+        assert!(!wide.exists(), "wide directory should be completely removed");
+    }
+
+    /// Hotbed review 406 #2483: if syncing the parent directory fails after `rmdir` succeeded,
+    /// `TombstonedDir::remove` propagates `RemovedAfterSyncError` (`local_removed_despite_error`)
+    /// and still clears `host.left_unmade`.
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn tombstoned_dir_parent_sync_failure_reports_local_removal_and_clears_left_unmade() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("unmade-cell");
+        create_cell_dir(&path).unwrap();
+        left_unmade_on(&host, &path);
+        assert!(host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&path)));
+
+        fail::cfg("local_cell::sync_parent_after_rmdir", "1*return").unwrap();
+        let locked = TombstonedDir::lock_on(&host, &path).unwrap().unwrap();
+        let err = locked.remove(&host, ExpectedTombstone::NoneOnly).unwrap_err();
+        fail::remove("local_cell::sync_parent_after_rmdir");
+
+        assert!(local_removed_despite_error(&err), "expected RemovedAfterSyncError, got {err:#}");
+        assert!(!path.exists(), "directory was unlinked before parent sync failed");
+        assert!(
+            !host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&path)),
+            "left_unmade must be cleared even when parent sync fails after rmdir"
+        );
     }
 }

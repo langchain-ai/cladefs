@@ -752,19 +752,17 @@ impl Control {
         response: R,
     ) -> Result<Response<R>, Status> {
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let outcome = if drop_only {
-            cells::drop_here(&self.daemon, cell_dir)
-                .await
-                .map(|()| cladefs_core::host_cell::DeleteOutcome::Deleted)
+        let result = if drop_only {
+            cells::drop_here_result(&self.daemon, cell_dir).await
         } else {
-            cells::delete_outcome(&self.daemon, cell_dir).await
+            cells::delete_result(&self.daemon, cell_dir).await
         };
-        if outcome.is_ok()
+        if result.local_removed
             && let Some(pool) = self.daemon.disk_pool()
         {
             pool.forget_cell(id);
         }
-        let done = match outcome {
+        let done = match result.outcome {
             Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
             Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
                 Err(Errno::ENOENT)
