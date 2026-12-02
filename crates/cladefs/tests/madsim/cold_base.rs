@@ -1611,8 +1611,16 @@ async fn cold_base_adaptive_hydrator_escalates_and_respects_guardrails() {
     wan.reset_metrics();
 
     // --- Part A: Cold fork drives sustained cross-segment reads -> Stage 1 -> Stage 2 ---
+    // Read 48 distinct parts across segments 1..8 (part 0 of all 32 extents + part 1 of the first
+    // 16 extents = 48 MiB < 64 MiB PartMemory LRU) with 4 concurrent foreground readers so Stage 1
+    // background completion cannot race ahead and keep demand `Source::Bucket` misses under Stage
+    // 2's 28 MiB threshold on fast seeds (board 15638), while leaving segments 9..12 (32 parts)
+    // completely untouched before Stage 2 runs.
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xB45E_A7D0);
-    let mut scattered_8segs: Vec<u64> = (1..=(8 * extents_per_seg)).collect();
+    let mut scattered_8segs: Vec<(u64, u64)> = (1..=(8 * extents_per_seg))
+        .map(|seq| (seq, 0u64))
+        .chain((1..=(4 * extents_per_seg)).map(|seq| (seq, 1u64)))
+        .collect();
     scattered_8segs.shuffle(&mut rng);
     let wan_for_part_a = wan.clone();
     nodes[1]
@@ -1626,14 +1634,16 @@ async fn cold_base_adaptive_hydrator_escalates_and_respects_guardrails() {
             // BaseHydrator WAN requests (verifying 0 bucket LISTs).
             madsim::time::sleep(Duration::from_millis(120)).await;
             wan_for_part_a.reset_metrics();
-            // Shuffled reads of 1 part across 32 extents in the first 8 segments (= 32 MiB of
-            // pure demand reads across 8 segments, crossing Stage 1 at 14 MiB / 4 segs and
-            // Stage 2 at 28 MiB / 7 segs while staying well below the 64 MiB PartMemory LRU).
-            for seq in scattered_8segs {
-                let extent = ExtentId { cell: parent, sequence: seq };
-                let bytes = g.read(extent, 0, 4096).await.unwrap();
-                verify_part_header(seq, 0, &bytes);
-            }
+            let g_ref = &g;
+            futures::stream::iter(scattered_8segs)
+                .map(|(seq, part)| async move {
+                    let extent = ExtentId { cell: parent, sequence: seq };
+                    let bytes = g_ref.read(extent, part * PART, 4096).await.unwrap();
+                    verify_part_header(seq, part, &bytes);
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<()>>()
+                .await;
             // Keep the fork alive briefly while Stage 2 finishes hydrating remaining segments
             // (including untouched segments 9..12) into disk PartCache via whole-object GETs.
             madsim::time::sleep(Duration::from_millis(800)).await;
