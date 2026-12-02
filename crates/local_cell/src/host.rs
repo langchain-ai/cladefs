@@ -239,17 +239,58 @@ pub fn made_host(path: &Path) -> Result<(), Error> {
     made_host_on(Host::process(), path)
 }
 
+/// Marker payload written into `UNMADE` ONLY for newly minted or newly forked bucket child
+/// directories (never for `Taken` / existing-cell attaches), so abandoned unmade cleanup knows
+/// positively whether the directory owns a newly published bucket child (board 15718).
+const UNMADE_OWNED_MARKER: &[u8] = b"owned\n";
+
+/// Marks `path`'s `UNMADE` file as owning a newly created/forked bucket child so abandoned unmade
+/// cleanup can retire its published bucket head without ever touching an existing bucket cell left
+/// unmade by an interrupted `Taken` attach (board 15718).
+pub fn mark_unmade_owned_on(path: &Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut file = host_fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path.join(UNMADE))?;
+    file.write_all(UNMADE_OWNED_MARKER)?;
+    file.sync_all()?;
+    host_fs::sync_dir(path)
+}
+
+/// Returns `true` iff `path`'s `UNMADE` marker file exists and carries [`UNMADE_OWNED_MARKER`],
+/// positively identifying a newly created/forked bucket child rather than an interrupted `Taken`
+/// attach or unmarked legacy `unmade` file (board 15718).
+pub fn unmade_owned_host(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read as _;
+    let file = match host_fs::File::open(path.join(UNMADE)) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let mut buf = Vec::new();
+    file.take(16).read_to_end(&mut buf)?;
+    Ok(buf == UNMADE_OWNED_MARKER)
+}
+
 /// cladefs: the directory at `path`, which a making that failed on `host` left, its removal
 /// failing too, is no cell on `host`, whatever it looks like on the disk ([`unmade_host_on`]),
 /// until it goes ([`remove_cell_dir_on`]) (board 10506).
 ///
 /// cladefs: and marked unmade on its disk again, durably, its `UNMADE` file written back, so that a
 /// restart, which forgets what this host knew, finds it unmade too (board 14798): memory alone
-/// where even that fails, its disk failing.
+/// where even that fails, its disk failing. Opens without truncating so any existing
+/// [`UNMADE_OWNED_MARKER`] is preserved (board 15718).
 pub fn left_unmade_on(host: &Host, path: &Path) {
     host.left_unmade.lock().unwrap().insert(crate::deferral::key(path));
     let marked = (|| {
-        host_fs::File::create(path.join(UNMADE))?.sync_all()?;
+        host_fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path.join(UNMADE))?
+            .sync_all()?;
         host_fs::sync_dir(path)
     })();
     if let Err(err) = marked {
@@ -2447,6 +2488,30 @@ mod tests {
             remove_empty_cell_dir_on(&host, &empty).unwrap(),
             EmptyDirRemoval::Gone,
             "missing dir must return Gone"
+        );
+    }
+
+    /// Board 15718: `unmade_owned_host` distinguishes owned newly created/forked `unmade` dirs
+    /// from empty/unmarked `unmade` dirs (interrupted `Taken` attaches), and `left_unmade_on`
+    /// preserves any existing owned marker.
+    #[test]
+    fn unmade_owned_marker_distinguishes_owned_from_unmarked_and_survives_left_unmade() {
+        let host = Host::new();
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cell");
+        create_cell_dir(&dir).unwrap();
+
+        assert!(!unmade_owned_host(&dir).unwrap(), "missing unmade file is not owned");
+        host_fs::write(dir.join(UNMADE), b"").unwrap();
+        assert!(!unmade_owned_host(&dir).unwrap(), "empty unmarked unmade file is not owned");
+
+        mark_unmade_owned_on(&dir).unwrap();
+        assert!(unmade_owned_host(&dir).unwrap(), "marked unmade file must report owned");
+
+        left_unmade_on(&host, &dir);
+        assert!(
+            unmade_owned_host(&dir).unwrap(),
+            "left_unmade_on must preserve an existing owned marker"
         );
     }
 }

@@ -1302,6 +1302,31 @@ pub async fn force_delete(bucket: &impl Bucket, cell: CellId, holder: u64) -> Re
     Ok(())
 }
 
+/// cladefs: ends an unmade newly-minted/forked bucket child's head if it currently exists and is
+/// live, returning `true` if this call transitioned it to deleted (`Head::FINAL`). Never creates a
+/// head for a missing cell and — unlike [`delete_existing`] (which is used for tenant reaping) —
+/// refuses heads with `promoting.is_some()` with [`Error::Stale`] just like [`delete`] (board
+/// 15718).
+pub async fn delete_unmade_child(
+    bucket: &impl Bucket,
+    cell: CellId,
+    holder: u64,
+    token: u64,
+) -> Result<bool, Error> {
+    let deleted = change(bucket, cell, Start::Read, |found| match found {
+        None => Ok(Step::Stop(false)),
+        Some(found) if found.deleted() => Ok(Step::Stop(false)),
+        Some(found) if found.promoting.is_some() => Err(Error::Stale),
+        Some(found) if rules().delete_tokens && found.token > token => Err(Error::Stale),
+        Some(found) => Ok(Step::Write(ended(found, holder), true)),
+    })
+    .await?;
+    if deleted {
+        failpoint!("lifecycle::head_ended");
+    }
+    Ok(deleted)
+}
+
 /// cladefs: ends `cell`'s head if it currently exists and is live, returning `true` if this call
 /// transitioned it to deleted (`Head::FINAL`). Never creates a head for a missing cell (board
 /// 8511), making it safe for collector-driven tenant reaping and `--delete-tenant`.
@@ -2891,6 +2916,10 @@ mod tests {
             promote_ephemeral(&*bucket, c75, Kind::RemovedFxfs, Some(origin75), 303, &pk75)
                 .await
                 .unwrap();
+            assert!(
+                matches!(delete_unmade_child(&*bucket, c75, 99, u64::MAX).await, Err(Error::Stale)),
+                "delete_unmade_child must refuse promoting heads with Error::Stale (board 15718)"
+            );
             assert!(delete_existing(&*bucket, c75, 99, u64::MAX).await.unwrap());
             let h75 = head::get(&*bucket, c75).await.unwrap().unwrap();
             assert!(

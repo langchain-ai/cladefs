@@ -801,11 +801,17 @@ pub async fn create_on(
     keeping: upload::Options,
 ) -> Result<Opened, Failure> {
     let opened = create_unmade_on(host, path, capacity, of, kind, None, keeping).await?;
+    let owned = upload::blocking(|| local_cell::unmade_owned_host(path)).unwrap_or(false);
     if let Err(err) = upload::blocking(|| opened.made()) {
         opened.close().await;
         // Its making's last step failing may have left it looking made (`UNMADE` gone, not
         // durably): no store whose making failed is left behind (board 5668).
-        upload::blocking(|| discard_on(host, path));
+        upload::blocking(|| {
+            discard_on(host, path);
+            if owned && local_cell::unmade_host_on(host.local(), path).unwrap_or(false) {
+                let _ = local_cell::mark_unmade_owned_on(path);
+            }
+        });
         return Err(err.into());
     }
     Ok(opened)
@@ -954,9 +960,27 @@ pub async fn create_unmade_with_kind_on(
                 None => return Err(bucket_cell::Error::NoCell.into()),
             },
         };
+        let is_new_cell = initial_head.is_none();
         let recovering = upload::blocking(|| -> Result<_, Failure> {
             let description = Description { block_size: BLOCK_SIZE, capacity, cell };
-            local_cell::create_host_on(host.local(), path, description, &url, kind)?;
+            if is_new_cell {
+                // Mark `unmade` as owned before `store` is written ONLY for newly minted cells
+                // (`initial_head.is_none()`), never for `Taken` / existing-cell attaches, so
+                // abandoned unmade cleanup never deletes a live existing bucket cell (board 15718).
+                local_cell::create_host_with_on(
+                    host.local(),
+                    path,
+                    description,
+                    &url,
+                    kind,
+                    |_| {
+                        local_cell::mark_unmade_owned_on(path)?;
+                        Ok(())
+                    },
+                )?;
+            } else {
+                local_cell::create_host_on(host.local(), path, description, &url, kind)?;
+            }
             let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
             let synced = host_fs::File::open(parent.unwrap_or(Path::new(".")))
                 .and_then(|parent| parent.sync_all());
@@ -1658,6 +1682,11 @@ fn make_child_on(
         .ok_or_else(|| anyhow::anyhow!("{} names no cell's kind", parent.dir().path().display()))?;
     let description = Description { block_size: BLOCK_SIZE, capacity, cell };
     local_cell::create_host_with_on(host.local(), path, description, &url, kind, |making| {
+        // Mark `unmade` as owned before `store` is written (and before `made_host_on`, which may
+        // defer unlinking `unmade` under deferral; board 7420) so a failed fork whose cleanup
+        // could not tombstone `store` is positively identified as a newly forked child for bucket
+        // retirement (board 15718).
+        local_cell::mark_unmade_owned_on(path)?;
         prepare(making)?;
         durable_in_parent(making, path);
         Ok(())

@@ -2681,8 +2681,10 @@ fn restores_are_of_the_capacity_they_ask_for() {
         )
         .await
         .unwrap();
-        // Simulate an unsettled `unmade` marker left behind alongside the published `store`.
-        std::fs::write(unmade_retry_dst.join("unmade"), b"").unwrap();
+        // Simulate an unsettled owned-child `unmade` marker left behind alongside the published
+        // `store` (as `make_child_on` writes for newly forked children; board 15718).
+        local_cell::upload::blocking(|| local_cell::mark_unmade_owned_on(&unmade_retry_dst))
+            .unwrap();
         let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
         assert!(
             bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_some(),
@@ -2702,6 +2704,117 @@ fn restores_are_of_the_capacity_they_ask_for() {
             bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_none(),
             "retrying OPEN_FORK over an unmade published child must retire the old bucket head"
         );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+
+    // Board 15718: an interrupted `Taken`/`Named` attach of an existing production bucket cell
+    // leaves an unmarked (0-byte) `unmade` file alongside `store`. A subsequent `OPEN_FORK`,
+    // `create`, or `import` at that path must remove ONLY the local directory, must NEVER delete
+    // the existing bucket cell, and must NOT wedge with `ESTALE` even if another host fenced the
+    // existing cell to a higher token.
+    let taken_unmade_dst = dir.path().join("disk-taken-unmade");
+    let existing = CellClient::connect(&socket, &taken_unmade_dst, 1 << 24).unwrap();
+    let existing_id = cladefs_core::CellId { tenant: existing.tenant(), id: existing.cell() };
+    let extent = ExtentId { cell: existing.cell(), sequence: 1 };
+    write(&existing, extent, 0, &pattern(0x5A, BLOCK)).unwrap();
+    existing.commit(None).unwrap();
+    drop(existing);
+    control(async {
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&taken_unmade_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        use bucket_cell::Bucket as _;
+        // Simulate an interrupted `Taken` attach (empty unmarked `unmade` file) AND another host
+        // fencing `existing_id` to a higher token (`token + 100`) in the bucket.
+        std::fs::write(taken_unmade_dst.join("unmade"), b"").unwrap();
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let read = bucket_cell::head::read(&*bucket, existing_id).await.unwrap();
+        let head = read.head().unwrap().unwrap();
+        let bumped = head.token.saturating_add(100);
+        let _ = bucket_cell::head::take(
+            &*bucket,
+            existing_id,
+            read,
+            &bucket_cell::head::Taking {
+                holder: bucket.random_u64(),
+                token: bumped,
+                kind: None,
+                keys: None,
+                fast_wal: None,
+                fast_wal_allowed: None,
+                for_promotion: false,
+            },
+        )
+        .await
+        .unwrap();
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let reused_path =
+        CellClient::connect_forked(&socket, &taken_unmade_dst, disk_version, 1 << 24).unwrap();
+    assert_ne!(reused_path.cell(), existing_id.id);
+    drop(reused_path);
+    control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, existing_id).await.unwrap().is_some(),
+            "board 15718: cleaning up an unmade Taken directory must NEVER delete the existing bucket cell"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+}
+
+/// Board 15704: `cells::warm_version` must release its `Arc<HeldCell>` through
+/// `release_held_behind` rather than dropping it raw so a concurrent eviction from `daemon.table`
+/// closes the `OpenCell` cleanly instead of tripping `OpenCell::drop`'s unclosed assertion.
+#[test]
+fn warm_version_closes_evicted_kept_cell() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || serve(listener));
+
+    let src_dir = dir.path().join("warm-src");
+    let client = CellClient::connect(&socket, &src_dir, 1 << 24).unwrap();
+    let src_cell = cladefs_core::CellId { tenant: client.tenant(), id: client.cell() };
+    let extent = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, extent, 0, &pattern(0x3C, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    let version = client.make_version().unwrap();
+    drop(client);
+
+    let daemon = crate::Daemon::process();
+    control(async {
+        use std::sync::Arc;
+        // End-to-end `warm_version` succeeds cleanly.
+        let _ = crate::cells::warm_version(daemon, src_cell, version.version, None).await.unwrap();
+
+        // Simulate concurrent eviction: open `kept`, evict it from `daemon.table` so our `kept`
+        // is the sole remaining `Arc<HeldCell>`, then hand it to `warm_and_release_kept`. Without
+        // `release_held_behind`, dropping the last `Arc<HeldCell>` panics in `OpenCell::drop`.
+        let (version_dir, kept, _) = crate::cells::kept_version(
+            daemon,
+            (src_cell, version.version),
+            cladefs_core::OpenCell::BLOCK_SIZE as u64,
+            None,
+        )
+        .await
+        .unwrap();
+        let hold = crate::cells::hold_to_fork(daemon, &version_dir).await.unwrap();
+        let evicted = hold.take_kept().expect("kept entry should be present in daemon.table");
+        drop(evicted.held);
+        assert_eq!(Arc::strong_count(&kept), 1, "caller now holds the last Arc<HeldCell>");
+        let _ = crate::cells::warm_and_release_kept(daemon, kept);
+        // The background close task notifies `evicted.closed` once the `OpenCell` closes cleanly.
+        let _ = evicted.closed.await;
+        drop(hold);
         Ok::<_, Errno>(())
     })
     .unwrap();

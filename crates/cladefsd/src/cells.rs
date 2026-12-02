@@ -119,7 +119,7 @@ async fn hold_within(
 
 /// cladefs: holds the cell at `path` for `daemon`, as [`hold`] does, but for the cell kept open
 /// of it, which it leaves open: to fork it, or open it to ([`kept_or_open`]).
-async fn hold_to_fork(daemon: &Daemon, path: &Path) -> Result<Hold, Errno> {
+pub(super) async fn hold_to_fork(daemon: &Daemon, path: &Path) -> Result<Hold, Errno> {
     hold_to_fork_within(daemon, path, CLOSING_WAIT).await
 }
 
@@ -358,8 +358,8 @@ pub(super) struct Kept {
     /// version (board 14767). A cell of a user's kept open for its forks ([`Of::Cell`]) has none:
     /// its directory is its own.
     version_dir: Option<PathBuf>,
-    held: Arc<HeldCell>,
-    closed: futures::channel::oneshot::Receiver<std::convert::Infallible>,
+    pub(super) held: Arc<HeldCell>,
+    pub(super) closed: futures::channel::oneshot::Receiver<std::convert::Infallible>,
     forked: std::time::Instant,
 }
 
@@ -770,7 +770,7 @@ pub(super) async fn delete_held_bucket_cell(daemon: &Arc<Daemon>, path: &Path) {
             };
             match token {
                 Ok(token) => {
-                    if let Err(del_err) = bucket_cell::lifecycle::delete_existing(
+                    if let Err(del_err) = bucket_cell::lifecycle::delete_unmade_child(
                         &**bucket,
                         cell,
                         bucket.random_u64(),
@@ -820,14 +820,16 @@ pub(super) async fn delete_held_bucket_cell(daemon: &Arc<Daemon>, path: &Path) {
     }
 }
 
-/// Removes an `unmade` directory at `path`, first retiring any published bucket child described by
-/// its `store` metadata (review 425 #2631).
+/// Removes an `unmade` directory at `path`, first retiring any published owned bucket child
+/// described by its `store` metadata (review 425 #2631, board 15718).
 ///
 /// If a prior failed fork could neither rename `store -> store.deleted` nor unlink `unmade` (for
-/// example because the local filesystem went read-only), `store` and `unmade` both remain on disk.
-/// Retiring any live bucket head via `delete_existing` (with the placement's fencing token) before
+/// example because the local filesystem went read-only), `store` and `unmade` (carrying
+/// `UNMADE_OWNED_MARKER`) both remain on disk. Retiring any live bucket head via
+/// `delete_unmade_child` (with the placement's fencing token, refusing promoting heads) before
 /// removing the local directory ensures restarts and retries never orphan a published bucket child
-/// or its inherited references.
+/// or its inherited references, while unmarked `unmade` directories from interrupted `Taken`
+/// attaches are removed locally without touching the existing bucket cell.
 pub(super) async fn remove_unmade_bucket_cell(
     daemon: &Arc<Daemon>,
     path: &Path,
@@ -847,6 +849,15 @@ pub(super) async fn remove_unmade_bucket_cell(
         }
         if !unmade_on(&host, &inspected_path)? {
             return Ok(UnmadeBucket::Skip);
+        }
+        // Only retire a bucket head if `unmade` explicitly carries the owned-child marker written
+        // for newly created/forked children. An interrupted `Taken`/`Named` attach of an existing
+        // bucket cell leaves an unmarked `unmade` file and must ONLY remove the local directory
+        // without touching the existing bucket cell or failing with `ESTALE` (board 15718).
+        if !local_cell::unmade_owned_host(&inspected_path)
+            .map_err(|err| stat_failed(&inspected_path, err))?
+        {
+            return Ok(UnmadeBucket::LocalOnly);
         }
         let not_found = |err: &anyhow::Error| {
             err.chain().any(|cause| {
@@ -946,15 +957,20 @@ pub(super) async fn remove_unmade_bucket_cell(
                         Errno::EIO
                     })?,
                 };
-                bucket_cell::lifecycle::delete_existing(&*bucket, cell, bucket.random_u64(), token)
-                    .await
-                    .map_err(|err| {
-                        log::warn!(
-                            "cladefsd: retiring unmade bucket child {cell} at {}: {err:#}",
-                            path.display()
-                        );
-                        cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
-                    })?;
+                bucket_cell::lifecycle::delete_unmade_child(
+                    &*bucket,
+                    cell,
+                    bucket.random_u64(),
+                    token,
+                )
+                .await
+                .map_err(|err| {
+                    log::warn!(
+                        "cladefsd: retiring unmade bucket child {cell} at {}: {err:#}",
+                        path.display()
+                    );
+                    cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO)
+                })?;
             }
         }
     }
@@ -1753,7 +1769,7 @@ pub(super) async fn fork_version(
 /// opening and the next fork: so a directory found gone is made anew, a few times at most, the
 /// version's head checked each time, which refuses a version dropped (`ENOENT`) (the verifying
 /// review, hotbed review 212).
-async fn kept_version(
+pub(super) async fn kept_version(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     capacity: u64,
@@ -1801,7 +1817,16 @@ pub(super) async fn warm_version(
     let (_dir, kept, _opened) =
         kept_version(daemon, (cell, version), OpenCell::BLOCK_SIZE as u64, tenant).await?;
     bucket_cell::buggify::maybe_yield("cells::warm_version").await;
-    Ok(kept.open_cell.warm_base())
+    Ok(warm_and_release_kept(daemon, kept))
+}
+
+/// Schedules Stage 2 hydration on `kept` and releases it via [`release_held_behind`] (never raw
+/// `drop(kept)`) so if `daemon.table` evicted the kept entry concurrently, the last
+/// `Arc<HeldCell>` closes cleanly instead of dropping an unclosed `OpenCell` (board 15704).
+pub(super) fn warm_and_release_kept(daemon: &Daemon, kept: Arc<HeldCell>) -> bool {
+    let scheduled = kept.open_cell.warm_base();
+    drop(release_held_behind(daemon, kept));
+    scheduled
 }
 
 /// Moves a per-cell upload-interval override from `from` to `to` after a staged cell directory is
@@ -2044,7 +2069,7 @@ fn cell_at_fault(errno: Errno) -> bool {
 
 /// cladefs: when a restore's kept cell was opened ([`kept_or_open`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Opened {
+pub(super) enum Opened {
     /// For it, or for the restores beside it.
     Now,
     /// For a restore before it, kept open since ([`keep`]).
