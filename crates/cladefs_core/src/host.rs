@@ -68,7 +68,16 @@ impl Host {
     /// Applies structured TOML configuration to this host context (home bucket URL, placement
     /// token, KMS & per-bucket `[buckets.<N>]` overrides, zstd compression level, bucket and pager
     /// worker thread counts) without mutating the process environment (board 15645).
+    ///
+    /// Performs fallible validation and claims `kms_vars` before publishing any other host
+    /// mutation so a rejected call leaves the host's prior configuration intact (review 430 #2686).
     pub fn configure(&self, cfg: &cladefs_config::Config) -> Result<(), String> {
+        let vars = extent_keys::kms::Vars::from_config_and_env(cfg)?.shared();
+        if self.kms_vars.set(vars).is_err() {
+            return Err(
+                "Host::configure called after KMS variables were already initialized".to_owned()
+            );
+        }
         if let Some(url) = &cfg.bucket.url {
             self.host_cells.set_home_bucket(url.clone());
         }
@@ -86,12 +95,6 @@ impl Host {
         }
         let registered = Arc::new(bucket_cell::object_bucket::Registered::from_config_and_env(cfg));
         self.host_cells.set_registered(registered);
-        let vars = extent_keys::kms::Vars::from_config_and_env(cfg)?.shared();
-        if self.kms_vars.set(vars).is_err() {
-            return Err(
-                "Host::configure called after KMS variables were already initialized".to_owned()
-            );
-        }
         Ok(())
     }
 

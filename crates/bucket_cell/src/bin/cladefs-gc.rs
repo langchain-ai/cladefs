@@ -730,7 +730,13 @@ async fn rotate_master_key(
 ) -> Result<(), String> {
     use bucket_cell::bucket_kms::{Recorded, Rotated};
     use extent_keys::kms::master::{MASTER_KEY_FILE_VAR, MASTER_KEY_VAR, MasterKeys};
-    let keys = MasterKeys::from_vars(vars)?.ok_or_else(|| {
+    let own_num = bucket_cell::identity::get(&*bucket.own())
+        .await
+        .map_err(|err| format!("--rotate-master-key: reading bucket identity: {err}"))?
+        .map(|id| id.number);
+    let numbered = own_num.map(|n| vars.numbered(n));
+    let effective = numbered.as_ref().unwrap_or(vars);
+    let keys = MasterKeys::from_vars(effective)?.ok_or_else(|| {
         format!(
             "--rotate-master-key: neither {MASTER_KEY_VAR} nor {MASTER_KEY_FILE_VAR} gives a \
              master key: the newest first, then those to rotate from"

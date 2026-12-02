@@ -378,7 +378,7 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
         .newest()
         .id()
         .to_string();
-    let root_details = ["--region", "home", "--master-key-id", "mk1"];
+    let root_details = ["--region", "home", "--master-key-id", "0123456789abcdef"];
     let formatted = run(&[&["format-bucket", root.as_str()][..], &root_details].concat());
     assert_eq!(formatted, Ok("1\n".to_owned()));
     let east_details =
@@ -398,7 +398,7 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
     ]);
     assert_eq!(added, Ok("3\n".to_owned()));
     assert_eq!(run(&["add-bucket", &root, &east]), Ok("2\n".to_owned()));
-    run(&["format-bucket", &other, "--master-key-id", "mk-other"]).unwrap();
+    run(&["format-bucket", &other, "--master-key-id", "fedcba9876543210"]).unwrap();
     let refused = run(&["add-bucket", &root, &other]).unwrap_err();
     assert!(refused.contains("the bucket is bucket 1 already"), "{refused}");
     assert!(refused.contains("EEXIST (errno 17)"), "{refused}");
@@ -410,7 +410,7 @@ fn buckets_are_added_in_turn_and_recorded_in_every_root() {
     assert!(refused.contains("EINVAL (errno 22)"), "{refused}");
     let expected = format!(
         "version 3\n\
-         1 provider=file region=home url={root} master_key_id=mk1\n\
+         1 provider=file region=home url={root} master_key_id=0123456789abcdef\n\
          2 provider=file region=us-east-1 url={east} kms=aws-kms://us-east-1?key=alias/cladefs-tenant-{{tenant}}\n\
          3 provider=file region=eu-west-1 url={west} endpoint=https://e master_key_id={west_mk_id}\n"
     );
@@ -1442,15 +1442,23 @@ fn review_424_kms_pinning_registry_and_standalone_shred() {
         assert!(stderr.contains("host-local file options"), "{stderr}");
     }
 
-    // #2662: unusable KMS URL (e.g. aws-kms missing required `?key=` template) is refused.
-    let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
-        .args(["format-bucket", &file_url(&stripped_bucket), "--kms", "aws-kms://us-east-1"])
-        .env_remove("CLADEFS_CONFIG")
-        .env_remove("CLADEFS_KMS")
-        .env_remove("CLADEFS_MASTER_KEY")
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "aws-kms without ?key= must fail");
+    // #2662 / #2684: unusable KMS URL or non-canonical master key ID (including a 64-hex raw key)
+    // is refused before writing registry metadata.
+    let raw_64_hex = "ab".repeat(32);
+    for (flag, bad_val) in [
+        ("--kms", "aws-kms://us-east-1"),
+        ("--master-key-id", "mk1"),
+        ("--master-key-id", raw_64_hex.as_str()),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_cladefsctl"))
+            .args(["format-bucket", &file_url(&stripped_bucket), flag, bad_val])
+            .env_remove("CLADEFS_CONFIG")
+            .env_remove("CLADEFS_KMS")
+            .env_remove("CLADEFS_MASTER_KEY")
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "format-bucket {flag} {bad_val} must fail");
+    }
 
     // #2639 / #2660 / #2661: auto-pinning from [kms].url strips host-local keys=/ca= (including
     // percent-encoded) on external KMS schemes while keeping non-local params verbatim.

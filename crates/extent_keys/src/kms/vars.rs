@@ -181,6 +181,13 @@ impl Vars {
             .any(|name| group.contains(&name))
     }
 
+    /// Whether any variable specifically scoped to bucket `number` (`CLADEFSD_BUCKET_<number>_*`)
+    /// is present in this snapshot (review 430 #2685).
+    pub fn has_numbered(&self, number: u16) -> bool {
+        let prefix = format!("{NUMBERED}{number}_");
+        self.vars.iter().any(|(name, _)| name.starts_with(&prefix))
+    }
+
     /// Them, shared: what a host keeps, once (board 8593).
     pub fn shared(self) -> Arc<Self> {
         Arc::new(self)
