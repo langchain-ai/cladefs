@@ -1417,15 +1417,11 @@ mod linux_main {
             }
 
             let mut next_manifest = manifest.clone();
-            if free_old && next_manifest.live_count() > 24 {
-                if let Some((old_owner, old_seq)) = next_manifest.pop_oldest() {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(800),
-                        client.free_async(ExtentId { cell: old_owner, sequence: old_seq }),
-                    )
-                    .await;
-                }
-            }
+            let to_free = if free_old && next_manifest.live_count() > 24 {
+                next_manifest.pop_oldest()
+            } else {
+                None
+            };
             next_manifest.append_extent(client.cell(), seq, blocks, seed);
             let encoded = next_manifest.encode();
             let commit_mode = if uploaded && (i + 1 == count || count == 1) {
@@ -1440,6 +1436,17 @@ mod linux_main {
             .await;
             match commit_res {
                 Ok(Ok(())) => {
+                    // Free the retired extent only AFTER the new root stops referencing it;
+                    // `LocalCell::free` removes the extent from uncommitted in-memory state
+                    // immediately, so freeing before a failed `commit` would leave the old root
+                    // pointing at an already-freed extent on the same open handle.
+                    if let Some((old_owner, old_seq)) = to_free {
+                        let _ = tokio::time::timeout(
+                            Duration::from_millis(800),
+                            client.free_async(ExtentId { cell: old_owner, sequence: old_seq }),
+                        )
+                        .await;
+                    }
                     manifest = next_manifest;
                     last_seq = seq;
                     last_hash = h;
@@ -3122,22 +3129,23 @@ mod linux_main {
             }
         };
         let run = 0u64..(seed_pages * ps);
-        let pages = match mem_proto::write_private(&priv_file, std::slice::from_ref(&run), ps, |run| {
-            // SAFETY: `run` lies inside `0..ram_bytes` of our exclusively owned `ram_base`.
-            unsafe {
-                std::slice::from_raw_parts(
-                    ram_base.as_ptr().add(run.start as usize),
-                    (run.end - run.start) as usize,
-                )
-            }
-        }) {
-            Ok(p) => p,
-            Err(e) => {
-                let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
-                let _ = reader_thread.join();
-                return transient_reply(format!("eager_seed write_private: {e}"));
-            }
-        };
+        let pages =
+            match mem_proto::write_private(&priv_file, std::slice::from_ref(&run), ps, |run| {
+                // SAFETY: `run` lies inside `0..ram_bytes` of our exclusively owned `ram_base`.
+                unsafe {
+                    std::slice::from_raw_parts(
+                        ram_base.as_ptr().add(run.start as usize),
+                        (run.end - run.start) as usize,
+                    )
+                }
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+                    let _ = reader_thread.join();
+                    return transient_reply(format!("eager_seed write_private: {e}"));
+                }
+            };
 
         let send_res = {
             let _guard = vmm.send_lock.lock().expect("send_lock");
@@ -3594,7 +3602,9 @@ mod linux_main {
                 let (_, _, st) = match fdisk_recv(&mut gs) {
                     Ok(r) => r,
                     Err(e) => {
-                        return transient_reply(format!("fdisk_uffd base COMMIT_DIRTY recv: {e:#}"));
+                        return transient_reply(format!(
+                            "fdisk_uffd base COMMIT_DIRTY recv: {e:#}"
+                        ));
                     }
                 };
                 if st != 0 {
@@ -3915,7 +3925,9 @@ mod linux_main {
                     | ToVmm::CommitQueueState { .. },
                     _,
                 )) => {}
-                Err(e) => return transient_reply(format!("verify_post_resize handshake recv: {e}")),
+                Err(e) => {
+                    return transient_reply(format!("verify_post_resize handshake recv: {e}"));
+                }
             }
         }
         let vmm_reader = Arc::clone(&vmm);
@@ -3933,7 +3945,9 @@ mod linux_main {
             let cid = CellId { tenant, id: cell };
             let cell_client = match CellClient::connect_cell(Path::new(vms_sock), cid) {
                 Ok(c) => c,
-                Err(e) => return transient_reply(format!("verify_post_resize connect_cell: {e:#}")),
+                Err(e) => {
+                    return transient_reply(format!("verify_post_resize connect_cell: {e:#}"));
+                }
             };
             let listener = match UnixListener::bind(stream_sock) {
                 Ok(l) => l,
@@ -4745,9 +4759,15 @@ mod linux_main {
                         let v_ssock = PathBuf::from(format!("/tmp/chaos-dvstr-{pid}-{uniq}.sock"));
                         let _ = std::fs::remove_file(&v_msock);
                         let _ = std::fs::remove_file(&v_ssock);
-                        if serve_memory_with_retry(state, &mut control, vr.tenant, vr.cell, &v_msock)
-                            .await
-                            .is_ok()
+                        if serve_memory_with_retry(
+                            state,
+                            &mut control,
+                            vr.tenant,
+                            vr.cell,
+                            &v_msock,
+                        )
+                        .await
+                        .is_ok()
                         {
                             let vspec = json!({
                                 "mode": "fdisk_verify_post_resize",
@@ -5349,7 +5369,8 @@ mod linux_main {
                 .iter()
                 .filter_map(|c| {
                     let (tenant, cell) = c.cladefs_id?;
-                    let cell_id = format!("{}/{}", base32_id::Short(tenant), base32_id::Short(cell));
+                    let cell_id =
+                        format!("{}/{}", base32_id::Short(tenant), base32_id::Short(cell));
                     Some(json!({
                         "id": cell_id,
                         "logical_id": c.logical_id,

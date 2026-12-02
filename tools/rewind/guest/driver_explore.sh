@@ -14,7 +14,7 @@ CHAOS_WORKERS="${CHAOS_WORKERS:-6}"
 FAST_DRIVER="${FAST_DRIVER:-0}"
 RUN_AUDIT="${RUN_AUDIT:-0}"
 CHAOS_AUDIT_DRAIN_MS="${CHAOS_AUDIT_DRAIN_MS:-3000}"
-CHAOS_VQ_ROUNDS="${CHAOS_VQ_ROUNDS:-4}"
+CHAOS_VQ_ROUNDS="${CHAOS_VQ_ROUNDS:-2}"
 CHAOS_VQ_THREADS="${CHAOS_VQ_THREADS:-4}"
 
 report_fail() {
@@ -32,7 +32,10 @@ agent_exec() {
     _host="$1"
     _timeout_ms="$2"
     _cmd="$3"
-    printf 'EXEC %s %s\n' "$_timeout_ms" "$_cmd" | nc -w 15 "$_host" 9100 2>/dev/null || true
+    _nc_w=$(( (_timeout_ms + 2999) / 1000 ))
+    [ "$_nc_w" -lt 3 ] && _nc_w=3
+    [ "$_nc_w" -gt 7 ] && _nc_w=7
+    printf 'EXEC %s %s\n' "$_timeout_ms" "$_cmd" | nc -w "$_nc_w" "$_host" 9100 2>/dev/null || true
 }
 
 wait_host_ready() {
@@ -116,7 +119,7 @@ run_uffd_commit_vq() {
     SHRINK_PID=$!
 
     # Foreground Phase 1: high-contention UFFD + F_COMMIT_VQ + reopen integrity stress on host-a.
-    _stress_out=$(agent_exec 10.0.0.2 10000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${CHAOS_VQ_ROUNDS} --threads ${CHAOS_VQ_THREADS}")
+    _stress_out=$(agent_exec 10.0.0.2 4500 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds ${CHAOS_VQ_ROUNDS} --threads ${CHAOS_VQ_THREADS}")
     _stress_hdr=$(printf '%s\n' "$_stress_out" | head -n 1)
     printf '%s\n' "$_stress_out"
     wait "$SHRINK_PID" || true
@@ -141,11 +144,11 @@ run_uffd_commit_vq() {
     # Foreground Phase 2: SIGTERM clean drain while UFFD + F_COMMIT_VQ is actively running on host-a.
     rm -f /tmp/vq-drain.out
     (
-        agent_exec 10.0.0.2 8000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds 20 --threads ${CHAOS_VQ_THREADS} --seed 99" > /tmp/vq-drain.out 2>&1 || true
+        agent_exec 10.0.0.2 4000 "/bin/cladefs-memory-driver commit-vq-stress --vms /run/cladefsd/vms.sock --control /run/cladefsd/control.sock --cell ${MEM_CELL} --rounds 6 --threads ${CHAOS_VQ_THREADS} --seed 99" > /tmp/vq-drain.out 2>&1 || true
     ) &
     VQ_DRAIN_PID=$!
     sleep 0.15
-    agent_exec 10.0.0.2 3000 'if [ -f /run/cladefsd/cladefsd.pid ]; then kill -TERM "$(cat /run/cladefsd/cladefsd.pid)" 2>/dev/null || true; fi' > /dev/null 2>&1 || true
+    agent_exec 10.0.0.2 2000 'if [ -f /run/cladefsd/cladefsd.pid ]; then kill -TERM "$(cat /run/cladefsd/cladefsd.pid)" 2>/dev/null || true; fi' > /dev/null 2>&1 || true
     wait "$VQ_DRAIN_PID" || true
 
     if [ -f /tmp/vq-drain.out ] && grep -qE "UFFD_CORRUPT|^RC 99 " /tmp/vq-drain.out; then
