@@ -1431,10 +1431,20 @@ impl<D: Dir> Recovering<D> {
             segments.place(*extent, &entry.data);
         }
         let mut queued = Vec::new();
+        let mut queued_total: u64 = 0;
         for (footer, number) in wal.segments() {
             let restamped = stamped.get(number) != Some(footer);
-            let own: u64 = footer.contents.own.iter().map(|(_, len)| len).sum();
-            let bytes = segments.len(SegmentId { cell: cell.id, number: *number }) + own;
+            let own = footer.contents.own.iter().try_fold(0u64, |acc, &(_, len)| {
+                acc.checked_add(len)
+                    .with_context(|| format!("segment {number} own extent bytes overflow"))
+            })?;
+            let bytes = segments
+                .len(SegmentId { cell: cell.id, number: *number })
+                .checked_add(own)
+                .with_context(|| format!("segment {number} queued bytes overflow"))?;
+            queued_total = queued_total
+                .checked_add(bytes)
+                .context("recovered WAL queued bytes total overflow")?;
             queued.push(Queued::new(*number, footer.clone(), restamped, bytes));
         }
         // cladefs: the versions its log's segments cut, which its cell's head names once their

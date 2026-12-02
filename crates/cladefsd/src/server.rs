@@ -1411,9 +1411,18 @@ struct Answer {
 }
 
 /// Returns whether the next refusal warning should be logged: the first 1,000 events and every
-/// power of two thereafter, matching DAX fault refusal rate limiting (board 14754).
-fn should_log_refusal(counter: &AtomicU64) -> bool {
-    let count = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+/// power of two thereafter, matching DAX fault refusal rate limiting (board 14754). Uses a
+/// saturating atomic update so the stored counter pins at `u64::MAX` instead of wrapping back to 0
+/// (review 388 #2349).
+pub(super) fn should_log_refusal(counter: &AtomicU64) -> bool {
+    let prev = counter
+        .try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |v| Some(v.saturating_add(1)),
+        )
+        .expect("update closure always returns Some");
+    let count = prev.saturating_add(1);
     count <= 1000 || count.is_power_of_two()
 }
 
@@ -2422,7 +2431,7 @@ impl Connection {
         }
         match request {
             Request::Transfer { len, area } => {
-                let area = TransferArea::map(area.0, *len)?;
+                let area = TransferArea::map(area.0, *len, &self.tenant.daemon.transfer_refusals)?;
                 self.transfer.set(area).map_err(|_| Errno::EEXIST)
             }
             Request::Read { extent, offset, len, into: ReadInto::Transfer { at } } => {
@@ -3209,7 +3218,7 @@ impl TransferArea {
     /// (`mm/shmem.c`) and retains swap entries as non-holes in shmem's xarray, a single post-seal
     /// `SEEK_HOLE >= len` guarantees every page in `0..len` is already charged to the VM process
     /// (whether resident or swapped out) and can never become a hole again.
-    fn map(fd: std::os::fd::BorrowedFd<'_>, len: u64) -> Result<Self, Errno> {
+    fn map(fd: std::os::fd::BorrowedFd<'_>, len: u64, refusals: &AtomicU64) -> Result<Self, Errno> {
         use std::os::fd::AsRawFd;
         let page = cladefs_core::pages::page_size();
         if len == 0 || len > MAX_TRANSFER_AREA || !len.is_multiple_of(page) {
@@ -3240,20 +3249,31 @@ impl TransferArea {
             )
         };
         if addr == libc::MAP_FAILED {
-            log::warn!("cladefsd: mapping a transfer area: {}", std::io::Error::last_os_error());
+            if should_log_refusal(refusals) {
+                log::warn!(
+                    "cladefsd: mapping a transfer area: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
             return Err(Errno::ENOMEM);
         }
         let area = Self { addr: std::ptr::NonNull::new(addr.cast()).unwrap(), len };
         if let Err(err) = seals::against_writes(fd) {
-            log::warn!("cladefsd: a transfer area not to be sealed against writes: {err}");
+            if should_log_refusal(refusals) {
+                log::warn!("cladefsd: a transfer area not to be sealed against writes: {err}");
+            }
             return Err(Errno::EINVAL);
         }
         let hole = seals::first_hole(fd, 0).map_err(|err| {
-            log::warn!("cladefsd: a transfer area's holes: {err}");
+            if should_log_refusal(refusals) {
+                log::warn!("cladefsd: a transfer area's holes: {err}");
+            }
             Errno::EINVAL
         })?;
         if hole < 0 || (hole as u64) < (len as u64) {
-            log::warn!("cladefsd: a transfer area's bytes its VM process never wrote");
+            if should_log_refusal(refusals) {
+                log::warn!("cladefsd: a transfer area's bytes its VM process never wrote");
+            }
             return Err(Errno::EINVAL);
         }
         Ok(area)

@@ -6000,6 +6000,56 @@ fn floods_of_enospc_and_multi_connection_refusals_log_a_bounded_number_of_lines(
     let enospc_logged =
         lines.lock().unwrap().iter().filter(|line| line.contains("found the cell full")).count();
     assert_eq!(enospc_logged, 1_001, "ENOSPC lines of 1,030 cell-full refusals");
+
+    // 3. Review 388 #2349: saturating refusal counter pins at u64::MAX without rolling over.
+    let counter = std::sync::atomic::AtomicU64::new(u64::MAX - 2);
+    assert!(!crate::server::should_log_refusal(&counter));
+    assert!(!crate::server::should_log_refusal(&counter));
+    assert!(!crate::server::should_log_refusal(&counter));
+    assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), u64::MAX);
+
+    // 4. Review 388 #2348: refused TRANSFER requests sample handler warnings too, not only the
+    //    generic EINVAL reply line.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+        lines.lock().unwrap().clear();
+        let transfer_daemon = crate::Daemon::new();
+        let transfer_sock = dir.path().join("transfer.sock");
+        let transfer_listener = UnixListener::bind(&transfer_sock).unwrap();
+        let serving_transfer = std::sync::Arc::clone(&transfer_daemon);
+        std::thread::spawn(move || crate::server::serve_on(&serving_transfer, transfer_listener));
+        let (ts, mut tr, _tst, _tc) =
+            raw_connection(&transfer_sock, &dir.path().join("store_transfer"), 1 << 24);
+        // SAFETY: memfd_create + ftruncate + F_SEAL_SHRINK | F_SEAL_SEAL on a test-owned memfd
+        // so `mmap` succeeds and every `TRANSFER` fails `seals::against_writes` with `EINVAL`.
+        let sealed = unsafe {
+            let fd = libc::memfd_create(
+                c"seal_flood".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            );
+            assert!(fd >= 0);
+            assert_eq!(libc::ftruncate(fd, page_size() as libc::off_t), 0);
+            assert_eq!(
+                libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL),
+                0
+            );
+            OwnedFd::from_raw_fd(fd)
+        };
+        let body = TransferBody { len: page_size() };
+        for id in 2..1_032 {
+            ts.send(Header::new(TRANSFER, id).with_body(&body), &[], &[sealed.as_fd()]).unwrap();
+            let reply = tr.receive(|| 0).unwrap().expect("daemon closed connection");
+            assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+        }
+        let captured = lines.lock().unwrap();
+        let handler_logged =
+            captured.iter().filter(|line| line.contains("a transfer area")).count();
+        let reply_logged =
+            captured.iter().filter(|line| line.contains("refused with EINVAL")).count();
+        assert_eq!(handler_logged, 1_001, "transfer handler warnings of 1,030 refusals");
+        assert_eq!(reply_logged, 1_001, "generic EINVAL warnings of 1,030 transfer refusals");
+    }
 }
 
 /// Sends `header` and `payload`, a request, through `sender`, and returns its reply, which

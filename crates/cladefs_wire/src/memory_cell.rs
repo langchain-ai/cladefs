@@ -408,17 +408,11 @@ impl MemoryCell {
         let page = self.page_size();
         // Collect page-aligned allocated spans from each diff file and resolve overlaps so later
         // diff files win and each modified page is written at most once.
-        let mut spans: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
-        for (idx, file) in opened.iter().enumerate() {
-            let ranges = host_fs::data_ranges(file, self.size).map_err(Error::new)?;
-            let aligned = ranges.into_iter().filter_map(|range| {
-                let start = (range.start / page) * page;
-                let end =
-                    range.end.checked_next_multiple_of(page).unwrap_or(self.size).min(self.size);
-                (start < end).then_some(start..end)
-            });
-            spans = overlay_diff_spans(spans, idx, aligned);
+        let mut file_ranges = Vec::with_capacity(opened.len());
+        for file in &opened {
+            file_ranges.push(host_fs::data_ranges(file, self.size).map_err(Error::new)?);
         }
+        let spans = overlay_diff_file_ranges(file_ranges, self.size, page);
         if spans.is_empty() {
             return Ok(());
         }
@@ -868,6 +862,28 @@ impl Drop for Mapper {
     }
 }
 
+/// Aligns and overlays each diff file's data ranges in order, merging one complete file per linear
+/// two-pointer pass (board 14715, review 388 #2350).
+fn overlay_diff_file_ranges<I>(
+    files: impl IntoIterator<Item = I>,
+    size: u64,
+    page: u64,
+) -> Vec<(usize, std::ops::Range<u64>)>
+where
+    I: IntoIterator<Item = std::ops::Range<u64>>,
+{
+    let mut spans: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
+    for (idx, ranges) in files.into_iter().enumerate() {
+        let aligned = ranges.into_iter().filter_map(|range| {
+            let start = (range.start / page) * page;
+            let end = range.end.checked_next_multiple_of(page).unwrap_or(size).min(size);
+            (start < end).then_some(start..end)
+        });
+        spans = overlay_diff_spans(spans, idx, aligned);
+    }
+    spans
+}
+
 /// Normalizes `ranges` into strictly sorted, disjoint, non-empty, maximally coalesced intervals.
 /// Takes a single linear pass with no sort when `ranges` is already ordered by start offset.
 fn normalize_ranges(
@@ -1065,19 +1081,20 @@ mod tests {
     }
 
     /// A diff file's runs of data are overlaid in time linear in their number: `apply_diff_files`
-    /// merges each diff file's runs in a single linear two-pointer pass (`overlay_diff_spans`)
-    /// instead of rebuilding the span vector per run. Here 100,000 runs from a first diff file
-    /// followed by 100,000 overlapping runs from a second diff file complete in well under a second.
+    /// merges each diff file's runs in a single linear two-pointer pass via
+    /// `overlay_diff_file_ranges` instead of rebuilding the span vector per run. Here 100,000 runs
+    /// from a first diff file followed by 100,000 overlapping runs from a second diff file
+    /// complete in well under a second (board 14715, review 388 #2350).
     #[test]
     fn a_diffs_runs_are_overlaid_in_linear_time() {
         const RUNS: u64 = 100_000;
+        const PAGE: u64 = 4096;
+        let size = RUNS * 8192 + PAGE;
+        let layer0: Vec<_> = (0..RUNS).map(|run| run * 8192..run * 8192 + PAGE).collect();
+        let layer1: Vec<_> =
+            (0..RUNS).map(|run| run * 8192 + PAGE..run * 8192 + PAGE + 1).collect();
         let started = std::time::Instant::now();
-        let layer0 = (0..RUNS).map(|run| run * 8192..run * 8192 + 4096);
-        let spans = super::overlay_diff_spans(Vec::new(), 0, layer0);
-        assert_eq!(spans.len() as u64, RUNS);
-
-        let layer1 = (0..RUNS).map(|run| run * 8192 + 2048..run * 8192 + 6144);
-        let spans = super::overlay_diff_spans(spans, 1, layer1);
+        let spans = super::overlay_diff_file_ranges([layer0, layer1], size, PAGE);
         let took = started.elapsed();
         assert_eq!(spans.len() as u64, RUNS * 2);
         assert!(took < std::time::Duration::from_secs(1), "{RUNS} runs overlaid in {took:?}");
