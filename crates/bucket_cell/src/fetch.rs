@@ -2133,9 +2133,11 @@ impl<B: Bucket> Fetcher<B> {
 
     /// Reads ahead of a read of parts `first..=last` of the object at `key`: the part after them,
     /// and twice as many as the time before, up to [`AHEAD`], while reads go on where the last
-    /// stopped, so that a sequential reader finds its parts kept, and a random one their
-    /// neighbours. Parts the cache holds are not read again, from the bucket or the cache
-    /// (TASK-225).
+    /// stopped, dispatching via [`Fetcher::fetch_ahead_range`] (`PartCacheOnly`, coalesced range
+    /// GETs, warm-peer aware; board 15655) so speculative parts never pollute `PartMemory` LRU and
+    /// multi-part sequential windows coalesce into single bounded range GETs while single-part
+    /// lookahead still joins `parts.flights` for demand coalescing. Parts the cache holds are
+    /// skipped (TASK-225).
     fn read_ahead(&self, key: &str, first: u64, last: u64) {
         let Some(spawn) = self.spawn.as_ref().filter(|_| self.shared.cache.is_some()) else {
             return;
@@ -2167,19 +2169,8 @@ impl<B: Bucket> Fetcher<B> {
         }
         let (this, key) = (self.clone(), key.to_owned());
         spawn(Box::pin(async move {
-            // None past the object's end.
-            let Ok(Some(tail)) = land(this.shared.tail(&key)).await else { return };
-            let parts = parts.start..parts.end.min(tail.parts().frame.parts());
-            let held = |part: &u64| match (&this.shared.cache, tail.part(&key, *part)) {
-                (Some(cache), Ok(_)) => cache.holds(&key, *part),
-                _ => false,
-            };
-            let parts = parts.filter(|part| !held(part));
-            let reads = parts.map(|part| this.part(&key, part, &tail, Priority::Ahead));
-            for read in futures::future::join_all(reads).await {
-                if let Err(err) = read {
-                    log::debug!("cladefs: reading {key} ahead: {err}");
-                }
+            if let Err(err) = this.fetch_ahead_range(&key, parts).await {
+                log::debug!("cladefs: reading {key} ahead: {err}");
             }
         }));
     }
@@ -2247,19 +2238,8 @@ impl<B: Bucket> Fetcher<B> {
     /// Part `part` of the object at `key`, whose tail is `tail`: kept in the host's memory, which
     /// needs no GET, nor the lock of those in flight, which the host's fetchers share; or the GET
     /// for it in flight ([`Fetcher::flight`]), which asks the host that owns it first, if another
-    /// does (TASK-406.2).
-    async fn part(
-        &self,
-        key: &str,
-        part: u64,
-        tail: &Arc<Tail>,
-        priority: Priority,
-    ) -> Result<FetchedPart, Error> {
-        Ok(self.part_counted(key, part, tail, priority).await?.0)
-    }
-
-    /// Like [`Fetcher::part`], also reporting whether this caller led a new flight (`true`) vs
-    /// joined an existing in-flight fetch or hit memory (`false`, review 372 #2227).
+    /// does (TASK-406.2). Also reports whether this caller led a new flight (`true`) vs joined an
+    /// existing in-flight fetch or hit memory (`false`, review 372 #2227).
     async fn part_counted(
         &self,
         key: &str,
@@ -3804,18 +3784,21 @@ mod tests {
     }
 
     /// Reads read ahead the part after them, and twice as many each time they go on where the
-    /// last stopped; a read elsewhere reads only the part after it ahead again.
+    /// last stopped, coalescing multi-part lookahead windows into single `PartCacheOnly` range
+    /// GETs without polluting `PartMemory` LRU (board 15655).
     #[test]
     fn read_ahead_grows_along_sequential_reads() {
         let data = noise(12 * PART);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
+        let mem = memory();
         let mut reads = Reads::new();
-        let fetcher = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone()));
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
         let fetcher = Rc::new(fetcher.reading_ahead(reads.spawn()));
         let location = location(12 * PART);
         let get = |part: u64| format!("get {KEY} {}..{}", part * PART, (part + 1) * PART);
+        let get_range = |from: u64, to: u64| format!("get {KEY} {}..{}", from * PART, to * PART);
         let mut read_part = |part: u64| {
             let read = reads.read(&fetcher, location.clone(), part * PART, 10, Priority::Demand);
             let mut requests = complete_all(&bucket, &mut reads);
@@ -3824,13 +3807,20 @@ mod tests {
             assert_eq!(reads.result(read), Some(Ok(data[at..at + 10].to_vec())));
             requests
         };
+        // First touch reads demand part 0 + 1 part ahead (part 1, PartCacheOnly).
         assert_eq!(read_part(0), [get(0), get(1), format!("get {KEY} last {TAIL}")]);
-        assert_eq!(read_part(1), [get(2), get(3)]);
-        assert_eq!(read_part(2), [get(4), get(5), get(6)]);
-        // Not past the object's end.
-        assert_eq!(read_part(3), [get(10), get(11), get(7), get(8), get(9)]);
+        // Part 1 is in PartCache; window = 2 -> one coalesced range GET for parts 2..4.
+        assert_eq!(read_part(1), [get_range(2, 4)]);
+        // Part 2 is in PartCache; window = 4 -> one coalesced range GET for parts 4..7.
+        assert_eq!(read_part(2), [get_range(4, 7)]);
+        // Part 3 is in PartCache; window = 8 clamped to object end -> one coalesced GET for 7..12.
+        assert_eq!(read_part(3), [get_range(7, 12)]);
+        // Already cached and past object end.
         assert_eq!(read_part(7), Vec::<String>::new());
         assert_eq!(cache.bytes(), 12 * PART + tail_len(&data));
+        // Only the 5 demand-read parts (0, 1, 2, 3, 7) entered PartMemory; the 7 unread
+        // read-ahead parts stayed PartCacheOnly without polluting PartMemory LRU.
+        assert_eq!(mem.recent_bytes(), 5 * PART);
     }
 
     /// TASK-225: another fetcher of the host's, following reads afresh, reads ahead none of the
@@ -3849,9 +3839,9 @@ mod tests {
         let first = Rc::new(first.reading_ahead(reads.spawn()));
         for part in 0..2 {
             reads.read(&first, location.clone(), part * PART, 10, Priority::Demand);
+            complete_all(&bucket, &mut reads);
         }
-        // Parts 0 and 1, read, and 2 and 3, read ahead; and the tail.
-        assert_eq!(complete_all(&bucket, &mut reads).len(), 5);
+        assert!((0..4).all(|p| cache.holds(KEY, p)));
         let file = std::fs::OpenOptions::new().write(true).open(cache.path(KEY)).unwrap();
         std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; 4 * PART as usize], 0).unwrap();
         let other = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone()));
@@ -4200,21 +4190,25 @@ mod tests {
         );
     }
 
-    /// TASK-92.21: a demand read of a part read ahead takes it from what the read ahead fetched:
-    /// neither from the bucket again nor from the cache's copy of it, removed here, so that
-    /// reading it there would show as a GET.
+    /// TASK-92.21 + board 15655: a demand read of a part read ahead takes it from the disk
+    /// `PartCache` populated by `fetch_ahead_range` (`PartCacheOnly`) without issuing another
+    /// bucket GET and without polluting `PartMemory` ahead of demand.
     #[test]
     fn demand_reads_of_parts_read_ahead_take_what_was_fetched() {
         let data = pattern(4 * PART);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
+        let mem = memory();
         let mut reads = Reads::new();
-        let fetcher = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone()));
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
         let fetcher = Rc::new(fetcher.reading_ahead(reads.spawn()));
         let location = location(4 * PART);
         let parts = extent_frame::Parts::of(&whole(&data), &extent_frame::NoKeys).unwrap();
         let get = |part: usize| format!("get {KEY} {:?}", parts.stored[part].range());
+        let get_span = |from: usize, to: usize| {
+            format!("get {KEY} {}..{}", parts.stored[from].offset, parts.stored[to].range().end)
+        };
         let mut read_at = |at: u64| {
             let read = reads.read(&fetcher, location.clone(), at, 10, Priority::Demand);
             let mut asked = complete_all(&bucket, &mut reads);
@@ -4225,10 +4219,13 @@ mod tests {
         let mut first = vec![get(0), get(1), format!("get {KEY} last {TAIL}")];
         first.sort();
         assert_eq!(read_at(0), first);
-        std::fs::remove_file(cache.path(KEY)).unwrap();
-        let mut ahead = vec![get(2), get(3)];
-        ahead.sort();
-        assert_eq!(read_at(PART), ahead);
+        assert!(cache.holds(KEY, 1));
+        // Part 1 was read ahead into PartCacheOnly and did NOT enter PartMemory.
+        assert_eq!(mem.recent_bytes(), PART);
+        // Demand read of part 1 takes it from PartCache (0 bucket GETs for part 1) and issues
+        // one coalesced range GET for parts 2..4.
+        assert_eq!(read_at(PART), [get_span(2, 3)]);
+        assert_eq!(mem.recent_bytes(), 2 * PART);
     }
 
     /// TASK-92.21: a benchmark of reads of an object's data from the bucket, one after another,
@@ -4534,7 +4531,7 @@ mod tests {
     }
 
     /// Reads within the part the last read ended in go on from it, and read further ahead; a read
-    /// elsewhere, after it or before, reads only the part after it ahead.
+    /// elsewhere, after it or before, restarts with `window = 1` ahead (PartCacheOnly).
     #[test]
     fn read_ahead_follows_reads_within_a_part_and_restarts_elsewhere() {
         let data = noise(12 * PART);
@@ -5536,5 +5533,37 @@ mod tests {
         assert!(cache.keep_part_checked(KEY, 0, good).unwrap());
         assert!(!cache.keep_part_checked(KEY, 0, good).unwrap());
         assert!(cache.holds(KEY, 0));
+    }
+
+    /// board 15655: `Fetcher::read_ahead` keeps speculative parts `PartCacheOnly` (never
+    /// polluting or evicting `PartMemory` LRU) and coalesces sequential multi-part windows into
+    /// bounded range GETs while still overlapping single-part lookahead on scattered seeks.
+    #[test]
+    fn read_ahead_coalesces_sequential_and_never_pollutes_part_memory() {
+        let data = noise(12 * PART);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
+        // Tight 4-part PartMemory budget: 4 scattered demand reads + 4 ahead parts would evict
+        // 4 times if read-ahead inserted into PartMemory; with PartCacheOnly, evictions stay 0.
+        let pm = PartMemory::new(4 * PART);
+        let mem = Memory::with_parts(pm.clone());
+        std::mem::forget(mem.keys().hold(ring()));
+        let mut reads = Reads::new();
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+        let fetcher = Rc::new(fetcher.reading_ahead(reads.spawn()));
+        let location = location(12 * PART);
+        for &part in &[0u64, 3, 6, 9] {
+            let read = reads.read(&fetcher, location.clone(), part * PART, 10, Priority::Demand);
+            complete_all(&bucket, &mut reads);
+            assert_eq!(reads.result(read), Some(Ok(data[(part * PART) as usize..][..10].to_vec())));
+        }
+        // All 4 demand parts + their 4 ahead neighbours are cached on disk, while PartMemory
+        // holds ONLY the 4 demand parts with 0 evictions.
+        for p in [0u64, 1, 3, 4, 6, 7, 9, 10] {
+            assert!(cache.holds(KEY, p), "expected part {p} in disk PartCache");
+        }
+        assert_eq!(mem.recent_bytes(), 4 * PART);
+        assert_eq!(pm.evictions(), (0, 0), "PartCacheOnly read-ahead must not evict PartMemory");
     }
 }
