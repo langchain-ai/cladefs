@@ -571,11 +571,14 @@ impl Vmm {
                 })
             }
             (MemoryTo::Diff(path), Some(backend)) => {
-                let digests = self.machine.snapshot_with_locked_ram(
+                let digests = self.machine.snapshot_with_paired_ram(
                     &create.snapshot,
+                    path,
                     &options,
                     || backend.given_back(),
-                    |locked, given_back| backend.write_diff_locked(locked, &given_back, path),
+                    |locked, given_back, diff_file| {
+                        backend.write_diff_into_file_locked(locked, &given_back, diff_file)
+                    },
                 );
                 digests.map(|d| {
                     backend.commit_digests(d);
@@ -837,16 +840,24 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                 "Diff" => true,
                 other => return Err(format!("no snapshot type {other:?}")),
             };
+            let snapshot: PathBuf = string(&body, "snapshot_path")?.into();
             let memory = match &body["mem_file_path"] {
-                Value::String(path) if diff => MemoryTo::Diff(path.into()),
-                Value::String(path) => MemoryTo::File(path.into()),
+                Value::String(path) => {
+                    let mem_path = PathBuf::from(path);
+                    if mem_path == snapshot {
+                        return Err(
+                            "snapshot_path and mem_file_path must name distinct files".into()
+                        );
+                    }
+                    if diff { MemoryTo::Diff(mem_path) } else { MemoryTo::File(mem_path) }
+                }
                 // Its memory backend's to persist (`Mappings`), as Firecracker's is.
                 Value::Null if !diff => MemoryTo::Backend,
                 Value::Null => return Err("a Diff snapshot names mem_file_path".into()),
                 _ => return Err("mem_file_path must be a string".into()),
             };
             Ok(Action::Create(Create {
-                snapshot: string(&body, "snapshot_path")?.into(),
+                snapshot,
                 memory,
                 for_migration: body["for_migration"].as_bool().unwrap_or(false),
             }))
@@ -1101,5 +1112,23 @@ mod tests {
         });
         let err = plan(&config).err().expect("overflowing size_mib must be rejected");
         assert!(err.contains("overflows"), "unexpected error: {err}");
+    }
+
+    /// `PUT /snapshot/create` rejects identical `snapshot_path` and `mem_file_path` for both
+    /// `Full` and `Diff` snapshots (review 374 #2256).
+    #[test]
+    fn create_rejects_aliased_snapshot_and_mem_paths() {
+        for snapshot_type in ["Full", "Diff"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "snapshot_type": snapshot_type,
+                "snapshot_path": "/tmp/same",
+                "mem_file_path": "/tmp/same",
+            }))
+            .unwrap();
+            let err = action("PUT", "/snapshot/create", &body)
+                .err()
+                .expect("aliased snapshot_path and mem_file_path must be rejected");
+            assert!(err.contains("distinct"), "unexpected error for {snapshot_type}: {err}");
+        }
     }
 }

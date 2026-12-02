@@ -352,6 +352,12 @@ impl BackendMemory {
                 .map(|pages| (pages, runs.to_vec()))
             })
             .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
+        // Record candidate runs BEFORE sending `FromVmm::Persist`: the daemon remaps committed
+        // pages file-backed shared even when version creation subsequently fails and replies with
+        // an error on a live connection (`handler.rs:3633-3646`; review 371 #2208, review 374
+        // #2251). Preserving them in `extra_scan` ensures the next `Diff` still scans and emits
+        // every page changed since the last file snapshot.
+        self.diffs.record_persisted(persisted_runs);
         let persist = FromVmm::Persist { private: Some(pages) };
         let sent = protocol::send(
             &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
@@ -374,11 +380,6 @@ impl BackendMemory {
             return Err(format!("the memory backend's persist failed: {result}"));
         }
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
-        // `persist` remapped these private pages shared so `mincore` will no longer report them;
-        // preserve both the prior file-snapshot digests and these persisted runs in `extra_scan`
-        // so a subsequent `Diff` (even after a failed state publication) still hashes and emits
-        // every page changed since the last file snapshot (review 371 #2208).
-        self.diffs.record_persisted(persisted_runs);
         Ok(result)
     }
 
@@ -407,19 +408,20 @@ impl BackendMemory {
         digests
     }
 
-    /// Writes what the guest wrote since the last snapshot to a sparse file at `path` under an
-    /// already-held [`LockedRam`] proof token, staging beside `path` and renaming atomically so a
-    /// failure never corrupts an existing diff (review 370 #2191). Returns the new digest table
-    /// to commit once the snapshot state file is published.
-    pub(crate) fn write_diff_locked(
+    /// Writes what the guest wrote since the last snapshot into a staged diff `file` under an
+    /// already-held [`LockedRam`] proof token (`libmachine::Machine::snapshot_with_paired_ram`
+    /// stages and exclusively links the diff/state pair together; review 370 #2191, review 374
+    /// #2250). Returns the new digest table to commit once the pair is published.
+    pub(crate) fn write_diff_into_file_locked(
         &self,
         locked: &LockedRam<'_>,
         given_back: &[Range<u64>],
-        path: &Path,
+        file: &File,
     ) -> Result<HashMap<u64, [u8; 16]>, String> {
         let runs = locked.private_runs(given_back);
         // SAFETY: `locked` proves `GuestRam`'s read lock is held with no `Backing::None` holes.
-        unsafe { self.write_diff_with_runs(locked.host(), &runs, path) }
+        unsafe { self.write_diff_into_file(locked.host(), &runs, file) }
+            .map_err(|e| format!("writing the memory diff: {e}"))
     }
 
     /// Records the current private/ballooned page digests after a `Full` file snapshot so later
@@ -459,33 +461,17 @@ impl BackendMemory {
         Ok(())
     }
 
-    unsafe fn write_diff_with_runs(
+    unsafe fn write_diff_into_file(
         &self,
         base: NonNull<u8>,
         runs: &[Range<u64>],
-        path: &Path,
-    ) -> Result<HashMap<u64, [u8; 16]>, String> {
+        file: &File,
+    ) -> std::io::Result<HashMap<u64, [u8; 16]>> {
         use std::os::unix::fs::FileExt as _;
-        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
-        let dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p,
-            _ => Path::new("."),
-        };
-        let name = path
-            .file_name()
-            .ok_or_else(|| format!("writing the memory diff {}: no file name", path.display()))?;
         let size = self.ram.size() as u64;
         // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
         let (dirty, digests) = unsafe { self.diffs.dirty(runs, base) };
-        // Exclusively create an owner-only (0600) temporary file in `dir` with a random name so
-        // staging cannot clobber unrelated files or broaden guest RAM permissions (review 371 #2209).
-        let temp = tempfile::Builder::new()
-            .prefix(&format!(".{}.", name.to_string_lossy()))
-            .suffix(".tmp")
-            .tempfile_in(dir)
-            .map_err(io)?;
-        let file = temp.as_file();
-        file.set_len(size).map_err(io)?;
+        file.set_len(size)?;
         let mut written = 0;
         for run in dirty {
             // SAFETY: Within the RAM, non-`PROT_NONE` under `GuestRam`'s read lock.
@@ -495,12 +481,40 @@ impl BackendMemory {
                     (run.end - run.start) as usize,
                 )
             };
-            file.write_all_at(bytes, run.start).map_err(io)?;
-            punch_hole(file, written, run.start - written).map_err(io)?;
+            file.write_all_at(bytes, run.start)?;
+            punch_hole(file, written, run.start - written)?;
             written = run.end;
         }
-        punch_hole(file, written, size - written).map_err(io)?;
-        file.sync_all().map_err(io)?;
+        punch_hole(file, written, size - written)?;
+        Ok(digests)
+    }
+
+    #[cfg(test)]
+    unsafe fn write_diff_with_runs(
+        &self,
+        base: NonNull<u8>,
+        runs: &[Range<u64>],
+        path: &Path,
+    ) -> Result<HashMap<u64, [u8; 16]>, String> {
+        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("writing the memory diff {}: no file name", path.display()))?;
+        // Exclusively create an owner-only (0600) temporary file in `dir` with a random name so
+        // staging cannot clobber unrelated files or broaden guest RAM permissions (review 371 #2209).
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(".{}.", name.to_string_lossy()))
+            .suffix(".tmp")
+            .tempfile_in(dir)
+            .map_err(io)?;
+        // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
+        let digests =
+            unsafe { self.write_diff_into_file(base, runs, temp.as_file()) }.map_err(io)?;
+        temp.as_file().sync_all().map_err(io)?;
         temp.persist(path).map_err(|e| io(e.error))?;
         File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
         Ok(digests)
@@ -983,6 +997,73 @@ mod tests {
             &bytes[..16],
             &[0x77u8; 16],
             "diff must still emit page 0 even after persist remapped it shared"
+        );
+    }
+
+    /// When `BackendMemory::persist` sends `FromVmm::Persist` and the daemon remaps committed
+    /// pages file-backed shared before failing version creation and replying with an error on a
+    /// live connection (`handler.rs:3633-3646`), `persist()` returns `Err` AND a subsequent `Diff`
+    /// still emits those remapped dirty pages (review 374 #2251).
+    #[test]
+    fn failed_persist_after_daemon_remap_still_emits_dirty_pages_in_next_diff() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let ram = GuestRam::reserve(p * 4).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        let (persisted_tx, persisted_rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(client)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: persisted_rx,
+            diffs: Diffs::default(),
+        };
+
+        // Full snapshot baseline: page 0 is untouched zero (absent from `diffs.digests`).
+        mem.snapshotted().unwrap();
+
+        // Guest dirties page 0 privately after the Full baseline.
+        // SAFETY: Test-owned pre-bind GuestRam; page 0 is within `p * 4`.
+        unsafe {
+            std::ptr::write_bytes(ram.host().as_ptr(), 0x5a, p);
+        }
+
+        // Mock daemon receives `FromVmm::Persist`, remaps page 0 file-backed shared (so `mincore`
+        // no longer reports it private), then replies with an error while keeping the connection
+        // alive (matching `cladefsd/src/memory_backend/handler.rs:3633-3646`).
+        let peer_ram = ram.clone();
+        let peer = std::thread::spawn(move || {
+            let (msg, fds) = protocol::recv::<FromVmm>(&server).unwrap();
+            assert!(matches!(msg, FromVmm::Persist { private: Some(_) }));
+            assert_eq!(fds.len(), 1);
+            let mut backing = tempfile::tempfile().unwrap();
+            backing.write_all(&vec![0x5au8; p]).unwrap();
+            // SAFETY: Test-owned pre-bind GuestRam; backing file has length `p`.
+            unsafe {
+                peer_ram
+                    .map(0, p as u64, Backing::File { fd: backing.as_fd(), offset: 0 })
+                    .unwrap();
+            }
+            persisted_tx.send(serde_json::json!({ "error": "simulated version failure" })).unwrap();
+        });
+
+        let err = mem.persist().unwrap_err();
+        assert!(err.contains("simulated version failure"), "unexpected error: {err}");
+        peer.join().unwrap();
+        assert!(!mem.is_lost(), "connection stayed alive after daemon error reply");
+
+        // Next Diff must still emit page 0 even though `persist` returned `Err` after remapping it.
+        let diff_path = root.join("after-failed-persist.diff");
+        mem.write_diff(&diff_path).unwrap();
+        let bytes = std::fs::read(&diff_path).unwrap();
+        assert_eq!(
+            &bytes[..16],
+            &[0x5au8; 16],
+            "diff must still emit page 0 remapped before persist returned an error"
         );
     }
 }

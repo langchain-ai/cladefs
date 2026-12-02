@@ -548,7 +548,7 @@ fn extent_devices(
     vm: &backend::Vm,
     bars: &mut crate::devices::pci::BarAllocator,
     stop: &Arc<StopShared>,
-    saved: &[virtio_extent::persist::State],
+    saved: &[crate::snapshot::StoredExtentState],
     streams: Option<&ExtentStreams>,
 ) -> Result<Vec<Box<dyn crate::devices::virtio::VirtioDevice>>> {
     use crate::devices::virtio::extent::{ExtentDevice, ExtentVm, Failing};
@@ -562,6 +562,8 @@ fn extent_devices(
         .iter()
         .enumerate()
         .map(|(i, store)| {
+            let decoded =
+                saved.get(i).map(crate::snapshot::StoredExtentState::decode).transpose()?;
             let device = ExtentDevice::new(
                 store,
                 daemon,
@@ -569,7 +571,7 @@ fn extent_devices(
                 |at| Arc::new(ExtentVm { vm: vm.shared().clone(), at }),
                 None,
                 Failing::new(stop),
-                saved.get(i),
+                decoded.as_deref(),
                 streams.config(i),
             )?;
             Ok(Box::new(device) as Box<dyn crate::devices::virtio::VirtioDevice>)
@@ -582,6 +584,14 @@ enum SnapshotAfter<'a, T> {
     WithRam {
         before_lock: &'a mut dyn FnMut(),
         ram: &'a mut dyn FnMut(&crate::LockedRam<'_>) -> std::result::Result<T, String>,
+    },
+    WithPairedRam {
+        ram_path: &'a std::path::Path,
+        before_lock: &'a mut dyn FnMut(),
+        write_ram: &'a mut dyn FnMut(
+            &crate::LockedRam<'_>,
+            &std::fs::File,
+        ) -> std::result::Result<T, String>,
     },
 }
 
@@ -806,19 +816,22 @@ impl Machine {
     /// [`MemoryBackend::persist`](crate::MemoryBackend::persist) that must wait for backend
     /// remaps (review 367 #2166).
     ///
-    /// Staging and publication order (review 371 #2207, #2210):
-    /// - `SnapshotRam::Inline`: the inline file is staged beside `path` under the RAM lock, then
-    ///   `finish` runs, and `path` is published via `rename` only if `finish` succeeds.
-    /// - `SnapshotRam::File(ram_path)`: both `path` and `ram_path` are staged beside their
-    ///   destinations first, then `finish` runs, and both files are published (`ram_path` then
-    ///   `path`) only if `finish` succeeds.
-    /// - `SnapshotRam::Kept`: the state file is staged beside `path` first (failing early on
-    ///   unwritable directories), then `finish` runs without holding `GuestRam`'s lock, and
-    ///   `path` is published via `rename` only if `finish` succeeds.
+    /// Staging and publication order (review 371 #2207/#2210, review 374 #2250/#2252/#2255/#2256):
+    /// - Parent directories are anchored by file descriptor at staging time so callbacks that
+    ///   change the process working directory cannot misdirect publication, cleanup, or sync.
+    /// - `SnapshotRam::Inline` and `SnapshotRam::Kept`: the single snapshot file is staged beside
+    ///   `path` first, then `finish` runs, and `path` is atomically replaced via `renameat` only
+    ///   if `finish` succeeds.
+    /// - `SnapshotRam::File(ram_path)`: aliased or pre-existing `path`/`ram_path` destinations are
+    ///   refused before writing; both files are staged first, then `finish` runs, and both files
+    ///   are published exclusively via `linkat` (`ram_path` then `path`, rolling back `ram_path`
+    ///   if linking `path` fails) so a late failure or concurrent reader never observes a split
+    ///   old/new pair.
     ///
-    /// On callback or staging failure, staged temporary files are removed, existing files at
-    /// `path` (and `ram_path`) remain untouched, and extent snapshots taken for this call are
-    /// dropped.
+    /// On failure before the state file is linked/renamed into place, staged temporary files are
+    /// removed, existing files remain untouched, and extent snapshots taken for this call are
+    /// dropped. Once the state file is visible at `path`, extent snapshots are retained even if a
+    /// trailing directory `fsync` returns an I/O error.
     pub fn snapshot_quiesced<T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -835,10 +848,11 @@ impl Machine {
 
     /// [`snapshot_with`](Machine::snapshot_with), and `ram`, given the guest's RAM's host memory
     /// and size while holding `GuestRam`'s read lock (no `Backing::None` holes permitted and no
-    /// concurrent remaps until `ram` returns; review 367 #2165). In all modes, target snapshot
-    /// files are staged beside their destinations before `ram` runs and published via `rename`
-    /// only after `ram` succeeds so a failure leaves existing files untouched (review 371 #2207,
-    /// #2210). Callers that remap RAM or wait for a memory backend persist should use
+    /// concurrent remaps until `ram` returns; review 367 #2165). Follows the same anchored staging
+    /// and publication rules as [`snapshot_quiesced`](Machine::snapshot_quiesced): single-file
+    /// modes atomically replace `path` after `ram` succeeds; `SnapshotRam::File` refuses aliased
+    /// or pre-existing targets and publishes exclusively via `linkat` with rollback. Callers that
+    /// remap RAM or wait for a memory backend persist should use
     /// [`snapshot_quiesced`](Machine::snapshot_quiesced) instead.
     pub fn snapshot_with_ram<T>(
         &mut self,
@@ -859,9 +873,8 @@ impl Machine {
     /// RAM lock that staged any `SnapshotRam::File` RAM image without recursively re-acquiring
     /// `GuestRam`'s lock (review 370 #2191/#2192). `before_lock` runs after devices are quiesced
     /// and before acquiring `GuestRam`'s lock so callers can read higher-order mutexes without
-    /// lock-order inversion. Staging and publication follow the same two-phase guarantee as
-    /// [`snapshot_with_ram`](Machine::snapshot_with_ram): state (and RAM) files are staged beside
-    /// their destinations before `ram` runs, and published via `rename` only if `ram` succeeds.
+    /// lock-order inversion. Staging and publication follow
+    /// [`snapshot_quiesced`](Machine::snapshot_quiesced).
     pub fn snapshot_with_locked_ram<P, T>(
         &mut self,
         path: impl AsRef<std::path::Path>,
@@ -883,6 +896,51 @@ impl Machine {
             path.as_ref(),
             options,
             SnapshotAfter::WithRam { before_lock: &mut run_before, ram: &mut run_ram },
+        )
+    }
+
+    /// Like [`snapshot_with_locked_ram`](Machine::snapshot_with_locked_ram), for a two-file
+    /// snapshot whose caller writes the companion memory file (such as a sparse Firecracker `Diff`
+    /// image) into a `0o600` staged file for `ram_path` while `options.ram` is
+    /// [`SnapshotRam::Kept`](crate::SnapshotRam::Kept). Refuses aliased or pre-existing
+    /// `path`/`ram_path` destinations before writing, anchors both parent directories by fd,
+    /// stages both files, and exclusively links both (`linkat` with rollback of `ram_path` if
+    /// linking `path` fails; review 374 #2250/#2252/#2255/#2256).
+    pub fn snapshot_with_paired_ram<P, T>(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+        ram_path: impl AsRef<std::path::Path>,
+        options: &SnapshotOptions<'_>,
+        before_lock: impl FnOnce() -> P,
+        write_ram: impl FnOnce(
+            &crate::LockedRam<'_>,
+            P,
+            &std::fs::File,
+        ) -> std::result::Result<T, String>,
+    ) -> Result<T> {
+        if !matches!(options.ram, crate::SnapshotRam::Kept) {
+            return Err(Error::InvalidConfig(
+                "snapshot_with_paired_ram requires SnapshotRam::Kept".into(),
+            ));
+        }
+        let mut before_lock = Some(before_lock);
+        let prepared: std::cell::RefCell<Option<P>> = std::cell::RefCell::new(None);
+        let mut write_ram = Some(write_ram);
+        let mut run_before = || {
+            *prepared.borrow_mut() = Some(before_lock.take().expect("called once")());
+        };
+        let mut run_write = |locked: &crate::LockedRam<'_>, file: &std::fs::File| {
+            let p = prepared.borrow_mut().take().expect("before_lock ran");
+            write_ram.take().expect("called once")(locked, p, file)
+        };
+        self.snapshot_inner(
+            path.as_ref(),
+            options,
+            SnapshotAfter::WithPairedRam {
+                ram_path: ram_path.as_ref(),
+                before_lock: &mut run_before,
+                write_ram: &mut run_write,
+            },
         )
     }
 
@@ -912,27 +970,47 @@ impl Machine {
                 crate::snapshot::MAX_STATE_LEN
             )));
         }
+        // Validate and anchor two-file destinations BEFORE quiescing or taking extent snapshots
+        // so aliased or pre-existing targets fail immediately (review 374 #2250/#2256).
+        let pair_anchors = match (&options.ram, &after) {
+            (crate::SnapshotRam::File(ram_path), _) => {
+                Some(crate::snapshot::validate_pair_destinations(path, ram_path)?)
+            }
+            (_, SnapshotAfter::WithPairedRam { ram_path, .. }) => {
+                Some(crate::snapshot::validate_pair_destinations(path, ram_path)?)
+            }
+            _ => None,
+        };
         let live = &self.live;
         let pci = live.pci.as_ref().expect("a board machine has a PCI bus");
         // The device thread waits until the state and RAM are written.
         let mut quiesced = pci.quiesce();
+        let mut state_published = false;
         let taken = (|| {
             let mem = live.vm.guest_memory();
             let needs_full_ram = !matches!(options.ram, crate::SnapshotRam::Kept)
-                || matches!(after, SnapshotAfter::WithRam { .. });
+                || matches!(
+                    after,
+                    SnapshotAfter::WithRam { .. } | SnapshotAfter::WithPairedRam { .. }
+                );
             if needs_full_ram && mem.has_no_access() {
-                return Err(if matches!(after, SnapshotAfter::WithRam { .. }) {
-                    Error::AccessRefused(
+                return Err(
+                    if matches!(
+                        after,
+                        SnapshotAfter::WithRam { .. } | SnapshotAfter::WithPairedRam { .. }
+                    ) {
+                        Error::AccessRefused(
                         "cannot expose raw host RAM pointer while GuestRam has Backing::None holes"
                             .into(),
                     )
-                } else {
-                    Error::Snapshot(
-                        "cannot write inline or split snapshot RAM while GuestRam has \
+                    } else {
+                        Error::Snapshot(
+                            "cannot write inline or split snapshot RAM while GuestRam has \
                          Backing::None holes"
-                            .into(),
-                    )
-                });
+                                .into(),
+                        )
+                    },
+                );
             }
             let extent_stores = quiesced.take_snapshots(snapshot_mode(options))?;
             let mut e =
@@ -940,7 +1018,10 @@ impl Machine {
             self.encode_cpus(live, &mut e)?;
             quiesced.save(&mut e)?;
             let mut header = self.header(live.vm.memory_layout());
-            header.extent_stores = extent_stores;
+            header.extent_stores = extent_stores
+                .into_iter()
+                .map(crate::snapshot::StoredExtentState::Decoded)
+                .collect();
             let state = e.finish_checked()?;
             let prepared =
                 crate::snapshot::Prepared::new(&header, options.caller_data, &state, options.ram)?;
@@ -958,11 +1039,13 @@ impl Machine {
                             prepared.stage_inline(path, m)
                         })??;
                         let out = finish().map_err(Error::Snapshot)?;
-                        staged.publish()?;
+                        staged.publish_replace(&mut state_published)?;
                         Ok(out)
                     }
-                    crate::SnapshotRam::File(ram_path) => {
-                        let staged_state = prepared.stage_state_file(path)?;
+                    crate::SnapshotRam::File(_) => {
+                        let (state_anchor, ram_anchor) =
+                            pair_anchors.expect("validated pair anchors above");
+                        let staged_state = prepared.stage_state_file_at(state_anchor)?;
                         let staged_ram = mem.with_mapped_and_holes(|m, has_holes| {
                             if has_holes {
                                 return Err(Error::Snapshot(
@@ -971,11 +1054,14 @@ impl Machine {
                                         .into(),
                                 ));
                             }
-                            prepared.stage_ram_file(ram_path, m)
+                            prepared.stage_ram_file_at(ram_anchor, m)
                         })??;
                         let out = finish().map_err(Error::Snapshot)?;
-                        staged_ram.publish()?;
-                        staged_state.publish()?;
+                        crate::snapshot::publish_pair_exclusive(
+                            staged_ram,
+                            staged_state,
+                            &mut state_published,
+                        )?;
                         Ok(out)
                     }
                     crate::SnapshotRam::Kept => {
@@ -984,7 +1070,7 @@ impl Machine {
                         // after finish succeeds (review 370 #2191, review 371 #2207/#2208).
                         let staged_state = prepared.stage_state_file(path)?;
                         let out = finish().map_err(Error::Snapshot)?;
-                        staged_state.publish()?;
+                        staged_state.publish_replace(&mut state_published)?;
                         Ok(out)
                     }
                 },
@@ -994,32 +1080,55 @@ impl Machine {
                         crate::SnapshotRam::Inline => {
                             let staged = prepared.stage_inline(path, m)?;
                             let out = ram(locked).map_err(Error::Snapshot)?;
-                            staged.publish()?;
+                            staged.publish_replace(&mut state_published)?;
                             Ok(out)
                         }
-                        crate::SnapshotRam::File(ram_path) => {
+                        crate::SnapshotRam::File(_) => {
                             // Stage state + Full RAM and compute caller baseline under ONE
-                            // continuous RAM lock before publishing (review 370 #2192, review 371 #2207).
-                            let staged_state = prepared.stage_state_file(path)?;
-                            let staged_ram = prepared.stage_ram_file(ram_path, m)?;
+                            // continuous RAM lock before publishing exclusively via `linkat`
+                            // (review 370 #2192, review 371 #2207, review 374 #2250).
+                            let (state_anchor, ram_anchor) =
+                                pair_anchors.expect("validated pair anchors above");
+                            let staged_state = prepared.stage_state_file_at(state_anchor)?;
+                            let staged_ram = prepared.stage_ram_file_at(ram_anchor, m)?;
                             let out = ram(locked).map_err(Error::Snapshot)?;
-                            staged_ram.publish()?;
-                            staged_state.publish()?;
+                            crate::snapshot::publish_pair_exclusive(
+                                staged_ram,
+                                staged_state,
+                                &mut state_published,
+                            )?;
                             Ok(out)
                         }
                         crate::SnapshotRam::Kept => {
-                            // Stage the state file BEFORE running Diff/scan so an unwritable
-                            // state directory fails before any diff file is published (review 371 #2207).
                             let staged_state = prepared.stage_state_file(path)?;
                             let out = ram(locked).map_err(Error::Snapshot)?;
-                            staged_state.publish()?;
+                            staged_state.publish_replace(&mut state_published)?;
                             Ok(out)
                         }
                     })?
                 }
+                SnapshotAfter::WithPairedRam { before_lock, write_ram, .. } => {
+                    let (state_anchor, ram_anchor) =
+                        pair_anchors.expect("validated pair anchors above");
+                    let staged_state = prepared.stage_state_file_at(state_anchor)?;
+                    before_lock();
+                    let (staged_ram, out) = mem.with_mapped_and_locked_ram(|_, locked| {
+                        crate::snapshot::StagedFile::create_with_result(ram_anchor, 0o600, |file| {
+                            write_ram(locked, file)
+                        })
+                    })??;
+                    crate::snapshot::publish_pair_exclusive(
+                        staged_ram,
+                        staged_state,
+                        &mut state_published,
+                    )?;
+                    Ok(out)
+                }
             }
         })();
-        quiesced.snapshots_done(taken.is_ok());
+        // Keep extent versions whenever the state file was renamed/linked into place, even if a
+        // trailing parent-directory `fsync` failed (review 374 #2252).
+        quiesced.snapshots_done(state_published);
         taken
     }
 

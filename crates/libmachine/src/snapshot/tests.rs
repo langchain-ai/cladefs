@@ -5,7 +5,7 @@
 //! The snapshot file without a machine: what is written, and every way a
 //! file is refused.
 
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 use super::*;
 use crate::arch::aarch64::layout::{RAM_ADDR, memory_layout, ram_regions};
@@ -416,7 +416,7 @@ fn genuine_legacy_v6_snapshot_with_large_extent_table_stays_readable() {
         };
         450_000
     ];
-    hdr.extent_stores.push(virtio_extent::persist::State {
+    hdr.extent_stores.push(StoredExtentState::Decoded(virtio_extent::persist::State {
         config: virtio_extent::persist::ConfigState {
             id: "dev0".into(),
             tag: "root".into(),
@@ -437,15 +437,24 @@ fn genuine_legacy_v6_snapshot_with_large_extent_table_stays_readable() {
         }),
         mappings,
         frozen: true,
-    });
+    }));
     write_crafted_snapshot(&path, &hdr, b"tail", 0);
 
     let opened = Snapshot::open_without_ram(&path).unwrap();
     assert_eq!(opened.machine.extent_stores.len(), 1);
-    assert_eq!(opened.machine.extent_stores[0].mappings.len(), 450_000);
-    assert!(opened.machine.extent_stores[0].config.disk);
+    assert!(
+        matches!(opened.machine.extent_stores[0], StoredExtentState::Lazy { .. }),
+        "large legacy extent table must be retained lazily in private file-backed storage"
+    );
+    assert!(opened.config().extent_stores[0].disk);
     assert!(opened.caller_data().is_empty());
     assert_eq!(opened.state.as_slice(), b"tail");
+
+    // External truncation/overwrite after open must not affect lazy decode.
+    std::fs::write(&path, b"corrupted").unwrap();
+    let decoded = opened.extent_states()[0].decode().unwrap();
+    assert_eq!(decoded.mappings.len(), 450_000);
+    assert!(decoded.config.disk);
 }
 
 /// A checksum-consistent 256 MiB sparse file with invalid state must be rejected without
@@ -508,7 +517,7 @@ fn oversized_extent_store_mappings_are_refused_before_allocating() {
         };
         450_000
     ];
-    hdr.extent_stores.push(virtio_extent::persist::State {
+    hdr.extent_stores.push(StoredExtentState::Decoded(virtio_extent::persist::State {
         config: virtio_extent::persist::ConfigState {
             id: "dev0".into(),
             tag: "root".into(),
@@ -529,7 +538,7 @@ fn oversized_extent_store_mappings_are_refused_before_allocating() {
         }),
         mappings,
         frozen: true,
-    });
+    }));
     let err = write(&path, &hdr, b"", b"", &mem, SnapshotRam::Kept).unwrap_err();
     assert!(matches!(err, Error::Snapshot(_)), "expected Snapshot error, got {err:?}");
     assert!(!path.exists(), "refused snapshot must not create target file");
@@ -542,4 +551,155 @@ fn encoder_count_overflow_returns_snapshot_error_instead_of_panicking() {
     let mut enc = Encoder::capped(1024);
     enc.count((u32::MAX as usize) + 1);
     assert!(matches!(enc.finish_checked(), Err(Error::Snapshot(_))));
+}
+
+/// Snapshots declaring more devices than PCI bus 0 holds (31, including Rng + Vsock) are refused
+/// on both bounded and legacy open paths before scanning extent-store bodies (review 374 #2253).
+#[test]
+fn legacy_snapshot_with_impossible_pci_topology_is_refused() {
+    let dir = Dir::new("impossible-pci");
+    let path = dir.0.join("too-many-pci.snap");
+    let mut enc = Encoder::default();
+    let hdr = header(4 << 20);
+    enc.str(&hdr.cpu_fingerprint);
+    enc.u32(hdr.vcpus);
+    enc.u64(hdr.mem_size);
+    enc.count(hdr.layout.regions.len());
+    for r in &hdr.layout.regions {
+        enc.u64(r.start);
+        enc.u64(r.size);
+        enc.u8(kind_code(r.kind));
+    }
+    enc.bool(false); // balloon
+    enc.bool(false); // network
+    enc.count(0); // disks
+    // 2 fixed (Rng + Vsock) + 30 extent stores = 32 > 31 max PCI devices.
+    enc.count(30);
+    // Pad past MAX_STATE_LEN so open_without_ram enters open_legacy_state.
+    let mut payload = enc.finish();
+    payload.resize((MAX_STATE_LEN as usize) + 4096, 0);
+    let digest = Sha256::digest(&payload);
+    let mut file = File::create(&path).unwrap();
+    file.write_all(&MAGIC).unwrap();
+    file.write_all(&FORMAT_VERSION.to_le_bytes()).unwrap();
+    file.write_all(&0u32.to_le_bytes()).unwrap();
+    file.write_all(&(payload.len() as u64).to_le_bytes()).unwrap();
+    file.write_all(&0u64.to_le_bytes()).unwrap();
+    file.write_all(&digest).unwrap();
+    file.write_all(&payload).unwrap();
+    drop(file);
+
+    let err = Snapshot::open_without_ram(&path).unwrap_err();
+    assert!(
+        matches!(&err, Error::Snapshot(m) if m.contains("PCI topology")),
+        "expected PCI topology refusal, got {err:?}"
+    );
+}
+
+/// Two-file split snapshots refuse aliased destinations (including `./` and symlinked parent
+/// dirs) and refuse overwriting existing files so a late failure never splits a snapshot pair
+/// (review 374 #2250, #2256).
+#[test]
+fn split_snapshot_refuses_aliased_and_existing_destinations() {
+    let dir = Dir::new("split-guard");
+    let mem = ram(4 << 20);
+    let hdr = header(4 << 20);
+
+    // Direct aliasing and `./`-normalized aliasing must both be refused before creating files.
+    let same = dir.0.join("same");
+    let same_dot = dir.0.join(".").join("same");
+    let err = write(&same, &hdr, b"", b"a", &mem, SnapshotRam::File(&same_dot)).unwrap_err();
+    assert!(matches!(&err, Error::Snapshot(m) if m.contains("alias")), "got {err:?}");
+    assert!(!same.exists());
+
+    // First split snapshot succeeds; second write to same paths must be refused and preserve pair.
+    let state_path = dir.0.join("snap");
+    let ram_path = dir.0.join("snap.mem");
+    write(&state_path, &hdr, b"", b"first", &mem, SnapshotRam::File(&ram_path)).unwrap();
+    let err =
+        write(&state_path, &hdr, b"", b"second", &mem, SnapshotRam::File(&ram_path)).unwrap_err();
+    assert!(matches!(&err, Error::Snapshot(m) if m.contains("already exists")), "got {err:?}");
+    let opened = Snapshot::open_split(&state_path, &ram_path).unwrap();
+    assert_eq!(opened.state.as_slice(), b"first");
+}
+
+/// When `publish_pair_exclusive` fails to link `state` after `ram` was linked, `ram` is rolled
+/// back cleanly and `state_published` stays false (review 374 #2250, #2252).
+#[test]
+fn publish_pair_exclusive_rolls_back_ram_when_state_link_fails() {
+    let dir = Dir::new("pair-rollback");
+    let state_path = dir.0.join("snap");
+    let ram_path = dir.0.join("snap.mem");
+    let (state_anchor, ram_anchor) = validate_pair_destinations(&state_path, &ram_path).unwrap();
+    let staged_state =
+        StagedFile::create_at_anchor(state_anchor, 0o400, |mut f| f.write_all(b"state")).unwrap();
+    let staged_ram =
+        StagedFile::create_at_anchor(ram_anchor, 0o400, |mut f| f.write_all(b"ram")).unwrap();
+
+    // Race an existing file into place at `state_path` right before publication.
+    std::fs::write(&state_path, b"raced").unwrap();
+
+    let mut state_published = false;
+    let err = publish_pair_exclusive(staged_ram, staged_state, &mut state_published).unwrap_err();
+    assert!(matches!(&err, Error::Snapshot(m) if m.contains("already exists")), "got {err:?}");
+    assert!(!state_published, "state was not published");
+    assert!(!ram_path.exists(), "newly linked RAM must be rolled back when state link fails");
+    assert_eq!(std::fs::read(&state_path).unwrap(), b"raced", "pre-existing file untouched");
+    assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1, "no temporary files left behind");
+}
+
+/// A failed `openat(O_CREAT | O_EXCL)` collision must not unlink a pre-existing entry at that
+/// temporary name (review 374 #2254).
+#[test]
+fn staged_file_collision_does_not_unlink_unowned_entry() {
+    let dir = Dir::new("staged-collision");
+    let dest = dir.0.join("snap");
+    let collide_name = CString::new(".lmsnap.collide.tmp").unwrap();
+    let collide_path = dir.0.join(".lmsnap.collide.tmp");
+    std::fs::write(&collide_path, b"keep-me").unwrap();
+
+    let anchor = DirAnchor::open(&dest).unwrap();
+    let err = StagedFile::create_named_at_anchor(anchor, collide_name, 0o400, |mut f| {
+        f.write_all(b"new").map_err(|source| Error::Io { path: PathBuf::new(), source })
+    })
+    .err()
+    .expect("colliding exclusive create must fail");
+    assert!(
+        matches!(&err, Error::Io { source, .. } if source.kind() == std::io::ErrorKind::AlreadyExists),
+        "got {err:?}"
+    );
+    assert_eq!(std::fs::read(&collide_path).unwrap(), b"keep-me", "pre-existing entry intact");
+}
+
+/// `StagedFile` anchors its parent directory via an open directory descriptor so renaming the
+/// parent directory between staging and publish/drop still publishes or cleans up in the original
+/// directory (review 374 #2255).
+#[test]
+fn staged_file_anchored_to_dir_fd_survives_directory_rename() {
+    let root = Dir::new("anchored-rename");
+    let dir_a = root.0.join("a");
+    let dir_b = root.0.join("b");
+    std::fs::create_dir(&dir_a).unwrap();
+
+    let pub_anchor = DirAnchor::open(&dir_a.join("published")).unwrap();
+    let staged_pub =
+        StagedFile::create_at_anchor(pub_anchor, 0o400, |mut f| f.write_all(b"ok")).unwrap();
+    let drop_anchor = DirAnchor::open(&dir_a.join("aborted")).unwrap();
+    let staged_drop =
+        StagedFile::create_at_anchor(drop_anchor, 0o400, |mut f| f.write_all(b"bye")).unwrap();
+
+    // Move parent directory while staged files are live (simulating a callback moving cwd/paths).
+    std::fs::rename(&dir_a, &dir_b).unwrap();
+
+    let mut state_published = false;
+    staged_pub.publish_replace(&mut state_published).unwrap();
+    assert!(state_published);
+    drop(staged_drop);
+
+    assert_eq!(std::fs::read(dir_b.join("published")).unwrap(), b"ok");
+    assert_eq!(
+        std::fs::read_dir(&dir_b).unwrap().count(),
+        1,
+        "aborted temp file cleaned up inside renamed directory"
+    );
 }
