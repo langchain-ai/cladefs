@@ -58,8 +58,6 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 #[cfg(not(madsim))]
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
-#[cfg(all(target_os = "linux", not(madsim)))]
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -523,7 +521,7 @@ impl DiskImporter {
                     "a tar layer holds one image, which no reference names",
                 )));
             }
-            let file = File::open(source)
+            let (file, _) = super::open_regular_file(source, false)
                 .with_context(|| format!("opening layer {}", source.display()))
                 .map_err(Error::new)?;
             return self.apply_layer(file);
@@ -1529,10 +1527,7 @@ impl DiskImporter {
                 Ok(())
             }
             FileData::HostFile { path, size } => {
-                let mut f = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
+                let (mut f, _) = super::open_regular_file(path, true)
                     .with_context(|| format!("opening {}", path.display()))?;
                 let mut remaining = *size;
                 while remaining > 0 {
@@ -1961,6 +1956,20 @@ impl DiskImporter {
                          use --fs ext4"
                     )));
                 }
+                if path_str.split('/').any(|component| component == "$") {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "unprivileged XFS protofile import does not support path component '$' \
+                         (mkfs.xfs protofile directory terminator) in {path_str:?}; run as root, \
+                         use --fs raw, or use --fs ext4"
+                    )));
+                }
+                if path_str.bytes().any(|b| matches!(b, b'"' | b'\'' | b'\\' | b'#')) {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "unprivileged XFS protofile/xfs_db import does not support quotes, \
+                         backslashes, or '#' in path {path_str:?}; run as root, use --fs raw, or \
+                         use --fs ext4"
+                    )));
+                }
             }
             if let InodeKind::Symlink(target) = &inode.kind {
                 let target_str = std::str::from_utf8(target).map_err(|_| {
@@ -2235,10 +2244,7 @@ impl DiskImporter {
             FileData::HostFile { path, size } => {
                 out.set_len(*size)
                     .map_err(|err| map_xfs_io_err(err, format!("sizing {label:?}")))?;
-                let mut src = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
+                let (mut src, _) = super::open_regular_file(path, true)
                     .with_context(|| format!("opening {}", path.display()))?;
                 let mut offset = 0u64;
                 while offset < *size {
@@ -2618,13 +2624,8 @@ fn stream_sparse_image_to_block_device(
 ) -> anyhow::Result<()> {
     use std::os::fd::AsRawFd as _;
 
-    let file = File::open(image_path)
+    let (file, md) = super::open_regular_file(image_path, false)
         .with_context(|| format!("opening disk image {}", image_path.display()))?;
-    let md =
-        file.metadata().with_context(|| format!("stat disk image {}", image_path.display()))?;
-    if !md.is_file() {
-        return Err(refused(format!("disk image {} is not a regular file", image_path.display())));
-    }
     let blocks = block_device::BlockDevice::open(
         device,
         block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
@@ -3281,6 +3282,101 @@ mod tests {
         imp.apply_layer(cap.as_slice()).unwrap();
         let err = Error::new(imp.materialize_xfs_proto(&dir.path().join("cap.img")).unwrap_err());
         assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{err:#}");
+
+        // Board 15621: unprivileged protofile fallback refuses '$' (mkfs.xfs EOD sentinel) and
+        // characters ambiguous to `xfs_db path` (`"`, `'`, `\`, `#`) upfront with ENOTSUP.
+        for bad_path in ["$", "sub/$", "a\"b", "a'b", "a\\b", "a#b"] {
+            let tar = layer(&[Entry::new(bad_path, Kind::File(b"x"))]).unwrap();
+            let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+            imp.apply_layer(tar.as_slice()).unwrap();
+            let err =
+                Error::new(imp.materialize_xfs_proto(&dir.path().join("bad.img")).unwrap_err());
+            assert_eq!(err.errno(), Some(Errno::ENOTSUP), "path {bad_path:?}: {err:#}");
+        }
+    }
+
+    /// Boards 15614 & 15621: importing from a FIFO (or a HostFile swapped to a FIFO between walk
+    /// and materialization) must fail immediately with `EINVAL` without blocking on `open(2)`.
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn import_paths_reject_fifo_immediately_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("evil.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
+
+        // 1. Direct `open_regular_file` (used by `import_memory_keeping_on`, `apply_source`,
+        //    `stream_sparse_image_to_block_device`, and `HostFile` readers) rejects FIFO immediately.
+        for nofollow in [false, true] {
+            let err = Error::new(crate::import::open_regular_file(&fifo, nofollow).unwrap_err());
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "nofollow={nofollow}: {err:#}");
+        }
+
+        // 2. `import_memory_keeping_on` rejects a FIFO immediately with `EINVAL`.
+        let host = cladefs_core::Host::new();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let mem_err = rt
+            .block_on(crate::import::import_memory_keeping_on(
+                &host,
+                &dir.path().join("mem-cell"),
+                &fifo,
+                1,
+                false,
+                true,
+                local_cell::upload::Options::default(),
+            ))
+            .unwrap_err();
+        assert_eq!(mem_err.errno(), Some(Errno::EINVAL), "import_memory on FIFO: {mem_err:#}");
+
+        // 3. `DiskImporter::apply_path` rejects a FIFO immediately with `EINVAL`.
+        let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+        let src_err = imp.apply_path(&fifo, None).unwrap_err();
+        assert_eq!(src_err.errno(), Some(Errno::EINVAL), "apply_path on FIFO: {src_err:#}");
+
+        // 4. TOCTOU `FileData::HostFile` swapped to a FIFO after directory walk fails immediately
+        //    with `EINVAL` in both tar and sparse materializers (board 15621).
+        let host_dir = dir.path().join("host-dir");
+        std::fs::create_dir(&host_dir).unwrap();
+        let swapped = host_dir.join("swapped");
+        std::fs::write(&swapped, b"hello").unwrap();
+        let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+        imp.apply_host_dir(&host_dir).unwrap();
+        std::fs::remove_file(&swapped).unwrap();
+        let c_swapped = std::ffi::CString::new(swapped.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_swapped` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_swapped.as_ptr(), 0o600) }, 0, "mkfifo swapped failed");
+
+        let mut tar_out = Vec::new();
+        let mut io_buf = vec![0u8; 4096];
+        let tar_err = Error::new(
+            imp.write_file_data_to_tar(
+                &FileData::HostFile { path: swapped.clone(), size: 5 },
+                &mut tar_out,
+                &mut io_buf,
+            )
+            .unwrap_err(),
+        );
+        assert_eq!(tar_err.errno(), Some(Errno::EINVAL), "HostFile tar on FIFO: {tar_err:#}");
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut dst = File::create(dir.path().join("sparse.out")).unwrap();
+            let sparse_err = Error::new(
+                imp.write_sparse_file_data(
+                    &FileData::HostFile { path: swapped, size: 5 },
+                    &mut dst,
+                    &mut io_buf,
+                    "swapped",
+                )
+                .unwrap_err(),
+            );
+            assert_eq!(
+                sparse_err.errno(),
+                Some(Errno::EINVAL),
+                "HostFile sparse on FIFO: {sparse_err:#}"
+            );
+        }
     }
 
     /// Extracts a `BlockDevice` cell's contents into a sparse file so `e2fsck`/`xfs_repair`/

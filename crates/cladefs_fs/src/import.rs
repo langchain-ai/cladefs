@@ -84,6 +84,63 @@ pub async fn import_memory(
     import_memory_keeping_on(host, path.as_ref(), file, tenant, make_version, false, keeping).await
 }
 
+/// Opens `path` as a regular file without blocking on FIFOs (boards 15614, 15621): passes
+/// `O_NONBLOCK` (and `O_NOFOLLOW` when `nofollow` is true) on Unix, verifies `fstat`
+/// `metadata.is_file()` on the opened descriptor, and clears `O_NONBLOCK` via `F_SETFL` before
+/// returning. Maps non-regular files and symlink loops (`ELOOP`) to `Errno::EINVAL` and preserves
+/// `ENOENT` / `EACCES`.
+pub(crate) fn open_regular_file(
+    path: &Path,
+    nofollow: bool,
+) -> anyhow::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let mut flags = libc::O_NONBLOCK;
+        if nofollow {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    let opened = opts.open(path).map_err(|err| {
+        let errno = match err.kind() {
+            std::io::ErrorKind::NotFound => Errno::ENOENT,
+            std::io::ErrorKind::PermissionDenied => Errno::EACCES,
+            _ if err.raw_os_error() == Some(libc::ELOOP) => Errno::EINVAL,
+            _ => Errno::EIO,
+        };
+        anyhow::Error::new(errno).context(format!("{}: {err}", path.display()))
+    })?;
+    let metadata = opened.metadata().with_context(|| format!("stat {}", path.display()))?;
+    if !metadata.is_file() {
+        return Err(refused(format!("{} is not a regular file", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd as _;
+        let fd = opened.as_raw_fd();
+        // SAFETY: `fd` is an open regular file descriptor owned by `opened`.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(anyhow::Error::new(Errno::EIO)
+                .context(format!("{}: fcntl(F_GETFL): {err}", path.display())));
+        }
+        if (flags & libc::O_NONBLOCK) != 0 {
+            // SAFETY: `fd` is an open regular file descriptor owned by `opened`; clearing
+            // `O_NONBLOCK` restores normal blocking reads now that `is_file()` is verified.
+            if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+                let err = std::io::Error::last_os_error();
+                return Err(anyhow::Error::new(Errno::EIO)
+                    .context(format!("{}: fcntl(F_SETFL): {err}", path.display())));
+            }
+        }
+    }
+    Ok((opened, metadata))
+}
+
 /// cladefs: makes a memory cell at `path` on `host` as [`import_memory`] does, of `tenant`'s, kept
 /// as `keeping` says (board 11222); when `ephemeral` is true, creates a standalone host-local
 /// ephemeral memory cell with zero bucket uploads (`make_version` must be false).
@@ -102,21 +159,7 @@ pub async fn import_memory_keeping_on(
     let page = cladefs_core::OpenCell::BLOCK_SIZE as u64;
     let source_path = file.to_owned();
     let (mut source, size) = local_cell::upload::blocking(move || -> Result<_, Error> {
-        let opened = std::fs::File::open(&source_path).map_err(|err| {
-            let errno = match err.kind() {
-                std::io::ErrorKind::NotFound => Errno::ENOENT,
-                std::io::ErrorKind::PermissionDenied => Errno::EACCES,
-                _ => Errno::EIO,
-            };
-            Error::new(
-                anyhow::Error::new(errno).context(format!("{}: {err}", source_path.display())),
-            )
-        })?;
-        let metadata = opened.metadata().map_err(Error::new)?;
-        if !metadata.is_file() {
-            return Err(Error::new(Errno::EINVAL)
-                .context(format!("{} is not a regular file", source_path.display())));
-        }
+        let (opened, metadata) = open_regular_file(&source_path, false).map_err(Error::new)?;
         let size = metadata.len();
         if size == 0 || !size.is_multiple_of(page) {
             return Err(Error::new(Errno::EINVAL).context(format!(
