@@ -169,7 +169,7 @@ impl EventsRunner {
                         log::info!(
                             "cladefsd: advanced storage-version ratchet (storage={}, fxfs={})",
                             gates.storage,
-                            gates.fxfs
+                            gates.removed_fxfs
                         );
                     }
                     Ok(false) => {}
@@ -656,7 +656,7 @@ mod tests {
             // without panicking or corrupting the daemon's active ratchet.
             let future = formats::Gates {
                 storage: formats::gates::CURRENT_STORAGE + 1,
-                fxfs: formats::gates::CURRENT_FXFS,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
             };
             bucket_cell::bucket::overwrite(
                 &*home,

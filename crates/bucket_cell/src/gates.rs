@@ -23,7 +23,10 @@ async fn has_objects(bucket: &impl Bucket) -> Result<bool, Error> {
 }
 
 fn pre_ratchet_gates() -> Gates {
-    Gates { storage: formats::gates::OLDEST_STORAGE, fxfs: formats::gates::OLDEST_FXFS }
+    Gates {
+        storage: formats::gates::OLDEST_STORAGE,
+        removed_fxfs: formats::gates::OLDEST_REMOVED_FXFS,
+    }
 }
 
 /// Reads and decodes [`layout::FORMATS`] from `bucket`, or `Ok(None)` if not yet created.
@@ -70,7 +73,8 @@ pub async fn spread(gates: Gates, bucket: &impl Bucket) -> Result<(), Error> {
     loop {
         match get_versioned(bucket).await? {
             Some((existing, _))
-                if existing.storage >= gates.storage && existing.fxfs >= gates.fxfs =>
+                if existing.storage >= gates.storage
+                    && existing.removed_fxfs >= gates.removed_fxfs =>
             {
                 return Ok(());
             }
@@ -89,17 +93,17 @@ pub async fn spread(gates: Gates, bucket: &impl Bucket) -> Result<(), Error> {
     }
 }
 
-/// Monotonically advances the bucket's [`layout::FORMATS`] ratchet for `storage` and/or `fxfs`
-/// using CAS create/update. Returns `(resulting_gates, changed)`.
+/// Monotonically advances the bucket's [`layout::FORMATS`] ratchet for `storage` and/or
+/// `removed_fxfs` using CAS create/update. Returns `(resulting_gates, changed)`.
 pub async fn ratchet(
     bucket: &impl Bucket,
     storage: Option<u32>,
-    fxfs: Option<u32>,
+    removed_fxfs: Option<u32>,
 ) -> Result<(Gates, bool), Error> {
     loop {
         match get_versioned(bucket).await? {
             Some((current, version)) => {
-                let (next, changed) = current.ratchet(storage, fxfs)?;
+                let (next, changed) = current.ratchet(storage, removed_fxfs)?;
                 if !changed {
                     return Ok((current, false));
                 }
@@ -111,7 +115,7 @@ pub async fn ratchet(
             None => {
                 let base =
                     if has_objects(bucket).await? { pre_ratchet_gates() } else { Gates::current() };
-                let (next, _) = base.ratchet(storage, fxfs)?;
+                let (next, _) = base.ratchet(storage, removed_fxfs)?;
                 match bucket::create(bucket, layout::FORMATS, next.encode()).await? {
                     Created::Created(_) => return Ok((next, true)),
                     Created::Exists(_) => continue,
@@ -127,7 +131,7 @@ pub async fn ratchet(
 /// - If `formats` exists: validates it against this build (failing hard if either knob was
 ///   ratcheted past what this build supports) and loads it into `ratchet`.
 /// - If `formats` is absent on a non-empty (pre-ratchet) bucket: pins `ratchet` to
-///   `OLDEST_STORAGE`/`OLDEST_FXFS` so pre-ratchet buckets stay compatible with older builds until
+///   `OLDEST_STORAGE`/`OLDEST_REMOVED_FXFS` so pre-ratchet buckets stay compatible with older builds until
 ///   an operator explicitly ratchets forward (board 15048, review 241 finding 1246).
 /// - If `formats` is absent on a completely empty bucket: leaves `ratchet` at `Gates::current()`.
 pub async fn load_for_host(
@@ -173,7 +177,7 @@ pub(crate) async fn load_once_for_host(
 /// Single-shot version of [`load_for_host`] for URL-opened buckets (`host_cell::bucket_on`,
 /// board 15226): asks once without retrying forever on unreachable URLs, fails hard on
 /// future-ratcheted or corrupt `formats`, pins non-empty pre-ratchet buckets to
-/// `OLDEST_STORAGE`/`OLDEST_FXFS`, and leaves brand-new empty buckets at `Gates::current()`.
+/// `OLDEST_STORAGE`/`OLDEST_REMOVED_FXFS`, and leaves brand-new empty buckets at `Gates::current()`.
 #[cfg(feature = "full")]
 pub async fn load_once_or_empty(
     bucket: &impl Bucket,
@@ -314,7 +318,7 @@ mod tests {
             let future_bucket = memory();
             let future = Gates {
                 storage: formats::gates::CURRENT_STORAGE + 1,
-                fxfs: formats::gates::CURRENT_FXFS,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
             };
             bucket::create(&future_bucket, layout::FORMATS, future.encode()).await.unwrap();
             let ratchet = Ratchet::current();

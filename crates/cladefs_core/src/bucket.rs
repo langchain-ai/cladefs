@@ -165,10 +165,11 @@ pub fn bucket_formats(url: &str) -> Result<Option<formats::Gates>, crate::Error>
 pub fn ratchet_bucket(
     url: &str,
     storage: Option<u32>,
-    fxfs: Option<u32>,
+    removed_fxfs: Option<u32>,
 ) -> Result<(formats::Gates, bool), crate::Error> {
     let bucket = crate::host_cell::bucket(url).map_err(crate::Error::new)?;
-    let (gates, changed) = on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, fxfs))?;
+    let (gates, changed) =
+        on_buckets(bucket_cell::gates::ratchet(&*bucket, storage, removed_fxfs))?;
     // Advance this process's cached ratchet for `url` immediately too (review 288 finding 1653).
     let _ = bucket_cell::Bucket::ratchet(&*bucket).advance(gates);
     if let Some(registry) = on_buckets(bucket_cell::identity::registry(&*bucket))? {
@@ -1641,7 +1642,7 @@ mod tests {
             &path,
             1 << 30,
             crate::host_cell::CellOf::Named(bucket_cell::layout::test_cell(7)),
-            bucket_cell::cell::Kind::Fxfs,
+            bucket_cell::cell::Kind::RemovedFxfs,
             Some(&url_of(&bucket)),
             options,
         )

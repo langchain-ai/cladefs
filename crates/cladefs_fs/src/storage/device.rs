@@ -612,7 +612,7 @@ mod tests {
             cladefs_core::Host::process(),
             &path,
             (64 * MIB as u64, 5),
-            bucket_cell::cell::Kind::Fxfs,
+            bucket_cell::cell::Kind::RemovedFxfs,
             true,
             keeping,
         )

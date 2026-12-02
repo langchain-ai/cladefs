@@ -115,7 +115,7 @@ RUN apk add --no-cache e2fsprogs util-linux
 mod guest {
     use super::*;
     use crate::Test;
-    use crate::guest_fxfs::is_dax;
+    use crate::guest_dax::is_dax;
     use nix::libc;
     use std::ffi::CString;
     use std::fs;

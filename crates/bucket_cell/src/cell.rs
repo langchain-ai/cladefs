@@ -15,10 +15,11 @@ use futures::{Stream, StreamExt as _};
 use serde::{Deserialize, Serialize};
 
 /// What a cell holds, which says what opens it (doc-20).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
-    /// An Fxfs filesystem.
-    Fxfs,
+    /// Retired Fxfs filesystem cell (removed per hotbed question 673; discriminant 0 and on-disk
+    /// name `"fxfs"` are retained only to decode pre-removal heads and cell descriptions).
+    RemovedFxfs,
     /// A database of `sqlite_cladefs`.
     Sqlite,
     /// A VM's memory: a `block_device` whose contents are its image (TASK-456).
@@ -28,11 +29,21 @@ pub enum Kind {
     Disk,
 }
 
+// Discriminant 0 was frozen in `formats/bucket-layout/37/fingerprint` under its pre-removal Rust
+// variant name `Fxfs`. Bincode encodes enum variants by discriminant index (0..=3), so renaming
+// `Kind::Fxfs` to `Kind::RemovedFxfs` is wire-identical while keeping the frozen v37 fingerprint
+// string unchanged (doc-28).
+impl TypeFingerprint for Kind {
+    fn fingerprint() -> String {
+        "enum {Fxfs,Sqlite,Memory,Disk}".to_owned()
+    }
+}
+
 impl Kind {
-    /// Its name, as a cell's description says it: `fxfs`, `sqlite`, `memory` or `disk`.
+    /// Its name, as a cell's description says it: `fxfs` (retired), `sqlite`, `memory` or `disk`.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Fxfs => "fxfs",
+            Self::RemovedFxfs => "fxfs",
             Self::Sqlite => "sqlite",
             Self::Memory => "memory",
             Self::Disk => "disk",
@@ -41,7 +52,7 @@ impl Kind {
 
     /// The kind `name` names ([`Kind::name`]).
     pub fn named(name: &str) -> Option<Self> {
-        [Self::Fxfs, Self::Sqlite, Self::Memory, Self::Disk]
+        [Self::RemovedFxfs, Self::Sqlite, Self::Memory, Self::Disk]
             .into_iter()
             .find(|kind| kind.name() == name)
     }
@@ -52,6 +63,7 @@ impl Kind {
 /// `TypeFingerprint`s stay identical and v31..=v36 decoders reject `Kind::Disk` discriminants.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
 pub(crate) enum KindV1 {
+    /// Frozen v31..=v36 discriminant 0; decodes into [`Kind::RemovedFxfs`].
     Fxfs,
     Sqlite,
     Memory,
@@ -60,7 +72,7 @@ pub(crate) enum KindV1 {
 impl KindV1 {
     pub(crate) fn into_current(self) -> Kind {
         match self {
-            Self::Fxfs => Kind::Fxfs,
+            Self::Fxfs => Kind::RemovedFxfs,
             Self::Sqlite => Kind::Sqlite,
             Self::Memory => Kind::Memory,
         }
@@ -68,7 +80,7 @@ impl KindV1 {
 
     pub(crate) fn try_from_current(kind: Kind) -> Option<Self> {
         match kind {
-            Kind::Fxfs => Some(Self::Fxfs),
+            Kind::RemovedFxfs => Some(Self::Fxfs),
             Kind::Sqlite => Some(Self::Sqlite),
             Kind::Memory => Some(Self::Memory),
             Kind::Disk => None,
@@ -196,5 +208,14 @@ mod tests {
                 "list-delimited tenants/0000000000003/cells/".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn removed_fxfs_preserves_wire_name_and_v1_discriminant() {
+        assert_eq!(Kind::RemovedFxfs.name(), "fxfs");
+        assert_eq!(Kind::named("fxfs"), Some(Kind::RemovedFxfs));
+        assert_eq!(KindV1::Fxfs.into_current(), Kind::RemovedFxfs);
+        assert_eq!(KindV1::try_from_current(Kind::RemovedFxfs), Some(KindV1::Fxfs));
+        assert_eq!(layout::encode(&Kind::RemovedFxfs), layout::encode(&KindV1::Fxfs));
     }
 }

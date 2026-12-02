@@ -26,7 +26,7 @@ const OPTIONS: Options = Options {
 fn create(path: &Path) -> local_cell::LocalCell<HostDir> {
     std::fs::create_dir(path).unwrap();
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-    create_host(path, description, "memory:///host", bucket_cell::cell::Kind::Fxfs).unwrap();
+    create_host(path, description, "memory:///host", bucket_cell::cell::Kind::RemovedFxfs).unwrap();
     let cell = LocalCell::recover_unmade(HostDir::new(path).unwrap()).unwrap();
     let cell = cell.open(OPTIONS, Opening::new(CELL)).unwrap();
     cell.made().unwrap();
@@ -119,7 +119,8 @@ async fn cells_unmade_refuse_to_open() {
     let cell = host_fs::may_block(|| {
         std::fs::create_dir(&path).unwrap();
         let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
-        create_host(&path, description, "memory:///host", bucket_cell::cell::Kind::Fxfs).unwrap();
+        create_host(&path, description, "memory:///host", bucket_cell::cell::Kind::RemovedFxfs)
+            .unwrap();
         let making = LocalCell::recover_unmade(HostDir::new(&path).unwrap()).unwrap();
         making.open(OPTIONS, Opening::new(CELL)).unwrap()
     });
@@ -150,8 +151,9 @@ fn cells_whose_file_system_cant_bypass_the_page_cache_fail() {
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
     let scenario = fail::FailScenario::setup();
     fail::cfg("direct::bypass", "return").unwrap();
-    let err = create_host(&path, description, "memory:///host", bucket_cell::cell::Kind::Fxfs)
-        .unwrap_err();
+    let err =
+        create_host(&path, description, "memory:///host", bucket_cell::cell::Kind::RemovedFxfs)
+            .unwrap_err();
     scenario.teardown();
     let refused = format!(
         "{}: its file system can't bypass the host's page cache (O_DIRECT, F_NOCACHE): {}",
@@ -215,7 +217,7 @@ fn ephemeral_local_checkpoint_respects_storage_v1_ratchet() {
     let bhost = bucket_cell::Host::new();
     bhost
         .ratchet()
-        .load(formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS })
+        .load(formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS })
         .unwrap();
     let lhost = local_cell::Host::with_bucket(bhost);
     let description = Description { block_size: BLOCK as u32, capacity: 1 << 20, cell: CELL };
@@ -225,7 +227,7 @@ fn ephemeral_local_checkpoint_respects_storage_v1_ratchet() {
         &path,
         description,
         "memory:///v1",
-        bucket_cell::cell::Kind::Fxfs,
+        bucket_cell::cell::Kind::RemovedFxfs,
         &checkpoint,
         bucket_cell::testing::encrypting(CELL),
         |_| Ok(()),

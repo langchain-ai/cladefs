@@ -2415,7 +2415,7 @@ mod tests {
         let cell_id = layout::test_cell(42);
         lifecycle::create(&*cold, cell_id, 1).await.unwrap();
         let desc = Description { block_size: 4096, capacity: 1 << 30, cell: cell_id };
-        let kind = bucket_cell::cell::Kind::Fxfs;
+        let kind = bucket_cell::cell::Kind::RemovedFxfs;
 
         // Writer 1 in AZ 1: interval = MAX so cold bucket receives zero segment uploads!
         let dir1 = MemDir::new();
@@ -3744,7 +3744,7 @@ mod tests {
             let v1_ratchet = Arc::new(
                 formats::Ratchet::from_gates(formats::Gates {
                     storage: 1,
-                    fxfs: formats::gates::CURRENT_FXFS,
+                    removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
                 })
                 .unwrap(),
             );

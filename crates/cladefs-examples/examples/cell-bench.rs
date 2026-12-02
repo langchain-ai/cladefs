@@ -406,7 +406,7 @@ impl Host {
         let tenant = Self::ENCRYPTED;
         let cell = local_cell::CellId { tenant, id };
         let description = Description { block_size: BLOCK as u32, capacity: 64 << 30, cell };
-        let kind = bucket_cell::cell::Kind::Fxfs;
+        let kind = bucket_cell::cell::Kind::Disk;
         LocalCell::make(&dir, description, Some("memory:///bench"), Some(kind)).unwrap();
         let making = bucket_cell::lifecycle::create(&*self.bucket, cell, id);
         making.await.unwrap();

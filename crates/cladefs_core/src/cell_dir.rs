@@ -328,7 +328,7 @@ mod tests {
             to.path(),
             description,
             "memory:///cells",
-            bucket_cell::cell::Kind::Fxfs,
+            bucket_cell::cell::Kind::RemovedFxfs,
             |making| Ok(inherit(from.path(), 4, &older, making)?),
         );
         made.unwrap();
@@ -357,7 +357,7 @@ mod tests {
         let first = crate::OpenCell::create_at_version_with_on(
             host,
             &to,
-            ("memory:///cells", bucket_cell::cell::Kind::Fxfs),
+            ("memory:///cells", bucket_cell::cell::Kind::RemovedFxfs),
             desc,
             1,
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),
@@ -372,7 +372,7 @@ mod tests {
         crate::OpenCell::create_at_version_with_on(
             host,
             &to,
-            ("memory:///cells", bucket_cell::cell::Kind::Fxfs),
+            ("memory:///cells", bucket_cell::cell::Kind::RemovedFxfs),
             desc,
             1,
             || inherit_public_on(host.local(), &from, &to).map_err(crate::Error::new),

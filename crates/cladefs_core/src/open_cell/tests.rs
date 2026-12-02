@@ -2154,7 +2154,7 @@ async fn take_in_bucket(
         path,
         capacity,
         of,
-        bucket_cell::cell::Kind::Fxfs,
+        bucket_cell::cell::Kind::RemovedFxfs,
         Some(bucket),
         keeping.clone(),
     )

@@ -4497,7 +4497,7 @@ async fn reopened_ephemeral_cell_does_not_regress_next_sequence_into_spent() {
         &dir,
         description,
         Some("memory:///p"),
-        Some(local_cell::Kind::Fxfs),
+        Some(local_cell::Kind::RemovedFxfs),
         &checkpoint,
         keys.encrypting(),
         |_| Ok(()),

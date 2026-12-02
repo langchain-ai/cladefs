@@ -1414,7 +1414,8 @@ mod tests {
         let child_in_1 = layout::CellId { tenant: 1, id: (1u64 << 48) | 7 };
         block_on(async {
             crate::identity::format(&home.objects, &Default::default()).await.unwrap();
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates =
+                formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             crate::bucket::create(&member.objects, layout::FORMATS, v1_gates.encode())
                 .await
                 .unwrap();
@@ -1504,7 +1505,8 @@ mod tests {
         let member = Arc::new(Scripted::new(""));
         block_on(async {
             crate::identity::format(&home.objects, &Default::default()).await.unwrap();
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates =
+                formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             crate::bucket::create(&member.objects, layout::FORMATS, v1_gates.encode())
                 .await
                 .unwrap();

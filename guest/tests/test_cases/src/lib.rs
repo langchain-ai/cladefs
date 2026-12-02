@@ -25,10 +25,8 @@ mod test_live_migration_full;
 use test_live_migration_full::{TestLiveMigrationEphemeralMultiHop, TestLiveMigrationOversizedRam};
 mod test_extent_guest;
 use test_extent_guest::{TestExtentGuestBadConfig, TestExtentGuestOtherVersion};
-mod test_fxfs_guest_pgbench;
-use test_fxfs_guest_pgbench::{
-    Database as PgbenchDatabase, Probe, Storage as PgbenchStorage, TestFxfsGuestPgbench,
-};
+mod test_pgbench;
+use test_pgbench::{Database as PgbenchDatabase, Probe, Storage as PgbenchStorage, TestPgbench};
 mod test_runner_deadlock;
 use test_runner_deadlock::TestRunnerDeadlock;
 
@@ -41,7 +39,7 @@ mod kernel_log;
 
 // Guest helpers shared by DAX disk tests (STATX_ATTR_DAX and host vsock coordination).
 #[cfg(feature = "guest")]
-mod guest_fxfs;
+mod guest_dax;
 
 // cladefs: the loop-device baseline's disk keeps what a guest fsyncs (TASK-350.1).
 #[cfg(any(feature = "host", target_os = "linux"))]
@@ -205,76 +203,74 @@ pub fn test_cases() -> Vec<TestCase> {
         TestCase::new(
             "pgbench-xfs-dax-disk",
             &[Tag::E2e, Tag::Nightly, Tag::Bench, Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)),
+            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk)),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-forked",
             &[Tag::PerfSingle],
             Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)
-                    .with_database(PgbenchDatabase::Forked),
+                TestPgbench::on(PgbenchStorage::XfsDaxDisk).with_database(PgbenchDatabase::Forked),
             ),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-density",
             &[Tag::PerfDensity],
             Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk)
-                    .with_database(PgbenchDatabase::Density),
+                TestPgbench::on(PgbenchStorage::XfsDaxDisk).with_database(PgbenchDatabase::Density),
             ),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-profile",
             &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Profile)),
+            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Profile)),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-locks",
             &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Locks)),
+            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk).probed(Probe::Locks)),
         ),
         TestCase::new(
             "pgbench-xfs-dax-disk-nofsync",
             &[Tag::Manual],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::XfsDaxDisk).without_fsync()),
+            Box::new(TestPgbench::on(PgbenchStorage::XfsDaxDisk).without_fsync()),
         ),
         TestCase::new(
             "pgbench-ext4-dax-disk",
             &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxDisk)),
         ),
         TestCase::new(
             "pgbench-ext4-dax-disk-density",
             &[Tag::PerfDensity],
             Box::new(
-                TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxDisk)
+                TestPgbench::on(PgbenchStorage::Ext4DaxDisk)
                     .with_database(PgbenchDatabase::Density),
             ),
         ),
         TestCase::new(
             "pgbench-ext4-dax-pmem",
             &[Tag::Bench, Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4DaxPmem)),
         ),
         TestCase::new(
             "pgbench-ext4-blk-unsafe",
             &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4BlkUnsafe)),
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4BlkUnsafe)),
         ),
         TestCase::new(
             "pgbench-ext4-blk-writeback",
             &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4BlkWriteback)),
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4BlkWriteback)),
         ),
         TestCase::new(
             "pgbench-ext4-loop-writeback",
             &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4LoopWriteback)),
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4LoopWriteback)),
         ),
         TestCase::new(
             "pgbench-ext4-loop-unsafe",
             &[Tag::PerfSingle],
-            Box::new(TestFxfsGuestPgbench::on(PgbenchStorage::Ext4LoopUnsafe)),
+            Box::new(TestPgbench::on(PgbenchStorage::Ext4LoopUnsafe)),
         ),
         TestCase::new("runner-deadlock", &[Tag::Manual], Box::new(TestRunnerDeadlock)),
         TestCase::new(

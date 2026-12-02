@@ -352,7 +352,7 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
             log::info!(
                 "cladefsd: loaded home bucket format gates (storage={}, fxfs={})",
                 gates.storage,
-                gates.fxfs
+                gates.removed_fxfs
             );
             Ok(())
         }
@@ -371,7 +371,7 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
                      pre-ratchet defaults (storage={}, fxfs={}); run `cladefsctl ratchet URL` \
                      once all nodes are upgraded",
                     gates.storage,
-                    gates.fxfs
+                    gates.removed_fxfs
                 );
             }
             Ok(())

@@ -877,7 +877,7 @@ mod tests {
                 capacity: 1 << 20,
                 cell: bucket_cell::layout::test_cell(3),
             };
-            create_host(&path, description, BUCKET, bucket_cell::cell::Kind::Fxfs).unwrap();
+            create_host(&path, description, BUCKET, bucket_cell::cell::Kind::RemovedFxfs).unwrap();
             let cell = LocalCell::recover_unmade(HostDir::new(&path).unwrap()).unwrap();
             let cell = cell
                 .open(Options::default(), crate::Opening::new(bucket_cell::layout::test_cell(3)))

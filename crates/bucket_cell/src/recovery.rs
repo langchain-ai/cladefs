@@ -2678,7 +2678,7 @@ mod tests {
             );
             let pkeys =
                 PromoteKeys { owner: 0xbeef, kek: Some(kek), deks: vec![dek], inherited: vec![] };
-            lifecycle::promote_ephemeral(&*bucket, cell, Kind::Fxfs, None, 1, &pkeys)
+            lifecycle::promote_ephemeral(&*bucket, cell, Kind::RemovedFxfs, None, 1, &pkeys)
                 .await
                 .unwrap();
 

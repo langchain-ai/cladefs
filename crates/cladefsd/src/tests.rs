@@ -9678,7 +9678,7 @@ fn promote_ephemeral_review_241_daemon_regressions() {
         .host
         .bucket_host()
         .ratchet()
-        .load(formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS })
+        .load(formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS })
         .unwrap();
     assert_eq!(
         crate::peers::formats_for_host(&daemon.host).bucket_layout,
@@ -9691,7 +9691,7 @@ fn promote_ephemeral_review_241_daemon_regressions() {
         &gated_path,
         1 << 24,
         0,
-        Kind::Fxfs,
+        Kind::RemovedFxfs,
         &cladefs_core::host_cell::keeping_on(&daemon.host).unwrap(),
     ))
     .unwrap();
@@ -10054,15 +10054,15 @@ fn closed_disk_cell_resize_grows_block_device() {
     });
 }
 
-/// Hotbed review 292 finding 1692: the VM wire refuses both persistent and ephemeral `Kind::Fxfs`
+/// Hotbed review 292 finding 1692: the VM wire refuses both persistent and ephemeral `Kind::RemovedFxfs`
 /// cell creation with `ENOTSUP` against absent paths, allocating no cell directory.
 #[test]
 fn vm_wire_refuses_new_fxfs_cells_at_absent_paths() {
     host();
     let dir = tempfile::tempdir().unwrap();
     for (name, opening) in [
-        ("persistent", Opening::Create(64 << 20, Kind::Fxfs)),
-        ("ephemeral", Opening::CreateEphemeral(64 << 20, Kind::Fxfs)),
+        ("persistent", Opening::Create(64 << 20, Kind::RemovedFxfs)),
+        ("ephemeral", Opening::CreateEphemeral(64 << 20, Kind::RemovedFxfs)),
     ] {
         let cell_path = dir.path().join(name);
         let (stream, server) = UnixStream::pair().unwrap();
@@ -10070,7 +10070,7 @@ fn vm_wire_refuses_new_fxfs_cells_at_absent_paths() {
             std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
         let err = CellClient::over(stream, &cell_path, opening)
             .err()
-            .expect("expected ENOTSUP for retired Kind::Fxfs wire creation");
+            .expect("expected ENOTSUP for retired Kind::RemovedFxfs wire creation");
         assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{name}: {err:#}");
         assert!(!cell_path.exists(), "{name}: refused wire open must not create cell directory");
         served.join().unwrap();

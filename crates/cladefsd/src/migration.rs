@@ -3901,7 +3901,7 @@ pub(super) mod target {
                 &dir,
                 desc,
                 Some("memory:///cells"),
-                Some(bucket_cell::cell::Kind::Fxfs),
+                Some(bucket_cell::cell::Kind::RemovedFxfs),
                 &checkpoint,
                 keys.encrypting(),
                 |_| Ok(()),
@@ -4430,7 +4430,7 @@ pub(super) mod target {
                     src,
                     1 << 20,
                     1,
-                    bucket_cell::cell::Kind::Fxfs,
+                    bucket_cell::cell::Kind::RemovedFxfs,
                     &keeping,
                 ))
                 .unwrap();

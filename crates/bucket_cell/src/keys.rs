@@ -2648,10 +2648,10 @@ mod tests {
         let (_dir, counted, kms) = kms();
         let bucket = Direct(SimBucket::new());
         block_on(lifecycle::create(&bucket, TEST_CELL, 1)).unwrap();
-        let (held, _) = taken(&bucket, &kms, TEST_CELL, 5, Some(cell::Kind::Fxfs));
+        let (held, _) = taken(&bucket, &kms, TEST_CELL, 5, Some(cell::Kind::RemovedFxfs));
         let [kek] = &held.head.keks[..] else { panic!("{:?}", held.head.keks) };
         assert_eq!((kek.generation, held.head.deks.len()), (FIRST, 1));
-        assert_eq!(held.head.kind, Some(cell::Kind::Fxfs));
+        assert_eq!(held.head.kind, Some(cell::Kind::RemovedFxfs));
         assert_eq!((counted.wraps(), counted.unwraps()), (1, 0));
         let head = || block_on(head::get(&bucket, TEST_CELL)).unwrap().unwrap();
         assert_eq!(head(), held.head);

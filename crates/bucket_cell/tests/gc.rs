@@ -643,7 +643,7 @@ fn sweeps_write_json_report_and_extended_prometheus_metrics() {
         report.formats.bucket_gates,
         Some(bucket_cell::gc_metrics::BucketGates {
             storage: formats::gates::CURRENT_STORAGE,
-            fxfs: formats::gates::CURRENT_FXFS,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
         })
     );
     assert_eq!(report.formats.head_versions.get(&bucket_cell::layout::FORMAT.current), Some(&2));

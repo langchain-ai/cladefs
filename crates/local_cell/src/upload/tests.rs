@@ -71,7 +71,7 @@ async fn open_cells_take_their_cells_and_are_fenced_with_them() {
         Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "").unrouted());
     let dir = MemDir::new();
     let description = Description { block_size: 4096, capacity: 1 << 30, cell: CELL };
-    let kind = bucket_cell::cell::Kind::Fxfs;
+    let kind = bucket_cell::cell::Kind::RemovedFxfs;
     LocalCell::make(&dir, description, Some("memory:///cells"), Some(kind)).unwrap();
     lifecycle::create(&*bucket, CELL, 1).await.unwrap();
     let options = Options { token: 5, ..Options::default() };
@@ -83,7 +83,7 @@ async fn open_cells_take_their_cells_and_are_fenced_with_them() {
     cell.made().unwrap();
     let head = bucket_cell::head::get(&*bucket, CELL).await.unwrap().unwrap();
     assert_eq!((head.epoch, head.holder, head.token), (1, 1, 5));
-    assert_eq!(head.kind, Some(bucket_cell::cell::Kind::Fxfs));
+    assert_eq!(head.kind, Some(bucket_cell::cell::Kind::RemovedFxfs));
 
     cell.write(ExtentId::new(CELL.id, 1), 0, &[1; 4096]).await.unwrap();
     cell.commit(None).await.unwrap();
@@ -1938,7 +1938,8 @@ async fn routed_member_cell_upload_must_respect_member_storage_gate() {
     let home = Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
     bucket_cell::identity::format(&*home, &Default::default()).await.unwrap();
     let member = Arc::new(ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), ""));
-    let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+    let v1_gates =
+        formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
     member
         .put(layout::FORMATS, v1_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
         .await

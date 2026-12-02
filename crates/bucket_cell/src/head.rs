@@ -516,31 +516,37 @@ mod tests {
     fn check_takeable_rejects_unwritable_and_stale_heads() {
         let mut head = Head::of(crate::record::Made::Root, 1);
         head.token = 5;
-        head.kind = Some(Kind::Fxfs);
-        assert_eq!(check_takeable(CELL, &head, 5, Some(Kind::Fxfs), false), Ok(Some(Kind::Fxfs)));
-        assert_eq!(check_takeable(CELL, &head, 4, Some(Kind::Fxfs), false), Err(Error::Stale));
+        head.kind = Some(Kind::RemovedFxfs);
+        assert_eq!(
+            check_takeable(CELL, &head, 5, Some(Kind::RemovedFxfs), false),
+            Ok(Some(Kind::RemovedFxfs))
+        );
+        assert_eq!(
+            check_takeable(CELL, &head, 4, Some(Kind::RemovedFxfs), false),
+            Err(Error::Stale)
+        );
         assert_eq!(
             check_takeable(CELL, &head, 5, Some(Kind::Sqlite), false),
-            Err(Error::OtherKind(Kind::Fxfs.name()))
+            Err(Error::OtherKind(Kind::RemovedFxfs.name()))
         );
         let deleted = Head { epoch: Head::FINAL, ..head.clone() };
         assert_eq!(
-            check_takeable(CELL, &deleted, 10, Some(Kind::Fxfs), false),
+            check_takeable(CELL, &deleted, 10, Some(Kind::RemovedFxfs), false),
             Err(Error::Deleted)
         );
         let shredded = Head { shredded: true, ..head.clone() };
         assert!(matches!(
-            check_takeable(CELL, &shredded, 10, Some(Kind::Fxfs), false),
+            check_takeable(CELL, &shredded, 10, Some(Kind::RemovedFxfs), false),
             Err(Error::Kms(_))
         ));
         let promoting = Head { promoting: Some(7), ..head.clone() };
         assert_eq!(
-            check_takeable(CELL, &promoting, 10, Some(Kind::Fxfs), false),
+            check_takeable(CELL, &promoting, 10, Some(Kind::RemovedFxfs), false),
             Err(Error::Stale)
         );
         assert_eq!(
-            check_takeable(CELL, &promoting, 10, Some(Kind::Fxfs), true),
-            Ok(Some(Kind::Fxfs))
+            check_takeable(CELL, &promoting, 10, Some(Kind::RemovedFxfs), true),
+            Ok(Some(Kind::RemovedFxfs))
         );
         let forking = Head::of(
             crate::record::Made::Forking {
@@ -549,7 +555,10 @@ mod tests {
             },
             1,
         );
-        assert_eq!(check_takeable(CELL, &forking, 10, Some(Kind::Fxfs), false), Err(Error::NoCell));
+        assert_eq!(
+            check_takeable(CELL, &forking, 10, Some(Kind::RemovedFxfs), false),
+            Err(Error::NoCell)
+        );
     }
 
     /// Reproducer: `<C>head` is unauthenticated bincode decoded by `Head::decode` without bounding

@@ -452,7 +452,7 @@ pub async fn poll_cached_gates_on(host: &crate::Host) {
                     log::info!(
                         "cladefs: advanced format gates for {url} (storage={}, fxfs={})",
                         gates.storage,
-                        gates.fxfs
+                        gates.removed_fxfs
                     );
                 }
                 Ok(false) => {}
@@ -897,8 +897,8 @@ pub async fn create_unmade_with_kind_on(
                         expected_kind,
                         false,
                     )?;
-                    let kind =
-                        expected_kind.unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::Fxfs));
+                    let kind = expected_kind
+                        .unwrap_or_else(|| head.kind.unwrap_or(cell::Kind::RemovedFxfs));
                     check_disk_gate(kind)?;
                     create_dir()?;
                     created_dir = true;
@@ -1998,7 +1998,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store");
         let made =
-            create_unmade(&path, MIB, new(), cell::Kind::Fxfs, None, keeping().unwrap()).await;
+            create_unmade(&path, MIB, new(), cell::Kind::RemovedFxfs, None, keeping().unwrap())
+                .await;
         let cell = made.unwrap().local.description().cell;
         assert!(host_fs::may_block(|| unmade(&path)));
         let refused = open(&path, keeping().unwrap()).await.err().unwrap();
@@ -2072,9 +2073,15 @@ mod tests {
         let (one, two) = (dir.path().join("one"), dir.path().join("two"));
         let url = format!("memory:///new-cells-{}", std::process::id());
         let made = async |path: &Path, of| {
-            let made =
-                create_unmade(path, MIB, of, cell::Kind::Fxfs, Some(&url), keeping().unwrap())
-                    .await;
+            let made = create_unmade(
+                path,
+                MIB,
+                of,
+                cell::Kind::RemovedFxfs,
+                Some(&url),
+                keeping().unwrap(),
+            )
+            .await;
             made.unwrap().local.description().cell
         };
         let first = made(&one, new()).await;
@@ -2092,7 +2099,7 @@ mod tests {
             &path,
             MIB,
             CellOf::Taken(absent),
-            cell::Kind::Fxfs,
+            cell::Kind::RemovedFxfs,
             Some(&url),
             keeping().unwrap(),
         )
@@ -2125,7 +2132,7 @@ mod tests {
         // Where no host's bucket is, as in this test's process.
         let (made, fork) = (dir.path().join("made"), dir.path().join("fork"));
         let Opened { local, bucket, uploader } =
-            create(&made, MIB, new(), cell::Kind::Fxfs, keeping().unwrap()).await.unwrap();
+            create(&made, MIB, new(), cell::Kind::RemovedFxfs, keeping().unwrap()).await.unwrap();
         let forked = new_cell(&bucket, local.description().cell.tenant).await.unwrap();
         let child = Child { cell: forked, owner: 1 };
         let version = bucket_cell::layout::NewVersion { id: 1, keep_last: None };
@@ -2166,7 +2173,7 @@ mod tests {
     async fn older_cells_are_refused_by_their_format() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("store");
-        drop(create(&path, MIB, new(), cell::Kind::Fxfs, keeping().unwrap()).await.unwrap());
+        drop(create(&path, MIB, new(), cell::Kind::RemovedFxfs, keeping().unwrap()).await.unwrap());
         host_fs::may_block(|| {
             let description = path.join("store");
             let text = host_fs::read_to_string(&description).unwrap();
@@ -2237,7 +2244,8 @@ mod tests {
 
         // Seed a storage-1 bucket with a `formats` gate pinning storage = 1 (v35).
         let seed = bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap();
-        let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+        let v1_gates =
+            formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
         seed.put(layout::FORMATS, v1_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
             .await
             .unwrap();
@@ -2269,7 +2277,7 @@ mod tests {
         let future_seed = bucket_cell::object_bucket::ObjectBucket::from_url(&future_url).unwrap();
         let future_gates = formats::Gates {
             storage: formats::gates::CURRENT_STORAGE + 1,
-            fxfs: formats::gates::CURRENT_FXFS,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
         };
         future_seed
             .put(
@@ -2284,7 +2292,7 @@ mod tests {
             &dir.path().join("future-cell"),
             MIB,
             new(),
-            cell::Kind::Fxfs,
+            cell::Kind::RemovedFxfs,
             Some(&future_url),
             keeping().unwrap(),
         )
@@ -2308,9 +2316,10 @@ mod tests {
         let url = format!("memory:///stale-precheck-{}", std::process::id());
         let seed_path = dir.path().join("seed");
         let opts_high = upload::Options { token: 5, ..keeping().unwrap() };
-        let opened = create_unmade(&seed_path, MIB, new(), cell::Kind::Fxfs, Some(&url), opts_high)
-            .await
-            .unwrap();
+        let opened =
+            create_unmade(&seed_path, MIB, new(), cell::Kind::RemovedFxfs, Some(&url), opts_high)
+                .await
+                .unwrap();
         let cell = opened.local.description().cell;
         let bucket = opened.bucket.clone();
         opened.uploader.close().await;
@@ -2324,7 +2333,7 @@ mod tests {
             &missing_parent_target,
             MIB,
             CellOf::Taken(cell),
-            cell::Kind::Fxfs,
+            cell::Kind::RemovedFxfs,
             Some(&url),
             opts_stale.clone(),
         )
@@ -2343,7 +2352,7 @@ mod tests {
             &dangling,
             MIB,
             CellOf::Taken(cell),
-            cell::Kind::Fxfs,
+            cell::Kind::RemovedFxfs,
             Some(&url),
             opts_stale,
         )
@@ -2370,8 +2379,8 @@ mod tests {
 
     /// Storage v2 -> v3 upgrade boundary and crash recovery (doc-28):
     /// - While gated at `storage = 2`, creating `Kind::Disk` fails hard with `FormatGated`
-    ///   (`ENOTSUP`), while `Kind::Fxfs` writes `cell directory 19` and `bucket layout` v36.
-    /// - After ratcheting to `storage = 3`, a `Kind::Fxfs` cell with unclosed local WAL from
+    ///   (`ENOTSUP`), while `Kind::RemovedFxfs` writes `cell directory 19` and `bucket layout` v36.
+    /// - After ratcheting to `storage = 3`, a `Kind::RemovedFxfs` cell with unclosed local WAL from
     ///   storage v2 recovers cleanly, and creating `Kind::Disk` writes `cell directory 20`
     ///   (`kind disk`) and `bucket layout` v37.
     #[tokio::test(flavor = "multi_thread")]
@@ -2385,7 +2394,8 @@ mod tests {
         let url = format!("file://{}/", bucket_dir.display());
 
         let seed = bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap();
-        let v2_gates = formats::Gates { storage: 2, fxfs: formats::gates::CURRENT_FXFS };
+        let v2_gates =
+            formats::Gates { storage: 2, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
         seed.put(layout::FORMATS, v2_gates.encode().into(), bucket_cell::bucket::PutMode::Create)
             .await
             .unwrap();
@@ -2422,14 +2432,14 @@ mod tests {
         );
         assert_eq!(crate::Error::from(err).errno(), Some(Errno::ENOTSUP));
 
-        // 2. At storage=2, `Kind::Fxfs` writes cell directory v19 and bucket layout v36.
+        // 2. At storage=2, `Kind::RemovedFxfs` writes cell directory v19 and bucket layout v36.
         let fxfs_path = dir.path().join("fxfs-v2");
         let fxfs = create_unmade_on(
             &host,
             &fxfs_path,
             MIB,
             new(),
-            cell::Kind::Fxfs,
+            cell::Kind::RemovedFxfs,
             Some(&url),
             keeping.clone(),
         )
@@ -2459,8 +2469,10 @@ mod tests {
         host_fs::may_block(|| drop(fxfs_local));
 
         // 3. Ratchet bucket + host to storage=3.
-        let v3_gates =
-            formats::Gates { storage: STORAGE_DISK_KIND, fxfs: formats::gates::CURRENT_FXFS };
+        let v3_gates = formats::Gates {
+            storage: STORAGE_DISK_KIND,
+            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+        };
         seed.put(
             layout::FORMATS,
             v3_gates.encode().into(),
@@ -2472,13 +2484,13 @@ mod tests {
         // Refresh cached foreign bucket ratchets via the production poller path (review 288 #1653).
         poll_cached_gates_on(&host).await;
 
-        // 4. Recover the v19/v36 `Kind::Fxfs` cell after upgrade and verify its data survived.
+        // 4. Recover the v19/v36 `Kind::RemovedFxfs` cell after upgrade and verify its data survived.
         let recovered = crate::open_cell::Opening::keeping_on(host.clone(), keeping.clone())
             .for_host()
             .open(&fxfs_path)
             .await
             .unwrap();
-        assert_eq!(recovered.kind(), Some(cell::Kind::Fxfs));
+        assert_eq!(recovered.kind(), Some(cell::Kind::RemovedFxfs));
         let mut buf = vec![0u8; 4096];
         recovered
             .read(ext, 0, &mut [crate::VolatileSliceMut::from(buf.as_mut_slice())])

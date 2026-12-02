@@ -2743,8 +2743,8 @@ impl Connection {
     ) -> Result<(cladefs_core::CellId, bool, u64), Errno> {
         if matches!(
             how,
-            codec::Opening::Create(_, bucket_cell::cell::Kind::Fxfs)
-                | codec::Opening::CreateEphemeral(_, bucket_cell::cell::Kind::Fxfs)
+            codec::Opening::Create(_, bucket_cell::cell::Kind::RemovedFxfs)
+                | codec::Opening::CreateEphemeral(_, bucket_cell::cell::Kind::RemovedFxfs)
         ) {
             return Err(Errno::ENOTSUP);
         }

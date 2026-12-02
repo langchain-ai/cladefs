@@ -1331,7 +1331,7 @@ mod tests {
 
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates = formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
 
             // Direction 1: storage-2 home bucket (1) mirrors from storage-1 parent bucket (2).
             let home_v2 = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));

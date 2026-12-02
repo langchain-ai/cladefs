@@ -1025,7 +1025,7 @@ async fn encrypted_cells_hold_parts_packed_ahead_and_encrypt_them_framing() {
         let cell = test_cell(7);
         let dir = MemDir::serial();
         let description = Description { block_size: 4096, capacity: 1 << 30, cell };
-        let kind = cell::Kind::Fxfs;
+        let kind = cell::Kind::RemovedFxfs;
         LocalCell::make(&dir, description, Some("memory:///encrypted"), Some(kind)).unwrap();
         let held = crate::HeldParts::new();
         let interval = Duration::from_secs(3600);
@@ -1274,7 +1274,7 @@ async fn writes_are_encrypted_and_large_extents_take_whole_sectors() {
     let cell = test_cell(7);
     let dir = MemDir::new();
     let description = Description { block_size: 512, capacity: 1 << 30, cell };
-    let kind = cell::Kind::Fxfs;
+    let kind = cell::Kind::RemovedFxfs;
     LocalCell::make(&dir, description, Some("memory:///encrypted"), Some(kind)).unwrap();
     let (open_cell, remote) = open_on(&world, &host, &dir).await.unwrap();
     let extent = ExtentId::new(cell.id, 1);
@@ -1848,7 +1848,7 @@ async fn ephemeral_cell_reopen_after_tenant_kek_destroyed_is_refused() {
         &ephemeral_dir,
         description,
         None,
-        Some(bucket_cell::cell::Kind::Fxfs),
+        Some(bucket_cell::cell::Kind::RemovedFxfs),
         &checkpoint,
         ring.try_encrypting().unwrap(),
         |_| Ok(()),

@@ -9,7 +9,7 @@ on write, the only DAX since writable DAX was deleted (doc-13, dead-ends/writabl
 cases' logs of scripts/test-host.sh results directories (e2e/CASE/CASE/log.txt, or each repeat's,
 repeat-K/CASE/log.txt), each directory's repeats after the last's:
 
-- pgbench's (test_fxfs_guest_pgbench.rs): their runs' tps in order, RUNS a VM as the guest's output
+- pgbench's (test_pgbench.rs): their runs' tps in order, RUNS a VM as the guest's output
   beside the log says (stdout.txt's `OK runs RUNS`), as many VMs as one daemon served
   (CLADEFS_PGBENCH_VMS). On the guest's Fxfs without a DAX window (fxfs-guest-pgbench: no-dax), or
   with one, its writes copying on write (-dax: dax), each VM making its database; on a database a
@@ -137,7 +137,7 @@ BIGMAP_DAX = ("bigmap-dax",)
 BIGMAP_PHASES = ("base", "mounted", "read-cold", "read-warm", "written", "synced", "end")
 # A run's result, as pgbench prints it.
 TPS = re.compile(r"^tps = ([0-9.]+) \(without initial connection time\)")
-# The runs a VM makes, as its guest says once they are done (test_fxfs_guest_pgbench.rs).
+# The runs a VM makes, as its guest says once they are done (test_pgbench.rs).
 RUNS = re.compile(r"^OK runs ([0-9]+)$")
 # The guest's Fxfs's stats, names and values, on one line, as the case logs them around each run.
 STATS = re.compile(r"^fxfs stats: (.*)$")

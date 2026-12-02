@@ -1598,7 +1598,7 @@ mod tests {
             let promoted = promote_ephemeral(
                 &*bucket,
                 child,
-                Kind::Fxfs,
+                Kind::RemovedFxfs,
                 Some(origin),
                 incarnation,
                 &pkeys_child,
@@ -1678,7 +1678,7 @@ mod tests {
             let retry = promote_ephemeral(
                 &*bucket,
                 child,
-                Kind::Fxfs,
+                Kind::RemovedFxfs,
                 Some(origin),
                 incarnation,
                 &pkeys_child,
@@ -1715,10 +1715,16 @@ mod tests {
             // Aborted promotion (`promoting.is_some()`) is cleaned up by `delete_unpromoted`.
             let aborted = test_cell(3);
             let pkeys_aborted = PromoteKeys { owner: 0x1234, ..pkeys_child.clone() };
-            let prep =
-                promote_ephemeral(&*bucket, aborted, Kind::Fxfs, None, incarnation, &pkeys_aborted)
-                    .await
-                    .unwrap();
+            let prep = promote_ephemeral(
+                &*bucket,
+                aborted,
+                Kind::RemovedFxfs,
+                None,
+                incarnation,
+                &pkeys_aborted,
+            )
+            .await
+            .unwrap();
             assert!(matches!(prep, Promoted::Ready(_)));
             assert!(delete_unpromoted(&*bucket, aborted, 0x1234, 88).await.unwrap());
             assert!(head::get(&*bucket, aborted).await.unwrap().unwrap().deleted());
@@ -1733,7 +1739,7 @@ mod tests {
             let prep = promote_ephemeral(
                 &*bucket,
                 stranded,
-                Kind::Fxfs,
+                Kind::RemovedFxfs,
                 Some(origin),
                 stranded_inc,
                 &pkeys_stranded,
@@ -1792,7 +1798,7 @@ mod tests {
             let err = promote_ephemeral(
                 &*bucket,
                 decomm_child,
-                Kind::Fxfs,
+                Kind::RemovedFxfs,
                 Some(origin),
                 incarnation,
                 &pkeys_child,
@@ -1880,10 +1886,16 @@ mod tests {
             refer_ephemeral(&*bucket, origin, inc_a, child_a).await.unwrap();
             refer_ephemeral(&*bucket, origin, inc_b, child_a).await.unwrap();
             let pkeys_a = make_pkeys(child_a, 0xAA, true).await;
-            let prep =
-                promote_ephemeral(&*bucket, child_a, Kind::Fxfs, Some(origin), inc_a, &pkeys_a)
-                    .await
-                    .unwrap();
+            let prep = promote_ephemeral(
+                &*bucket,
+                child_a,
+                Kind::RemovedFxfs,
+                Some(origin),
+                inc_a,
+                &pkeys_a,
+            )
+            .await
+            .unwrap();
             assert!(matches!(prep, Promoted::Ready(_)));
             decommission(&*bucket, &buckets, inc_b, 100).await.unwrap();
             collector.collect_cell(&*bucket, child_a, 200).await.unwrap();
@@ -1925,7 +1937,7 @@ mod tests {
             let solo = test_cell(13);
             let inc_solo = 0x5010_u64;
             let pkeys_solo = make_pkeys(solo, 0x55, false).await;
-            promote_ephemeral(&*bucket, solo, Kind::Fxfs, None, inc_solo, &pkeys_solo)
+            promote_ephemeral(&*bucket, solo, Kind::RemovedFxfs, None, inc_solo, &pkeys_solo)
                 .await
                 .unwrap();
             let w_solo = Writer::open_for_promotion(bucket.clone(), solo, 50).await.unwrap();
@@ -1961,7 +1973,7 @@ mod tests {
             let ratchet = Arc::new(
                 formats::Ratchet::from_gates(formats::Gates {
                     storage: 1,
-                    fxfs: formats::gates::CURRENT_FXFS,
+                    removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
                 })
                 .unwrap(),
             );
@@ -1984,7 +1996,7 @@ mod tests {
             let err = promote_ephemeral(
                 &*gated_bucket,
                 gated_solo,
-                Kind::Fxfs,
+                Kind::RemovedFxfs,
                 None,
                 0x777,
                 &pkeys_gated,
@@ -2004,12 +2016,19 @@ mod tests {
             ratchet
                 .advance(formats::Gates {
                     storage: layout::STORAGE_PROMOTING_HEAD,
-                    fxfs: formats::gates::CURRENT_FXFS,
+                    removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
                 })
                 .unwrap();
-            promote_ephemeral(&*gated_bucket, gated_solo, Kind::Fxfs, None, 0x777, &pkeys_gated)
-                .await
-                .unwrap();
+            promote_ephemeral(
+                &*gated_bucket,
+                gated_solo,
+                Kind::RemovedFxfs,
+                None,
+                0x777,
+                &pkeys_gated,
+            )
+            .await
+            .unwrap();
             let raw_v2 =
                 bucket::get(&*gated_bucket, &layout::head(gated_solo)).await.unwrap().unwrap();
             let fmt_v2 = u32::from_le_bytes(raw_v2.bytes[..4].try_into().unwrap());
@@ -2034,7 +2053,7 @@ mod tests {
             ratchet
                 .advance(formats::Gates {
                     storage: layout::STORAGE_DISK_KIND,
-                    fxfs: formats::gates::CURRENT_FXFS,
+                    removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
                 })
                 .unwrap();
             promote_ephemeral(&*gated_bucket, gated_disk, Kind::Disk, None, 0x778, &pkeys_disk)
@@ -2155,10 +2174,16 @@ mod tests {
                 crate::keys::inherit(pwriter.keys(), child, (&kek_secret, kek.generation));
             let pkeys_child =
                 PromoteKeys { owner: 0xCC, kek: Some(kek), deks: vec![dek], inherited };
-            let promoted =
-                promote_ephemeral(&*routed_b, child, Kind::Fxfs, Some(origin), inc, &pkeys_child)
-                    .await
-                    .unwrap();
+            let promoted = promote_ephemeral(
+                &*routed_b,
+                child,
+                Kind::RemovedFxfs,
+                Some(origin),
+                inc,
+                &pkeys_child,
+            )
+            .await
+            .unwrap();
             assert!(matches!(promoted, Promoted::Ready(_)));
 
             // Verify regular clone reference landed directly in bucket A (NOT only in B's mirror).
@@ -2258,7 +2283,7 @@ mod tests {
                 inherited: Vec::new(),
             };
             let mut legacy = Head::of(Made::Root, 0x3535);
-            legacy.kind = Some(Kind::Fxfs);
+            legacy.kind = Some(Kind::RemovedFxfs);
             legacy.token = u64::MAX;
             legacy.keks.push(kek);
             legacy.deks = pkeys.deks.clone();
@@ -2284,9 +2309,10 @@ mod tests {
 
             // Upgrading the legacy v35 staged head must yield `Promoted::Ready` (never
             // `AlreadyUploaded`), upgrading it to v36 with `promoting = Some(inc), token = 0`.
-            let upgraded = promote_ephemeral(&*bucket, v35_cell, Kind::Fxfs, None, 0x777, &pkeys)
-                .await
-                .unwrap();
+            let upgraded =
+                promote_ephemeral(&*bucket, v35_cell, Kind::RemovedFxfs, None, 0x777, &pkeys)
+                    .await
+                    .unwrap();
             assert!(
                 matches!(upgraded, Promoted::Ready(ref h) if h.promoting == Some(0x777) && h.token == 0),
                 "interrupted v35 staged head must upgrade to Ready, got {upgraded:?} (#1238)"
@@ -2345,7 +2371,7 @@ mod tests {
             let v1_ratchet = Arc::new(
                 formats::Ratchet::from_gates(formats::Gates {
                     storage: 1,
-                    fxfs: formats::gates::CURRENT_FXFS,
+                    removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
                 })
                 .unwrap(),
             );
@@ -2419,7 +2445,8 @@ mod tests {
             // Identity and Registry even from a default-ratchet CLI handle, and `record_master_key`
             // keeps the Registry at v35.
             let fmt_bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates =
+                formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             bucket::create(&fmt_bucket, layout::FORMATS, v1_gates.encode()).await.unwrap();
             let id = crate::identity::format(
                 &fmt_bucket,
@@ -2500,7 +2527,7 @@ mod tests {
             let inh54 = crate::keys::inherit(pw54.keys(), c54, (&ks54, kek54.generation));
             let pk54 =
                 PromoteKeys { owner: 0x54, kek: Some(kek54), deks: vec![dek54], inherited: inh54 };
-            promote_ephemeral(&*bucket, c54, Kind::Fxfs, Some(origin54), inc54, &pk54)
+            promote_ephemeral(&*bucket, c54, Kind::RemovedFxfs, Some(origin54), inc54, &pk54)
                 .await
                 .unwrap();
             pw54.drop_versions(&BTreeSet::from([1])).await.unwrap();
@@ -2602,7 +2629,7 @@ mod tests {
             bucket::create(&future_root, layout::IDENTITY, layout::encode(&v35_id)).await.unwrap();
             let future_gates = formats::Gates {
                 storage: formats::gates::CURRENT_STORAGE + 1,
-                fxfs: formats::gates::CURRENT_FXFS,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
             };
             bucket::create(&future_root, layout::FORMATS, future_gates.encode()).await.unwrap();
             let err = crate::objectid::Allocator::new().next(&future_root).await.unwrap_err();
@@ -2625,7 +2652,8 @@ mod tests {
             // and `identity::spread` encodes the registry at v35 for the storage-1 member (#1270).
             let root = ObjectBucket::new(Arc::new(InMemory::new()), "");
             let member = ObjectBucket::new(Arc::new(InMemory::new()), "");
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates =
+                formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             bucket::create(&root, layout::FORMATS, v1_gates.encode()).await.unwrap();
             let _ = crate::identity::format(&root, &Default::default()).await.unwrap();
             let member_details = crate::identity::Details {
@@ -2684,7 +2712,7 @@ mod tests {
                 deks: vec![dek72],
                 inherited: Vec::new(),
             };
-            promote_ephemeral(&*bucket, c72, Kind::Fxfs, None, 101, &pk72).await.unwrap();
+            promote_ephemeral(&*bucket, c72, Kind::RemovedFxfs, None, 101, &pk72).await.unwrap();
             transfer_promotion(&*bucket, c72, 202).await.unwrap();
             bucket::create(
                 &*bucket,
@@ -2714,7 +2742,7 @@ mod tests {
                 deks: vec![dek73],
                 inherited: Vec::new(),
             };
-            promote_ephemeral(&*bucket, c73, Kind::Fxfs, None, 0, &pk73).await.unwrap();
+            promote_ephemeral(&*bucket, c73, Kind::RemovedFxfs, None, 0, &pk73).await.unwrap();
             assert_eq!(delete(&*bucket, c73, 1, 1).await, Err(Error::Stale));
             force_delete(&*bucket, c73, 2).await.unwrap();
             assert!(head::get(&*bucket, c73).await.unwrap().unwrap().deleted());
@@ -2750,7 +2778,9 @@ mod tests {
             let inh75 = crate::keys::inherit(pw75.keys(), c75, (&ks75, kek75.generation));
             let pk75 =
                 PromoteKeys { owner: 0x75, kek: Some(kek75), deks: vec![dek75], inherited: inh75 };
-            promote_ephemeral(&*bucket, c75, Kind::Fxfs, Some(origin75), 303, &pk75).await.unwrap();
+            promote_ephemeral(&*bucket, c75, Kind::RemovedFxfs, Some(origin75), 303, &pk75)
+                .await
+                .unwrap();
             assert!(delete_existing(&*bucket, c75, 99, u64::MAX).await.unwrap());
             let h75 = head::get(&*bucket, c75).await.unwrap().unwrap();
             assert!(
@@ -2819,7 +2849,7 @@ mod tests {
             refer_ephemeral(&*bucket, origin75, 404, c19).await.unwrap();
             // Source incarnation 101 (already decommissioned above!) lands a staged promoting head.
             let mut late_head = Head::of(Made::Clone(origin75), 0x79);
-            late_head.kind = Some(Kind::Fxfs);
+            late_head.kind = Some(Kind::RemovedFxfs);
             late_head.promoting = Some(101);
             late_head.keks = pk19.kek.clone().into_iter().collect();
             late_head.deks = pk19.deks.clone();
@@ -2906,7 +2936,7 @@ mod tests {
             let mut stalled = std::pin::pin!(promote_ephemeral(
                 &*sim,
                 child,
-                Kind::Fxfs,
+                Kind::RemovedFxfs,
                 Some(origin),
                 inc1,
                 &pkeys,
@@ -2936,9 +2966,10 @@ mod tests {
             let buckets = BTreeSet::from([crate::identity::NAMED]);
             decommission(&*direct, &buckets, inc1, 100).await.unwrap();
 
-            let ready = promote_ephemeral(&*direct, child, Kind::Fxfs, Some(origin), inc2, &pkeys)
-                .await
-                .unwrap();
+            let ready =
+                promote_ephemeral(&*direct, child, Kind::RemovedFxfs, Some(origin), inc2, &pkeys)
+                    .await
+                    .unwrap();
             assert!(matches!(ready, Promoted::Ready(_)));
             let cwriter = Writer::open_for_promotion(direct.clone(), child, 20).await.unwrap();
             let mut cchain = cwriter.chain();

@@ -37,7 +37,7 @@
 
 use macros::{guest, host};
 
-pub struct TestFxfsGuestPgbench {
+pub struct TestPgbench {
     #[cfg_attr(feature = "guest", allow(dead_code))]
     storage: Storage,
     #[cfg_attr(feature = "host", allow(dead_code))]
@@ -49,7 +49,7 @@ pub struct TestFxfsGuestPgbench {
     database: Database,
 }
 
-impl TestFxfsGuestPgbench {
+impl TestPgbench {
     /// The case on `storage`: each VM making its database, PostgreSQL fsyncing, no run probed.
     pub fn on(storage: Storage) -> Self {
         let database = Database::Made;
@@ -556,7 +556,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         }
     }
 
-    impl TestFxfsGuestPgbench {
+    impl TestPgbench {
         fn run(&self, test_setup: &TestSetup) -> anyhow::Result<()> {
             let root = setup_rootfs(test_setup)?;
             match self.storage {
@@ -803,7 +803,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         }
     }
 
-    impl Test for TestFxfsGuestPgbench {
+    impl Test for TestPgbench {
         fn linux_only(&self) -> Option<&'static str> {
             matches!(self.storage, Storage::Ext4LoopWriteback | Storage::Ext4LoopUnsafe)
                 .then_some(crate::LINUX_ONLY_LOOP)
@@ -1260,7 +1260,7 @@ mod guest {
     const DATA: &str = "/mnt/fxfs/pgdata";
     const SOCKET: &str = "/run/postgresql";
 
-    impl TestFxfsGuestPgbench {
+    impl TestPgbench {
         /// Starts the server on the database at [`DATA`]: its output to a log of its own, as it
         /// would hold `as_postgres`'s pipe open, which waits for its end.
         fn start(&self) {
@@ -1353,7 +1353,7 @@ mod guest {
         assert!(status.expect("chown").success(), "chown {DATA} {SOCKET}");
     }
 
-    impl Test for TestFxfsGuestPgbench {
+    impl Test for TestPgbench {
         fn in_guest(self: Box<Self>) {
             // Every message on the console: a task hung says where, its stack logged at KERN_INFO.
             fs::write("/proc/sys/kernel/printk", "7").unwrap();

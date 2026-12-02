@@ -12,9 +12,9 @@
 //!   (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch directly on
 //!   `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`;
 //!   existing per-format header numbers stay private to each format's decoder.
-//! - **`fxfs`** (`OLDEST_FXFS..=CURRENT_FXFS`): the guest Linux kernel's Fxfs on-disk format
-//!   version, kept separate so a slow guest-kernel rollout never blocks ratcheting a host-only
-//!   storage change.
+//! - **`removed_fxfs`** (`OLDEST_REMOVED_FXFS..=CURRENT_REMOVED_FXFS`, serialized on disk as
+//!   `fxfs 66`): retired guest Fxfs on-disk format version (removed per hotbed question 673),
+//!   preserved in the frozen `format-gates` v1 text wire format so existing buckets stay readable.
 //!
 //! Wire format ([`FORMAT`], frozen at v1):
 //! ```text
@@ -51,15 +51,17 @@ pub const OLDEST_STORAGE: u32 = 1;
 /// 3: `Kind::Disk` (`bucket layout` v37, `cell directory` v20) for `VIRTIO_EXTENT_F_DISK` cells.
 pub const CURRENT_STORAGE: u32 = 3;
 
-/// Oldest guest `fxfs` version supported by this build (`fxfs::EARLIEST_SUPPORTED_VERSION`).
-pub const OLDEST_FXFS: u32 = 66;
+/// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
+/// question 673).
+pub const OLDEST_REMOVED_FXFS: u32 = 66;
 
-/// Newest guest `fxfs` version supported by this build (`fxfs::LATEST_VERSION`).
-pub const CURRENT_FXFS: u32 = 66;
+/// Newest retired guest `fxfs` version written in frozen `format-gates` v1 objects (hotbed
+/// question 673).
+pub const CURRENT_REMOVED_FXFS: u32 = 66;
 
 const _: () = {
     assert!(OLDEST_STORAGE <= CURRENT_STORAGE);
-    assert!(OLDEST_FXFS <= CURRENT_FXFS);
+    assert!(OLDEST_REMOVED_FXFS <= CURRENT_REMOVED_FXFS);
 };
 
 /// Errors decoding, validating, or advancing a bucket's format gates.
@@ -93,46 +95,56 @@ pub enum GateError {
 pub struct Gates {
     /// Host storage-profile version (`OLDEST_STORAGE..=CURRENT_STORAGE`).
     pub storage: u32,
-    /// Guest Fxfs format version (`OLDEST_FXFS..=CURRENT_FXFS`).
-    pub fxfs: u32,
+    /// Retired guest Fxfs format version (`OLDEST_REMOVED_FXFS..=CURRENT_REMOVED_FXFS`; serialized
+    /// on disk under the frozen `fxfs` key).
+    pub removed_fxfs: u32,
 }
 
 impl Gates {
     /// Initial ratchet for a freshly formatted bucket: this build's latest supported versions.
     pub const fn current() -> Self {
-        Self { storage: CURRENT_STORAGE, fxfs: CURRENT_FXFS }
+        Self { storage: CURRENT_STORAGE, removed_fxfs: CURRENT_REMOVED_FXFS }
     }
 
     /// Ratchet pinning both knobs to this build's oldest supported versions.
     pub const fn oldest() -> Self {
-        Self { storage: OLDEST_STORAGE, fxfs: OLDEST_FXFS }
+        Self { storage: OLDEST_STORAGE, removed_fxfs: OLDEST_REMOVED_FXFS }
     }
 
     /// Componentwise monotonic join of two valid ratchets (never regresses either knob).
     pub const fn merge_monotonic(self, other: Self) -> Self {
         Self {
             storage: if self.storage >= other.storage { self.storage } else { other.storage },
-            fxfs: if self.fxfs >= other.fxfs { self.fxfs } else { other.fxfs },
+            removed_fxfs: if self.removed_fxfs >= other.removed_fxfs {
+                self.removed_fxfs
+            } else {
+                other.removed_fxfs
+            },
         }
     }
 
-    /// Validates that both `storage` and `fxfs` fall within this build's supported ranges.
+    /// Validates that both `storage` and `removed_fxfs` fall within this build's supported ranges.
     pub fn validate(&self) -> Result<(), GateError> {
         if !(OLDEST_STORAGE..=CURRENT_STORAGE).contains(&self.storage) {
             return Err(incompatible("storage", self.storage, OLDEST_STORAGE, CURRENT_STORAGE));
         }
-        if !(OLDEST_FXFS..=CURRENT_FXFS).contains(&self.fxfs) {
-            return Err(incompatible("fxfs", self.fxfs, OLDEST_FXFS, CURRENT_FXFS));
+        if !(OLDEST_REMOVED_FXFS..=CURRENT_REMOVED_FXFS).contains(&self.removed_fxfs) {
+            return Err(incompatible(
+                "fxfs",
+                self.removed_fxfs,
+                OLDEST_REMOVED_FXFS,
+                CURRENT_REMOVED_FXFS,
+            ));
         }
         Ok(())
     }
 
-    /// Monotonically advances `storage` and/or `fxfs`. Returns `(next, changed)`.
+    /// Monotonically advances `storage` and/or `removed_fxfs`. Returns `(next, changed)`.
     /// Refuses downgrades and versions past this build's maximum.
     pub fn ratchet(
         &self,
         storage: Option<u32>,
-        fxfs: Option<u32>,
+        removed_fxfs: Option<u32>,
     ) -> Result<(Self, bool), GateError> {
         self.validate()?;
         let mut next = *self;
@@ -153,30 +165,30 @@ impl Gates {
             }
             next.storage = target;
         }
-        if let Some(target) = fxfs {
-            if target > CURRENT_FXFS {
+        if let Some(target) = removed_fxfs {
+            if target > CURRENT_REMOVED_FXFS {
                 return Err(GateError::BeyondBuild {
                     knob: "fxfs",
                     requested: target,
-                    max: CURRENT_FXFS,
+                    max: CURRENT_REMOVED_FXFS,
                 });
             }
-            if target < next.fxfs {
+            if target < next.removed_fxfs {
                 return Err(GateError::CannotDowngrade {
                     knob: "fxfs",
-                    current: next.fxfs,
+                    current: next.removed_fxfs,
                     requested: target,
                 });
             }
-            next.fxfs = target;
+            next.removed_fxfs = target;
         }
         let changed = next != *self;
         Ok((next, changed))
     }
 
-    /// Advances both `storage` and `fxfs` to this build's current versions.
+    /// Advances both `storage` and `removed_fxfs` to this build's current versions.
     pub fn ratchet_all(&self) -> Result<(Self, bool), GateError> {
-        self.ratchet(Some(CURRENT_STORAGE), Some(CURRENT_FXFS))
+        self.ratchet(Some(CURRENT_STORAGE), Some(CURRENT_REMOVED_FXFS))
     }
 
     /// Encodes `self` into the canonical frozen `format-gates` v1 text format.
@@ -184,7 +196,7 @@ impl Gates {
         let mut out = String::new();
         let _ = writeln!(out, "{HEADER}{}", FORMAT.current);
         let _ = writeln!(out, "storage {}", self.storage);
-        let _ = writeln!(out, "fxfs {}", self.fxfs);
+        let _ = writeln!(out, "fxfs {}", self.removed_fxfs);
         out.into_bytes()
     }
 
@@ -206,7 +218,7 @@ impl Gates {
         FORMAT.check(header_version)?;
 
         let mut storage: Option<u32> = None;
-        let mut fxfs: Option<u32> = None;
+        let mut removed_fxfs: Option<u32> = None;
         for line in lines {
             if line.is_empty() {
                 return Err(GateError::Corrupt("blank line".to_owned()));
@@ -224,7 +236,7 @@ impl Gates {
                     }
                 }
                 "fxfs" => {
-                    if fxfs.replace(value).is_some() {
+                    if removed_fxfs.replace(value).is_some() {
                         return Err(GateError::Corrupt("duplicate fxfs entry".to_owned()));
                     }
                 }
@@ -234,12 +246,13 @@ impl Gates {
             }
         }
         let storage = storage.ok_or_else(|| GateError::Corrupt("missing storage".to_owned()))?;
-        let fxfs = fxfs.ok_or_else(|| GateError::Corrupt("missing fxfs".to_owned()))?;
-        Ok(Self { storage, fxfs })
+        let removed_fxfs =
+            removed_fxfs.ok_or_else(|| GateError::Corrupt("missing fxfs".to_owned()))?;
+        Ok(Self { storage, removed_fxfs })
     }
 }
 
-/// Lock-free per-host runtime ratchet holding the active `storage` and `fxfs` versions.
+/// Lock-free per-host runtime ratchet holding the active `storage` and retired `fxfs` versions.
 ///
 /// Owned explicitly by `bucket_cell::Host` (and shared by `local_cell::Host`, `cladefs_core::Host`,
 /// and `ObjectBucket`) so simulated hosts under `madsim` have independent ratchets with zero
@@ -247,25 +260,34 @@ impl Gates {
 #[derive(Debug)]
 pub struct Ratchet {
     storage: AtomicU32,
-    fxfs: AtomicU32,
+    removed_fxfs: AtomicU32,
 }
 
 impl Ratchet {
     /// Initializes both knobs to this build's current versions (default for fresh buckets and
     /// standalone unit tests).
     pub const fn current() -> Self {
-        Self { storage: AtomicU32::new(CURRENT_STORAGE), fxfs: AtomicU32::new(CURRENT_FXFS) }
+        Self {
+            storage: AtomicU32::new(CURRENT_STORAGE),
+            removed_fxfs: AtomicU32::new(CURRENT_REMOVED_FXFS),
+        }
     }
 
     /// Initializes both knobs to this build's oldest supported versions.
     pub const fn oldest() -> Self {
-        Self { storage: AtomicU32::new(OLDEST_STORAGE), fxfs: AtomicU32::new(OLDEST_FXFS) }
+        Self {
+            storage: AtomicU32::new(OLDEST_STORAGE),
+            removed_fxfs: AtomicU32::new(OLDEST_REMOVED_FXFS),
+        }
     }
 
     /// Builds a runtime ratchet from decoded [`Gates`], failing if outside this build's range.
     pub fn from_gates(gates: Gates) -> Result<Self, GateError> {
         gates.validate()?;
-        Ok(Self { storage: AtomicU32::new(gates.storage), fxfs: AtomicU32::new(gates.fxfs) })
+        Ok(Self {
+            storage: AtomicU32::new(gates.storage),
+            removed_fxfs: AtomicU32::new(gates.removed_fxfs),
+        })
     }
 
     /// Shared read-only ratchet pinned at current versions for default `Bucket::ratchet()` impls
@@ -281,10 +303,10 @@ impl Ratchet {
         self.storage.load(Ordering::Acquire)
     }
 
-    /// Active gated guest `fxfs` version (one atomic load).
+    /// Active retired guest `fxfs` version (one atomic load).
     #[inline]
-    pub fn fxfs(&self) -> u32 {
-        self.fxfs.load(Ordering::Acquire)
+    pub fn removed_fxfs(&self) -> u32 {
+        self.removed_fxfs.load(Ordering::Acquire)
     }
 
     /// Validates `gates` and installs them on boot (replacing initial defaults, allowing lower
@@ -292,7 +314,7 @@ impl Ratchet {
     pub fn load(&self, gates: Gates) -> Result<(), GateError> {
         gates.validate()?;
         self.storage.store(gates.storage, Ordering::Release);
-        self.fxfs.store(gates.fxfs, Ordering::Release);
+        self.removed_fxfs.store(gates.removed_fxfs, Ordering::Release);
         Ok(())
     }
 
@@ -301,13 +323,13 @@ impl Ratchet {
     pub fn advance(&self, gates: Gates) -> Result<bool, GateError> {
         gates.validate()?;
         let prev_storage = self.storage.fetch_max(gates.storage, Ordering::AcqRel);
-        let prev_fxfs = self.fxfs.fetch_max(gates.fxfs, Ordering::AcqRel);
-        Ok(gates.storage > prev_storage || gates.fxfs > prev_fxfs)
+        let prev_fxfs = self.removed_fxfs.fetch_max(gates.removed_fxfs, Ordering::AcqRel);
+        Ok(gates.storage > prev_storage || gates.removed_fxfs > prev_fxfs)
     }
 
     /// Snapshot of the active gated versions as [`Gates`].
     pub fn snapshot(&self) -> Gates {
-        Gates { storage: self.storage(), fxfs: self.fxfs() }
+        Gates { storage: self.storage(), removed_fxfs: self.removed_fxfs() }
     }
 }
 
@@ -338,7 +360,7 @@ mod tests {
         const FORMAT: Format = FORMAT;
 
         fn write() -> Vec<(&'static str, Vec<u8>)> {
-            vec![("gates", Gates { storage: 1, fxfs: 66 }.encode())]
+            vec![("gates", Gates { storage: 1, removed_fxfs: 66 }.encode())]
         }
 
         fn written(version: u32, _case: &str, bytes: &[u8]) -> Result<String, String> {
@@ -349,7 +371,9 @@ mod tests {
                 return Err(format!("expected header {expected:?}, found {first:?}"));
             }
             let decoded = Gates::decode(bytes).map_err(|e| e.to_string())?;
-            Ok(format!("{decoded:#?}"))
+            // `formats/format-gates/1/gates.txt` was frozen when `Gates.removed_fxfs` was named
+            // `fxfs` (the wire key `"fxfs 66"` is unchanged).
+            Ok(format!("{decoded:#?}").replace("    removed_fxfs: ", "    fxfs: "))
         }
 
         fn read(_case: &str, bytes: &[u8]) -> Result<(), String> {
@@ -370,7 +394,8 @@ mod tests {
         assert_eq!(Gates::decode(&current.encode()).unwrap(), current);
 
         // Idempotent ratchet reports unchanged.
-        let (same, changed) = current.ratchet(Some(CURRENT_STORAGE), Some(CURRENT_FXFS)).unwrap();
+        let (same, changed) =
+            current.ratchet(Some(CURRENT_STORAGE), Some(CURRENT_REMOVED_FXFS)).unwrap();
         assert!(!changed);
         assert_eq!(same, current);
 
@@ -380,7 +405,7 @@ mod tests {
             Err(GateError::BeyondBuild { knob: "storage", .. })
         ));
         assert!(matches!(
-            current.ratchet(None, Some(CURRENT_FXFS + 1)),
+            current.ratchet(None, Some(CURRENT_REMOVED_FXFS + 1)),
             Err(GateError::BeyondBuild { knob: "fxfs", .. })
         ));
 
@@ -390,17 +415,19 @@ mod tests {
             Err(GateError::CannotDowngrade { knob: "storage", .. })
         ));
         assert!(matches!(
-            current.ratchet(None, Some(OLDEST_FXFS - 1)),
+            current.ratchet(None, Some(OLDEST_REMOVED_FXFS - 1)),
             Err(GateError::CannotDowngrade { knob: "fxfs", .. })
         ));
 
         // Future bucket ratcheted past this build is refused by validate() and Ratchet::load().
-        let future_storage = Gates { storage: CURRENT_STORAGE + 1, fxfs: CURRENT_FXFS };
+        let future_storage =
+            Gates { storage: CURRENT_STORAGE + 1, removed_fxfs: CURRENT_REMOVED_FXFS };
         assert!(matches!(
             future_storage.validate(),
             Err(GateError::IncompatibleGate { knob: "storage", .. })
         ));
-        let future_fxfs = Gates { storage: CURRENT_STORAGE, fxfs: CURRENT_FXFS + 1 };
+        let future_fxfs =
+            Gates { storage: CURRENT_STORAGE, removed_fxfs: CURRENT_REMOVED_FXFS + 1 };
         assert!(matches!(
             future_fxfs.validate(),
             Err(GateError::IncompatibleGate { knob: "fxfs", .. })
@@ -442,7 +469,8 @@ mod tests {
         let valid = Gates::current().encode();
         crate::adversarial::assert_decoder_survives("format-gates", &valid, Gates::decode);
         for storage in crate::adversarial::boundary_u32s(CURRENT_STORAGE) {
-            let text = format!("cladefs format 1\nstorage {storage}\nfxfs {CURRENT_FXFS}\n");
+            let text =
+                format!("cladefs format 1\nstorage {storage}\nfxfs {CURRENT_REMOVED_FXFS}\n");
             let res = Gates::decode(text.as_bytes()).and_then(|g| g.validate().map(|()| g));
             if (OLDEST_STORAGE..=CURRENT_STORAGE).contains(&storage) {
                 assert_eq!(res.unwrap().storage, storage);
@@ -450,11 +478,11 @@ mod tests {
                 assert!(res.is_err(), "storage={storage} must be refused");
             }
         }
-        for fxfs in crate::adversarial::boundary_u32s(CURRENT_FXFS) {
+        for fxfs in crate::adversarial::boundary_u32s(CURRENT_REMOVED_FXFS) {
             let text = format!("cladefs format 1\nstorage {CURRENT_STORAGE}\nfxfs {fxfs}\n");
             let res = Gates::decode(text.as_bytes()).and_then(|g| g.validate().map(|()| g));
-            if (OLDEST_FXFS..=CURRENT_FXFS).contains(&fxfs) {
-                assert_eq!(res.unwrap().fxfs, fxfs);
+            if (OLDEST_REMOVED_FXFS..=CURRENT_REMOVED_FXFS).contains(&fxfs) {
+                assert_eq!(res.unwrap().removed_fxfs, fxfs);
             } else {
                 assert!(res.is_err(), "fxfs={fxfs} must be refused");
             }

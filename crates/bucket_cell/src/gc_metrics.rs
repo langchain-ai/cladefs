@@ -461,12 +461,13 @@ impl Merge for CellCounts {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BucketGates {
     pub storage: u32,
-    pub fxfs: u32,
+    #[serde(rename = "fxfs")]
+    pub removed_fxfs: u32,
 }
 
 impl From<formats::Gates> for BucketGates {
     fn from(gates: formats::Gates) -> Self {
-        Self { storage: gates.storage, fxfs: gates.fxfs }
+        Self { storage: gates.storage, removed_fxfs: gates.removed_fxfs }
     }
 }
 
@@ -748,7 +749,7 @@ impl SweepReport {
                  # TYPE cladefs_gc_bucket_gate_version gauge\n\
                  cladefs_gc_bucket_gate_version{{knob=\"storage\"}} {}\n\
                  cladefs_gc_bucket_gate_version{{knob=\"fxfs\"}} {}",
-                gates.storage, gates.fxfs
+                gates.storage, gates.removed_fxfs
             );
         }
         if self.cells.total == 0 {
@@ -968,7 +969,7 @@ mod tests {
         assert_eq!(large.bytes, 2 << 20);
 
         let mut report = report.take();
-        report.formats.bucket_gates = Some(BucketGates { storage: 1, fxfs: 66 });
+        report.formats.bucket_gates = Some(BucketGates { storage: 1, removed_fxfs: 66 });
         assert_eq!(report.cells.total, 2);
         assert_eq!(report.cells.live, 1);
         assert_eq!(report.cells.skipped, 1);

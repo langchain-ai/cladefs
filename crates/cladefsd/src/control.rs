@@ -2166,7 +2166,7 @@ mod tests {
             .host
             .bucket_host()
             .ratchet()
-            .load(formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS })
+            .load(formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS })
             .unwrap();
         let grants = Arc::new(Grants::new(Arc::clone(&daemon), PathBuf::new()));
         let control = Control { daemon, grants };

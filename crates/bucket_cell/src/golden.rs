@@ -169,7 +169,7 @@ fn head_root() -> Head {
         format: FORMAT.current,
         owner: 0x1234_5678,
         made: Made::Root,
-        kind: Some(CellKind::Fxfs),
+        kind: Some(CellKind::RemovedFxfs),
         keks: vec![Kek { generation: 1, wrapped: Wrapped(vec![1, 2, 3, 4]) }],
         shredded: false,
         deks: vec![Dek { generation: 1, kek: 1, wrapped: Wrapped(vec![5, 6, 7, 8]) }],
@@ -207,7 +207,7 @@ fn head_fast_wal() -> Head {
         format: FORMAT.current,
         owner: 0x7777,
         made: Made::Root,
-        kind: Some(CellKind::Fxfs),
+        kind: Some(CellKind::RemovedFxfs),
         epoch: 3,
         holder: 0x55,
         token: 4,
@@ -228,7 +228,7 @@ fn head_promoting() -> Head {
         format: FORMAT.current,
         owner: 0x8888,
         made: Made::Clone(origin),
-        kind: Some(CellKind::Fxfs),
+        kind: Some(CellKind::RemovedFxfs),
         promoting: Some(0xfeed_face_0001),
         ..Head::default()
     }
@@ -588,7 +588,20 @@ impl formats::golden::Family for BucketLayout {
                 }
                 _ => Self::read_as(case, bytes, Some(36)),
             },
-            37 => Self::read_as(case, bytes, Some(37)),
+            37 => Self::read_as(case, bytes, Some(37)).map(|rendered| {
+                // `formats/bucket-layout/37/head-*.txt` was frozen when discriminant 0's Rust
+                // variant was named `Kind::Fxfs` (before renaming it to `Kind::RemovedFxfs`;
+                // bincode encodes discriminant 0 identically). Normalize only the `kind` field's
+                // rendered variant name when checking the immutable v37 `.txt` snapshots.
+                if case.starts_with("head-") {
+                    rendered.replace(
+                        "    kind: Some(\n        RemovedFxfs,\n    ),\n",
+                        "    kind: Some(\n        Fxfs,\n    ),\n",
+                    )
+                } else {
+                    rendered
+                }
+            }),
             _ => Err(format!("no decoder of version {version}")),
         }
     }

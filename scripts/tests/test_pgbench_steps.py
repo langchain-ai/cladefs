@@ -3,7 +3,7 @@
 # found in the LICENSE file.
 
 """Tests of scripts/pgbench-steps.py, the pgbench cases' runs step by step (TASK-91.8), on logs as
-test_fxfs_guest_pgbench.rs writes them: a case's console and its daemon's samples."""
+test_pgbench.rs writes them: a case's console and its daemon's samples."""
 
 import json
 import subprocess

@@ -8,11 +8,11 @@
 //!
 //! ```sh
 //! # Through the daemon (`CLADEFSD_GRPC`, or `--config PATH` naming it): cells by TENANT/CELL.
-//! cladefsctl create [--tenant TENANT] [--kind fxfs|sqlite|memory|disk] CAPACITY
-//! cladefsctl take [--kind fxfs|sqlite|memory|disk] CAPACITY TENANT/CELL [TOKEN]
+//! cladefsctl create [--tenant TENANT] [--kind disk|sqlite|memory] CAPACITY
+//! cladefsctl take [--kind disk|sqlite|memory] CAPACITY TENANT/CELL [TOKEN]
 //! cladefsctl place TENANT/CELL TOKEN
 //! cladefsctl sync TENANT/CELL
-//! cladefsctl import [--fs fxfs|ext4|xfs|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF]
+//! cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF]
 //! cladefsctl import-memory [--version] [--tenant TENANT] FILE
 //! cladefsctl fork [--tenant TENANT] TENANT/CELL
 //! cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION
@@ -110,7 +110,8 @@
 //! (`ESTALE`), and its commits fail once a later one takes it. `sync` returns once every commit of
 //! the cell at DIR is durable and in object
 //! storage, as before a clean stop: through the daemon, a cell a VM has open as of then. `import`
-//! makes a cell at DIR, of CAPACITY bytes, holding an Fxfs filesystem of the container image IMAGE
+//! makes a disk cell at DIR, of CAPACITY bytes, holding a filesystem (XFS, ext4, or raw image) of
+//! the container image IMAGE
 //! (TASK-39.5), a base for VMs to boot forks of: IMAGE is an OCI image layout, as `skopeo copy`
 //! makes, or `docker save` (whose tarball is one, once extracted), holding the image REF names, or
 //! its only image; or a tar archive of one layer, gzipped or not, as `docker export` makes. Files
@@ -804,7 +805,7 @@ mod cli {
         Ratchet {
             url: String,
             storage: Option<u32>,
-            fxfs: Option<u32>,
+            removed_fxfs: Option<u32>,
         },
     }
 
@@ -1168,8 +1169,8 @@ mod cli {
                 ["buckets", url] => Self::Buckets { url: url.to_owned() },
                 ["formats", url] => Self::Formats { url: url.to_owned() },
                 ["ratchet", url, ref rest @ ..] => {
-                    let (storage, fxfs) = parse_ratchet(rest)?;
-                    Self::Ratchet { url: url.to_owned(), storage, fxfs }
+                    let (storage, removed_fxfs) = parse_ratchet(rest)?;
+                    Self::Ratchet { url: url.to_owned(), storage, removed_fxfs }
                 }
                 _ => bail!(usage()),
             })
@@ -1742,17 +1743,18 @@ mod cli {
                     let gates = gates.with_context(|| format!("{url} records no format gates"))?;
                     print!("{}", formats_lines(gates));
                 }
-                Self::Ratchet { url, storage, fxfs } => {
-                    let (storage, fxfs) = match (storage, fxfs) {
+                Self::Ratchet { url, storage, removed_fxfs } => {
+                    let (storage, removed_fxfs) = match (storage, removed_fxfs) {
                         (None, None) => (
                             Some(formats::gates::CURRENT_STORAGE),
-                            Some(formats::gates::CURRENT_FXFS),
+                            Some(formats::gates::CURRENT_REMOVED_FXFS),
                         ),
                         explicit => explicit,
                     };
-                    let (gates, changed) = cladefs::bucket::ratchet_bucket(&url, storage, fxfs)
-                        .map_err(printable)
-                        .with_context(|| format!("ratcheting {url}'s format gates"))?;
+                    let (gates, changed) =
+                        cladefs::bucket::ratchet_bucket(&url, storage, removed_fxfs)
+                            .map_err(printable)
+                            .with_context(|| format!("ratcheting {url}'s format gates"))?;
                     print!("{}", formats_lines(gates));
                     println!("changed {}", u8::from(changed));
                 }
@@ -1897,9 +1899,9 @@ mod cli {
             gates.storage,
             formats::gates::OLDEST_STORAGE,
             formats::gates::CURRENT_STORAGE,
-            gates.fxfs,
-            formats::gates::OLDEST_FXFS,
-            formats::gates::CURRENT_FXFS,
+            gates.removed_fxfs,
+            formats::gates::OLDEST_REMOVED_FXFS,
+            formats::gates::CURRENT_REMOVED_FXFS,
         )
     }
 

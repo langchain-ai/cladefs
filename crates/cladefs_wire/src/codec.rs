@@ -524,7 +524,7 @@ impl<'a> Request<'a> {
                     }
                     OPEN_CREATE => {
                         unused(&[cell, cell_version, tenant])?;
-                        Opening::Create(capacity, Kind::Fxfs)
+                        Opening::Create(capacity, Kind::RemovedFxfs)
                     }
                     flags if flags == OPEN_CREATE | OPEN_SQLITE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -540,7 +540,7 @@ impl<'a> Request<'a> {
                     }
                     flags if flags == OPEN_CREATE | OPEN_EPHEMERAL => {
                         unused(&[cell, cell_version, tenant])?;
-                        Opening::CreateEphemeral(capacity, Kind::Fxfs)
+                        Opening::CreateEphemeral(capacity, Kind::RemovedFxfs)
                     }
                     flags if flags == OPEN_CREATE | OPEN_EPHEMERAL | OPEN_SQLITE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -1784,11 +1784,11 @@ mod tests {
         let open = |opening| Request::Open { path: path.clone(), opening, build: &fields.build };
         vec![
             open(Opening::Existing),
-            open(Opening::Create(a, Kind::Fxfs)),
+            open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
             open(Opening::Create(a, Kind::Memory)),
             open(Opening::Create(a, Kind::Disk)),
-            open(Opening::CreateEphemeral(a, Kind::Fxfs)),
+            open(Opening::CreateEphemeral(a, Kind::RemovedFxfs)),
             open(Opening::CreateEphemeral(a, Kind::Sqlite)),
             open(Opening::CreateEphemeral(a, Kind::Memory)),
             open(Opening::CreateEphemeral(a, Kind::Disk)),
@@ -2452,7 +2452,7 @@ mod tests {
             (
                 Request::Open {
                     path: "s".into(),
-                    opening: Opening::Create(4096, Kind::Fxfs),
+                    opening: Opening::Create(4096, Kind::RemovedFxfs),
                     build: "abc",
                 },
                 Header::new(OPEN, 0).with_flags(OPEN_CREATE).with_body(&OpenBody {

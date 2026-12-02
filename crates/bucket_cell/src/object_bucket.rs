@@ -5188,7 +5188,8 @@ pub(crate) mod tests {
             let other = ObjectBucket::from_url(&other_url).unwrap();
 
             // Pre-seed both buckets at storage version 1 (v35 format) before formatting.
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates =
+                formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             crate::bucket::create(&home, layout::FORMATS, v1_gates.encode()).await.unwrap();
             crate::bucket::create(&other, layout::FORMATS, v1_gates.encode()).await.unwrap();
             identity::format(&home, &Details::default()).await.unwrap();
@@ -5223,7 +5224,7 @@ pub(crate) mod tests {
             // storage version (`CURRENT_STORAGE + 1`).
             let future_gates = formats::Gates {
                 storage: formats::gates::CURRENT_STORAGE + 1,
-                fxfs: formats::gates::CURRENT_FXFS,
+                removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
             };
             other
                 .object_put(layout::FORMATS, future_gates.encode().into(), PutMode::Overwrite)
@@ -5261,7 +5262,8 @@ pub(crate) mod tests {
             let other = ObjectBucket::from_url(&other_url).unwrap();
 
             // `home` is storage 2 (`CURRENT_STORAGE`); `other` stays at storage 1 (v35).
-            let v1_gates = formats::Gates { storage: 1, fxfs: formats::gates::CURRENT_FXFS };
+            let v1_gates =
+                formats::Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
             crate::bucket::create(&other, layout::FORMATS, v1_gates.encode()).await.unwrap();
             identity::format(&home, &Details::default()).await.unwrap();
             let details_other = Details { url: Some(other_url.clone()), ..Details::default() };

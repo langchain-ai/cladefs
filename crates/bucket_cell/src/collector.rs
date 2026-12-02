@@ -5049,7 +5049,7 @@ mod tests {
             );
             let pkeys =
                 PromoteKeys { owner: 0xcafe, kek: Some(kek), deks: vec![dek], inherited: vec![] };
-            lifecycle::promote_ephemeral(&*bucket, cell, CellKind::Fxfs, None, 1, &pkeys)
+            lifecycle::promote_ephemeral(&*bucket, cell, CellKind::RemovedFxfs, None, 1, &pkeys)
                 .await
                 .unwrap();
 
