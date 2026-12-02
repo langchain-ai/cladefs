@@ -61,11 +61,12 @@ const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 /// ([`serve_as_guarded`]): the default tenant's ([`default_tenant_on`]). Their requests run on
 /// threads every connection shares (`Daemon::pool`, TASK-34).
 pub(super) fn serve_on(daemon: &Arc<Daemon>, listener: UnixListener) {
-    let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+    // Pass `listener` into `begin_with` and rebind after `accepting` so `listener` always closes
+    // before `accepting` drops and wakes `drain_daemon`, on both rejected admission and every
+    // early return (review 363 #2137, review 364 #2144).
+    let Some((accepting, listener)) = daemon.accepting_work.begin_with(daemon, listener) else {
         return;
     };
-    // Move `listener` into a local declared after `accepting` so every early return closes the
-    // socket before dropping `accepting` and waking `drain_daemon` (review 363 #2137).
     let listener = listener;
     let stop = match StopAccepting::once_made_on(daemon) {
         Ok(Some(stop)) => stop,
@@ -101,7 +102,7 @@ pub fn serve(listener: UnixListener) {
 #[cfg(all(test, not(madsim), target_os = "linux"))]
 pub(super) fn serve_with_stop(listener: UnixListener, stop: Arc<StopAccepting>) {
     let daemon = Daemon::process();
-    let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+    let Some((accepting, listener)) = daemon.accepting_work.begin_with(daemon, listener) else {
         return;
     };
     serve_default_guarded(daemon, listener, stop, accepting);
@@ -124,10 +125,10 @@ pub(super) fn serve_tenant_guarded(
 #[cfg(not(madsim))]
 pub fn serve_tenant(listener: UnixListener, tenant: Arc<Tenant>) {
     let daemon = Arc::clone(&tenant.daemon);
-    let Some(accepting) = daemon.accepting_work.begin(&daemon) else {
+    let Some((accepting, listener)) = daemon.accepting_work.begin_with(&daemon, listener) else {
         return;
     };
-    // Close `listener` before dropping `accepting` on every early return (review 363 #2137).
+    // Close `listener` before dropping `accepting` on every early return (review 363 #2137, #2144).
     let listener = listener;
     match StopAccepting::once_made_on(&daemon) {
         Ok(Some(stop)) => serve_tenant_guarded(&daemon, listener, tenant, stop, accepting),

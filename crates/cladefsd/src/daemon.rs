@@ -451,10 +451,10 @@ impl Daemon {
         listener: std::os::unix::net::UnixListener,
         tenant: Arc<server::Tenant>,
     ) {
-        let Some(accepting) = self.accepting_work.begin(self) else {
+        let Some((accepting, listener)) = self.accepting_work.begin_with(self, listener) else {
             return;
         };
-        // Close `listener` before dropping `accepting` on every early return (review 363 #2137).
+        // Close `listener` before dropping `accepting` on every early return (review 363 #2137, #2144).
         let listener = listener;
         match server::StopAccepting::once_made_on(self) {
             Ok(Some(stop)) => server::serve_tenant_guarded(self, listener, tenant, stop, accepting),

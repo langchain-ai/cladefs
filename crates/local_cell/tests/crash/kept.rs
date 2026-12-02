@@ -395,13 +395,22 @@ async fn crashed(
     let steps = [first_at, second_at];
     let seen_checkpoint = Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
     let bucket_for_ack = host.bucket();
-    let acknowledge = |epoch| {
+    let acknowledge = |epoch, burst_segments: std::ops::RangeInclusive<u64>| {
         let uploaded = uploader.uploaded(epoch);
         let waiter = waiter.clone();
         let seen_checkpoint = seen_checkpoint.clone();
         let bucket = bucket_for_ack.clone();
         async move {
             uploaded.await?;
+            // Check unconditionally that this scheduled burst itself spanned at least
+            // `CHECKPOINT_EVERY` segments before inspecting `head.checkpoint`, so an earlier
+            // unrelated burst's checkpoint cannot mask an undersized burst (review 364 #2145).
+            let burst_count = burst_segments.end().saturating_sub(*burst_segments.start()) + 1;
+            assert!(
+                burst_count >= CHECKPOINT_EVERY,
+                "round {round}: scheduled burst spanned only {burst_count} segments \
+                 ({burst_segments:?}), below CHECKPOINT_EVERY={CHECKPOINT_EVERY}"
+            );
             let prev = *seen_checkpoint.lock().unwrap();
             let deadline = std::time::Instant::now() + Duration::from_secs(10);
             let latest = loop {
@@ -412,19 +421,13 @@ async fn crashed(
                     .await
                     .unwrap_or_else(|err| panic!("round {round}: reading cell head: {err}"));
                 let current = head.as_ref().and_then(|h| h.checkpoint);
-                if current.is_some() && current != prev {
+                if current.is_some_and(|(seg, _)| prev.is_none_or(|(p, _)| seg > p)) {
                     break current;
-                }
-                let since = prev.map_or(0, |(seg, _)| seg + 1);
-                if head.as_ref().is_none_or(|h| h.end.saturating_sub(since) < CHECKPOINT_EVERY) {
-                    panic!(
-                        "round {round}: burst uploaded fewer than {CHECKPOINT_EVERY} segments \
-                         since {prev:?} (head={head:?})"
-                    );
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "round {round}: expected checkpoint did not land (prev={prev:?}, head={head:?})"
+                    "round {round}: expected checkpoint did not land (prev={prev:?}, \
+                     burst_segments={burst_segments:?}, head={head:?})"
                 );
                 tokio::time::sleep(Duration::from_millis(1)).await;
             };

@@ -182,6 +182,20 @@ impl Work {
         (!draining(daemon)).then_some(doing)
     }
 
+    /// Like [`Work::begin`], taking ownership of `resource` so that if `daemon` is already
+    /// draining, `resource` is dropped (e.g. closing a pre-bound `UnixListener`) before `Doing`
+    /// releases its count and wakes `drain_daemon` (review 364 #2144).
+    pub fn begin_with<T>(&self, daemon: &Daemon, resource: T) -> Option<(Doing, T)> {
+        self.0.send_modify(|count| *count += 1);
+        let doing = Doing(Arc::clone(&self.0));
+        if draining(daemon) {
+            drop(resource);
+            drop(doing);
+            return None;
+        }
+        Some((doing, resource))
+    }
+
     /// Tracks background teardown/cleanup work that must still be awaited by drain even if
     /// initiated after draining has begun (board 14867, hotbed review 264 #1447).
     pub fn track(&self) -> Doing {
