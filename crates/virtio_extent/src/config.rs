@@ -126,10 +126,17 @@ impl Config {
         if self.tag.is_empty() || self.tag.len() > MAX_TAG_LEN {
             return Err(ConfigError::InvalidTag(self.tag.clone()));
         }
-        if let Some(size) = self.dax_window_size
-            && (size == 0 || !size.is_multiple_of(DAX_WINDOW_ALIGNMENT))
-        {
-            return Err(ConfigError::InvalidDaxWindowSize(size));
+        if let Some(size) = self.dax_window_size {
+            let Ok(size_usize) = usize::try_from(size) else {
+                return Err(ConfigError::InvalidDaxWindowSize(size));
+            };
+            if size == 0
+                || !size.is_multiple_of(DAX_WINDOW_ALIGNMENT)
+                || size.checked_add(DAX_WINDOW_ALIGNMENT).is_none()
+                || size_usize.checked_add(DAX_WINDOW_ALIGNMENT as usize).is_none()
+            {
+                return Err(ConfigError::InvalidDaxWindowSize(size));
+            }
         }
         // cladefs: some of the window's pages, whole (doc-13, TASK-502): a window of its own's, or
         // its VM's pmem device's, which the device checks as it is made (board 14666).
@@ -270,6 +277,13 @@ mod tests {
         for port in [0, u32::MAX] {
             assert_eq!(stream(port).validate(), Err(ConfigError::InvalidStreamPort(port)));
         }
+        // cladefs board 14716: a window size whose `len + DAX_WINDOW_ALIGNMENT` overflows is
+        // refused at Config::validate as well as WindowMemory::new.
+        let huge = u64::MAX - DAX_WINDOW_ALIGNMENT + 1;
+        assert_eq!(
+            Config { dax_window_size: Some(huge), ..config("a") }.validate(),
+            Err(ConfigError::InvalidDaxWindowSize(huge))
+        );
         assert_ne!(stream(5000).features() & (1 << VIRTIO_EXTENT_F_GRANT), 0);
     }
 

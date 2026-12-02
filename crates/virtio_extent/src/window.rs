@@ -150,7 +150,8 @@ unsafe impl Send for HostMemory {}
 impl HostMemory {
     fn map(len: usize) -> io::Result<Self> {
         let align = DAX_WINDOW_ALIGNMENT as usize;
-        let reserved = len + align;
+        let reserved =
+            len.checked_add(align).ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
         // SAFETY: A new anonymous mapping, whose result is checked.
         let ptr = unsafe {
             libc::mmap(
@@ -225,11 +226,30 @@ impl WindowMemory {
         len: u64,
         at: Option<u64>,
     ) -> Result<Self, DaxWindowError> {
-        if len == 0 || !len.is_multiple_of(DAX_WINDOW_ALIGNMENT) {
+        let Ok(len_usize) = usize::try_from(len) else {
             return Err(DaxWindowError::Size(len));
+        };
+        if len == 0
+            || !len.is_multiple_of(DAX_WINDOW_ALIGNMENT)
+            || len.checked_add(DAX_WINDOW_ALIGNMENT).is_none()
+            || len_usize.checked_add(DAX_WINDOW_ALIGNMENT as usize).is_none()
+        {
+            return Err(DaxWindowError::Size(len));
+        }
+        if let Some(start) = at
+            && (!start.is_multiple_of(DAX_WINDOW_ALIGNMENT) || start.checked_add(len).is_none())
+        {
+            return Err(DaxWindowError::GuestAddresses(
+                format!("DAX window [{start:#x}, +{len:#x}) is unaligned or overflows u64").into(),
+            ));
         }
         let start = vm.reserve(len, at).map_err(DaxWindowError::GuestAddresses)?;
         let guest = Reservation { vm: vm.clone(), start, len };
+        if start.checked_add(len).is_none() {
+            return Err(DaxWindowError::GuestAddresses(
+                format!("reserved DAX window [{start:#x}, +{len:#x}) overflows u64").into(),
+            ));
+        }
         #[cfg(target_os = "linux")]
         {
             let host = HostMemory::map(usize::try_from(len).expect("a window fits in memory"))?;
@@ -362,7 +382,9 @@ pub fn is_window(gpa: u64) -> bool {
 pub fn window_fault(gpa: u64, write: bool) -> Option<Result<(), cladefs::Errno>> {
     let stage = {
         let stages = STAGES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let within = |(start, len, _): &&(u64, u64, _)| (*start..*start + *len).contains(&gpa);
+        let within = |(start, len, _): &&(u64, u64, _)| {
+            start.checked_add(*len).is_some_and(|end| (*start..end).contains(&gpa))
+        };
         let (start, _, stage) = stages.iter().find(within)?;
         (*start, stage.upgrade())
     };
@@ -388,7 +410,9 @@ static WINDOWS: Mutex<Vec<(u64, u64, usize)>> = Mutex::new(Vec::new());
 #[cfg(target_os = "linux")]
 pub fn dax_window_at(gpa: u64) -> Option<(u64, usize)> {
     let windows = WINDOWS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let within = |&&(start, len, _): &&(u64, u64, usize)| (start..start + len).contains(&gpa);
+    let within = |&&(start, len, _): &&(u64, u64, usize)| {
+        start.checked_add(len).is_some_and(|end| (start..end).contains(&gpa))
+    };
     let &(start, _, host) = windows.iter().find(within)?;
     let offset = gpa - start;
     Some((offset, host + usize::try_from(offset).expect("a window fits in memory")))
@@ -501,7 +525,6 @@ pub(crate) mod tests {
     /// taken, and every lookup of the window's (`dax_window_at`'s `start + len`) overflows then.
     /// Each must be refused, as a size not a multiple of 2 MiB is.
     #[test]
-    #[ignore = "board 14716: a restored window's saved size and address are taken unchecked, overflowing"]
     fn windows_ending_past_a_u64_are_refused() {
         let vm = Arc::new(FakeVm::default());
         let huge = u64::MAX - DAX_WINDOW_ALIGNMENT + 1;

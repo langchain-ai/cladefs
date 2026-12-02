@@ -65,6 +65,8 @@ pub enum Error {
     CellMismatch { id: String, expected: u64, found: u64 },
     #[error("The tag {0:?} is longer than 36 bytes")]
     TagTooLong(String),
+    #[error("Extent device {0}: invalid configuration: {1}")]
+    InvalidConfig(String, crate::config::ConfigError),
     #[error("Cannot make the DAX window: {0}")]
     DaxWindow(#[from] DaxWindowError),
     #[error(
@@ -351,6 +353,9 @@ impl Device {
             frozen: state.frozen,
         };
         let config = Config::from(&state.config);
+        // Validate untrusted snapshot configuration before reserving windows or connecting
+        // (AGENTS.md Trust boundaries, board 14716).
+        config.validate().map_err(|err| Error::InvalidConfig(config.id.clone(), err))?;
         let mut device = Self::make(config, daemon, making, vm, on_lost)?;
         device.notices.set_frozen(state.frozen);
         device.mappings.clone_from(&snapshot.mappings);
