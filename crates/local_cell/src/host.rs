@@ -8,7 +8,7 @@
 //! a version ([`LocalCell::commit_version`]).
 
 use crate::cell::{LocalCell, UNMADE};
-use crate::dir::{Dir, File as _, HostDir};
+use crate::dir::{Dir, DiskDir, File as _, HostDir};
 use crate::layout::{CellFile, DESCRIPTION, Description};
 use anyhow::{Context as _, Error};
 use bucket_cell::cell::Kind;
@@ -600,6 +600,518 @@ pub fn host_deleted_bucket_cell(
     };
     let parsed = CellFile::parse(&text)?;
     Ok((!parsed.ephemeral).then_some((parsed.cell, parsed.token, parsed.version, parsed.bucket)))
+}
+
+/// What `store.deleted` inside a locked [`TombstonedDir`] describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeletedKind {
+    /// No `store.deleted` file exists inside the locked directory.
+    None,
+    /// `store.deleted` belongs to an ephemeral cell.
+    Ephemeral(CellId, Option<String>),
+    /// `store.deleted` belongs to a bucket-backed cell.
+    Bucket { cell: CellId, token: Option<u64>, version: Option<u64>, bucket: Option<String> },
+}
+
+/// Exclusively locked, descriptor-bound handle to a tombstoned or unmarked cell directory lacking
+/// a live `store` (board 15630, hotbed review 404 #2462, hotbed review 405 #2472).
+///
+/// On Unix outside `madsim`, holds an open `O_DIRECTORY | O_NOFOLLOW` descriptor with a
+/// non-blocking exclusive `flock(LOCK_EX | LOCK_NB)` plus an in-process [`HostDir`] claim across
+/// bucket I/O. All metadata reads (`store`, `store.deleted`, `unmade`) and entry removals operate
+/// directly via `openat`/`fstatat`/`unlinkat` on that descriptor so a concurrent replacement cell
+/// at the same path can never have its files renamed or unlinked.
+pub struct TombstonedDir {
+    path: PathBuf,
+    id: (u64, u64),
+    #[cfg(all(unix, not(madsim)))]
+    fd: std::os::fd::OwnedFd,
+    dir: DiskDir,
+    claimed: bool,
+}
+
+impl Drop for TombstonedDir {
+    fn drop(&mut self) {
+        if self.claimed {
+            self.dir.unclaim();
+            self.dir.let_go();
+            self.claimed = false;
+        }
+    }
+}
+
+impl TombstonedDir {
+    /// Opens and exclusively locks `path` as a tombstoned/unmarked directory (containing no live
+    /// `store`). Returns `Ok(None)` if `path` does not exist, or an `EBUSY` I/O error if another
+    /// deleter holds the lock, `path` was replaced before locking, or a live `store` is present.
+    pub fn lock_on(host: &Arc<Host>, path: &Path) -> Result<Option<Self>, Error> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use host_fs::MetadataExt as _;
+            use std::os::fd::AsRawFd as _;
+
+            let Some(fd) = open_dir_fd(path)? else {
+                return Ok(None);
+            };
+            flock_exclusive_nb(fd.as_raw_fd())?;
+            let id = fstat_dev_ino(fd.as_raw_fd())?;
+            match host_fs::symlink_metadata(path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == id => {}
+                Ok(_) => return Err(io_ebusy("directory was replaced before locking").into()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            }
+            let dir = match DiskDir::new_on(host, path) {
+                Ok(dir) => dir,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            if dir.id() != id {
+                return Err(io_ebusy("directory was replaced before claim").into());
+            }
+            dir.take().context("taking tombstoned cell directory")?;
+            if let Err(err) = dir.claim() {
+                dir.let_go();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(io_ebusy("cell directory is claimed in this process").into());
+                }
+                return Err(Error::from(err).context("claiming tombstoned cell directory"));
+            }
+            let handle = Self { path: path.to_owned(), id, fd, dir, claimed: true };
+            if fstatat_exists(handle.fd.as_raw_fd(), c"store")? {
+                return Err(io_ebusy("live store exists in directory").into());
+            }
+            Ok(Some(handle))
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            use host_fs::MetadataExt as _;
+
+            let id = match host_fs::symlink_metadata(path) {
+                Ok(meta) => (meta.dev(), meta.ino()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            let dir = match DiskDir::new_on(host, path) {
+                Ok(dir) => dir,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err.into()),
+            };
+            if dir.id() != id {
+                return Err(io_ebusy("directory was replaced before claim").into());
+            }
+            dir.take().context("taking tombstoned cell directory")?;
+            if let Err(err) = dir.claim() {
+                dir.let_go();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(io_ebusy("cell directory is claimed in this process").into());
+                }
+                return Err(Error::from(err).context("claiming tombstoned cell directory"));
+            }
+            let handle = Self { path: path.to_owned(), id, dir, claimed: true };
+            if host_fs::exists(path.join(DESCRIPTION))? {
+                return Err(io_ebusy("live store exists in directory").into());
+            }
+            Ok(Some(handle))
+        }
+    }
+
+    /// Reads and parses `store.deleted` directly from this locked directory handle.
+    pub fn deleted_kind(&self) -> Result<DeletedKind, Error> {
+        #[cfg(all(unix, not(madsim)))]
+        let text = {
+            use std::os::fd::AsRawFd as _;
+            read_bounded_description_at(self.fd.as_raw_fd(), c"store.deleted", &self.path)?
+        };
+        #[cfg(not(all(unix, not(madsim))))]
+        let text = match read_bounded_description(&self.path.join(DELETED)) {
+            Ok(text) => Some(text),
+            Err(err)
+                if err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                None
+            }
+            Err(err) => {
+                return Err(
+                    err.context(format!("reading {}'s deleted description", self.path.display()))
+                );
+            }
+        };
+        let Some(text) = text else {
+            return Ok(DeletedKind::None);
+        };
+        let parsed = CellFile::parse(&text)?;
+        if parsed.ephemeral {
+            Ok(DeletedKind::Ephemeral(parsed.cell, parsed.bucket))
+        } else {
+            Ok(DeletedKind::Bucket {
+                cell: parsed.cell,
+                token: parsed.token,
+                version: parsed.version,
+                bucket: parsed.bucket,
+            })
+        }
+    }
+
+    /// Whether this locked directory is explicitly marked as an unfinished cell creation
+    /// (`left_unmade` or carrying the `unmade` marker file inside this directory descriptor, and
+    /// NOT `store.deleted`).
+    pub fn unmade_marked(&self, host: &Host) -> std::io::Result<bool> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use std::os::fd::AsRawFd as _;
+            if fstatat_exists(self.fd.as_raw_fd(), c"store.deleted")? {
+                return Ok(false);
+            }
+            if host.left_unmade.lock().unwrap().contains(&crate::deferral::key(&self.path)) {
+                return Ok(true);
+            }
+            if crate::deferral::made_here_on(host, &self.path) {
+                return Ok(false);
+            }
+            fstatat_exists(self.fd.as_raw_fd(), c"unmade")
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            unmade_marked_host_on(host, &self.path)
+        }
+    }
+
+    /// Removes all contents of this locked directory descriptor (without ever re-resolving or
+    /// renaming any file by path) and then unlinks the directory itself only if `self.path` still
+    /// refers to the exact same `(dev, ino)`. Refuses with `EBUSY` if a live `store` appeared, if
+    /// the tombstone does not match `expected_cell`, or if `self.path` was replaced by another
+    /// directory inode.
+    pub fn remove(self, host: &Host, expected_cell: Option<CellId>) -> Result<(), Error> {
+        #[cfg(all(unix, not(madsim)))]
+        {
+            use host_fs::MetadataExt as _;
+            use std::os::fd::AsRawFd as _;
+
+            let fd = self.fd.as_raw_fd();
+            if fstatat_exists(fd, c"store")? {
+                return Err(io_ebusy("live store appeared in locked directory").into());
+            }
+            match (expected_cell, self.deleted_kind()?) {
+                (Some(cell), DeletedKind::Bucket { cell: found, .. }) if found == cell => {}
+                (Some(_), DeletedKind::None) => {}
+                (None, DeletedKind::None) => {}
+                _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
+            }
+            // Check path identity BEFORE mutating footprint/deferral so a replacement at
+            // `self.path` never loses its deferral or footprint tracking.
+            let mut path_matches = match host_fs::symlink_metadata(&self.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.id => true,
+                Ok(_) => false,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                Err(err) => return Err(err.into()),
+            };
+            if !path_matches {
+                // Still unlink any residual entries inside our own locked directory fd (never
+                // touching the replacement path), then report `EBUSY` if a replacement exists at
+                // `self.path` (or `Ok(())` if `self.path` is already gone).
+                let _ = remove_dir_entries_at(fd, Some(c"store.deleted"));
+                let _ = unlinkat_ignore_enoent(fd, c"store.deleted", 0);
+                return match host_fs::symlink_metadata(&self.path) {
+                    Ok(_) => Err(io_ebusy("directory at path was replaced").into()),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(err) => Err(err.into()),
+                };
+            }
+            crate::deferral::forget_on(host, &self.path);
+            let removed = crate::footprint::removing_on(host, &self.path, || {
+                remove_dir_entries_at(fd, Some(c"store.deleted"))?;
+                unlinkat_ignore_enoent(fd, c"store.deleted", 0)?;
+                // Re-verify `(dev, ino)` right before `rmdir`; POSIX guarantees `rmdir` never
+                // removes a non-empty directory even if a replacement raced in after this check.
+                match host_fs::symlink_metadata(&self.path) {
+                    Ok(meta) if (meta.dev(), meta.ino()) == self.id => {}
+                    Ok(_) => {
+                        path_matches = false;
+                        return Err(io_ebusy("directory at path was replaced").into());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+                match host_fs::remove_dir(&self.path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err)
+                        if err.raw_os_error() == Some(libc::ENOTEMPTY)
+                            || err.raw_os_error() == Some(libc::EEXIST) =>
+                    {
+                        return Err(io_ebusy("replacement directory is non-empty").into());
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+                host_fs::sync_dir(parent(&self.path)).map_err(Error::from)
+            });
+            if path_matches && matches!(host_fs::exists(&self.path), Ok(false)) {
+                host.left_unmade.lock().unwrap().remove(&crate::deferral::key(&self.path));
+            }
+            removed
+        }
+        #[cfg(not(all(unix, not(madsim))))]
+        {
+            use host_fs::MetadataExt as _;
+            match host_fs::symlink_metadata(&self.path) {
+                Ok(meta) if (meta.dev(), meta.ino()) == self.id => {}
+                Ok(_) => return Err(io_ebusy("directory at path was replaced").into()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(err.into()),
+            }
+            if host_fs::exists(self.path.join(DESCRIPTION))? {
+                return Err(io_ebusy("live store appeared in locked directory").into());
+            }
+            match (expected_cell, self.deleted_kind()?) {
+                (Some(cell), DeletedKind::Bucket { cell: found, .. }) if found == cell => {}
+                (Some(_), DeletedKind::None) => {}
+                (None, DeletedKind::None) => {}
+                _ => return Err(io_ebusy("conflicting tombstone in locked directory").into()),
+            }
+            remove_cell_dir_on(host, &self.path)
+        }
+    }
+}
+
+fn io_ebusy(msg: &'static str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::WouldBlock,
+        format!("{msg} ({})", std::io::Error::from_raw_os_error(libc::EBUSY)),
+    )
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn open_dir_fd(path: &Path) -> std::io::Result<Option<std::os::fd::OwnedFd>> {
+    use std::ffi::CString;
+    use std::os::fd::FromRawFd as _;
+
+    let c_path = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
+    })?;
+    // SAFETY: `c_path` is a valid NUL-terminated path string.
+    let raw = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: `raw` is a freshly opened valid file descriptor.
+    Ok(Some(unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) }))
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn flock_exclusive_nb(fd: std::os::fd::RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid open directory descriptor.
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock
+            || err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return Err(io_ebusy("directory is locked by another deleter"));
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn fstat_dev_ino(fd: std::os::fd::RawFd) -> std::io::Result<(u64, u64)> {
+    // SAFETY: `libc::stat` is plain old data.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `fd` is a valid open descriptor and `st` is a valid mutable `libc::stat`.
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn fstatat_exists(dir_fd: std::os::fd::RawFd, name: &std::ffi::CStr) -> std::io::Result<bool> {
+    // SAFETY: `libc::stat` is plain old data.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, and `st` is valid mutable storage.
+    if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(true)
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn read_bounded_description_at(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    display_dir: &Path,
+) -> Result<Option<String>, Error> {
+    use std::io::Read as _;
+    use std::os::fd::FromRawFd as _;
+
+    // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+    let raw = unsafe {
+        libc::openat(
+            dir_fd,
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if raw < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(None);
+        }
+        return Err(Error::from(err)
+            .context(format!("opening {}'s deleted description", display_dir.display())));
+    }
+    // SAFETY: `raw` is a freshly opened valid file descriptor.
+    let file = unsafe { std::fs::File::from_raw_fd(raw) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        anyhow::bail!("{}/{} is not a regular file", display_dir.display(), DELETED);
+    }
+    if meta.len() > crate::MAX_DESCRIPTION_BYTES {
+        anyhow::bail!(
+            "{}/{} exceeds {} byte description limit ({} bytes)",
+            display_dir.display(),
+            DELETED,
+            crate::MAX_DESCRIPTION_BYTES,
+            meta.len()
+        );
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(crate::MAX_DESCRIPTION_BYTES.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > crate::MAX_DESCRIPTION_BYTES {
+        anyhow::bail!(
+            "{}/{} grew past {} byte description limit",
+            display_dir.display(),
+            DELETED,
+            crate::MAX_DESCRIPTION_BYTES
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("decoding {}/{} as UTF-8", display_dir.display(), DELETED))?;
+    Ok(Some(text))
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn unlinkat_ignore_enoent(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::CStr,
+    flags: libc::c_int,
+) -> std::io::Result<()> {
+    // SAFETY: `dir_fd` is a valid open directory fd and `name` is NUL-terminated.
+    if unsafe { libc::unlinkat(dir_fd, name.as_ptr(), flags) } < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(all(unix, not(madsim)))]
+fn remove_dir_entries_at(
+    dir_fd: std::os::fd::RawFd,
+    skip: Option<&std::ffi::CStr>,
+) -> std::io::Result<()> {
+    use std::ffi::{CStr, CString};
+    use std::os::fd::{AsRawFd as _, FromRawFd as _};
+
+    // SAFETY: `dir_fd` is a valid open directory fd.
+    let duped = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duped < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // Reset directory stream offset to the start before `fdopendir`.
+    // SAFETY: `duped` is a valid directory fd.
+    let _ = unsafe { libc::lseek(duped, 0, libc::SEEK_SET) };
+    // SAFETY: `fdopendir` takes ownership of `duped` on success.
+    let dirp = unsafe { libc::fdopendir(duped) };
+    if dirp.is_null() {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `fdopendir` failed, so `duped` must be closed manually.
+        unsafe { libc::close(duped) };
+        return Err(err);
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was returned by `fdopendir` and is closed once.
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let guard = DirGuard(dirp);
+    let mut names: Vec<CString> = Vec::new();
+    loop {
+        // SAFETY: `guard.0` is a valid open `DIR*`.
+        let entry = unsafe { libc::readdir(guard.0) };
+        if entry.is_null() {
+            break;
+        }
+        // SAFETY: `d_name` is a NUL-terminated entry name inside `entry`.
+        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        if name == c"." || name == c".." || skip == Some(name) {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    drop(guard);
+
+    for name in names {
+        // SAFETY: `libc::stat` is plain old data.
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        // SAFETY: `dir_fd` is valid, `name` is NUL-terminated, and `st` is valid mutable storage.
+        if unsafe { libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::NotFound {
+                continue;
+            }
+            return Err(err);
+        }
+        if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
+            // SAFETY: `dir_fd` and `name` are valid; `O_NOFOLLOW | O_DIRECTORY` avoids symlinks.
+            let child = unsafe {
+                libc::openat(
+                    dir_fd,
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(err);
+            }
+            // SAFETY: `child` is a freshly opened valid directory descriptor.
+            let child = unsafe { std::os::fd::OwnedFd::from_raw_fd(child) };
+            remove_dir_entries_at(child.as_raw_fd(), None)?;
+            drop(child);
+            unlinkat_ignore_enoent(dir_fd, &name, libc::AT_REMOVEDIR)?;
+        } else {
+            unlinkat_ignore_enoent(dir_fd, &name, 0)?;
+        }
+    }
+    Ok(())
 }
 
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.

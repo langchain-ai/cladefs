@@ -339,7 +339,23 @@ impl Storage {
                 bucket =
                     Some(host_cell::bucket_loaded_on(&task_host, &url).await.map_err(Error::new)?);
             }
-            host_cell::delete_on(&task_host, &path, bucket.as_deref(), host_cell::token).await
+            // Preserve bucket-delete intent (`DeleteTarget::Bucket`) separately from bucket
+            // resolution so an unmarked directory whose `store.deleted` was already unlinked
+            // returns `ENOENT` instead of falsely reporting `Ok(())` while a bucket branch stays
+            // live (hotbed review 405 #2477).
+            match host_cell::delete_on_target(
+                &task_host,
+                &path,
+                host_cell::DeleteTarget::Bucket(bucket.as_deref()),
+                host_cell::token,
+            )
+            .await?
+            {
+                host_cell::DeleteOutcome::Deleted => Ok(()),
+                host_cell::DeleteOutcome::LocalRemovedMissingMetadata => {
+                    Err(cladefs_core::Errno::ENOENT.into())
+                }
+            }
         })
         .await
     }

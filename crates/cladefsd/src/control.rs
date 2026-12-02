@@ -752,17 +752,26 @@ impl Control {
         response: R,
     ) -> Result<Response<R>, Status> {
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let done = if drop_only {
-            cells::drop_here(&self.daemon, cell_dir).await
+        let outcome = if drop_only {
+            cells::drop_here(&self.daemon, cell_dir)
+                .await
+                .map(|()| cladefs_core::host_cell::DeleteOutcome::Deleted)
         } else {
-            cells::delete(&self.daemon, cell_dir).await
+            cells::delete_outcome(&self.daemon, cell_dir).await
         };
-        if (done.is_ok() || done == Err(Errno::ENOENT))
+        if outcome.is_ok()
             && let Some(pool) = self.daemon.disk_pool()
         {
             pool.forget_cell(id);
         }
-        reply(done.map(|()| response))
+        let done = match outcome {
+            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
+            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
+                Err(Errno::ENOENT)
+            }
+            Err(errno) => Err(errno),
+        };
+        reply(done)
     }
 
     /// Resolves `(tenant, cell)` for migration hand-over / abort, falling back to the ephemeral

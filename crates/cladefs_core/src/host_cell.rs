@@ -1620,48 +1620,38 @@ fn same_dir(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
 }
 
-/// Captures `(dev, ino)` for `path` without following a final symlink, returning `Ok(None)` if
-/// `path` does not exist.
-fn dir_identity(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
-    use host_fs::MetadataExt as _;
-    match host_fs::symlink_metadata(path) {
-        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
+/// Maps `local_cell::TombstonedDir` I/O contention errors (`WouldBlock` / `EBUSY`) to
+/// `Errno::EBUSY` while preserving other errors.
+fn map_tombstone_err(err: anyhow::Error) -> Error {
+    let is_busy = err.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            io.kind() == std::io::ErrorKind::WouldBlock || io.raw_os_error() == Some(libc::EBUSY)
+        })
+    });
+    if is_busy { Error::new(err.context(Errno::EBUSY)) } else { Error::new(err) }
 }
 
-/// Removes `path` only if it still refers to the same `(dev, ino)` directory with no live `store`
-/// and no conflicting tombstone. Refuses with `EBUSY` if another process replaced `path` with a
-/// new directory or live cell while bucket I/O ran (hotbed review 404 #2462).
-fn remove_tombstoned_dir_if_same(
-    host: &local_cell::Host,
-    path: &Path,
-    expected_id: (u64, u64),
-    expected_cell: Option<CellId>,
-) -> Result<(), Error> {
-    match dir_identity(path).map_err(Error::new)? {
-        None => return Ok(()),
-        Some(id) if id != expected_id => return Err(Errno::EBUSY.into()),
-        Some(_) => {}
-    }
-    if host_fs::exists(path.join(local_cell::DESCRIPTION)).map_err(Error::new)? {
-        return Err(Errno::EBUSY.into());
-    }
-    if let Some(cell) = expected_cell {
-        if local_cell::host_deleted_ephemeral_cell(path).map_err(Error::new)?.is_some() {
-            return Err(Errno::EBUSY.into());
-        }
-        if let Some((other, _, _, _)) =
-            local_cell::host_deleted_bucket_cell(path).map_err(Error::new)?
-            && other != cell
-        {
-            return Err(Errno::EBUSY.into());
-        }
-    } else if local_cell::deleting_host(path).map_err(Error::new)? {
-        return Err(Errno::EBUSY.into());
-    }
-    local_cell::remove_cell_dir_on(host, path).map_err(Error::new)
+/// Whether deletion should also delete the cell's bucket branch (board 15630, review 405 #2477).
+#[derive(Clone, Copy)]
+pub enum DeleteTarget<'a> {
+    /// Local-only drop (`DropCell`): removes the local directory without deleting the bucket
+    /// branch.
+    LocalOnly,
+    /// Full deletion (`DeleteCell`, `Storage::delete_on`): deletes the bucket branch (preferring
+    /// any bucket URL recorded in `store`/`store.deleted`, else this fallback bucket) and never
+    /// reports `Ok(DeleteOutcome::Deleted)` on an unmarked directory lacking metadata.
+    Bucket(Option<&'a RoutedBucket>),
+}
+
+/// Outcome of [`delete_on_target`] distinguishing complete deletion from local cleanup of an
+/// unmarked directory whose metadata was already gone (hotbed review 405 #2474).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// Both the bucket branch (when requested) and the local directory were deleted.
+    Deleted,
+    /// The local unmarked directory was removed, but neither `store` nor `store.deleted` remained
+    /// to delete any bucket branch: callers should clear path-local state and return `ENOENT`.
+    LocalRemovedMissingMetadata,
 }
 
 /// Finishes retiring an ephemeral fork whose `store` has been renamed to `store.deleted`:
@@ -1718,13 +1708,36 @@ pub async fn delete_on(
     bucket: Option<&RoutedBucket>,
     token: impl Fn() -> Result<u64, Failure>,
 ) -> Result<(), Error> {
+    let target = match bucket {
+        Some(bucket) => DeleteTarget::Bucket(Some(bucket)),
+        None => DeleteTarget::LocalOnly,
+    };
+    match delete_on_target(host_ctx, path, target, token).await? {
+        DeleteOutcome::Deleted => Ok(()),
+        DeleteOutcome::LocalRemovedMissingMetadata => Err(Errno::ENOENT.into()),
+    }
+}
+
+/// Deletes the cell directory at `path` on `host` with explicit bucket-delete intent
+/// ([`DeleteTarget`]) and distinguishes complete deletion from local cleanup of an unmarked
+/// directory lacking metadata ([`DeleteOutcome`]; board 15630, hotbed review 405 #2474, #2477).
+pub async fn delete_on_target(
+    host_ctx: &crate::Host,
+    path: &Path,
+    target: DeleteTarget<'_>,
+    token: impl Fn() -> Result<u64, Failure>,
+) -> Result<DeleteOutcome, Error> {
+    let bucket = match target {
+        DeleteTarget::LocalOnly => None,
+        DeleteTarget::Bucket(bucket) => bucket,
+    };
     // cladefs: an ephemeral cell's reference retired, its note forgotten (doc-25, TASK-698.3);
     // standalone (parentless) ephemeral cells hold no bucket reference or journal entry.
     // If a promotion was prepared and aborted earlier (`PROMOTE_PREPARED_MARKER` /
     // `PROMOTING_MARKER`), end any unpromoted bucket `Head` (`end == 0`) first so `cladefs-gc`
     // reclaims its pre-copied segments and clone reference (board 14975).
     if upload::blocking(|| is_ephemeral(path))? {
-        return delete_with_on(host_ctx, path, async |dir, cell| {
+        delete_with_on(host_ctx, path, async |dir, cell| {
             let not_found = |err: &anyhow::Error| {
                 err.chain().any(|cause| {
                     cause
@@ -1885,7 +1898,8 @@ pub async fn delete_on(
             }
             Ok(())
         })
-        .await;
+        .await?;
+        return Ok(DeleteOutcome::Deleted);
     }
     // Retry of an ephemeral deletion whose `store` was already renamed to `store.deleted` before
     // retirement or `remove_cell_dir_on` finished: complete any pending journal/reference
@@ -1962,69 +1976,80 @@ pub async fn delete_on(
                     .map_err(|err| Error::new(bucket_cell::Error::from(err)))?;
             }
         }
-        return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;
+        delete_with_on(host_ctx, path, async |_, _| Ok(())).await?;
+        return Ok(DeleteOutcome::Deleted);
     }
-    // Board 15630: when `DeleteCell` (`bucket.is_some()`) resumes an interrupted `DropCell` (or
-    // `DeleteCell`) whose `store` was already renamed to `store.deleted`, `delete_host_on` would
-    // skip its `before` callback because `!described`. Delete the bucket branch using the
-    // metadata preserved in `store.deleted` (idempotent if `DeleteCell` already deleted it,
-    // returning `ESTALE` if fenced by a later placement); if `store.deleted` is also gone on a
-    // non-unmade directory, clean up the leftover directory and return `ENOENT` rather than
-    // falsely returning `Ok(())` while leaving a bucket branch live.
-    //
-    // Bind local directory cleanup to the inspected `(dev, ino)` and tombstone identity so a
-    // concurrent process replacing `path` with a new cell during bucket I/O is refused (`EBUSY`)
-    // rather than removed (hotbed review 404 #2462).
-    if !described && let Some(bucket) = bucket {
-        let Some((dir_id, deleted_cell)) = upload::blocking(|| -> Result<_, Error> {
-            let Some(id_before) = dir_identity(path).map_err(Error::new)? else {
-                return Ok(None);
-            };
-            let deleted = local_cell::host_deleted_bucket_cell(path).map_err(Error::new)?;
-            let Some(id_after) = dir_identity(path).map_err(Error::new)? else {
-                return Ok(None);
-            };
-            if id_before != id_after {
-                return Err(Errno::EBUSY.into());
-            }
-            Ok(Some((id_before, deleted)))
-        })?
+    // Board 15630: when `DeleteCell` / `Storage::delete_on` (`DeleteTarget::Bucket(_)`) resumes an
+    // interrupted `DropCell` (or `DeleteCell`) whose `store` was already renamed to
+    // `store.deleted`, `delete_host_on` would skip its `before` callback because `!described`.
+    // Hold an exclusively locked, descriptor-bound `TombstonedDir` (`flock` + `openat`/`unlinkat`
+    // + `HostDir` claim) across bucket I/O and local removal so concurrent deleters serialize and
+    // a replacement cell directory at `path` can never have its files renamed or unlinked (hotbed
+    // review 404 #2462, hotbed review 405 #2472, #2473, #2474, #2477).
+    if !described && let DeleteTarget::Bucket(fallback_bucket) = target {
+        let Some(tombstoned) =
+            upload::blocking(|| local_cell::TombstonedDir::lock_on(host_ctx.local(), path))
+                .map_err(map_tombstone_err)?
         else {
             return Err(Errno::ENOENT.into());
         };
-        if let Some((cell, placed, version, bucket_url)) = deleted_cell {
-            if version.is_none() {
-                let opened_bucket = match bucket_url {
-                    Some(url) => Some(
-                        bucket_loaded_on(host_ctx, &url)
-                            .await
-                            .with_context(|| format!("opening bucket {url}"))
-                            .map_err(Error::new)?,
-                    ),
-                    None => None,
-                };
-                let target_bucket = opened_bucket.as_deref().unwrap_or(bucket);
-                let token = placed.map_or_else(&token, Ok).map_err(Error::from)?;
-                local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
-                    |failure| match &failure {
-                        Failure::Bucket(bucket_cell::Error::Stale { .. }) => {
-                            Error::new(anyhow::Error::new(Errno::ESTALE).context(failure))
-                        }
-                        _ => Error::from(failure),
-                    },
-                )?;
+        let kind = upload::blocking(|| tombstoned.deleted_kind()).map_err(map_tombstone_err)?;
+        match kind {
+            local_cell::DeletedKind::Ephemeral(_, _) => {
+                // An ephemeral tombstone appeared after our initial check; refuse `EBUSY` so the
+                // caller retries through the ephemeral retirement path.
+                return Err(Errno::EBUSY.into());
             }
-            return upload::blocking(|| {
-                remove_tombstoned_dir_if_same(host_ctx.local(), path, dir_id, Some(cell))
-            });
+            local_cell::DeletedKind::Bucket {
+                cell,
+                token: placed,
+                version,
+                bucket: bucket_url,
+            } => {
+                if version.is_none() {
+                    let opened_bucket = match bucket_url {
+                        Some(url) => Some(
+                            bucket_loaded_on(host_ctx, &url)
+                                .await
+                                .with_context(|| format!("opening bucket {url}"))
+                                .map_err(Error::new)?,
+                        ),
+                        None => None,
+                    };
+                    if let Some(target_bucket) = opened_bucket.as_deref().or(fallback_bucket) {
+                        let token = placed.map_or_else(&token, Ok).map_err(Error::from)?;
+                        local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
+                            |failure| match crate::bucket::errno(&failure) {
+                                Some(errno) => {
+                                    Error::new(anyhow::Error::from(failure).context(errno))
+                                }
+                                None => Error::from(failure),
+                            },
+                        )?;
+                    }
+                }
+                upload::blocking(move || tombstoned.remove(host_ctx.local(), Some(cell)))
+                    .map_err(map_tombstone_err)?;
+                // cladefs: clear version bookkeeping for the removed path just like
+                // `delete_with_on` (hotbed review 405 #2473).
+                host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+                return Ok(DeleteOutcome::Deleted);
+            }
+            local_cell::DeletedKind::None => {
+                let unmade = upload::blocking(move || -> anyhow::Result<bool> {
+                    let unmade = tombstoned.unmade_marked(host_ctx.local())?;
+                    tombstoned.remove(host_ctx.local(), None)?;
+                    Ok(unmade)
+                })
+                .map_err(map_tombstone_err)?;
+                host_ctx.host_cells().versions_made.lock().unwrap().retain(|_, of| of != path);
+                return Ok(if unmade {
+                    DeleteOutcome::Deleted
+                } else {
+                    DeleteOutcome::LocalRemovedMissingMetadata
+                });
+            }
         }
-        let unmade = upload::blocking(|| -> Result<bool, Error> {
-            let unmade =
-                local_cell::unmade_marked_host_on(host_ctx.local(), path).map_err(Error::new)?;
-            remove_tombstoned_dir_if_same(host_ctx.local(), path, dir_id, None)?;
-            Ok(unmade)
-        })?;
-        return if unmade { Ok(()) } else { Err(Errno::ENOENT.into()) };
     }
     // As this copy's placement, or this host's, deletes it: not from under a later one (`ESTALE`).
     // A cell at a version deletes nothing in the bucket: the version is its cell's.
@@ -2042,10 +2067,12 @@ pub async fn delete_on(
         }
     })
     .await?;
-    if bucket.is_some() && !ran_bucket_delete.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(Errno::ENOENT.into());
+    if matches!(target, DeleteTarget::Bucket(_))
+        && !ran_bucket_delete.load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Ok(DeleteOutcome::LocalRemovedMissingMetadata);
     }
-    Ok(())
+    Ok(DeleteOutcome::Deleted)
 }
 
 #[cfg(all(test, not(madsim)))]
@@ -2654,9 +2681,10 @@ mod tests {
         tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
     }
 
-    /// Hotbed review 404 #2462: `remove_tombstoned_dir_if_same` must refuse with `EBUSY` (leaving
-    /// the replacement untouched) if `path` was replaced by a new directory inode, gained a live
-    /// `store`, or holds a different cell's `store.deleted`.
+    /// Hotbed review 404 #2462 / review 405 #2472 & #2473: `TombstonedDir` serializes concurrent
+    /// deleters with `flock` + `HostDir` claim, refuses replacement directories created at `path`
+    /// while the lock is held without touching any replacement file, and resumed deletion clears
+    /// `versions_made` bookkeeping for the removed path.
     #[test]
     fn resumed_tombstone_cleanup_refuses_replacement_cell_directory() {
         let dir = tempfile::tempdir().unwrap();
@@ -2664,58 +2692,120 @@ mod tests {
         let cell_a = CellId { tenant: 1, id: 100 };
         let cell_b = CellId { tenant: 1, id: 200 };
 
-        // 1. Directory unlinked and replaced by a new directory inode at the same path.
-        let p1 = dir.path().join("replaced-dir");
+        // 1. Lock a tombstoned directory; verify a second concurrent deleter (even with an
+        //    independent `Host` context, mirroring a second process) is refused with `EBUSY`.
+        let p1 = dir.path().join("tombstoned-dir");
         std::fs::create_dir(&p1).unwrap();
-        let old_id = dir_identity(&p1).unwrap().unwrap();
-        std::fs::remove_dir(&p1).unwrap();
-        // Create an unrelated file first so a reused inode is unlikely, then recreate `p1`.
-        let _holder = std::fs::File::create(dir.path().join("inode-holder")).unwrap();
-        std::fs::create_dir(&p1).unwrap();
-        let new_id = dir_identity(&p1).unwrap().unwrap();
-        if new_id != old_id {
-            let err = remove_tombstoned_dir_if_same(&host, &p1, old_id, Some(cell_a)).unwrap_err();
-            assert_eq!(err.errno(), Some(Errno::EBUSY), "replaced dir inode: {err:#}");
-            assert!(p1.exists(), "replacement directory must not be removed");
-        }
-
-        // 2. Same directory inode, but a live `store` description appeared at `path`.
-        let p2 = dir.path().join("live-store-appeared");
-        std::fs::create_dir(&p2).unwrap();
-        let p2_id = dir_identity(&p2).unwrap().unwrap();
-        std::fs::write(p2.join(local_cell::DESCRIPTION), b"live").unwrap();
-        let err = remove_tombstoned_dir_if_same(&host, &p2, p2_id, Some(cell_a)).unwrap_err();
-        assert_eq!(err.errno(), Some(Errno::EBUSY), "live store in dir: {err:#}");
-        assert!(p2.join(local_cell::DESCRIPTION).exists(), "live store must not be removed");
-
-        // 3. Same directory inode, empty-unmarked path sees a tombstone (`store.deleted`).
-        let p3 = dir.path().join("tombstone-appeared");
-        std::fs::create_dir(&p3).unwrap();
-        let p3_id = dir_identity(&p3).unwrap().unwrap();
-        std::fs::write(p3.join("store.deleted"), b"tombstone").unwrap();
-        let err = remove_tombstoned_dir_if_same(&host, &p3, p3_id, None).unwrap_err();
-        assert_eq!(err.errno(), Some(Errno::EBUSY), "tombstone in empty path: {err:#}");
-        assert!(p3.exists(), "tombstoned directory must not be removed by empty-dir cleanup");
-
-        // 4. Matching `(dev, ino)` with `store.deleted` belonging to `cell_b` refused for `cell_a`.
-        let p4 = dir.path().join("other-cell-tombstone");
-        std::fs::create_dir(&p4).unwrap();
         local_cell::create_host_on(
             &host,
-            &p4,
+            &p1,
+            Description { block_size: BLOCK_SIZE, capacity: 4 << 20, cell: cell_a },
+            "file:///tmp/a",
+            cell::Kind::Disk,
+        )
+        .unwrap();
+        std::fs::rename(p1.join(local_cell::DESCRIPTION), p1.join("store.deleted")).unwrap();
+        let locked = local_cell::TombstonedDir::lock_on(&host, &p1).unwrap().unwrap();
+        let other_host = Arc::new(local_cell::Host::new());
+        let contended = local_cell::TombstonedDir::lock_on(&other_host, &p1)
+            .err()
+            .map(map_tombstone_err)
+            .expect("second concurrent deleter must fail EBUSY");
+        assert_eq!(contended.errno(), Some(Errno::EBUSY), "contended lock: {contended:#}");
+
+        // 2. While `locked` is held (simulating in-flight bucket I/O), replace `p1` with a brand
+        //    new live cell directory (`cell_b`) containing a live `store` and data file.
+        //    `locked.remove` must fail `EBUSY` and leave EVERY file of the replacement untouched.
+        let displaced = dir.path().join("displaced-old");
+        std::fs::rename(&p1, &displaced).unwrap();
+        std::fs::create_dir(&p1).unwrap();
+        local_cell::create_host_on(
+            &other_host,
+            &p1,
             Description { block_size: BLOCK_SIZE, capacity: 4 << 20, cell: cell_b },
             "file:///tmp/b",
             cell::Kind::Disk,
         )
         .unwrap();
-        std::fs::rename(p4.join(local_cell::DESCRIPTION), p4.join("store.deleted")).unwrap();
-        let p4_id = dir_identity(&p4).unwrap().unwrap();
-        let err = remove_tombstoned_dir_if_same(&host, &p4, p4_id, Some(cell_a)).unwrap_err();
-        assert_eq!(err.errno(), Some(Errno::EBUSY), "different cell tombstone: {err:#}");
-        assert!(p4.exists(), "other cell's tombstone must not be removed");
+        std::fs::write(p1.join("sentinel.dat"), b"replacement-data").unwrap();
+        let err = map_tombstone_err(locked.remove(&host, Some(cell_a)).unwrap_err());
+        assert_eq!(err.errno(), Some(Errno::EBUSY), "replaced dir while locked: {err:#}");
+        assert!(p1.join(local_cell::DESCRIPTION).exists(), "replacement store must survive");
+        assert_eq!(
+            std::fs::read(p1.join("sentinel.dat")).unwrap(),
+            b"replacement-data",
+            "replacement files must not be unlinked or renamed"
+        );
+        // Cleanup displaced old dir.
+        let _ = std::fs::remove_dir_all(&displaced);
 
-        // 5. Matching `(dev, ino)` and matching `cell_b` tombstone succeeds cleanly.
-        remove_tombstoned_dir_if_same(&host, &p4, p4_id, Some(cell_b)).unwrap();
-        assert!(!p4.exists(), "matching tombstoned directory must be removed");
+        // 3. `lock_on` refuses a directory with a live `store`.
+        let err = local_cell::TombstonedDir::lock_on(&other_host, &p1)
+            .err()
+            .map(map_tombstone_err)
+            .expect("live store must fail lock_on");
+        assert_eq!(err.errno(), Some(Errno::EBUSY), "live store lock_on: {err:#}");
+
+        // 4. Matching locked directory with `store.deleted` belonging to `cell_b` refuses
+        //    `expected_cell = Some(cell_a)` and succeeds for `Some(cell_b)`.
+        std::fs::rename(p1.join(local_cell::DESCRIPTION), p1.join("store.deleted")).unwrap();
+        let locked_wrong = local_cell::TombstonedDir::lock_on(&host, &p1).unwrap().unwrap();
+        let err = map_tombstone_err(locked_wrong.remove(&host, Some(cell_a)).unwrap_err());
+        assert_eq!(err.errno(), Some(Errno::EBUSY), "different cell tombstone: {err:#}");
+        assert!(p1.exists(), "other cell's tombstone must not be removed");
+
+        let locked_right = local_cell::TombstonedDir::lock_on(&host, &p1).unwrap().unwrap();
+        locked_right.remove(&host, Some(cell_b)).unwrap();
+        assert!(!p1.exists(), "matching tombstoned directory must be removed");
+    }
+
+    /// Hotbed review 405 #2473, #2474, #2477: resumed tombstone deletion and unmarked-directory
+    /// cleanup both clear `versions_made`, distinguish `LocalRemovedMissingMetadata` from
+    /// `Deleted`, and report `LocalRemovedMissingMetadata` under `DeleteTarget::Bucket(None)`
+    /// (matching `Storage::delete_on` after `store.deleted` has been unlinked).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resumed_deletion_clears_versions_made_and_reports_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let bucket_dir = dir.path().join("bucket");
+        std::fs::create_dir(&bucket_dir).unwrap();
+        let url = format!("file://{}/", bucket_dir.display());
+        let host = Arc::new(crate::Host::new());
+        let cell_a = CellId { tenant: 1, id: 301 };
+        let cell_b = CellId { tenant: 1, id: 302 };
+
+        // 1. Tombstoned cell recording its bucket URL with `DeleteTarget::Bucket(None)` resolves
+        //    the bucket URL, removes the directory, clears `versions_made`, and returns `Deleted`.
+        let p1 = dir.path().join("resumed-tombstone");
+        std::fs::create_dir(&p1).unwrap();
+        upload::blocking(|| {
+            local_cell::create_host_on(
+                host.local(),
+                &p1,
+                Description { block_size: BLOCK_SIZE, capacity: 4 << 20, cell: cell_a },
+                &url,
+                cell::Kind::Disk,
+            )
+        })
+        .unwrap();
+        std::fs::rename(p1.join(local_cell::DESCRIPTION), p1.join("store.deleted")).unwrap();
+        host.host_cells().versions_made.lock().unwrap().insert((cell_a, 1), p1.clone());
+        let outcome =
+            delete_on_target(&host, &p1, DeleteTarget::Bucket(None), || Ok(1)).await.unwrap();
+        assert_eq!(outcome, DeleteOutcome::Deleted);
+        assert!(!p1.exists());
+        assert!(!host.host_cells().versions_made.lock().unwrap().contains_key(&(cell_a, 1)));
+
+        // 2. Empty unmarked directory under `DeleteTarget::Bucket(None)` (e.g. `Storage::delete_on`
+        //    after `store.deleted` was unlinked) removes the directory, clears `versions_made`, and
+        //    returns `DeleteOutcome::LocalRemovedMissingMetadata` (mapped to `ENOENT` for callers).
+        let p2 = dir.path().join("unmarked-empty");
+        std::fs::create_dir(&p2).unwrap();
+        host.host_cells().versions_made.lock().unwrap().insert((cell_b, 2), p2.clone());
+        let outcome =
+            delete_on_target(&host, &p2, DeleteTarget::Bucket(None), || Ok(1)).await.unwrap();
+        assert_eq!(outcome, DeleteOutcome::LocalRemovedMissingMetadata);
+        assert!(!p2.exists());
+        assert!(!host.host_cells().versions_made.lock().unwrap().contains_key(&(cell_b, 2)));
+        tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
     }
 }

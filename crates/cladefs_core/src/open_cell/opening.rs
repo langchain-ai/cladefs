@@ -553,6 +553,21 @@ impl OpenCell {
         host_cell::delete_on(host, path.as_ref(), bucket, crate::bucket::host_token).await
     }
 
+    /// cladefs: deletes the cell directory at `path` on `host`, returning [`host_cell::DeleteOutcome`]
+    /// so callers can distinguish local removal of an unmarked directory from a bucket-side
+    /// `ENOENT` that left the local directory intact (hotbed review 405 #2474).
+    pub async fn delete_on_outcome(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
+    ) -> Result<host_cell::DeleteOutcome, Error> {
+        let target = match bucket {
+            Some(bucket) => host_cell::DeleteTarget::Bucket(Some(bucket)),
+            None => host_cell::DeleteTarget::LocalOnly,
+        };
+        host_cell::delete_on_target(host, path.as_ref(), target, crate::bucket::host_token).await
+    }
+
     /// cladefs: deletes the cell directory at `path`, which nothing has open.
     #[cfg(not(madsim))]
     pub async fn delete(

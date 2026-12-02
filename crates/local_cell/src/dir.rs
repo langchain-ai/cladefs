@@ -372,6 +372,11 @@ impl DiskDir {
         Self::new_on(crate::Host::process(), path)
     }
 
+    /// The `(dev, ino)` directory identity captured when this handle opened.
+    pub(crate) fn id(&self) -> DirId {
+        self.id
+    }
+
     /// cladefs: a rename of a file in it, in flight until what is returned goes, if its
     /// durability is deferred: begun once no settling is, and waited for by the next
     /// ([`crate::defer_durability`]).

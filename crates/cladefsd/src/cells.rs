@@ -1831,7 +1831,21 @@ pub(super) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
 
 /// Deletes the cell at `path` on `daemon`, or the fork whose handle it is, and its branch in its
 /// bucket ([`OpenCell::delete`], [`bucket_of`]): `EBUSY` while a connection has it open.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) async fn delete(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
+    match delete_outcome(daemon, path).await? {
+        cladefs_core::host_cell::DeleteOutcome::Deleted => Ok(()),
+        cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata => Err(Errno::ENOENT),
+    }
+}
+
+/// Like [`delete`], returning [`cladefs_core::host_cell::DeleteOutcome`] so callers can clear
+/// managed disk-pool indices only when the local directory was actually removed (hotbed review
+/// 405 #2474).
+pub(super) async fn delete_outcome(
+    daemon: &Arc<Daemon>,
+    path: PathBuf,
+) -> Result<cladefs_core::host_cell::DeleteOutcome, Errno> {
     let bucket = bucket_of(daemon, &path).await?;
     delete_alone(daemon, path, Some(bucket)).await
 }
@@ -1855,7 +1869,7 @@ async fn bucket_of(
 
 /// cladefs: deletes this host's kept cell at `path` on `daemon`, leaving its branch in the bucket.
 pub(super) async fn drop_here(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    delete_alone(daemon, path, None).await
+    delete_alone(daemon, path, None).await.map(|_| ())
 }
 
 /// Peeks the ephemeral `CellId` of `path` (from `store`, or from `store.deleted` when resuming an
@@ -1913,7 +1927,7 @@ async fn delete_alone(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     bucket: Option<Arc<bucket_cell::object_bucket::RoutedBucket>>,
-) -> Result<(), Errno> {
+) -> Result<cladefs_core::host_cell::DeleteOutcome, Errno> {
     // Acquire `taking(child)` BEFORE `hold_alone(path)` (matching `target::take_over`,
     // `target::give_up`, and `target::reap_idle`) so ephemeral deletion and retirement are
     // serialized by child ID against `target::prepare` without lock-order inversion (review 331
@@ -1969,11 +1983,12 @@ async fn delete_alone(
     {
         return Err(Errno::EBUSY);
     }
-    let deleted = OpenCell::delete_on(&daemon.host, &path, bucket.as_deref()).await;
-    // Clear path-local upload interval both on `Ok(())` and on `ENOENT` (when a leftover empty
-    // directory from an interrupted `DropCell` was removed locally while returning `ENOENT` for
-    // the missing cell metadata; hotbed review 404 #2466).
-    if deleted.is_ok() || deleted.as_ref().is_err_and(|err| err.errno() == Some(Errno::ENOENT)) {
+    let deleted = OpenCell::delete_on_outcome(&daemon.host, &path, bucket.as_deref()).await;
+    // Clear path-local upload interval ONLY when local directory removal succeeded (including
+    // `LocalRemovedMissingMetadata` for a leftover unmarked directory), NEVER when a bucket-side
+    // error (such as `NoBucket` -> `ENOENT`) failed before removing the local cell (hotbed review
+    // 404 #2466, hotbed review 405 #2474).
+    if deleted.is_ok() {
         daemon
             .upload_intervals
             .lock()

@@ -10585,69 +10585,108 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
     });
 }
 
-/// Board 15614 (hotbed review 404 #2469): daemon-level `import_memory` and `import_disk`
-/// (`DiskFs::Raw` and `DiskFs::Ext4`) reject a FIFO immediately with `EINVAL` within a short
-/// deadline and leave zero in-flight calls/cleanup work so graceful drain is never stalled.
+/// Board 15614 (hotbed review 404 #2469, review 405 #2475, #2476): real gRPC `ImportMemory` and
+/// `ImportImage` (`Raw`, plus `Ext4` on Linux) through the `Drained` control service reject a FIFO
+/// immediately with `InvalidArgument` (`EINVAL`) and allow `drain_daemon` to complete promptly.
+/// Bounded by an independent OS-thread watchdog so a blocking `open(2)` fails fast.
 #[cfg(all(unix, not(madsim)))]
 #[test]
 fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
-    host();
-    let dir = tempfile::tempdir().unwrap();
-    let fifo = dir.path().join("daemon-evil.fifo");
-    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
-    // SAFETY: `c_fifo` is a valid NUL-terminated path string.
-    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
-    let daemon = crate::Daemon::process();
+    use crate::control::proto::{ImportFilesystem, ImportImageRequest, ImportMemoryRequest};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-    control(async {
-        let deadline = std::time::Duration::from_secs(5);
-        let mem_err = tokio::time::timeout(
-            deadline,
-            crate::cells::import_memory(
-                daemon,
-                dir.path().join("fifo-mem"),
-                fifo.clone(),
-                0,
-                false,
-                true,
-            ),
-        )
-        .await
-        .expect("import_memory on FIFO must not block past 5s deadline")
-        .unwrap_err();
-        assert_eq!(mem_err, Errno::EINVAL);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_root = dir.path().join("disk0");
+        let grants_dir = dir.path().join("grants");
+        let control_sock = dir.path().join("control.sock");
+        std::fs::create_dir(&disk_root).unwrap();
+        std::fs::create_dir(&grants_dir).unwrap();
 
-        for fs in [cladefs_fs::import::DiskFs::Raw, cladefs_fs::import::DiskFs::Ext4] {
-            let disk_err = tokio::time::timeout(
-                deadline,
-                crate::cells::import_disk(
-                    daemon,
-                    dir.path().join(format!("fifo-disk-{fs:?}")),
-                    4 << 20,
-                    fifo.clone(),
-                    None,
-                    0,
-                    cladefs_fs::import::DiskImportOptions {
-                        fs,
+        let fifo = dir.path().join("daemon-evil.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        let fifo_str = fifo.to_string_lossy().into_owned();
+
+        let daemon = crate::Daemon::new();
+        daemon.configure_disks(&[disk_root]).unwrap();
+        let listener = UnixListener::bind(&control_sock).unwrap();
+        let daemon_serve = Arc::clone(&daemon);
+        let grants_serve = grants_dir.clone();
+        std::thread::spawn(move || {
+            let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let mut client = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Ok(c) = crate::control::connect(&control_sock).await {
+                        break c;
+                    }
+                    assert!(Instant::now() < deadline, "control socket never ready");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+
+            let mem_status = client
+                .import_memory(ImportMemoryRequest {
+                    file: fifo_str.clone(),
+                    tenant: 0,
+                    make_version: false,
+                    ephemeral: true,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                mem_status.code(),
+                tonic::Code::InvalidArgument,
+                "ImportMemory on FIFO: {mem_status}"
+            );
+
+            let mut filesystems = vec![ImportFilesystem::Raw];
+            #[cfg(target_os = "linux")]
+            filesystems.push(ImportFilesystem::Ext4);
+            for fs in filesystems {
+                let img_status = client
+                    .import_image(ImportImageRequest {
+                        capacity: 4 << 20,
+                        image: fifo_str.clone(),
+                        reference: String::new(),
+                        tenant: 0,
+                        filesystem: fs as i32,
                         make_version: false,
                         ephemeral: true,
-                    },
-                ),
-            )
-            .await
-            .expect("import_disk on FIFO must not block past 5s deadline")
-            .unwrap_err();
-            assert_eq!(disk_err, Errno::EINVAL, "import_disk({fs:?}) on FIFO");
-        }
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    img_status.code(),
+                    tonic::Code::InvalidArgument,
+                    "ImportImage({fs:?}) on FIFO: {img_status}"
+                );
+            }
+            drop(client);
+        });
 
-        // Graceful drain's work counters must settle immediately without hanging.
-        tokio::time::timeout(deadline, daemon.calls_work.done())
-            .await
-            .expect("calls_work drain must not stall after FIFO import refusal");
-        tokio::time::timeout(deadline, daemon.cleanup_work.done())
-            .await
-            .expect("cleanup_work drain must not stall after FIFO import refusal");
+        let drained = daemon.block_on(crate::drain::drain_daemon(&daemon, Duration::from_secs(5)));
+        assert_eq!(
+            drained,
+            Ok(()),
+            "drain_daemon must complete cleanly after FIFO import refusals: {drained:?}"
+        );
+        assert_eq!(daemon.calls_work.count(), 0);
+        assert_eq!(daemon.cleanup_work.count(), 0);
+        let _ = done_tx.send(());
     });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("daemon FIFO import + drain test blocked past 10s watchdog");
+    worker.join().unwrap();
 }
 
 /// Hotbed review 292 finding 1692: the VM wire refuses both persistent and ephemeral `Kind::RemovedFxfs`
