@@ -568,10 +568,10 @@ impl Inner {
         body: Bytes,
         token: &str,
     ) -> Result<Zeroizing<Vec<u8>>, Failure> {
-        let unread = |unread: Unread| {
+        let unread = |unread: Unread, after: Option<Duration>| {
             let error = io_error(tenant, id, op, unread.why());
             let failed = match unread.transient() {
-                true => Failed::transient(error, None),
+                true => Failed::transient(error, after),
                 false => Failed::refused(error),
             };
             Failure { failed, unauthorized: false }
@@ -587,9 +587,10 @@ impl Inner {
             .body(body)
             .send()
             .await
-            .map_err(|err| unread(Unread::Transport(err)))?;
+            .map_err(|err| unread(Unread::Transport(err), None))?;
         let status = response.status();
         let after = retry::retry_after(response.headers());
+        let body_after = retry::transient_status(status.as_u16()).then_some(after).flatten();
         let answer = match http::body(response, http::MAX).await {
             Ok(answer) => answer,
             // A 429/5xx is transient whatever its body (board 14812).
@@ -598,7 +599,7 @@ impl Inner {
                 refused.failed.after = after;
                 return Err(refused);
             }
-            Err(err) => return Err(unread(err)),
+            Err(err) => return Err(unread(err, body_after)),
         };
         if status.is_success() {
             return Ok(answer);
@@ -772,27 +773,29 @@ impl Fetcher {
                 self.http.get(format!("{url}?{}", query.finish())).header("Metadata", "true")
             }
         };
-        let unread = |unread: Unread| match unread.transient() {
-            true => Failed::transient(unread.why(), None),
+        let unread = |unread: Unread, after: Option<Duration>| match unread.transient() {
+            true => Failed::transient(unread.why(), after),
             false => Failed::refused(unread.why()),
         };
-        let response = request.send().await.map_err(|err| unread(Unread::Transport(err)))?;
+        let response = request.send().await.map_err(|err| unread(Unread::Transport(err), None))?;
         let status = response.status();
         let code = status.as_u16();
         let after = retry::retry_after(response.headers());
         let starting =
             matches!(self.source, Source::ManagedIdentity { .. }) && matches!(code, 404 | 410);
+        let transient_code = retry::transient_status(code) || starting;
+        let body_after = transient_code.then_some(after).flatten();
         let answer = match http::body(response, http::TOKEN_MAX).await {
             Ok(answer) => answer,
             // A transient authority/IMDS status (429/5xx, or IMDS starting 404/410) is retried
             // even when its error page exceeds TOKEN_MAX (board 14812).
-            Err(Unread::TooLong(max)) if retry::transient_status(code) || starting => {
+            Err(Unread::TooLong(max)) if transient_code => {
                 return Err(Failed::transient(
                     format!("the authority answered HTTP {code}: {}", Unread::TooLong(max).why()),
                     after,
                 ));
             }
-            Err(err) => return Err(unread(err)),
+            Err(err) => return Err(unread(err, body_after)),
         };
         if !status.is_success() {
             // The authority's refusals name no secret: its error and description.

@@ -1918,6 +1918,108 @@ async fn public_bases_extents_move_every_tenants_copy() {
     assert_eq!(c2.window_mappings().unwrap(), zeros, "tenant 2 FREE must map zeros in window");
 }
 
+/// Hotbed review 408 #2495, #2497, #2498:
+/// - Public promotion still promotes and rebinds tenant copies when an arena-less private fork
+///   already populated `(ArenaId::DEFAULT, extent)` beforehand (#2495).
+/// - Promotion preserves closed-holder history and resolves `hold_for_swap` on pre-promotion
+///   handles (#2497).
+/// - Unfaulted tenant copies are not retained strongly by the promoted default entry (#2498).
+#[tokio::test(flavor = "multi_thread")]
+async fn public_promotion_handles_preexisting_default_closed_holders_swap_holds_and_unfaulted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let len = ps as usize;
+    let data = pattern(9, len);
+    let (p1, p_default, p_unfaulted, base) = (
+        dir.path().join("p1"),
+        dir.path().join("p_default"),
+        dir.path().join("p_unfaulted"),
+        dir.path().join("base"),
+    );
+    let source = made(&p1, 1 << 24).await;
+    let extent = id(&source, 1);
+    write(&source, extent, 0, &data).await.unwrap();
+    source.commit(None).await.unwrap();
+    source.fork_to(&p_default, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    source.fork_to(&p_unfaulted, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    source.fork_to(&base, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    let c1_id = source.cell();
+    drop(source);
+
+    let opened = OpenCell::open(&base).await.unwrap();
+    host_fs::may_block(|| opened.make_public().unwrap());
+    let base_id = opened.cell();
+    drop(opened);
+
+    // 1. Tenant `a1` maps & faults `extent`; unfaulted tenant `a_empty` maps without faulting;
+    //    arena-less private fork `c_default` maps & faults into `ArenaId::DEFAULT` beforehand.
+    let (a1, a_empty) = (Arena::new().unwrap(), Arena::new().unwrap());
+    let c1 = Opening::here().unwrap().arena(Some(a1.clone())).open(&p1).await.unwrap();
+    let w1 = c1.create_dax_window(ps, None).unwrap();
+    c1.map(extent, 0, ps, 0).await.unwrap();
+    block_on(w1.fault(0, Access::Read)).unwrap();
+    let pre_promo_a1 = cache::find(a1.id(), extent).expect("a1 copy cached");
+
+    let c_empty =
+        Opening::here().unwrap().arena(Some(a_empty.clone())).open(&p_unfaulted).await.unwrap();
+    let _w_empty = c_empty.create_dax_window(ps, None).unwrap();
+    c_empty.map(extent, 0, ps, 0).await.unwrap();
+    let empty_weak =
+        Arc::downgrade(&cache::find(a_empty.id(), extent).expect("unfaulted copy cached"));
+
+    let c_default = OpenCell::open(&p_default).await.unwrap();
+    let w_default = c_default.create_dax_window(ps, None).unwrap();
+    c_default.map(extent, 0, ps, 0).await.unwrap();
+    block_on(w_default.fault(0, Access::Read)).unwrap();
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_some());
+    assert!(cache::find(a1.id(), extent).is_some());
+
+    // 2. Public base maps `extent`: MUST still promote both `a1` and `a_empty` even though
+    //    `(ArenaId::DEFAULT, extent)` already existed (#2495).
+    let public = OpenCell::open(&base).await.unwrap();
+    let _w_pub = public.create_dax_window(ps, None).unwrap();
+    public.map(extent, 0, ps, 0).await.unwrap();
+    assert!(cache::find(a1.id(), extent).is_none(), "a1 copy must be promoted");
+    assert!(cache::find(a_empty.id(), extent).is_none(), "unfaulted copy must be promoted");
+
+    // Unfaulted tenant copy must be released as soon as its own window closes (#2498).
+    drop(_w_empty);
+    drop(c_empty);
+    assert_eq!(
+        empty_weak.strong_count(),
+        0,
+        "unfaulted tenant copy must not stay strongly held by promoted default entry"
+    );
+
+    // Tenant 1 FREE must map zeros in `w1` (#2495/#2496).
+    c1.free(extent).unwrap();
+    assert_eq!(
+        c1.window_mappings().unwrap(),
+        [WindowMapping { window_offset: 0, len: ps, contents: MappingContents::Zeros }]
+    );
+
+    // 3. `hold_for_swap` with a pre-promotion `Arc` resolves to the live default entry, so
+    //    forgetting the public cell does NOT revoke it while the swap hold is active (#2497).
+    drop(w1);
+    drop(c1);
+    drop(w_default);
+    drop(c_default);
+    let swap_cell = crate::CellId { tenant: 99, id: 777 };
+    let swap_hold = crate::Host::process().cache().hold_for_swap(swap_cell, &[pre_promo_a1]);
+    drop(_w_pub);
+    drop(public);
+    let (_, forgot_while_held) = crate::Host::process().cache().forget(|id| id == base_id);
+    assert_eq!(forgot_while_held, 0, "active swap hold must prevent premature revocation");
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_some());
+    drop(swap_hold);
+
+    // 4. Closed holder `c1_id` adopted across promotion still triggers revocation on `forget`
+    //    once no open holder or swap hold remains (#2497).
+    let (_, forgot_closed) = crate::Host::process().cache().forget(|id| id == c1_id);
+    assert_eq!(forgot_closed, 1, "adopted closed holder must still revoke promoted extent");
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_none());
+}
+
 /// A version is made of a cell at rest (`make_version`, `at_rest`'s `is_quiescent`), as of its last
 /// commit; but `is_quiescent` asks only `LocalCell::has_open` (no extent open), not whether changes
 /// are uncommitted: a guest's `FREE` not yet committed passes, and `commit_version` commits it, with

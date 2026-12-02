@@ -1535,6 +1535,50 @@ impl Window {
         ranges
     }
 
+    /// Replaces every mapping in this window whose source originates from `extent` with `zeros`
+    /// (or unmaps per `rules().free_maps_zeros`), matching by stable [`Origin::Extent`] identity
+    /// rather than source pointer so a concurrent tenant-to-public source rebind can never hide
+    /// a freed extent from `FREE` (hotbed review 408 #2496).
+    fn map_zeros_over_extent(
+        self: &Arc<Self>,
+        extent: ExtentId,
+        zeros: &Arc<dyn Source>,
+    ) -> Vec<Range<u64>> {
+        let (ranges, dropped) = {
+            let mut state = self.state.with(Mutex::lock);
+            let _change = self.change();
+            let mut ranges = Vec::new();
+            for starts in state.by_source.values() {
+                let Some(first) = starts.iter().next() else { continue };
+                if state.mappings[first].source.origin() == Origin::Extent(extent) {
+                    ranges.extend(starts.iter().map(|start| *start..state.mappings[start].end));
+                }
+            }
+            if ranges.is_empty() {
+                return Vec::new();
+            }
+            let mut dropped = Vec::new();
+            for range in &ranges {
+                let len = range.end - range.start;
+                if rules().free_maps_zeros {
+                    dropped.extend(self.map_locked(
+                        &mut state,
+                        range.start,
+                        zeros,
+                        0,
+                        len,
+                        Private::Keep,
+                    ));
+                } else {
+                    dropped.extend(self.unmap_locked(&mut state, range.start, len, Private::Keep));
+                }
+            }
+            (ranges, dropped)
+        };
+        drop(dropped);
+        ranges
+    }
+
     /// The window's mappings, in order, as a snapshot of its VM records them, to map them again
     /// where it is restored ([`crate::OpenCell::window_mappings`]).
     fn mappings(&self) -> Vec<WindowMapping> {
@@ -2268,6 +2312,18 @@ impl Dax {
     /// those mappings, and returns where, as [`Window::map_zeros_over`] does.
     pub fn map_zeros_over<T: ?Sized>(&mut self, source: &Arc<T>) -> Vec<Range<u64>> {
         self.window.map_zeros_over(source_identity(source), &self.zeros)
+    }
+
+    /// Maps zeros where the window maps `extent` (by stable [`Origin::Extent`] identity,
+    /// unaffected by concurrent tenant-to-public source rebinding), and returns the ranges
+    /// replaced (hotbed review 408 #2496).
+    pub fn map_zeros_over_extent(&mut self, extent: ExtentId) -> Vec<Range<u64>> {
+        self.window.map_zeros_over_extent(extent, &self.zeros)
+    }
+
+    /// Rebinds any mapping of `from` in this window to `to` (hotbed review 408 #2496).
+    pub fn rebind(&mut self, from: &Arc<dyn Source>, to: Arc<dyn Source>) {
+        self.window.rebind(from, to);
     }
 
     /// The window's mappings, in order, as a snapshot of its VM records them.

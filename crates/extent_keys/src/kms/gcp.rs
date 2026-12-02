@@ -485,13 +485,14 @@ impl Inner {
         if let Some(project) = &self.quota_project {
             request = request.header("x-goog-user-project", project);
         }
-        let unread = |unread: Unread| match unread.transient() {
-            true => Failed::transient(failed(unread.why()), None),
+        let unread = |unread: Unread, after: Option<Duration>| match unread.transient() {
+            true => Failed::transient(failed(unread.why()), after),
             false => Failed::refused(failed(unread.why())),
         };
-        let response = request.send().await.map_err(|err| unread(Unread::Transport(err)))?;
+        let response = request.send().await.map_err(|err| unread(Unread::Transport(err), None))?;
         let status = response.status();
         let after = retry::retry_after(response.headers());
+        let body_after = retry::transient_status(status.as_u16()).then_some(after).flatten();
         let answer = match http::body(response, http::MAX).await {
             Ok(answer) => answer,
             // A 429/5xx is transient whatever its body (including a proxy's oversized HTML error
@@ -500,7 +501,7 @@ impl Inner {
                 let refused = refusal(tenant, name, op, status.as_u16(), &[]);
                 return Err(Failed { after, ..refused });
             }
-            Err(err) => return Err(unread(err)),
+            Err(err) => return Err(unread(err, body_after)),
         };
         if status.is_success() {
             return Ok(answer);

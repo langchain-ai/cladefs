@@ -567,6 +567,7 @@ impl Inner {
         let after = retry::retry_after(response.headers());
         let transient_code =
             status == StatusCode::PRECONDITION_FAILED || retry::transient_status(status.as_u16());
+        let body_after = transient_code.then_some(after).flatten();
         let body = match http::body(response, http::TOKEN_MAX).await {
             Ok(body) => body,
             // A 412/429/5xx is transient whatever its body (board 14812).
@@ -578,7 +579,7 @@ impl Inner {
             }
             Err(unread) => {
                 return Err(match unread.transient() {
-                    true => Failed::transient(unread.why(), None),
+                    true => Failed::transient(unread.why(), body_after),
                     false => Failed::refused(unread.why()),
                 });
             }

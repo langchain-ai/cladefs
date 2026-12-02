@@ -1255,17 +1255,16 @@ impl OpenCell {
         admitted.local().free(extent).map_err(errno)?;
         // cladefs: its pages, unless another open cell that asked for them holds it still, which
         // reads them through itself (TASK-79.7): one that holds it reads them anew.
-        let Some(cached) = self.host.cache().freed(&self.local, self.arenas.of(extent), extent)
-        else {
-            return Ok(());
-        };
+        let _ = self.host.cache().freed(&self.local, self.arenas.of(extent), extent);
         // cladefs: the window's mappings of it, which kept its pages, map zeros instead: a guest
         // rewriting the same blocks, sealing each version (a database's log, fsynced at each
         // transaction), filled the cache with pages only the window's mappings kept, which no
-        // eviction could take (ENOMEM).
+        // eviction could take (ENOMEM). Match by stable `ExtentId` so a concurrent public
+        // promotion rebind can never hide the freed extent from `map_zeros_over_extent` (hotbed
+        // review 408 #2496).
         let mut dax = self.dax.lock(&self.halt)?;
         let Some(dax) = dax.as_mut() else { return Ok(()) };
-        let freed = dax.map_zeros_over(&cached);
+        let freed = dax.map_zeros_over_extent(extent);
         if !freed.is_empty() {
             self.window_freed.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -1593,7 +1592,8 @@ impl OpenCell {
         window_offset: u64,
     ) -> Result<()> {
         let (cached, within) = self.mapped_of(extent, offset, len, window_offset).await?;
-        let source: Arc<dyn Source> = cached;
+        let cached = cached.current();
+        let source: Arc<dyn Source> = cached.clone();
         let mut dax = self.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
@@ -1601,6 +1601,13 @@ impl OpenCell {
         self.held_sealed(extent)?;
         if within > 0 {
             dax.map(window_offset, &source, offset, within);
+            // If `cached` was promoted to the default arena concurrently after `current()` and
+            // after the promoter snapshotted `from.windows()`, rebind immediately so no stale
+            // tenant source stays installed past promotion (hotbed review 408 #2496).
+            if let Some(promoted) = cached.promoted_to() {
+                let promoted_source: Arc<dyn Source> = promoted;
+                dax.rebind(&source, promoted_source);
+            }
         }
         if len > within {
             dax.map_zeros(window_offset + within, len - within);
