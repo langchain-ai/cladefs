@@ -61,20 +61,38 @@ impl DeviceQueue {
         mem: &'m GuestMemoryMmap,
     ) -> Option<DescriptorChain<&'m GuestMemoryMmap>> {
         let size = self.queue.size();
-        if let Some(chain) = self.queue.pop_descriptor_chain(mem) {
-            return (chain.head_index() < size).then_some(chain);
-        }
-        match self.queue.enable_notification(mem) {
-            // More arrived meanwhile: drain it quietly again. (Looking only
-            // once more: an index the ring refuses, a driver lying about
-            // it, must not spin the device.)
-            Ok(true) => {
-                self.quiet(mem);
-                self.queue.pop_descriptor_chain(mem).filter(|c| c.head_index() < size)
+        // Skip at most one ring's worth of out-of-range heads (`head >= size`) so a broken
+        // avail-ring entry cannot strand valid entries behind it or leave notifications suppressed
+        // when returning `None` (review 382 #2311, review 383 #2314).
+        let max_skip = usize::from(size);
+        let mut skipped = 0usize;
+        let mut rearmed = false;
+        loop {
+            if let Some(chain) = self.queue.pop_descriptor_chain(mem) {
+                if chain.head_index() < size {
+                    return Some(chain);
+                }
+                skipped += 1;
+                if skipped >= max_skip {
+                    let _ = self.queue.enable_notification(mem);
+                    return None;
+                }
+                continue;
             }
-            // Empty and asked to notify; or the rings are unreadable, and
-            // the driver must reset the device.
-            Ok(false) | Err(_) => None,
+            if rearmed {
+                let _ = self.queue.enable_notification(mem);
+                return None;
+            }
+            rearmed = true;
+            match self.queue.enable_notification(mem) {
+                // More arrived meanwhile: drain it quietly again. (Looking only
+                // once more: an index the ring refuses, a driver lying about
+                // it, must not spin the device.)
+                Ok(true) => self.quiet(mem),
+                // Empty and asked to notify; or the rings are unreadable, and
+                // the driver must reset the device.
+                Ok(false) | Err(_) => return None,
+            }
         }
     }
 

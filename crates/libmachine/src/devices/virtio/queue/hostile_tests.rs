@@ -127,3 +127,45 @@ fn live_overlength_chain_is_rejected_instead_of_accepting_prefix() {
         "overlength chain must not be accepted as a valid prefix"
     );
 }
+
+/// Skipping an out-of-range avail-ring head in `DeviceQueue::pop` delivers a valid descriptor
+/// behind it and still re-arms notifications when the ring empties (review 383 #2314).
+#[test]
+fn skipping_out_of_range_head_drains_following_valid_entry_and_rearms_notifications() {
+    use vm_memory::Bytes as _;
+
+    use crate::devices::virtio::test_driver::Driver;
+
+    for event_idx in [false, true] {
+        // 1. Out-of-range head followed by a valid descriptor: `pop` skips invalid and yields valid.
+        let mut d = Driver::new(1, event_idx);
+        let avail = Driver::ring_base(0) + 0x1000;
+        // Post valid descriptor 0 first via Driver, then rewrite avail[0] = invalid and avail[1] = 0.
+        d.post(0, &[(vec![0; 64], true)]);
+        d.mem.write_obj(Driver::SIZE, GuestAddress(avail + 4)).unwrap();
+        d.mem.write_obj(0u16, GuestAddress(avail + 6)).unwrap();
+        d.mem.write_obj(2u16, GuestAddress(avail + 2)).unwrap();
+        d.queues[0].quiet(&d.mem);
+        let chain = d.queues[0].pop(&d.mem).expect("valid descriptor behind invalid head");
+        assert_eq!(chain.head_index(), 0);
+        assert!(d.queues[0].pop(&d.mem).is_none());
+        if event_idx {
+            assert_eq!(d.avail_event(0), 2, "avail_event must arm at next avail index 2");
+        } else {
+            assert_eq!(d.used_flags(0) & 1, 0, "NO_NOTIFY flag must be cleared");
+        }
+
+        // 2. Out-of-range head alone after `quiet`: `pop` returns None with notifications armed.
+        let mut d2 = Driver::new(1, event_idx);
+        let avail2 = Driver::ring_base(0) + 0x1000;
+        d2.mem.write_obj(Driver::SIZE, GuestAddress(avail2 + 4)).unwrap();
+        d2.mem.write_obj(1u16, GuestAddress(avail2 + 2)).unwrap();
+        d2.queues[0].quiet(&d2.mem);
+        assert!(d2.queues[0].pop(&d2.mem).is_none());
+        if event_idx {
+            assert_eq!(d2.avail_event(0), 1, "avail_event must arm at next avail index 1");
+        } else {
+            assert_eq!(d2.used_flags(0) & 1, 0, "NO_NOTIFY flag must be cleared");
+        }
+    }
+}
