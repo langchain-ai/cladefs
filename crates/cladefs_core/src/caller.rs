@@ -55,6 +55,13 @@ pub async fn finish_to_end<F: Future>(work: F) -> F::Output {
     GONE.scope(None, work).await
 }
 
+/// Captures the current task's caller-cancellation scope synchronously and applies it to `work` so
+/// a spawned subtask still observes [`gone`] / [`until_gone`] / [`cancelled`] (board 15620).
+pub fn inherit<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    let scope = GONE.try_with(Clone::clone).ok().flatten();
+    GONE.scope(scope, work)
+}
+
 /// A call's task that ended without its work's answer ([`detached`]).
 #[derive(Debug, thiserror::Error)]
 #[error("the call's task ended unfinished: {0}")]

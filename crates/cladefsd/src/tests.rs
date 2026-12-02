@@ -10144,10 +10144,14 @@ fn closed_disk_cell_resize_grows_block_device() {
             .unwrap(),
         );
         assert_eq!(reopened.info().unwrap().capacity, grown);
+        assert!(
+            reopened.root().unwrap().is_empty(),
+            "board 15626: resizing an uninitialized disk cell must not commit a CLADEBLK root"
+        );
         let check_empty = Arc::clone(&reopened);
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check_empty, None).unwrap();
-            let blocks = block_device::BlockDevice::open(
+            let blocks = block_device::BlockDevice::open_read_only(
                 storage_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
@@ -10157,6 +10161,366 @@ fn closed_disk_cell_resize_grows_block_device() {
         .await
         .unwrap();
         cladefs_core::open_cell::release(reopened).await;
+    });
+}
+
+/// Board 15626 & comment #15627:
+/// - `cells::set_capacity` inspects `BlockDevice` read-only and refuses `EPERM` (public cell) and
+///   `ENOTSUP` (shrink below `BlockDevice::size()`) without running `BlockDevice::open` recovery,
+///   root commits, or flushes.
+/// - `memory_backend::open_diff_files` uses `open_blocks_read_only` so an uninitialized
+///   (`root.is_empty()`) memory cell rejected on `open_diff_files` never commits a `CLADEBLK` root.
+#[cfg(not(madsim))]
+#[test]
+fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let initial: u64 = 16 << 20;
+    let grown: u64 = 32 << 20;
+
+    control(async {
+        // 1. Public populated `Kind::Disk` cell: rejected grow (`EPERM`) and shrink (`ENOTSUP`
+        //    when OpenCell capacity allows shrink but BlockDevice size > target) must not advance
+        //    the cell's committed epoch.
+        let disk_path = dir.path().join("public-disk");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &disk_path,
+            (initial, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_path,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let seed = Arc::clone(&cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(seed, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(initial).unwrap();
+            blocks.write(0, &vec![0x3c; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(cell).await;
+
+        crate::cells::make_public(daemon, disk_path.clone()).await.unwrap();
+        let before_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap().committed;
+        assert_eq!(crate::cells::resize(daemon, disk_path.clone(), grown).await, Err(Errno::EPERM));
+        let after_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap().committed;
+        assert_eq!(
+            after_public, before_public,
+            "board 15626: EPERM resize rejection must not mutate or flush public disk cell"
+        );
+
+        // Cell whose OpenCell capacity is 4 MiB while its populated BlockDevice size is 16 MiB:
+        // resizing to 8 MiB passes CellTable::resize_cell's capacity check (8 MiB >= 4 MiB) and
+        // hits `cells::set_capacity`'s `current > capacity` -> `ENOTSUP`.
+        let shrink_disk = dir.path().join("shrink-disk");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &shrink_disk,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let shrink_cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &shrink_disk,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let seed_shrink = Arc::clone(&shrink_cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(seed_shrink, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(initial).unwrap();
+            blocks.write(0, &vec![0x3c; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(shrink_cell).await;
+
+        let before_shrink =
+            crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap().committed;
+        assert_eq!(
+            crate::cells::resize(daemon, shrink_disk.clone(), 8 << 20).await,
+            Err(Errno::ENOTSUP)
+        );
+        let after_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap().committed;
+        assert_eq!(
+            after_shrink, before_shrink,
+            "board 15626: ENOTSUP shrink rejection must not mutate or flush disk cell"
+        );
+
+        // 2. Comment #15627: `open_diff_files` on an uninitialized (`root.is_empty()`) `Kind::Memory`
+        //    cell must fail `EINVAL` without committing a `CLADEBLK` root.
+        let mem_path = dir.path().join("empty-mem");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &mem_path,
+            (initial, cladefs_core::CellOf::New(0), None),
+            Kind::Memory,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let tenant = default_tenant().unwrap();
+        let arena = tenant.memory_arena().clone();
+        let embedded = crate::embedded::embed_at(daemon, &mem_path, arena).await.unwrap();
+        let diff_file = dir.path().join("dummy.diff");
+        std::fs::write(&diff_file, vec![0u8; 65536]).unwrap();
+        let emb_for_diff = Arc::clone(&embedded);
+        let diff_err = tokio::task::spawn_blocking(move || {
+            crate::memory_backend::open_diff_files(&emb_for_diff, &[diff_file]).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(diff_err, Errno::EINVAL);
+        drop(embedded);
+        // Wait for EmbeddedCell background teardown to finish before reopening.
+        daemon.embedded_work.done().await;
+        let mem_reopened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &mem_path,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            mem_reopened.root().unwrap().is_empty(),
+            "board 15626 #15627: rejected open_diff_files must not commit a CLADEBLK root"
+        );
+        cladefs_core::open_cell::release(mem_reopened).await;
+    });
+}
+
+/// Board 15620:
+/// - `cells::stat` reuses a lingering `held.instance()` instead of double-opening the cell
+///   directory (`EBUSY`), and closes cleanly through `Here` + `finish_here`.
+/// - Caller cancellation during `cells::make_public` and `cells::stat` does not release the path
+///   `Hold` early or drop `OpenCell` synchronously without `close().await`.
+#[cfg(not(madsim))]
+#[test]
+fn board_15620_make_public_and_stat_cancellation_and_held_instance() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+
+    control(async {
+        let cell_path = dir.path().join("stat-and-public");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &cell_path,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Simulate a closing connection (`writer.going() == true`) whose `OpenCell` lingers in
+        //    `daemon.table` after the writer hold drops: `cells::stat` skips `open_by_connection`
+        //    (seeing `going()`), waits for the hold, and then reuses `held.instance()` instead of
+        //    double-opening the directory (`EBUSY`).
+        struct GoingWriter(Arc<cladefs_core::OpenCell>);
+        impl cladefs_core::cell_table::Writer for GoingWriter {
+            fn going(&self) -> bool {
+                true
+            }
+        }
+        impl crate::cells::CellWriter for GoingWriter {
+            fn cell(&self) -> Option<&Arc<cladefs_core::OpenCell>> {
+                Some(&self.0)
+            }
+            fn resize(
+                &self,
+                _capacity: u64,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>
+            {
+                Box::pin(async { Err(Errno::EBUSY) })
+            }
+            fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {
+                None
+            }
+        }
+        let key = crate::cells::cell_dir_key(&cell_path);
+        let live = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &cell_path,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let writer = Arc::new(GoingWriter(Arc::clone(&live)));
+        let writer_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&writer) as _;
+        let writer_hold = crate::cells::hold_to_write(daemon, &key, writer_weak).await.unwrap();
+        writer_hold.open(&live).unwrap();
+        let mut stat_fut = Box::pin(crate::cells::stat(daemon, cell_path.clone()));
+        // Poll `stat` once so it runs `open_by_connection` (seeing `writer.going() == true` ->
+        // `None`) and parks inside `hold(daemon, &path)` waiting for `writer_hold`.
+        tokio::select! {
+            biased;
+            res = &mut stat_fut => panic!("stat should wait for going writer's hold: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        // Writer releases its hold while `live` stays open (closing), matching a closing
+        // connection's lingering `Arc<OpenCell>`. `cells::stat` wakes up with `held.instance()`.
+        drop(writer_hold);
+        drop(writer);
+        let st = stat_fut.await.unwrap();
+        assert_eq!(st.cell, live.cell());
+        assert!(!st.open);
+        cladefs_core::open_cell::release(live).await;
+
+        // 2. Mid-flight future cancellation (mirroring a Tonic handler dropped on disconnect)
+        //    during `stat` and `make_public` must leave no leaked holds or unclosed cells once
+        //    background cleanup completes.
+        for _ in 0..8 {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_micros(50),
+                crate::cells::stat(daemon, cell_path.clone()),
+            )
+            .await;
+            daemon.cleanup_work.done().await;
+        }
+        let (stat_done_tx, stat_done_rx) = tokio::sync::oneshot::channel();
+        let path_for_detached = cell_path.clone();
+        let detached_stat = cladefs_core::caller::detached(async move {
+            let res = crate::cells::stat(crate::Daemon::process(), path_for_detached).await;
+            let _ = stat_done_tx.send(res);
+        });
+        drop(detached_stat);
+        let stat_res = stat_done_rx.await.unwrap();
+        assert!(
+            matches!(stat_res, Ok(_) | Err(Errno::ECONNABORTED)),
+            "unexpected detached stat result: {stat_res:?}"
+        );
+        daemon.cleanup_work.done().await;
+
+        for _ in 0..8 {
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_micros(50),
+                crate::cells::make_public(daemon, cell_path.clone()),
+            )
+            .await;
+            daemon.cleanup_work.done().await;
+        }
+        let (pub_done_tx, pub_done_rx) = tokio::sync::oneshot::channel();
+        let path_for_detached_pub = cell_path.clone();
+        let detached_pub = cladefs_core::caller::detached(async move {
+            let res =
+                crate::cells::make_public(crate::Daemon::process(), path_for_detached_pub).await;
+            let _ = pub_done_tx.send(res);
+        });
+        drop(detached_pub);
+        let pub_res = pub_done_rx.await.unwrap();
+        assert!(
+            matches!(pub_res, Ok(()) | Err(Errno::ECONNABORTED)),
+            "unexpected detached make_public result: {pub_res:?}"
+        );
+        daemon.cleanup_work.done().await;
+        // Cell remains cleanly accessible (no leaked hold or unclosed claim).
+        let final_state = crate::cells::stat(daemon, cell_path.clone()).await.unwrap();
+        assert!(final_state.public || crate::cells::make_public(daemon, cell_path).await.is_ok());
+    });
+}
+
+/// Board 15630: `DeleteCell` resuming an interrupted `DropCell` (whose `store` was already renamed
+/// to `store.deleted`, or already unlinked right before `rmdir`) must never return `Ok(())` while
+/// leaving the bucket branch live.
+#[cfg(not(madsim))]
+#[test]
+fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+
+    control(async {
+        // Case 1: `DropCell` interrupted after renaming `store` -> `store.deleted` (before rmdir).
+        let path1 = dir.path().join("interrupted-drop-1");
+        let id1 = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path1,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, id1).await.unwrap().is_some(),
+            "cell 1 must have a live bucket head before interrupted drop"
+        );
+        std::fs::rename(path1.join(local_cell::DESCRIPTION), path1.join("store.deleted")).unwrap();
+        crate::cells::delete(daemon, path1.clone()).await.unwrap();
+        assert!(!path1.exists(), "local directory must be removed");
+        assert!(
+            bucket_cell::head::live(&*bucket, id1).await.unwrap().is_none(),
+            "board 15630: DeleteCell resuming store.deleted must delete the bucket branch, not \
+             leave it live"
+        );
+
+        // Case 2: `DropCell` interrupted after unlinking `store.deleted` (right before `rmdir`),
+        // leaving an empty directory with neither `store` nor `store.deleted` nor `unmade`.
+        let path2 = dir.path().join("interrupted-drop-2");
+        let id2 = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path2,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping,
+        )
+        .await
+        .unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
+            "cell 2 must have a live bucket head before interrupted drop"
+        );
+        std::fs::remove_file(path2.join(local_cell::DESCRIPTION)).unwrap();
+        let err = crate::cells::delete(daemon, path2.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            Errno::ENOENT,
+            "board 15630: DeleteCell on directory missing both store and store.deleted must \
+             return ENOENT instead of Ok(()) while bucket branch stays live"
+        );
+        assert!(!path2.exists(), "leftover directory must be cleaned up");
+        assert!(
+            bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
+            "bucket branch stays untouched when no description remained on disk"
+        );
     });
 }
 

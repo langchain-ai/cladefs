@@ -1920,18 +1920,68 @@ pub async fn delete_on(
         }
         return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;
     }
+    // Board 15630: when `DeleteCell` (`bucket.is_some()`) resumes an interrupted `DropCell` (or
+    // `DeleteCell`) whose `store` was already renamed to `store.deleted`, `delete_host_on` would
+    // skip its `before` callback because `!described`. Delete the bucket branch using the
+    // metadata preserved in `store.deleted` (idempotent if `DeleteCell` already deleted it,
+    // returning `ESTALE` if fenced by a later placement); if `store.deleted` is also gone on a
+    // non-unmade directory, clean up the leftover directory and return `ENOENT` rather than
+    // falsely returning `Ok(())` while leaving a bucket branch live.
+    if !described && let Some(bucket) = bucket {
+        if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+            return Err(Errno::ENOENT.into());
+        }
+        if let Some((cell, placed, version, bucket_url)) =
+            upload::blocking(|| local_cell::host_deleted_bucket_cell(path)).map_err(Error::new)?
+        {
+            if version.is_none() {
+                let opened_bucket = match bucket_url {
+                    Some(url) => Some(
+                        bucket_loaded_on(host_ctx, &url)
+                            .await
+                            .with_context(|| format!("opening bucket {url}"))
+                            .map_err(Error::new)?,
+                    ),
+                    None => None,
+                };
+                let target_bucket = opened_bucket.as_deref().unwrap_or(bucket);
+                let token = placed.map_or_else(&token, Ok).map_err(Error::from)?;
+                local_cell::upload::delete_cell(target_bucket, cell, token).await.map_err(
+                    |failure| match &failure {
+                        Failure::Bucket(bucket_cell::Error::Stale { .. }) => {
+                            Error::new(anyhow::Error::new(Errno::ESTALE).context(failure))
+                        }
+                        _ => Error::from(failure),
+                    },
+                )?;
+            }
+            return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;
+        }
+        let unmade = upload::blocking(|| local_cell::unmade_marked_host_on(host_ctx.local(), path))
+            .map_err(Error::new)?;
+        delete_with_on(host_ctx, path, async |_, _| Ok(())).await?;
+        return if unmade { Ok(()) } else { Err(Errno::ENOENT.into()) };
+    }
     // As this copy's placement, or this host's, deletes it: not from under a later one (`ESTALE`).
     // A cell at a version deletes nothing in the bucket: the version is its cell's.
-    delete_with_on(host_ctx, path, async |dir, cell| match bucket {
-        Some(_) if upload::blocking(|| local_cell::host_version(dir))?.is_some() => Ok(()),
-        Some(bucket) => {
-            let placed = upload::blocking(|| local_cell::host_token(dir))?;
-            let token = placed.map_or_else(&token, Ok)?;
-            local_cell::upload::delete_cell(bucket, cell, token).await
+    let ran_bucket_delete = std::sync::atomic::AtomicBool::new(false);
+    delete_with_on(host_ctx, path, async |dir, cell| {
+        ran_bucket_delete.store(true, std::sync::atomic::Ordering::Release);
+        match bucket {
+            Some(_) if upload::blocking(|| local_cell::host_version(dir))?.is_some() => Ok(()),
+            Some(bucket) => {
+                let placed = upload::blocking(|| local_cell::host_token(dir))?;
+                let token = placed.map_or_else(&token, Ok)?;
+                local_cell::upload::delete_cell(bucket, cell, token).await
+            }
+            None => Ok(()),
         }
-        None => Ok(()),
     })
-    .await
+    .await?;
+    if bucket.is_some() && !ran_bucket_delete.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Errno::ENOENT.into());
+    }
+    Ok(())
 }
 
 #[cfg(all(test, not(madsim)))]

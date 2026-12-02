@@ -573,6 +573,35 @@ pub fn host_deleted_ephemeral_cell(
     Ok(parsed.ephemeral.then_some((parsed.cell, parsed.bucket)))
 }
 
+/// cladefs: if `cell_dir` has a `store.deleted` description for a bucket-backed cell (an
+/// interrupted `DropCell` or `DeleteCell` committed by [`remove_cell_dir_on`]), returns its
+/// `(CellId, Option<placement_token>, Option<version>, Option<bucket_url>)`; returns `Ok(None)` if
+/// `store.deleted` is absent or belongs to an ephemeral cell (board 15630).
+pub fn host_deleted_bucket_cell(
+    cell_dir: &Path,
+) -> Result<Option<(CellId, Option<u64>, Option<u64>, Option<String>)>, Error> {
+    let deleted = cell_dir.join(DELETED);
+    let text = match read_bounded_description(&deleted) {
+        Ok(text) => text,
+        Err(err)
+            if err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(
+                err.context(format!("reading {}'s deleted description", cell_dir.display()))
+            );
+        }
+    };
+    let parsed = CellFile::parse(&text)?;
+    Ok((!parsed.ephemeral).then_some((parsed.cell, parsed.token, parsed.version, parsed.bucket)))
+}
+
 /// Removes the directory of the cell at `cell_dir`, as [`remove_cell_dir`] says.
 fn remove_cell(cell_dir: &Path) -> Result<(), Error> {
     let name = DELETED;

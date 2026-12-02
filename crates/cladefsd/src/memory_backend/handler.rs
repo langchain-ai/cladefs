@@ -8083,8 +8083,8 @@ pub fn open_diff_files(
         log::warn!("cladefsd: {} diff_files exceeds limit {MAX_DIFF_FILES}", diff_files.len());
         return Err(Errno::EINVAL);
     }
-    let blocks = open_blocks(embedded).map_err(|err| {
-        log::error!("cladefsd: opening memory cell for diff_files: {err}");
+    let blocks = open_blocks_read_only(embedded).map_err(|err| {
+        log::error!("cladefsd: opening memory cell read-only for diff_files: {err}");
         Errno::EIO
     })?;
     let ps = page_size();
@@ -8609,8 +8609,7 @@ pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevic
 
 /// Opens a read-only [`BlockDevice`] view of `embedded`'s last committed root without running
 /// orphan recovery or flushing the cell, safe alongside active `BlockDevice::stage()` batches
-/// (review 300 finding 1752).
-#[cfg(target_os = "linux")]
+/// (review 300 finding 1752, board 15626 #15627).
 fn open_blocks_read_only(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
     let device =
         embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;

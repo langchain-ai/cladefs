@@ -204,12 +204,49 @@ struct Here {
 
 impl Here {
     /// The cell at `path`, opened on a blocking thread ([`open_here`]), which `hold` holds.
+    ///
+    /// Runs `open_here` in a daemon-owned task holding `hold` (while inheriting the caller's
+    /// cancellation scope via [`cladefs_core::caller::inherit`]) so dropping this future mid-open
+    /// never releases `hold` while `open_here` still claims the directory on a blocking thread,
+    /// and closes any `OpenCell` asynchronously if the open completes after drop (board 15620).
     async fn open(daemon: &Arc<Daemon>, path: &Path, hold: Hold) -> Result<Self, Errno> {
-        let open_cell = Arc::new(open_here(daemon, path).await?);
-        Ok(Self {
-            daemon: Arc::clone(daemon),
-            held: Some(Arc::new(HeldCell::new(open_cell, Some(hold)))),
-        })
+        let daemon_bg = Arc::clone(daemon);
+        let path_bg = path.to_owned();
+        let cleanup = daemon.cleanup_work.track();
+        let opened = daemon.spawn(cladefs_core::caller::inherit(async move {
+            let _cleanup = cleanup;
+            match open_here(&daemon_bg, &path_bg).await {
+                Ok(open_cell) => Ok(Arc::new(HeldCell::new(Arc::new(open_cell), Some(hold)))),
+                Err(err) => {
+                    drop(hold);
+                    Err(err)
+                }
+            }
+        }));
+        struct CloseIfDropped {
+            daemon: Arc<Daemon>,
+            task: Option<tokio::task::JoinHandle<Result<Arc<HeldCell>, Errno>>>,
+        }
+        impl Drop for CloseIfDropped {
+            fn drop(&mut self) {
+                if let Some(task) = self.task.take() {
+                    let cleanup = self.daemon.cleanup_work.track();
+                    drop(self.daemon.spawn(async move {
+                        let _cleanup = cleanup;
+                        if let Ok(Ok(held)) = task.await {
+                            release_held(held).await;
+                        }
+                    }));
+                }
+            }
+        }
+        let mut guard = CloseIfDropped { daemon: Arc::clone(daemon), task: Some(opened) };
+        let res = guard.task.as_mut().expect("open task present").await.unwrap_or_else(|err| {
+            log::error!("cladefsd: opening cell task: {err}");
+            Err(Errno::EIO)
+        });
+        guard.task = None;
+        Ok(Self { daemon: Arc::clone(daemon), held: Some(res?) })
     }
 
     /// `open_cell`, which `hold` holds, if anything does: one open for connections, or opened here.
@@ -604,44 +641,82 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
         if capacity == 0 || !capacity.is_multiple_of(align) {
             return Err(Errno::EINVAL);
         }
-        let cell = Arc::clone(open_cell);
-        let (blocks, current) = blocking(move || {
-            let device = cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
-                log::error!("cladefsd: opening disk cell {} for resize: {err:#}", cell.cell());
-                Errno::EIO
-            })?;
-            let blocks = block_device::BlockDevice::open(
-                storage_device::DeviceHolder::new(device),
-                block_device::Options { max_extent_blocks: 512 },
-            )
+        // Inspect existing `BlockDevice` size read-only first so resizing an uninitialized
+        // (`root.is_empty()`) `Kind::Disk` cell never commits a `CLADEBLK` root and rejected
+        // shrinks (`ENOTSUP`) / public-cell grows (`EPERM`) never trigger recovery, orphan frees,
+        // or flushes (board 15626).
+        let root_empty = open_cell
+            .root()
             .map_err(|err| {
-                log::error!(
-                    "cladefsd: opening disk cell {}'s image for resize: {err:#}",
-                    cell.cell()
-                );
-                Errno::EIO
-            })?;
-            let current = blocks.size().map_err(|err| {
-                log::error!("cladefsd: reading disk cell {}'s size: {err:#}", cell.cell());
-                Errno::EIO
-            })?;
-            if current > capacity {
-                return Err(Errno::ENOTSUP);
-            }
-            Ok((blocks, current))
-        })
-        .await?;
+                log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
+                err
+            })?
+            .is_empty();
+        let current = if root_empty {
+            0
+        } else {
+            let cell = Arc::clone(open_cell);
+            blocking(move || {
+                let device =
+                    cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
+                        log::error!(
+                            "cladefsd: opening disk cell {} for resize: {err:#}",
+                            cell.cell()
+                        );
+                        Errno::EIO
+                    })?;
+                let blocks = block_device::BlockDevice::open_read_only(
+                    storage_device::DeviceHolder::new(device),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .map_err(|err| {
+                    log::error!(
+                        "cladefsd: opening disk cell {}'s image read-only for resize: {err:#}",
+                        cell.cell()
+                    );
+                    Errno::EIO
+                })?;
+                blocks.size().map_err(|err| {
+                    log::error!("cladefsd: reading disk cell {}'s size: {err:#}", cell.cell());
+                    Errno::EIO
+                })
+            })
+            .await?
+        };
+        if current > capacity {
+            return Err(Errno::ENOTSUP);
+        }
         if open_cell.is_public() && current > 0 && current < capacity {
             return Err(Errno::EPERM);
         }
         open_cell.set_capacity(capacity).await?;
         if current > 0 && current < capacity {
-            let cell_id = open_cell.cell();
+            let cell = Arc::clone(open_cell);
             blocking(move || {
+                let device =
+                    cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
+                        log::error!(
+                            "cladefsd: opening disk cell {} for resize: {err:#}",
+                            cell.cell()
+                        );
+                        Errno::EIO
+                    })?;
+                let blocks = block_device::BlockDevice::open(
+                    storage_device::DeviceHolder::new(device),
+                    block_device::Options { max_extent_blocks: 512 },
+                )
+                .map_err(|err| {
+                    log::error!(
+                        "cladefsd: opening disk cell {}'s image for resize: {err:#}",
+                        cell.cell()
+                    );
+                    Errno::EIO
+                })?;
                 blocks.resize(capacity).and_then(|()| blocks.flush()).map_err(|err| {
                     log::error!(
-                        "cladefsd: resizing closed disk cell {cell_id} from {current} to \
-                         {capacity}: {err:#}"
+                        "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
+                         {err:#}",
+                        cell.cell()
                     );
                     Errno::EIO
                 })
@@ -2095,14 +2170,30 @@ pub(super) async fn place(daemon: &Arc<Daemon>, path: PathBuf, token: u64) -> Re
 
 /// Makes the cell at `path` on `daemon` a public base.
 pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errno> {
-    let _held = hold_alone(daemon, &path).await?;
-    let open_cell = Arc::new(open_here(daemon, &path).await?);
-    let making = open_cell.clone();
-    let made = blocking(move || making.make_public()).await;
-    if let Some(open_cell) = Arc::into_inner(open_cell) {
-        open_cell.close().await;
-    }
-    made
+    let held = hold_alone(daemon, &path).await?;
+    let here = Here::open(daemon, &path, held).await?;
+    let making = Arc::clone(here.held());
+    let daemon_bg = Arc::clone(daemon);
+    let made = blocking(move || {
+        // Keep `Hold` alive across both `make_public` and asynchronous `OpenCell::close` even if
+        // the caller cancels mid-blocking call, and never drop the last `Arc<OpenCell>`
+        // synchronously on this blocking thread (board 15620, TASK-79.34).
+        struct ReleaseOnDrop {
+            daemon: Arc<Daemon>,
+            held: Option<Arc<HeldCell>>,
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(held) = self.held.take() {
+                    drop(release_held_behind(&self.daemon, held));
+                }
+            }
+        }
+        let guard = ReleaseOnDrop { daemon: daemon_bg, held: Some(making) };
+        guard.held.as_ref().expect("held until drop").open_cell.make_public()
+    })
+    .await;
+    finish_here(here, made).await
 }
 
 /// What the cell at `path` is, and holds.
@@ -2228,14 +2319,21 @@ pub(super) async fn stat(daemon: &Arc<Daemon>, path: PathBuf) -> Result<CellStat
     if let Some(open_cell) = open_by_connection(daemon, &path) {
         return inspect(daemon, open_cell, |cell| state_of(cell, &path, true));
     }
-    let _held = hold(daemon, &path).await?;
+    let held = hold(daemon, &path).await?;
+    // Reuse a lingering `OpenCell` whose connection just released it instead of double-opening
+    // the same directory, and close through `Here` + `finish_here` so cancellation never drops
+    // `OpenCell` synchronously (board 15620, board 2730, board 2922).
+    if let Some(open_cell) = held.instance() {
+        let here = Here::of(daemon, open_cell, Some(held));
+        let state = state_of(&here.held().open_cell, &path, false);
+        return finish_here(here, state).await;
+    }
     if !local_cell::upload::blocking(|| exists(&path))? {
         return Err(Errno::ENOENT);
     }
-    let open_cell = open_here(daemon, &path).await?;
-    let state = state_of(&open_cell, &path, false);
-    open_cell.close().await;
-    state
+    let here = Here::open(daemon, &path, held).await?;
+    let state = state_of(&here.held().open_cell, &path, false);
+    finish_here(here, state).await
 }
 
 /// How many cells connections have open on `daemon`, to write (`metrics`).
