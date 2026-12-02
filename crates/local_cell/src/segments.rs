@@ -1555,6 +1555,12 @@ impl Recount {
         }
     }
 
+    /// The cell holds an open `Packing::Own` overlay piece in segments until seal or free
+    /// (board 15552).
+    pub fn hold_open_piece(&mut self, piece: Piece) {
+        self.held.entry(piece.segment).or_default().0.push(piece);
+    }
+
     /// The cell keeps `entry`'s data, freed.
     pub fn keeps(&mut self, entry: &Extent) {
         let Data::Pieces(pieces) = &entry.data else { return };

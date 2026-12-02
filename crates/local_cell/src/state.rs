@@ -747,6 +747,9 @@ impl<F: File> State<F> {
             let entry = entry.into_cow();
             let sealed = !self.uncommitted.is_open(extent);
             recount.holds(extent, &entry, sealed);
+            for piece in self.uncommitted.own_overlays_ref(extent) {
+                recount.hold_open_piece(*piece);
+            }
             if sealed && own(&extent, &entry) {
                 own_files.insert(extent);
             }
@@ -1012,6 +1015,10 @@ pub(crate) struct Uncommitted<F> {
     /// no commit held: of the extents freed while open, in segments, what they wrote over too, or
     /// in raw files of their own; and of the writes dropped, in segments (TASK-79.2).
     let_go: u64,
+    /// Bytes of overlay waste currently reserved by in-flight `Packing::Own` overlay writes so
+    /// concurrent disjoint overlays cannot oversubscribe the cell's capacity allowance
+    /// (review 394 #2394).
+    in_flight_wasted: u64,
     /// cladefs: the capacity set since the last commit, which the next sets in the cell's state
     /// as object storage keeps it, its segment's footer saying so (TASK-165.3).
     capacity: Option<u64>,
@@ -1042,13 +1049,30 @@ struct Open<F> {
     /// Active in-flight write ranges `[start..end)` on a `Packing::Own` raw file so concurrent
     /// sparse extensions never overwrite an in-progress write with zeros (board 15198).
     in_flight: Vec<(u64, u64)>,
+    /// Count of active in-flight segment overlay writes on this open `Packing::Own` extent so
+    /// concurrent or subsequent appends stay in segments rather than zero-filling the raw file
+    /// across an overlay range (review 394 #2395).
+    in_flight_overlays: usize,
+    /// Segment overlay pieces written for overwrites of already-written `Packing::Own` sectors
+    /// so abandoning an overwrite never corrupts previously finished raw-file bytes (board 15552).
+    overlays: Vec<crate::layout::Piece>,
 }
 
 impl<F> Default for Uncommitted<F> {
     fn default() -> Self {
         let (open, changes, overwritten, let_go) = (HashMap::new(), Vec::new(), 0, 0);
         let (own, openings, capacity, open_bytes) = (0, 0, None, 0);
-        Self { open, own, openings, changes, overwritten, let_go, capacity, open_bytes }
+        Self {
+            open,
+            own,
+            openings,
+            changes,
+            overwritten,
+            let_go,
+            in_flight_wasted: 0,
+            capacity,
+            open_bytes,
+        }
     }
 }
 
@@ -1143,6 +1167,8 @@ impl<F> Uncommitted<F> {
                 initialized: BTreeMap::new(),
                 written: BTreeMap::new(),
                 in_flight: Vec::new(),
+                in_flight_overlays: 0,
+                overlays: Vec::new(),
             },
         );
         debug_assert!(replaced.is_none(), "{extent:?} opened while open");
@@ -1224,37 +1250,98 @@ impl<F> Uncommitted<F> {
     }
 
     /// Registers an active in-flight write range on an open `Packing::Own` extent (board 15198).
-    /// Removes any sub-range of `start..end` that is not logically covered by a prior finished
-    /// guest write (`open.written`) from `open.initialized`, so neither concurrent reads nor a
-    /// subsequent seal after write abandonment can observe partially written bytes in a sparse
-    /// hole (review 352 #2070).
-    pub fn begin_own_write(&mut self, extent: ExtentId, start: u64, end: u64) {
+    /// When `wrote_raw` is true, removes any sub-range of `start..end` that is not logically
+    /// covered by a prior finished guest write (`open.written`) from `open.initialized`, so
+    /// neither concurrent reads nor a subsequent seal after write abandonment can observe
+    /// partially written bytes in a sparse hole (review 352 #2070).
+    pub fn begin_own_write(&mut self, extent: ExtentId, start: u64, end: u64, wrote_raw: bool) {
         if let Some(open) = self.open.get_mut(&extent) {
-            for (hole_s, hole_e) in uncovered_in(&open.written, start, end) {
-                remove_interval(&mut open.initialized, hole_s, hole_e);
+            if wrote_raw {
+                for (hole_s, hole_e) in uncovered_in(&open.written, start, end) {
+                    remove_interval(&mut open.initialized, hole_s, hole_e);
+                }
+            } else {
+                open.in_flight_overlays += 1;
             }
             open.in_flight.push((start, end));
         }
     }
 
     /// Completes or abandons an in-flight write range on an open `Packing::Own` extent
-    /// (board 15198, review 352 #2070). Only a finished write is recorded in `written` and
-    /// `initialized`; abandoning a write clears any hole sub-range in `start..end` from
-    /// `initialized` so subsequent reads return zeros and sealing re-zeros those sectors on disk.
-    pub fn end_own_write(&mut self, extent: ExtentId, start: u64, end: u64, succeeded: bool) {
+    /// (board 15198, review 352 #2070, board 15552). Only a finished write is recorded in
+    /// `written` (and in `initialized` when `wrote_raw` is true); abandoning a raw write clears
+    /// any hole sub-range in `start..end` from `initialized` so subsequent reads return zeros and
+    /// sealing re-zeros those sectors on disk.
+    pub fn end_own_write(
+        &mut self,
+        extent: ExtentId,
+        start: u64,
+        end: u64,
+        succeeded: bool,
+        wrote_raw: bool,
+    ) {
         if let Some(open) = self.open.get_mut(&extent) {
             if let Some(idx) = open.in_flight.iter().position(|&r| r == (start, end)) {
                 open.in_flight.swap_remove(idx);
             }
+            if !wrote_raw {
+                open.in_flight_overlays = open.in_flight_overlays.saturating_sub(1);
+            }
             if succeeded {
                 insert_coalesced(&mut open.written, start, end);
-                insert_coalesced(&mut open.initialized, start, end);
-            } else {
+                if wrote_raw {
+                    insert_coalesced(&mut open.initialized, start, end);
+                }
+            } else if wrote_raw {
                 for (hole_s, hole_e) in uncovered_in(&open.written, start, end) {
                     remove_interval(&mut open.initialized, hole_s, hole_e);
                 }
             }
         }
+    }
+
+    /// Returns whether `start..end` on an open `Packing::Own` extent must route through a segment
+    /// overlay: either because it overlaps previously finished guest writes (board 15552) or
+    /// because the extent already has settled or in-flight overlays, keeping the raw file
+    /// untouched so subsequent appends never zero-fill across an overlay past their disk pledge
+    /// (review 394 #2395).
+    pub fn needs_own_overlay(&self, extent: ExtentId, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        let Some(open) = self.open.get(&extent) else {
+            return false;
+        };
+        if !matches!(open.packing, Packing::Own(_)) {
+            return false;
+        }
+        if !open.overlays.is_empty() || open.in_flight_overlays > 0 {
+            return true;
+        }
+        if let Some((_, &prev_e)) = open.written.range(..start).next_back()
+            && prev_e > start
+        {
+            return true;
+        }
+        open.written.range(start..end).next().is_some()
+    }
+
+    /// Appends an overlay segment `piece` to an open `Packing::Own` extent (board 15552).
+    pub fn add_own_overlay(&mut self, extent: ExtentId, piece: crate::layout::Piece) {
+        if let Some(open) = self.open.get_mut(&extent) {
+            crate::layout::add_piece(&mut open.overlays, piece);
+        }
+    }
+
+    /// Cloned overlay segment pieces for an open `Packing::Own` extent (board 15552).
+    pub fn own_overlays(&self, extent: ExtentId) -> Vec<crate::layout::Piece> {
+        self.open.get(&extent).map(|open| open.overlays.clone()).unwrap_or_default()
+    }
+
+    /// Borrowed overlay segment pieces for an open `Packing::Own` extent (board 15552).
+    #[cfg(any(test, feature = "audit"))]
+    pub fn own_overlays_ref(&self, extent: ExtentId) -> &[crate::layout::Piece] {
+        self.open.get(&extent).map(|open| open.overlays.as_slice()).unwrap_or(&[])
     }
 
     /// Returns whether any active in-flight write on an open `Packing::Own` extent overlaps
@@ -1356,22 +1443,36 @@ impl<F> Uncommitted<F> {
         self.let_go += bytes;
     }
 
-    /// cladefs: the bytes writes since the last commit wasted: what the open extents' writes wrote
-    /// over, and what those freed, and writes dropped, let go of (TASK-79.2). The next commit takes
-    /// them back: as dead space, which leaves with the segments once acknowledged in the bucket
-    /// (TASK-165.8); and of raw files, which its flush removes.
-    pub fn wasted(&self) -> u64 {
-        self.overwritten + self.let_go
+    /// Reserves `bytes` of waste for an in-flight `Packing::Own` overlay write until it settles in
+    /// `overwritten` or `let_go` (review 394 #2394).
+    pub fn reserve_wasted(&mut self, bytes: u64) {
+        self.in_flight_wasted += bytes;
     }
 
-    /// `extent`, freed, is open no more: where its data went, if it was. cladefs: what its writes
-    /// wrote over is let go of with the rest of what they wrote, which its free lets go of; and its
-    /// raw file, if it has one, which the next commit's flush removes.
-    pub fn remove(&mut self, extent: ExtentId) -> Option<Packing<F>> {
+    /// Releases `bytes` of in-flight overlay waste previously reserved by
+    /// [`Uncommitted::reserve_wasted`] (review 394 #2394).
+    pub fn unreserve_wasted(&mut self, bytes: u64) {
+        self.in_flight_wasted -= bytes;
+    }
+
+    /// cladefs: the bytes writes since the last commit wasted: what the open extents' writes wrote
+    /// over, what in-flight overlays reserved, and what those freed, and writes dropped, let go of
+    /// (TASK-79.2, review 394 #2394). The next commit takes them back: as dead space, which leaves
+    /// with the segments once acknowledged in the bucket (TASK-165.8); and of raw files, which its
+    /// flush removes.
+    pub fn wasted(&self) -> u64 {
+        self.overwritten + self.let_go + self.in_flight_wasted
+    }
+
+    /// `extent`, freed, is open no more: where its data went and any `Packing::Own` overlay
+    /// segment pieces, if it was open. cladefs: what its writes wrote over is let go of with the
+    /// rest of what they wrote, which its free lets go of; and its raw file, if it has one, which
+    /// the next commit's flush removes.
+    pub fn remove(&mut self, extent: ExtentId) -> Option<(Packing<F>, Vec<crate::layout::Piece>)> {
         let open = self.open.remove(&extent)?;
         self.overwritten -= open.overwritten;
         self.own -= usize::from(matches!(open.packing, Packing::Own(_)));
-        Some(open.packing)
+        Some((open.packing, open.overlays))
     }
 
     /// cladefs: the bytes of the extents open, each as far as it goes ([`Uncommitted::grew`]).
@@ -1450,9 +1551,18 @@ impl<F> Uncommitted<F> {
                     let held = covered(pieces, 0, len);
                     assert_eq!(open.overwritten + held, written, "{extent:?}'s writes, open");
                 }
-                (Packing::Own(_), Some((_, Data::Own)))
-                | (Packing::Segment | Packing::Own(_), None) => {
-                    assert_eq!(open.overwritten, 0, "{extent:?}, in a raw file, wrote over");
+                (Packing::Own(_), Some((_, Data::Own))) => {
+                    let overlay_bytes: u64 = open.overlays.iter().map(|piece| piece.len).sum();
+                    assert_eq!(
+                        open.overwritten, overlay_bytes,
+                        "{extent:?}, in a raw file, overlay bytes"
+                    );
+                }
+                (Packing::Segment | Packing::Own(_), None) => {
+                    assert_eq!(
+                        open.overwritten, 0,
+                        "{extent:?}, open with no finished write, wrote over"
+                    );
                 }
                 (_, data) => panic!("{extent:?}, open, holds {data:?} where it is not placed"),
             }
