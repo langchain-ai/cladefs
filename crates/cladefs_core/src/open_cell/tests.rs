@@ -1751,8 +1751,9 @@ async fn reads_of_sealed_extents_come_from_the_cache() {
     assert_eq!((again.read_stored_bytes, again.page_ins, again.page_in_bytes), (0, 0, 0));
 }
 
-/// cladefs: a reader reading an extent from its start has the parts after the one it reads read
-/// ahead of it, before it faults on them.
+/// cladefs: a reader reading sequentially across an extent has the parts after the one it reads
+/// read ahead of it, before it faults on them, without amplifying a single first-touch part-0 read
+/// (board 15703).
 #[tokio::test(flavor = "multi_thread")]
 async fn page_ins_read_ahead_of_a_reader_reading_on() {
     let (cell, _dir) = held(64 << 20).await;
@@ -1764,14 +1765,21 @@ async fn page_ins_read_ahead_of_a_reader_reading_on() {
     cell.map(extent, 0, len as u64, 0).await.unwrap();
     let before = stats::stats();
     block_on(window.fault(0, Access::Read)).unwrap();
-    // The first part, and the two after it, read ahead, in time.
+    let after_first = stats::stats().since(&before);
+    assert_eq!(
+        (after_first.page_ins, after_first.page_in_bytes),
+        (1, extent_frame::PART),
+        "first touch on part 0 must not prematurely trigger PARTS_AHEAD"
+    );
+    // Continuing sequentially into part 1 triggers `PARTS_AHEAD = 2` (parts 2 and 3 read ahead).
+    block_on(window.fault(extent_frame::PART, Access::Read)).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let read = || stats::stats().since(&before).page_in_bytes;
-    while read() < 3 * extent_frame::PART && std::time::Instant::now() < deadline {
+    while read() < 4 * extent_frame::PART && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let counted = stats::stats().since(&before);
-    assert_eq!((counted.page_ins, counted.page_in_bytes), (3, 3 * extent_frame::PART));
+    assert_eq!((counted.page_ins, counted.page_in_bytes), (4, 4 * extent_frame::PART));
 }
 
 /// TASK-702.3: a fork of a version opened for a guest fetches what its tenant's evidence of the

@@ -6215,6 +6215,7 @@ impl Vm {
     ) -> Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>> {
         let ps = page_size();
         let region = &self.regions[index];
+        let allow_ahead = region.disk().is_none_or(|d| d.lookahead.window > 0);
         let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
         let mut fetches = Vec::new();
         for &(offset, len) in ranges {
@@ -6240,7 +6241,11 @@ impl Vm {
                         }
                     });
                     if !present && seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
-                        fetches.push(piece.cached.clone().bring_in(page));
+                        fetches.push(if allow_ahead {
+                            piece.cached.clone().bring_in(page)
+                        } else {
+                            piece.cached.clone().bring_in_exact(page)
+                        });
                     }
                     page = page.saturating_add(step);
                 }
@@ -6261,6 +6266,7 @@ impl Vm {
     ) -> Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>> {
         let ps = page_size();
         let region = &self.regions[index];
+        let allow_ahead = region.disk().is_none_or(|d| d.lookahead.window > 0);
         let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
         let mut fetches = Vec::new();
         for &(offset, len) in ranges {
@@ -6280,7 +6286,11 @@ impl Vm {
                 while page < end_page {
                     let step = piece.cached.brought_in_with(page);
                     if seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
-                        fetches.push(piece.cached.clone().bring_in(page));
+                        fetches.push(if allow_ahead {
+                            piece.cached.clone().bring_in(page)
+                        } else {
+                            piece.cached.clone().bring_in_exact(page)
+                        });
                     }
                     page = page.saturating_add(step);
                 }
@@ -7072,6 +7082,7 @@ impl Vm {
         }
         let (cell, blocks, image_start) = self.image_of(index);
         let disk_id = self.regions[index].disk().map(|d| d.id);
+        let allow_ahead = self.regions[index].disk().is_none_or(|d| d.lookahead.window > 0);
         let record_reads = disk_id.is_some() && cell.records_reads();
         let pending_discards: Vec<Range<u64>> = self.regions[index]
             .disk()
@@ -7110,6 +7121,7 @@ impl Vm {
                         image_start,
                         pending_discards,
                         record_reads,
+                        allow_ahead,
                     )
                     .await?;
                     Ok(ColdOutcome::PreparedListing { listing, tree_epoch, lease })
@@ -8221,6 +8233,7 @@ impl Vm {
 /// `CachedExtent::place`, and concurrent `bring_in` for all missing parts (board 15558, review 380
 /// #2297, review 389 #2352, #2353, #2355). Returns `(listing, tree_epoch)`.
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 async fn prepare_node_listing(
     tenant: Arc<Tenant>,
     cell: Arc<OpenCell>,
@@ -8229,6 +8242,7 @@ async fn prepare_node_listing(
     image_start: u64,
     pending_discards: Vec<Range<u64>>,
     record_reads: bool,
+    allow_ahead: bool,
 ) -> Result<(Listing, u64, block_device::PinnedRuns), String> {
     let ps = page_size();
     let began = record_reads.then(Instant::now);
@@ -8337,7 +8351,11 @@ async fn prepare_node_listing(
                 }
             });
             if !present && seen.insert((Arc::as_ptr(&piece.cached) as usize, page)) {
-                fetches.push(piece.cached.clone().bring_in(page));
+                fetches.push(if allow_ahead {
+                    piece.cached.clone().bring_in(page)
+                } else {
+                    piece.cached.clone().bring_in_exact(page)
+                });
             }
             page = page.saturating_add(step);
         }

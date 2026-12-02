@@ -1346,12 +1346,19 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
          (got {} bucket parts out of {total_parts})",
         deltas[3].bucket_parts
     );
-    // 3) Both concurrent forks actively obtain the majority of parts via peers over 1 ms LAN.
+    // 3) Both concurrent forks actively obtain the majority of parts via peers over 1 ms LAN
+    //    (board 15703 removed unconditional `PARTS_AHEAD` on first-touch offset-0 reads, halving
+    //    demanded parts from 2 per extent to 1, so check strict peer majority on both forks).
     assert!(
-        deltas[1].peer_parts + deltas[2].peer_parts >= 48,
-        "expected concurrent forks on host2 ({}) and host3 ({}) to exchange parts via peers",
+        deltas[1].peer_parts > deltas[1].bucket_parts
+            && deltas[2].peer_parts > deltas[2].bucket_parts
+            && deltas[1].peer_parts + deltas[2].peer_parts >= 24,
+        "expected concurrent forks on host2 (peer={}, bucket={}) and host3 (peer={}, bucket={}) \
+         to obtain the majority of parts via peers",
         deltas[1].peer_parts,
-        deltas[2].peer_parts
+        deltas[1].bucket_parts,
+        deltas[2].peer_parts,
+        deltas[2].bucket_parts
     );
     // 4) Board 15572 + review 372 #2235: local demand reads (`need_stored = false`) and concurrent
     //    peer `GetPart` RPCs (`need_stored = true`) on the rendezvous owner coalesce into a single
