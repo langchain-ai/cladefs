@@ -2080,8 +2080,6 @@ impl Connection {
         Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, what))
     }
 
-    /// cladefs: ends its receiving: one waiting for room in its tenant's bytes in flight fails
-    /// ([`Connection::take_in_flight`]), as its VM process went or the daemon drains.
     /// cladefs: its guest's streams' requests in flight, which its VM process's own bound leaves
     /// out (board 14663): none where it has no streams.
     fn stream_requests(&self) -> usize {
@@ -2091,6 +2089,8 @@ impl Connection {
         0
     }
 
+    /// cladefs: ends its receiving: one waiting for room in its tenant's bytes in flight fails
+    /// ([`Connection::take_in_flight`]), as its VM process went or the daemon drains.
     fn end_receiving(&self) {
         self.ended.store(true, Ordering::Release);
         self.ending.notify(usize::MAX);
