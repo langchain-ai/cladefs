@@ -666,19 +666,11 @@ impl Tail {
             // cladefs: and those of the commit it goes on with, sealed in it too (TASK-92.41).
             Kind::Segment { .. } => {
                 let decoded = Footer::decode(footer, layout::FORMAT)?;
+                decoded
+                    .validate_runs_within(parts.frame.data_len)
+                    .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
                 let mut extents = HashMap::new();
                 for &(extent, offset, len) in decoded.contents.runs() {
-                    let end = offset.checked_add(len).ok_or_else(|| {
-                        Error::Corrupt(format!(
-                            "{key} extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
-                        ))
-                    })?;
-                    if end > parts.frame.data_len {
-                        return Err(Error::Corrupt(format!(
-                            "{key} extent {extent:?} range {offset:#x}..{end:#x} past data_len {:#x}",
-                            parts.frame.data_len
-                        )));
-                    }
                     extents.insert(extent, (offset, len));
                 }
                 (extents, None)
@@ -3951,7 +3943,6 @@ mod tests {
     /// halts every cell, every fork of a base, that reads the segment (AGENTS.md, "Trust
     /// boundaries": a bucket's objects before their MACs are checked).
     #[test]
-    #[ignore = "board 14713: a segment footer's extent offset overflows Fetcher::located, a panic"]
     fn footers_naming_extents_past_a_u64_are_corrupt() {
         let bucket = holding(segment(&noise(PART), vec![(EXTENT, u64::MAX, 1)]));
         let read_back = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3964,6 +3955,66 @@ mod tests {
                 .or(panic.downcast_ref::<&str>().map(|s| s.to_string()))
         });
         assert!(matches!(read_back, Ok(Err(Error::Corrupt(_)))), "{read_back:?}");
+    }
+
+    /// Board 14713: segment footers with edge offsets (`0`, `1`, `data_len`, `u64::MAX`) are
+    /// validated against `data_len` on every reader (`Fetcher` / `Tail::of` and `Segment::footer`),
+    /// for both `extents` and `continued.extents`.
+    #[test]
+    fn footers_with_edge_offsets_are_validated_against_data_len() {
+        let data = noise(PART);
+        let data_len = data.len() as u64;
+        for (offset, len, valid) in [
+            (0, 0, true),
+            (0, 1, true),
+            (1, data_len - 1, true),
+            (data_len, 0, true),
+            (data_len, 1, false),
+            (1, data_len, false),
+            (u64::MAX, 0, false),
+            (u64::MAX, 1, false),
+        ] {
+            for as_continued in [false, true] {
+                let contents = if as_continued {
+                    layout::Contents {
+                        continued: Some(layout::Continued {
+                            commit: layout::tag(1, 1),
+                            extents: vec![(EXTENT, offset, len)],
+                        }),
+                        ..layout::Contents::default()
+                    }
+                } else {
+                    layout::Contents {
+                        extents: vec![(EXTENT, offset, len)],
+                        ..layout::Contents::default()
+                    }
+                };
+                let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+                let bytes = layout::Segment { data: data.clone(), footer }
+                    .encode(crate::testing::encrypting(test_cell(1)));
+
+                let decoded = layout::Segment::footer(&bytes);
+                assert_eq!(
+                    decoded.is_ok(),
+                    valid,
+                    "Segment::footer offset={offset} len={len} continued={as_continued}: {decoded:?}"
+                );
+
+                let bucket = holding(bytes);
+                let res = bucket.served(read(&bucket, &ring(), EXTENT, &location(len.min(16)))).0;
+                if valid {
+                    assert!(
+                        res.is_ok(),
+                        "Fetcher read valid offset={offset} len={len} continued={as_continued}: {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(res, Err(Error::Corrupt(_))),
+                        "Fetcher must reject offset={offset} len={len} continued={as_continued}, got {res:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A range of an object's data is read from the parts it touches; an empty one reads none; one

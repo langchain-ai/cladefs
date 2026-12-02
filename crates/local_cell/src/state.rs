@@ -805,8 +805,9 @@ struct Held {
 }
 
 impl Holding {
-    /// What `extents`, those of `cell` and those it inherited, by their lengths, hold: what an
-    /// opening counts, and the audit recounts.
+    /// What `extents`, those of `cell` and those it inherited, by their lengths, hold: what the
+    /// audit recounts (production callers must use [`Holding::try_of`], board 14727).
+    #[cfg(any(test, feature = "audit"))]
     pub fn of(cell: u64, extents: impl IntoIterator<Item = (ExtentId, u64)>) -> Self {
         let mut holding = Self::default();
         for (extent, len) in extents {

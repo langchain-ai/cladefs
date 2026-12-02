@@ -1400,14 +1400,17 @@ impl<D: Dir> Recovering<D> {
         for (_, number) in wal.segments() {
             tracked.insert(SegmentId { cell: cell.id, number: *number }, (0, false));
         }
-        let holding = Holding::of(cell.id, extents.lens());
+        let holding = Holding::try_of(cell.id, extents.lens())?;
         let mut own_sizes = HashMap::new();
         // What of their data is here is in its own layer: the bucket's layer's is in the bucket.
         for (extent, entry) in extents.own() {
             match &entry.data {
                 Data::Pieces(pieces) => {
                     for piece in pieces {
-                        tracked.entry(piece.segment).or_insert((0, false)).0 += piece.len;
+                        let bytes = &mut tracked.entry(piece.segment).or_insert((0, false)).0;
+                        *bytes = bytes.checked_add(piece.len).with_context(|| {
+                            format!("segment {:?} tracked bytes overflow", piece.segment)
+                        })?;
                     }
                 }
                 Data::Own => {

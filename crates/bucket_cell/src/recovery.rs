@@ -1332,6 +1332,9 @@ async fn segment_footer(
         tail.open(&keys.of(cell.id))?;
     }
     let footer = placed(&key, layout::decode_segment_footer(tail.footer())?, cell, segment, epoch)?;
+    footer
+        .validate_runs_within(tail.parts.frame.data_len)
+        .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
     Ok(Some((footer, tail.parts.frame.data_len)))
 }
 
@@ -2156,7 +2159,6 @@ mod tests {
     /// the bucket's, before any MAC: what one who can write the disk or the bucket, holding no key,
     /// halts. AGENTS.md: the decoder refuses "an extent of the last sequence".
     #[test]
-    #[ignore = "board 14727: segment footers are decoded unchecked; a free of the last sequence panics replay"]
     fn footers_naming_the_last_sequence_are_refused_as_decoded() {
         let cell = test_cell(1);
         let footer = layout::Footer {
@@ -2181,6 +2183,75 @@ mod tests {
             matches!(decoded, Err(_)),
             "a footer freeing an extent of the last sequence decoded; its replay panicked: {replayed:?}"
         );
+    }
+
+    /// Boards 14713, 14727: footers at edge values (`0`, `1`, `u64::MAX - 1`, `u64::MAX`, sums at
+    /// and past `u64::MAX`) either fail decode as `Corrupt` or replay cleanly without panicking;
+    /// `segment_footer` rejects runs past `data_len`, and `decode_own_extent_footer` rejects
+    /// `u64::MAX`.
+    #[test]
+    fn footers_at_edges_decode_and_replay_without_panicking() {
+        let cell = test_cell(1);
+        // Own-extent footer rejects last sequence, accepts u64::MAX - 1.
+        let own_ok = ExtentId::new(cell.id, u64::MAX - 1);
+        assert_eq!(
+            layout::decode_own_extent_footer(&layout::own_extent_footer(own_ok)).unwrap(),
+            own_ok
+        );
+        let own_bad = ExtentId::new(cell.id, u64::MAX);
+        assert!(matches!(
+            layout::decode_own_extent_footer(&layout::own_extent_footer(own_bad)),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Edge footers through decode + State::apply_contents + Chain::admit.
+        let edge_seqs = [0u64, 1, u64::MAX - 1, u64::MAX];
+        for seg in edge_seqs {
+            for seq in edge_seqs {
+                let footer = layout::Footer {
+                    cell,
+                    segment: seg,
+                    epoch: 1,
+                    contents: layout::Contents {
+                        commits: vec![layout::tag(1, 1)],
+                        extents: vec![(ExtentId::new(cell.id, seq), 0, 4096)],
+                        own: vec![(seq, 4096)],
+                        frees: vec![ExtentId::new(cell.id, seq)],
+                        ..layout::Contents::default()
+                    },
+                };
+                let decoded =
+                    layout::decode_segment_footer(&layout::encode_segment_footer(&footer));
+                let should_succeed = seg != u64::MAX && seq != u64::MAX;
+                assert_eq!(decoded.is_ok(), should_succeed, "seg={seg} seq={seq}: {decoded:?}");
+                if let Ok(decoded) = decoded {
+                    let mut state = State::new(cell);
+                    state.apply_contents(decoded.segment, decoded.epoch, &decoded.contents);
+                    let chain = layout::Chain::new(cell, 1, decoded.segment, 0);
+                    assert!(chain.admit(&decoded).is_ok());
+                }
+            }
+        }
+
+        // `segment_footer` refuses a segment whose run extends past its frame `data_len`.
+        let bucket = crate::testing::Direct(SimBucket::new());
+        let key = layout::segment(cell, 0, 1);
+        let bad_oob = layout::Footer {
+            cell,
+            segment: 0,
+            epoch: 1,
+            contents: layout::Contents {
+                extents: vec![(ExtentId::new(cell.id, 1), 64, 64)],
+                ..layout::Contents::default()
+            },
+        };
+        let bytes = layout::Segment { data: vec![0u8; 64], footer: bad_oob }
+            .encode(crate::testing::encrypting(cell));
+        futures::executor::block_on(bucket.put(&key, bytes.into(), crate::bucket::PutMode::Create))
+            .unwrap();
+        let res =
+            futures::executor::block_on(segment_footer((&bucket, &Ring::keyless()), cell, 0, 1));
+        assert!(matches!(res, Err(Error::Corrupt(_))), "expected Corrupt for OOB run, got {res:?}");
     }
 
     /// TASK-453: a map of extents made of another, `rebased`, holds no more of the heap past the

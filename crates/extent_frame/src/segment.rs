@@ -110,14 +110,29 @@ impl Footer {
                 .deserialize(rest)
                 .map_err(|err| Error::Corrupt(Corrupt(format!("a footer: {err}"))))?,
         };
-        for &(extent, offset, len) in footer.contents.runs() {
-            offset.checked_add(len).ok_or_else(|| {
+        if footer.segment == u64::MAX {
+            return Err(Error::Corrupt(Corrupt("a footer: segment number is u64::MAX".into())));
+        }
+        footer.contents.validate()?;
+        Ok(footer)
+    }
+
+    /// Validates that every run in this footer lies within `0..=data_len` (board 14713).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn validate_runs_within(&self, data_len: u64) -> Result<(), Corrupt> {
+        for &(extent, offset, len) in self.contents.runs() {
+            let end = offset.checked_add(len).ok_or_else(|| {
                 Corrupt(format!(
                     "a footer: extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
                 ))
             })?;
+            if end > data_len {
+                return Err(Corrupt(format!(
+                    "a footer: extent {extent:?} range {offset:#x}..{end:#x} past data_len {data_len:#x}"
+                )));
+            }
         }
-        Ok(footer)
+        Ok(())
     }
 
     /// The extents its commits sealed that are stored on their own, the cell's, and where each
@@ -201,6 +216,47 @@ pub struct Continued {
 }
 
 impl Contents {
+    /// Validates decoded contents against protocol invariants: no extent or free of the last
+    /// sequence (`u64::MAX`), no run whose `offset + len` overflows `u64`, and no summed extent
+    /// length across runs and own extents overflowing `u64` (boards 14713, 14727).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn validate(&self) -> Result<(), Corrupt> {
+        let mut total_len: u64 = 0;
+        for &(extent, offset, len) in self.runs() {
+            if extent.sequence == u64::MAX {
+                return Err(Corrupt(format!("a footer: extent {extent:?} has last sequence")));
+            }
+            offset.checked_add(len).ok_or_else(|| {
+                Corrupt(format!(
+                    "a footer: extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
+                ))
+            })?;
+            total_len = total_len.checked_add(len).ok_or_else(|| {
+                Corrupt(format!(
+                    "a footer: total extent length overflows u64 at {extent:?} (+{len:#x})"
+                ))
+            })?;
+        }
+        for &(sequence, len) in &self.own {
+            if sequence == u64::MAX {
+                return Err(Corrupt("a footer: own extent has last sequence".into()));
+            }
+            total_len = total_len.checked_add(len).ok_or_else(|| {
+                Corrupt(format!(
+                    "a footer: total extent length overflows u64 at own sequence {sequence} (+{len:#x})"
+                ))
+            })?;
+        }
+        for &extent in &self.frees {
+            if extent.sequence == u64::MAX {
+                return Err(Corrupt(format!(
+                    "a footer: freed extent {extent:?} has last sequence"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// cladefs: the runs sealed in its segment's data: those of the commits it ends, then those of
     /// the commit it goes on with, if any ([`Continued`]).
     pub fn runs(&self) -> impl Iterator<Item = &(ExtentId, u64, u64)> + '_ {
@@ -526,5 +582,142 @@ mod tests {
             assert_eq!(start.admit(&wrong), Err(Corrupt(refused)), "{wrong:?}");
         }
         assert_eq!(start, Chain::new(cell(2), 4, 9, 100));
+    }
+
+    /// Boards 14713, 14727: `Footer::decode` refuses segment `u64::MAX`, extents or frees of the
+    /// last sequence (`u64::MAX`), run `offset + len` overflow, and summed extent lengths past
+    /// `u64::MAX` across `extents`, `continued.extents`, and `own`; `validate_runs_within`
+    /// enforces every run's bounds against `data_len` at edge values.
+    #[test]
+    fn footers_reject_edge_values_and_overflows() {
+        let format = formats::Format { name: "test segment", oldest: 31, current: 31 };
+        let base = Footer { cell: cell(2), segment: 0, epoch: 1, contents: Contents::default() };
+        let check = |footer: &Footer| Footer::decode(&footer.encode(format.current), format);
+
+        // Valid edge values: 0, 1, u64::MAX - 1 for segment and sequence; sums right at u64::MAX.
+        for seg in [0, 1, u64::MAX - 1] {
+            for seq in [0, 1, u64::MAX - 1] {
+                let valid = Footer {
+                    segment: seg,
+                    contents: Contents {
+                        extents: vec![(ExtentId { cell: 2, sequence: seq }, 0, 1)],
+                        own: vec![(seq, u64::MAX - 2)],
+                        frees: vec![ExtentId { cell: 2, sequence: seq }],
+                        continued: Some(Continued {
+                            commit: tag(1, 1),
+                            extents: vec![(ExtentId { cell: 2, sequence: seq }, 1, 1)],
+                        }),
+                        next_sequence: u64::MAX,
+                        ..Contents::default()
+                    },
+                    ..base.clone()
+                };
+                assert_eq!(check(&valid), Ok(valid));
+            }
+        }
+
+        // Rejected invalid footers.
+        let bad_cases: Vec<Footer> = vec![
+            Footer { segment: u64::MAX, ..base.clone() },
+            Footer {
+                contents: Contents {
+                    extents: vec![(ExtentId { cell: 2, sequence: u64::MAX }, 0, 1)],
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents {
+                    continued: Some(Continued {
+                        commit: tag(1, 1),
+                        extents: vec![(ExtentId { cell: 2, sequence: u64::MAX }, 0, 1)],
+                    }),
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents { own: vec![(u64::MAX, 1)], ..Contents::default() },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents {
+                    frees: vec![ExtentId { cell: 2, sequence: u64::MAX }],
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents {
+                    extents: vec![(ExtentId { cell: 2, sequence: 1 }, u64::MAX, 1)],
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents {
+                    continued: Some(Continued {
+                        commit: tag(1, 1),
+                        extents: vec![(ExtentId { cell: 2, sequence: 1 }, u64::MAX - 1, 2)],
+                    }),
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            // Summed lengths across runs and own overflow u64.
+            Footer {
+                contents: Contents {
+                    extents: vec![
+                        (ExtentId { cell: 2, sequence: 1 }, 0, u64::MAX),
+                        (ExtentId { cell: 2, sequence: 2 }, 0, 1),
+                    ],
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents {
+                    extents: vec![(ExtentId { cell: 2, sequence: 1 }, 0, u64::MAX)],
+                    own: vec![(2, 1)],
+                    ..Contents::default()
+                },
+                ..base.clone()
+            },
+            Footer {
+                contents: Contents { own: vec![(1, u64::MAX), (2, 1)], ..Contents::default() },
+                ..base.clone()
+            },
+        ];
+        for bad in bad_cases {
+            assert!(matches!(check(&bad), Err(Error::Corrupt(_))), "expected Corrupt for {bad:?}");
+        }
+
+        // `validate_runs_within` edge checks at 0, 1, data_len, data_len + 1, u64::MAX.
+        let data_len = 4096u64;
+        for (offset, len, ok) in [
+            (0, 0, true),
+            (0, 1, true),
+            (0, data_len, true),
+            (data_len, 0, true),
+            (data_len - 1, 1, true),
+            (data_len, 1, false),
+            (1, data_len, false),
+            (data_len + 1, 0, false),
+            (u64::MAX, 0, false),
+            (u64::MAX, 1, false),
+        ] {
+            let footer = Footer {
+                contents: Contents {
+                    extents: vec![(ExtentId { cell: 2, sequence: 1 }, offset, len)],
+                    ..Contents::default()
+                },
+                ..base.clone()
+            };
+            assert_eq!(
+                footer.validate_runs_within(data_len).is_ok(),
+                ok,
+                "offset={offset} len={len} data_len={data_len}"
+            );
+        }
     }
 }

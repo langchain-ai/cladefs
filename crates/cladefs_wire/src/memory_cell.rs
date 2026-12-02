@@ -411,14 +411,13 @@ impl MemoryCell {
         let mut spans: Vec<(usize, std::ops::Range<u64>)> = Vec::new();
         for (idx, file) in opened.iter().enumerate() {
             let ranges = host_fs::data_ranges(file, self.size).map_err(Error::new)?;
-            for range in ranges {
+            let aligned = ranges.into_iter().filter_map(|range| {
                 let start = (range.start / page) * page;
-                let end = range.end.next_multiple_of(page).min(self.size);
-                if start >= end {
-                    continue;
-                }
-                spans = overlay_diff_span(spans, idx, start..end);
-            }
+                let end =
+                    range.end.checked_next_multiple_of(page).unwrap_or(self.size).min(self.size);
+                (start < end).then_some(start..end)
+            });
+            spans = overlay_diff_spans(spans, idx, aligned);
         }
         if spans.is_empty() {
             return Ok(());
@@ -869,15 +868,70 @@ impl Drop for Mapper {
     }
 }
 
-/// Layers `(file_idx, new_range)` on top of sorted, non-overlapping `existing` spans so that the
-/// newer `file_idx` overwrites any overlapped sub-ranges while preserving sorted non-overlapping
-/// order (coalescing adjacent spans from the same `file_idx`).
-fn overlay_diff_span(
+/// Normalizes `ranges` into strictly sorted, disjoint, non-empty, maximally coalesced intervals.
+/// Takes a single linear pass with no sort when `ranges` is already ordered by start offset.
+fn normalize_ranges(
+    ranges: impl IntoIterator<Item = std::ops::Range<u64>>,
+) -> Vec<std::ops::Range<u64>> {
+    let iter = ranges.into_iter();
+    let mut out: Vec<std::ops::Range<u64>> = Vec::with_capacity(iter.size_hint().0);
+    let mut sorted = true;
+    for range in iter {
+        if range.start >= range.end {
+            continue;
+        }
+        if sorted {
+            if let Some(last) = out.last_mut() {
+                if range.start < last.start {
+                    sorted = false;
+                    out.push(range);
+                } else if range.start <= last.end {
+                    last.end = last.end.max(range.end);
+                } else {
+                    out.push(range);
+                }
+            } else {
+                out.push(range);
+            }
+        } else {
+            out.push(range);
+        }
+    }
+    if !sorted {
+        out.sort_unstable_by_key(|r| r.start);
+        let mut write = 0usize;
+        for read in 0..out.len() {
+            let range = out[read].clone();
+            if write > 0 && range.start <= out[write - 1].end {
+                out[write - 1].end = out[write - 1].end.max(range.end);
+            } else {
+                out[write] = range;
+                write += 1;
+            }
+        }
+        out.truncate(write);
+    }
+    out
+}
+
+/// Layers `new_ranges` belonging to `file_idx` on top of sorted, non-overlapping `existing` spans
+/// in a single linear two-pointer merge (board 14715), so the newer `file_idx` overwrites any
+/// overlapped sub-ranges while preserving sorted non-overlapping order and coalescing adjacent
+/// spans from the same `file_idx`.
+fn overlay_diff_spans(
     existing: Vec<(usize, std::ops::Range<u64>)>,
     file_idx: usize,
-    new: std::ops::Range<u64>,
+    new_ranges: impl IntoIterator<Item = std::ops::Range<u64>>,
 ) -> Vec<(usize, std::ops::Range<u64>)> {
-    let mut out: Vec<(usize, std::ops::Range<u64>)> = Vec::with_capacity(existing.len() + 2);
+    let new_spans = normalize_ranges(new_ranges);
+    if new_spans.is_empty() {
+        return existing;
+    }
+    if existing.is_empty() {
+        return new_spans.into_iter().map(|range| (file_idx, range)).collect();
+    }
+    let mut out: Vec<(usize, std::ops::Range<u64>)> =
+        Vec::with_capacity(existing.len() + new_spans.len());
     let mut push = |idx: usize, range: std::ops::Range<u64>| {
         if range.start >= range.end {
             return;
@@ -891,33 +945,44 @@ fn overlay_diff_span(
         }
         out.push((idx, range));
     };
-    let mut inserted = false;
-    for (idx, range) in existing {
-        if range.end <= new.start {
+    let mut ex_iter = existing.into_iter();
+    let mut cur_ex = ex_iter.next();
+    let mut new_iter = new_spans.into_iter();
+    let mut cur_new = new_iter.next();
+    while let (Some((ex_idx, ex_range)), Some(new_range)) = (cur_ex.as_mut(), cur_new.as_ref()) {
+        if ex_range.end <= new_range.start {
+            let (idx, range) = cur_ex.take().unwrap();
             push(idx, range);
-        } else if range.start >= new.end {
-            if !inserted {
-                push(file_idx, new.clone());
-                inserted = true;
-            }
-            push(idx, range);
+            cur_ex = ex_iter.next();
+        } else if new_range.end <= ex_range.start {
+            let range = cur_new.take().unwrap();
+            push(file_idx, range);
+            cur_new = new_iter.next();
         } else {
-            // Overlap: keep any prefix before `new.start`.
-            if range.start < new.start {
-                push(idx, range.start..new.start);
+            if ex_range.start < new_range.start {
+                push(*ex_idx, ex_range.start..new_range.start);
             }
-            if !inserted {
-                push(file_idx, new.clone());
-                inserted = true;
-            }
-            // Keep any suffix after `new.end`.
-            if range.end > new.end {
-                push(idx, new.end..range.end);
+            if ex_range.end <= new_range.end {
+                cur_ex = ex_iter.next();
+            } else {
+                let range = cur_new.take().unwrap();
+                ex_range.start = range.end;
+                push(file_idx, range);
+                cur_new = new_iter.next();
             }
         }
     }
-    if !inserted {
-        push(file_idx, new);
+    if let Some((idx, range)) = cur_ex {
+        push(idx, range);
+        for (idx, range) in ex_iter {
+            push(idx, range);
+        }
+    }
+    if let Some(range) = cur_new {
+        push(file_idx, range);
+        for range in new_iter {
+            push(file_idx, range);
+        }
     }
     out
 }
@@ -1000,22 +1065,72 @@ mod tests {
     }
 
     /// A diff file's runs of data are overlaid in time linear in their number: `apply_diff_files`
-    /// calls `overlay_diff_span` once for each run `host_fs::data_ranges` gives, and each call
-    /// builds a new vector, copying every run overlaid before: quadratic in the runs. A diff of a
-    /// guest whose dirty pages alternate with clean ones, 200,000 runs (1.6 GiB of RAM, every
-    /// other 4 KiB page dirty), copies 2 * 10^10 entries before it writes a byte. Here 100,000
-    /// runs, a linear overlay's few milliseconds, held to a second.
+    /// merges each diff file's runs in a single linear two-pointer pass (`overlay_diff_spans`)
+    /// instead of rebuilding the span vector per run. Here 100,000 runs from a first diff file
+    /// followed by 100,000 overlapping runs from a second diff file complete in well under a second.
     #[test]
-    #[ignore = "board 14715: MemoryCell::apply_diff_files overlays a diff's runs in quadratic time"]
     fn a_diffs_runs_are_overlaid_in_linear_time() {
         const RUNS: u64 = 100_000;
         let started = std::time::Instant::now();
-        let mut spans = Vec::new();
-        for run in 0..RUNS {
-            spans = super::overlay_diff_span(spans, 0, run * 8192..run * 8192 + 4096);
-        }
-        let took = started.elapsed();
+        let layer0 = (0..RUNS).map(|run| run * 8192..run * 8192 + 4096);
+        let spans = super::overlay_diff_spans(Vec::new(), 0, layer0);
         assert_eq!(spans.len() as u64, RUNS);
+
+        let layer1 = (0..RUNS).map(|run| run * 8192 + 2048..run * 8192 + 6144);
+        let spans = super::overlay_diff_spans(spans, 1, layer1);
+        let took = started.elapsed();
+        assert_eq!(spans.len() as u64, RUNS * 2);
         assert!(took < std::time::Duration::from_secs(1), "{RUNS} runs overlaid in {took:?}");
+    }
+
+    /// Board 14715: `overlay_diff_spans` matches a brute-force per-page oracle across multi-file
+    /// overlays with partial/complete overlaps, splits, adjacent same-file coalescing, unsorted
+    /// and overlapping input ranges, and empty ranges.
+    #[test]
+    fn overlay_diff_spans_matches_page_map_oracle() {
+        let layers: Vec<Vec<std::ops::Range<u64>>> = vec![
+            // Layer 0: unsorted, overlapping, adjacent, and empty spans.
+            vec![20..30, 5..5, 0..10, 8..12, 12..15, 40..50],
+            // Layer 1: splits 0..15, bridges 20..30 into 40..50, adds new region past end.
+            vec![2..4, 6..8, 25..45, 60..70],
+            // Layer 2: empty / degenerate layer (must be a no-op).
+            vec![10..10, std::ops::Range { start: 30, end: 20 }],
+            // Layer 3: rewrites middle, touches edges, extends before 0..2.
+            vec![4..6, 15..20, 45..50, 70..75],
+            // Layer 3 again (same file_idx): must coalesce adjacent ranges of same file_idx.
+            vec![75..80, 1..2],
+        ];
+        let file_ids = [0usize, 1, 2, 3, 3];
+        let mut spans = Vec::new();
+        let mut oracle = vec![None; 96];
+        for (&file_idx, ranges) in file_ids.iter().zip(&layers) {
+            spans = super::overlay_diff_spans(spans, file_idx, ranges.iter().cloned());
+            for r in ranges {
+                if r.start < r.end {
+                    for p in r.start..r.end {
+                        oracle[p as usize] = Some(file_idx);
+                    }
+                }
+            }
+            // Verify spans are strictly sorted, non-empty, non-overlapping, and maximally coalesced.
+            for win in spans.windows(2) {
+                let ((idx_a, a), (idx_b, b)) = (&win[0], &win[1]);
+                assert!(a.start < a.end && b.start < b.end, "empty span: {win:?}");
+                assert!(a.end <= b.start, "overlapping or unsorted spans: {win:?}");
+                assert!(
+                    !(idx_a == idx_b && a.end == b.start),
+                    "adjacent same-file spans not coalesced: {win:?}"
+                );
+            }
+            // Verify exact equivalence with the per-page oracle.
+            let mut rebuilt = vec![None; 96];
+            for (idx, r) in &spans {
+                for p in r.start..r.end {
+                    assert!(rebuilt[p as usize].is_none(), "duplicate page {p}");
+                    rebuilt[p as usize] = Some(*idx);
+                }
+            }
+            assert_eq!(rebuilt, oracle, "mismatch after file_idx={file_idx}");
+        }
     }
 }

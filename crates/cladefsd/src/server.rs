@@ -1186,17 +1186,22 @@ fn receive(
                                 let _ = reply.send(status.map(|units| (units, file)));
                             }
                         }
-                        Err(errno) => log::warn!(
-                            "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
-                            match message.header.kind {
-                                ACK => "ACK",
-                                STAGE_COUNTS => "STAGE_COUNTS",
-                                PRIVATE_ACK => "PRIVATE_ACK",
-                                RESIZED_ACK => "RESIZED_ACK",
-                                _ => "DISK_DIRTY_ACK",
-                            },
-                            message.header,
-                        ),
+                        Err(errno)
+                            if should_log_refusal(&connection.tenant.daemon.malformed_messages) =>
+                        {
+                            log::warn!(
+                                "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
+                                match message.header.kind {
+                                    ACK => "ACK",
+                                    STAGE_COUNTS => "STAGE_COUNTS",
+                                    PRIVATE_ACK => "PRIVATE_ACK",
+                                    RESIZED_ACK => "RESIZED_ACK",
+                                    _ => "DISK_DIRTY_ACK",
+                                },
+                                message.header,
+                            );
+                        }
+                        Err(_) => {}
                     }
                 }
                 Ok(Some((message, charge))) => {
@@ -1405,6 +1410,13 @@ struct Answer {
     charge: Option<Charge>,
 }
 
+/// Returns whether the next refusal warning should be logged: the first 1,000 events and every
+/// power of two thereafter, matching DAX fault refusal rate limiting (board 14754).
+fn should_log_refusal(counter: &AtomicU64) -> bool {
+    let count = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed).saturating_add(1);
+    count <= 1000 || count.is_power_of_two()
+}
+
 impl Answer {
     /// The answer owed to `request`, which `connection` received, a call for the guest request
     /// `guest`, if any.
@@ -1454,6 +1466,7 @@ impl Answer {
             if errno == Errno::ENOSPC
                 && !tenant_full
                 && let Some(open_cell) = self.connection.cell()
+                && should_log_refusal(&self.connection.tenant.daemon.enospc_refusals)
             {
                 let used = open_cell.info().map(|info| (info.used, info.capacity));
                 let disk = open_cell.disk_bytes();
@@ -1466,7 +1479,9 @@ impl Answer {
                 );
             }
             // A request the cell refuses as malformed is the guest's mistake: which it was.
-            if errno == Errno::EINVAL {
+            if errno == Errno::EINVAL
+                && should_log_refusal(&self.connection.tenant.daemon.einval_refusals)
+            {
                 log::warn!(
                     "cladefsd: request {} refused with EINVAL: flags {:#x}, body {:#x?}",
                     header.kind,

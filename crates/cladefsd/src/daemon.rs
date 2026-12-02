@@ -140,6 +140,12 @@ pub struct Daemon {
     /// Guest stream listener accepts backed off and retried on transient resource exhaustion
     /// (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`, board 14983).
     pub(super) stream_accept_retries: AtomicU64,
+    /// Counts of `EINVAL` request refusals, `ENOSPC` cell-full refusals, and malformed VM wire
+    /// replies logged by this daemon, bounding warning log volume across all connections
+    /// (`count <= 1000 || count.is_power_of_two()`; board 14754).
+    pub(super) einval_refusals: AtomicU64,
+    pub(super) enospc_refusals: AtomicU64,
+    pub(super) malformed_messages: AtomicU64,
     /// Temporary `cladefs-versions/` directories whose removal failed (e.g. transient `EIO`) and
     /// must be retried by the disk governor and never reused without re-checking the bucket head
     /// (board 15050).
@@ -203,6 +209,9 @@ impl Daemon {
             process: process::State::new(),
             stats_written: AtomicU64::new(0),
             stream_accept_retries: AtomicU64::new(0),
+            einval_refusals: AtomicU64::new(0),
+            enospc_refusals: AtomicU64::new(0),
+            malformed_messages: AtomicU64::new(0),
             pending_version_discards: Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(test)]
             kept_opens: AtomicU64::new(0),

@@ -414,7 +414,13 @@ impl LogRecord {
             // version this build doesn't read, never read as one, nor taken for the log's torn end
             // (board 10062, doc-28).
             match read_versioned::<Self>(payload) {
-                Ok(record) => Some(record),
+                Ok(record) => match record.contents.validate() {
+                    Ok(()) => Some(record),
+                    Err(err) => {
+                        refused.replace(Some((at, format!("has invalid contents: {err}"))));
+                        None
+                    }
+                },
                 Err(err) => {
                     refused.replace(Some((at, format!("is not a record this build reads: {err}"))));
                     None
@@ -1158,7 +1164,13 @@ fn whole_footer<D: Dir>(dir: &D, segment: SegmentId, left: bool) -> Result<Optio
     let footer = match read_frame(&file, &extent_frame::NoKeys)? {
         // cladefs: a footer that passed its check but doesn't decode, another build's or a bug's,
         // fails the recovery: taken for none, its segment's commits would be taken for lost.
-        Some((_, footer)) => segment_footer(&footer).with_context(|| path.clone())?,
+        Some((parts, footer)) => {
+            let footer = segment_footer(&footer).with_context(|| path.clone())?;
+            if let Some(footer) = &footer {
+                footer.validate_runs_within(parts.frame.data_len).with_context(|| path.clone())?;
+            }
+            footer
+        }
         None => None,
     };
     if !left {
@@ -2443,5 +2455,56 @@ mod tests {
         counting.read_at(&mut bytes, 0).unwrap();
         let decoded = LogRecord::decode(&bytes, seg, Some(&enc)).unwrap();
         assert_eq!(decoded, records);
+    }
+
+    /// Boards 14713, 14727: `whole_footer` refuses framed segments whose runs extend past
+    /// `data_len`, and `LogRecord::decode` refuses records naming the last sequence (`u64::MAX`).
+    #[test]
+    fn wal_refuses_oob_segment_runs_and_last_sequence_log_records() {
+        let dir = MemDir::new();
+        create_cell_dirs(&dir, CELL.id).unwrap();
+        let seg = segment(0);
+
+        // 1. Framed segment whose footer run extends past `data_len` is refused by `whole_footer`.
+        let oob_footer = Footer {
+            cell: CELL,
+            segment: 0,
+            epoch: 1,
+            contents: Contents {
+                extents: vec![(ExtentId::new(CELL.id, 1), 64, 64)],
+                ..Contents::default()
+            },
+        };
+        let framed = bucket_cell::layout::Segment { data: vec![0u8; 64], footer: oob_footer }
+            .encode(bucket_cell::testing::encrypting(CELL));
+        let seg_file = dir.create(&segment_path(seg), true).unwrap();
+        seg_file.write_at(&framed, 0).unwrap();
+        assert!(
+            whole_footer(&dir, seg, false).is_err(),
+            "whole_footer must refuse a segment footer whose run extends past data_len"
+        );
+
+        // 2. Log record freeing `u64::MAX` is refused by `LogRecord::decode`.
+        let log_file = dir.create(&log_path(seg), false).unwrap();
+        let enc = encryption();
+        let salt = new_salt(0, seg);
+        log_file.write_at(&log_header(salt, seg, &enc), 0).unwrap();
+        let mut seg_log = SegmentLog::new(Arc::new(log_file), salt, enc.clone());
+        let bad_record = LogRecord {
+            contents: Contents {
+                commits: vec![tag(1, 1)],
+                frees: vec![ExtentId::new(CELL.id, u64::MAX)],
+                ..Contents::default()
+            },
+            runs: Runs::Synced,
+        };
+        seg_log.append(&[bad_record]).unwrap();
+        let reopened = dir.open(&log_path(seg), false).unwrap();
+        let mut bytes = vec![0u8; reopened.size().unwrap() as usize];
+        reopened.read_at(&mut bytes, 0).unwrap();
+        assert!(
+            LogRecord::decode(&bytes, seg, Some(&enc)).is_err(),
+            "LogRecord::decode must refuse a record naming the last sequence"
+        );
     }
 }

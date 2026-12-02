@@ -5929,7 +5929,6 @@ fn reads_past_a_messages_payload_are_refused() {
 /// them as fast as it likes (a WRITE of no bytes: `check_io`'s `Unaligned`, EINVAL): one VM fills
 /// the host's journal and stderr's lock with lines, the daemon serving every tenant.
 #[test]
-#[ignore = "board 14754: every refused EINVAL request logs a warning, unbounded"]
 fn floods_of_refused_requests_log_a_bounded_number_of_lines() {
     use crate::wire::*;
     let lines = crate::logging::capture();
@@ -5949,6 +5948,58 @@ fn floods_of_refused_requests_log_a_bounded_number_of_lines() {
         lines.lock().unwrap().iter().filter(|line| line.contains("refused with EINVAL")).count();
     // The first 1,000, then 1,024, 2,048, 4,096.
     assert_eq!(logged, 1_003, "lines logged of 5,000 refusals");
+}
+
+/// Board 14754: refusal warning bounds are shared across connections on the same daemon and cover
+/// `ENOSPC` cell-full refusals too.
+#[test]
+fn floods_of_enospc_and_multi_connection_refusals_log_a_bounded_number_of_lines() {
+    use crate::wire::*;
+    let lines = crate::logging::capture();
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let daemon = crate::Daemon::new();
+    let serving = std::sync::Arc::clone(&daemon);
+    std::thread::spawn(move || crate::server::serve_on(&serving, listener));
+
+    // 1. Multi-connection EINVAL flood: 2,500 on each of two connections share the daemon's bound
+    //    (1,003 total lines, not 2,000).
+    let (s1, mut r1, _st1, c1) = raw_connection(&socket, &dir.path().join("store1"), 1 << 24);
+    let (s2, mut r2, _st2, c2) = raw_connection(&socket, &dir.path().join("store2"), 1 << 24);
+    let body1 = WriteBody { cell: c1, sequence: 1, offset: 0, transfer_at: 0, data_len: 0 };
+    let body2 = WriteBody { cell: c2, sequence: 1, offset: 0, transfer_at: 0, data_len: 0 };
+    for id in 2..2_502 {
+        let reply = call(&s1, &mut r1, Header::new(WRITE, id).with_body(&body1), &[]);
+        assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+    }
+    for id in 2..2_502 {
+        let reply = call(&s2, &mut r2, Header::new(WRITE, id).with_body(&body2), &[]);
+        assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+    }
+    let einval_logged =
+        lines.lock().unwrap().iter().filter(|line| line.contains("refused with EINVAL")).count();
+    assert_eq!(einval_logged, 1_003, "EINVAL lines across 2 connections (5,000 refusals)");
+
+    // 2. ENOSPC flood against a 1-block cell: 1,030 oversized writes log 1,001 lines (1..=1000
+    //    plus 1024).
+    let (s3, mut r3, _st3, c3) = raw_connection(&socket, &dir.path().join("store3"), BLOCK as u64);
+    let payload = vec![0xab; 2 * BLOCK];
+    let body3 = WriteBody {
+        cell: c3,
+        sequence: 1,
+        offset: 0,
+        transfer_at: 0,
+        data_len: payload.len() as u64,
+    };
+    for id in 2..1_032 {
+        let reply = call(&s3, &mut r3, Header::new(WRITE, id).with_body(&body3), &payload);
+        assert_eq!(reply.header.status, -Errno::ENOSPC.raw());
+    }
+    let enospc_logged =
+        lines.lock().unwrap().iter().filter(|line| line.contains("found the cell full")).count();
+    assert_eq!(enospc_logged, 1_001, "ENOSPC lines of 1,030 cell-full refusals");
 }
 
 /// Sends `header` and `payload`, a request, through `sender`, and returns its reply, which

@@ -1914,7 +1914,13 @@ pub fn own_extent_footer_as(extent: ExtentId, format: u32) -> Vec<u8> {
 /// against [`FORMAT`] (doc-28, board 10038).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn decode_own_extent_footer(bytes: &[u8]) -> Result<ExtentId, crate::Error> {
-    decode_versioned(bytes)
+    let extent: ExtentId = decode_versioned(bytes)?;
+    if extent.sequence == u64::MAX {
+        return Err(crate::Error::Corrupt(format!(
+            "own extent footer names last sequence {extent:?}"
+        )));
+    }
+    Ok(extent)
 }
 
 /// cladefs: the object of `extent`, stored on its own, of `data`: its footer names it and its
@@ -1972,7 +1978,10 @@ impl Segment {
         bytes: &[u8],
         keys: &dyn extent_frame::Keys,
     ) -> Result<Footer, crate::Error> {
-        decode_segment_footer(extent_frame::footer(bytes, keys)?)
+        let footer = decode_segment_footer(extent_frame::footer(bytes, keys)?)?;
+        let frame = extent_frame::Frame::of(bytes)?;
+        footer.validate_runs_within(frame.data_len)?;
+        Ok(footer)
     }
 }
 
