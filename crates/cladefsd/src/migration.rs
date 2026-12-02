@@ -1704,6 +1704,13 @@ async fn let_go(
         // The cell, or its removal stopped part way: gone. Another cell put there since, its own.
         // Its description there but unread fails it, asked again: taken for another's, the cell
         // handed over would stay here, its entry forgotten (board 6908).
+        let not_found = |err: &anyhow::Error| {
+            err.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
+            })
+        };
         let its = match local_cell::host_cell(&path) {
             Ok(cell) => cell == child,
             // Its removal stopped part way: its own still.
@@ -1713,13 +1720,25 @@ async fn let_go(
             {
                 true
             }
-            Err(err)
-                if err
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                false
-            }
+            // `remove_cell` unlinks `store.deleted` immediately before `remove_dir(cell_dir)`; if
+            // a disk fault failed `remove_dir`, an empty directory remains with neither `store` nor
+            // `store.deleted` (board 14556). Finish removing that empty directory rather than
+            // forgetting the journal entry and leaving `path` to refuse later migrations (`EEXIST`).
+            Err(err) if not_found(&err) => match host_fs::read_dir(&path) {
+                Err(io) if io.kind() == std::io::ErrorKind::NotFound => false,
+                Ok(mut entries) => match entries.next() {
+                    None => true,
+                    Some(Ok(_)) => false,
+                    Some(Err(io)) => {
+                        log::warn!("cladefsd: reading {}, handed over: {io}", path.display());
+                        return Err(Errno::EIO);
+                    }
+                },
+                Err(io) => {
+                    log::warn!("cladefsd: reading {}, handed over: {io}", path.display());
+                    return Err(Errno::EIO);
+                }
+            },
             Err(err) => {
                 log::warn!("cladefsd: {}, handed over: {err:#}", path.display());
                 return Err(Errno::EIO);
