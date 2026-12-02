@@ -716,7 +716,17 @@ impl Placed {
     fn add(&self, cached: Arc<CachedExtent>, pages: Range<u64>, pinned: bool) {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).push((cached, pages, pinned));
     }
+
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).is_empty()
+    }
 }
+
+/// How long a disconnected out-of-process `Filling::Eager` VM is given to exit cleanly after its
+/// memory backend socket closes before `SIGKILL` is sent via its `pidfd` so its pinned arena
+/// offsets can be safely reclaimed (board 15421).
+#[cfg(target_os = "linux")]
+const EAGER_EXIT_GRACE: Duration = Duration::from_secs(5);
 
 impl Drop for Placed {
     fn drop(&mut self) {
@@ -1909,6 +1919,10 @@ struct Vm {
     cold_done_tx: mpsc::Sender<ColdFaultDone>,
     #[cfg(target_os = "linux")]
     cold_done_rx: Receiver<ColdFaultDone>,
+    /// Pinned `Placed` guards for arena mappings sent to a `Filling::Eager` VM, recorded before
+    /// `send_map` and fenced in `Vm::drop` until the peer process exits so a disconnected eager VM
+    /// retaining `MAP_PRIVATE` arena VMAs can never observe reused slab offsets (board 15421).
+    eager_pinned: Vec<Placed>,
 }
 
 impl Vm {
@@ -2130,6 +2144,7 @@ impl Vm {
             inflight_faults: HashMap::new(),
             #[cfg(target_os = "linux")]
             deferred_cold_faults: std::collections::VecDeque::new(),
+            eager_pinned: Vec::new(),
             #[cfg(target_os = "linux")]
             cold_cancelled: Arc::new(AtomicBool::new(false)),
             #[cfg(target_os = "linux")]
@@ -2572,15 +2587,10 @@ impl Vm {
             return Ok(Ok(()));
         }
         let disk = self.regions[index].disk_mut().expect("disk verified above");
-        // Never flush `disk.blocks` while uncommitted discards are staged in it: flushing would
-        // durably commit those discards ahead of uncommitted guest writes (board 15269). When
-        // discards are pending, grow `disk.blocks` in memory only so the next `commit_disk`
-        // commits the grown size, remaining discards, and dirty pages atomically.
-        let resized = if disk.pending_discards.is_empty() {
-            disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush())
-        } else {
-            disk.blocks.resize(new_size)
-        };
+        // `disk.blocks` contains only committed state (`pending_discards` are applied only during
+        // `commit_disk`), so flushing `resize` persists `new_size` durably without committing
+        // uncommitted discards ahead of uncommitted guest writes (board 15269, board 15661).
+        let resized = disk.blocks.resize(new_size).and_then(|()| disk.blocks.flush());
         if let Err(err) = resized {
             log::error!("cladefsd: resizing a disk to {new_size} bytes: {err:#}");
             disk.failed = true;
@@ -2683,7 +2693,7 @@ impl Vm {
             nb,
             commit_gen,
             dirty,
-            pending_discards_empty,
+            pending_discards,
             budget,
             waits_for_fast_wal,
         ) = {
@@ -2700,11 +2710,12 @@ impl Vm {
                 nb,
                 disk.commit_gen.saturating_add(1),
                 std::mem::take(&mut disk.dirty),
-                disk.pending_discards.is_empty(),
+                disk.pending_discards.clone(),
                 disk.private_budget_pages,
                 disk.cell.waits_for_fast_wal(),
             )
         };
+        let pending_discards_empty = pending_discards.is_empty();
         let described = self.regions[index].described.clone();
         if self.committer.is_none() {
             self.committer = Some(CommitWorker::spawn(&self.peer)?);
@@ -2875,7 +2886,13 @@ impl Vm {
             self.commit_runs_buf = runs;
             return Ok(Err(Errno::EIO));
         }
-        let done = self.run_copy_task(CopyTask::SyncCommit { blocks, base, runs, wp_ns })?;
+        let done = self.run_copy_task(CopyTask::SyncCommit {
+            blocks,
+            base,
+            runs,
+            discards: pending_discards,
+            wp_ns,
+        })?;
         let (committed, returned_runs) = match done {
             Some((CopyOutcome::Sync(res), runs)) => (res, runs),
             Some((_, _)) => {
@@ -3408,10 +3425,10 @@ impl Vm {
         else {
             return Ok(Err(Errno::EINVAL));
         };
-        if let Err(err) = disk.blocks.discard(at, len) {
-            log::error!("cladefsd: discarding {len} bytes of a disk at {at:#x}: {err:#}");
-            return Ok(Err(Errno::EIO));
-        }
+        // Keep uncommitted discards out of `disk.blocks` until `commit_disk` (recording them in
+        // `disk.pending_discards` and overlaying them on reads) so an online `resize_disk` can
+        // durably flush `new_size` without committing uncommitted discards ahead of uncommitted
+        // guest writes (board 15269, board 15661).
         let node_bytes = node_bytes(&disk.blocks);
         let mut entries: Vec<Entry> = Vec::new();
         let mut affected_nodes: Vec<u64> = Vec::new();
@@ -3592,6 +3609,10 @@ impl Vm {
             if read != len {
                 return Err(format!("{read} bytes of disk node at {start:#x}, of {len}"));
             }
+            if let Some(disk) = self.regions[index].disk() {
+                zero_discarded_bytes(start, &mut bytes, &disk.pending_discards);
+            }
+            zero_discarded_bytes(start, &mut bytes, std::slice::from_ref(&discard));
             for &page in &surviving_dirty {
                 let within = (page - start) as usize;
                 let addr = base + page;
@@ -5290,10 +5311,19 @@ impl Vm {
             drop(steps);
             let Listing { entries, fds, pieces, placed, .. } = listing;
             // For an eager VM process, page every pinned part in before sending the map so a
-            // page-in failure never leaves the VM partially remapped (review 242 finding 1259).
-            if matches!(self.filling, Filling::Eager) {
+            // page-in failure never leaves the VM partially remapped (review 242 finding 1259),
+            // and retain `placed` in `self.eager_pinned` BEFORE `send_map` so even a disconnect
+            // mid-map cannot unpin arena offsets while the VM process is still alive (board 15421).
+            let eager = matches!(self.filling, Filling::Eager);
+            let node_placed = if eager {
                 self.page_in_pieces(&pieces)?;
-            }
+                if !placed.is_empty() {
+                    self.eager_pinned.push(placed);
+                }
+                Placed::default()
+            } else {
+                placed
+            };
             // Clear `from..to` from the VQ fast-path's cached `lazy_ranges` BEFORE installing pages
             // into the guest address space so a concurrent flush can never skip newly writable
             // pages.
@@ -5309,7 +5339,7 @@ impl Vm {
             region.pieces.extend(pieces);
             // What it mapped before, mapped no more.
             if let Some(nodes) = region.nodes_mut() {
-                drop(nodes.insert(node, placed));
+                drop(nodes.insert(node, node_placed));
             }
             if let Some(disk) = region.disk_mut() {
                 disk.remove_lazy(from..to);
@@ -5958,6 +5988,13 @@ impl Vm {
                             image_start + offset
                         ));
                     }
+                    if let Some(disk) = self.regions[index].disk() {
+                        zero_discarded_bytes(
+                            image_start + offset,
+                            &mut page,
+                            &disk.pending_discards,
+                        );
+                    }
                     match uffd.copy(address, &page, false) {
                         Ok(()) => {}
                         Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
@@ -5989,6 +6026,9 @@ impl Vm {
                 .map_err(|err| format!("reading backing node at {start:#x}: {err:#}"))?;
             if read != len {
                 return Err(format!("short read ({read} of {len}) for backing node at {start:#x}"));
+            }
+            if let Some(disk) = self.regions[index].disk() {
+                zero_discarded_bytes(start, &mut bytes, &disk.pending_discards);
             }
             let base = self.regions[index].described.base_host_virt_addr;
             match uffd.copy(base + from, &bytes, false) {
@@ -8415,6 +8455,11 @@ impl Drop for Vm {
     /// Its placements ended, and its socket shut, which the reader holds too: the VM process
     /// sees its backend gone, and goes (Firecracker's `MemoryBackendLost`), rather than leave a
     /// vCPU waiting for ever on a fault no one serves.
+    ///
+    /// For an out-of-process `Filling::Eager` VM, pinned `Placed` arena reservations are fenced
+    /// until the peer process exits (via `pidfd` on Linux, with `SIGKILL` after grace; via
+    /// `kqueue` `NOTE_EXIT` on macOS) so a disconnected VM retaining `MAP_PRIVATE` arena VMAs can
+    /// never fault in newly allocated plaintext from a reused slab offset (board 15421).
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
@@ -8429,6 +8474,115 @@ impl Drop for Vm {
         {
             log::error!("cladefsd: shutting a VM's memory backend socket: {err}");
         }
+        drop(writer);
+        if matches!(self.filling, Filling::Eager) && !self.peer.is_self() {
+            let mut pinned = std::mem::take(&mut self.eager_pinned);
+            for region in &mut self.regions {
+                if let Some(nodes) = region.nodes_mut() {
+                    for (_, placed) in nodes.drain() {
+                        if !placed.is_empty() {
+                            pinned.push(placed);
+                        }
+                    }
+                }
+            }
+            if !pinned.is_empty() {
+                fence_eager_pinned_until_exit(&self.runtime, &self.peer, pinned);
+            }
+        }
+    }
+}
+
+/// Defers dropping `pinned` arena placements for a disconnected out-of-process `Filling::Eager`
+/// VM until its process exits so no slab offset it mapped can be reused while its `MAP_PRIVATE`
+/// VMAs may still exist (board 15421).
+fn fence_eager_pinned_until_exit(
+    runtime: &tokio::runtime::Handle,
+    peer: &Peer,
+    pinned: Vec<Placed>,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        match peer.check() {
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return,
+            Ok(()) | Err(_) => {}
+        }
+        let Ok(peer) = peer.try_clone() else {
+            log::error!(
+                "cladefsd: cloning peer {} to fence eager arena pages; retaining pinned slabs",
+                peer.pid()
+            );
+            std::mem::forget(pinned);
+            return;
+        };
+        runtime.spawn(async move {
+            let held = pinned;
+            match tokio::time::timeout(EAGER_EXIT_GRACE, peer.exited()).await {
+                Ok(Ok(())) => drop(held),
+                Ok(Err(err)) => {
+                    log::error!(
+                        "cladefsd: waiting for disconnected eager VM {} to exit: {err}; \
+                         retaining pinned arena pages",
+                        peer.pid()
+                    );
+                    std::mem::forget(held);
+                }
+                Err(_) => {
+                    log::warn!(
+                        "cladefsd: disconnected eager VM {} did not exit within \
+                         {EAGER_EXIT_GRACE:?}; sending SIGKILL to reclaim pinned arena pages",
+                        peer.pid()
+                    );
+                    if let Err(err) = peer.kill()
+                        && err.raw_os_error() != Some(libc::ESRCH)
+                    {
+                        log::error!(
+                            "cladefsd: killing disconnected eager VM {}: {err}",
+                            peer.pid()
+                        );
+                    }
+                    match peer.exited().await {
+                        Ok(()) => drop(held),
+                        Err(err) => {
+                            log::error!(
+                                "cladefsd: waiting for killed eager VM {} to exit: {err}; \
+                                 retaining pinned arena pages",
+                                peer.pid()
+                            );
+                            std::mem::forget(held);
+                        }
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if peer.exited_already() {
+            return;
+        }
+        let Ok(peer) = peer.try_clone() else {
+            log::error!(
+                "cladefsd: cloning peer {} to fence eager arena pages; retaining pinned slabs",
+                peer.pid()
+            );
+            std::mem::forget(pinned);
+            return;
+        };
+        runtime.spawn(async move {
+            let held = pinned;
+            match peer.exited().await {
+                Ok(()) => drop(held),
+                Err(err) => {
+                    log::error!(
+                        "cladefsd: waiting for disconnected eager VM {} to exit: {err}; \
+                         retaining pinned arena pages",
+                        peer.pid()
+                    );
+                    std::mem::forget(held);
+                }
+            }
+        });
     }
 }
 
@@ -9077,6 +9231,25 @@ fn sub_range(ranges: &mut Vec<Range<u64>>, sub: Range<u64>) {
     *ranges = out;
 }
 
+/// Zeroes any subranges of `buf` (representing `[start, start + buf.len())`) covered by sorted,
+/// disjoint uncommitted `discards` (board 15661).
+#[cfg(target_os = "linux")]
+fn zero_discarded_bytes(start: u64, buf: &mut [u8], discards: &[Range<u64>]) {
+    if discards.is_empty() || buf.is_empty() {
+        return;
+    }
+    let end = start.saturating_add(buf.len() as u64);
+    let first = discards.partition_point(|d| d.end <= start);
+    for d in &discards[first..] {
+        if d.start >= end {
+            break;
+        }
+        let z_start = (d.start.max(start) - start) as usize;
+        let z_end = (d.end.min(end) - start) as usize;
+        buf[z_start..z_end].fill(0);
+    }
+}
+
 /// Overlays sorted, disjoint uncommitted discard ranges `discards` onto `(run, contents)`,
 /// replacing discarded subranges of an extent with `Some(Contents::Zeros)` so lazy disk faults
 /// see uncommitted `discard_disk` calls without flushing `disk.blocks` (review 265 finding 1462).
@@ -9245,7 +9418,13 @@ enum CopyTask {
     /// Stream dirty runs from guest RAM directly into `blocks` and flush synchronously (used for
     /// snapshot/quiesce commits, `COMMIT_UPLOADED`, pending discards, `private_budget_pages == 0`,
     /// or single commits larger than [`MAX_ASYNC_DISK_COMMIT_BYTES`]).
-    SyncCommit { blocks: Arc<BlockDevice>, base: u64, runs: Vec<Range<u64>>, wp_ns: u64 },
+    SyncCommit {
+        blocks: Arc<BlockDevice>,
+        base: u64,
+        runs: Vec<Range<u64>>,
+        discards: Vec<Range<u64>>,
+        wp_ns: u64,
+    },
 }
 
 #[cfg(target_os = "linux")]
@@ -9615,8 +9794,8 @@ impl CommitWorker<CopyTask, CopyOutcome, Arc<BlockDevice>> {
                     let res = read_runs_snapshot(&peer, base, &runs, buf);
                     (CopyOutcome::Snapshot(res), runs)
                 }
-                CopyTask::SyncCommit { blocks, base, runs, wp_ns } => {
-                    let res = commit_runs(&peer, scratch, &blocks, base, &runs, wp_ns);
+                CopyTask::SyncCommit { blocks, base, runs, discards, wp_ns } => {
+                    let res = commit_runs(&peer, scratch, &blocks, base, &runs, &discards, wp_ns);
                     (CopyOutcome::Sync(res), runs)
                 }
             },
@@ -10068,6 +10247,7 @@ fn commit_runs(
     blocks: &BlockDevice,
     base: u64,
     runs: &[Range<u64>],
+    discards: &[Range<u64>],
     wp_ns: u64,
 ) -> Result<DiskStats, String> {
     const MAX_IOV: usize = 64;
@@ -10079,6 +10259,15 @@ fn commit_runs(
         buf.resize(need, 0);
     }
     let (mut pages, mut read_ns, mut write_ns) = (0u64, 0u64, 0u64);
+    if !discards.is_empty() {
+        let t = Instant::now();
+        for range in discards {
+            blocks
+                .discard(range.start, range.end - range.start)
+                .map_err(|err| format!("discarding {range:#x?} on disk: {err:#}"))?;
+        }
+        write_ns += t.elapsed().as_nanos() as u64;
+    }
     let mut remote: Vec<(u64, usize)> = Vec::with_capacity(runs.len().min(MAX_IOV));
     let mut slices: Vec<(u64, usize)> = Vec::with_capacity(runs.len().min(MAX_IOV));
     let mut batch_len = 0usize;

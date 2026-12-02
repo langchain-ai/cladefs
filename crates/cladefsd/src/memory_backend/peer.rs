@@ -116,9 +116,30 @@ mod linux {
             self.signal(libc::SIGKILL)
         }
 
+        /// The peer's PID (for diagnostics).
+        pub fn pid(&self) -> libc::pid_t {
+            self.pid
+        }
+
         /// Whether the connected peer is this process itself (in-process unit tests).
         pub fn is_self(&self) -> bool {
             self.pid as u32 == std::process::id()
+        }
+
+        /// Waits asynchronously until the peer process has exited (its `pidfd` becomes readable),
+        /// guaranteeing its address space and any `MAP_PRIVATE` arena mappings are torn down
+        /// (board 15421).
+        pub async fn exited(&self) -> std::io::Result<()> {
+            use std::os::fd::AsFd as _;
+            // SAFETY: `self.pidfd` is owned by `self` and stays open until `AsyncFd` drops and
+            // deregisters it from the reactor.
+            let exited = unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(
+                    self.pidfd.as_fd(),
+                    tokio::io::Interest::READABLE,
+                )
+            };
+            exited?.readable().await.map(drop)
         }
 
         fn signal(&self, signal: libc::c_int) -> std::io::Result<()> {
@@ -223,26 +244,57 @@ mod linux {
 #[cfg(target_os = "macos")]
 mod macos {
     use super::getsockopt;
+    use std::os::fd::{AsFd as _, AsRawFd as _, FromRawFd as _, OwnedFd};
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
 
     /// `SOL_LOCAL` and `LOCAL_PEERTOKEN` (`sys/un.h`).
     const SOL_LOCAL: libc::c_int = 0;
     const LOCAL_PEERTOKEN: libc::c_int = 6;
 
     /// A VM process, connected: its PID and PID version sampled atomically from its socket's
-    /// `audit_token_t` (`LOCAL_PEERTOKEN`).
-    #[derive(Clone, Copy)]
+    /// `audit_token_t` (`LOCAL_PEERTOKEN`), plus an `EVFILT_PROC | NOTE_EXIT` kqueue for
+    /// out-of-process peers so eager arena mappings stay pinned until process exit (board 15421).
+    #[derive(Clone)]
     pub(in super::super) struct Peer {
-        #[allow(
-            dead_code,
-            reason = "recorded for diagnostics; macOS does not signal by numeric PID"
-        )]
         pid: libc::pid_t,
         #[allow(
             dead_code,
             reason = "recorded for diagnostics; macOS does not signal by numeric PID"
         )]
         pidversion: libc::c_int,
+        exits: Option<Arc<OwnedFd>>,
+        already_exited: bool,
+    }
+
+    fn watch_exit(pid: libc::pid_t) -> std::io::Result<Option<OwnedFd>> {
+        // SAFETY: `kqueue()` allocates a fresh descriptor owned here.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: Fresh descriptor returned by `kqueue()`.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: Registers one `EVFILT_PROC` watch on our own kqueue descriptor.
+        let ret = unsafe {
+            libc::kevent(kq.as_raw_fd(), &change, 1, std::ptr::null_mut(), 0, std::ptr::null())
+        };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        Ok(Some(kq))
     }
 
     impl Peer {
@@ -251,7 +303,47 @@ mod macos {
         pub fn of(stream: &UnixStream) -> std::io::Result<Self> {
             let mut token = [0u32; 8];
             getsockopt(stream, SOL_LOCAL, LOCAL_PEERTOKEN, &mut token)?;
-            Ok(Self { pid: token[5] as libc::pid_t, pidversion: token[7] as libc::c_int })
+            let pid = token[5] as libc::pid_t;
+            let pidversion = token[7] as libc::c_int;
+            if pid as u32 == std::process::id() {
+                return Ok(Self { pid, pidversion, exits: None, already_exited: false });
+            }
+            match watch_exit(pid)? {
+                Some(kq) => {
+                    Ok(Self { pid, pidversion, exits: Some(Arc::new(kq)), already_exited: false })
+                }
+                None => Ok(Self { pid, pidversion, exits: None, already_exited: true }),
+            }
+        }
+
+        pub fn try_clone(&self) -> std::io::Result<Self> {
+            Ok(self.clone())
+        }
+
+        pub fn pid(&self) -> libc::pid_t {
+            self.pid
+        }
+
+        pub fn is_self(&self) -> bool {
+            self.pid as u32 == std::process::id()
+        }
+
+        pub fn exited_already(&self) -> bool {
+            self.already_exited
+        }
+
+        pub async fn exited(&self) -> std::io::Result<()> {
+            let Some(exits) = &self.exits else {
+                return Ok(());
+            };
+            // SAFETY: `exits` stays open until `AsyncFd` drops and deregisters from the reactor.
+            let waited = unsafe {
+                tokio::io::unix::AsyncFd::register_with_interest(
+                    exits.as_fd(),
+                    tokio::io::Interest::READABLE,
+                )
+            };
+            waited?.readable().await.map(drop)
         }
 
         /// What names it among all processes ever: none on macOS, which serves no windows (board

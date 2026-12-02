@@ -1492,6 +1492,32 @@ fn child_vmm() {
                 std::thread::park();
             }
         }
+        "eager-disconnect" => {
+            use std::io::{Read, Write};
+            let mut parts = args.splitn(3, ':');
+            let size: u64 = parts.next().unwrap().parse().unwrap();
+            let ctl_path = parts.next().unwrap();
+            let backend_path = parts.next().unwrap();
+            let vmm = FakeVmm::start_eager(Path::new(backend_path), size);
+            let ps = page_size();
+            assert_eq!(vmm.read(0, ps), vec![0x11u8; ps as usize]);
+            // Disconnect the memory backend socket while retaining our `MAP_PRIVATE` mapping.
+            vmm.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            let mut ctl = UnixStream::connect(ctl_path).unwrap();
+            ctl.write_all(b"D").unwrap();
+            let mut cmd = [0u8; 1];
+            ctl.read_exact(&mut cmd).unwrap();
+            assert_eq!(cmd[0], b'C');
+            // Re-read our still-open `MAP_PRIVATE` mapping (checking offset 0 and page 1 — the
+            // latter wasn't faulted before disconnect so it would minor-fault from the memfd if
+            // the offset were reused!). Note: `vmm.read(at, end)` takes start..end offsets.
+            let first = vmm.read(0, 16);
+            let second = vmm.read(ps, ps + 16);
+            ctl.write_all(&first).unwrap();
+            ctl.write_all(&second).unwrap();
+            // Wait for parent to tell us to exit cleanly.
+            let _ = ctl.read_exact(&mut cmd);
+        }
         _ => panic!("a child VM process's role: {role}"),
     }
 }
@@ -2124,6 +2150,95 @@ fn live_eager_vm_must_not_read_reused_subslab_after_cache_revoke() {
         "live eager VM silently read another cell's plaintext 0xDD after bucket::forget / \
          CachedExtent::revoke() freed pinned sub-slab while the VM still mapped it"
     );
+}
+
+/// Board 15421: an out-of-process `Filling::Eager` VM that disconnects its memory backend socket
+/// while retaining its `MAP_PRIVATE` mapping of the shared arena memfd must NOT have its pinned
+/// slab offsets released for reuse until the VM process actually exits. Once the VM exits, the
+/// fenced pinned slabs are released and reclaimed.
+#[test]
+fn disconnected_eager_vm_retaining_mapping_cannot_observe_reused_arena_plaintext() {
+    use cladefs_core::slabs::Wait;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let ps = page_size();
+    let pages = 4u64;
+    let size = pages * ps;
+    let image = vec![0x11u8; size as usize];
+    let versions = Versions::of(&image, 0..0);
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..super::Limits::default() };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "eager-disconnect-fence", limits, size);
+
+    let ctl_path = versions.dir.path().join("ctl.sock");
+    let ctl_listener = UnixListener::bind(&ctl_path).unwrap();
+    let role = format!("eager-disconnect:{size}:{}:{}", ctl_path.display(), backend.display());
+    let mut child = child_vmm_as(&role);
+
+    let (mut ctl, _) = ctl_listener.accept().unwrap();
+    ctl.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let mut ready = [0u8; 1];
+    ctl.read_exact(&mut ready).unwrap();
+    assert_eq!(ready[0], b'D');
+
+    // Backend thread finishes promptly after the child closes its backend socket, while the
+    // exit-fencing task retains the child's pinned `Placed` guards until process exit.
+    let _ = joined_within(serving, std::time::Duration::from_secs(10));
+
+    let tenant = default_tenant().unwrap();
+    let arena = tenant.memory_arena().id();
+
+    // Evict while the disconnected child is still alive: its pinned slab MUST NOT be evicted or
+    // unpinned until the child exits.
+    let _ = cladefs_core::cache::evict_least_used(Some(arena), |_| false);
+    assert!(
+        cladefs_core::slabs::arena_bytes(arena) >= size,
+        "pinned slab must stay resident and un-evicted while disconnected eager VM is still alive"
+    );
+
+    // Revoke the cached extent (`bucket::forget` punches pages while keeping the pinned `Home`
+    // offset reserved), then allocate new memory in the same arena and fill it with `0xDD`.
+    // Because the disconnected child is still alive, its pinned sub-slab offset MUST remain
+    // reserved and MUST NOT be reused for `0xDD`.
+    let _ = cladefs_core::bucket::forget(
+        bucket_cell::keys::Scope::Tenant(versions.version.tenant),
+        "revoke disconnected eager vm",
+    );
+    let reused = cladefs_core::slabs::alloc(arena, pages, Wait::No).unwrap();
+    reused.write(0, &vec![0xDDu8; size as usize]).unwrap();
+
+    // Ask the still-alive disconnected child to read both a previously faulted page (0) and a
+    // previously unfaulted page (`ps`) from its retained `MAP_PRIVATE` arena mapping.
+    ctl.write_all(b"C").unwrap();
+    let mut observed = [0u8; 32];
+    ctl.read_exact(&mut observed).unwrap();
+    drop(reused);
+
+    assert!(
+        observed.iter().all(|&b| b != 0xDD),
+        "disconnected eager VM observed reused arena plaintext 0xDD while still alive: {observed:02x?}"
+    );
+
+    // Let the child exit cleanly and confirm the exit-fencing task releases the pinned slab.
+    let _ = ctl.write_all(b"X");
+    drop(ctl);
+    let status = exited_within(&mut child, std::time::Duration::from_secs(5));
+    assert!(status.success(), "child VM process exited abnormally: {status}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let _ = cladefs_core::cache::evict_least_used(Some(arena), |_| false);
+        if cladefs_core::slabs::arena_bytes(arena) == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fenced eager arena bytes ({}) were not reclaimed after child VM exited",
+            cladefs_core::slabs::arena_bytes(arena)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -3263,6 +3378,12 @@ fn disk_resize_must_not_commit_uncommitted_discard() {
     // have wiped committed `0xAB` without a commit.
     let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    assert_eq!(
+        fresh_blocks.size().unwrap(),
+        grown_size,
+        "acknowledged online resize_disk must be durable even when pending_discards is non-empty \
+         (board 15661)"
+    );
     let mut got0 = vec![0u8; ps as usize];
     let mut got1 = vec![0u8; ps as usize];
     assert_eq!(fresh_blocks.read(0, &mut got0).unwrap(), ps as usize);
@@ -3357,6 +3478,136 @@ fn disk_resize_with_pending_discard_commits_coherently_on_next_commit() {
         assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
         assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
     }
+}
+
+/// Board 15661:
+/// 1. `F_DISK` `discard` -> `resize_disk` -> clean `detach_disk` -> reopen preserves `grown_size`
+///    durably without prematurely committing the uncommitted discard.
+/// 2. A failed online `Connection::resize_disk` (e.g. disconnected memory backend) leaves
+///    `open_cell.capacity` unchanged rather than diverging ahead of `BlockDevice::size()`.
+#[test]
+fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keeps_cell_capacity() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(3, (16 * ps) as usize), 0..0);
+    let initial_size: u64 = 1 << 20;
+    let grown_size: u64 = 2 << 20;
+    let window_len: u64 = 4 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+
+    // Part A: `discard` -> `resize_disk` -> clean `detach_disk` -> reopen.
+    let disk_path = versions.dir.path().join("f-disk-resize-detach-15661");
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0xABu8; ps as usize]).unwrap();
+    });
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) = versions.serve_fork(
+        versions.version,
+        "disk-resize-detach-15661-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(initial_size));
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0xABu8; ps as usize]);
+    assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, ps)), Ok(()));
+    assert_eq!(runtime.block_on(window.resize_disk("disk", disk_cell.clone(), grown_size)), Ok(()));
+    assert_eq!(runtime.block_on(window.detach_disk("disk", disk_cell.clone())), Ok(()));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    assert_eq!(
+        fresh_blocks.size().unwrap(),
+        grown_size,
+        "clean detach after discard + resize_disk must preserve grown_size"
+    );
+    let mut got0 = vec![0u8; ps as usize];
+    assert_eq!(fresh_blocks.read(0, &mut got0).unwrap(), ps as usize);
+    assert_eq!(
+        got0,
+        vec![0xABu8; ps as usize],
+        "resize_disk must not commit uncommitted discard of page 0"
+    );
+    drop(fresh_blocks);
+    drop(disk_cell);
+    drop(disk_embedded);
+
+    // Part B: failed online `Connection::resize_disk` must leave `open_cell.capacity` unchanged.
+    let fail_disk = versions.dir.path().join("f-disk-resize-fail-15661");
+    create_disk_cell(&runtime, &fail_disk, initial_size);
+    {
+        let embedded = runtime
+            .block_on(crate::embedded::embed_at(
+                tenant.daemon(),
+                &fail_disk,
+                tenant.memory_arena().clone(),
+            ))
+            .unwrap();
+        let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.resize(initial_size).unwrap();
+        blocks.write(0, &vec![0x55u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+    }
+    let (backend2, serving2) = versions.serve_fork(
+        versions.version,
+        "disk-resize-fail-15661-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let vmm2 = std::sync::Arc::new(FakeVmm::start_with_wp(&backend2, versions.size, &windows));
+    vmm2.serve_maps();
+
+    let (client_sock, srv_sock) = UnixStream::pair().unwrap();
+    let srv_tenant = tenant.clone();
+    let conn_thread =
+        std::thread::spawn(move || crate::server::serve_connection(srv_sock, srv_tenant));
+    let client = cladefs_wire::CellClient::over(
+        client_sock,
+        &fail_disk,
+        cladefs_wire::codec::Opening::Create(initial_size, bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    let vsock_path = versions.dir.path().join("resize-fail-15661.vsock");
+    let bound = UnixListener::bind(&vsock_path).unwrap();
+    client
+        .guest_stream(false, false, [0x42; 16], Some("disk"), true, false, bound.as_fd())
+        .unwrap();
+    drop(bound);
+    assert_eq!(client.info().unwrap().capacity, initial_size);
+
+    // Tear down the memory backend so `window.resize_disk` fails.
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving2, std::time::Duration::from_secs(30));
+
+    let err = runtime
+        .block_on(crate::cells::resize(tenant.daemon(), fail_disk.clone(), grown_size))
+        .expect_err("online resize_disk must fail once memory backend is disconnected");
+    assert_ne!(err, Errno::EINVAL, "expected backend-disconnected resize error, got {err}");
+    assert_eq!(
+        client.info().unwrap().capacity,
+        initial_size,
+        "failed online resize_disk must leave open_cell.capacity unchanged (board 15661)"
+    );
+
+    drop(client);
+    conn_thread.join().unwrap();
 }
 
 /// Clean private anonymous pages written to an `F_DISK` window are reclaimed back to `Entry::Lazy`

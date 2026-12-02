@@ -1011,7 +1011,6 @@ pub(super) async fn set_open_capacity(
                 })
             })
             .await?;
-            open_cell.set_capacity(capacity).await?;
             let cell = Arc::clone(open_cell);
             blocking(move || {
                 blocks.resize(capacity).and_then(|()| blocks.flush()).map_err(|err| {
@@ -1024,6 +1023,10 @@ pub(super) async fn set_open_capacity(
                 })
             })
             .await?;
+            // Commit `OpenCell` capacity AFTER `BlockDevice` resize/flush succeeds so a failed
+            // resize never leaves `open_cell.capacity` ahead of `BlockDevice::size()` (board
+            // 15661).
+            open_cell.set_capacity(capacity).await?;
         } else {
             open_cell.set_capacity(capacity).await?;
         }

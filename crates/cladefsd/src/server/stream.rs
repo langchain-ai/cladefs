@@ -1812,12 +1812,17 @@ impl Connection {
         if capacity < held {
             return Err(Errno::ENOSPC);
         }
-        open_cell.set_capacity(capacity).await?;
+        // Resize and flush the `BlockDevice` (and remap the VM window) BEFORE persisting
+        // `open_cell`'s new capacity so a failed resize never leaves `open_cell.capacity`
+        // diverged from `BlockDevice::size()` and `stream_disk_size` (board 15661).
         if capacity > current {
             let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
             window.resize_disk(device, open_cell.clone(), capacity).await?;
             self.stream_disk_size.store(capacity, Ordering::Release);
+            open_cell.set_capacity(capacity).await?;
             self.tell_capacity(capacity, false)?;
+        } else {
+            open_cell.set_capacity(capacity).await?;
         }
         Ok(())
     }
@@ -2102,26 +2107,47 @@ impl Connection {
         if capacity < disk.size {
             return Err(Errno::ENOTSUP);
         }
-        let (_, held) = crate::cells::capacity(open_cell)?;
+        let (old_cap, held) = crate::cells::capacity(open_cell)?;
         if capacity < held {
             return Err(Errno::ENOSPC);
         }
-        open_cell.set_capacity(capacity).await?;
         if capacity > disk.size {
-            // Pull and apply dirty guest pages coherently before flushing the resize so
-            // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board 15269,
-            // hotbed review 270 finding 1494).
-            self.pull_and_apply_dirty_disk(disk).await?;
-            if let Err(err) = disk.blocks.resize(capacity) {
-                log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
-                let _ = disk.blocks.abort_staged();
-                disk.failed = true;
-                return Err(Errno::EIO);
+            // Only raise cell capacity ahead of `pull_and_apply_dirty_disk` if the cell is nearly
+            // full and dirty writes might need quota headroom; roll it back if resize/flush fails
+            // so `open_cell.capacity` never diverges from `BlockDevice::size()` (board 15661).
+            let bumped_early = old_cap < capacity && old_cap.saturating_sub(held) < (1 << 20);
+            if bumped_early {
+                open_cell.set_capacity(capacity).await?;
             }
-            Self::flush_dax_disk(disk, open_cell)?;
+            let res: Result<(), Errno> = async {
+                // Pull and apply dirty guest pages coherently before flushing the resize so
+                // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board
+                // 15269, hotbed review 270 finding 1494).
+                self.pull_and_apply_dirty_disk(disk).await?;
+                if let Err(err) = disk.blocks.resize(capacity) {
+                    log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
+                    let _ = disk.blocks.abort_staged();
+                    disk.failed = true;
+                    return Err(Errno::EIO);
+                }
+                Self::flush_dax_disk(disk, open_cell)?;
+                Ok(())
+            }
+            .await;
+            if let Err(err) = res {
+                if bumped_early && let Err(rb) = open_cell.set_capacity(old_cap).await {
+                    log::warn!("cladefsd: rolling back DAX cell capacity to {old_cap}: {rb}");
+                }
+                return Err(err);
+            }
             disk.size = capacity;
             self.stream_disk_size.store(capacity, Ordering::Release);
+            if !bumped_early {
+                open_cell.set_capacity(capacity).await?;
+            }
             self.tell_capacity(capacity, false)?;
+        } else {
+            open_cell.set_capacity(capacity).await?;
         }
         Ok(())
     }
