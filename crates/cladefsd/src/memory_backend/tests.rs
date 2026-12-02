@@ -4726,48 +4726,134 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
 
     let ps = page_size();
     let versions = Versions::of(&pattern(0x31, (16 * ps) as usize), 0..0);
-    let disk_path = versions.dir.path().join("concurrent-cold-faults-disk");
+    let disk_seed_path = versions.dir.path().join("concurrent-cold-faults-seed");
+    let disk_fork_path = versions.dir.path().join("concurrent-cold-faults-fork");
 
     // Probe BlockDevice logical node size (~680 KiB) and size disk to 6 nodes.
     let probe_path = versions.dir.path().join("probe-node-size");
     let nb =
         seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
     let disk_size = 6 * nb;
-    // Write a single contiguous run spanning node 0 and node 1 (so faulting node 0 brings the
-    // shared part into `ExtentCache`, leaving node 1 unmapped yet hot in `ExtentCache`), and
-    // separate distinct extents in nodes 2, 3, 4 (leaving node 5 all zeros).
-    let (eid0, eid2, eid3) = seed_disk_cell(&disk_path, disk_size, |blocks| {
-        let mut span01 = vec![0xA0u8; (nb + ps) as usize];
-        span01[nb as usize..].fill(0xA1);
-        blocks.write(0, &span01).unwrap();
-        blocks.flush().unwrap();
-        blocks.write(2 * nb, &vec![0xA2u8; ps as usize]).unwrap();
-        blocks.flush().unwrap();
-        blocks.write(3 * nb, &vec![0xA3u8; ps as usize]).unwrap();
-        blocks.flush().unwrap();
-        blocks.write(4 * nb, &vec![0xA4u8; ps as usize]).unwrap();
-        blocks.flush().unwrap();
-        let extent_at = |off: u64| -> cladefs_core::ExtentId {
-            match blocks.runs(off, ps).unwrap().into_iter().next() {
-                Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
-                    cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
-                }
-                other => panic!("expected extent at {off:#x}, got {other:?}"),
-            }
-        };
-        (extent_at(0), extent_at(2 * nb), extent_at(3 * nb))
-    });
+    let disk_capacity = cladefs_core::memory::memory_capacity(disk_size);
 
     let tenant = default_tenant().unwrap();
     let daemon = tenant.daemon();
     let runtime = daemon.runtime().handle().clone();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+
+    // Seed a REAL bucket-backed `Kind::Disk` cell with separate uploaded segments for nodes 0+1,
+    // node 2, node 3, and node 4, then delete the parent directory and fork the uploaded version
+    // into a fresh cold directory with ZERO local segment files so every cold UFFD fault exercises
+    // real `ObjectBucket::object_get_range` GETs (board 15558 AC #2, review 395 finding 2406).
+    let parent_cell = runtime
+        .block_on(crate::cells::create(
+            daemon,
+            disk_seed_path.clone(),
+            disk_capacity,
+            bucket_cell::layout::CellId { tenant: cladefs_core::host_cell::DEFAULT_TENANT, id: 0 },
+            (None, bucket_cell::cell::Kind::Disk, None, None, false),
+        ))
+        .unwrap();
+    let list_seg_keys = || -> std::collections::BTreeSet<String> {
+        let prefix = bucket_cell::layout::segments(parent_cell);
+        runtime
+            .block_on(bucket_cell::bucket::list(&*bucket, &prefix))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect()
+    };
+    let (eid0, seg_key_0, seg_key_2, seg_key_3, disk_version) = {
+        let seed_embedded = runtime
+            .block_on(crate::embedded::embed_at(
+                daemon,
+                &disk_seed_path,
+                tenant.memory_arena().clone(),
+            ))
+            .unwrap();
+        let dev = storage_device::DeviceHolder::new(seed_embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.resize(disk_size).unwrap();
+
+        let segs_before = list_seg_keys();
+        // Round 1: contiguous run spanning node 0 and node 1 (faulting node 0 warms the shared
+        // part in ExtentCache while leaving node 1 unmapped yet hot).
+        let mut span01 = vec![0xA0u8; (nb + ps) as usize];
+        span01[nb as usize..].fill(0xA1);
+        blocks.write(0, &span01).unwrap();
+        blocks.flush().unwrap();
+        let _ = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        let segs_after_0 = list_seg_keys();
+        let seg_key_0 = segs_after_0
+            .difference(&segs_before)
+            .last()
+            .expect("round 1 must upload a bucket segment for nodes 0+1")
+            .clone();
+
+        // Round 2: node 2 in its own uploaded bucket segment.
+        blocks.write(2 * nb, &vec![0xA2u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        let _ = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        let segs_after_2 = list_seg_keys();
+        let seg_key_2 = segs_after_2
+            .difference(&segs_after_0)
+            .last()
+            .expect("round 2 must upload a distinct bucket segment for node 2")
+            .clone();
+
+        // Round 3: node 3 in its own uploaded bucket segment.
+        blocks.write(3 * nb, &vec![0xA3u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        let _ = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        let segs_after_3 = list_seg_keys();
+        let seg_key_3 = segs_after_3
+            .difference(&segs_after_2)
+            .last()
+            .expect("round 3 must upload a distinct bucket segment for node 3")
+            .clone();
+
+        // Round 4: node 4 + final version (node 5 stays all zeros).
+        blocks.write(4 * nb, &vec![0xA4u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        let eid0 = match blocks.runs(0, ps).unwrap().into_iter().next() {
+            Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
+            }
+            other => panic!("expected extent at 0, got {other:?}"),
+        };
+        let disk_version = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        drop(blocks);
+        drop(seed_embedded);
+        (eid0, seg_key_0, seg_key_2, seg_key_3, disk_version)
+    };
+    assert_ne!(seg_key_2, seg_key_3, "nodes 2 and 3 must reside in distinct bucket segments");
+    cladefs_core::host_cell::dropped_versions_on(
+        &daemon.host,
+        parent_cell,
+        &std::collections::BTreeSet::from([disk_version]),
+    );
+    std::fs::remove_dir_all(&disk_seed_path).unwrap();
+    runtime
+        .block_on(crate::cells::fork_version(
+            daemon,
+            (parent_cell, disk_version),
+            disk_capacity,
+            (&disk_fork_path, Some(cladefs_core::host_cell::DEFAULT_TENANT), None),
+        ))
+        .unwrap();
+    // Evict any cached parts left over from seeding the parent so the fork starts 100% cold
+    // and every demand fault must fetch directly from `ObjectBucket::object_get_range`.
+    daemon.host.cache().evict_least_used(None, |_| false);
+
     let disk_embedded = runtime
-        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .block_on(crate::embedded::embed_at(daemon, &disk_fork_path, tenant.memory_arena().clone()))
         .unwrap();
     let disk_cell = disk_embedded.open_cell().clone();
-    runtime
-        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
-        .unwrap();
+    runtime.block_on(disk_cell.set_capacity(disk_capacity)).unwrap();
 
     let (backend, serving) =
         versions.serve_fork(versions.version, "concurrent-faults-vm", PERSIST_DEADLINE);
@@ -4795,28 +4881,32 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
     // `ExtentCache`, while node 1 itself remains unmapped (`Entry::Lazy`).
     assert_eq!(vmm.read_window(0, 0, ps), vec![0xA0u8; ps as usize]);
 
-    // Gate BOTH real backing-store `LocalCell::read_into_entry` calls (after `locate_entry`
-    // submission and before `read_parts` completion) so the test proves true overlapping storage
-    // reads inside the backing service (review 380 #2308, review 393 #2376).
-    let (started2_rx, release2_tx, _clear2) = local_cell::test_hooks::on_read(eid2);
-    let (started3_rx, release3_tx, _clear3) = local_cell::test_hooks::on_read(eid3);
+    // Gate BOTH real bucket `ObjectBucket::object_get_range` bounded GETs (for nodes 2 and 3 in
+    // distinct bucket segments) so the test proves true overlapping bucket GETs inside the bucket
+    // backend (board 15558 AC #2, review 380 #2308, review 393 #2376, review 395 #2406).
+    let (started2_rx, release2_tx, _clear2) =
+        bucket_cell::object_bucket::test_hooks::on_bounded_get_range(&seg_key_2);
+    let (started3_rx, release3_tx, _clear3) =
+        bucket_cell::object_bucket::test_hooks::on_bounded_get_range(&seg_key_3);
 
     let vmm2 = std::sync::Arc::clone(&vmm);
     let reader2 = std::thread::spawn(move || vmm2.read_window(0, 2 * nb, 2 * nb + ps));
     let vmm3 = std::sync::Arc::clone(&vmm);
     let reader3 = std::thread::spawn(move || vmm3.read_window(0, 3 * nb, 3 * nb + ps));
 
-    // AC #2: BOTH cold faults must be actively inside `LocalCell::read_into_entry` concurrently
-    // BEFORE either gate is released (impossible if either Vm::run or the backing store serializes).
-    started2_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("node 2 backing read did not start in parallel");
-    started3_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("node 3 backing read did not start in parallel");
+    // AC #2: BOTH cold faults must be actively inside `ObjectBucket::object_get_range` concurrently
+    // BEFORE either gate is released (impossible if Vm::run, HostFetcher, or bucket GETs serialize).
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started2_rx).await })
+        .expect("node 2 bucket GET did not start in parallel")
+        .unwrap();
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started3_rx).await })
+        .expect("node 3 bucket GET did not start in parallel")
+        .unwrap();
     assert!(
-        local_cell::test_hooks::active_reads() >= 2,
-        "expected >= 2 overlapping LocalCell backing reads in progress"
+        bucket_cell::object_bucket::test_hooks::active_bounded_get_ranges() >= 2,
+        "expected >= 2 overlapping ObjectBucket::object_get_range requests in progress"
     );
 
     assert_eq!(super::handler::test_hooks::vm_inflight_faults(win_base), 2);
@@ -4892,7 +4982,7 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
     );
 
     // Review 380 finding 2292 + review 387 finding 2340: require actual eviction of node 0's
-    // already-mapped extent part, observe the real storage refill triggered by `process_vm_readv`
+    // already-mapped extent part, observe the real bucket refill triggered by `process_vm_readv`
     // inside `commit_dirty`, and bound completion so a nested-fault deadlock fails fast.
     let (cached0, _) = disk_cell
         .try_extent_for_list_hot(eid0, 0, ps)
@@ -4900,7 +4990,8 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         .expect("node 0 extent must be cached before eviction");
     assert!(cached0.evict() > 0, "expected node 0 part eviction before commit_dirty");
     drop(cached0);
-    let (copy_fill_rx, copy_release_tx, _clear0) = local_cell::test_hooks::on_read(eid0);
+    let (copy_fill_rx, copy_release_tx, _clear0) =
+        bucket_cell::object_bucket::test_hooks::on_bounded_get_range(&seg_key_0);
     let rt_commit = runtime.clone();
     let win_commit = window.clone();
     let cell_commit = disk_cell.clone();
@@ -4909,9 +5000,10 @@ fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barrier
         let res = rt_commit.block_on(win_commit.commit_dirty("root", cell_commit, vec![0..ps]));
         let _ = commit_tx.send(res);
     });
-    copy_fill_rx
-        .recv_timeout(Duration::from_secs(10))
-        .expect("commit_dirty did not trigger expected cold refill on evicted page 0");
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), copy_fill_rx).await })
+        .expect("commit_dirty did not trigger expected cold bucket refill on evicted page 0")
+        .unwrap();
     copy_release_tx.send(()).unwrap();
     let commit_res = commit_rx
         .recv_timeout(Duration::from_secs(10))
@@ -5050,15 +5142,18 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
     );
     drop(_reset);
 
-    // Review 380 #2299 + review 387 #2339 + review 389 #2365 + review 393 #2383: gate the
-    // lookahead worker inside `blocks.upgrade()` (owning `Arc<BlockDevice>` -> `Arc<OpenCell>`),
-    // install a controlled cleanup acknowledgement in `Drop` that runs BEFORE `blocks` drops and
-    // BEFORE `leave_task()`, verify `detach_disk` remains pending while cleanup is paused (so
-    // `abort_all` without waiting fails deterministically), then release cleanup, bound `detach_disk`
+    // Review 380 #2299 + review 387 #2339 + review 389 #2365 + review 393 #2383 + review 395
+    // #2407: gate the lookahead worker inside `blocks.upgrade()` (owning `Arc<BlockDevice>` ->
+    // `Arc<OpenCell>`), install a controlled cleanup acknowledgement in `Drop` that runs BEFORE
+    // `blocks` drops and BEFORE `leave_task()`, AND require positive acknowledgement from
+    // `LookaheadTracker::abort_and_wait` that `detach_disk` entered the wait loop with an active
+    // worker (eliminating scheduler-timing dependence), then release cleanup, bound `detach_disk`
     // completion, and assert exact equality with `baseline_refs`.
     let win_base = vmm.window_addr(0, 0) as u64;
     let (lookup_started_rx, lookup_release_tx, cancelling_rx, finish_tx, _clear_lookup) =
         super::handler::test_hooks::on_lookahead_lookup(win_base);
+    let (detach_waiting_rx, _clear_detach_waiting) =
+        super::handler::test_hooks::on_detach_waiting_for_lookahead(win_base);
     assert_eq!(vmm.read_window(0, 8 * nb, 8 * nb + ps), vec![0x58u8; ps as usize]);
     runtime
         .block_on(async { tokio::time::timeout(Duration::from_secs(10), lookup_started_rx).await })
@@ -5075,13 +5170,16 @@ fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
         detach_flag.store(true, std::sync::atomic::Ordering::Release);
         let _ = detach_tx.send(res);
     });
-    // Wait for `detach_disk` to abort the lookahead task and hit `LookupCleanupGate::drop`.
+    // Wait for `detach_disk` to abort the lookahead task (hitting `LookupCleanupGate::drop`) AND
+    // explicitly observe `detach_disk` entering `LookaheadTracker::abort_and_wait`'s wait loop
+    // while `state.tasks > 0` (fails deterministically if `abort_and_wait` is removed or skips
+    // waiting).
     cancelling_rx
         .recv_timeout(Duration::from_secs(5))
         .expect("detach_disk did not cancel the gated lookahead worker");
-    // While cleanup is paused (holding `blocks` before `leave_task()`), `detach_disk` MUST stay
-    // blocked rather than replying early (fails deterministically if `abort_and_wait` is removed).
-    std::thread::sleep(Duration::from_millis(25));
+    detach_waiting_rx.recv_timeout(Duration::from_secs(5)).expect(
+        "detach_disk did not enter LookaheadTracker::abort_and_wait while worker was active",
+    );
     assert!(
         !detach_done.load(std::sync::atomic::Ordering::Acquire),
         "detach_disk replied before the cancelled lookahead worker finished dropping its device ref"

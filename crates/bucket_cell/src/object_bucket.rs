@@ -1555,13 +1555,26 @@ impl ObjectBucket {
         range: ByteRange,
     ) -> impl Future<Output = Result<Vec<u8>, Error>> + Send {
         let (backend, path) = (self.backend.clone(), self.path(key));
+        #[cfg(any(test, feature = "testing"))]
+        let hook_key = key.to_owned();
         let range = match range {
             ByteRange::Bounded(range) => GetRange::Bounded(range),
             ByteRange::Suffix(n) => GetRange::Suffix(n),
         };
         let get = async move {
             let timed = self.counts.request(Request::GetRange, Some(&path));
+            #[cfg(any(test, feature = "testing"))]
+            let _active_bounded = matches!(range, GetRange::Bounded(_))
+                .then(test_hooks::ActiveBoundedGetRangeGuard::enter);
             let got = async {
+                #[cfg(any(test, feature = "testing"))]
+                if matches!(range, GetRange::Bounded(_))
+                    && let Some((started_tx, release_rx)) =
+                        test_hooks::take_bounded_get_range_gate(&hook_key)
+                {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                }
                 let options = GetOptions { range: Some(range.clone()), ..GetOptions::default() };
                 let result = match backend.get_opts(&path, options).await {
                     // A backend that reads no suffix of an object (Azure Blob Storage, TASK-46),
@@ -2295,6 +2308,61 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     match bucket.delete(&key).await {
         Err(Error::Unavailable | Error::Expired) => Probed::Unavailable(key),
         removed => Probed::Answered(removed.map_err(|error| format!("removing {key}: {error}"))),
+    }
+}
+
+/// Test-only hooks observing in-flight bounded [`ObjectBucket::object_get_range`] requests at the
+/// bucket backend (after request submission and before completion; board 15558 AC #2, review 395
+/// finding 2406).
+#[cfg(any(test, feature = "testing"))]
+pub mod test_hooks {
+    use futures::channel::oneshot;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex};
+
+    type GetRangeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    static BOUNDED_GET_RANGE_GATES: LazyLock<Mutex<HashMap<String, GetRangeGate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static ACTIVE_BOUNDED_GET_RANGES: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct ActiveBoundedGetRangeGuard;
+    impl ActiveBoundedGetRangeGuard {
+        pub(super) fn enter() -> Self {
+            ACTIVE_BOUNDED_GET_RANGES.fetch_add(1, Ordering::AcqRel);
+            Self
+        }
+    }
+    impl Drop for ActiveBoundedGetRangeGuard {
+        fn drop(&mut self) {
+            ACTIVE_BOUNDED_GET_RANGES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn active_bounded_get_ranges() -> usize {
+        ACTIVE_BOUNDED_GET_RANGES.load(Ordering::Acquire)
+    }
+
+    pub struct ClearBoundedGetRangeGate(String);
+    impl Drop for ClearBoundedGetRangeGate {
+        fn drop(&mut self) {
+            BOUNDED_GET_RANGE_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub fn on_bounded_get_range(
+        key: impl Into<String>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>, ClearBoundedGetRangeGate) {
+        let key = key.into();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        BOUNDED_GET_RANGE_GATES.lock().unwrap().insert(key.clone(), (started_tx, release_rx));
+        (started_rx, release_tx, ClearBoundedGetRangeGate(key))
+    }
+
+    pub(super) fn take_bounded_get_range_gate(key: &str) -> Option<GetRangeGate> {
+        BOUNDED_GET_RANGE_GATES.lock().unwrap().remove(key)
     }
 }
 

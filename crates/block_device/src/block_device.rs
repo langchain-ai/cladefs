@@ -931,14 +931,62 @@ impl BlockDevice {
         Ok(Some(runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect()))
     }
 
+    /// Synchronous pinned variant of [`BlockDevice::runs`]: returns `(extents, tree_epoch, lease)`
+    /// holding `active_runs += 1` so concurrent flushes cannot free any returned extent while the
+    /// caller opens and places it (review 395 finding 2400).
+    pub fn runs_pinned(
+        self: &Arc<Self>,
+        offset: u64,
+        len: u64,
+    ) -> Result<(Extents, u64, PinnedRuns), Error> {
+        let block_size = self.block_size();
+        if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
+            bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
+        }
+        let Some(end) = offset.checked_add(len) else {
+            bail!("the runs of {len} bytes at {offset}, past u64::MAX");
+        };
+        let chunks = offset / block_size..end / block_size;
+        let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
+        let (cached_or_snapshot, epoch, lease) = {
+            let mut inner = self.lock()?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            {
+                let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            }
+            let lease = PinnedRuns { blocks: Arc::clone(self) };
+            if let Some(runs) = inner.pages.try_runs_cached(chunks.clone()) {
+                (Ok(runs), epoch, lease)
+            } else {
+                let snapshot = inner.pages.snapshot_tree_for(chunks.clone(), epoch);
+                (Err(snapshot), epoch, lease)
+            }
+        };
+        let runs = match cached_or_snapshot {
+            Ok(runs) => runs,
+            Err(snapshot) => {
+                let (runs, loaded, _) =
+                    block_on(snapshot.runs_checked(&**self.device, chunks, || true))?
+                        .expect("unconditional runs_checked never cancels");
+                self.try_merge_loaded(loaded);
+                runs
+            }
+        };
+        let extents =
+            runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect();
+        Ok((extents, epoch, lease))
+    }
+
     /// Non-blocking pinned variant of [`BlockDevice::try_runs_cached`]: returns `Ok(Some((extents,
-    /// lease)))` holding `active_runs += 1` so concurrent flushes cannot free any returned extent
-    /// before the caller opens and places it (review 393 finding 2381).
+    /// tree_epoch, lease)))` holding `active_runs += 1` so concurrent flushes cannot free any
+    /// returned extent before the caller opens, maps, and installs it (review 393 #2381, review
+    /// 395 #2399).
     pub fn try_runs_cached_pinned(
         self: &Arc<Self>,
         offset: u64,
         len: u64,
-    ) -> Result<Option<(Extents, PinnedRuns)>, Error> {
+    ) -> Result<Option<(Extents, u64, PinnedRuns)>, Error> {
         let block_size = self.block_size();
         if !offset.is_multiple_of(block_size) || !len.is_multiple_of(block_size) {
             bail!("the runs of {len} bytes at {offset}, not whole blocks of {block_size}");
@@ -956,6 +1004,7 @@ impl BlockDevice {
         let Some(runs) = inner.pages.try_runs_cached(chunks) else {
             return Ok(None);
         };
+        let epoch = self.tree_epoch.load(Ordering::Acquire);
         {
             let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
             reclaim.active_runs = reclaim.active_runs.saturating_add(1);
@@ -964,7 +1013,7 @@ impl BlockDevice {
         let bytes = |chunks: Range<u64>| chunks.start * block_size..chunks.end * block_size;
         let extents =
             runs.into_iter().map(|(chunks, contents)| (bytes(chunks), contents)).collect();
-        Ok(Some((extents, lease)))
+        Ok(Some((extents, epoch, lease)))
     }
 
     /// Returns `true` when deferred dying extents are ready to reclaim off the demand critical
