@@ -8,9 +8,49 @@
 //! commands it forgot, so that it never runs one of those again. No threads
 //! or sockets in here, so every rule is tested alone.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 
-use libmachine_agent::{ENOBUFS, EPROTO, OUTPUT_KEPT, OUTPUT_UNSENT};
+use libmachine_agent::{EAGAIN, ENOBUFS, EPROTO, OUTPUT_KEPT, OUTPUT_UNSENT};
+
+/// The most out-of-order out-of-band signal sequence numbers kept above the
+/// contiguous watermark per command before refusing with `EAGAIN`.
+const MAX_PENDING_SIGNALS: usize = 4096;
+
+/// Tracks out-of-band signal sequence numbers (`seq >= 1`) delivered to one
+/// command so retries across vsock resets deliver each signal at most once
+/// while concurrent out-of-order signals each deliver once (board 13561).
+#[derive(Debug, Default)]
+pub(crate) struct SignalSeqs {
+    watermark: u64,
+    above: BTreeSet<u64>,
+}
+
+impl SignalSeqs {
+    /// Records `seq`, returning `Ok(true)` if this signal has not been
+    /// delivered yet, `Ok(false)` if it is a duplicate retry, or `Err(errno)`
+    /// on invalid (`0`) or overly sparse sequences.
+    pub(crate) fn record(&mut self, seq: u64) -> Result<bool, i32> {
+        if seq == 0 {
+            return Err(EPROTO);
+        }
+        if seq <= self.watermark || self.above.contains(&seq) {
+            return Ok(false);
+        }
+        if self.above.len() >= MAX_PENDING_SIGNALS {
+            return Err(EAGAIN);
+        }
+        self.above.insert(seq);
+        while let Some(&first) = self.above.first() {
+            if first == self.watermark.saturating_add(1) {
+                self.above.pop_first();
+                self.watermark = first;
+            } else {
+                break;
+            }
+        }
+        Ok(true)
+    }
+}
 
 /// One output stream of a command (its stdout or stderr), by offset from
 /// the command's start.
@@ -198,5 +238,26 @@ mod tests {
         assert!(!f.contains(1));
         assert!(f.contains(2) && f.contains(3) && f.contains(4));
         Forgotten::new(0).insert(1);
+    }
+
+    #[test]
+    fn signal_seqs_deduplicate_retries_and_allow_out_of_order() {
+        let mut s = SignalSeqs::default();
+        assert_eq!(s.record(0), Err(EPROTO));
+        assert_eq!(s.record(1), Ok(true));
+        assert_eq!(s.record(1), Ok(false), "retry of 1 is deduplicated");
+        // Out-of-order 3 then 2 both deliver once, then advance watermark past 3.
+        assert_eq!(s.record(3), Ok(true));
+        assert_eq!(s.record(3), Ok(false));
+        assert_eq!(s.record(2), Ok(true));
+        assert_eq!(s.record(2), Ok(false));
+        assert_eq!(s.record(3), Ok(false));
+        assert_eq!(s.watermark, 3);
+        assert!(s.above.is_empty());
+        // Bounded above watermark.
+        for seq in 5..5 + MAX_PENDING_SIGNALS as u64 {
+            assert_eq!(s.record(seq), Ok(true));
+        }
+        assert_eq!(s.record(5 + MAX_PENDING_SIGNALS as u64), Err(EAGAIN));
     }
 }

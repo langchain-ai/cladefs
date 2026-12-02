@@ -5,7 +5,7 @@
 //! The wire protocol between libmachine (the host) and its guest agent, over
 //! a vsock stream: one definition, which both sides build from.
 //!
-//! # Version 3
+//! # Version 4
 //!
 //! Each connection carries one exchange. Both sides start by sending an
 //! 8-byte preamble, `lmag` and the protocol version as a little-endian
@@ -37,17 +37,24 @@
 //! - **Ping:** `Ping`; `Pong`.
 //! - **Exec:** `Exec` with a request ID the host chose; `Started` or
 //!   `Error`. Then, as they come, the host's `Stdin` (an empty one closes
-//!   the process's stdin) and `Signal` (to the process group), and the
-//!   agent's `Stdout` and `Stderr`, until the agent's `Exit` once the
-//!   process has exited and its output pipes have closed. The host ends
-//!   the exchange with `Release`: the agent kills the process group if the
-//!   command still runs, and forgets the command.
+//!   the process's stdin), and the agent's `Stdout` and `Stderr`, until the
+//!   agent's `Exit` once the process has exited and its output pipes have
+//!   closed. The host ends the exchange with `Release`: the agent kills the
+//!   process group if the command still runs, and forgets the command.
 //! - **Attach:** after a reset, the host takes up a command it started:
 //!   `Attach` with its ID and how much of each output stream it has;
-//!   `Attached` with how much of the host's stdin and how many signals the
-//!   agent has taken, or `Error` (`ESRCH`: no such command; `ENOBUFS`: the
-//!   output from there is no longer kept). Then as for `Exec`, the output
-//!   from the host's offsets on, the host's stdin from the agent's.
+//!   `Attached` with how much of the host's stdin the agent has taken, or
+//!   `Error` (`ESRCH`: no such command; `ENOBUFS`: the output from there is
+//!   no longer kept). Then as for `Exec`, the output from the host's offsets
+//!   on, the host's stdin from the agent's.
+//! - **Signal (out-of-band, board 13561):** `Signal` with a command ID, a
+//!   nonzero per-command sequence number (`seq`), and a signal number; `Done`
+//!   or `Error` (`ESRCH`: no such command). Sent on a connection of its own
+//!   so signals never wait behind unread stdin; retrying the same `(id, seq)`
+//!   after a reset delivers the signal at most once.
+//! - **ReleaseJob (out-of-band, board 13561):** `ReleaseJob` with a command
+//!   ID; `Done`. Kills the command's process group if running and forgets it
+//!   even while the command's `Exec` connection is blocked on stdin.
 //! - **Read a file:** `ReadFile`; `Data` chunks, then an empty `Data`, or
 //!   `Error` at any point.
 //! - **Write a file:** `WriteFile`, `Data` chunks, an empty `Data`; `Done`
@@ -83,7 +90,7 @@ use std::io::{self, Read, Write};
 /// The preamble's magic.
 pub const MAGIC: [u8; 4] = *b"lmag";
 /// The protocol version this crate speaks.
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The vsock port the agent listens on by default: below 1024, so that
 /// only root in the guest can listen there.
 pub const DEFAULT_PORT: u32 = 100;
@@ -200,10 +207,20 @@ pub enum Frame {
     },
     /// The host is done with the command: killed if it runs, forgotten.
     Release,
+    /// Out-of-band release of command `id` on a connection of its own so
+    /// releasing never waits behind unread stdin (board 13561).
+    ReleaseJob {
+        id: u64,
+    },
     /// Bytes for the process's stdin; empty closes it.
     Stdin(Vec<u8>),
-    /// A signal for the process group.
-    Signal(i32),
+    /// Out-of-band signal for command `id`'s process group on a connection of
+    /// its own, deduplicated across resets by nonzero `seq` (board 13561).
+    Signal {
+        id: u64,
+        seq: u64,
+        signal: i32,
+    },
     ReadFile {
         path: Vec<u8>,
     },
@@ -231,11 +248,10 @@ pub enum Frame {
     Started {
         pid: u32,
     },
-    /// Answers `Attach`: how many bytes of stdin and how many signals the
-    /// agent has taken for the command.
+    /// Answers `Attach`: how many bytes of stdin the agent has taken for the
+    /// command.
     Attached {
         stdin: u64,
-        signals: u64,
     },
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
@@ -260,6 +276,7 @@ mod kind {
     pub const ATTACH: u8 = 0x08;
     pub const RELEASE: u8 = 0x09;
     pub const RESEED: u8 = 0x0a;
+    pub const RELEASE_JOB: u8 = 0x0b;
     pub const PONG: u8 = 0x81;
     pub const STARTED: u8 = 0x82;
     pub const STDOUT: u8 = 0x83;
@@ -370,8 +387,10 @@ impl Frame {
                 e.0.extend_from_slice(d);
                 kind::STDIN
             }
-            Frame::Signal(s) => {
-                e.i32(*s);
+            Frame::Signal { id, seq, signal } => {
+                e.u64(*id);
+                e.u64(*seq);
+                e.i32(*signal);
                 kind::SIGNAL
             }
             Frame::ReadFile { path } => {
@@ -394,6 +413,10 @@ impl Frame {
                 kind::ATTACH
             }
             Frame::Release => kind::RELEASE,
+            Frame::ReleaseJob { id } => {
+                e.u64(*id);
+                kind::RELEASE_JOB
+            }
             Frame::Reseed { generation, entropy } => {
                 e.u64(*generation);
                 e.bytes(entropy);
@@ -409,9 +432,8 @@ impl Frame {
                 e.u32(*pid);
                 kind::STARTED
             }
-            Frame::Attached { stdin, signals } => {
+            Frame::Attached { stdin } => {
                 e.u64(*stdin);
-                e.u64(*signals);
                 kind::ATTACHED
             }
             Frame::Stdout(d) => {
@@ -469,17 +491,18 @@ impl Frame {
                 Frame::Exec { id, request: ExecRequest { program, args, env, cwd, stdin } }
             }
             kind::STDIN => Frame::Stdin(d.rest()),
-            kind::SIGNAL => Frame::Signal(d.i32()?),
+            kind::SIGNAL => Frame::Signal { id: d.u64()?, seq: d.u64()?, signal: d.i32()? },
             kind::READ_FILE => Frame::ReadFile { path: d.bytes()? },
             kind::WRITE_FILE => Frame::WriteFile { path: d.bytes()?, mode: d.u32()? },
             kind::DATA => Frame::Data(d.rest()),
             kind::ATTACH => Frame::Attach { id: d.u64()?, stdout: d.u64()?, stderr: d.u64()? },
             kind::RELEASE => Frame::Release,
+            kind::RELEASE_JOB => Frame::ReleaseJob { id: d.u64()? },
             kind::RESEED => Frame::Reseed { generation: d.u64()?, entropy: d.bytes()? },
             kind::HELLO => Frame::Hello { instance: d.u64()?, generation: d.u64()? },
             kind::PONG => Frame::Pong,
             kind::STARTED => Frame::Started { pid: d.u32()? },
-            kind::ATTACHED => Frame::Attached { stdin: d.u64()?, signals: d.u64()? },
+            kind::ATTACHED => Frame::Attached { stdin: d.u64()? },
             kind::STDOUT => Frame::Stdout(d.rest()),
             kind::STDERR => Frame::Stderr(d.rest()),
             kind::EXIT => Frame::Exit(match (d.u8()?, d.i32()?) {
@@ -507,8 +530,9 @@ impl Frame {
             Frame::Exec { .. } => "Exec",
             Frame::Attach { .. } => "Attach",
             Frame::Release => "Release",
+            Frame::ReleaseJob { .. } => "ReleaseJob",
             Frame::Stdin(_) => "Stdin",
-            Frame::Signal(_) => "Signal",
+            Frame::Signal { .. } => "Signal",
             Frame::ReadFile { .. } => "ReadFile",
             Frame::WriteFile { .. } => "WriteFile",
             Frame::Data(_) => "Data",
@@ -575,12 +599,13 @@ mod tests {
             Frame::Exec { id: 0, request: ExecRequest::default() },
             Frame::Attach { id: u64::MAX, stdout: 1 << 40, stderr: 3 },
             Frame::Release,
+            Frame::ReleaseJob { id: 0xfeed },
             Frame::Hello { instance: 99, generation: 7 },
             Frame::Reseed { generation: u64::MAX, entropy: vec![0xa5; 64] },
-            Frame::Attached { stdin: 5, signals: 2 },
+            Frame::Attached { stdin: 5 },
             Frame::Stdin(b"input".to_vec()),
             Frame::Stdin(Vec::new()),
-            Frame::Signal(15),
+            Frame::Signal { id: 7, seq: 1, signal: 15 },
             Frame::ReadFile { path: b"/etc/hostname".to_vec() },
             Frame::WriteFile { path: b"/tmp/x".to_vec(), mode: 0o755 },
             Frame::Data(vec![0; CHUNK]),
@@ -611,11 +636,15 @@ mod tests {
 
     #[test]
     fn the_wire_layout_is_fixed() {
-        assert_eq!(preamble(), *b"lmag\x03\0\0\0");
+        assert_eq!(preamble(), *b"lmag\x04\0\0\0");
         assert_eq!(
-            Frame::Signal(9).encode(),
-            [5, 0, 0, 0, 0x04, 9, 0, 0, 0],
+            Frame::Signal { id: 7, seq: 1, signal: 9 }.encode(),
+            [21, 0, 0, 0, 0x04, 7, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0, 0],
             "length, type, payload"
+        );
+        assert_eq!(
+            Frame::ReleaseJob { id: 7 }.encode(),
+            [9, 0, 0, 0, 0x0b, 7, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
             Frame::ReadFile { path: b"/a".to_vec() }.encode(),
@@ -644,9 +673,9 @@ mod tests {
     #[test]
     fn preambles_of_other_versions_are_refused() {
         assert_eq!(check_preamble(&preamble()), Ok(()));
-        // Versions 1 (no request IDs) and 2 (no reseed), and any later one,
-        // are refused, never converted.
-        for other in [1u32, 2, VERSION + 1, u32::MAX] {
+        // Versions 1 (no request IDs), 2 (no reseed), 3 (in-band signals),
+        // and any later one are refused, never converted.
+        for other in [1u32, 2, 3, VERSION + 1, u32::MAX] {
             let mut p = preamble();
             p[4..].copy_from_slice(&other.to_le_bytes());
             assert_eq!(check_preamble(&p), Err(PreambleError::Version(other)));

@@ -23,7 +23,7 @@ use libmachine_agent::{
     RESULT_KEPT, check_preamble, preamble, read_frame, write_frame,
 };
 
-use crate::jobs::{Forgotten, Stream};
+use crate::jobs::{Forgotten, SignalSeqs, Stream};
 
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// How much stdin the agent holds for a process that is not reading it
@@ -331,6 +331,8 @@ fn exchange(conn: &Arc<Conn>, jobs: &Arc<Jobs>) -> io::Result<()> {
         Frame::WriteFile { path, mode } => write_file(sock, &path, mode),
         Frame::Exec { id, request } => exec(conn, jobs, id, request),
         Frame::Attach { id, stdout, stderr } => attach(conn, jobs, id, stdout, stderr),
+        Frame::Signal { id, seq, signal } => signal_job(conn, jobs, id, seq, signal),
+        Frame::ReleaseJob { id } => release_job(conn, jobs, id),
         other => {
             let e = io::Error::from_raw_os_error(EPROTO);
             conn.send(&error_frame(format!("{} is not a request", other.name()), &e))
@@ -486,8 +488,9 @@ struct JobState {
     stdin_close: bool,
     /// The pipe is closed (or there never was one): stdin is dropped.
     stdin_gone: bool,
-    /// Signals taken from the host, ever.
-    signals: u64,
+    /// Out-of-band signal sequence numbers already delivered to this command
+    /// (board 13561).
+    signals: SignalSeqs,
     /// The attached connection's number (0: none), and the connection, to
     /// shut it down when another takes over.
     conn: u64,
@@ -649,6 +652,59 @@ fn attach(conn: &Arc<Conn>, jobs: &Arc<Jobs>, id: u64, stdout: u64, stderr: u64)
             ),
         }),
     }
+}
+
+/// Delivers `signal` out of band to command `id`'s process group without
+/// touching its `Exec`/`Attach` connection or waiting behind `STDIN_BUFFER`
+/// (board 13561). Deduplicated across vsock resets by `seq`.
+fn signal_job(
+    conn: &Arc<Conn>,
+    jobs: &Arc<Jobs>,
+    id: u64,
+    seq: u64,
+    signal: i32,
+) -> io::Result<()> {
+    let job = lock(&jobs.table).jobs.get(&id).cloned();
+    let Some(job) = job else {
+        return conn.send(&Frame::Error {
+            errno: ESRCH,
+            message: format!(
+                "no command {id:#x}: it ended and was forgotten, or the agent restarted"
+            ),
+        });
+    };
+    let reply = {
+        let mut st = lock(&job.state);
+        if st.released {
+            Frame::Error { errno: ESRCH, message: format!("command {id:#x} was released") }
+        } else {
+            match st.signals.record(seq) {
+                Ok(true) => {
+                    if st.exit.is_none() {
+                        kill_group(job.pid, signal);
+                    }
+                    Frame::Done
+                }
+                Ok(false) => Frame::Done,
+                Err(errno) => Frame::Error {
+                    errno,
+                    message: format!("command {id:#x}: invalid signal sequence {seq}"),
+                },
+            }
+        }
+    };
+    conn.send(&reply)
+}
+
+/// Out-of-band release of command `id`: kills its process group if still
+/// running and forgets it even while its `Exec` connection is blocked on
+/// unread stdin (board 13561). Idempotent if already gone.
+fn release_job(conn: &Arc<Conn>, jobs: &Arc<Jobs>, id: u64) -> io::Result<()> {
+    let job = lock(&jobs.table).jobs.get(&id).cloned();
+    if let Some(job) = job {
+        release(jobs, &job);
+    }
+    conn.send(&Frame::Done)
 }
 
 /// Starts a command and the threads that look after it.
@@ -818,7 +874,7 @@ fn serve_job(
         st.detached_since = None;
         let previous = st.attached.replace(conn.clone());
         let reply = if attach {
-            Frame::Attached { stdin: st.stdin_taken, signals: st.signals }
+            Frame::Attached { stdin: st.stdin_taken }
         } else {
             Frame::Started { pid: job.pid }
         };
@@ -929,16 +985,6 @@ fn take_input(conn: &Conn, jobs: &Jobs, job: &Job, me: u64) {
                 }
                 drop(st);
                 job.changed.notify_all();
-            }
-            Ok(Some(Frame::Signal(signal))) => {
-                let mut st = lock(&job.state);
-                if st.conn != me {
-                    return;
-                }
-                st.signals += 1;
-                if st.exit.is_none() {
-                    kill_group(job.pid, signal);
-                }
             }
             Ok(Some(Frame::Release)) => return release(jobs, job),
             // Nothing else belongs in an exec: ignored.

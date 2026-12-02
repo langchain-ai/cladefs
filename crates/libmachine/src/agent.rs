@@ -750,6 +750,7 @@ impl Agent {
             what,
             reading: Mutex::new(()),
             writing: Mutex::new(Writing::default()),
+            next_signal: AtomicU64::new(1),
             current: Mutex::new(Current {
                 link: Some(Arc::from(session.link)),
                 generation: 0,
@@ -869,8 +870,6 @@ struct Writing {
     stdin_written: u64,
     /// Stdin was closed.
     closed: bool,
-    /// Every signal sent, in order.
-    signals: Vec<i32>,
     /// What a reconnect sends again, while it is being sent: frames written
     /// after wait for it, so that they follow it.
     replaying: Option<Arc<Replay>>,
@@ -1011,11 +1010,11 @@ impl Writing {
     }
 
     /// What to send again on a new connection to an agent that has taken
-    /// `stdin` bytes and `signals` signals: None if it lacks stdin no
-    /// longer kept, or claims more than was sent.
-    fn replay(&self, stdin: u64, signals: u64) -> Option<Vec<Frame>> {
+    /// `stdin` bytes: None if it lacks stdin no longer kept, or claims more
+    /// than was sent.
+    fn replay(&self, stdin: u64) -> Option<Vec<Frame>> {
         let kept_from = self.stdin_written - self.stdin.len() as u64;
-        if stdin < kept_from || stdin > self.stdin_written || signals > self.signals.len() as u64 {
+        if stdin < kept_from || stdin > self.stdin_written {
             return None;
         }
         let missing: Vec<u8> = self.stdin.range((stdin - kept_from) as usize..).copied().collect();
@@ -1024,7 +1023,6 @@ impl Writing {
         if self.closed {
             frames.push(Frame::Stdin(Vec::new()));
         }
-        frames.extend(self.signals[signals as usize..].iter().map(|&s| Frame::Signal(s)));
         Some(frames)
     }
 }
@@ -1084,6 +1082,10 @@ pub struct Process {
     reading: Mutex<()>,
     /// Held while writing a frame, and while taking up the command again.
     writing: Mutex<Writing>,
+    /// Monotonic nonzero sequence number for out-of-band `Frame::Signal`
+    /// requests so signals never wait behind `writing` or unread stdin and
+    /// retry idempotently across resets (board 13561).
+    next_signal: AtomicU64,
     current: Mutex<Current>,
     /// Signalled when `current`'s link goes, is replaced, or replacing it
     /// failed: the reader waits for that, never for the writing lock, which
@@ -1194,15 +1196,13 @@ impl Process {
                 deadline,
             )?;
             let replay = match s.recv_with_deadline(what, self.agent.timeout, deadline)? {
-                Frame::Attached { stdin, signals } => {
+                Frame::Attached { stdin } => {
                     if send_replay {
-                        w.replay(stdin, signals).ok_or_else(|| {
+                        w.replay(stdin).ok_or_else(|| {
                             Failure::Fatal(Error::ConnectionReset(format!(
-                                "{what}: the agent took {stdin} bytes of stdin and {signals} \
-                                 signals; this side wrote {} and sent {}, keeping the last {} \
-                                 bytes",
+                                "{what}: the agent took {stdin} bytes of stdin; this side wrote {} \
+                                 and kept the last {} bytes",
                                 w.stdin_written,
-                                w.signals.len(),
                                 w.stdin.len()
                             )))
                         })?
@@ -1318,11 +1318,46 @@ impl Process {
         self.send(&mut w, &Frame::Stdin(Vec::new()))
     }
 
-    /// Sends `signal` to its process group (once, even across resets).
+    /// Sends `signal` to its process group out of band on a connection of its
+    /// own (at most once across resets, never waiting behind unread stdin or
+    /// `self.writing`; board 13561).
     pub fn signal(&self, signal: i32) -> Result<()> {
-        let mut w = lock(&self.writing);
-        w.signals.push(signal);
-        self.send(&mut w, &Frame::Signal(signal))
+        {
+            let c = lock(&self.current);
+            if let Some(failed) = &c.failed {
+                return Err(failed.error());
+            }
+            if c.exit.is_some() {
+                return Ok(());
+            }
+        }
+        let seq = self.next_signal.fetch_add(1, Ordering::Relaxed);
+        let what = format!("signal {signal} ({})", self.what);
+        let request = Frame::Signal { id: self.id, seq, signal };
+        self.agent
+            .retrying(&what, self.agent.reconnect_budget(), || {
+                let s = self.agent.open(&what)?;
+                if s.instance != self.instance {
+                    return Err(Failure::Fatal(Error::ConnectionReset(format!(
+                        "{what}: the agent restarted, and with it the command is gone"
+                    ))));
+                }
+                s.send(&what, &request)?;
+                match s.recv(&what)? {
+                    Frame::Done => Ok(()),
+                    Frame::Error { errno, .. }
+                        if errno == ESRCH && lock(&self.current).exit.is_some() =>
+                    {
+                        Ok(())
+                    }
+                    Frame::Error { errno, message } if errno == ESRCH => {
+                        Err(Failure::Fatal(Error::ConnectionReset(format!("{what}: {message}"))))
+                    }
+                    Frame::Error { errno, message } => Err(guest_error(&what, errno, message)),
+                    other => Err(unexpected(&what, &other)),
+                }
+            })
+            .map_err(GaveUp::error)
     }
 
     /// Kills its process group (SIGKILL).
@@ -1413,14 +1448,48 @@ impl Process {
         }
     }
 
+    /// Releases the command out of band on a fresh connection when its
+    /// `Exec` connection is blocked on stdin backpressure (board 13561).
+    fn release_oob(&self, deadline: Instant) -> Result<()> {
+        let what = format!("release {}", self.what);
+        let budget =
+            deadline.saturating_duration_since(Instant::now()).min(self.agent.reconnect_budget());
+        let request = Frame::ReleaseJob { id: self.id };
+        self.agent
+            .retrying(&what, budget, || {
+                let s = self.agent.open_with_deadline(&what, Some(deadline))?;
+                if s.instance != self.instance {
+                    return Ok(());
+                }
+                s.send_with_deadline(&what, &request, self.agent.timeout, Some(deadline))?;
+                match s.recv_with_deadline(&what, self.agent.timeout, Some(deadline))? {
+                    Frame::Done => Ok(()),
+                    Frame::Error { errno, message } => Err(guest_error(&what, errno, message)),
+                    other => Err(unexpected(&what, &other)),
+                }
+            })
+            .map_err(GaveUp::error)
+    }
+
     /// Tells the agent the command is done with: it kills it if it runs,
     /// and forgets it. A command still running is taken up again to tell it
-    /// if its connection was reset; a finished one the agent forgets in time
-    /// anyway.
+    /// if its connection was reset; if its `Exec` connection is blocked on
+    /// unread stdin, releases out of band via `Frame::ReleaseJob` (board
+    /// 13561). A finished one the agent forgets in time anyway.
     fn release(&self) -> Result<()> {
         const RELEASE_TIMEOUT: Duration = Duration::from_secs(1);
         let deadline = Instant::now() + RELEASE_TIMEOUT;
-        let mut w = lock(&self.writing);
+        let finished = lock(&self.current).exit.is_some();
+        let mut w = match self.writing.try_lock() {
+            Ok(w) => w,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                if finished {
+                    return Ok(());
+                }
+                return self.release_oob(deadline);
+            }
+        };
         let replay_result = w.finish_replay_within(deadline);
         let finished = lock(&self.current).exit.is_some();
         let Some((link, generation)) = self.link()? else {
@@ -1428,7 +1497,8 @@ impl Process {
         };
         let send_release = match replay_result {
             Ok(()) => {
-                // A short wait for room: the agent reads its connection all along.
+                // A short wait for room: if stdin is backpressured, fall back
+                // to out-of-band `ReleaseJob` below.
                 write_frame(
                     DeadlineIo { link: &*link, default_timeout: None, deadline: Some(deadline) },
                     &Frame::Release,
@@ -1452,6 +1522,10 @@ impl Process {
                     .map_err(|e| self.lost(e))?;
                 }
                 Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut && !finished => {
+                drop(w);
+                self.release_oob(Instant::now() + RELEASE_TIMEOUT)
             }
             Err(e) => Err(self.lost(e)),
         }
@@ -1779,11 +1853,7 @@ mod tests {
             talk_then_reset(&[]),
             talk_then_reset(&[Frame::Started { pid: 7 }]),
             // Taken up again from where it was.
-            talk(&[
-                Frame::Attached { stdin: 0, signals: 0 },
-                Frame::Stdout(b"out".to_vec()),
-                exit(0),
-            ]),
+            talk(&[Frame::Attached { stdin: 0 }, Frame::Stdout(b"out".to_vec()), exit(0)]),
         ]);
         let out = a.exec(&Command::new("true")).unwrap();
         assert_eq!(out.stdout, b"out");
@@ -1901,15 +1971,8 @@ mod tests {
             ]),
             // Refused once (the guest is taking a transport reset).
             Plan::Refuse(refused),
-            talk_then_reset(&[
-                Frame::Attached { stdin: 0, signals: 0 },
-                Frame::Stdout(b"d".to_vec()),
-            ]),
-            talk(&[
-                Frame::Attached { stdin: 0, signals: 0 },
-                Frame::Stderr(b"F".to_vec()),
-                exit(0),
-            ]),
+            talk_then_reset(&[Frame::Attached { stdin: 0 }, Frame::Stdout(b"d".to_vec())]),
+            talk(&[Frame::Attached { stdin: 0 }, Frame::Stderr(b"F".to_vec()), exit(0)]),
         ]);
         let p = a.spawn(&Command::new("sh")).unwrap();
         let out = p.wait().unwrap();
@@ -1922,8 +1985,9 @@ mod tests {
         assert_eq!(dial.sent(2).last(), Some(&Frame::Release));
     }
 
-    /// Stdin written and signals sent that the agent had not taken when
-    /// the connection was reset are sent again, each once.
+    /// Stdin written that the agent had not taken when the connection was
+    /// reset is sent again, once; signals go out of band on their own
+    /// connection (board 13561).
     #[test]
     fn stdin_and_signals_are_sent_again_from_what_the_agent_took() {
         let started = says(&[Frame::Started { pid: 1 }]);
@@ -1937,7 +2001,9 @@ mod tests {
             // Room for the exec and the first write only.
             Plan::Talk { bytes: started, then: None, writable: Some(first) },
             // The agent took "a" of "ab".
-            talk(&[Frame::Attached { stdin: 1, signals: 0 }]),
+            talk(&[Frame::Attached { stdin: 1 }]),
+            // Out-of-band signal on its own connection.
+            talk(&[Frame::Done]),
         ]);
         let p = a.spawn(&Command::new("cat")).unwrap();
         p.write_stdin(b"ab").unwrap();
@@ -1951,10 +2017,10 @@ mod tests {
             [
                 Frame::Attach { id, stdout: 0, stderr: 0 },
                 Frame::Stdin(b"bcd".to_vec()),
-                Frame::Signal(15),
                 Frame::Stdin(Vec::new()),
             ]
         );
+        assert_eq!(dial.sent(2), [Frame::Signal { id, seq: 1, signal: 15 }]);
     }
 
     /// A reconnect's replay goes out while the process's output is read:
@@ -1969,8 +2035,7 @@ mod tests {
         // The client's preamble and its Attach, then the replay waits for
         // the output to have been read.
         let attach = 8 + Frame::Attach { id: 0, stdout: 0, stderr: 0 }.encode().len();
-        let attached =
-            says(&[Frame::Attached { stdin: 0, signals: 0 }, Frame::Stdout(b"out".to_vec())]);
+        let attached = says(&[Frame::Attached { stdin: 0 }, Frame::Stdout(b"out".to_vec())]);
         let read = attached.len();
         let mut bytes = attached;
         bytes.extend(exit(0).encode());
@@ -2004,23 +2069,20 @@ mod tests {
     #[test]
     fn what_is_sent_again() {
         let mut w = Writing::default();
-        assert_eq!(w.replay(0, 0), Some(vec![]));
+        assert_eq!(w.replay(0), Some(vec![]));
         w.record_stdin(b"hello");
-        w.signals.push(2);
-        w.signals.push(15);
-        assert_eq!(w.replay(2, 1), Some(vec![Frame::Stdin(b"llo".to_vec()), Frame::Signal(15)]));
+        assert_eq!(w.replay(2), Some(vec![Frame::Stdin(b"llo".to_vec())]));
         w.closed = true;
-        assert_eq!(w.replay(5, 2), Some(vec![Frame::Stdin(Vec::new())]));
-        assert_eq!(w.replay(6, 0), None, "more stdin than was written");
-        assert_eq!(w.replay(0, 3), None, "more signals than were sent");
+        assert_eq!(w.replay(5), Some(vec![Frame::Stdin(Vec::new())]));
+        assert_eq!(w.replay(6), None, "more stdin than was written");
         // Only the last STDIN_KEPT bytes are kept.
         let mut w = Writing::default();
         for _ in 0..3 {
             w.record_stdin(&vec![1; STDIN_KEPT]);
         }
         let kept_from = 2 * STDIN_KEPT as u64;
-        assert_eq!(w.replay(kept_from - 1, 0), None);
-        let frames = w.replay(kept_from, 0).unwrap();
+        assert_eq!(w.replay(kept_from - 1), None);
+        let frames = w.replay(kept_from).unwrap();
         assert_eq!(frames.len(), STDIN_KEPT / CHUNK);
         assert!(frames.iter().all(|f| *f == Frame::Stdin(vec![1; CHUNK])));
     }
@@ -2040,7 +2102,7 @@ mod tests {
                 then: None,
                 writable: Some(exec),
             },
-            talk(&[Frame::Attached { stdin: 0, signals: 0 }]),
+            talk(&[Frame::Attached { stdin: 0 }]),
         ]);
         drop(a.spawn(&Command::new("sleep")).unwrap());
         assert!(matches!(dial.sent(1)[..], [Frame::Attach { .. }, Frame::Release]));
@@ -2066,7 +2128,11 @@ mod tests {
         let (a, dial) = agent(vec![Plan::Talk { bytes, then: None, writable: None }]);
         let err = a.ping().unwrap_err();
         assert!(
-            matches!(err, Error::Agent(ref m) if m.contains("version 1") && m.contains("version 3")),
+            matches!(
+                err,
+                Error::Agent(ref m)
+                    if m.contains("version 1") && m.contains(&format!("version {PROTOCOL_VERSION}"))
+            ),
             "{err}"
         );
         assert_eq!(dial.dials(), 1);
@@ -2195,11 +2261,14 @@ mod tests {
 
     #[test]
     fn process_events_in_order_then_none() {
-        let (a, dial) = agent(vec![talk(&[
-            Frame::Started { pid: 42 },
-            Frame::Stdout(b"a".to_vec()),
-            Frame::Exit(Exit::Signal(9)),
-        ])]);
+        let (a, dial) = agent(vec![
+            talk(&[
+                Frame::Started { pid: 42 },
+                Frame::Stdout(b"a".to_vec()),
+                Frame::Exit(Exit::Signal(9)),
+            ]),
+            talk(&[Frame::Done]),
+        ]);
         let p = a.spawn(&Command::new("cat")).unwrap();
         assert_eq!(p.pid(), 42);
         p.write_stdin(b"in").unwrap();
@@ -2212,10 +2281,68 @@ mod tests {
         assert_eq!(p.wait().unwrap().status, killed);
         let sent = dial.sent(0);
         assert!(matches!(&sent[0], Frame::Exec { request, .. } if request.stdin));
-        assert_eq!(
-            sent[1..],
-            [Frame::Stdin(b"in".to_vec()), Frame::Stdin(Vec::new()), Frame::Signal(9)]
+        let id = exec_id(&sent[0]);
+        assert_eq!(sent[1..], [Frame::Stdin(b"in".to_vec()), Frame::Stdin(Vec::new())]);
+        assert_eq!(dial.sent(1), [Frame::Signal { id, seq: 1, signal: 9 }]);
+    }
+
+    /// Board 13561: `Process::signal` and `Process::kill` must succeed
+    /// immediately out of band even while another thread is blocked inside
+    /// `Process::write_stdin` on a backpressured exec connection.
+    #[test]
+    fn signal_and_kill_bypass_blocked_stdin() {
+        let exec_len =
+            8 + Frame::Exec { id: 0, request: Command::new("sleep").request(true) }.encode().len();
+        let bytes = says(&[Frame::Started { pid: 77 }, Frame::Exit(Exit::Signal(9))]);
+        let read_to_unblock = bytes.len();
+        let (a, dial) = agent(vec![
+            // Blocks writes past the `Exec` frame until the client reads `Exit`.
+            Plan::Gated { bytes, free: exec_len, read: read_to_unblock },
+            talk(&[Frame::Done]),
+            talk(&[Frame::Done]),
+        ]);
+        let p = Arc::new(a.spawn(&Command::new("sleep")).unwrap());
+        let writer = {
+            let p = p.clone();
+            std::thread::spawn(move || p.write_stdin(b"blocked-stdin-payload"))
+        };
+        // Give the writer thread a moment to acquire `writing` and park on the gate.
+        std::thread::sleep(Duration::from_millis(30));
+
+        // Signal and kill MUST succeed immediately without waiting for `write_stdin`.
+        let start = Instant::now();
+        p.signal(15).unwrap();
+        p.kill().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "signal/kill waited behind blocked stdin"
         );
+
+        // Once the guest dies and sends Exit, reading unblocks the gate and writer finishes.
+        let output = p.wait().unwrap();
+        assert_eq!(output.status, ExitStatus { code: None, signal: Some(9) });
+        writer.join().unwrap().unwrap();
+
+        let id = exec_id(&dial.sent(0)[0]);
+        assert_eq!(dial.sent(1), [Frame::Signal { id, seq: 1, signal: 15 }]);
+        assert_eq!(dial.sent(2), [Frame::Signal { id, seq: 2, signal: 9 }]);
+    }
+
+    /// Board 13561: an out-of-band signal whose connection resets retries with
+    /// the same `(id, seq, signal)` so the agent delivers it at most once.
+    #[test]
+    fn signal_retries_idempotently_across_reset_with_same_seq() {
+        let (a, dial) = agent(vec![
+            talk(&[Frame::Started { pid: 9 }]),
+            // First signal dial resets before replying Done.
+            talk_then_reset(&[]),
+            talk(&[Frame::Done]),
+        ]);
+        let p = a.spawn(&Command::new("sleep")).unwrap();
+        p.signal(15).unwrap();
+        let id = exec_id(&dial.sent(0)[0]);
+        assert_eq!(dial.sent(1), [Frame::Signal { id, seq: 1, signal: 15 }]);
+        assert_eq!(dial.sent(2), [Frame::Signal { id, seq: 1, signal: 15 }]);
     }
 
     #[test]
@@ -2338,7 +2465,7 @@ mod tests {
         // Connection 1 accepts preamble (8 bytes) + Attach frame (29 bytes), then blocks on
         // the replayed Stdin frame until a timeout is set (just as VsockStream blocks on 0 credit).
         let conn1 = Arc::new(StallingWriteLink {
-            bytes: says(&[Frame::Attached { stdin: 0, signals: 0 }, Frame::Stdout(b"hi".to_vec())]),
+            bytes: says(&[Frame::Attached { stdin: 0 }, Frame::Stdout(b"hi".to_vec())]),
             pos: Mutex::new(0),
             block_after: 8 + Frame::Attach { id: 0, stdout: 0, stderr: 0 }.encode().len(),
             written: Mutex::new(0),
@@ -2675,7 +2802,7 @@ mod tests {
             was_read: Condvar::new(),
         };
         let trickle = Arc::new(TrickleHandshakeLink {
-            bytes: says(&[Frame::Attached { stdin: 0, signals: 0 }]),
+            bytes: says(&[Frame::Attached { stdin: 0 }]),
             delay: Duration::from_millis(200),
             state: Mutex::new((0, None, false)),
             changed: Condvar::new(),
