@@ -48,6 +48,10 @@ pub struct Daemon {
     pub(super) control_serving: AtomicBool,
     /// Whether the daemon is draining (`drain`).
     pub(super) draining: watch::Sender<bool>,
+    /// Active VM socket accept loops counted for drain so `drain_daemon` waits until every
+    /// listening socket is actually closed (required on macOS where `shutdown(2)` on a listener is
+    /// a no-op; board 13065, board 15191).
+    pub(super) accepting_work: drain::Work,
     /// Active VM connections counted for drain.
     pub(super) connections_work: drain::Work,
     /// Active control API calls counted for drain.
@@ -160,6 +164,7 @@ impl Daemon {
             reported: watch::channel(false).0,
             control_serving: AtomicBool::new(false),
             draining: watch::channel(false).0,
+            accepting_work: drain::Work::new(),
             connections_work: drain::Work::new(),
             calls_work: drain::Work::new(),
             cleanup_work: drain::Work::new(),
@@ -401,10 +406,16 @@ impl Daemon {
     #[cfg(not(madsim))]
     pub fn serve_vm_socket(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
         use anyhow::Context;
+        let Some(accepting) = self.accepting_work.begin(self) else {
+            return Ok(());
+        };
         let listener = crate::bind_owner_only(socket)
             .with_context(|| format!("listening at {}", socket.display()))?;
         let serving = Arc::clone(self);
-        crate::run::thread("cladefsd vms", move || server::serve_on(&serving, listener))?;
+        crate::run::thread("cladefsd vms", move || {
+            server::serve_on(&serving, listener);
+            drop(accepting);
+        })?;
         Ok(())
     }
 

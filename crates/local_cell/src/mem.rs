@@ -502,9 +502,13 @@ impl File for MemDiskFile {
 
     fn write_at(&self, buf: &[u8], offset: u64) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let len = state.fs.data(self.inode)?.len() as u64;
-        let end = (offset + buf.len() as u64).max(len);
-        state.fits(host_disk::counted(end) - host_disk::counted(len))?;
+        let before = host_disk::counted(state.fs.stat(self.inode)?.allocated);
+        let after = host_disk::counted(state.fs.allocated_after_write(
+            self.inode,
+            offset,
+            buf.len() as u64,
+        )?);
+        state.fits(after.saturating_sub(before))?;
         state.spend()?;
         state.fs.write(self.inode, offset, buf)?;
         state.io.written += buf.len() as u64;
@@ -600,14 +604,32 @@ mod tests {
         dir.link("d/f", "d/g").unwrap();
         assert_eq!(sample(), Sample { size: 4 * G, free: 2 * G, used: 2 * G });
         // Past it by a byte, the write is refused whole; within its last granule, not.
-        assert!(full(file.write_at(&[2; 1], 3 * G)));
+        // Sparse extensions leave intermediate blocks as unallocated holes (board 15001, board
+        // 15491), so test both sparse writes (leaving a hole free) and filling up to capacity.
+        assert!(full(file.write_at(&vec![2; (2 * G + 1) as usize], G)));
         assert_eq!(file.size().unwrap(), 100);
+        // Writing 1 byte at 3*G - 1 allocates only granule 2, leaving granule 1 as a free hole.
         file.write_at(&[3; 1], 3 * G - 1).unwrap();
+        assert_eq!(sample().free, G);
+        // Attempting to fill granule 1 AND allocate past capacity is refused; filling just
+        // granule 1 uses the last free granule cleanly.
+        assert!(full(file.write_at(&vec![3; (2 * G) as usize], G + 1)));
+        file.write_at(&[3; 1], G).unwrap();
         assert_eq!(sample().free, 0);
         // Full, it makes nothing, but rewrites what it holds.
         assert!(full(dir.create("d/h", false).map(drop)));
         assert!(full(dir.create_dir("e")));
         file.write_at(&[4; 100], 0).unwrap();
+        // Punching a hole frees a granule; consuming it via another file makes refilling the hole
+        // return ENOSPC, and removing that file lets the hole refill cleanly.
+        file.punch(G, G).unwrap();
+        assert_eq!(sample().free, G);
+        dir.replace("d/h", &[9; 1]).unwrap();
+        assert_eq!(sample().free, 0);
+        assert!(full(file.write_at(&[5; 1], G)));
+        dir.remove("d/h").unwrap();
+        file.write_at(&[5; 1], G).unwrap();
+        assert_eq!(sample().free, 0);
         // What goes frees its room.
         dir.remove("d/g").unwrap();
         assert_eq!(sample().free, 0, "still at a name");

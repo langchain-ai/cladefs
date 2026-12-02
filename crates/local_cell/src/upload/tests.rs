@@ -821,6 +821,9 @@ async fn gathers_take_what_may_upload_at_once() {
         cell.close_segment().unwrap();
         cell.commit(None).await.unwrap();
     }
+    // Wait for background segment framing to finish before exercising `shared.gather` (board
+    // 15537).
+    cell.wait_framed().await.unwrap();
     let shared = &uploader.shared;
     let writer = shared.writer.lock().unwrap().clone().unwrap();
     let mut in_flight = InFlight::default();

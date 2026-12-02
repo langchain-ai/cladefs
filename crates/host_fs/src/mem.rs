@@ -318,6 +318,35 @@ impl Fs {
         used
     }
 
+    /// The allocated bytes `inode` would hold after writing `len` bytes at `offset` (accounting
+    /// for both newly filled holes and sparse extension blocks that remain holes; board 15491).
+    pub fn allocated_after_write(&self, inode: u64, offset: u64, len: u64) -> io::Result<u64> {
+        let file = match self.inodes.get(&inode) {
+            Some(Inode::File(file)) => file,
+            Some(Inode::Dir(_)) => return Err(io::Error::from_raw_os_error(libc::EISDIR)),
+            None => return Err(io::Error::from_raw_os_error(libc::ENOENT)),
+        };
+        if len == 0 {
+            return Ok(file.allocated());
+        }
+        let end =
+            offset.checked_add(len).ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let old_blocks = (file.data.len() as u64).div_ceil(HOLE);
+        let new_blocks = old_blocks.max(end.div_ceil(HOLE));
+        let w_start = offset / HOLE;
+        let w_end = end.div_ceil(HOLE);
+        let old_holes = file.holes.range(..old_blocks).count() as u64;
+        let filled_old_holes = if w_start < old_blocks {
+            file.holes.range(w_start..w_end.min(old_blocks)).count() as u64
+        } else {
+            0
+        };
+        let ext_overlap = new_blocks.min(w_end).saturating_sub(old_blocks.max(w_start));
+        let new_ext_holes = (new_blocks - old_blocks).saturating_sub(ext_overlap);
+        let total_holes = (old_holes - filled_old_holes) + new_ext_holes;
+        Ok((new_blocks - total_holes) * HOLE)
+    }
+
     fn change(&mut self, dir: u64, change: DirChange) -> io::Result<()> {
         let dir = self.dir(dir)?;
         change.apply(&mut dir.entries);

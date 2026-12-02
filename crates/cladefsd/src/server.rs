@@ -143,6 +143,13 @@ fn serve_as(
     stop: Arc<StopAccepting>,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
+    let Some(_accepting_work) = daemon.accepting_work.begin(daemon) else {
+        return;
+    };
+    // Keep drop order `_accepting` -> `listener` -> `_accepting_work`: `_accepting` removes the
+    // raw fd from `daemon.accepting` while `listener` is still open, `listener` then closes the
+    // listening socket, and `_accepting_work` finally wakes `drain_daemon` (board 15191).
+    let listener = listener;
     // cladefs: until the daemon drains, which stops it (TASK-141.4); dropped before it.
     let _accepting = Accepting::new(daemon, &listener, &stop);
     if let Err(err) = listener.set_nonblocking(true) {

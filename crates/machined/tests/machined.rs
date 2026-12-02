@@ -650,10 +650,9 @@ async fn tcp_takes_callers_of_its_client_ca_alone() {
 }
 
 /// `Server::shutdown` must still drain `cladefsd` even if the machined Unix socket file was
-/// already unlinked before shutdown; currently `std::fs::remove_file(socket)?` returns early
-/// with `NotFound` and skips `self.cladefs.stop(CLADEFS_DRAIN)`.
+/// already unlinked before shutdown, or if unlinking it fails with a non-`NotFound` error (board
+/// 15191).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 15191: Server::shutdown skips draining cladefsd when Unix socket is already absent"]
 async fn shutdown_still_drains_cladefsd_when_socket_already_removed() {
     let scratch = tempfile::tempdir().unwrap();
     let kernel = scratch.path().join("kernel");
@@ -677,6 +676,29 @@ async fn shutdown_still_drains_cladefsd_when_socket_already_removed() {
     assert!(
         res.is_ok(),
         "shutdown should tolerate an already-absent Unix socket instead of returning an error: {res:?}"
+    );
+}
+
+/// Non-`NotFound` Unix socket removal errors (e.g., `EISDIR`) must STILL drain `cladefsd` before
+/// surfacing the removal error (board 15191).
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_still_drains_cladefsd_when_socket_removal_fails() {
+    let scratch = tempfile::tempdir().unwrap();
+    let kernel = scratch.path().join("kernel");
+    std::fs::write(&kernel, b"k").unwrap();
+    let mut daemon = Daemon::start(&[("kernel", &kernel)]).await;
+    let socket = daemon.socket.clone();
+    let cladefs_vm_socket = daemon._dir.path().join("state/vsock/cladefs");
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::create_dir(&socket).unwrap();
+    let res = daemon.server.take().unwrap().shutdown().await;
+    assert!(
+        std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_err(),
+        "embedded cladefsd VM-process socket stayed open after non-NotFound socket unlink error"
+    );
+    assert!(
+        res.is_err(),
+        "shutdown must still surface a non-NotFound socket unlink error after draining cladefsd"
     );
 }
 

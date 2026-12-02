@@ -623,7 +623,10 @@ mod tests {
         assert_eq!(id1, id2);
 
         // On Linux 6.9+, `identity` uses `pidfs` (`ProcessIdentity::Pidfs`).
+        // SAFETY: `libc::statfs` is a C POD struct where all-zeros is a valid initial value.
         let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd1` is a live owned file descriptor and `&mut fs` points to valid writable
+        // `libc::statfs` storage.
         assert_eq!(unsafe { libc::fstatfs(fd1.as_raw_fd(), &mut fs) }, 0);
         if fs.f_type as libc::c_long == PIDFS_MAGIC {
             assert!(matches!(id1, ProcessIdentity::Pidfs(_)));

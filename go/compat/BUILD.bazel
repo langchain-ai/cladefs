@@ -18,6 +18,11 @@ go_test(
         "//go:compat.sh",
         "//go:go.mod",
         "//go:go.sum",
+        "@go_default_sdk//:bin/go",
+        "@go_default_sdk//:files",
     ],
+    env = {
+        "BAZEL_GO_BIN": "$(rlocationpath @go_default_sdk//:bin/go)",
+    },
     tags = ["external", "local"],
 )

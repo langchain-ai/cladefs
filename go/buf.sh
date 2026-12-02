@@ -8,4 +8,4 @@
 #   go/buf.sh ARGS...
 set -euo pipefail
 
-exec go run github.com/bufbuild/buf/cmd/buf@v1.75.0 "$@"
+exec "${GO:-go}" run github.com/bufbuild/buf/cmd/buf@v1.75.0 "$@"

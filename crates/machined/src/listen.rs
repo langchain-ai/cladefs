@@ -167,12 +167,24 @@ impl Server {
             }
         }
         if let Some(socket) = &self.socket {
-            std::fs::remove_file(socket)?;
+            match std::fs::remove_file(socket) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    log::warn!("machined: removing Unix socket {}: {e}", socket.display());
+                    if failed.is_none() {
+                        failed = Some(e);
+                    }
+                }
+            }
         }
         // Its cells closed and their commits uploaded, once no machine has one open.
         log::info!("machined: draining cladefs's daemon");
         if let Err(e) = self.cladefs.stop(CLADEFS_DRAIN).await {
-            failed = Some(io::Error::other(format!("draining cladefs's daemon: {e:#}")));
+            log::warn!("machined: draining cladefs's daemon: {e:#}");
+            if failed.is_none() {
+                failed = Some(io::Error::other(format!("draining cladefs's daemon: {e:#}")));
+            }
         }
         failed.map_or(Ok(()), Err)
     }

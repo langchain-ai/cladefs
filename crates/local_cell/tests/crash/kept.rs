@@ -42,6 +42,9 @@ pub const KEPT_ROUNDS: u64 = 100;
 /// How many rounds of cut openings the test runs.
 pub const CUT_ROUNDS: u64 = 30;
 
+/// How many segments go between checkpoints in [`Host::open`].
+const CHECKPOINT_EVERY: u64 = 4;
+
 /// What the bucket's URL is to the cell's description; the rounds hand the uploader the bucket.
 const URL: &str = "memory:///kept";
 
@@ -98,7 +101,7 @@ impl Host {
         // relocating, its oracle collapsing their commits (`sim`'s `applied`).
         let options = upload::Options {
             interval,
-            checkpoint_every: 4,
+            checkpoint_every: CHECKPOINT_EVERY,
             relocate: false,
             ..upload::Options::default()
         };
@@ -123,12 +126,28 @@ impl Host {
     }
 }
 
+/// Progress of the background collector passes, shared with [`Cut`] so waiters stop immediately
+/// if a pass is cut or fails.
+#[derive(Clone, Copy, Default)]
+struct PassProgress {
+    started: u64,
+    completed: u64,
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Wake {
+    seq: u64,
+    stop: bool,
+}
+
 /// The host's bucket, as its collector reaches it: its first so many requests go, and none after,
 /// which never complete, as a dead host's do not. A failing request would be no cut: a pass
 /// retries what fails for ever.
 struct Cut {
     bucket: Arc<RoutedBucket>,
     left: AtomicU64,
+    progress: tokio::sync::watch::Sender<PassProgress>,
 }
 
 impl Cut {
@@ -148,6 +167,9 @@ impl Cut {
         request: impl Future<Output = T> + Send,
     ) -> impl Future<Output = T> + Send {
         let goes = self.goes();
+        if !goes {
+            self.progress.send_modify(|p| p.stopped = true);
+        }
         async move {
             if !goes {
                 std::future::pending::<()>().await;
@@ -212,14 +234,39 @@ impl bucket_cell::Bucket for Cut {
     }
 }
 
-/// Passes of the collector over `cut`, one every `interval`, on a thread of their own, as the
-/// host's collector's, for as long as the host lives: until the pass going is cut, or the host
-/// crashes, which aborts them ([`Passes::abort`]).
+/// Passes of the collector over `cut`, one every `interval` (or sooner when woken after an upload
+/// supersedes a checkpoint, so `deleted` comes from what the rounds do rather than CPU speed
+/// against wall-clock sleeps; board 5456, board 15492), on a thread of their own, as the host's
+/// collector's, for as long as the host lives: until the pass going is cut, or the host crashes,
+/// which aborts them ([`Passes::abort`]).
 struct Passes {
     /// What the passes done deleted.
     done: Arc<AtomicU64>,
+    wake: Arc<(std::sync::Mutex<Wake>, std::sync::Condvar)>,
+    progress: tokio::sync::watch::Receiver<PassProgress>,
     abort: futures::future::AbortHandle,
     thread: std::thread::JoinHandle<Result<Result<(), String>, futures::future::Aborted>>,
+}
+
+#[derive(Clone)]
+struct PassWaiter {
+    wake: Arc<(std::sync::Mutex<Wake>, std::sync::Condvar)>,
+    progress: tokio::sync::watch::Receiver<PassProgress>,
+}
+
+impl PassWaiter {
+    /// Wakes the collector and waits for one full pass started after this call to finish,
+    /// returning immediately if `Cut` already stopped the collector or cuts that pass.
+    async fn wait_pass(&self) {
+        let mut rx = self.progress.clone();
+        let target = rx.borrow().started + 1;
+        {
+            let (lock, cvar) = &*self.wake;
+            lock.lock().unwrap().seq += 1;
+            cvar.notify_all();
+        }
+        let _ = rx.wait_for(|p| p.stopped || p.completed >= target).await;
+    }
 }
 
 impl Passes {
@@ -227,26 +274,60 @@ impl Passes {
         let (abort, registration) = futures::future::AbortHandle::new_pair();
         let done = Arc::<AtomicU64>::default();
         let doing = done.clone();
+        let wake = Arc::new((std::sync::Mutex::new(Wake::default()), std::sync::Condvar::new()));
+        let waiting = wake.clone();
+        let progress_tx = cut.progress.clone();
+        let progress = cut.progress.subscribe();
         // Made on its thread: the passes' future, which the thread alone polls, need not be Send.
         let thread = std::thread::spawn(move || {
             let passes = async move {
                 for holder in 100.. {
+                    let seen = {
+                        let guard = waiting.0.lock().unwrap();
+                        if guard.stop {
+                            progress_tx.send_modify(|p| p.stopped = true);
+                            return Ok(());
+                        }
+                        guard.seq
+                    };
+                    progress_tx.send_modify(|p| p.started += 1);
                     let pass = collector::collect(&*cut, holder).await;
-                    let report = pass.map_err(|err| format!("pass {holder}: {err}"))?;
+                    let report = match pass {
+                        Ok(report) => report,
+                        Err(err) => {
+                            progress_tx.send_modify(|p| p.stopped = true);
+                            return Err(format!("pass {holder}: {err}"));
+                        }
+                    };
                     doing.fetch_add(report.deleted as u64, SeqCst);
-                    // The thread's alone: the passes wait for nothing else on it.
-                    std::thread::sleep(interval);
+                    progress_tx.send_modify(|p| p.completed += 1);
+                    let (lock, cvar) = &*waiting;
+                    let guard = lock.lock().unwrap();
+                    if !guard.stop && guard.seq == seen {
+                        let _ = cvar.wait_timeout(guard, interval).unwrap();
+                    }
                 }
                 unreachable!("passes for ever")
             };
             futures::executor::block_on(futures::future::Abortable::new(passes, registration))
         });
-        Self { done, abort, thread }
+        Self { done, wake, progress, abort, thread }
+    }
+
+    fn waiter(&self) -> PassWaiter {
+        PassWaiter { wake: self.wake.clone(), progress: self.progress.clone() }
     }
 
     /// The host dies with its collector: what its pass going did so far stays in the bucket.
     /// Returns how many objects the passes done deleted; or how a pass failed.
     fn abort(self) -> Result<u64, String> {
+        {
+            let (lock, cvar) = &*self.wake;
+            let mut guard = lock.lock().unwrap();
+            guard.stop = true;
+            guard.seq += 1;
+            cvar.notify_all();
+        }
         self.abort.abort();
         if let Ok(failed) = self.thread.join().unwrap() {
             failed?;
@@ -295,17 +376,58 @@ async fn crashed(
     let mut epochs = vec![Model::default(); first + 1];
     // cladefs: a pass's read of its cell's head, a GET, one more.
     let most = 401;
-    let cut = Arc::new(Cut { bucket: host.bucket(), left: rng.random_range(0..most).into() });
+    let (progress_tx, _) = tokio::sync::watch::channel(PassProgress::default());
+    let cut = Arc::new(Cut {
+        bucket: host.bucket(),
+        left: rng.random_range(0..most).into(),
+        progress: progress_tx,
+    });
     let passes = Passes::start(cut.clone(), interval);
+    let waiter = passes.waiter();
     dir.fail_after(Some(rng.random_range(0..600)));
-    // At a random step among its first: a burst, its commit spanning segments, and the uploader
-    // asked to upload it, waited for until it is acknowledged (board 1738, board 1852).
-    let at = rng.random_range(0..20);
+    // At two random steps early in the workload: a burst whose commit spans segments, waited for
+    // until uploaded and checkpointed; after the second burst supersedes the first checkpoint,
+    // wait for a collector pass (unless cut) so `deleted` comes from what the rounds do rather
+    // than CPU speed against wall-clock sleeps (board 1738, board 1852, board 5456, board 15492).
+    let first_at = rng.random_range(0..20);
+    let second_at = first_at + rng.random_range(1..=10);
+    let steps = [first_at, second_at];
+    let seen_checkpoint = Arc::new(std::sync::Mutex::new(None::<(u64, u64)>));
+    let bucket_for_ack = host.bucket();
     let acknowledge = |epoch| {
         let uploaded = uploader.uploaded(epoch);
-        async move { Ok(uploaded.await?) }.boxed()
+        let waiter = waiter.clone();
+        let seen_checkpoint = seen_checkpoint.clone();
+        let bucket = bucket_for_ack.clone();
+        async move {
+            uploaded.await?;
+            let prev = *seen_checkpoint.lock().unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let mut latest = prev;
+            while std::time::Instant::now() < deadline {
+                let head = bucket_cell::head::get(&*bucket, CELL).await.ok().flatten();
+                let current = head.as_ref().and_then(|h| h.checkpoint);
+                if current.is_some() && current != prev {
+                    latest = current;
+                    break;
+                }
+                let since = prev.map_or(0, |(seg, _)| seg + 1);
+                if head.as_ref().is_none_or(|h| h.end.saturating_sub(since) < CHECKPOINT_EVERY) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            if latest != prev {
+                *seen_checkpoint.lock().unwrap() = latest;
+            }
+            if prev.is_some() {
+                waiter.wait_pass().await;
+            }
+            Ok(())
+        }
+        .boxed()
     };
-    let uploading: Uploading<'_> = (at, &acknowledge);
+    let uploading: Uploading<'_> = (&steps, &acknowledge);
     let (durable, _) =
         workload_uploading(rng, &cell, &mut epochs, (Model::default(), first), Some(uploading))
             .await;

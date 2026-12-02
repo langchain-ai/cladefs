@@ -5249,22 +5249,29 @@ pub(super) mod target {
             });
         }
 
-        /// Review 355 #2092-#2094, Review 356 #2103-#2104 & Review 357 #2108-#2110:
-        /// - #2092 & #2109: an unanswered outgoing hand-over leaves a durable `MARKER` on disk
-        ///   while `entry.migrating == None`; `finish_accepted` and `release` must defer with
-        ///   `UNAVAILABLE` (without opening the bucket or deleting acceptance) until the onward
-        ///   hand-over resolves, and once `MARKER` clears (refused onward hand-over),
-        ///   `finish_accepted` transfers staged promotion ownership to this host's incarnation.
-        /// - #2093, #2103 & #2110: a live guest writer (`Claim::Writer`) must NOT block
-        ///   `finish_accepted` with `EBUSY`, AND `finish_accepted` must still transfer a real
-        ///   staged `Head::promoting` from the source incarnation to `host.incarnation()` and
-        ///   finalize any `Receiving` journal entry.
-        /// - #2104: `release` must durably finalize a `Receiving` journal entry to `None` before
-        ///   deleting the acceptance record even while a `Claim::Writer` opening attempt is held.
-        /// - #2108: `promote::hold_for_promote` acquires `taking(child)` before `hold_cell_alone`
-        ///   so `finish_accepted` and `release` cannot race `host.retire` and recreate a promoted
-        ///   cell's retired journal entry; an already-flipped bucket-backed directory also causes
-        ///   `note_taken_held` to return `Ok(None)`.
+        /// Review 355 #2092-#2094, Review 356 #2103-#2104, Review 357 #2108-#2110, Review 358
+        /// #2114-#2116 & #2119, and Review 359 #2120-#2121:
+        /// - #2092, #2109, #2116 & #2120: an unanswered outgoing hand-over leaves a durable
+        ///   `MARKER` on disk while `entry.migrating == None`; `finish_accepted` must defer with
+        ///   `UNAVAILABLE` (without opening the bucket) until the onward hand-over resolves,
+        ///   whereas finalized `release` (`migrating == None`) must still succeed and remove
+        ///   `accepted/<migration>` without reading or altering `MARKER` (even if corrupt); once
+        ///   `MARKER` clears (refused onward hand-over), `finish_accepted` transfers staged
+        ///   promotion ownership to this host's incarnation.
+        /// - #2093, #2103, #2110 & #2115: a live guest writer (`Claim::Writer`) must NOT block
+        ///   `finish_accepted` with `EBUSY`, an unreadable/corrupt description defers with
+        ///   `UNAVAILABLE`, and with a valid ephemeral description `finish_accepted` transfers a
+        ///   real staged `Head::promoting` from the source incarnation to `host.incarnation()` and
+        ///   finalizes any `Receiving` journal entry.
+        /// - #2104, #2119 & #2121: `release` must durably finalize a `Receiving` journal entry to
+        ///   `None` before deleting acceptance even while `Claim::Writer` is held, and a duplicate
+        ///   `finish_accepted` paused after reading `accepted_cell` must not recreate an
+        ///   already-released acceptance record.
+        /// - #2108 & #2114: `promote::hold_for_promote` requires a readable cell ID and acquires
+        ///   `taking(child)` before `hold_cell_alone` so `finish_accepted` and `release` cannot
+        ///   race `host.retire` and recreate a promoted cell's retired journal entry; an
+        ///   already-flipped bucket-backed directory also causes `note_taken_held` to return
+        ///   `Ok(None)`.
         /// - #2094: if `refuse` fails partway during `retire`, it must still clear `active` and
         ///   record `Failed` so `WaitEphemeralHandOver` does not strand waiting forever.
         #[test]

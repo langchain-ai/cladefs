@@ -155,6 +155,14 @@ impl Entry {
     }
 }
 
+/// Guarded machine table and shutdown state so [`Machines::close`] atomically rejects concurrent
+/// and subsequent machine creation, insertion, startup, and restoration (board 15108).
+#[derive(Default)]
+struct Entries {
+    map: BTreeMap<String, Arc<Entry>>,
+    closed: bool,
+}
+
 /// Every machine.
 pub(crate) struct Machines {
     images: PathBuf,
@@ -163,7 +171,7 @@ pub(crate) struct Machines {
     /// Where the daemon serves helpers, as VM processes (its VM-process wire).
     cladefs_socket: PathBuf,
     vsock_dir: PathBuf,
-    entries: Mutex<BTreeMap<String, Arc<Entry>>>,
+    entries: Mutex<Entries>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
 }
@@ -246,6 +254,7 @@ impl Machines {
     /// The machine named `name`.
     pub(crate) fn get(&self, name: &str) -> Result<Arc<Entry>, Status> {
         lock(&self.entries)
+            .map
             .get(name)
             .cloned()
             .ok_or_else(|| Status::not_found(format!("no machine {name:?}")))
@@ -253,16 +262,19 @@ impl Machines {
 
     /// Every machine, by name.
     pub(crate) fn list(&self) -> Vec<Arc<Entry>> {
-        lock(&self.entries).values().cloned().collect()
+        lock(&self.entries).map.values().cloned().collect()
     }
 
     /// Adds a machine of `spec`, made into `plan`, CREATED.
     fn insert(&self, name: &str, spec: proto::MachineSpec) -> Result<Arc<Entry>, Status> {
         let mut entries = lock(&self.entries);
-        if entries.contains_key(name) {
+        if entries.closed {
+            return Err(Status::unavailable("machined is shutting down"));
+        }
+        if entries.map.contains_key(name) {
             return Err(Status::already_exists(format!("machine {name:?} exists")));
         }
-        if entries.len() >= MAX_MACHINES {
+        if entries.map.len() >= MAX_MACHINES {
             return Err(Status::resource_exhausted(format!(
                 "machined holds {MAX_MACHINES} machines, its most"
             )));
@@ -276,7 +288,7 @@ impl Machines {
             console: Console::new(),
             deleted: watch::channel(false).0,
         });
-        entries.insert(name.to_owned(), entry.clone());
+        entries.map.insert(name.to_owned(), entry.clone());
         Ok(entry)
     }
 
@@ -286,6 +298,9 @@ impl Machines {
         name: String,
         spec: proto::MachineSpec,
     ) -> Result<Arc<Entry>, Status> {
+        if lock(&self.entries).closed {
+            return Err(Status::unavailable("machined is shutting down"));
+        }
         checks::name("machine", &name)?;
         let images = self.images.clone();
         // Checked here, once, and planned again by its helper as it boots.
@@ -301,6 +316,9 @@ impl Machines {
     /// Boots a CREATED or STOPPED machine.
     pub(crate) async fn start(&self, entry: &Arc<Entry>) -> Result<(), Status> {
         let _turn = entry.turn().await?;
+        if lock(&self.entries).closed {
+            return Err(Status::unavailable("machined is shutting down"));
+        }
         let state = entry.status.borrow().state;
         if !matches!(state, MachineState::Created | MachineState::Stopped) {
             return Err(Status::failed_precondition(format!(
@@ -361,7 +379,7 @@ impl Machines {
             }
             entry.stop_running(&running).await;
         }
-        lock(&self.entries).remove(&entry.name);
+        lock(&self.entries).map.remove(&entry.name);
         entry.deleted.send_replace(true);
         Ok(())
     }
@@ -512,10 +530,13 @@ impl Machines {
         // Reserve the name before spawning the helper so concurrent creates/restores cannot race.
         {
             let entries = lock(&self.entries);
-            if entries.contains_key(&req.name) {
+            if entries.closed {
+                return Err(Status::unavailable("machined is shutting down"));
+            }
+            if entries.map.contains_key(&req.name) {
                 return Err(Status::already_exists(format!("machine {:?} exists", req.name)));
             }
-            if entries.len() >= MAX_MACHINES {
+            if entries.map.len() >= MAX_MACHINES {
                 return Err(Status::resource_exhausted(format!(
                     "machined holds {MAX_MACHINES} machines, its most"
                 )));
@@ -559,14 +580,16 @@ impl Machines {
         });
         let insert_err = {
             let mut entries = lock(&self.entries);
-            if entries.contains_key(&req.name) {
+            if entries.closed {
+                Some(Status::unavailable("machined is shutting down"))
+            } else if entries.map.contains_key(&req.name) {
                 Some(Status::already_exists(format!("machine {:?} exists", req.name)))
-            } else if entries.len() >= MAX_MACHINES {
+            } else if entries.map.len() >= MAX_MACHINES {
                 Some(Status::resource_exhausted(format!(
                     "machined holds {MAX_MACHINES} machines, its most"
                 )))
             } else {
-                entries.insert(req.name, entry.clone());
+                entries.map.insert(req.name, entry.clone());
                 None
             }
         };
@@ -582,10 +605,15 @@ impl Machines {
         Ok(entry)
     }
 
-    /// As machined goes: stops every machine, waits until each is freed, and removes them all,
-    /// which ends the streams on them.
+    /// As machined goes: atomically marks `Machines` closed (rejecting concurrent/subsequent
+    /// `insert`/`create`/`start`/`restore`), stops every machine, waits until each is freed, and
+    /// removes them all, which ends the streams on them (board 15108).
     pub(crate) async fn close(&self) {
-        let entries = std::mem::take(&mut *lock(&self.entries));
+        let entries = {
+            let mut guard = lock(&self.entries);
+            guard.closed = true;
+            std::mem::take(&mut guard.map)
+        };
         // Each in its turn, so that a start under way ends first, and its machine is stopped too.
         let closing = entries.values().map(|entry| async move {
             let _turn = entry.lifecycle.lock().await;
@@ -603,11 +631,8 @@ mod tests {
     use super::*;
 
     /// Once `Machines::close` starts shutting down the server, new machines must not be accepted
-    /// by `insert` / `create` (which otherwise race with `close`'s `mem::take` on an active gRPC
-    /// connection, leaving a machine unstopped and able to boot a helper process after shutdown
-    /// begins).
+    /// by `insert` / `create` / `start` / `restore` (board 15108).
     #[tokio::test]
-    #[ignore = "board 15108: Machines::close does not reject concurrent/subsequent create/insert during shutdown"]
     async fn close_rejects_subsequent_machine_insertion() {
         let dir = tempfile::tempdir().unwrap();
         let machines = Machines {
@@ -618,12 +643,45 @@ mod tests {
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         };
+        let pre = machines.insert("before-close", proto::MachineSpec::default()).unwrap();
         machines.close().await;
+
         let res = machines.insert("after-close", proto::MachineSpec::default());
-        assert!(
-            res.is_err(),
-            "Machines::insert accepted a new machine after close() (entries={})",
+        assert_eq!(
+            res.err().map(|s| s.code()),
+            Some(tonic::Code::Unavailable),
+            "Machines::insert must reject after close() (entries={})",
             machines.list().len()
         );
+        let created =
+            machines.create("after-close-create".into(), proto::MachineSpec::default()).await;
+        assert_eq!(created.err().map(|s| s.code()), Some(tonic::Code::Unavailable));
+        // Starting an entry held from before `close()` fails (deleted or shutting down) and leaves
+        // `entries` empty.
+        assert!(machines.start(&pre).await.is_err());
+        // Starting a fresh non-deleted entry against a closed `Machines` returns `Unavailable`.
+        let standalone = Arc::new(Entry {
+            name: "standalone".into(),
+            spec: proto::MachineSpec::default(),
+            lifecycle: tokio::sync::Mutex::new(()),
+            running: Mutex::new(None),
+            status: watch::channel(Current::new(MachineState::Created, None)).0,
+            console: Console::new(),
+            deleted: watch::channel(false).0,
+        });
+        assert_eq!(
+            machines.start(&standalone).await.err().map(|s| s.code()),
+            Some(tonic::Code::Unavailable)
+        );
+        let restored = machines
+            .restore(proto::RestoreMachineRequest {
+                name: "after-close-restore".into(),
+                snapshot_path: "/tmp/snap".into(),
+                memory_path: "/tmp/mem".into(),
+                ..Default::default()
+            })
+            .await;
+        assert_eq!(restored.err().map(|s| s.code()), Some(tonic::Code::Unavailable));
+        assert!(machines.list().is_empty());
     }
 }

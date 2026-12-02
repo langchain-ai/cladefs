@@ -228,10 +228,10 @@ pub async fn workload(
     workload_uploading(rng, cell, epochs, (model, durable), None).await
 }
 
-/// cladefs: what a workload waits for at a step of its: a burst at step `.0`, whose commit spans
-/// segments, then `.1` of that commit's epoch, which waits for it uploaded and acknowledged.
+/// cladefs: what a workload waits for at chosen steps: at each step in `.0`, a burst whose commit
+/// spans segments, then `.1` of that commit's epoch, which waits for it uploaded and acknowledged.
 pub type Uploading<'a> =
-    (usize, &'a dyn Fn(u64) -> futures::future::BoxFuture<'static, anyhow::Result<()>>);
+    (&'a [usize], &'a dyn Fn(u64) -> futures::future::BoxFuture<'static, anyhow::Result<()>>);
 
 /// cladefs: runs a random workload as [`workload`] does, but at the step `uploading` names, if the
 /// cell has not failed by then, a burst, then waiting as it says: so that the kept rounds' commits
@@ -285,7 +285,7 @@ async fn run(
             }
             continue;
         }
-        if let Some((_, wait)) = uploading.filter(|(at, _)| *at == step) {
+        if let Some((_, wait)) = uploading.filter(|(steps, _)| steps.contains(&step)) {
             let burst = run.burst(rng).await;
             let epoch = burst.and_then(|()| Ok(cell.last_commit()?));
             let waited = match epoch {

@@ -76,6 +76,34 @@ func (r *repo) commit(message string) string {
 	return r.git("rev-parse", "HEAD")
 }
 
+// resolveGoBin locates the Bazel-provided Go binary from runfiles when BAZEL_GO_BIN is set,
+// returning an absolute path so go/buf.sh finds Go even under Bazel's sanitized PATH.
+func resolveGoBin() string {
+	if goEnv := os.Getenv("GO"); goEnv != "" {
+		return goEnv
+	}
+	rel := os.Getenv("BAZEL_GO_BIN")
+	if rel == "" {
+		return ""
+	}
+	if filepath.IsAbs(rel) {
+		return rel
+	}
+	for _, root := range []string{os.Getenv("RUNFILES_DIR"), os.Getenv("TEST_SRCDIR")} {
+		if root == "" {
+			continue
+		}
+		candidate := filepath.Join(root, rel)
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			if resolved, err := filepath.EvalSymlinks(candidate); err == nil {
+				return resolved
+			}
+			return candidate
+		}
+	}
+	return ""
+}
+
 // check runs go/compat.sh against the base: its exit status and what it said.
 func (r *repo) check() (int, string) {
 	r.t.Helper()
@@ -85,6 +113,16 @@ func (r *repo) check() (int, string) {
 	}
 	ran := exec.Command(script, r.base)
 	ran.Dir = r.dir
+	if goBin := resolveGoBin(); goBin != "" {
+		env := make([]string, 0, len(os.Environ())+1)
+		for _, entry := range os.Environ() {
+			if !strings.HasPrefix(entry, "GO=") {
+				env = append(env, entry)
+			}
+		}
+		env = append(env, "GO="+goBin)
+		ran.Env = env
+	}
 	out, err := ran.CombinedOutput()
 	if exit, ok := err.(*exec.ExitError); ok {
 		return exit.ExitCode(), string(out)

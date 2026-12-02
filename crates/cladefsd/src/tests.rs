@@ -9820,12 +9820,16 @@ fn flush_behind_must_survive_transient_flush_error() {
 
     impl FdHog {
         fn exhaust() -> Self {
+            // SAFETY: `libc::rlimit` is a C POD struct where all-zeros is a valid initial value.
             let mut orig: libc::rlimit = unsafe { std::mem::zeroed() };
+            // SAFETY: `&mut orig` points to valid writable `libc::rlimit` storage.
             assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut orig) }, 0);
             // Lowering RLIMIT_NOFILE soft limit to 1 guarantees every subsequent open()/openat()
             // returns EMFILE regardless of any background thread closing an FD (stdin/stdout/stderr
             // keep FDs 0..=2 occupied, so every new FD would be >= 3 >= 1).
             let lowered = libc::rlimit { rlim_cur: 1, rlim_max: orig.rlim_max };
+            // SAFETY: `&lowered` points to a valid `libc::rlimit` with `rlim_cur <= rlim_max`,
+            // and `Drop` restores `orig` unconditionally.
             assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
             let probe = std::fs::File::open("/dev/null");
             assert_eq!(
@@ -9839,6 +9843,7 @@ fn flush_behind_must_survive_transient_flush_error() {
 
     impl Drop for FdHog {
         fn drop(&mut self) {
+            // SAFETY: `&self.orig` is the original `libc::rlimit` returned by `getrlimit`.
             let _ = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &self.orig) };
         }
     }

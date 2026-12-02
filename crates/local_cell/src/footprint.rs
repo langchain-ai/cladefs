@@ -1326,7 +1326,13 @@ mod tests {
                 continue;
             }
             let inode = inodes.entry(found.inode).or_default();
-            inode.0 = inode.0.max(counted(found.len));
+            // Match `Footprint::found`: finalized segments under `segments/` count allocated
+            // blocks (holes punched back are uncounted; board 6905, board 15484, board 15491).
+            let file_bytes = match segment_dir_path(&found.path) {
+                true => found.allocated.min(found.len),
+                false => found.len,
+            };
+            inode.0 = inode.0.max(counted(file_bytes));
             inode.1 |= unframed_path(&found.path);
         }
         let unframed = inodes.values().filter(|(_, open)| *open).map(|(len, _)| len).sum();
@@ -1356,19 +1362,53 @@ mod tests {
     fn step<D: Dir>(dir: &D, rng: &mut StdRng, open: &mut Vec<D::File>) -> String {
         let (from, to) = (name(rng), name(rng));
         let (what, done) = match rng.random_range(0..9) {
-            0 => ("create", dir.create(&from, data(&from)).map(|file| open.push(file))),
-            1 | 2 => {
-                let (len, at) =
-                    (rng.random_range(1..3 * GRANULE as usize), rng.random_range(0..4 * GRANULE));
-                let written = dir.open(&from, data(&from)).and_then(|file| {
-                    file.write_at(&vec![7; len], at)?;
-                    open.push(file);
-                    Ok(())
-                });
-                ("write", written)
+            0 => {
+                // Finalized segments under `segments/` are created by contiguous synced `replace`
+                // (never sparsely written in place; board 15484, board 15491).
+                if segment_dir_path(&from) {
+                    (
+                        "replace segment",
+                        dir.replace(&from, &vec![1; rng.random_range(0..2 * GRANULE as usize)]),
+                    )
+                } else {
+                    ("create", dir.create(&from, data(&from)).map(|file| open.push(file)))
+                }
             }
-            3 => ("link", dir.link(&from, &to)),
-            4 => ("rename", dir.rename(&from, &to)),
+            1 | 2 => {
+                if segment_dir_path(&from) {
+                    // Ephemeral segments under `segments/` are mutated only by punching holes
+                    // (settled via `MeteredFile::punch`), never sparse `write_at`.
+                    let (len, at) =
+                        (rng.random_range(1..=2) * GRANULE, rng.random_range(0..2) * GRANULE);
+                    let punched = dir.open(&from, data(&from)).and_then(|file| file.punch(at, len));
+                    ("punch", punched)
+                } else {
+                    let (len, at) = (
+                        rng.random_range(1..3 * GRANULE as usize),
+                        rng.random_range(0..4 * GRANULE),
+                    );
+                    let written = dir.open(&from, data(&from)).and_then(|file| {
+                        file.write_at(&vec![7; len], at)?;
+                        open.push(file);
+                        Ok(())
+                    });
+                    ("write", written)
+                }
+            }
+            3 => {
+                if segment_dir_path(&from) != segment_dir_path(&to) {
+                    ("skip cross-segment link", Ok(()))
+                } else {
+                    ("link", dir.link(&from, &to))
+                }
+            }
+            4 => {
+                if segment_dir_path(&from) != segment_dir_path(&to) {
+                    ("skip cross-segment rename", Ok(()))
+                } else {
+                    ("rename", dir.rename(&from, &to))
+                }
+            }
             5 => ("remove", dir.remove(&from)),
             6 => {
                 ("replace", dir.replace(&from, &vec![1; rng.random_range(0..2 * GRANULE as usize)]))
