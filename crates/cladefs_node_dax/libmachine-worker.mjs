@@ -41,6 +41,7 @@ function serializeStats(stats) {
 
 let vm = null;
 let disks = [];
+let vsockEnabled = true;
 
 function openDiskSpec(spec, socketPath) {
   const common = {
@@ -124,6 +125,7 @@ async function handleRequest(req) {
         };
       }
 
+      const useVsock = params.vsock !== false;
       vm = await createKernel({
         kernel: mod,
         initrd,
@@ -131,9 +133,10 @@ async function handleRequest(req) {
         memoryMiB: params.memoryMiB ?? 512,
         dax: openedDisks,
         mounts,
-        vsock: params.vsock !== false,
+        vsock: useVsock,
       });
       disks = openedDisks;
+      vsockEnabled = useVsock;
     } catch (err) {
       for (const d of openedDisks) {
         try {
@@ -220,8 +223,34 @@ async function handleRequest(req) {
   if (op === 'stop') {
     const active = vm;
     const activeDisks = disks;
+    const canGuestSync = vsockEnabled;
     vm = null;
     disks = [];
+    // `unkernel`'s `KernelInstance.stop()` terminates the guest immediately without flushing
+    // dirty guest page-cache / filesystem metadata to DAX. Ask the running guest to run `sync`
+    // before halting whenever any writable DAX disk is attached (#2807).
+    let syncErr = null;
+    const hasWritableDax = activeDisks.some((d) => !d.readOnly);
+    if (active && hasWritableDax && !active.kernel?.result) {
+      if (canGuestSync) {
+        try {
+          const syncRes = await active.exec('sh', ['-c', 'sync']);
+          if (syncRes.exitCode !== 0 || syncRes.signal != null) {
+            syncErr = new Error(
+              `guest sync failed during stop (exitCode=${syncRes.exitCode}, signal=${syncRes.signal}): ${syncRes.stderr ?? ''}`
+            );
+          }
+        } catch (err) {
+          syncErr = err;
+        }
+      } else {
+        try {
+          await active.sync({ timeout: 3000 });
+        } catch (err) {
+          syncErr = err;
+        }
+      }
+    }
     // `unkernel`'s `DaxHost.close()` wraps `device.close()` in a swallowing `try/catch`.
     // Intercept each disk's `close()` so any final writeback or close failure is captured and
     // surfaced to `UnkernelMachine::stop()` before acknowledging shutdown.
@@ -256,6 +285,7 @@ async function handleRequest(req) {
         }
       }
     }
+    if (syncErr) throw syncErr;
     if (stopErr) throw stopErr;
     if (closeErr) throw closeErr;
     return { stopped: true };

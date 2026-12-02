@@ -665,6 +665,14 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
         );
 
         let backend = Arc::clone(handle.backend.as_ref().context("disk handle is closed")?);
+        // Flush any buffered direct `diskWrite()` updates so `BlockDevice::runs()` and shared-arena
+        // demand faults immediately observe them on attach (#2806).
+        if !handle.read_only {
+            backend
+                .blocks()
+                .flush()
+                .context("flushing buffered direct writes before DAX attachment")?;
+        }
         let disk_size = backend.blocks().size()?;
         // SAFETY: `base_ptr` belongs to `memory` (`byte_capacity >= total_bytes`), and we hold a
         // strong `napi_ref` to `memory` until `node_wasm_dax_detach` + `dax.revoke_window()` run.

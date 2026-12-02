@@ -812,6 +812,26 @@ async function main() {
       assert.equal(rwCheckBuf.readBigUInt64LE(0), 0x5555_6666_7777_8888n);
       rwCheck.close();
 
+      // 5h. Direct `disk.write()` followed immediately by `attachMemory()` (without manual commit)
+      //     must flush buffered writes so Wasm reads see them immediately (#2806).
+      const directSeed = CladefsDaxDisk.create({
+        capacity: CELL_CAPACITY,
+        diskSize: 64 * 1024,
+        windowLen: WINDOW_LEN,
+        physBase: PHYS_BASE,
+      });
+      const directBuf = Buffer.alloc(4096);
+      directBuf.writeBigUInt64LE(0xfeed_face_1234_5678n, 0);
+      directSeed.write(0, directBuf);
+      // Do NOT call directSeed.commit() — attachMemory() must flush buffered direct writes!
+      const directVm = instantiateVm(wasmModule, directSeed, RAM_BYTES, PHYS_BASE, WINDOW_LEN);
+      assert.equal(
+        BigInt.asUintN(64, directVm.ex.load64(baseAddr)),
+        0xfeed_face_1234_5678n,
+        'attachMemory must flush prior direct disk.write() so Wasm sees seeded bytes'
+      );
+      directSeed.close();
+
       console.log('[test] 5 PASS: review-412 & review-434 safety/boundary checks passed');
     }
 

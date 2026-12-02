@@ -176,6 +176,14 @@ struct V8StageState {
     /// `STAGE_UNMAP(Private::Keep)` with all sub-page states set to `0`, queued for `PROT_NONE`
     /// reclamation once readers have drained.
     evicted_private_hps: HashSet<u64>,
+    /// Host pages currently in Phase 2 of `reclaim_with_quiesce` / `unmap_with_quiesce` (their
+    /// `state_table` entries were set to `0` while peer V8 readers are draining). `STAGE_UNMAP`
+    /// MUST NOT install `PROT_NONE` on any page in this set until quiescence completes (#2803).
+    quiescing_hps: HashSet<u64>,
+    /// True while `commit_with_snapshot_and_quiesce` is running `begin_commit_fn` through marking
+    /// rearmed dirty host pages private, preventing `STAGE_UNMAP(Private::Keep)` from flipping a
+    /// newly rearmed clean page to `state == 0` before its bytes are snapshotted (#2802).
+    committing: bool,
     released: bool,
 }
 
@@ -286,6 +294,22 @@ impl V8CustomStage {
     fn mark_private_hp(&self, hp_idx: u64) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.private_hps.insert(hp_idx);
+    }
+
+    fn set_committing(&self, active: bool) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).committing = active;
+    }
+
+    fn add_quiescing_hps(&self, hps: &BTreeSet<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.quiescing_hps.extend(hps.iter().copied());
+    }
+
+    fn remove_quiescing_hps(&self, hps: &BTreeSet<u64>) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for hp_idx in hps {
+            state.quiescing_hps.remove(hp_idx);
+        }
     }
 
     fn evicted_private_hps_snapshot(&self) -> Vec<u64> {
@@ -443,6 +467,30 @@ impl V8CustomStage {
                         hp += host_ps;
                         continue;
                     }
+                    if state.committing {
+                        // Commit is between `begin_commit_fn` (2 -> 1) and marking rearmed dirty
+                        // pages private (#2802). Preserve `state_table` for any live page (`>= 1`)
+                        // while still forcing physical COW detachment away from `arena_fd` so
+                        // `cladefsd` can reclaim its arena slot without causing commit to drop the
+                        // rearmed page.
+                        let any_live = (0..sub_pages).any(|sub| {
+                            let pfn = att.disk_to_pfn(hp + (sub as u64) * DAX_PAGE_SIZE);
+                            pfn < att.state_table.len()
+                                && att.state_table[pfn].load(Ordering::Acquire) != 0
+                        });
+                        if any_live {
+                            if state.mapped_hps.contains_key(&hp_idx) {
+                                let dest = att
+                                    .window_ptr(hp)
+                                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                                force_cow_break(dest, host_ps, self.read_only)?;
+                                state.mapped_hps.remove(&hp_idx);
+                            }
+                            state.private_hps.insert(hp_idx);
+                            hp += host_ps;
+                            continue;
+                        }
+                    }
                     flipped.fill(false);
                     let mut has_dirty = false;
                     let mut any_flipped = false;
@@ -503,11 +551,24 @@ impl V8CustomStage {
                         }
                         self.evicted_pages.fetch_add(sub_pages as u64, Ordering::Relaxed);
                     } else if state.mapped_hps.contains_key(&hp_idx) {
-                        // All sub-pages were already `state == 0` (never published or already
-                        // reclaimed), so no Wasm access can be in flight: drop to `PROT_NONE`.
-                        att.map_prot_none(hp, host_ps)
-                            .map_err(|e| std::io::Error::other(e.to_string()))?;
-                        state.mapped_hps.remove(&hp_idx);
+                        if state.quiescing_hps.contains(&hp_idx) {
+                            // `reclaim_with_quiesce` / `unmap_with_quiesce` set `state == 0` and
+                            // is currently draining in-flight readers (#2803). Detach from
+                            // `arena_fd` via COW break rather than `PROT_NONE`; Phase 3 will
+                            // install `PROT_NONE` once quiescence completes.
+                            let dest = att
+                                .window_ptr(hp)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            force_cow_break(dest, host_ps, self.read_only)?;
+                            state.mapped_hps.remove(&hp_idx);
+                            state.evicted_private_hps.insert(hp_idx);
+                        } else {
+                            // All sub-pages were already `state == 0` and not quiescing: drop to
+                            // `PROT_NONE`.
+                            att.map_prot_none(hp, host_ps)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            state.mapped_hps.remove(&hp_idx);
+                        }
                     }
                 }
                 Private::End => {
@@ -577,6 +638,41 @@ impl CustomStage for V8CustomStage {
         state.released = true;
         state.mapped_hps.clear();
         state.evicted_private_hps.clear();
+        state.quiescing_hps.clear();
+    }
+
+    fn on_daemon_lost(&self) {
+        let Some(att) = self.att.upgrade() else {
+            return;
+        };
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.released = true;
+        // Stop all new fast-path accesses immediately.
+        for slot in &att.state_table {
+            slot.store(0, Ordering::Release);
+        }
+        // Detach every shared `arena_fd` PTE onto an anonymous zero mapping BEFORE the receiver
+        // thread shuts down the socket and `cladefsd` recycles the connection's arena slots
+        // (#2810). Uses anonymous readable pages rather than `PROT_NONE` so in-flight Wasm loads
+        // cannot SIGSEGV.
+        let host_ps = self.host_ps;
+        if att.window_aligned_to_host_page() {
+            let mut hps: Vec<u64> = state.mapped_hps.keys().copied().collect();
+            hps.sort_unstable();
+            for hp_idx in hps {
+                let hp = hp_idx * host_ps;
+                if hp + host_ps <= self.window_len
+                    && let Err(err) = att.map_anon_zero(hp, host_ps)
+                {
+                    log::error!(
+                        "cladefs_node_dax: on_daemon_lost map_anon_zero({hp:#x}) failed: {err:#}"
+                    );
+                }
+            }
+        }
+        state.mapped_hps.clear();
+        state.evicted_private_hps.clear();
+        state.quiescing_hps.clear();
     }
 
     fn installed(&self) -> u64 {
@@ -718,6 +814,15 @@ impl DaxAttachment {
             cfg.disk_size,
             cfg.window_len
         );
+
+        // Flush any buffered direct `BlockDevice::write()` updates before exposing the window to
+        // demand faults (`BlockDevice::runs()` reads committed extents) (#2806).
+        if !cfg.read_only {
+            backend
+                .blocks()
+                .flush()
+                .context("flushing buffered direct writes before DAX attachment")?;
+        }
 
         // Enforce exclusive DAX attachment per backing store pointer.
         {
@@ -1584,6 +1689,25 @@ impl DaxAttachment {
             disk_pages
         };
 
+        struct CommitStageGuard<'a>(Option<&'a V8CustomStage>);
+        impl Drop for CommitStageGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(stage) = self.0.take() {
+                    stage.set_committing(false);
+                }
+            }
+        }
+
+        // Hold `stage.committing = true` across `begin_commit_fn` through `mark_private_hp` so an
+        // external `STAGE_UNMAP(Keep)` cannot flip a newly rearmed clean page to `state == 0`
+        // before its bytes are snapshotted (#2802).
+        let commit_stage_guard = if let Some(stage) = self.custom_stage.get() {
+            stage.set_committing(true);
+            CommitStageGuard(Some(stage))
+        } else {
+            CommitStageGuard(None)
+        };
+
         // Size the output buffer to hold every possible distinct disk PFN (`disk_pages`) so
         // `begin_commit_fn` (which emits only distinct PFNs whose CAS `2 -> 1` succeeded) never
         // truncates even on dirty-list overflow or concurrent discard-and-rewrite churn.
@@ -1621,6 +1745,7 @@ impl DaxAttachment {
                 }
             }
         }
+        drop(commit_stage_guard);
 
         // Filter to live mapped pages within this disk window.
         dirty_pfns.retain(|&pfn| {
@@ -1718,12 +1843,29 @@ impl DaxAttachment {
         let sub_pages = host_ps / DAX_PAGE_SIZE;
         let limit = max_pages.unwrap_or(u64::MAX);
 
-        // Phase 1: flip clean host pages `1 -> 0` and collect evicted clean private copies.
+        struct QuiescingHpsGuard<'a> {
+            stage: Option<&'a V8CustomStage>,
+            hps: &'a BTreeSet<u64>,
+        }
+        impl Drop for QuiescingHpsGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(stage) = self.stage {
+                    stage.remove_quiescing_hps(self.hps);
+                }
+            }
+        }
+
+        // Phase 1: flip clean host pages `1 -> 0` and collect evicted clean private copies,
+        // skipping any host page overlapping queued failed-commit writeback snapshots (#2805) and
+        // registering all candidates in `stage.quiescing_hps` before releasing `inner` (#2803).
         let candidates: BTreeSet<u64> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let aligned_end = (inner.disk_size / host_ps) * host_ps;
             let mut chosen = BTreeSet::new();
             let mut planned_4k = 0u64;
+            let overlaps_pending_commit = |hp: u64| {
+                inner.pending_commit_runs.iter().any(|(r, _)| r.start < hp + host_ps && r.end > hp)
+            };
 
             if let Some(stage) = self.custom_stage.get() {
                 let mut evicted = stage.evicted_private_hps_snapshot();
@@ -1734,6 +1876,9 @@ impl DaxAttachment {
                     }
                     let hp = hp_idx.saturating_mul(host_ps);
                     if hp.checked_add(host_ps).is_none_or(|e| e > self.window_len) {
+                        continue;
+                    }
+                    if overlaps_pending_commit(hp) {
                         continue;
                     }
                     let all_zero = (0..sub_pages).all(|sub| {
@@ -1750,7 +1895,7 @@ impl DaxAttachment {
             let mut hp = 0u64;
             while hp < aligned_end && planned_4k < limit {
                 let hp_idx = hp / host_ps;
-                if !chosen.contains(&hp_idx) {
+                if !chosen.contains(&hp_idx) && !overlaps_pending_commit(hp) {
                     let mut all_clean = true;
                     for sub in 0..sub_pages {
                         let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
@@ -1784,12 +1929,19 @@ impl DaxAttachment {
                 }
                 hp += host_ps;
             }
+            if !chosen.is_empty()
+                && let Some(stage) = self.custom_stage.get()
+            {
+                stage.add_quiescing_hps(&chosen);
+            }
             chosen
         };
 
         if candidates.is_empty() {
             return Ok(0);
         }
+        let _quiesce_guard =
+            QuiescingHpsGuard { stage: self.custom_stage.get().map(Arc::as_ref), hps: &candidates };
 
         // Phase 2: drain in-flight shared-memory Wasm readers WITHOUT holding `self.inner`.
         quiesce_fn();
@@ -1802,7 +1954,7 @@ impl DaxAttachment {
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
 
-        for hp_idx in candidates {
+        for &hp_idx in &candidates {
             let hp = hp_idx * host_ps;
             if hp + host_ps > self.window_len {
                 continue;
@@ -1884,7 +2036,19 @@ impl DaxAttachment {
         let host_ps = self.host_ps;
         let sub_pages = host_ps / DAX_PAGE_SIZE;
 
-        let full_hps: BTreeSet<u64> = {
+        struct QuiescingHpsGuard<'a> {
+            stage: Option<&'a V8CustomStage>,
+            hps: &'a BTreeSet<u64>,
+        }
+        impl Drop for QuiescingHpsGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(stage) = self.stage {
+                    stage.remove_quiescing_hps(self.hps);
+                }
+            }
+        }
+
+        let (full_hps, partial_zero_pages): (BTreeSet<u64>, Vec<(usize, u64)>) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             ensure!(
                 end <= inner.disk_size,
@@ -1904,13 +2068,17 @@ impl DaxAttachment {
             let aligned_start = off.next_multiple_of(host_ps);
             let aligned_end = (end / host_ps) * host_ps;
             let mut full_hps = BTreeSet::new();
+            let mut partial_zero_pages = Vec::new();
 
             // 1. Handle partial leading host page (if `off` is not host-page-aligned).
             let head_end = aligned_start.min(end);
-            if off < head_end
-                && let Some(hp_idx) = self.zero_or_prepare_partial_4k_range(off, head_end)?
-            {
-                full_hps.insert(hp_idx);
+            if off < head_end {
+                self.prepare_partial_4k_range(
+                    off,
+                    head_end,
+                    &mut full_hps,
+                    &mut partial_zero_pages,
+                );
             }
 
             // 2. Handle full host pages strictly inside `[aligned_start, aligned_end)`: clear
@@ -1930,36 +2098,65 @@ impl DaxAttachment {
                 let mut cur = aligned_start;
                 while cur < aligned_end {
                     let next = (cur + host_ps).min(aligned_end);
-                    let _ = self.zero_or_prepare_partial_4k_range(cur, next)?;
+                    self.prepare_partial_4k_range(
+                        cur,
+                        next,
+                        &mut full_hps,
+                        &mut partial_zero_pages,
+                    );
                     cur = next;
                 }
             }
 
             // 3. Handle partial trailing host page (if `end` is not host-page-aligned).
-            if aligned_end < end
-                && aligned_end >= head_end
-                && let Some(hp_idx) = self.zero_or_prepare_partial_4k_range(aligned_end, end)?
-            {
-                full_hps.insert(hp_idx);
+            if aligned_end < end && aligned_end >= head_end {
+                self.prepare_partial_4k_range(
+                    aligned_end,
+                    end,
+                    &mut full_hps,
+                    &mut partial_zero_pages,
+                );
             }
 
-            full_hps
+            if !full_hps.is_empty()
+                && let Some(stage) = self.custom_stage.get()
+            {
+                stage.add_quiescing_hps(&full_hps);
+            }
+            (full_hps, partial_zero_pages)
         };
 
-        if full_hps.is_empty() {
+        if full_hps.is_empty() && partial_zero_pages.is_empty() {
             return Ok(());
         }
+        let _quiesce_guard =
+            QuiescingHpsGuard { stage: self.custom_stage.get().map(Arc::as_ref), hps: &full_hps };
 
-        // Drain any in-flight shared-memory Wasm readers WITHOUT holding `self.inner`.
+        // Drain any in-flight shared-memory Wasm readers and writers WITHOUT holding `self.inner`
+        // (#2709, #2804).
         quiesce_fn();
 
-        // Re-acquire `self.inner` and replace still-all-zero discarded host pages with `PROT_NONE`.
+        // Re-acquire `self.inner` and complete both partial-page zeroing (only for PFNs still at
+        // `state == 0` so any concurrent post-discard writer that faulted during quiescence keeps
+        // its dirty state intact) and full-host-page `PROT_NONE` replacement.
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        for (pfn, cur) in partial_zero_pages {
+            if self.state_table[pfn].load(Ordering::Acquire) == 0 {
+                let ptr = self.window_ptr(cur)?;
+                // SAFETY: Sibling 4 KiB pages keep this host page mapped RW, `state == 0`, and
+                // `quiesce_fn()` has already drained all pre-discard writers.
+                unsafe {
+                    ptr::write_bytes(ptr, 0, DAX_PAGE_SIZE as usize);
+                }
+                self.state_table[pfn].store(1, Ordering::Release);
+            }
+        }
+
         let mut unmapped_runs: Vec<(u64, u64)> = Vec::new();
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
 
-        for hp_idx in full_hps {
+        for &hp_idx in &full_hps {
             let hp = hp_idx * host_ps;
             if hp + host_ps > self.window_len {
                 continue;
@@ -2006,10 +2203,17 @@ impl DaxAttachment {
         Ok(())
     }
 
-    /// Zeroes a sub-host-page 4 KiB range `[start, end)` in-place when sibling 4 KiB pages in the
-    /// same host page are mapped, or clears `state_table` to 0 and returns `Some(hp_idx)` when the
-    /// entire host page can be quiesced and dropped to `PROT_NONE`.
-    fn zero_or_prepare_partial_4k_range(&self, start: u64, end: u64) -> Result<Option<u64>> {
+    /// Prepares a sub-host-page 4 KiB discard range `[start, end)` before `quiesce_fn()`:
+    /// clears discarded `state_table` entries to `0` and records either a full host page for
+    /// `PROT_NONE` (when no sibling 4 KiB page is mapped) or individual `(pfn, disk_off)` slices
+    /// to zero in-place after in-flight writers have drained (#2804).
+    fn prepare_partial_4k_range(
+        &self,
+        start: u64,
+        end: u64,
+        full_hps: &mut BTreeSet<u64>,
+        partial_zero_pages: &mut Vec<(usize, u64)>,
+    ) {
         let host_ps = self.host_ps;
         let hp_start = (start / host_ps) * host_ps;
         let hp_end = hp_start + host_ps;
@@ -2032,7 +2236,7 @@ impl DaxAttachment {
 
         if !any_mapped {
             // Host page is already PROT_NONE / state 0; nothing to unmap or zero.
-            return Ok(None);
+            return;
         }
 
         if !sibling_mapped && self.window_aligned_to_host_page() && hp_end <= self.window_len {
@@ -2042,25 +2246,21 @@ impl DaxAttachment {
                 let pfn = self.disk_to_pfn(hp_start + sub * DAX_PAGE_SIZE);
                 self.state_table[pfn].store(0, Ordering::Release);
             }
-            return Ok(Some(hp_start / host_ps));
+            full_hps.insert(hp_start / host_ps);
+            return;
         }
 
-        // Live siblings exist in this host page: zero the discarded 4 KiB slice in-place and
-        // downgrade state 2 -> 1 (clean zeroed) so commit skips it while keeping siblings intact.
+        // Live siblings exist in this host page: clear discarded sub-pages to `state == 0` now so
+        // pre-discard writers drain during `quiesce_fn()` before Phase 3 zeroes them in-place.
         let mut cur = start;
         while cur < end {
             let pfn = self.disk_to_pfn(cur);
             if self.state_table[pfn].load(Ordering::Acquire) != 0 {
-                let ptr = self.window_ptr(cur)?;
-                // SAFETY: `state != 0` guarantees this 4 KiB page is mapped RW inside our window.
-                unsafe {
-                    ptr::write_bytes(ptr, 0, DAX_PAGE_SIZE as usize);
-                }
-                self.state_table[pfn].store(1, Ordering::Release);
+                self.state_table[pfn].store(0, Ordering::Release);
+                partial_zero_pages.push((pfn, cur));
             }
             cur += DAX_PAGE_SIZE;
         }
-        Ok(None)
     }
 
     /// Grows `BlockDevice` capacity online up to `window_len` and updates `disk_size`.

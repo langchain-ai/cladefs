@@ -406,7 +406,7 @@ pub struct UnkernelMachine {
     next_id: u64,
     disks: Vec<UnkernelDiskInfo>,
     stopped: bool,
-    poisoned: bool,
+    poison_reason: Option<String>,
 }
 
 impl UnkernelMachine {
@@ -462,7 +462,7 @@ impl UnkernelMachine {
             next_id: 1,
             disks: Vec::new(),
             stopped: false,
-            poisoned: false,
+            poison_reason: None,
         };
 
         let wire_dax = config
@@ -697,16 +697,21 @@ impl UnkernelMachine {
     }
 
     fn stop_inner(&mut self) -> Result<(), UnkernelError> {
+        if let Some(reason) = self.poison_reason.clone() {
+            self.stopped = true;
+            self.stdin.take();
+            self.reap_with_deadline(DROP_GRACE_PERIOD);
+            return Err(UnkernelError::Protocol(format!(
+                "cannot confirm graceful shutdown after worker failure: {reason}"
+            )));
+        }
         if self.stopped {
             return Ok(());
         }
         self.stopped = true;
         let deadline = Instant::now() + STOP_GRACE_PERIOD;
-        let rpc_res: Result<serde_json::Value, UnkernelError> = if self.poisoned {
-            Ok(serde_json::Value::Null)
-        } else {
-            self.rpc_with_deadline("stop", serde_json::json!({}), Some(deadline))
-        };
+        let rpc_res: Result<serde_json::Value, UnkernelError> =
+            self.rpc_with_deadline("stop", serde_json::json!({}), Some(deadline));
         // Close stdin so the worker's `rl.on('close')` exits even if the stop RPC failed or timed out.
         self.stdin.take();
         self.reap_until(deadline);
@@ -738,9 +743,12 @@ impl UnkernelMachine {
         }
     }
 
-    fn poison_and_reap(&mut self) {
-        self.poisoned = true;
-        self.stopped = true;
+    fn poison_and_reap(&mut self, reason: String) {
+        if self.poison_reason.is_none() {
+            self.poison_reason = Some(reason);
+        }
+        // Close stdin and reap the unresponsive/malformed worker without marking graceful stop
+        // complete, so a subsequent explicit `UnkernelMachine::stop()` still reports an error.
         self.stdin.take();
         self.reap_with_deadline(DROP_GRACE_PERIOD);
     }
@@ -788,28 +796,33 @@ impl UnkernelMachine {
         loop {
             if let Some(pos) = self.stdout_buf.iter().position(|&b| b == b'\n') {
                 if pos + 1 > MAX_RPC_LINE_BYTES {
-                    self.poison_and_reap();
-                    return Err(UnkernelError::Protocol(format!(
+                    let msg = format!(
                         "reply to '{op}' exceeded maximum frame size ({MAX_RPC_LINE_BYTES} bytes)"
-                    )));
+                    );
+                    self.poison_and_reap(msg.clone());
+                    return Err(UnkernelError::Protocol(msg));
                 }
                 let rest = self.stdout_buf.split_off(pos + 1);
                 let line = std::mem::replace(&mut self.stdout_buf, rest);
                 return Ok(Some(line));
             }
             if self.stdout_buf.len() > MAX_RPC_LINE_BYTES {
-                self.poison_and_reap();
-                return Err(UnkernelError::Protocol(format!(
+                let msg = format!(
                     "reply to '{op}' exceeded maximum frame size ({MAX_RPC_LINE_BYTES} bytes)"
-                )));
+                );
+                self.poison_and_reap(msg.clone());
+                return Err(UnkernelError::Protocol(msg));
             }
             if deadline.is_some()
                 && !Self::poll_fd(self.stdout.as_raw_fd(), libc::POLLIN, deadline)?
             {
-                self.poisoned = true;
+                let msg = format!("timed out waiting for '{op}' reply from unkernel worker");
+                if self.poison_reason.is_none() {
+                    self.poison_reason = Some(msg.clone());
+                }
                 return Err(UnkernelError::Io(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
-                    format!("timed out waiting for '{op}' reply from unkernel worker"),
+                    msg,
                 )));
             }
             match self.stdout.read(&mut chunk) {
@@ -817,7 +830,9 @@ impl UnkernelMachine {
                 Ok(n) => self.stdout_buf.extend_from_slice(&chunk[..n]),
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) => {
-                    self.poisoned = true;
+                    if self.poison_reason.is_none() {
+                        self.poison_reason = Some(format!("I/O error reading '{op}' reply: {err}"));
+                    }
                     return Err(UnkernelError::Io(err));
                 }
             }
@@ -838,9 +853,9 @@ impl UnkernelMachine {
         params: P,
         deadline: Option<Instant>,
     ) -> Result<R, UnkernelError> {
-        if self.poisoned {
+        if let Some(reason) = &self.poison_reason {
             return Err(UnkernelError::Protocol(format!(
-                "cannot send '{op}': unkernel worker stream is poisoned after an earlier framing or timeout error"
+                "cannot send '{op}': unkernel worker stream is poisoned ({reason})"
             )));
         }
         let id = self.next_id;
@@ -853,11 +868,11 @@ impl UnkernelMachine {
             .as_mut()
             .ok_or_else(|| UnkernelError::Exited(format!("worker stdin closed before '{op}'")))?;
         if deadline.is_some() && !Self::poll_fd(stdin.as_raw_fd(), libc::POLLOUT, deadline)? {
-            self.poisoned = true;
-            return Err(UnkernelError::Io(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("timed out writing '{op}' request to unkernel worker"),
-            )));
+            let msg = format!("timed out writing '{op}' request to unkernel worker");
+            if self.poison_reason.is_none() {
+                self.poison_reason = Some(msg.clone());
+            }
+            return Err(UnkernelError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, msg)));
         }
         writeln!(stdin, "{line}")?;
         stdin.flush()?;

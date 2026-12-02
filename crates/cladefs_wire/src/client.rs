@@ -58,6 +58,10 @@ pub trait CustomStage: Send + Sync {
     fn window_mapped(&self, _offset: u64, _len: u64) {}
     /// Releases all arena mappings when the [`CellClient`] disconnects or drops.
     fn release(&self) {}
+    /// Called by the receiver thread BEFORE shutting down the socket when the daemon connection
+    /// is lost or a stage operation fails, so the stage can immediately detach every active
+    /// `arena_fd` mapping before `cladefsd` observes EOF and recycles its arena slots.
+    fn on_daemon_lost(&self) {}
     /// Current count of installed shared mappings.
     fn installed(&self) -> u64 {
         0
@@ -187,6 +191,14 @@ impl WindowStage {
     fn prefault(&self, offset: u64, len: u64) {
         if let Self::Platform(s) = self {
             s.prefault(offset, len);
+        }
+    }
+
+    fn on_daemon_lost(&self) {
+        if let Self::Custom(slot) = self
+            && let Some(stage) = slot.current()
+        {
+            stage.on_daemon_lost();
         }
     }
 
@@ -2092,6 +2104,9 @@ impl Client {
         // open as its VM is created among them (TASK-232).
         if !self.closing.load(Ordering::Acquire) {
             log::error!("the extent daemon went: the cell's requests fail from now on");
+            if let Some(stage) = self.stage.get() {
+                stage.on_daemon_lost();
+            }
             self.lost.happen();
         }
         // The requests waiting fail, as do those made from now on.
