@@ -935,23 +935,28 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
         recent_before_ahead >> 20,
         recent_after_ahead >> 20,
     );
-    // Evinces board 15557 baseline:
-    // 1) All 64 Budget slots were filled by Priority::Ahead, pushing contended foreground Demand
-    //    latency noticeably past the uncontended ~1× WAN RTT baseline.
-    // 2) Priority::Ahead stored parts polluted the 64 MiB PartMemory LRU.
+    // Verified board 15557 QoS contract:
+    // 1) `AheadLimits` reserves half of the 64-slot Budget for foreground Demand (idle_requests=32)
+    //    and throttles Ahead while Demand is active, so peak in-flight stays well below 64.
+    // 2) Contended foreground Demand latency stays right near the uncontended ~1× WAN RTT baseline
+    //    (down from +35.6 ms queueing inflation before board 15557).
+    // 3) Bulk `fetch_ahead` writes `PartCacheOnly` without polluting the 64 MiB PartMemory LRU
+    //    (down from +45 MiB pollution before board 15557).
     assert!(
-        snap.peak_in_flight_gets >= 64,
-        "expected Priority::Ahead flood to saturate all 64 Budget slots, got peak {}",
+        snap.peak_in_flight_gets <= 36,
+        "expected AheadLimits to reserve foreground Demand headroom (<= 36 peak in-flight), \
+         got peak {}",
         snap.peak_in_flight_gets
     );
     assert!(
-        contended_max > uncontended_max + Duration::from_millis(20),
-        "expected contended Demand max ({contended_max:?}) to show queueing delay behind \
-         in-flight Ahead slots vs uncontended ({uncontended_max:?})"
+        contended_max <= uncontended_max + Duration::from_millis(10),
+        "expected contended Demand max ({contended_max:?}) to incur negligible queueing delay \
+         under 128 Ahead fetches vs uncontended ({uncontended_max:?})"
     );
     assert!(
-        recent_after_ahead > recent_before_ahead + (16 << 20),
-        "expected Priority::Ahead fetches to pollute PartMemory LRU (before={} MiB, after={} MiB)",
+        recent_after_ahead <= recent_before_ahead + (12 << 20),
+        "expected PartCacheOnly fetch_ahead not to pollute PartMemory LRU \
+         (before={} MiB, after={} MiB)",
         recent_before_ahead >> 20,
         recent_after_ahead >> 20
     );
@@ -1152,9 +1157,175 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
         deltas[1].peer_parts,
         deltas[2].peer_parts
     );
-    // NOTE (board 15572): `total_bucket_parts` currently EXCEEDS `cold_parts` because `Flown` in
-    // `crates/bucket_cell/src/fetch.rs` splits flights by `need_stored`, so a rendezvous owner
-    // serving both a local demand read (`need_stored = false`) and a concurrent peer `GetPart`
-    // (`need_stored = true`) issues duplicate R2 GETs. Once board 15572 lands, tighten this test
-    // to assert `total_bucket_parts <= cold_parts`.
+    // 4) Board 15572: local demand reads (`need_stored = false`) and concurrent peer `GetPart`
+    //    RPCs (`need_stored = true`) on the rendezvous owner coalesce into a single bucket GET,
+    //    so cluster-wide bucket part GETs never exceed the cold (non-host1) part count!
+    assert!(
+        total_bucket_parts <= cold_parts,
+        "expected cluster-wide bucket parts ({total_bucket_parts}) <= cold_parts ({cold_parts}) \
+         with board 15572 owner flight coalescing"
+    );
+}
+
+/// Scenario 6 (board 15561): Whole-segment single-GET hydration into `PartCache` under 40 ms WAN.
+///
+/// Hydrates all 12 cold segments (96 parts / 96 MiB) of the base on `host2` using
+/// `HostFetcher::hydrate_object`:
+/// - Issues exactly 1 full-object GET per segment (12 GETs total vs 145 GETs in Scenario 1).
+/// - Leaves `PartMemory` LRU untouched (`0` bytes) while populating `PartCache`.
+/// - Respects `Budget`'s `Ahead` byte cap (bounded peak concurrency).
+/// - Subsequent full sequential + scattered reads across all 12 segments hit 100% local
+///   `PartCache` with 0 bucket part/tail GETs and sub-100 ms virtual time.
+#[madsim::test]
+async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
+    let (bucket, wan) = wan_world();
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache(), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    let segments = 12u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+    let parent = base.parent;
+    let version = base.version;
+    let total_extents = base.extents;
+    let bucket_for_h2 = bucket.clone();
+
+    // Discover the base's 12 segment keys on host2 before resetting WAN counters.
+    let seg_keys: Vec<String> = nodes[1]
+        .spawn(async move {
+            let daemon = current_daemon().expect("host2 daemon");
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            let parent_id = CellId { tenant: 0, id: parent };
+            let head = bucket_cell::head::get(&*bucket_for_h2, parent_id)
+                .await
+                .unwrap()
+                .expect("parent head");
+            let at = head.versions.iter().find(|v| v.id == version).expect("parent version").at;
+            let ring = cladefs::bucket::memory_on(daemon.host()).keys().ring();
+            let recovered =
+                bucket_cell::recovery::recover_version(&*bucket_for_h2, parent_id, at, &ring)
+                    .await
+                    .unwrap();
+            let mut keys: Vec<String> =
+                recovered.state.extents.values().map(|loc| loc.key.clone()).collect();
+            keys.sort();
+            keys.dedup();
+            g.close();
+            keys
+        })
+        .await
+        .unwrap();
+    assert_eq!(seg_keys.len() as u64, segments, "expected {segments} distinct segment keys");
+
+    // --- Phase A: Hydrate all 12 segments in parallel via `HostFetcher::hydrate_object` ---
+    wan.reset_metrics();
+    let hyd_start = madsim::time::Instant::now();
+    let bucket_hyd = bucket.clone();
+    let keys_hyd = seg_keys.clone();
+    let (total_parts, total_gets, recent_after_hyd) = nodes[1]
+        .spawn(async move {
+            let daemon = current_daemon().expect("host2 daemon");
+            let cache = daemon.part_cache().expect("host2 part cache");
+            let fetcher = cladefs::bucket::HostFetcher::new_on(
+                daemon.host(),
+                bucket_hyd.clone(),
+                Some(cache),
+            )
+            .unwrap();
+            let mut tasks = Vec::with_capacity(keys_hyd.len());
+            for key in keys_hyd {
+                let f = fetcher.clone();
+                tasks.push(madsim::task::spawn(
+                    async move { f.hydrate_object(&key).await.unwrap() },
+                ));
+            }
+            let mut parts = 0u64;
+            let mut gets = 0u64;
+            for t in tasks {
+                let h = t.await.unwrap();
+                parts += h.parts;
+                gets += h.gets;
+            }
+            let recent = cladefs::bucket::memory_on(daemon.host()).recent_bytes();
+            (parts, gets, recent)
+        })
+        .await
+        .unwrap();
+    let hyd_elapsed = hyd_start.elapsed();
+    let hyd_wan = wan.snapshot();
+    eprintln!(
+        "[cold_base/whole_seg_hydrate] 12 segs / 96 MiB: virtual={hyd_elapsed:?}, \
+         wan_gets={} (full={}, range={}, tails={}, bytes={} MiB, peak_inflight={}), \
+         hydrated_parts={total_parts}, hydrated_gets={total_gets}, part_memory={} MiB",
+        hyd_wan.gets,
+        hyd_wan.full_gets,
+        hyd_wan.range_gets,
+        hyd_wan.tail_gets,
+        hyd_wan.get_bytes >> 20,
+        hyd_wan.peak_in_flight_gets,
+        recent_after_hyd >> 20,
+    );
+    assert_eq!(total_parts, segments * extents_per_seg * 2);
+    assert_eq!(total_gets, segments);
+    assert_eq!(
+        hyd_wan.gets, segments,
+        "expected exactly {segments} full-object WAN GETs (1 per segment), got {}",
+        hyd_wan.gets
+    );
+    assert_eq!(hyd_wan.tail_gets, 0, "whole-segment hydration must not issue separate tail GETs");
+    assert_eq!(
+        recent_after_hyd, 0,
+        "whole-segment hydration must not pollute PartMemory LRU (got {recent_after_hyd} bytes)"
+    );
+    assert!(
+        hyd_wan.peak_in_flight_gets <= 4,
+        "whole-segment hydration must stay bounded by Budget Ahead bytes cap (got peak {})",
+        hyd_wan.peak_in_flight_gets
+    );
+
+    // --- Phase B: Read all 96 parts on host2 -> 100% local PartCache, 0 bucket part/tail GETs ---
+    wan.reset_metrics();
+    let h2_before = snapshot_node(&nodes[1]);
+    let read_start = madsim::time::Instant::now();
+    let version2 = base.version2;
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version2, 256 << 20)
+                .await
+                .unwrap();
+            for seq in 1..=total_extents {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                for part in 0..2u64 {
+                    let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                    verify_part_header(seq, part, &bytes);
+                }
+            }
+            g.close();
+        })
+        .await
+        .unwrap();
+    let read_elapsed = read_start.elapsed();
+    let h2_delta = delta_node(h2_before, snapshot_node(&nodes[1]));
+    eprintln!(
+        "[cold_base/post_hydrate_scan] 96 parts read from hydrated PartCache: virtual={read_elapsed:?}, \
+         host2(bucket_parts={}, cache_parts={}, bucket_tails={})",
+        h2_delta.bucket_parts, h2_delta.part_cache_parts, h2_delta.bucket_tails,
+    );
+    assert_eq!(h2_delta.bucket_parts, 0, "hydrated base must serve 0 parts from R2");
+    assert_eq!(h2_delta.bucket_tails, 0, "hydrated base must serve 0 tails from R2");
+    assert!(
+        h2_delta.part_cache_parts >= total_extents * 2,
+        "expected all {} parts served from local PartCache, got {}",
+        total_extents * 2,
+        h2_delta.part_cache_parts
+    );
 }

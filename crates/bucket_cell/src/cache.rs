@@ -1348,6 +1348,14 @@ impl Shard {
         kept.objects.get(key).is_some_and(|object| object.kept.contains_key(&part))
     }
 
+    fn holds_all(&self, key: &str) -> bool {
+        let kept = self.kept.lock().unwrap();
+        kept.objects.get(key).is_some_and(|object| {
+            object.readable()
+                && (0..object.parts.stored.len() as u64).all(|part| object.kept.contains_key(&part))
+        })
+    }
+
     fn tail(&self, key: &str) -> io::Result<Option<object::Tail>> {
         let (place, frame) = {
             let mut kept = self.kept.lock().unwrap();
@@ -2341,6 +2349,16 @@ impl Cache {
         self.shards
             .iter()
             .any(|s| s.is_initialized() && !s.health.is_offline() && s.holds(key, part))
+    }
+
+    /// Whether the cache's index holds the tail and every stored part of the object at `key`
+    /// without touching disk (board 15561).
+    pub fn holds_all(&self, key: &str) -> bool {
+        if self.shards.len() == 1 {
+            let s = &self.shards[0];
+            return s.is_initialized() && !s.health.is_offline() && s.holds_all(key);
+        }
+        self.shards.iter().any(|s| s.is_initialized() && !s.health.is_offline() && s.holds_all(key))
     }
 
     /// The stored bytes of part `part` of the object at `key`, if it is kept, and they pass the CRC

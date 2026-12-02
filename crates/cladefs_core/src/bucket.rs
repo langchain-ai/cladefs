@@ -1223,6 +1223,24 @@ impl HostFetcher {
     ) -> Result<u64, Failure> {
         Ok(self.parts.fetch_ahead(extent, location, offset, len).await?)
     }
+
+    /// Hydrates an entire framed segment object (`key`) into the host's disk `PartCache` in one
+    /// bucket GET under `Priority::Ahead` QoS headroom without polluting `PartMemory` (board
+    /// 15561).
+    pub async fn hydrate_object(&self, key: &str) -> Result<fetch::Hydrated, Failure> {
+        Ok(self.parts.hydrate_object(key).await?)
+    }
+
+    /// Fetches a range of parts of `key` into the host's disk `PartCache` (`PartCacheOnly`),
+    /// routing peer-owned parts to warm peers and coalescing contiguous local missing parts into
+    /// bounded range GETs (board 15561).
+    pub async fn fetch_ahead_range(
+        &self,
+        key: &str,
+        parts: std::ops::Range<u64>,
+    ) -> Result<fetch::Hydrated, Failure> {
+        Ok(self.parts.fetch_ahead_range(key, parts).await?)
+    }
 }
 
 /// cladefs: has `host`'s fetchers of `bucket` ask `peers` for the parts they own before it. Once.
