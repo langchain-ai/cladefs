@@ -163,33 +163,62 @@ impl LookaheadProgress {
 struct DiskLookahead {
     last_node: Option<u64>,
     window: u64,
+    hot_window: u64,
     progress: Arc<Mutex<LookaheadProgress>>,
 }
 
 impl DiskLookahead {
     const MAX_WINDOW: u64 = 8;
+    /// Maximum contiguous sequential hot disk nodes batched into a single `ToVmm::Map` +
+    /// `UFFDIO_CONTINUE` pass (8 × 680 KiB ≈ 5.3 MiB, matched to `MAX_WINDOW` so sequential hot
+    /// batches never outrun background lookahead on cold WAN scans; board 15654).
+    #[cfg(target_os = "linux")]
+    const MAX_HOT_MAP_NODES: u64 = 8;
 
-    /// Advances sequential observation for a fault on logical `node` (within `0..max_nodes`) and
-    /// returns the candidate range of subsequent logical nodes to warm into `ExtentCache` without
-    /// reserving it until admission succeeds ([`Self::admit_window`]; review 380 #2303).
+    /// Returns the maximum number of contiguous hot nodes to batch when a fault lands on `node`,
+    /// without mutating sequential state: `1` on first touch or scattered seeks, ramping
+    /// `2 -> 4 -> 8 -> 16` along sequential continuation (board 15654).
+    #[cfg(target_os = "linux")]
+    fn peek_hot_batch_limit(&self, node: u64) -> usize {
+        if self.last_node.is_some_and(|prev| node == prev.saturating_add(1)) {
+            (self.hot_window.saturating_mul(2)).clamp(2, Self::MAX_HOT_MAP_NODES) as usize
+        } else {
+            1
+        }
+    }
+
+    /// Advances sequential observation for a demand fault mapping logical nodes
+    /// `first_node..=last_node` (within `0..max_nodes`) and returns the candidate range of
+    /// subsequent logical nodes to warm into `ExtentCache` without reserving it until admission
+    /// succeeds ([`Self::admit_window`]; review 380 #2303, board 15654).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn plan_fault(&mut self, node: u64, max_nodes: u64) -> Range<u64> {
-        let sequential = self.last_node.is_some_and(|prev| node == prev.saturating_add(1));
-        self.last_node = Some(node);
+    fn plan_fault_range(&mut self, first_node: u64, last_node: u64, max_nodes: u64) -> Range<u64> {
+        let sequential = self.last_node.is_some_and(|prev| first_node == prev.saturating_add(1));
+        self.last_node = Some(last_node);
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         if !sequential {
             self.window = 0;
+            self.hot_window = 1;
             progress.reset();
             return 0..0;
         }
         self.window =
             if self.window == 0 { 1 } else { self.window.saturating_mul(2).min(Self::MAX_WINDOW) };
-        let want_start = node.saturating_add(1);
+        #[cfg(target_os = "linux")]
+        {
+            self.hot_window = (self.hot_window.saturating_mul(2)).clamp(2, Self::MAX_HOT_MAP_NODES);
+        }
+        let want_start = last_node.saturating_add(1);
         let want_end = want_start.saturating_add(self.window).min(max_nodes);
         if want_start >= want_end {
             return 0..0;
         }
         progress.first_uncovered(want_start..want_end)
+    }
+
+    #[cfg(test)]
+    fn plan_fault(&mut self, node: u64, max_nodes: u64) -> Range<u64> {
+        self.plan_fault_range(node, node, max_nodes)
     }
 
     /// Reserves `range` as actively in flight after governor and concurrency checks pass,
@@ -207,6 +236,7 @@ impl DiskLookahead {
     fn reset(&mut self) {
         self.last_node = None;
         self.window = 0;
+        self.hot_window = 0;
         let mut progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
         progress.reset();
     }
@@ -606,6 +636,77 @@ struct Listing {
     placed: Placed,
 }
 
+impl Listing {
+    fn push_entry_coalesced(entries: &mut Vec<Entry>, entry: Entry) {
+        match (entries.last_mut(), &entry) {
+            (
+                Some(Entry::File {
+                    fd: prev_fd,
+                    file_offset: prev_file_off,
+                    offset: prev_off,
+                    len: prev_len,
+                }),
+                Entry::File { fd, file_offset, offset, len },
+            ) if *prev_fd == *fd
+                && prev_off.checked_add(*prev_len) == Some(*offset)
+                && prev_file_off.checked_add(*prev_len) == Some(*file_offset) =>
+            {
+                *prev_len = prev_len.checked_add(*len).expect("coalesced file entry length");
+            }
+            (
+                Some(Entry::Zeros { offset: prev_off, len: prev_len }),
+                Entry::Zeros { offset, len },
+            ) if prev_off.checked_add(*prev_len) == Some(*offset) => {
+                *prev_len = prev_len.checked_add(*len).expect("coalesced zeros entry length");
+            }
+            _ => entries.push(entry),
+        }
+    }
+
+    /// Coalesces adjacent contiguous `Entry::File` (same `fd`, contiguous `offset` and
+    /// `file_offset`) and `Entry::Zeros` (contiguous `offset`) entries to minimize `ToVmm::Map`
+    /// `mremap` + `UFFDIO_REGISTER` + KVM MMU invalidation round-trips while keeping `pieces`
+    /// untouched for exact per-extent installation and retirement tracking (board 15654).
+    fn coalesce_entries(&mut self) {
+        if self.entries.len() <= 1 {
+            return;
+        }
+        let mut out = Vec::with_capacity(self.entries.len());
+        for entry in self.entries.drain(..) {
+            Self::push_entry_coalesced(&mut out, entry);
+        }
+        self.entries = out;
+    }
+
+    /// Appends another node's `Listing` (`entries`, `fds`/`arenas`, `pieces`) into `self`,
+    /// remapping arena fds and coalescing adjacent `Entry::File`/`Entry::Zeros` across the node
+    /// boundary while returning `other.placed` separately so per-node `Placed` ownership stays
+    /// exact for future single-node discard or reclaim (board 15654).
+    #[cfg(target_os = "linux")]
+    fn append_node_listing(&mut self, other: Listing) -> Placed {
+        let Listing { entries, fds, arenas, pieces, placed } = other;
+        let mut fd_remap: Vec<usize> = vec![0; fds.len()];
+        for (arena, old_idx) in arenas {
+            let new_idx = *self.arenas.entry(arena).or_insert_with(|| {
+                self.fds.push(fds[old_idx]);
+                self.fds.len() - 1
+            });
+            fd_remap[old_idx] = new_idx;
+        }
+        for entry in entries {
+            let mapped = match entry {
+                Entry::File { fd, file_offset, offset, len } => {
+                    Entry::File { fd: fd_remap[fd], file_offset, offset, len }
+                }
+                other => other,
+            };
+            Self::push_entry_coalesced(&mut self.entries, mapped);
+        }
+        self.pieces.extend(pieces);
+        placed
+    }
+}
+
 /// The parts a node's map, or a window's entry, placed, each a run of an extent's pages, and
 /// whether its placement pins it: unplaced as it goes, once nothing maps them.
 #[derive(Default)]
@@ -775,6 +876,19 @@ impl LookaheadTracker {
         }
         state.tasks += 1;
         state.credits += 1;
+        true
+    }
+
+    /// Registers a non-blocking auxiliary disk task (e.g. `attach_disk` resident radix-tree
+    /// metadata pre-warming, board 15654) that must be aborted and joined before `detach_disk`
+    /// returns without consuming a `MAX_LOOKAHEAD_INFLIGHT` pager credit.
+    fn enter_aux_task(&self) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.handles.retain(|h| !h.is_finished());
+        if state.draining {
+            return false;
+        }
+        state.tasks += 1;
         true
     }
 
@@ -979,6 +1093,28 @@ impl Disk {
         self.lazy_ranges.get(idx).is_some_and(|r| r.contains(&offset))
     }
 
+    /// Returns `true` iff every byte in non-empty `range` is currently covered by `lazy_ranges`
+    /// (unmaterialized `Entry::Lazy`, never an initial unregistered `Entry::Zeros` span or already
+    /// mapped node; board 15654).
+    #[cfg(target_os = "linux")]
+    fn is_range_lazy(&self, range: Range<u64>) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let mut cur = range.start;
+        let idx = self.lazy_ranges.partition_point(|r| r.end <= cur);
+        for r in &self.lazy_ranges[idx..] {
+            if r.start > cur {
+                return false;
+            }
+            cur = r.end;
+            if cur >= range.end {
+                return true;
+            }
+        }
+        false
+    }
+
     fn add_lazy(&mut self, range: Range<u64>) {
         add_range(&mut self.lazy_ranges, range);
     }
@@ -1018,6 +1154,11 @@ struct DiskStats {
     reclaimed_nodes: u64,
     reclaimed_pages: u64,
     reclaim_ns: u64,
+    hot_maps: u64,
+    hot_nodes: u64,
+    hot_entries: u64,
+    send_map_ns: u64,
+    install_ns: u64,
 }
 
 impl DiskStats {
@@ -1033,6 +1174,11 @@ impl DiskStats {
         self.reclaimed_nodes += other.reclaimed_nodes;
         self.reclaimed_pages += other.reclaimed_pages;
         self.reclaim_ns += other.reclaim_ns;
+        self.hot_maps += other.hot_maps;
+        self.hot_nodes += other.hot_nodes;
+        self.hot_entries += other.hot_entries;
+        self.send_map_ns += other.send_map_ns;
+        self.install_ns += other.install_ns;
     }
 }
 
@@ -1041,6 +1187,16 @@ impl Drop for Disk {
         #[cfg(target_os = "linux")]
         let _ = self.stop_and_wait_lookahead();
         let s = &self.stats;
+        if s.hot_maps > 0 {
+            log::info!(
+                "cladefsd: disk hot maps={}, nodes={}, entries={}, send_map={:.1}ms, install={:.1}ms",
+                s.hot_maps,
+                s.hot_nodes,
+                s.hot_entries,
+                s.send_map_ns as f64 / 1e6,
+                s.install_ns as f64 / 1e6,
+            );
+        }
         if s.commits > 0 {
             let f = self.blocks.flush_stats();
             log::info!(
@@ -1547,10 +1703,10 @@ struct MemoryHandle {
 #[cfg(target_os = "linux")]
 enum ColdWork {
     /// Already-mapped pieces waiting on `ExtentCache::bring_in`. When requeued from
-    /// `apply_node_listing`, `lease` keeps `BlockDevice::active_runs > 0` through installation
+    /// `apply_nodes_listing`, `leases` keep `BlockDevice::active_runs > 0` through installation
     /// without ever remapping an already-published node (review 395 #2399/#2402, review 396
-    /// #2408).
-    BringIn { installs: Vec<(u64, u64)>, lease: Option<block_device::PinnedRuns> },
+    /// #2408, board 15654).
+    BringIn { installs: Vec<(u64, u64)>, leases: Vec<block_device::PinnedRuns> },
     /// Unmapped image node whose tree lookup, extent open, `place`, and `bring_in` (or
     /// over-budget disk materialization) run off the `Vm::run` thread (finding 2297).
     PrepareNode {
@@ -1580,7 +1736,7 @@ enum ColdOutcome {
 #[cfg(target_os = "linux")]
 enum DeferredWork {
     Fault { fault: Fault, lookahead_observed: bool },
-    BringIn { index: usize, installs: Vec<(u64, u64)>, lease: Option<block_device::PinnedRuns> },
+    BringIn { index: usize, installs: Vec<(u64, u64)>, leases: Vec<block_device::PinnedRuns> },
 }
 
 #[cfg(target_os = "linux")]
@@ -2166,6 +2322,7 @@ impl Vm {
                     .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
             }
         }
+        listing.coalesce_entries();
         Ok((epoch, lease))
     }
 
@@ -2354,7 +2511,10 @@ impl Vm {
         drop(self.lay_out(index, &entries));
         self.send_map(index, entries, &[])?;
         #[cfg(target_os = "linux")]
-        self.refresh_vq_fast_path(index);
+        {
+            self.refresh_vq_fast_path(index);
+            self.spawn_disk_tree_warm(index);
+        }
         Ok(Ok(size))
     }
 
@@ -4347,14 +4507,14 @@ impl Vm {
                             }
                         }
                     }
-                    DeferredWork::BringIn { index, installs, lease } => {
+                    DeferredWork::BringIn { index, installs, leases } => {
                         match self.try_install_all_or_requeue(
                             index,
                             installs,
                             wake.clone(),
                             admitted_at,
                             false,
-                            lease,
+                            leases,
                         ) {
                             Ok(FaultOutcome::Resolved(_)) => {
                                 let wake_res = self
@@ -4905,7 +5065,7 @@ impl Vm {
                         fetches,
                         admitted_at,
                         true,
-                        None,
+                        Vec::new(),
                     );
                 }
                 match self.try_install_all_or_requeue(
@@ -4914,7 +5074,7 @@ impl Vm {
                     wake,
                     admitted_at,
                     true,
-                    None,
+                    Vec::new(),
                 )? {
                     FaultOutcome::Resolved(_) => {}
                     other => return Ok(other),
@@ -4947,7 +5107,7 @@ impl Vm {
                             fetches,
                             admitted_at,
                             true,
-                            None,
+                            Vec::new(),
                         );
                     }
                     match self.try_install_all_or_requeue(
@@ -4956,7 +5116,7 @@ impl Vm {
                         wake,
                         admitted_at,
                         true,
-                        None,
+                        Vec::new(),
                     )? {
                         FaultOutcome::Resolved(_) => {}
                         other => return Ok(other),
@@ -6342,12 +6502,31 @@ impl Vm {
                 }
             }
         }
+        listing.coalesce_entries();
         Ok(Some((listing, tree_epoch, lease)))
     }
 
+    /// Returns `true` if any in-flight or deferred cold fault overlaps `wake` on `index`, so
+    /// multi-node sequential hot batching never races with an already-queued cold preparation for
+    /// a neighbour node (board 15654).
+    #[cfg(target_os = "linux")]
+    fn has_pending_fault_overlapping(&self, index: usize, wake: &Range<u64>) -> bool {
+        if self
+            .inflight_faults
+            .values()
+            .any(|p| p.index == index && p.wake.start < wake.end && wake.start < p.wake.end)
+        {
+            return true;
+        }
+        self.deferred_cold_faults.iter().any(|d| d.wake.start < wake.end && wake.start < d.wake.end)
+    }
+
     /// Maps an unmapped image node synchronously if every tree leaf, extent, and cache part is
-    /// already hot in memory; otherwise offloads tree lookup, extent open, `place`, `bring_in` (or
-    /// over-budget disk materialization) onto `self.runtime` (board 15558, review 380 #2297).
+    /// already hot in memory; on sequential hot `F_DISK` reads, extends across contiguous unmapped
+    /// hot nodes (up to `DiskLookahead::MAX_HOT_MAP_NODES`, bounded by mapping budget) into one
+    /// coalesced `ToVmm::Map` + `try_install_all_or_requeue` pass (board 15654). Otherwise
+    /// offloads tree lookup, extent open, `place`, `bring_in` (or over-budget disk
+    /// materialization) onto `self.runtime` (board 15558, review 380 #2297).
     #[cfg(target_os = "linux")]
     fn map_node_hot_or_async(
         &mut self,
@@ -6377,22 +6556,23 @@ impl Vm {
         let host = |at: u64| described.base_host_virt_addr + (at - image_start);
         let wake = host(start)..host(end);
 
-        // Board 15559 + review 387 #2342 + review 389 #2362: record sequential disk node faults
-        // once per logical demand (never on coalesced duplicates or deferred replay).
-        let observed = if !lookahead_observed && self.regions[index].disk().is_some() {
-            self.maybe_spawn_disk_lookahead(index, node, node_bytes);
-            true
-        } else {
-            lookahead_observed
+        let observe_single = |this: &mut Self| -> bool {
+            if !lookahead_observed && this.regions[index].disk().is_some() {
+                this.maybe_spawn_disk_lookahead_range(index, node, node, node_bytes);
+                true
+            } else {
+                lookahead_observed
+            }
         };
 
-        if let Some((listing, tree_epoch, lease)) = self.try_list_image_hot(index, from..to)? {
+        if let Some((mut listing, tree_epoch, lease)) = self.try_list_image_hot(index, from..to)? {
             self.check_image_healthy(index, &format!("mapping node {node}"))?;
             if tree_epoch != blocks.tree_epoch()
                 || listing.pieces.iter().any(|(_, piece)| piece.cached.is_retired())
             {
                 drop(listing);
                 drop(lease);
+                let observed = observe_single(self);
                 return self.admit_or_defer_prepare_node(
                     Some((fault, observed)),
                     index,
@@ -6405,11 +6585,12 @@ impl Vm {
                     admitted_at,
                 );
             }
-            let steps = self.lay_out(index, &listing.entries);
+            let mut steps = self.lay_out(index, &listing.entries);
             if self.mappings(windows) > budget {
                 self.regions[index].layout.undo(steps);
                 drop(listing);
                 drop(lease);
+                let observed = observe_single(self);
                 if self.regions[index].disk().is_some() {
                     return self.admit_or_defer_prepare_node(
                         Some((fault, observed)),
@@ -6433,19 +6614,100 @@ impl Vm {
                 }
                 return Ok(FaultOutcome::Resolved(Some(self.map_node(index, node)?)));
             }
+
+            let first_placed = std::mem::take(&mut listing.placed);
+            let mut nodes_placed: Vec<(u64, Placed)> = vec![(node, first_placed)];
+            let mut leases: Vec<block_device::PinnedRuns> = vec![lease];
+            let mut batch_to = to;
+            let mut batch_end = end;
+
+            // Board 15654: on sequential hot `F_DISK` reads, batch contiguous unmapped lazy hot
+            // nodes into one coalesced `ToVmm::Map` + install pass, staying strictly within
+            // `budget` and never racing any in-flight/deferred cold fault or non-lazy span.
+            let max_batch = if !lookahead_observed {
+                self.regions[index].disk().map_or(1, |d| d.lookahead.peek_hot_batch_limit(node))
+            } else {
+                1
+            };
+            while nodes_placed.len() < max_batch {
+                let next_node = node + nodes_placed.len() as u64;
+                let next_start = (next_node * node_bytes).max(image_start);
+                let next_end = ((next_node + 1) * node_bytes).min(region_end);
+                if next_start >= next_end {
+                    break;
+                }
+                let (next_from, next_to) = (next_start - image_start, next_end - image_start);
+                let eligible = self.regions[index].disk().is_some_and(|d| {
+                    !d.nodes.contains_key(&next_node) && d.is_range_lazy(next_from..next_to)
+                });
+                if !eligible {
+                    break;
+                }
+                let next_wake = host(next_start)..host(next_end);
+                if self.has_pending_fault_overlapping(index, &next_wake) {
+                    break;
+                }
+                let Some((next_listing, next_epoch, next_lease)) =
+                    self.try_list_image_hot(index, next_from..next_to)?
+                else {
+                    break;
+                };
+                if next_epoch != tree_epoch
+                    || next_epoch != blocks.tree_epoch()
+                    || next_listing.pieces.iter().any(|(_, piece)| piece.cached.is_retired())
+                {
+                    drop(next_listing);
+                    drop(next_lease);
+                    break;
+                }
+                // Snapshot reversible fields so exceeding `budget` cleanly restores the prior
+                // coalesced batch without leaking `next_placed` or `next_lease`.
+                let prev_entries = listing.entries.clone();
+                let prev_fds_len = listing.fds.len();
+                let prev_arenas = listing.arenas.clone();
+                let prev_pieces_len = listing.pieces.len();
+                self.regions[index].layout.undo(steps);
+                let next_placed = listing.append_node_listing(next_listing);
+                let trial_steps = self.lay_out(index, &listing.entries);
+                if self.mappings(windows) > budget {
+                    self.regions[index].layout.undo(trial_steps);
+                    listing.entries = prev_entries;
+                    listing.fds.truncate(prev_fds_len);
+                    listing.arenas = prev_arenas;
+                    listing.pieces.truncate(prev_pieces_len);
+                    steps = self.lay_out(index, &listing.entries);
+                    drop(next_placed);
+                    drop(next_lease);
+                    break;
+                }
+                steps = trial_steps;
+                nodes_placed.push((next_node, next_placed));
+                leases.push(next_lease);
+                batch_to = next_to;
+                batch_end = next_end;
+            }
             drop(steps);
-            return self.apply_node_listing(
+
+            // Board 15559 + board 15654: advance sequential lookahead once across the exact
+            // batched node span so lookahead stays ahead of `batch_end` rather than resetting.
+            let batch_last = node + nodes_placed.len() as u64 - 1;
+            if !lookahead_observed && self.regions[index].disk().is_some() {
+                self.maybe_spawn_disk_lookahead_range(index, node, batch_last, node_bytes);
+            }
+            return self.apply_nodes_listing(
                 index,
-                node,
-                from..to,
-                wake,
+                nodes_placed,
+                from..batch_to,
+                host(start)..host(batch_end),
                 listing,
-                lease,
+                leases,
                 admitted_at,
+                true,
                 true,
             );
         }
 
+        let observed = observe_single(self);
         self.admit_or_defer_prepare_node(
             Some((fault, observed)),
             index,
@@ -6459,11 +6721,7 @@ impl Vm {
         )
     }
 
-    /// Commits a prepared node `Listing` (`send_map`, `pieces`, `nodes`, `lazy_ranges`) while
-    /// holding `lease: PinnedRuns` across both `send_map` and page installation (and any requeued
-    /// `BringIn`), without ever remapping an already-published node (preserving private guest
-    /// writes while keeping referenced extents pinned against concurrent compaction; review 380
-    /// #2298, review 389 #2351, review 395 #2399/#2401/#2402, review 396 #2408/#2410/#2411).
+    /// Commits a prepared single-node `Listing` via [`Self::apply_nodes_listing`].
     #[cfg(target_os = "linux")]
     #[allow(clippy::too_many_arguments)]
     fn apply_node_listing(
@@ -6472,45 +6730,98 @@ impl Vm {
         node: u64,
         from_to: Range<u64>,
         wake: Range<u64>,
-        listing: Listing,
+        mut listing: Listing,
         lease: block_device::PinnedRuns,
         admitted_at: Instant,
         allow_defer: bool,
     ) -> Result<FaultOutcome, String> {
-        let Listing { entries, fds, pieces, placed, .. } = listing;
-        self.check_image_healthy(index, &format!("mapping node {node}"))?;
+        let placed = std::mem::take(&mut listing.placed);
+        self.apply_nodes_listing(
+            index,
+            vec![(node, placed)],
+            from_to,
+            wake,
+            listing,
+            vec![lease],
+            admitted_at,
+            allow_defer,
+            false,
+        )
+    }
+
+    /// Commits one or more contiguous prepared node `Listing`s (`send_map`, `pieces`, `nodes`,
+    /// `lazy_ranges`) while holding `leases: Vec<PinnedRuns>` across both `send_map` and page
+    /// installation (and any requeued `BringIn`), without ever remapping an already-published node
+    /// (preserving private guest writes while keeping referenced extents pinned against concurrent
+    /// compaction; review 380 #2298, review 389 #2351, review 395 #2399/#2401/#2402, review 396
+    /// #2408/#2410/#2411, board 15654).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn apply_nodes_listing(
+        &mut self,
+        index: usize,
+        nodes_placed: Vec<(u64, Placed)>,
+        from_to: Range<u64>,
+        wake: Range<u64>,
+        listing: Listing,
+        leases: Vec<block_device::PinnedRuns>,
+        admitted_at: Instant,
+        allow_defer: bool,
+        is_hot: bool,
+    ) -> Result<FaultOutcome, String> {
+        let Listing { entries, fds, pieces, .. } = listing;
+        let first_node = nodes_placed.first().map_or(0, |(n, _)| *n);
+        let node_count = nodes_placed.len() as u64;
+        let entry_count = entries.len() as u64;
+        self.check_image_healthy(index, &format!("mapping node {first_node}"))?;
         // Clear `from_to` from the VQ fast-path's cached `lazy_ranges` BEFORE installing pages
         // into guest memory so a concurrent flush cannot discard a write to a newly mapped page.
         if self.regions[index].disk().is_some() {
             self.clear_vq_lazy_range(index, from_to.clone());
         }
+        let map_started = Instant::now();
         self.send_map(index, entries, &fds)?;
+        let send_map_ns = map_started.elapsed().as_nanos() as u64;
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from_to.start, from_to.end);
         let installs: Vec<(u64, u64)> =
             pieces.iter().map(|(offset, piece)| (*offset, piece.len)).collect();
         region.pieces.extend(pieces);
         if let Some(nodes) = region.nodes_mut() {
-            drop(nodes.insert(node, placed));
+            for (node, placed) in nodes_placed {
+                drop(nodes.insert(node, placed));
+            }
         }
         if let Some(disk) = region.disk_mut() {
             disk.remove_lazy(from_to);
+            if is_hot {
+                disk.stats.hot_maps = disk.stats.hot_maps.saturating_add(1);
+                disk.stats.hot_nodes = disk.stats.hot_nodes.saturating_add(node_count);
+                disk.stats.hot_entries = disk.stats.hot_entries.saturating_add(entry_count);
+            }
+            disk.stats.send_map_ns = disk.stats.send_map_ns.saturating_add(send_map_ns);
         }
         if self.regions[index].disk().is_some() {
             self.refresh_vq_fast_path(index);
         }
-        self.try_install_all_or_requeue(
+        let install_started = Instant::now();
+        let outcome = self.try_install_all_or_requeue(
             index,
             installs,
             wake,
             admitted_at,
             allow_defer,
-            Some(lease),
-        )
+            leases,
+        )?;
+        let install_ns = install_started.elapsed().as_nanos() as u64;
+        if let Some(disk) = self.regions[index].disk_mut() {
+            disk.stats.install_ns = disk.stats.install_ns.saturating_add(install_ns);
+        }
+        Ok(outcome)
     }
 
     /// Attempts to install every `(offset, len)` range in `installs` using only already-present
-    /// cache parts while keeping any `lease: PinnedRuns` alive through installation and any
+    /// cache parts while keeping any `leases: Vec<PinnedRuns>` alive through installation and any
     /// requeued `BringIn`. Validates image health (`blocks.is_failed()`, `cell.halted()`,
     /// `disk.failed`, and `FlushShared::failed_disks`) before and after installation (review 380
     /// #2298, review 387 #2332, review 389 #2351, review 395 #2399/#2402, review 396 #2408/#2411).
@@ -6522,7 +6833,7 @@ impl Vm {
         wake: Range<u64>,
         admitted_at: Instant,
         allow_defer: bool,
-        lease: Option<block_device::PinnedRuns>,
+        leases: Vec<block_device::PinnedRuns>,
     ) -> Result<FaultOutcome, String> {
         self.check_image_healthy(index, "installing image pages")?;
         for (pos, &(offset, len)) in installs.iter().enumerate() {
@@ -6556,13 +6867,13 @@ impl Vm {
                             fetches,
                             admitted_at,
                             true,
-                            lease,
+                            leases,
                         );
                     }
                     // Called from `finish_cold_fault` or `Vm::run` replay when
                     // `inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS`.
                     let pending_wake = wake.clone();
-                    self.spawn_cold_bring_in(index, remaining, wake, fetches, admitted_at, lease);
+                    self.spawn_cold_bring_in(index, remaining, wake, fetches, admitted_at, leases);
                     return Ok(FaultOutcome::Pending(pending_wake));
                 }
                 // Piece disappeared concurrently (e.g. unmapped): nothing left to install here.
@@ -6570,7 +6881,7 @@ impl Vm {
             }
         }
         self.check_image_healthy(index, "installing image pages")?;
-        drop(lease);
+        drop(leases);
         self.maybe_spawn_deferred_reclaim(index);
         Ok(FaultOutcome::Resolved(Some(wake)))
     }
@@ -6688,18 +6999,18 @@ impl Vm {
         fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
         admitted_at: Instant,
         allow_defer: bool,
-        lease: Option<block_device::PinnedRuns>,
+        leases: Vec<block_device::PinnedRuns>,
     ) -> Result<FaultOutcome, String> {
         if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS {
             let pending_wake = wake.clone();
-            self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, lease);
+            self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, leases);
             return Ok(FaultOutcome::Pending(pending_wake));
         }
         if allow_defer && self.deferred_cold_faults.len() < MAX_DEFERRED_COLD_FAULTS {
             self.deferred_cold_faults.push_back(DeferredColdFault {
                 wake: wake.clone(),
                 admitted_at,
-                work: DeferredWork::BringIn { index, installs, lease },
+                work: DeferredWork::BringIn { index, installs, leases },
             });
             return Ok(FaultOutcome::Pending(wake));
         }
@@ -6709,7 +7020,7 @@ impl Vm {
             }
         }
         let pending_wake = wake.clone();
-        self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, lease);
+        self.spawn_cold_bring_in(index, installs, wake, fetches, admitted_at, leases);
         Ok(FaultOutcome::Pending(pending_wake))
     }
 
@@ -6721,12 +7032,12 @@ impl Vm {
         wake: Range<u64>,
         fetches: Vec<futures::future::BoxFuture<'static, cladefs_core::error::Result<bool>>>,
         admitted_at: Instant,
-        lease: Option<block_device::PinnedRuns>,
+        leases: Vec<block_device::PinnedRuns>,
     ) {
         self.insert_cold_task(
             index,
             wake,
-            ColdWork::BringIn { installs, lease },
+            ColdWork::BringIn { installs, leases },
             admitted_at,
             move || {
                 Box::pin(async move {
@@ -6922,14 +7233,14 @@ impl Vm {
         let outcome = result?;
         let index = pending.index;
         match (pending.work, outcome) {
-            (ColdWork::BringIn { installs, lease }, ColdOutcome::BroughtIn) => {
+            (ColdWork::BringIn { installs, leases }, ColdOutcome::BroughtIn) => {
                 match self.try_install_all_or_requeue(
                     index,
                     installs,
                     pending.wake,
                     pending.admitted_at,
                     false,
-                    lease,
+                    leases,
                 )? {
                     FaultOutcome::Resolved(_) => Ok(ColdFinishOutcome::Done),
                     FaultOutcome::Pending(_) | FaultOutcome::Coalesced(_) => {
@@ -7191,13 +7502,13 @@ impl Vm {
                         Err(err) => Err(err),
                     }
                 }
-                DeferredWork::BringIn { index, installs, lease } => (|| {
+                DeferredWork::BringIn { index, installs, leases } => (|| {
                     self.check_image_healthy(index, "installing deferred pages")?;
                     for (offset, len) in installs {
                         self.install_dontwake(index, offset, len)?;
                     }
                     self.check_image_healthy(index, "installing deferred pages")?;
-                    drop(lease);
+                    drop(leases);
                     self.maybe_spawn_deferred_reclaim(index);
                     self.uffd()
                         .wake(wake.start, wake.end - wake.start)
@@ -7229,17 +7540,122 @@ impl Vm {
         self.deferred_cold_faults.clear();
     }
 
-    /// Board 15559: on sequential `RegionKind::Disk` node faults (`node == prev + 1`), spawns a
-    /// non-blocking bounded background task on `self.runtime` to warm the next `1 -> 2 -> 4 -> 8`
-    /// logical `BlockDevice` nodes into `ExtentCache` across 2 MiB extent boundaries. Suppressed
-    /// immediately under memory governor pressure, thrashing, or full conditions; uses unlocked
-    /// [`BlockDevice::runs_async_with`] so cold tree metadata reads share the exact same 8 MiB /
-    /// 8-part budget, credit guards, halt checks, and no-promotion policy as data reads; overlays
-    /// `pending_discards`; tracks per-worker reservations and exact completed node boundaries; and
-    /// joins task refs before `detach_disk` replies (review 380 #2299–2305, review 387 #2334–2337
-    /// & #2342, review 389 #2357–2362 & #2365).
+    /// Board 15654: non-blocking radix-tree metadata pre-warmer launched on `attach_disk`.
+    /// Walks committed non-hole tree nodes (up to 2,048 leaves) reading ONLY blocks already
+    /// resident in `ExtentCache` RAM (`try_extent_for_list_hot` + `try_read_present`), issuing
+    /// zero WAN GETs / zero `PartCache` I/O / zero `ExtentCache` allocations, and fenced by
+    /// `disk.lookahead_tracker` so `detach_disk` aborts and joins it before returning.
     #[cfg(target_os = "linux")]
-    fn maybe_spawn_disk_lookahead(&mut self, index: usize, node: u64, node_bytes: u64) {
+    fn spawn_disk_tree_warm(&mut self, index: usize) {
+        const MAX_WARM_LEAVES: usize = 2048;
+        let daemon = Arc::clone(self.tenant.daemon());
+        if !crate::governor::lookahead_allowed_on(&daemon) {
+            return;
+        }
+        let Some(disk) = self.regions[index].disk() else {
+            return;
+        };
+        if !disk.lookahead_tracker.enter_aux_task() {
+            return;
+        }
+        let blocks = Arc::downgrade(&disk.blocks);
+        let cell = Arc::downgrade(&disk.cell);
+        let tracker = Arc::clone(&disk.lookahead_tracker);
+        let cancel = Arc::clone(&disk.lookahead_cancel);
+        let runtime = self.runtime.clone();
+
+        struct TreeWarmGuard {
+            tracker: Arc<LookaheadTracker>,
+            runtime: tokio::runtime::Handle,
+            blocks: std::sync::Weak<BlockDevice>,
+        }
+        impl Drop for TreeWarmGuard {
+            fn drop(&mut self) {
+                if !self.tracker.reclaim_cancel.load(Ordering::Acquire)
+                    && let Some(blocks) = self.blocks.upgrade()
+                {
+                    self.tracker.schedule_reclaim_if_needed(&self.runtime, &blocks);
+                    drop(blocks);
+                }
+                self.tracker.leave_task();
+            }
+        }
+        let guard = TreeWarmGuard {
+            tracker: Arc::clone(&tracker),
+            runtime: runtime.clone(),
+            blocks: blocks.clone(),
+        };
+        let handle = self.runtime.spawn(async move {
+            let _guard = guard;
+            if cancel.load(Ordering::Acquire) || !crate::governor::lookahead_allowed_on(&daemon) {
+                return;
+            }
+            let Some(blocks) = blocks.upgrade() else {
+                return;
+            };
+            let cancel_ref = &cancel;
+            let daemon_ref = &daemon;
+            let cell_ref = &cell;
+            let _ = blocks
+                .warm_tree_async_with(
+                    MAX_WARM_LEAVES,
+                    || {
+                        !cancel_ref.load(Ordering::Acquire)
+                            && crate::governor::lookahead_allowed_on(daemon_ref)
+                    },
+                    move |extent, offset, block_len| {
+                        let cell_c = cell_ref.clone();
+                        async move {
+                            let Some(cell) = cell_c.upgrade() else {
+                                return Ok(None);
+                            };
+                            if cell.halted().is_some() {
+                                return Ok(None);
+                            }
+                            let eid = ExtentId { cell: extent.cell, sequence: extent.sequence };
+                            let Ok(Some((cached, within))) =
+                                cell.try_extent_for_list_hot(eid, offset, block_len as u64)
+                            else {
+                                return Ok(None);
+                            };
+                            if within < block_len as u64 {
+                                return Ok(None);
+                            }
+                            let mut buf = vec![0u8; block_len].into_boxed_slice();
+                            match cached.try_read_present(offset, &mut buf) {
+                                Ok(true) => {}
+                                Ok(false) | Err(_) => return Ok(None),
+                            }
+                            if cell.halted().is_some() {
+                                return Ok(None);
+                            }
+                            Ok(Some(buf))
+                        }
+                    },
+                )
+                .await;
+        });
+        tracker.register_handle(handle);
+    }
+
+    /// Board 15559 + board 15654: on sequential `RegionKind::Disk` node faults
+    /// (`first_node == prev + 1`), spawns a non-blocking bounded background task on `self.runtime`
+    /// to warm the next `1 -> 2 -> 4 -> 8` logical `BlockDevice` nodes past `last_node` into
+    /// `ExtentCache` across 2 MiB extent boundaries. Suppressed immediately under memory governor
+    /// pressure, thrashing, or full conditions; uses unlocked [`BlockDevice::runs_async_with`] so
+    /// cold tree metadata reads share the exact same 8 MiB / 8-part budget, credit guards, halt
+    /// checks, and no-promotion policy as data reads; overlays `pending_discards`; tracks
+    /// per-worker reservations and exact completed node boundaries; and joins task refs before
+    /// `detach_disk` replies (review 380 #2299–2305, review 387 #2334–2337 & #2342, review 389
+    /// #2357–2362 & #2365).
+    #[cfg(target_os = "linux")]
+    fn maybe_spawn_disk_lookahead_range(
+        &mut self,
+        index: usize,
+        first_node: u64,
+        last_node: u64,
+        node_bytes: u64,
+    ) {
         let daemon = Arc::clone(self.tenant.daemon());
         #[cfg(test)]
         let win_base = self.regions[index].described.base_host_virt_addr;
@@ -7249,7 +7665,7 @@ impl Vm {
         #[cfg(test)]
         disk.lookahead_tracker.set_notify_base(win_base);
         let max_nodes = disk.size.div_ceil(node_bytes);
-        let nodes = disk.lookahead.plan_fault(node, max_nodes);
+        let nodes = disk.lookahead.plan_fault_range(first_node, last_node, max_nodes);
         if nodes.is_empty() {
             return;
         }
@@ -7906,6 +8322,7 @@ async fn prepare_node_listing(
             }
         }
     }
+    listing.coalesce_entries();
     let mut seen: BTreeSet<(usize, u64)> = BTreeSet::new();
     let mut fetches = Vec::new();
     for (_, piece) in &listing.pieces {
@@ -12188,5 +12605,66 @@ mod commit_worker_tests {
             Some(Errno::EIO.raw().cast_unsigned())
         );
         drop(worker);
+    }
+
+    /// board 15654: `Listing::coalesce_entries` and `append_node_listing` merge contiguous
+    /// `Entry::File` (same fd, contiguous offset + file_offset) and `Entry::Zeros` entries while
+    /// preserving boundaries across different fds or non-contiguous file offsets.
+    #[test]
+    fn listing_coalesces_adjacent_file_and_zero_entries() {
+        let mut listing = Listing {
+            entries: vec![
+                Entry::File { fd: 0, file_offset: 0x1000, offset: 0x0, len: 0x2000 },
+                Entry::File { fd: 0, file_offset: 0x3000, offset: 0x2000, len: 0x3000 },
+                // Non-contiguous file_offset: must NOT coalesce.
+                Entry::File { fd: 0, file_offset: 0x9000, offset: 0x5000, len: 0x1000 },
+                // Different fd: must NOT coalesce.
+                Entry::File { fd: 1, file_offset: 0xa000, offset: 0x6000, len: 0x1000 },
+                Entry::Zeros { offset: 0x7000, len: 0x2000 },
+                Entry::Zeros { offset: 0x9000, len: 0x4000 },
+            ],
+            fds: vec![10, 20],
+            arenas: HashMap::from([(ArenaId(1), 0), (ArenaId(2), 1)]),
+            pieces: Vec::new(),
+            placed: Placed::default(),
+        };
+        listing.coalesce_entries();
+        assert_eq!(
+            listing.entries,
+            vec![
+                Entry::File { fd: 0, file_offset: 0x1000, offset: 0x0, len: 0x5000 },
+                Entry::File { fd: 0, file_offset: 0x9000, offset: 0x5000, len: 0x1000 },
+                Entry::File { fd: 1, file_offset: 0xa000, offset: 0x6000, len: 0x1000 },
+                Entry::Zeros { offset: 0x7000, len: 0x6000 },
+            ]
+        );
+
+        #[cfg(target_os = "linux")]
+        {
+            // Appending a second node listing whose arena maps to the existing fd remaps and
+            // coalesces across the node boundary.
+            let next = Listing {
+                entries: vec![
+                    Entry::Zeros { offset: 0xd000, len: 0x2000 },
+                    Entry::File { fd: 0, file_offset: 0x20000, offset: 0xf000, len: 0x4000 },
+                ],
+                fds: vec![20],
+                arenas: HashMap::from([(ArenaId(2), 0)]),
+                pieces: Vec::new(),
+                placed: Placed::default(),
+            };
+            let _placed = listing.append_node_listing(next);
+            assert_eq!(listing.fds, vec![10, 20]);
+            assert_eq!(
+                listing.entries,
+                vec![
+                    Entry::File { fd: 0, file_offset: 0x1000, offset: 0x0, len: 0x5000 },
+                    Entry::File { fd: 0, file_offset: 0x9000, offset: 0x5000, len: 0x1000 },
+                    Entry::File { fd: 1, file_offset: 0xa000, offset: 0x6000, len: 0x1000 },
+                    Entry::Zeros { offset: 0x7000, len: 0x8000 },
+                    Entry::File { fd: 1, file_offset: 0x20000, offset: 0xf000, len: 0x4000 },
+                ]
+            );
+        }
     }
 }

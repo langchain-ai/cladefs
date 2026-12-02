@@ -1273,6 +1273,46 @@ impl BlockDevice {
         }
     }
 
+    /// Non-blocking radix-tree metadata pre-warmer (board 15654): snapshots the committed tree
+    /// root, releases `self.inner`, and walks non-hole tree nodes up to `max_leaves` (capped at
+    /// `MAX_CACHED_NODES / 2`) using `read_node(extent, offset, block_size)`. Callers return
+    /// `Ok(None)` when a block is not already resident in memory so warming triggers zero I/O,
+    /// and any loaded nodes are merged back only if `tree_epoch` is unchanged.
+    pub async fn warm_tree_async_with<F, Fut>(
+        &self,
+        max_leaves: usize,
+        should_continue: impl FnMut() -> bool,
+        read_node: F,
+    ) -> Result<usize, Error>
+    where
+        F: FnMut(ExtentId, u64, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
+    {
+        let cap = max_leaves.min(crate::pages::MAX_CACHED_NODES / 2);
+        if cap == 0 {
+            return Ok(0);
+        }
+        let snapshot = {
+            let inner = self.lock_async().await?;
+            let epoch = self.tree_epoch.load(Ordering::Acquire);
+            let snapshot = inner.pages.snapshot_tree_root(epoch);
+            let mut reclaim = self.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+            reclaim.active_runs = reclaim.active_runs.saturating_add(1);
+            snapshot
+        };
+        struct ActiveRunsGuard<'a>(&'a BlockDevice);
+        impl Drop for ActiveRunsGuard<'_> {
+            fn drop(&mut self) {
+                let mut reclaim = self.0.reclaim.lock().unwrap_or_else(|e| e.into_inner());
+                reclaim.active_runs = reclaim.active_runs.saturating_sub(1);
+            }
+        }
+        let _guard = ActiveRunsGuard(self);
+        let (loaded, count) = snapshot.warm_with(cap, should_continue, read_node).await?;
+        self.try_merge_loaded(loaded);
+        Ok(count)
+    }
+
     /// Coarse populated/hole summary of `offset..offset + len` (whole blocks), reading at most
     /// the radix tree's single top node (zero reads for an empty image; board 15224).
     ///
@@ -2404,5 +2444,55 @@ mod tests {
             let _held = reopened.inner.lock_async().await;
             assert!(format!("{reopened:?}").contains("<locked>"));
         });
+    }
+
+    /// board 15654: `warm_tree_async_with` loads non-hole radix-tree nodes via caller-supplied
+    /// non-blocking reader so subsequent `try_runs_cached` calls hit immediately, and returns 0
+    /// when the reader reports blocks non-resident.
+    #[test]
+    fn warm_tree_async_with_populates_cached_leaves_and_skips_non_resident() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        let nb = blocks.node_bytes();
+        blocks.write(0, &vec![0x11; BLOCK * 4]).unwrap();
+        blocks.write(nb, &vec![0x22; BLOCK * 4]).unwrap();
+        blocks.write(3 * nb, &vec![0x33; BLOCK * 4]).unwrap();
+        blocks.flush().unwrap();
+
+        // 1. Non-resident reader returns None -> 0 nodes loaded, leaves stay cold.
+        let cold =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        let loaded =
+            block_on(cold.warm_tree_async_with(64, || true, |_, _, _| async { Ok(None) })).unwrap();
+        assert_eq!(loaded, 0);
+        assert!(cold.try_runs_cached(0, BLOCK as u64 * 4).unwrap().is_none());
+        assert_eq!(cold.reclaim.lock().unwrap().active_runs, 0);
+
+        // 2. Resident reader serves metadata blocks -> all non-hole leaves become hot in cache.
+        let warm =
+            BlockDevice::open(blocks.device().snapshot().unwrap(), Options::default()).unwrap();
+        let dev = warm.device().snapshot().unwrap();
+        let loaded = block_on(warm.warm_tree_async_with(
+            64,
+            || true,
+            |extent, offset, len| {
+                let dev = &dev;
+                async move {
+                    let mut buf = dev.allocate_buffer(len).await;
+                    dev.read(extent, offset, buf.as_mut()).await?;
+                    Ok(Some(buf.as_ref().to_vec().into_boxed_slice()))
+                }
+            },
+        ))
+        .unwrap();
+        assert!(loaded >= 4, "expected top + 3 leaf nodes loaded, got {loaded}");
+        for off in [0, nb, 3 * nb] {
+            assert_eq!(
+                warm.try_runs_cached(off, BLOCK as u64 * 4).unwrap(),
+                Some(blocks.runs(off, BLOCK as u64 * 4).unwrap()),
+                "node at {off} must hit try_runs_cached after warm_tree_async_with"
+            );
+        }
+        assert_eq!(warm.reclaim.lock().unwrap().active_runs, 0);
     }
 }

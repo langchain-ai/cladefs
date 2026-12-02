@@ -155,6 +155,8 @@ struct FakeVmm {
     /// Whether window regions register uffd-wp and pre-arm `Entry::Zeros` (board 14870).
     wp: bool,
     stream: UnixStream,
+    /// Number of `ToVmm::Map` messages applied on window regions (`region > 0`).
+    window_maps: std::sync::atomic::AtomicUsize,
 }
 
 /// Reserves `size` bytes of anonymous memory, the test's.
@@ -240,7 +242,15 @@ impl FakeVmm {
         let fds: Vec<_> = uffd.iter().map(File::as_raw_fd).collect();
         protocol::send(&stream, &handshake, &fds).unwrap();
         let windows = windows.into_iter().map(|(at, len, _)| (at, len)).collect();
-        let vmm = Self { base, size, windows, uffd, wp, stream };
+        let vmm = Self {
+            base,
+            size,
+            windows,
+            uffd,
+            wp,
+            stream,
+            window_maps: std::sync::atomic::AtomicUsize::new(0),
+        };
         // Its maps until it is ready.
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
@@ -264,6 +274,9 @@ impl FakeVmm {
     /// Maps `entries` over region `region` as Firecracker does: inaccessible, registered, opened;
     /// and answers map `id`.
     fn apply(&self, id: u64, region: usize, entries: &[Entry], fds: &[File]) {
+        if region > 0 {
+            self.window_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.apply_entries(region, entries, fds);
         protocol::send(&self.stream, &FromVmm::Mapped { id }, &[]).unwrap();
     }
@@ -1141,7 +1154,15 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         }],
     };
     protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
-    let vmm = FakeVmm { base, size, windows: Vec::new(), uffd: Some(uffd), wp: false, stream };
+    let vmm = FakeVmm {
+        base,
+        size,
+        windows: Vec::new(),
+        uffd: Some(uffd),
+        wp: false,
+        stream,
+        window_maps: std::sync::atomic::AtomicUsize::new(0),
+    };
     let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     match msg {
         ToVmm::Map { id, region: 0, entries } => {
@@ -1209,6 +1230,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         uffd: Some(uffd2),
         wp: false,
         stream: stream2,
+        window_maps: std::sync::atomic::AtomicUsize::new(0),
     };
     let (msg2, fds2) = protocol::recv::<ToVmm>(&vmm2.stream).unwrap();
     match msg2 {
@@ -5688,4 +5710,107 @@ fn direct_commit_virtqueue_persists_dirty_runs_and_syncs_state() {
     assert_eq!(got, vec![0xABu8; ps as usize]);
     assert_eq!(reopened.read(3 * ps, &mut got).unwrap(), ps as usize);
     assert_eq!(got, vec![0xCDu8; ps as usize]);
+}
+
+/// board 15654: when `ExtentCache` already holds a disk's metadata and data extents, `attach_disk`
+/// pre-warms the `BlockDevice` radix tree non-blockingly and sequential hot faults batch multiple
+/// contiguous nodes into fewer coalesced `ToVmm::Map` IPCs, while single-node discard and
+/// `detach_disk` preserve per-node isolation and drop all cell references cleanly.
+#[test]
+fn disk_hot_sequential_batching_and_attach_tree_warm() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x41, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("hot-batch-disk");
+    let probe_path = versions.dir.path().join("probe-hot-batch-node");
+    let nb =
+        seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let nodes = 8u64;
+    let disk_size = nodes * nb;
+
+    // Populate an 8-node disk with distinct byte patterns per node and flush.
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        for n in 0..nodes {
+            blocks.write(n * nb, &vec![(0x30 + n) as u8; nb as usize]).unwrap();
+        }
+        blocks.flush().unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let baseline_refs = std::sync::Arc::strong_count(disk_embedded.open_cell());
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
+        .unwrap();
+
+    // VM 1 warms all 8 nodes (metadata + data extents) into ExtentCache.
+    let (backend1, serving1) =
+        versions.serve_fork(versions.version, "hot-batch-warm", PERSIST_DEADLINE);
+    let vmm1 = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend1,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _p1 = vmm1.serve_maps();
+    let win1 = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(win1.disk("root", disk_cell.clone())), Ok(disk_size));
+    for n in 0..nodes {
+        assert_eq!(vmm1.read_window(0, n * nb, n * nb + ps), vec![(0x30 + n) as u8; ps as usize]);
+    }
+    assert_eq!(runtime.block_on(win1.detach_disk("root", disk_cell.clone())), Ok(()));
+    let _ = vmm1.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm1);
+    joined_within(serving1, Duration::from_secs(30)).unwrap();
+
+    // VM 2 attaches the same warm cell (fresh empty BlockDevice tree cache) -> `attach_disk`
+    // pre-warms resident radix-tree nodes, and sequential reads batch multiple nodes per Map IPC.
+    let (backend2, serving2) =
+        versions.serve_fork(versions.version, "hot-batch-vm2", PERSIST_DEADLINE);
+    let vmm2 = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend2,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _p2 = vmm2.serve_maps();
+    let win2 = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(win2.disk("root", disk_cell.clone())), Ok(disk_size));
+    // Give the non-blocking `spawn_disk_tree_warm` task a brief moment to populate the 8 leaves.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let maps_before = vmm2.window_maps.load(std::sync::atomic::Ordering::Relaxed);
+    for n in 0..nodes {
+        assert_eq!(vmm2.read_window(0, n * nb, n * nb + ps), vec![(0x30 + n) as u8; ps as usize]);
+    }
+    let maps_after = vmm2.window_maps.load(std::sync::atomic::Ordering::Relaxed);
+    let maps_sent = maps_after - maps_before;
+    // 8 sequential nodes ramp 1 -> 2 -> 4 -> 1 = at most 4 ToVmm::Map IPCs (strictly < 8).
+    assert!(
+        maps_sent < nodes as usize,
+        "expected sequential hot batching to use fewer than {nodes} Map IPCs, got {maps_sent}"
+    );
+
+    // Per-node discard on a node mapped inside a multi-node batch zeroes ONLY that node while
+    // leaving its neighbours untouched.
+    assert_eq!(runtime.block_on(win2.discard("root", disk_cell.clone(), 4 * nb, nb)), Ok(()));
+    assert_eq!(vmm2.read_window(0, 4 * nb, 4 * nb + ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm2.read_window(0, 3 * nb, 3 * nb + ps), vec![0x33u8; ps as usize]);
+    assert_eq!(vmm2.read_window(0, 5 * nb, 5 * nb + ps), vec![0x35u8; ps as usize]);
+
+    assert_eq!(runtime.block_on(win2.detach_disk("root", disk_cell.clone())), Ok(()));
+    drop(disk_cell);
+    assert_eq!(
+        std::sync::Arc::strong_count(disk_embedded.open_cell()),
+        baseline_refs,
+        "detach_disk must release all OpenCell references after tree warm and hot batching"
+    );
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm2);
+    joined_within(serving2, Duration::from_secs(30)).unwrap();
 }

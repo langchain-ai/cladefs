@@ -1169,6 +1169,35 @@ impl Pages {
         }
     }
 
+    /// Snapshots the committed tree root plus any already-cached upper/small-tree nodes for
+    /// non-blocking metadata pre-warming ([`TreeSnapshot::warm_with`], board 15654).
+    pub(crate) fn snapshot_tree_root(&self, epoch: u64) -> TreeSnapshot {
+        let mut nodes = HashMap::new();
+        let mut preloaded = BTreeSet::new();
+        let mut pool = Vec::new();
+        let copy_all = self.tree.nodes.len() <= 64;
+        for (&place, &(_, ref node)) in &self.tree.nodes {
+            if copy_all || place.0 >= 2 {
+                nodes.insert(place, (0, node.clone_pooled(&mut pool)));
+                preloaded.insert(place);
+            }
+        }
+        TreeSnapshot {
+            tree: Tree {
+                block_size: self.tree.block_size,
+                fanout: self.tree.fanout,
+                top: self.tree.top,
+                counts: self.tree.counts.clone(),
+                nodes,
+                node_pool: Vec::new(),
+                tick: 0,
+                max_nodes: usize::MAX,
+            },
+            preloaded,
+            epoch,
+        }
+    }
+
     /// Merges tree nodes loaded by an unlocked [`TreeSnapshot`] back into `self.tree` (caller
     /// must verify `Inner::tree_epoch == loaded.epoch` under `BlockDevice::inner`; review 387
     /// finding 2327).
@@ -2185,6 +2214,101 @@ impl TreeSnapshot {
             .map(|(place, (_, node))| (place, node))
             .collect();
         Ok(Some((runs, LoadedNodes { epoch: self.epoch, nodes })))
+    }
+
+    /// Walks non-hole committed radix-tree nodes top-down, delegating each missing node block to
+    /// `read_node(extent, offset, block_size)` (which returns `Ok(None)` for non-resident blocks so
+    /// warming triggers zero I/O) and stopping early if `should_continue()` returns `false` or
+    /// `max_leaves` leaf nodes have been visited (board 15654).
+    pub(crate) async fn warm_with<F, Fut>(
+        mut self,
+        max_leaves: usize,
+        mut should_continue: impl FnMut() -> bool,
+        mut read_node: F,
+    ) -> Result<(LoadedNodes, usize), Error>
+    where
+        F: FnMut(ExtentId, u64, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<Option<Box<[u8]>>, Error>>,
+    {
+        let h = self.tree.height();
+        let Some(top_ref) = self.tree.top else {
+            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+        };
+        if max_leaves == 0 || h == 0 || !should_continue() {
+            return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+        }
+        let block_size = self.tree.block_size;
+        let fanout = self.tree.fanout;
+        let mut loaded_count = 0usize;
+
+        let top_place = (h, 0);
+        if !self.tree.nodes.contains_key(&top_place) {
+            let offset = u64::from(top_ref.block) * block_size as u64;
+            let Some(mut block) = read_node(top_ref.extent, offset, block_size).await? else {
+                return Ok((LoadedNodes { epoch: self.epoch, nodes: HashMap::new() }, 0));
+            };
+            let count = self.tree.counts[h as usize - 1].min(fanout) as usize;
+            let live = format::validate_node_block(&mut block, h, 0, count)?;
+            self.tree.nodes.insert(top_place, (0, Node { block, live }));
+            loaded_count += 1;
+        }
+
+        let mut parent_indices: Vec<u64> = vec![0];
+        let mut stopped = false;
+        for level in (1..h).rev() {
+            if stopped || parent_indices.is_empty() {
+                break;
+            }
+            let level_count = self.tree.counts[level as usize];
+            let child_count = self.tree.counts[level as usize - 1];
+            let mut next_refs: Vec<(u64, Ref)> = Vec::new();
+            'parents: for &p_idx in &parent_indices {
+                let Some((_, parent_node)) = self.tree.nodes.get(&(level + 1, p_idx)) else {
+                    continue;
+                };
+                let slots = (level_count - p_idx * fanout).min(fanout) as usize;
+                for slot in 0..slots {
+                    if let Some(child_ref) = parent_node.get(slot) {
+                        let c_idx = p_idx * fanout + slot as u64;
+                        next_refs.push((c_idx, child_ref));
+                        if level == 1 && next_refs.len() >= max_leaves {
+                            break 'parents;
+                        }
+                    }
+                }
+            }
+            parent_indices.clear();
+            for (c_idx, child_ref) in next_refs {
+                if !should_continue() {
+                    stopped = true;
+                    break;
+                }
+                let place = (level, c_idx);
+                if self.tree.nodes.contains_key(&place) {
+                    parent_indices.push(c_idx);
+                    continue;
+                }
+                let offset = u64::from(child_ref.block) * block_size as u64;
+                let Some(mut block) = read_node(child_ref.extent, offset, block_size).await? else {
+                    continue;
+                };
+                let count = (child_count - c_idx * fanout).min(fanout) as usize;
+                let live = format::validate_node_block(&mut block, level, c_idx, count)?;
+                self.tree.nodes.insert(place, (0, Node { block, live }));
+                loaded_count += 1;
+                parent_indices.push(c_idx);
+            }
+        }
+
+        let preloaded = self.preloaded;
+        let nodes = self
+            .tree
+            .nodes
+            .into_iter()
+            .filter(|(place, _)| !preloaded.contains(place))
+            .map(|(place, (_, node))| (place, node))
+            .collect();
+        Ok((LoadedNodes { epoch: self.epoch, nodes }, loaded_count))
     }
 }
 
