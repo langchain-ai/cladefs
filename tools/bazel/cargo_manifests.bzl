@@ -69,6 +69,11 @@ tracing-subscriber = "0.3.23"
 """
     elif crate_name in ("cladefs_core", "cladefs_fs", "cladefs_wire", "cladefsd"):
         text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
+    elif crate_name == "machined":
+        # libmachine and libmachine-agent are macOS-only Cargo crates not in Bazel's
+        # Linux crate universe.
+        text = text.replace("libmachine.workspace = true\n", "")
+        text = text.replace("libmachine-agent.workspace = true\n", "")
     elif crate_name == "cladefs":
         # Keep fail/failpoints out of the unified @crates//:fail target (controlled by //tools/bazel:fail_lib
         # so release/musl builds satisfy TASK-320's !fail::has_failpoints() assertion).

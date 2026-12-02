@@ -137,6 +137,7 @@ pub mod process;
 pub mod promote;
 mod quota;
 mod reads;
+pub mod rewind_faults;
 mod run;
 pub mod server;
 mod stats;
@@ -151,8 +152,6 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
 
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub use boot::boot;
 pub use cladefs_fs::import::{DiskFs, DiskImportOptions};
 pub use client::{CellClient, DaemonConnection, Unmapped, spawn_on_replies};
 #[cfg(not(madsim))]
@@ -166,7 +165,6 @@ pub use run::supervised;
 pub use server::Tenant;
 #[cfg(not(madsim))]
 pub use server::{serve, serve_tenant};
-pub use storage::cache_config;
 
 /// cladefs: whether the process's default daemon serves VM processes: booted, and not draining.
 #[cfg(not(madsim))]
@@ -181,6 +179,7 @@ pub(crate) struct Serving(Arc<Daemon>);
 
 impl Serving {
     pub(crate) fn begin(daemon: &Arc<Daemon>) -> Self {
+        crate::rewind_faults::install();
         daemon.serving.send_replace(true);
         Self(Arc::clone(daemon))
     }

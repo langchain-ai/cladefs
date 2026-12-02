@@ -61,17 +61,27 @@ pub use tonic;
 /// are served if set, as cladefsd serves them; unset, the process serves what it wants through
 /// [`Daemon::serve_vm_processes`] and [`Daemon::control_service`].
 #[derive(Clone, Debug)]
-pub struct Config(cladefs_core::config::Config);
+pub struct Config(cladefs_config::Config);
 
 impl Config {
     /// The configuration that TOML `text` says, as cladefsd reads its file.
     pub fn from_toml(text: &str) -> Result<Self, Error> {
-        cladefs_core::config::Config::from_toml_str(text).map(Self).map_err(config_error)
+        cladefs_config::Config::from_toml_str(text).map(Self).map_err(config_error)
     }
 
     /// The configuration in the TOML file at `path`.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, Error> {
-        cladefs_core::config::Config::from_toml_file(path.as_ref()).map(Self).map_err(config_error)
+        cladefs_config::Config::from_toml_file(path.as_ref()).map(Self).map_err(config_error)
+    }
+
+    /// Wraps a parsed [`cladefs_config::Config`] directly.
+    pub fn from_config(config: cladefs_config::Config) -> Self {
+        Self(config)
+    }
+
+    /// Borrows the underlying [`cladefs_config::Config`].
+    pub fn inner(&self) -> &cladefs_config::Config {
+        &self.0
     }
 
     /// One local disk at `dir`, holding the cells, the part cache and the tenants' sockets, and a
@@ -80,12 +90,12 @@ impl Config {
     /// ([`Config::master_key_file`]).
     pub fn local(dir: impl Into<PathBuf>) -> Self {
         let dir = dir.into();
-        let mut config = cladefs_core::config::Config::default();
+        let mut config = cladefs_config::Config::default();
         config.bucket.url = Some(format!("file://{}", dir.join("bucket").display()));
         config.daemon.token = Some(1);
         config.daemon.tenants_dir = Some(dir.join("tenants"));
         config.disk.part_cache = true;
-        config.disks.push(cladefs_core::config::DiskEntryConfig {
+        config.disks.push(cladefs_config::DiskEntryConfig {
             id: None,
             path: dir.join("disk"),
             cap: None,
@@ -118,22 +128,21 @@ impl Config {
     /// The memory the daemon's pages and caches may hold, all told: its one budget. Unset, the
     /// daemon's governor sizes it from the host's memory as that changes.
     pub fn memory(mut self, bytes: u64) -> Self {
-        self.0.memory.bytes = Some(cladefs_core::config::ByteSize(bytes));
+        self.0.memory.bytes = Some(cladefs_config::ByteSize(bytes));
         self
     }
 
     /// The bytes each disk keeps free, which the daemon's cells never fill: unless said, on macOS
     /// 8 GiB, elsewhere max(5%, 4 GiB) of the disk (`DiskHeadroom::resolve`).
     pub fn disk_headroom(mut self, bytes: u64) -> Self {
-        self.0.disk.headroom = Some(cladefs_core::config::HeadroomSpec(
-            bucket_cell::host_disk::DiskHeadroom::Bytes(bytes),
-        ));
+        self.0.disk.headroom =
+            Some(cladefs_config::HeadroomSpec(cladefs_config::DiskHeadroom::Bytes(bytes)));
         self
     }
 
     /// The most bytes of parts the disks' part cache holds.
     pub fn cache_cap(mut self, bytes: u64) -> Self {
-        self.0.disk.cache_cap = Some(cladefs_core::config::ByteSize(bytes));
+        self.0.disk.cache_cap = Some(cladefs_config::ByteSize(bytes));
         self
     }
 
@@ -207,24 +216,9 @@ impl Daemon {
     /// call it.
     pub async fn boot(&self, config: Config) -> Result<(), Error> {
         self.booting(config.tenants())?;
-        node_local::env::set_embedded_vars(config.0.process_env());
         let daemon = Arc::clone(&self.daemon);
         self.daemon
             .run(async move { daemon.boot_embedded(config.0).await })
-            .await
-            .map_err(Error::new)?;
-        self.ready.store(true, std::sync::atomic::Ordering::Release);
-        Ok(())
-    }
-
-    /// Boots the daemon as [`Daemon::boot`] does, configured by this process's environment as
-    /// cladefsd is without a configuration file (its `CLADEFSD_*` variables), serving VM
-    /// processes at `socket`, of `memory` bytes fixed, or governed if none.
-    pub async fn boot_from_env(&self, socket: &Path, memory: Option<u64>) -> Result<(), Error> {
-        self.booting(None)?;
-        let (daemon, socket) = (Arc::clone(&self.daemon), socket.to_owned());
-        self.daemon
-            .run(async move { daemon.boot(&socket, memory).await })
             .await
             .map_err(Error::new)?;
         self.ready.store(true, std::sync::atomic::Ordering::Release);
@@ -319,6 +313,54 @@ impl Daemon {
             })
             .await
             .map_err(Error::new)
+    }
+
+    /// Returns the logical capacity in bytes of the existing managed cell `cell`.
+    pub async fn cell_capacity(&self, cell: CellId) -> Result<u64, Error> {
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon
+            .run(async move { daemon.cell_capacity(cell).await })
+            .await
+            .map_err(|errno| Error::new(anyhow::Error::new(errno).context(format!("stat {cell}"))))
+    }
+
+    /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
+    /// `tenant` on the daemon's managed disk pool (zero bucket uploads).
+    pub async fn create_ephemeral_memory_cell(
+        &self,
+        tenant: u64,
+        capacity: u64,
+    ) -> Result<CellId, Error> {
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon
+            .run(async move { daemon.create_ephemeral_memory_cell(tenant, capacity).await })
+            .await
+            .map_err(|errno| {
+                Error::new(anyhow::Error::new(errno).context("creating ephemeral memory cell"))
+            })
+    }
+
+    /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
+    /// at `socket`, accessible to the current process's effective user and group.
+    pub async fn serve_memory(&self, cell: CellId, socket: impl AsRef<Path>) -> Result<(), Error> {
+        // SAFETY: plain syscalls that cannot fail.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let daemon = Arc::clone(&self.daemon);
+        let socket = socket.as_ref().to_owned();
+        self.daemon
+            .run(async move { daemon.serve_memory_cell(cell, socket, uid, gid).await })
+            .await
+            .map_err(|errno| {
+                Error::new(anyhow::Error::new(errno).context(format!("serving memory cell {cell}")))
+            })
+    }
+
+    /// Deletes the managed cell `cell` from this host (and its bucket if persistent).
+    pub async fn delete_cell(&self, cell: CellId) -> Result<(), Error> {
+        let daemon = Arc::clone(&self.daemon);
+        self.daemon.run(async move { daemon.delete_managed_cell(cell).await }).await.map_err(
+            |errno| Error::new(anyhow::Error::new(errno).context(format!("deleting cell {cell}"))),
+        )
     }
 
     /// The daemon's control API, the Cladefsd gRPC service, health and its FUSE mount's Mount

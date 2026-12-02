@@ -41,7 +41,7 @@ pub const FORMAT: formats::Format = formats::Format::new("snapshot extent state"
 /// Maximum encoded device state accepted from a snapshot (64 MiB): bounds allocations from hostile
 /// or corrupted snapshot bytes before bincode allocates `Vec<MappingStateV2>` (AGENTS.md, Trust
 /// boundaries).
-const MAX_STATE_BYTES: u64 = 64 << 20;
+pub const MAX_STATE_BYTES: u64 = 64 << 20;
 
 /// What a snapshot of its VM holds of an extent-store device, besides its transport's state and
 /// its protocol version. Serializes as a version-prefixed byte payload ([`State::encode`],
@@ -253,6 +253,7 @@ enum SnapshotTargetV3 {
     LocalEphemeral { tenant: u64, cell: u64, committed: u64 },
 }
 
+#[cfg(test)]
 impl From<&State> for StateV3 {
     fn from(state: &State) -> Self {
         Self {
@@ -406,6 +407,21 @@ impl State {
         bincode_options().serialize(self).expect("snapshot extent state serializes")
     }
 
+    /// Like [`encode`](Self::encode), but preflights the exact serialized length and refuses to
+    /// allocate or serialize if it would exceed `max_bytes` (review 370 #2194).
+    pub fn encode_bounded(&self, max_bytes: u64) -> Result<Vec<u8>, DecodeError> {
+        let len = bincode_options().serialized_size(self).expect("snapshot extent state size");
+        if len > max_bytes {
+            return Err(DecodeError::TooLarge {
+                len: usize::try_from(len).unwrap_or(usize::MAX),
+                max: max_bytes,
+            });
+        }
+        let mut buf = Vec::with_capacity(len as usize);
+        bincode_options().serialize_into(&mut buf, self).expect("snapshot extent state serializes");
+        Ok(buf)
+    }
+
     /// Decodes a version-prefixed device state, bounding the input size and checking [`FORMAT`]
     /// before decoding its payload and refusing trailing bytes (doc-28, board 10058; hotbed review
     /// 89 finding 326).
@@ -430,14 +446,94 @@ impl State {
     }
 }
 
+// Borrowed serialization mirror of `StateV3` so `State::serialize` and `serialized_size`
+// preflight and encode without cloning strings or copying the mapping table (review 371 #2204).
+#[derive(Serialize)]
+struct ConfigStateV2Ref<'a> {
+    id: &'a str,
+    tag: &'a str,
+    path_on_host: &'a str,
+    capacity: u64,
+    dax_window_size: Option<u64>,
+    dax_private_max_bytes: Option<u64>,
+    cladefsd_socket: &'a str,
+    cache_type: CacheTypeV2,
+}
+
+struct MappingsRef<'a>(&'a [MappingState]);
+
+impl Serialize for MappingsRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+        for m in self.0 {
+            seq.serialize_element(&MappingStateV2 {
+                window_offset: m.window_offset,
+                len: m.len,
+                contents: match m.contents {
+                    MappingContentsState::Extent { cell, sequence, offset } => {
+                        MappingContentsStateV2::Extent { cell, sequence, offset }
+                    }
+                    MappingContentsState::Zeros => MappingContentsStateV2::Zeros,
+                },
+            })?;
+        }
+        seq.end()
+    }
+}
+
+#[derive(Serialize)]
+struct StateV3Ref<'a> {
+    config: ConfigStateV2Ref<'a>,
+    window_addr: Option<u64>,
+    target: SnapshotTargetV3,
+    mappings: MappingsRef<'a>,
+    frozen: bool,
+}
+
+impl<'a> From<&'a State> for StateV3Ref<'a> {
+    fn from(state: &'a State) -> Self {
+        Self {
+            config: ConfigStateV2Ref {
+                id: &state.config.id,
+                tag: &state.config.tag,
+                path_on_host: &state.config.path_on_host,
+                capacity: state.config.capacity,
+                dax_window_size: state.config.dax_window_size,
+                dax_private_max_bytes: state.config.dax_private_max_bytes,
+                cladefsd_socket: &state.config.cladefsd_socket,
+                cache_type: match state.config.cache_type {
+                    CacheType::Unsafe => CacheTypeV2::Unsafe,
+                    CacheType::Writeback => CacheTypeV2::Writeback,
+                },
+            },
+            window_addr: state.window_addr,
+            target: match state.target {
+                cladefs::CellSnapshot::Version(v) => SnapshotTargetV3::Version(CellVersionV2 {
+                    tenant: v.tenant,
+                    cell: v.cell,
+                    version: v.version,
+                }),
+                cladefs::CellSnapshot::LocalEphemeral { tenant, cell, committed } => {
+                    SnapshotTargetV3::LocalEphemeral { tenant, cell, committed }
+                }
+            },
+            mappings: MappingsRef(&state.mappings),
+            frozen: state.frozen,
+        }
+    }
+}
+
 impl Serialize for State {
     /// Serializes as `(FORMAT.current, StateV3)` so `bitcode` keeps columnar field packing and
-    /// never blows Firecracker's 10 MB `Snapshot::load` limit (hotbed review 90 finding 324).
+    /// never blows Firecracker's 10 MB `Snapshot::load` limit (hotbed review 90 finding 324),
+    /// using a borrowed wire view so preflighting and encoding do not copy the mapping table
+    /// (review 371 #2204).
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeTuple as _;
         let mut tuple = serializer.serialize_tuple(2)?;
         tuple.serialize_element(&FORMAT.current)?;
-        tuple.serialize_element(&StateV3::from(self))?;
+        tuple.serialize_element(&StateV3Ref::from(self))?;
         tuple.end()
     }
 }
@@ -791,5 +887,20 @@ mod tests {
         let state = ConfigState::from(&config);
         assert_eq!(state.dax_private_max_bytes, Some(3 * 4096));
         assert_eq!(Config::from(&state), config);
+    }
+
+    #[test]
+    fn borrowed_v3_serializer_matches_owned_and_bounds_without_copying() {
+        let state = sample_state();
+        let expected =
+            bincode_options().serialize(&(FORMAT.current, StateV3::from(&state))).unwrap();
+        let encoded = state.encode();
+        assert_eq!(encoded, expected);
+        assert_eq!(state.encode_bounded(encoded.len() as u64).unwrap(), encoded);
+        assert!(matches!(
+            state.encode_bounded(encoded.len() as u64 - 1),
+            Err(DecodeError::TooLarge { len, max })
+                if len == encoded.len() && max == encoded.len() as u64 - 1
+        ));
     }
 }

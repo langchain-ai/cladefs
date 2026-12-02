@@ -77,7 +77,7 @@ mod vcpus;
 pub mod vsock_unix;
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub use backend::{Backing, GuestRam};
+pub use backend::{Backing, GuestRam, LockedRam};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub use devices::virtio::balloon::Balloon;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]

@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use cladefs::memory_backend::{
     self as protocol, Entry, FromVmm, GuestRegion, ToVmm, write_private,
 };
-use libmachine::{Backing, GuestRam};
+use libmachine::{Backing, GuestRam, LockedRam};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -191,6 +191,7 @@ impl BackendMemory {
             offset: 0,
             page_size: cladefs::pages::page_size() as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
@@ -238,19 +239,27 @@ impl BackendMemory {
             }
         }
 
-        // Balloon give-back replaces the range with fresh anonymous zeros (freeing host RAM
-        // immediately) and records any previously file-backed pages so persist zeroes them in the
-        // memory cell instead of letting old snapshot bytes reappear (review 242 finding 1265).
+        // Balloon give-back replaces only currently-accessible subranges with fresh anonymous
+        // zeros (preserving `Entry::None` holes under the RAM lock) and records any previously
+        // file-backed pages so persist zeroes them in the memory cell instead of letting old
+        // snapshot bytes reappear (review 242 finding 1265, review 367 #2168).
         let given_ram = Arc::downgrade(&ram);
         let given_tracked = Arc::clone(&tracked);
         ram.on_given_back(move |offset, len| {
             let Some(ram) = given_ram.upgrade() else {
-                return Ok(());
+                return Ok(0);
             };
-            given_tracked.lock().unwrap_or_else(|e| e.into_inner()).give_back(offset..offset + len);
-            // SAFETY: The guest gave these whole host pages back via the balloon; replacing them
-            // with anonymous zeros frees physical memory and rebinds the HVF stage-2 mapping.
-            unsafe { ram.map(offset, len, Backing::Zeros) }.map_err(|e| e.to_string())
+            let mut state = given_tracked.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: The guest gave these whole host pages back via the balloon; discard ONLY
+            // currently-accessible subranges so `Entry::None` holes stay revoked (review 367 #2168).
+            let discarded =
+                unsafe { ram.discard_mapped(offset, len) }.map_err(|e| e.to_string())?;
+            let mut bytes = 0u64;
+            for r in discarded {
+                bytes += r.end - r.start;
+                state.give_back(r);
+            }
+            Ok(bytes)
         });
 
         let writer = Arc::new(Mutex::new(
@@ -292,7 +301,10 @@ impl BackendMemory {
                                 break;
                             }
                         }
-                        ToVmm::Ready => break,
+                        ToVmm::Ready
+                        | ToVmm::CommitQueueAttached { .. }
+                        | ToVmm::CommitQueueRefused { .. }
+                        | ToVmm::CommitQueueState { .. } => break,
                     }
                 }
                 reader_lost.store(true, Ordering::Release);
@@ -313,13 +325,6 @@ impl BackendMemory {
         self.lost.load(Ordering::Acquire)
     }
 
-    /// Runs of private pages merged with any previously file-backed ranges discarded by the
-    /// balloon since the last remap.
-    fn modified_runs(&self) -> Vec<Range<u64>> {
-        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec();
-        merge_ranges(self.ram.private_runs(), given_back)
-    }
-
     /// Persists the memory, the microVM paused, its devices held: its private pages (and any
     /// previously file-backed pages discarded by the balloon) sent, and the RAM mapped anew as
     /// the backend lists it, until it answers what it made, as Firecracker answers
@@ -328,20 +333,35 @@ impl BackendMemory {
         if self.is_lost() {
             return Err("the memory backend went".into());
         }
-        let runs = self.modified_runs();
+        let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec();
         let file = private_file()?;
         let host = self.ram.host().as_ptr();
         let page = cladefs::pages::page_size();
-        let pages = write_private(&file, &runs, page, |run| {
-            // SAFETY: A run of the RAM's own pages, which the paused microVM doesn't change.
-            unsafe {
-                std::slice::from_raw_parts(
-                    host.add(run.start as usize),
-                    (run.end - run.start) as usize,
-                )
-            }
-        })
-        .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
+        // Hold `GuestRam`'s read lock across private-run discovery and `write_private` so no
+        // concurrent `Entry::None` remap can introduce `PROT_NONE` under the read, then release
+        // the lock before waiting for `ToVmm::Persisted` (review 367 #2165).
+        let (pages, persisted_runs) = self
+            .ram
+            .with_private_runs(&given_back, |runs| {
+                write_private(&file, runs, page, |run| {
+                    // SAFETY: `run` is guaranteed non-`PROT_NONE` under `GuestRam`'s read lock,
+                    // and the paused microVM doesn't change it.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            host.add(run.start as usize),
+                            (run.end - run.start) as usize,
+                        )
+                    }
+                })
+                .map(|pages| (pages, runs.to_vec()))
+            })
+            .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
+        // Record candidate runs BEFORE sending `FromVmm::Persist`: the daemon remaps committed
+        // pages file-backed shared even when version creation subsequently fails and replies with
+        // an error on a live connection (`handler.rs:3633-3646`; review 371 #2208, review 374
+        // #2251). Preserving them in `extra_scan` ensures the next `Diff` still scans and emits
+        // every page changed since the last file snapshot.
+        self.diffs.record_persisted(persisted_runs);
         let persist = FromVmm::Persist { private: Some(pages) };
         let sent = protocol::send(
             &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
@@ -364,60 +384,144 @@ impl BackendMemory {
             return Err(format!("the memory backend's persist failed: {result}"));
         }
         self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clear();
-        // All private pages were persisted and remapped shared; reset diff baseline.
-        self.diffs.digests.clear();
         Ok(result)
     }
 
-    /// Records the current private/ballooned page digests after a `Full` file snapshot so later
-    /// `Diff` snapshots contain only pages modified afterwards.
-    ///
-    /// # Safety
-    ///
-    /// The microVM is paused and its devices held; `base` is this backend's RAM.
-    pub(crate) unsafe fn snapshotted(&mut self, base: NonNull<u8>) {
-        let runs = self.modified_runs();
-        // SAFETY: As the caller promises.
-        let (_, digests) = unsafe { self.diffs.dirty(&runs, base) };
+    /// Returns the currently tracked balloon-given-back file ranges so callers can pass them into
+    /// locked snapshot scans without taking `tracked` inside `GuestRam`'s read lock (review 370 #2192).
+    pub(crate) fn given_back(&self) -> Vec<Range<u64>> {
+        self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.to_vec()
+    }
+
+    /// Commits a newly computed diff baseline after the snapshot state file has been published.
+    pub(crate) fn commit_digests(&mut self, digests: HashMap<u64, [u8; 16]>) {
         self.diffs.digests = digests;
+        self.diffs.extra_scan.clear();
+    }
+
+    /// Computes private/ballooned page digests under an already-held [`LockedRam`] proof token
+    /// (same lock that wrote a `Full` RAM file, preventing any intervening remap; review 370 #2192).
+    pub(crate) fn snapshotted_locked(
+        &self,
+        locked: &LockedRam<'_>,
+        given_back: &[Range<u64>],
+    ) -> HashMap<u64, [u8; 16]> {
+        let runs = locked.private_runs(given_back);
+        // SAFETY: `locked` proves `GuestRam`'s read lock is held with no `Backing::None` holes.
+        let (_, digests) = unsafe { self.diffs.dirty(&runs, locked.host()) };
+        digests
+    }
+
+    /// Writes what the guest wrote since the last snapshot into a staged diff `file` under an
+    /// already-held [`LockedRam`] proof token (`libmachine::Machine::snapshot_with_paired_ram`
+    /// stages and exclusively links the diff/state pair together; review 370 #2191, review 374
+    /// #2250). Returns the new digest table to commit once the pair is published.
+    pub(crate) fn write_diff_into_file_locked(
+        &self,
+        locked: &LockedRam<'_>,
+        given_back: &[Range<u64>],
+        file: &File,
+    ) -> Result<HashMap<u64, [u8; 16]>, String> {
+        let runs = locked.private_runs(given_back);
+        // SAFETY: `locked` proves `GuestRam`'s read lock is held with no `Backing::None` holes.
+        unsafe { self.write_diff_into_file(locked.host(), &runs, file) }
+            .map_err(|e| format!("writing the memory diff: {e}"))
+    }
+
+    /// Records the current private/ballooned page digests after a `Full` file snapshot so later
+    /// `Diff` snapshots contain only pages modified afterwards. Holds `GuestRam`'s read lock
+    /// across the scan and refuses if any `Entry::None` hole is mapped (review 367 #2165).
+    #[cfg(test)]
+    pub(crate) fn snapshotted(&mut self) -> Result<(), String> {
+        let given_back = self.given_back();
+        let (_, digests) = self
+            .ram
+            .with_private_runs_if_fully_mapped(&given_back, |base, runs| {
+                // SAFETY: The microVM is paused, its devices held, and `GuestRam`'s read lock is
+                // held with no `Backing::None` holes.
+                unsafe { self.diffs.dirty(runs, base) }
+            })
+            .map_err(|e| e.to_string())?;
+        self.commit_digests(digests);
+        Ok(())
     }
 
     /// Writes what the guest wrote since the last snapshot to a sparse file at `path` of the
-    /// memory's size, at its offsets, as Firecracker's `Diff` snapshot writes it.
-    ///
-    /// # Safety
-    ///
-    /// The microVM is paused and its devices held; `base` is this backend's RAM.
-    pub(crate) unsafe fn write_diff(
-        &mut self,
+    /// memory's size, at its offsets, as Firecracker's `Diff` snapshot writes it. Holds
+    /// `GuestRam`'s read lock across hashing and file writes so a concurrent `Entry::None` remap
+    /// cannot invalidate memory mid-scan (review 367 #2165).
+    #[cfg(test)]
+    pub(crate) fn write_diff(&mut self, path: &Path) -> Result<(), String> {
+        let given_back = self.given_back();
+        let digests = self
+            .ram
+            .with_private_runs_if_fully_mapped(&given_back, |base, runs| {
+                // SAFETY: The microVM is paused, its devices held, and `GuestRam`'s read lock is
+                // held with no `Backing::None` holes.
+                unsafe { self.write_diff_with_runs(base, runs, path) }
+            })
+            .map_err(|e| e.to_string())??;
+        self.commit_digests(digests);
+        Ok(())
+    }
+
+    unsafe fn write_diff_into_file(
+        &self,
         base: NonNull<u8>,
-        path: &Path,
-    ) -> Result<(), String> {
+        runs: &[Range<u64>],
+        file: &File,
+    ) -> std::io::Result<HashMap<u64, [u8; 16]>> {
         use std::os::unix::fs::FileExt as _;
-        let runs = self.modified_runs();
-        // SAFETY: As the caller promises.
-        let (dirty, digests) = unsafe { self.diffs.dirty(&runs, base) };
-        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
-        let file = File::create(path).map_err(io)?;
         let size = self.ram.size() as u64;
-        file.set_len(size).map_err(io)?;
+        // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
+        let (dirty, digests) = unsafe { self.diffs.dirty(runs, base) };
+        file.set_len(size)?;
         let mut written = 0;
         for run in dirty {
-            // SAFETY: Within the RAM, which the paused microVM doesn't change.
+            // SAFETY: Within the RAM, non-`PROT_NONE` under `GuestRam`'s read lock.
             let bytes = unsafe {
                 std::slice::from_raw_parts(
                     base.as_ptr().add(run.start as usize),
                     (run.end - run.start) as usize,
                 )
             };
-            file.write_all_at(bytes, run.start).map_err(io)?;
-            punch_hole(&file, written, run.start - written).map_err(io)?;
+            file.write_all_at(bytes, run.start)?;
+            punch_hole(file, written, run.start - written)?;
             written = run.end;
         }
-        punch_hole(&file, written, size - written).map_err(io)?;
-        file.sync_all().map_err(io)?;
-        self.diffs.digests = digests;
-        Ok(())
+        punch_hole(file, written, size - written)?;
+        Ok(digests)
+    }
+
+    #[cfg(test)]
+    unsafe fn write_diff_with_runs(
+        &self,
+        base: NonNull<u8>,
+        runs: &[Range<u64>],
+        path: &Path,
+    ) -> Result<HashMap<u64, [u8; 16]>, String> {
+        let io = |e: std::io::Error| format!("writing the memory diff {}: {e}", path.display());
+        let dir = match path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let name = path
+            .file_name()
+            .ok_or_else(|| format!("writing the memory diff {}: no file name", path.display()))?;
+        // Exclusively create an owner-only (0600) temporary file in `dir` with a random name so
+        // staging cannot clobber unrelated files or broaden guest RAM permissions (review 371 #2209).
+        let temp = tempfile::Builder::new()
+            .prefix(&format!(".{}.", name.to_string_lossy()))
+            .suffix(".tmp")
+            .tempfile_in(dir)
+            .map_err(io)?;
+        // SAFETY: Caller guarantees `GuestRam`'s read lock is held with no `Backing::None` holes.
+        let digests =
+            unsafe { self.write_diff_into_file(base, runs, temp.as_file()) }.map_err(io)?;
+        temp.as_file().sync_all().map_err(io)?;
+        temp.persist(path).map_err(|e| io(e.error))?;
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        Ok(digests)
     }
 }
 
@@ -441,21 +545,29 @@ fn punch_hole(file: &File, offset: u64, len: u64) -> std::io::Result<()> {
     }
 }
 
-/// Per-host-page digests of modified RAM as of the last snapshot, used to compute `Diff` runs on
-/// Hypervisor.framework.
+/// Per-host-page digests of modified RAM as of the last file snapshot, plus any ranges persisted
+/// and remapped shared since that file snapshot so subsequent `Diff`s still hash them
+/// (review 371 #2208).
 #[derive(Default)]
 struct Diffs {
     digests: HashMap<u64, [u8; 16]>,
+    extra_scan: Vec<Range<u64>>,
 }
 
 impl Diffs {
+    fn record_persisted(&mut self, runs: Vec<Range<u64>>) {
+        self.extra_scan.extend(runs);
+        coalesce(&mut self.extra_scan);
+    }
+
     /// Returns the page runs whose contents changed since (or were not modified at) the last
     /// snapshot, together with the updated digest table to commit once the snapshot is durable.
     ///
     /// Also re-checks any page present in `self.digests` that disappeared from `runs` (for
     /// example an initially-zero anonymous page that was dirtied, snapshotted, then replaced with
-    /// a fresh zero mapping by the balloon), so the next diff records the cleared zero page
-    /// instead of inheriting stale bytes from an earlier diff (hotbed review 259 finding 1413).
+    /// a fresh zero mapping by the balloon), and any ranges persisted & remapped shared by
+    /// `BackendMemory::persist` since the last file snapshot (review 259 finding 1413, review 371
+    /// #2208).
     ///
     /// # Safety
     ///
@@ -467,7 +579,10 @@ impl Diffs {
     ) -> (Vec<Range<u64>>, HashMap<u64, [u8; 16]>) {
         let page = cladefs::pages::page_size();
         let prev_pages: Vec<Range<u64>> = self.digests.keys().map(|&at| at..at + page).collect();
-        let scan = merge_ranges(runs.to_vec(), prev_pages);
+        let mut scan = merge_ranges(runs.to_vec(), prev_pages);
+        if !self.extra_scan.is_empty() {
+            scan = merge_ranges(scan, self.extra_scan.clone());
+        }
         let mut digests = HashMap::with_capacity(self.digests.len());
         let mut dirty: Vec<Range<u64>> = Vec::new();
         for run in scan {
@@ -731,15 +846,13 @@ mod tests {
         // First diff attempt fails (non-existent parent directory).
         let bad_path = root.join("no-such-dir/diff1.mem");
         assert!(
-            // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
-            unsafe { mem.write_diff(base, &bad_path) }.is_err(),
+            mem.write_diff(&bad_path).is_err(),
             "first write_diff to nonexistent dir must fail"
         );
 
         // Retry to a valid path: must still contain the dirty page written before the failure.
         let retry_path = root.join("diff2.mem");
-        // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
-        unsafe { mem.write_diff(base, &retry_path) }.expect("retry write_diff succeeds");
+        mem.write_diff(&retry_path).expect("retry write_diff succeeds");
         let bytes = std::fs::read(&retry_path).unwrap();
         assert_eq!(
             &bytes[..16],
@@ -774,8 +887,7 @@ mod tests {
         // SAFETY: Within the reserved guest RAM window; no vCPU is running.
         unsafe { std::ptr::write_bytes(base.as_ptr(), 0x42, p) };
         let diff1 = root.join("diff1.mem");
-        // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
-        unsafe { mem.write_diff(base, &diff1) }.unwrap();
+        mem.write_diff(&diff1).unwrap();
 
         // Balloon replaces page 0 with a fresh untouched zero mapping.
         // SAFETY: No vCPU is running; `0..p` is within the reserved RAM.
@@ -784,8 +896,7 @@ mod tests {
 
         // Diff 2 must explicitly include page 0 (allocated, all zeros) rather than leaving a hole.
         let diff2 = root.join("diff2.mem");
-        // SAFETY: No vCPU is running; `base` is `mem`'s RAM.
-        unsafe { mem.write_diff(base, &diff2) }.unwrap();
+        mem.write_diff(&diff2).unwrap();
         let f2 = File::open(&diff2).unwrap();
         // SAFETY: Plain `lseek(SEEK_DATA)` on an open file descriptor owned by `f2`.
         let first_data =
@@ -794,5 +905,169 @@ mod tests {
         let mut page0 = vec![0xffu8; p];
         std::os::unix::fs::FileExt::read_exact_at(&f2, &mut page0, 0).unwrap();
         assert!(page0.iter().all(|&b| b == 0), "diff2 page 0 must be explicit zeros");
+    }
+
+    /// `snapshotted` and `write_diff` refuse when `GuestRam` has `Backing::None` holes rather than
+    /// dereferencing `PROT_NONE` memory (review 367 #2165).
+    #[test]
+    fn snapshotted_and_write_diff_refuse_backing_none_holes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = cladefs::pages::page_size();
+        let ram = GuestRam::reserve((p * 4) as usize).unwrap();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+        // SAFETY: Test-owned pre-bind GuestRam.
+        unsafe {
+            ram.map(p, p, Backing::None).unwrap();
+        }
+        assert!(mem.snapshotted().is_err());
+        assert!(mem.write_diff(&dir.path().join("diff.mem")).is_err());
+    }
+
+    /// `write_diff` stages into an exclusive owner-only (`0600`) temporary file so it never
+    /// broadens guest RAM permissions or clobbers unrelated files (review 371 #2209).
+    #[test]
+    fn write_diff_publishes_owner_only_0600_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let ram = GuestRam::reserve(p * 4).unwrap();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+        let diff_path = root.join("diff.mem");
+        let stale = root.join(format!(".diff.mem.{}.tmp", std::process::id()));
+        std::fs::write(&stale, b"unrelated").unwrap();
+        mem.write_diff(&diff_path).unwrap();
+        assert_eq!(std::fs::read(&stale).unwrap(), b"unrelated", "must not clobber pid tmp file");
+        let mode = std::fs::metadata(&diff_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "diff file must remain owner-only 0600, got {mode:o}");
+    }
+
+    /// After a backend `persist` remaps modified pages shared, a subsequent `Diff` still scans and
+    /// emits pages changed since the last file snapshot (review 371 #2208).
+    #[test]
+    fn diff_retains_pages_persisted_and_remapped_shared() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let ram = GuestRam::reserve(p * 4).unwrap();
+        let (stream, _peer) = UnixStream::pair().unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(stream)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: rx,
+            diffs: Diffs::default(),
+        };
+        // Full snapshot baseline with page 0 all zeros.
+        mem.snapshotted().unwrap();
+
+        // Simulate persist writing page 0 (now 0x77) to a backing file and remapping it shared
+        // (so `mincore` no longer reports page 0 as anonymous/private).
+        let mut backing = tempfile::tempfile().unwrap();
+        backing.write_all(&vec![0x77u8; p]).unwrap();
+        // SAFETY: Test-owned pre-bind GuestRam; backing file has length `p`.
+        unsafe {
+            ram.map(0, p as u64, Backing::File { fd: backing.as_fd(), offset: 0 }).unwrap();
+        }
+        mem.diffs.record_persisted(std::iter::once(0..p as u64).collect());
+
+        let diff_path = root.join("after-persist.diff");
+        mem.write_diff(&diff_path).unwrap();
+        let bytes = std::fs::read(&diff_path).unwrap();
+        assert_eq!(
+            &bytes[..16],
+            &[0x77u8; 16],
+            "diff must still emit page 0 even after persist remapped it shared"
+        );
+    }
+
+    /// When `BackendMemory::persist` sends `FromVmm::Persist` and the daemon remaps committed
+    /// pages file-backed shared before failing version creation and replying with an error on a
+    /// live connection (`handler.rs:3633-3646`), `persist()` returns `Err` AND a subsequent `Diff`
+    /// still emits those remapped dirty pages (review 374 #2251).
+    #[test]
+    fn failed_persist_after_daemon_remap_still_emits_dirty_pages_in_next_diff() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let p = cladefs::pages::page_size() as usize;
+        let ram = GuestRam::reserve(p * 4).unwrap();
+        let (client, server) = UnixStream::pair().unwrap();
+        let (persisted_tx, persisted_rx) = mpsc::channel();
+        let mut mem = BackendMemory {
+            ram: ram.clone(),
+            writer: Arc::new(Mutex::new(client)),
+            tracked: Arc::new(Mutex::new(Tracked::default())),
+            lost: Arc::new(AtomicBool::new(false)),
+            persisted: persisted_rx,
+            diffs: Diffs::default(),
+        };
+
+        // Full snapshot baseline: page 0 is untouched zero (absent from `diffs.digests`).
+        mem.snapshotted().unwrap();
+
+        // Guest dirties page 0 privately after the Full baseline.
+        // SAFETY: Test-owned pre-bind GuestRam; page 0 is within `p * 4`.
+        unsafe {
+            std::ptr::write_bytes(ram.host().as_ptr(), 0x5a, p);
+        }
+
+        // Mock daemon receives `FromVmm::Persist`, remaps page 0 file-backed shared (so `mincore`
+        // no longer reports it private), then replies with an error while keeping the connection
+        // alive (matching `cladefsd/src/memory_backend/handler.rs:3633-3646`).
+        let peer_ram = ram.clone();
+        let peer = std::thread::spawn(move || {
+            let (msg, fds) = protocol::recv::<FromVmm>(&server).unwrap();
+            assert!(matches!(msg, FromVmm::Persist { private: Some(_) }));
+            assert_eq!(fds.len(), 1);
+            let mut backing = tempfile::tempfile().unwrap();
+            backing.write_all(&vec![0x5au8; p]).unwrap();
+            // SAFETY: Test-owned pre-bind GuestRam; backing file has length `p`.
+            unsafe {
+                peer_ram
+                    .map(0, p as u64, Backing::File { fd: backing.as_fd(), offset: 0 })
+                    .unwrap();
+            }
+            persisted_tx.send(serde_json::json!({ "error": "simulated version failure" })).unwrap();
+        });
+
+        let err = mem.persist().unwrap_err();
+        assert!(err.contains("simulated version failure"), "unexpected error: {err}");
+        peer.join().unwrap();
+        assert!(!mem.is_lost(), "connection stayed alive after daemon error reply");
+
+        // Next Diff must still emit page 0 even though `persist` returned `Err` after remapping it.
+        let diff_path = root.join("after-failed-persist.diff");
+        mem.write_diff(&diff_path).unwrap();
+        let bytes = std::fs::read(&diff_path).unwrap();
+        assert_eq!(
+            &bytes[..16],
+            &[0x5au8; 16],
+            "diff must still emit page 0 remapped before persist returned an error"
+        );
     }
 }

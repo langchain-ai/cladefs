@@ -884,6 +884,7 @@ dependencies = [
  "base32_id",
  "bincode",
  "bytes",
+ "cladefs_config",
  "extent_frame",
  "extent_keys",
  "fail",
@@ -915,7 +916,6 @@ dependencies = [
  "storage_device",
  "tempfile",
  "thiserror",
- "toml",
  "url",
 ]
 
@@ -1020,6 +1020,7 @@ dependencies = [
  "block_device",
  "bucket_cell",
  "cladefs",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_fs",
  "cladefs_wire",
@@ -1053,7 +1054,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tokio-stream",
- "toml",
  "tonic-health",
  "url",
 ]
@@ -1079,6 +1079,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cladefs_config"
+version = "0.1.0"
+dependencies = [
+ "host_fs",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "cladefs_core"
 version = "0.1.0"
 dependencies = [
@@ -1086,6 +1095,7 @@ dependencies = [
  "async-trait",
  "base32_id",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "event-listener",
  "extent_frame",
@@ -1113,7 +1123,6 @@ dependencies = [
  "storage_device",
  "tempfile",
  "thiserror",
- "toml",
  "url",
  "zerocopy",
 ]
@@ -1217,6 +1226,7 @@ dependencies = [
  "base32_id",
  "block_device",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_fs",
  "cladefs_proto",
@@ -1257,7 +1267,6 @@ dependencies = [
  "storage_device",
  "tempfile",
  "tokio-stream",
- "toml",
  "tonic-health",
  "tower",
  "url",
@@ -1723,6 +1732,7 @@ dependencies = [
  "base32_id",
  "base64 0.22.1",
  "bytes",
+ "cladefs_config",
  "crc-fast",
  "formats",
  "fprint",
@@ -2646,6 +2656,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bucket_cell",
+ "cladefs_config",
  "cladefs_core",
  "cladefs_wire",
  "cladefsd",
@@ -2669,6 +2680,7 @@ dependencies = [
  "libc",
  "libcladefs",
  "libmachine-agent",
+ "machine_net",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2835,6 +2847,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
+name = "machine_net"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "smoltcp",
+ "socket2",
+ "thiserror",
+]
+
+[[package]]
 name = "machined"
 version = "0.1.0"
 dependencies = [
@@ -2847,11 +2869,16 @@ dependencies = [
  "libmachine",
  "libmachine-agent",
  "log",
+ "machine_net",
  "madsim-tokio",
  "madsim-tonic",
  "madsim-tonic-build",
  "prost 0.14.4",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "socket2",
  "tar",
  "tempfile",
  "tokio-stream",

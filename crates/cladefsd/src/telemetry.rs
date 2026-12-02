@@ -8,7 +8,7 @@
 use crate::Daemon;
 use bucket_cell::object_bucket::{RoutedBucket, Stats};
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Weak;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -30,8 +30,10 @@ const PROCESS_EVERY: Duration = Duration::from_secs(1);
 /// bench reports (`scripts/bench-report.py`); and the bucket's in the log every [`STATS_EVERY`]
 /// that it changed.
 pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
-    let file = node_local::env::var_os("CLADEFSD_STATS").filter(|file| !file.is_empty());
-    let file = file.map(PathBuf::from);
+    let file = daemon
+        .upgrade()
+        .and_then(|d| d.stats_file.get().cloned().flatten())
+        .filter(|p| !p.as_os_str().is_empty());
     let mut logged = Stats::default();
     let mut written = Vec::new();
     let (mut at, mut at_process) = (Instant::now(), Instant::now());

@@ -98,7 +98,7 @@ fn asked(bucket: &RoutedBucket, location: &Location, part: u64) -> (Asked, Vec<u
     let parts = extent_frame::Parts::of(&object, &extent_frame::NoKeys).unwrap();
     let stored = parts.part(part).unwrap().stored;
     let bytes = object[stored.range().start as usize..stored.range().end as usize].to_vec();
-    (Asked { key: location.key.clone(), part }, bytes)
+    (Asked { key: location.key.clone(), part, ahead: false }, bytes)
 }
 
 /// A part is served as stored, fetched from the bucket once, its object's tail and itself, and
@@ -123,7 +123,7 @@ fn parts_the_object_holds_not_are_not_found() {
     let (bucket, location) = holding(&noise(2 * layout::PART));
     let dir = tempfile::tempdir().unwrap();
     let address = serving(&bucket, dir.path());
-    let past = Asked { key: location.key.clone(), part: 5 };
+    let past = Asked { key: location.key.clone(), part: 5, ahead: false };
     assert_eq!(ask(&address, URL, past), Ok(None));
     assert_eq!(Daemon::process().peers_served.missing.load(Ordering::Relaxed), 1);
 }
@@ -181,8 +181,8 @@ fn homes_past_a_u16_are_refused() {
     let answer = |home: u32, root: u64| {
         let channel = channel_on_with_prune(Daemon::process(), &address, false).unwrap();
         let mut client = client(&channel);
-        let Asked { key, part } = asked.clone();
-        let request = GetPartRequest { bucket: URL.to_owned(), key, part, home, root };
+        let Asked { key, part, ahead } = asked.clone();
+        let request = GetPartRequest { bucket: URL.to_owned(), key, part, home, root, ahead };
         runtime.block_on(client.get_part(request)).map(drop).map_err(|status| status.code())
     };
     let past = u32::from(u16::MAX) + 1;

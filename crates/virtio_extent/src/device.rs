@@ -65,6 +65,8 @@ pub enum Error {
     CellMismatch { id: String, expected: u64, found: u64 },
     #[error("The tag {0:?} is longer than 36 bytes")]
     TagTooLong(String),
+    #[error("Extent device {0}: invalid configuration: {1}")]
+    InvalidConfig(String, crate::config::ConfigError),
     #[error("Cannot make the DAX window: {0}")]
     DaxWindow(#[from] DaxWindowError),
     #[error(
@@ -77,6 +79,8 @@ pub enum Error {
     ReopenWindow(String, cladefs::Error),
     #[error("Extent device {0}: remapping its DAX window after reopen: {1}")]
     ReopenMappings(String, cladefs::Errno),
+    #[error("Extent device {0}: direct commit virtqueue: {1}")]
+    CommitQueue(String, String),
     #[error("Extent device {0}: listening for its guest's stream at {1}: {2}")]
     StreamListener(String, String, std::io::Error),
     #[error("Extent device {0}: the extent daemon serving its guest's stream: {1}")]
@@ -222,6 +226,8 @@ pub enum ReleaseError {
          whose cells aren't handed over"
     )]
     PmemWindow(String),
+    #[error("Extent device {0}: detaching its direct commit virtqueue before release: {1}")]
+    CommitQueue(String, String),
 }
 
 /// Errors activating a device.
@@ -347,6 +353,14 @@ impl Device {
             frozen: state.frozen,
         };
         let config = Config::from(&state.config);
+        // Validate untrusted snapshot configuration and saved DAX window placement before
+        // connecting to the daemon, forking a cell, binding a stream listener, or reserving guest
+        // addresses (AGENTS.md Trust boundaries, board 14716, review 417 #2592).
+        config.validate().map_err(|err| Error::InvalidConfig(config.id.clone(), err))?;
+        if let Some(size) = config.dax_window_size {
+            let addr = state.window_addr.ok_or_else(|| Error::WindowNotSaved(config.id.clone()))?;
+            WindowMemory::validate_placement(size, Some(addr))?;
+        }
         let mut device = Self::make(config, daemon, making, vm, on_lost)?;
         device.notices.set_frozen(state.frozen);
         device.mappings.clone_from(&snapshot.mappings);
@@ -1011,4 +1025,122 @@ fn hear_lost(daemon: DaemonConnection, id: &str, on_lost: &OnLost) -> DaemonConn
 fn hear_stats_asks(cell: &CellClient, notices: &Arc<Notices>) {
     let notices = notices.clone();
     cell.on_stats_asked(move |ask| notices.stats.ask(ask));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BoxError;
+    use crate::config::{CacheType, ConfigError};
+    use crate::persist::ConfigState;
+    use crate::protocol::DAX_WINDOW_ALIGNMENT;
+    use crate::window::DaxWindowError;
+    use std::ptr::NonNull;
+
+    struct PanicVm;
+
+    impl WindowVm for PanicVm {
+        fn reserve(&self, _len: u64, _at: Option<u64>) -> Result<u64, BoxError> {
+            panic!("invalid snapshot placement must fail before reserving guest memory");
+        }
+        fn release(&self, _start: u64, _len: u64) {}
+        #[cfg(target_os = "linux")]
+        fn add_slot(
+            &self,
+            _guest_addr: u64,
+            _len: u64,
+            _host: NonNull<u8>,
+        ) -> Result<u32, BoxError> {
+            panic!("invalid snapshot placement must fail before adding memory slots");
+        }
+        #[cfg(target_os = "linux")]
+        fn remove_slot(&self, _slot: u32) {}
+        #[cfg(not(target_os = "linux"))]
+        unsafe fn map(&self, _guest_addr: u64, _host: NonNull<u8>, _len: u64, _write: bool) {
+            panic!("invalid snapshot placement must fail before mapping guest memory");
+        }
+        #[cfg(not(target_os = "linux"))]
+        fn unmap(&self, _guest_addr: u64, _len: u64) {}
+    }
+
+    fn base_state(
+        dax_window_size: Option<u64>,
+        window_addr: Option<u64>,
+        listener: String,
+    ) -> State {
+        let config = Config {
+            id: "ext0".to_owned(),
+            path_on_host: "1/0".to_owned(),
+            cladefsd_socket: "/nonexistent/cladefsd.sock".to_owned(),
+            capacity: 16 << 20,
+            tag: "cladefs".to_owned(),
+            disk: false,
+            dax_window_size,
+            dax_private_max_bytes: None,
+            cache_type: CacheType::Writeback,
+            stream: Some(crate::config::StreamConfig { port: 1024, listener }),
+        };
+        State {
+            config: ConfigState::from(&config),
+            window_addr,
+            target: cladefs::CellSnapshot::Version(cladefs::CellVersion {
+                tenant: 1,
+                cell: 1,
+                version: 1,
+            }),
+            mappings: Vec::new(),
+            frozen: false,
+        }
+    }
+
+    /// Board 14716 / review 417 #2592: `Device::restore` validates config and saved DAX window
+    /// placement before touching the daemon, stream listener, or guest VM memory.
+    #[test]
+    fn restore_rejects_invalid_dax_placement_before_side_effects() {
+        let listener_path = std::env::temp_dir()
+            .join(format!("virtio-extent-restore-test-{}.sock", std::process::id()));
+        let listener = listener_path.to_str().unwrap().to_owned();
+        let vm: Arc<dyn WindowVm> = Arc::new(PanicVm);
+        let lost: OnLost = Arc::new(|| {});
+
+        let missing = base_state(Some(DAX_WINDOW_ALIGNMENT), None, listener.clone());
+        assert!(matches!(
+            Device::restore(&missing, vm.clone(), lost.clone()),
+            Err(Error::WindowNotSaved(_))
+        ));
+        assert!(!listener_path.exists());
+
+        let overflowing_start = base_state(
+            Some(DAX_WINDOW_ALIGNMENT),
+            Some(u64::MAX - DAX_WINDOW_ALIGNMENT + 1),
+            listener.clone(),
+        );
+        assert!(matches!(
+            Device::restore(&overflowing_start, vm.clone(), lost.clone()),
+            Err(Error::DaxWindow(DaxWindowError::GuestAddresses(_)))
+        ));
+        assert!(!listener_path.exists());
+
+        let unaligned_start = base_state(
+            Some(DAX_WINDOW_ALIGNMENT),
+            Some(DAX_WINDOW_ALIGNMENT + 4096),
+            listener.clone(),
+        );
+        assert!(matches!(
+            Device::restore(&unaligned_start, vm.clone(), lost.clone()),
+            Err(Error::DaxWindow(DaxWindowError::GuestAddresses(_)))
+        ));
+        assert!(!listener_path.exists());
+
+        let overflowing_size = base_state(
+            Some(u64::MAX - DAX_WINDOW_ALIGNMENT + 1),
+            Some(DAX_WINDOW_ALIGNMENT),
+            listener,
+        );
+        assert!(matches!(
+            Device::restore(&overflowing_size, vm, lost),
+            Err(Error::InvalidConfig(_, ConfigError::InvalidDaxWindowSize(_)))
+        ));
+        assert!(!listener_path.exists());
+    }
 }

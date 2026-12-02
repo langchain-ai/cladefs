@@ -1,0 +1,490 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Linux TAP + `AF_PACKET` userspace network driver over [`machine_net::Stack`].
+//!
+//! Each networked Firecracker VM gets a point-to-point TAP interface (no host IP, no bridge, no
+//! nftables/iptables mutation) backed by one Tokio async task (`AsyncFd` over a per-VM `epoll` fd
+//! watching both the `AF_PACKET` socket and every relayed host `TcpStream`).
+//!
+//! - Zero extra OS threads per networked VM.
+//! - Identical `10.0.2.2/30` guest IP, `10.0.2.1` gateway/DNS/loopback, and `EgressPolicy`
+//!   enforcement as macOS `libmachine`.
+//! - Snapshot/restore safe: many VMs restored from one snapshot keep `10.0.2.2` without IP or
+//!   MAC collisions.
+
+use std::ffi::CString;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant as StdInstant};
+
+use machine_net::{
+    ConnectionRequest, Decider, GUEST_MAC, HostNet, LookupError, MAX_FRAME, NetworkConfig, Options,
+    Ready, Shared, Stack, StackInstant,
+};
+use socket2::{Domain, Socket, Type};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+
+const IFF_TAP: libc::c_short = 0x0002;
+const IFF_NO_PI: libc::c_short = 0x1000;
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
+const TUNSETPERSIST: libc::c_ulong = 0x4004_54cb;
+const PACKET_IGNORE_OUTGOING: libc::c_int = 23;
+
+const TAP_TOKEN: u64 = 1;
+const CONN_BASE: u64 = 16;
+
+static NEXT_TAP: AtomicU32 = AtomicU32::new(1);
+
+/// A live TAP device and its Tokio userspace network pump task. Dropping stops the pump and
+/// deletes the TAP interface.
+pub(crate) struct LinuxNetwork {
+    tap_name: String,
+    guest_mac: String,
+    stop: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl LinuxNetwork {
+    /// Creates a point-to-point TAP interface and starts the async `machine_net` pump task.
+    pub(crate) fn start(config: NetworkConfig) -> io::Result<Self> {
+        let shared =
+            Shared::new(config).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let seq = NEXT_TAP.fetch_add(1, Ordering::Relaxed) & 0x00ff_ffff;
+        let pid_low = std::process::id() & 0xffff;
+        // 12 chars <= IFNAMSIZ - 1 (15).
+        let tap_name = format!("mc{pid_low:04x}{seq:06x}");
+        create_persistent_tap(&tap_name)?;
+        if let Err(e) = bring_tap_up(&tap_name) {
+            let _ = delete_persistent_tap(&tap_name);
+            return Err(e);
+        }
+        let packet_fd = match open_packet_socket(&tap_name) {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = delete_persistent_tap(&tap_name);
+                return Err(e.into());
+            }
+        };
+        let epoll_fd = match create_epoll() {
+            Ok(fd) => fd,
+            Err(e) => {
+                let _ = delete_persistent_tap(&tap_name);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) =
+            epoll_add(epoll_fd.as_raw_fd(), packet_fd.as_raw_fd(), libc::EPOLLIN, TAP_TOKEN)
+        {
+            let _ = delete_persistent_tap(&tap_name);
+            return Err(e);
+        }
+        // SAFETY: `epoll_fd` is an exclusively owned `OwnedFd` that remains open until `AsyncFd`
+        // is dropped.
+        let async_epoll =
+            match unsafe { AsyncFd::register_with_interest(epoll_fd, Interest::READABLE) } {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = delete_persistent_tap(&tap_name);
+                    return Err(e.into());
+                }
+            };
+
+        let (stop, stop_rx) = watch::channel(false);
+        let guest_mac = format!(
+            "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+            GUEST_MAC[0], GUEST_MAC[1], GUEST_MAC[2], GUEST_MAC[3], GUEST_MAC[4], GUEST_MAC[5]
+        );
+        let tap_for_log = tap_name.clone();
+        let task = tokio::spawn(async move {
+            run_pump(tap_for_log, shared, packet_fd, async_epoll, stop_rx).await;
+        });
+
+        Ok(Self { tap_name, guest_mac, stop, task: Some(task) })
+    }
+
+    pub(crate) fn tap_name(&self) -> &str {
+        &self.tap_name
+    }
+
+    pub(crate) fn guest_mac(&self) -> &str {
+        &self.guest_mac
+    }
+}
+
+impl Drop for LinuxNetwork {
+    fn drop(&mut self) {
+        let _ = self.stop.send(true);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        let _ = delete_persistent_tap(&self.tap_name);
+    }
+}
+
+type DnsResult = (u64, Result<Vec<Ipv4Addr>, LookupError>);
+
+struct TokioHostNet {
+    epoll_raw: RawFd,
+    dns_tx: mpsc::UnboundedSender<DnsResult>,
+}
+
+impl HostNet for TokioHostNet {
+    type Stream = TcpStream;
+
+    fn connect(&mut self, id: u64, to: SocketAddrV4) -> io::Result<TcpStream> {
+        let socket = Socket::new(Domain::IPV4, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.set_tcp_nodelay(true)?;
+        match socket.connect(&to.into()) {
+            Ok(()) => {}
+            Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+            Err(e) => return Err(e),
+        }
+        let stream = TcpStream::from(socket);
+        let events = libc::EPOLLIN | libc::EPOLLOUT | libc::EPOLLET | libc::EPOLLRDHUP;
+        epoll_add(self.epoll_raw, stream.as_raw_fd(), events, CONN_BASE + id)?;
+        Ok(stream)
+    }
+
+    fn resolve(&mut self, id: u64, name: String) {
+        let tx = self.dns_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let result = machine_net::lookup_ipv4(&name);
+            let _ = tx.send((id, result));
+        });
+    }
+
+    fn decide(&mut self, _id: u64, _request: ConnectionRequest, _decider: Decider) {
+        // machined's gRPC Network spec only expresses Allow/Deny rules, never Ask callbacks.
+    }
+}
+
+async fn run_pump(
+    tap_name: String,
+    shared: Arc<Shared>,
+    packet_fd: OwnedFd,
+    async_epoll: AsyncFd<OwnedFd>,
+    mut stop_rx: watch::Receiver<bool>,
+) {
+    let (dns_tx, mut dns_rx) = mpsc::unbounded_channel();
+    let host = TokioHostNet { epoll_raw: async_epoll.get_ref().as_raw_fd(), dns_tx };
+    let start = StdInstant::now();
+    let now = || StackInstant::from_micros(start.elapsed().as_micros() as i64);
+    // Firecracker's virtio-net enables TX checksum offload (VIRTIO_NET_F_CSUM); ignoring RX
+    // checksums while still computing full TX checksums lets smoltcp accept partial-checksummed
+    // guest frames cleanly.
+    let options = Options { verify_checksums: false, ..Options::default() };
+    let mut stack = Stack::new(shared, host, random_seed(), options, StackInstant::from_micros(0));
+    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+    let mut rx_buf = vec![0u8; MAX_FRAME + 64];
+
+    loop {
+        if *stop_rx.borrow() {
+            return;
+        }
+        // Flush any pending frames to the TAP first.
+        drain_to_tap(packet_fd.as_raw_fd(), &mut stack);
+
+        let delay = stack.poll_delay(now()).map(|d| Duration::from_micros(d.total_micros().max(1)));
+
+        let sleep = async {
+            match delay {
+                Some(d) => tokio::time::sleep(d).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+
+        tokio::select! {
+            biased;
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    return;
+                }
+            }
+            Some((id, res)) = dns_rx.recv() => {
+                stack.set_now(now());
+                stack.resolved(id, res);
+                while let Ok((id, res)) = dns_rx.try_recv() {
+                    stack.resolved(id, res);
+                }
+            }
+            guard = async_epoll.readable() => {
+                let mut guard = match guard {
+                    Ok(g) => g,
+                    Err(e) => {
+                        log::warn!("machined: net epoll error on {tap_name}: {e}");
+                        return;
+                    }
+                };
+                let mut tap_readable = false;
+                loop {
+                    let n = epoll_wait_nonblocking(async_epoll.get_ref().as_raw_fd(), &mut events);
+                    if n <= 0 {
+                        break;
+                    }
+                    stack.set_now(now());
+                    for ev in &events[..n as usize] {
+                        let token = ev.u64;
+                        if token == TAP_TOKEN {
+                            tap_readable = true;
+                        } else if token >= CONN_BASE {
+                            let flags = ev.events as libc::c_int;
+                            stack.host_event(
+                                token - CONN_BASE,
+                                Ready {
+                                    readable: flags & libc::EPOLLIN != 0,
+                                    writable: flags & libc::EPOLLOUT != 0,
+                                    closed: flags & (libc::EPOLLHUP | libc::EPOLLERR | libc::EPOLLRDHUP) != 0,
+                                },
+                            );
+                        }
+                    }
+                    if tap_readable {
+                        drain_from_tap(packet_fd.as_raw_fd(), &mut stack, &mut rx_buf);
+                        tap_readable = false;
+                    }
+                }
+                guard.clear_ready();
+            }
+            () = sleep => {}
+        }
+
+        stack.set_now(now());
+        stack.poll(now());
+        drain_to_tap(packet_fd.as_raw_fd(), &mut stack);
+        if stack.has_tx_room() && stack.has_pending_rx() {
+            stack.poll(now());
+            drain_to_tap(packet_fd.as_raw_fd(), &mut stack);
+        }
+    }
+}
+
+fn drain_from_tap(packet_fd: RawFd, stack: &mut Stack<TokioHostNet>, rx_buf: &mut [u8]) {
+    while stack.rx_room() > 0 {
+        // SAFETY: zeroed sockaddr_ll is valid to pass to recvfrom.
+        let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+        let mut addr_len = std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t;
+        // SAFETY: valid fd, valid buffer slice, valid sockaddr_ll storage.
+        let n = unsafe {
+            libc::recvfrom(
+                packet_fd,
+                rx_buf.as_mut_ptr().cast(),
+                rx_buf.len(),
+                libc::MSG_DONTWAIT,
+                (&raw mut addr).cast(),
+                &raw mut addr_len,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if n == 0 {
+            break;
+        }
+        // Ignore frames we ourselves injected onto the TAP.
+        if addr.sll_pkttype == libc::PACKET_OUTGOING {
+            continue;
+        }
+        stack.guest_frame(rx_buf[..n as usize].to_vec());
+    }
+}
+
+fn drain_to_tap(packet_fd: RawFd, stack: &mut Stack<TokioHostNet>) {
+    while let Some(frame) = stack.take_frame() {
+        // SAFETY: valid AF_PACKET fd and slice pointer/length.
+        let rc = unsafe {
+            libc::send(packet_fd, frame.as_ptr().cast(), frame.len(), libc::MSG_DONTWAIT)
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::WouldBlock && err.kind() != io::ErrorKind::Interrupted {
+                log::debug!("machined: TAP send failed: {err}");
+            }
+            break;
+        }
+    }
+}
+
+fn build_ifreq(name: &str, flags: libc::c_short) -> io::Result<libc::ifreq> {
+    if name.len() >= libc::IFNAMSIZ {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("TAP name {name:?} exceeds IFNAMSIZ"),
+        ));
+    }
+    // SAFETY: zeroed ifreq is valid.
+    let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+    for (dst, &src) in ifr.ifr_name.iter_mut().zip(name.as_bytes()) {
+        *dst = src as libc::c_char;
+    }
+    ifr.ifr_ifru.ifru_flags = flags;
+    Ok(ifr)
+}
+
+fn create_persistent_tap(name: &str) -> io::Result<()> {
+    // SAFETY: constant C string path to /dev/net/tun.
+    let raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid newly opened descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut ifr = build_ifreq(name, IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)?;
+    // SAFETY: valid tun fd and ifreq pointer.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid tun fd and integer persist flag.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, 1 as libc::c_int) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn delete_persistent_tap(name: &str) -> io::Result<()> {
+    // SAFETY: constant C string path to /dev/net/tun.
+    let raw = unsafe { libc::open(c"/dev/net/tun".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid newly opened descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut ifr = build_ifreq(name, IFF_TAP | IFF_NO_PI | IFF_VNET_HDR)?;
+    // SAFETY: valid tun fd and ifreq pointer.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETIFF as _, &raw mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid tun fd and integer persist=0 to delete interface on close.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), TUNSETPERSIST as _, 0 as libc::c_int) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn bring_tap_up(name: &str) -> io::Result<()> {
+    // Suppress host kernel IPv6 router solicitations on the point-to-point TAP (best effort).
+    let _ = std::fs::write(format!("/proc/sys/net/ipv6/conf/{name}/disable_ipv6"), b"1\n");
+    // SAFETY: plain socket syscall.
+    let raw = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid newly opened descriptor.
+    let sock = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut ifr = build_ifreq(name, 0)?;
+    // SAFETY: valid AF_INET socket and ifreq pointer.
+    if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCGIFFLAGS as _, &raw mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: reading union field written by SIOCGIFFLAGS.
+    let flags = unsafe { ifr.ifr_ifru.ifru_flags };
+    ifr.ifr_ifru.ifru_flags = flags | (libc::IFF_UP as libc::c_short);
+    // SAFETY: valid AF_INET socket and ifreq pointer.
+    if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &raw mut ifr) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_packet_socket(tap_name: &str) -> io::Result<OwnedFd> {
+    let cname = CString::new(tap_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in TAP name"))?;
+    // SAFETY: valid NUL-terminated interface name.
+    let ifindex = unsafe { libc::if_nametoindex(cname.as_ptr()) };
+    if ifindex == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let proto = (libc::ETH_P_ALL as u16).to_be();
+    // SAFETY: plain AF_PACKET socket syscall.
+    let raw = unsafe {
+        libc::socket(
+            libc::AF_PACKET,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::c_int::from(proto),
+        )
+    };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid newly opened descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // Best-effort kernel filter to drop our own transmitted frames before copying to userspace.
+    let one: libc::c_int = 1;
+    // SAFETY: valid fd and stack integer option value.
+    let _ = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_PACKET,
+            PACKET_IGNORE_OUTGOING,
+            (&raw const one).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    // SAFETY: zeroed sockaddr_ll is valid.
+    let mut addr: libc::sockaddr_ll = unsafe { std::mem::zeroed() };
+    addr.sll_family = libc::AF_PACKET as u16;
+    addr.sll_protocol = proto;
+    addr.sll_ifindex = ifindex as libc::c_int;
+    // SAFETY: valid AF_PACKET fd and sockaddr_ll pointer/length.
+    if unsafe {
+        libc::bind(
+            fd.as_raw_fd(),
+            (&raw const addr).cast(),
+            std::mem::size_of::<libc::sockaddr_ll>() as libc::socklen_t,
+        )
+    } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn create_epoll() -> io::Result<OwnedFd> {
+    // SAFETY: plain epoll_create1 syscall.
+    let raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: valid newly opened epoll fd.
+    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+}
+
+fn epoll_add(epoll_fd: RawFd, fd: RawFd, events: libc::c_int, token: u64) -> io::Result<()> {
+    let mut ev = libc::epoll_event { events: events as u32, u64: token };
+    // SAFETY: valid epoll fd, target fd, and stack epoll_event.
+    if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_ADD, fd, &raw mut ev) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn epoll_wait_nonblocking(epoll_fd: RawFd, events: &mut [libc::epoll_event]) -> libc::c_int {
+    // SAFETY: valid epoll fd and live events slice.
+    unsafe { libc::epoll_wait(epoll_fd, events.as_mut_ptr(), events.len() as libc::c_int, 0) }
+}
+
+fn random_seed() -> u64 {
+    let mut seed = [0u8; 8];
+    // SAFETY: getrandom fills an 8-byte stack buffer.
+    let rc = unsafe { libc::getrandom(seed.as_mut_ptr().cast(), seed.len(), 0) };
+    if rc == 8 {
+        u64::from_ne_bytes(seed)
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64)
+    }
+}

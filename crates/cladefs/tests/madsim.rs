@@ -96,14 +96,17 @@ impl Kept {
         Self { peers: Some(count), part_cache: true, ephemeral: true, ..Self::NONE }
     }
 
-    /// cladefs: the directories of the part cache's shards of a host whose root is `root`, if it
-    /// keeps one: each a disk of its own ([`host_fs::faults::kill_disk`] kills one alone).
+    /// cladefs: the `<disk>/part-cache` directories of a host whose primary root is `root`, if it
+    /// keeps a part cache: each on its own simulated disk (`host_fs::faults::kill_disk` kills one
+    /// shard alone).
     fn shards(&self, root: &Path) -> Vec<PathBuf> {
-        if !self.part_cache && self.peers.is_none() {
+        if !self.part_cache && self.peers.is_none() && self.more_shards == 0 {
             return Vec::new();
         }
-        std::iter::once(root.join("cache"))
-            .chain((1..=self.more_shards).map(|shard| root.join(format!("cache{shard}"))))
+        std::iter::once(root.join("part-cache"))
+            .chain(
+                (1..=self.more_shards).map(|shard| root.join(format!("cache{shard}/part-cache"))),
+            )
             .collect()
     }
 }
@@ -139,10 +142,17 @@ enum Home {
     /// In the bucket the simulation's hosts share, given it as a test gives a daemon its bucket
     /// (`Daemon::use_bucket`), its tenants' KEKs kept in it, under [`master_key`].
     Shared(Arc<RoutedBucket>),
-    /// In the bucket at `url`, which it opens itself, as a host does its `CLADEFSD_BUCKET`
-    /// (board 14521): the simulation serves it there (`bucket_cell::clouds`). With `vars` besides,
-    /// its KMS's among them.
-    At { url: String, vars: Vec<(&'static str, String)> },
+    /// In the bucket at `url`, which it opens itself, as a host does its `[bucket].url`
+    /// (board 14521): the simulation serves it there (`bucket_cell::clouds`), with typed host
+    /// config overrides (KMS URL, local-KMS trust, peer list, part cache).
+    At {
+        url: String,
+        kms_url: Option<String>,
+        allow_local: bool,
+        peer_address: Option<String>,
+        peers: Vec<String>,
+        part_cache: bool,
+    },
 }
 
 /// Boots host `host`'s daemon, its cell directories under `root`, its cells in `home`'s bucket, at
@@ -153,6 +163,8 @@ async fn boot(host: u8, root: &Path, home: Home, kept: Kept, fast: Option<Arc<Fa
 
 /// Boots a daemon at `seat`, as [`boot`] boots a host's.
 async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<Arc<FastBuckets>>) {
+    use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec};
+
     let Seat { ip, token, peers } = seat;
     // As a host's process boots: its statics anew, its node started again by madsim itself too, as
     // after a boot failing (`BOOT_FAILED`), which `node_local::restart` doesn't start.
@@ -165,51 +177,71 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
             log::info!("madsim: making {}, as the seed failed it: {err}", root.display());
         }
     });
-    let tenants = root.join("tenants").display().to_string();
-    // One call: it sets the node's whole environment.
-    let (url, more, shared) = match home {
-        Home::Shared(bucket) => {
-            let vars = vec![("CLADEFS_MASTER_KEY", master_key())];
-            ("memory:///cells".to_owned(), vars, Some(bucket))
-        }
-        Home::At { url, vars } => (url, vars, None),
-    };
-    let mut vars = vec![
-        ("CLADEFSD_BUCKET", url),
-        ("CLADEFSD_TOKEN", token.to_string()),
-        ("CLADEFSD_GRPC", SocketAddr::new(ip, CONTROL).to_string()),
-        ("CLADEFSD_TENANTS", tenants),
-        ("CLADEFSD_ROOTS", root.display().to_string()),
-    ];
-    if let Some(peers) = peers {
-        let peers: Vec<String> =
-            peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
-        vars.extend([
-            ("CLADEFSD_PEER_ADDRESS", SocketAddr::new(ip, PEERS).to_string()),
-            ("CLADEFSD_PEERS", peers.join(",")),
-            // The tests' peer credentials (board 8437), read as a host's are: the simulated
-            // network has no TLS.
-            (
-                "CLADEFSD_PEER_TLS",
-                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls").to_owned(),
-            ),
-        ]);
+    let mut cfg = Config::default();
+    cfg.daemon.vm_socket = Some(root.join("vms.sock"));
+    cfg.daemon.token = Some(token);
+    cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
+    cfg.daemon.tenants_dir = Some(root.join("tenants"));
+    cfg.memory.bytes = Some(ByteSize(256 << 20));
+    cfg.disks.push(DiskEntryConfig {
+        id: Some("disk-0".to_owned()),
+        path: root.to_path_buf(),
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: PlacementSpec::ReadWrite,
+    });
+    for shard in 1..=kept.more_shards {
+        cfg.disks.push(DiskEntryConfig {
+            id: Some(format!("disk-{shard}")),
+            path: root.join(format!("cache{shard}")),
+            cap: None,
+            headroom: None,
+            cache_cap: None,
+            dirty_budget: None,
+            // Drain placement keeps cells on disk-0 while letting this shard cache parts and
+            // survive simulated `kill_disk` independently (board 15001, board 15027).
+            placement: PlacementSpec::Drain,
+        });
     }
-    let shards = kept.shards(root);
-    if !shards.is_empty() {
-        let shards: Vec<String> = shards.iter().map(|shard| shard.display().to_string()).collect();
-        vars.push(("CLADEFSD_PART_CACHE", shards.join(":")));
-        if let Some(bytes) = kept.cache_bytes {
-            vars.push(("CLADEFSD_PART_CACHE_BYTES", bytes.to_string()));
-        }
-    }
+    cfg.disk.part_cache = kept.part_cache || kept.peers.is_some() || kept.more_shards > 0;
+    cfg.disk.cache_cap = kept.cache_bytes.map(ByteSize);
     if kept.ephemeral {
-        vars.push(("CLADEFSD_EPHEMERAL", root.join("ephemeral").display().to_string()));
-        // Its cells migrated here at names in its root, as the migrations' `to` names them.
-        vars.push(("CLADEFSD_EPHEMERAL_CELLS", root.display().to_string()));
+        cfg.disk.ephemeral_journal = Some(root.join("ephemeral"));
     }
-    vars.extend(more);
-    node_local::env::set_vars(vars);
+    if let Some(peers) = peers {
+        cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
+        cfg.peers.peers =
+            peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
+        // The tests' peer credentials (board 8437), read as a host's are: the simulated network
+        // has no TLS.
+        cfg.peers.tls_dir =
+            Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls")));
+    }
+
+    let (shared, env_vars) = match home {
+        Home::Shared(bucket) => {
+            cfg.bucket.url = Some("memory:///cells".to_owned());
+            (Some(bucket), vec![("CLADEFS_MASTER_KEY", master_key())])
+        }
+        Home::At { url, kms_url, allow_local, peer_address, peers, part_cache } => {
+            cfg.bucket.url = Some(url);
+            cfg.kms.url = kms_url;
+            cfg.kms.allow_local = Some(allow_local);
+            if let Some(address) = peer_address {
+                cfg.peers.address = Some(address);
+                cfg.peers.peers = peers;
+                cfg.peers.tls_dir =
+                    Some(PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/peer-tls")));
+            }
+            if part_cache {
+                cfg.disk.part_cache = true;
+            }
+            (None, Vec::new())
+        }
+    };
+    node_local::env::set_vars(env_vars);
     let daemon = cladefs::cladefsd::Daemon::new();
     set_daemon(daemon.clone());
     if let Some(bucket) = shared {
@@ -220,7 +252,7 @@ async fn boot_at(seat: Seat, root: &Path, home: Home, kept: Kept, fast: Option<A
         let (config, large_extent) = fast.config(u8::try_from(token).unwrap());
         daemon.use_fast_wal(config, large_extent);
     }
-    if let Err(err) = daemon.boot(&root.join("vms.sock"), Some(256 << 20)).await {
+    if let Err(err) = daemon.boot_embedded(cfg).await {
         // As its supervisor starts a daemon whose boot failed again: its node, started anew.
         panic!("{BOOT_FAILED}: {err:#}");
     }

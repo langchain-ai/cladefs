@@ -27,5 +27,5 @@ mod pages;
 pub mod testing;
 mod window;
 
-pub use block_device::{BlockDevice, Failed, FlushStats, Options};
+pub use block_device::{BlockDevice, Failed, FlushStats, Options, PinnedRuns};
 pub use window::{Contents, Extents, Run, Window};

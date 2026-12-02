@@ -238,11 +238,12 @@ fn bucket_err_status(what: &str, err: bucket_cell::Error) -> Status {
     failure_status(what, Failure::Bucket(err))
 }
 
-fn resolve_token(requested: u64) -> Result<u64, Status> {
+fn resolve_token(daemon: &Daemon, requested: u64) -> Result<u64, Status> {
     if requested != 0 {
         return Ok(requested);
     }
-    cladefs_core::host_cell::token().map_err(|err| failure_status("resolving placement token", err))
+    cladefs_core::host_cell::token_on(&daemon.host)
+        .map_err(|err| failure_status("resolving placement token", err))
 }
 
 /// Verifies up front that `path` shares a filesystem with one of `daemon`'s part-cache shards
@@ -491,7 +492,7 @@ async fn prepare_inner(
     // Serialize against outgoing peer migrations.
     let mig_guard = crate::migration::guard_delete(daemon, &path).map_err(control_errno)?;
     let slot = SlotGuard::new(daemon, path.clone(), Entry::Preparing).map_err(control_errno)?;
-    let _token = resolve_token(requested_token)?;
+    let _token = resolve_token(daemon, requested_token)?;
 
     let read_path = path.clone();
     let d_check = Arc::clone(daemon);
@@ -732,6 +733,9 @@ async fn upload_continued_batch(
     };
     let segment =
         writer.add_segment(objects).map_err(|err| format!("staging pre-copy segment: {err}"))?;
+    if bucket_cell::buggify_fault!("promote::precopy_upload_err", 0.10) {
+        return Err("buggify: precopy upload failed".to_owned());
+    }
     writer
         .upload_pregranted(segment, slot)
         .await
@@ -811,7 +815,7 @@ async fn resolve_effective_token(
         .map_err(control_errno)?
         .unwrap_or(0)
     };
-    let token = resolve_token(effective_requested)?;
+    let token = resolve_token(daemon, effective_requested)?;
     Ok((effective_requested, token))
 }
 
@@ -1227,6 +1231,13 @@ async fn finish_cutover(
                 .map_err(control_errno)?;
                 crossed_barrier = true;
 
+                if bucket_cell::buggify_fault!("promote::after_marker_err", 0.10) {
+                    return Err(saying(
+                        Errno::EIO,
+                        "buggify: failed after writing PROMOTING_MARKER".to_owned(),
+                    ));
+                }
+
                 // Atomically write the initial bucket checkpoint (preserving `spent`) and swap
                 // `Head`, clearing `Head::promoting = None` and publishing `token`.
                 match writer.acknowledge_with_checkpoint(&spent, token).await {
@@ -1264,6 +1275,13 @@ async fn finish_cutover(
         // not exempt a promoted cell from missing-head fencing (review 290 #1664, review 291
         // #1680).
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
+
+        if bucket_cell::buggify_fault!("promote::before_clear_marker_err", 0.10) {
+            return Err(saying(
+                Errno::EIO,
+                "buggify: failed before clearing PROMOTING_MARKER".to_owned(),
+            ));
+        }
 
         // Crash-safe local cell directory conversion from ephemeral to bucket-backed.
         let flip_path = path.to_owned();
@@ -1305,6 +1323,7 @@ async fn recover_already_uploaded(
     meta: &EphemeralMeta,
     head: bucket_cell::layout::Head,
 ) -> Result<(Option<u64>, Option<u64>, u64, Progress), Status> {
+    bucket_cell::buggify::probe("promote_recover_already_uploaded");
     // Durable bucket ownership is confirmed for this committed head; clear stale ephemeral
     // provenance before fallible key-unwrap / recovery steps (review 293 finding 1710).
     cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);

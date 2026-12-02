@@ -32,13 +32,17 @@ use std::time::{Duration, Instant};
 pub const DOWN: Duration = Duration::from_secs(30);
 
 /// A part a host asks a peer for: the object's key and the part's number, which name it for good,
-/// as the bucket's keys are written once (TASK-407).
+/// as the bucket's keys are written once (TASK-407), plus whether the request is speculative
+/// `Priority::Ahead` work so the serving peer can preserve foreground `Demand` QoS and avoid
+/// polluting its `PartMemory` LRU (review 372 finding 2215).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Asked {
     /// The object's key.
     pub key: String,
     /// The part's number.
     pub part: u64,
+    /// Whether this fetch is background read-ahead / hydration rather than foreground demand.
+    pub ahead: bool,
 }
 
 /// How a peer is reached.
@@ -263,9 +267,18 @@ impl Health {
 
 impl Peer for Member {
     fn part(&self, key: &str, part: u64) -> BoxFuture<'static, Option<Vec<u8>>> {
+        self.part_with_priority(key, part, false)
+    }
+
+    fn part_with_priority(
+        &self,
+        key: &str,
+        part: u64,
+        ahead: bool,
+    ) -> BoxFuture<'static, Option<Vec<u8>>> {
         let health = self.health.clone();
         health.counters.asked.fetch_add(1, Ordering::Relaxed);
-        let getting = self.link.get(Asked { key: key.to_owned(), part });
+        let getting = self.link.get(Asked { key: key.to_owned(), part, ahead });
         async move {
             match getting.await {
                 // Counted given once checked ([`Peer::gave`]).

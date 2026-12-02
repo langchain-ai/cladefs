@@ -12,6 +12,8 @@
 //! is a [`transition`], one compare-and-swap loop, of what it found to what it writes
 //! (TASK-160.14).
 
+#[cfg(feature = "full")]
+use crate::State;
 use crate::bucket::{self, Bucket, Created, Object, Updated};
 use crate::head::{self, Read};
 #[cfg(feature = "full")]
@@ -28,6 +30,8 @@ use futures::StreamExt as _;
 use serde::Serialize;
 #[cfg(feature = "full")]
 use std::collections::BTreeSet;
+#[cfg(feature = "full")]
+use std::sync::Arc;
 
 /// What a [`transition`] makes of the object it found.
 pub(crate) enum Step<T, R> {
@@ -372,6 +376,21 @@ mod full_ops {
     /// decoded state for all of them (TASK-698.8), not from an earlier one, replaying the segments
     /// between each time. No head of the child's: its host keeps its state. A host crashing part way
     /// leaves the reference, which it retires starting again, or its decommissioning does.
+    /// Caller hint for [`recovery::checkpoint_at_with`] during version forks (board 15702).
+    #[derive(Clone, Copy)]
+    pub enum CheckpointHint<'a> {
+        /// Probe the exact checkpoint key and recover+write it if missing.
+        Ensure,
+        /// Probe the exact checkpoint key; if missing, encode this already-authenticated state
+        /// (at `origin.at`) directly instead of re-running recovery.
+        State(&'a Arc<State>),
+        /// The caller already observed or created `layout::checkpoint(origin.parent, origin.at,
+        /// origin.epoch)` in the bucket; once `head::get(parent)` confirms the version is still
+        /// live at `(origin.at, origin.epoch)`, the collector retains that checkpoint, so no extra
+        /// checkpoint probe is needed.
+        Confirmed,
+    }
+
     pub async fn fork_ephemeral(
         bucket: &impl Bucket,
         child: CellId,
@@ -379,10 +398,32 @@ mod full_ops {
         origin: Origin,
         (incarnation, keys): (u64, Parents<'_>),
     ) -> Result<(), Error> {
+        fork_ephemeral_with(
+            bucket,
+            child,
+            version,
+            origin,
+            (incarnation, keys),
+            CheckpointHint::Ensure,
+        )
+        .await
+    }
+
+    /// Like [`fork_ephemeral`], reusing the already-fetched parent head and optional
+    /// [`CheckpointHint`] when ensuring the parent's version checkpoint (board 15702).
+    pub async fn fork_ephemeral_with(
+        bucket: &impl Bucket,
+        child: CellId,
+        version: u64,
+        origin: Origin,
+        (incarnation, keys): (u64, Parents<'_>),
+        checkpoint: CheckpointHint<'_>,
+    ) -> Result<(), Error> {
         refer_ephemeral(bucket, origin, incarnation, child).await?;
         failpoint!("ephemeral::referred");
         let cell = origin.parent;
         let crosses = layout::crosses(cell, child.tenant);
+        let mut parent_head = None;
         let refused = match head::get(bucket, cell).await {
             Err(error) => Some(error),
             // cladefs: a shredded cell's versions can never be forked into new cells, ephemeral or
@@ -393,12 +434,37 @@ mod full_ops {
                 match named.filter(|named| named.at == origin.at && named.epoch == origin.epoch) {
                     None => Some(Error::Deleted),
                     Some(named) if crosses && !named.shared => Some(Error::NotShared(cell)),
-                    Some(_) => None,
+                    Some(_) => {
+                        parent_head = head;
+                        None
+                    }
                 }
             }
         };
         let refused = match refused {
-            None => recovery::checkpoint_at(bucket, cell, origin.at, keys).await.err(),
+            None => match checkpoint {
+                CheckpointHint::Confirmed if parent_head.is_some() => None,
+                CheckpointHint::State(state) => recovery::checkpoint_at_with(
+                    bucket,
+                    cell,
+                    origin.at,
+                    keys,
+                    parent_head.as_ref(),
+                    Some(state),
+                )
+                .await
+                .err(),
+                CheckpointHint::Ensure | CheckpointHint::Confirmed => recovery::checkpoint_at_with(
+                    bucket,
+                    cell,
+                    origin.at,
+                    keys,
+                    parent_head.as_ref(),
+                    None,
+                )
+                .await
+                .err(),
+            },
             refused => refused,
         };
         match refused {
@@ -867,8 +933,32 @@ mod full_ops {
         child: CellId,
         version: u64,
         origin: Origin,
+        (owner, inheriting): (u64, Option<&mut crate::keys::Inheriting>),
+        keys: Parents<'_>,
+    ) -> Result<(), Error> {
+        fork_version_keyed_with(
+            bucket,
+            child,
+            version,
+            origin,
+            (owner, inheriting),
+            keys,
+            CheckpointHint::Ensure,
+        )
+        .await
+    }
+
+    /// Like [`fork_version_keyed`], using `checkpoint` to reuse the already-fetched parent head
+    /// and authenticated state (or skip redundant probes once confirmed) in [`finish_fork`]
+    /// (board 15702).
+    pub async fn fork_version_keyed_with(
+        bucket: &impl Bucket,
+        child: CellId,
+        version: u64,
+        origin: Origin,
         (owner, mut inheriting): (u64, Option<&mut crate::keys::Inheriting>),
         keys: Parents<'_>,
+        checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
         failpoint!("version::record");
         // cladefs: BUGGIFY (board 14567, doc-24): the record made long after its caller looked the
@@ -961,7 +1051,7 @@ mod full_ops {
                 failpoint!("version::referred");
             }
             let start = Start::Found(left);
-            finish_fork(bucket, child, version, origin, keys, start, referred).await?;
+            finish_fork(bucket, child, version, origin, keys, start, referred, checkpoint).await?;
         }
         // Without the rule, as a test shows it needed: once made.
         if rules().references && !rules().clones_refer_first {
@@ -978,6 +1068,7 @@ mod full_ops {
     ///
     /// cladefs: having `referred`, what leaves the parent's bucket, after the head's read
     /// ([`leave_parents`]).
+    #[allow(clippy::too_many_arguments)]
     async fn finish_fork(
         bucket: &impl Bucket,
         child: CellId,
@@ -986,10 +1077,12 @@ mod full_ops {
         keys: Parents<'_>,
         start: Start<Read>,
         referred: Option<Referred>,
+        checkpoint: CheckpointHint<'_>,
     ) -> Result<(), Error> {
         let cell = origin.parent;
         // Into another tenant's cell, a version of the default tenant's, or one shared.
         let crosses = layout::crosses(cell, child.tenant);
+        let mut parent_head = None;
         if rules().forks_check_versions || crosses {
             let head = head::get(bucket, cell).await?;
             // cladefs: a shredded cell's versions can never be forked into new cells, even on a host
@@ -1005,12 +1098,28 @@ mod full_ops {
             if crosses && !named.is_some_and(|named| named.shared) {
                 return Err(Error::NotShared(cell));
             }
+            parent_head = head;
         }
         if let Some(referred) = referred {
             leave_parents(bucket, origin, version, child, referred).await?;
         }
-        if cell != child {
-            match recovery::checkpoint_at(bucket, cell, origin.at, keys).await {
+        if cell != child
+            && !(matches!(checkpoint, CheckpointHint::Confirmed) && parent_head.is_some())
+        {
+            let known_state = match checkpoint {
+                CheckpointHint::State(state) => Some(state),
+                CheckpointHint::Ensure | CheckpointHint::Confirmed => None,
+            };
+            match recovery::checkpoint_at_with(
+                bucket,
+                cell,
+                origin.at,
+                keys,
+                parent_head.as_ref(),
+                known_state,
+            )
+            .await
+            {
                 Ok(()) => {}
                 // cladefs: given up on meanwhile ([`abandon`]), its maker slow, and its version
                 // dropped: nothing keeps what it would read, which the collector may have deleted
@@ -1072,10 +1181,11 @@ mod full_ops {
 
 #[cfg(feature = "full")]
 pub use full_ops::{
-    Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission, delete_unpromoted,
-    ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral, fork_version,
-    fork_version_keyed, has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at,
-    transfer_promotion, unrefer_ephemeral,
+    CheckpointHint, Decommissioned, EphemeralHost, PromoteKeys, Promoted, decommission,
+    delete_unpromoted, ephemeral_buckets, ephemeral_hosts, ephemeral_references, fork_ephemeral,
+    fork_ephemeral_with, fork_version, fork_version_keyed, fork_version_keyed_with,
+    has_ephemeral_reference, promote_ephemeral, refer_ephemeral, referenced_at, transfer_promotion,
+    unrefer_ephemeral,
 };
 
 /// Gives up on `child`, a fork being made of a version that was deleted ([`Made::Forking`]), so

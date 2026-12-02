@@ -1103,8 +1103,12 @@ impl Arena {
         populated_sweep_gen: u64,
     ) {
         let node = &self.node;
-        node.total_exhausted.store(false, Ordering::Release);
-        node.clear_total_backoff();
+        // An unpopulated placed run makes no room; only a populated free resets relief's
+        // exhaustion and empty-pass backoff (board 14820).
+        if populated {
+            node.total_exhausted.store(false, Ordering::Release);
+            node.clear_total_backoff();
+        }
         let freed = {
             let mut state = self.state.lock().unwrap();
             let swept = state.sweep_gen != populated_sweep_gen;
@@ -1695,10 +1699,18 @@ impl PartSlab {
         }
     }
 
-    /// cladefs: whether it was staged to a VM process since it was allocated, which may map it
-    /// shared until that VM process has made the change taking it away (board 14629).
+    /// cladefs: whether it is staged to any currently connected VM process, which may map it
+    /// shared until that VM process has made the change taking it away (board 14629, board 14819).
+    /// Prunes VM processes that have disconnected so a placed part staged only to exited VMs
+    /// keeps its home on eviction.
     pub fn is_staged(&self) -> bool {
-        !self.staged.lock().unwrap().is_empty()
+        let mut staged = self.staged.lock().unwrap();
+        if staged.is_empty() {
+            return false;
+        }
+        let connected = CONNECTED.lock().unwrap();
+        staged.retain(|vm| connected.contains(&vm.0));
+        !staged.is_empty()
     }
 
     /// The VM processes it was staged to.
@@ -1803,8 +1815,19 @@ impl HostSlabs {
         Some(self.node().arena(arena)?.object.fd().clone())
     }
 
+    /// A read-only descriptor of `arena`'s memory object, for untrusted VM processes (board 13541).
+    pub fn arena_read_only_fd(&self, arena: ArenaId) -> Option<std::io::Result<OwnedFd>> {
+        Some(self.node().arena(arena)?.object.read_only_fd())
+    }
+
     pub fn default_fd(&self) -> std::io::Result<Arc<OwnedFd>> {
         Ok(self.node().default_arena()?.object.fd().clone())
+    }
+
+    /// A read-only descriptor of the default arena's memory object, for untrusted VM processes
+    /// (board 13541).
+    pub fn default_read_only_fd(&self) -> std::io::Result<OwnedFd> {
+        self.node().default_arena()?.object.read_only_fd()
     }
 
     pub fn set_arena_cap(&self, arena: ArenaId, bytes: Option<u64>) {

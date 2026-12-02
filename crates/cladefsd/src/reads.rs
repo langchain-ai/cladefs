@@ -39,17 +39,17 @@ const MOST: usize = 1 << 20;
 /// The first line of a trace.
 pub(super) const HEADER: &str = "cladefs read trace 1";
 
-/// cladefs: where the environment says traces go, `CLADEFSD_READ_TRACES`, if it names a directory
-/// (empty, it names none): kept for `daemon`'s connections, or why it can't be.
-pub(super) fn configure_on(daemon: &Daemon) -> Result<(), String> {
-    let dir = node_local::env::var_os("CLADEFSD_READ_TRACES").filter(|dir| !dir.is_empty());
-    if let Some(dir) = &dir
-        && !Path::new(dir).is_dir()
+/// cladefs: configures where VM read traces go (`[telemetry].read_traces_dir`), if set: kept for
+/// `daemon`'s connections, or why it can't be.
+pub(super) fn configure_on(daemon: &Daemon, dir: Option<&Path>) -> Result<(), String> {
+    let dir = dir.filter(|dir| !dir.as_os_str().is_empty());
+    if let Some(dir) = dir
+        && !dir.is_dir()
     {
-        return Err(format!("CLADEFSD_READ_TRACES names no directory: {dir:?}"));
+        return Err(format!("telemetry.read_traces_dir names no directory: {}", dir.display()));
     }
     // Set once per daemon: a second call keeps the first configuration.
-    let _ = daemon.read_traces.set(dir.map(PathBuf::from));
+    let _ = daemon.read_traces.set(dir.map(Path::to_path_buf));
     Ok(())
 }
 
@@ -57,8 +57,8 @@ pub(super) fn configure_on(daemon: &Daemon) -> Result<(), String> {
 #[cfg(not(madsim))]
 #[cfg(test)]
 #[cfg(target_os = "linux")]
-pub(super) fn configure() -> Result<(), String> {
-    configure_on(Daemon::process())
+pub(super) fn configure(dir: Option<&Path>) -> Result<(), String> {
+    configure_on(Daemon::process(), dir)
 }
 
 /// What a guest's read was.

@@ -137,9 +137,21 @@ pub const UPLOAD_BYTES: u64 = 512 << 20;
 /// function it is in returns a [`Failure`] there, or whatever a test set the failpoint to do
 /// happens.
 macro_rules! failing {
-    ($name:literal) => {
-        fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))))
+    // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
+    // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
+    ("upload::bucket_runtime") => {
+        fail::fail_point!(
+            "upload::bucket_runtime",
+            |_| Err(Failure::msg("failpoint upload::bucket_runtime"))
+        )
     };
+    ($name:literal) => {{
+        fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
+        #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+        if bucket_cell::buggify::fires_named($name, 0.10) {
+            return Err(Failure::msg(concat!("buggify failpoint ", $name)));
+        }
+    }};
 }
 
 /// What a host gives its cells' uploaders: the runtime they run on, sized by the host, not by
@@ -251,11 +263,19 @@ pub fn bucket_runtime_threads_for(cpus: usize, env_override: Option<&str>) -> us
     if cpus <= 8 { cpus.clamp(2, 8) } else { (8 + (cpus - 8) / 2).clamp(2, 32) }
 }
 
+/// Worker thread count chosen for the `cladefs bucket` Tokio runtime on `host` (board 15560).
+pub fn bucket_runtime_threads_on(host: &crate::Host) -> usize {
+    let configured = host.bucket_threads.load(std::sync::atomic::Ordering::Relaxed);
+    if configured > 0 {
+        return configured.clamp(1, 64);
+    }
+    bucket_runtime_threads()
+}
+
 /// Worker thread count chosen for the `cladefs bucket` Tokio runtime on this host (board 15560).
 pub fn bucket_runtime_threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-    let override_val = node_local::env::var("CLADEFSD_BUCKET_THREADS").ok();
-    bucket_runtime_threads_for(cpus, override_val.as_deref())
+    bucket_runtime_threads_for(cpus, None)
 }
 
 /// cladefs: `host`'s bucket runtime (TASK-34, TASK-449's review, board 15560): every cell's
@@ -265,7 +285,7 @@ pub fn bucket_runtime_threads() -> usize {
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
     host.bucket_runtime.0.get_or_make(|| {
         failing!("upload::bucket_runtime");
-        let threads = bucket_runtime_threads();
+        let threads = bucket_runtime_threads_on(host);
         let mut building = tokio::runtime::Builder::new_multi_thread();
         building.worker_threads(threads).thread_name("cladefs bucket");
         // TASK-685.1: madsim's runtime starts no threads of its own.
@@ -834,6 +854,19 @@ pub fn ephemeral_promote_keys(
     Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
 }
 
+/// Encodes `keys` in the versioned `EphemeralKeys` format stored in [`crate::LocalCheckpoint::keys`]
+/// for unit tests constructing authenticated ephemeral checkpoints.
+#[cfg(any(test, feature = "testing"))]
+pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> {
+    let ephemeral_keys = EphemeralKeys {
+        owner: keys.owner,
+        kek: keys.kek.clone(),
+        deks: keys.deks.clone(),
+        inherited: keys.inherited.clone(),
+    };
+    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
+}
+
 /// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into
 /// a [`Ring`] (using a fresh non-zero taking so a shredded tenant fails immediately), without
 /// reading the parent version's state from the bucket (board 14975).
@@ -1169,6 +1202,10 @@ struct AtVersion {
     /// during a transient KMS refusal can refresh it from the head once the KMS recovers (review
     /// 272 #1522).
     sealing: std::sync::Mutex<Arc<Ring>>,
+    /// Whether `layout::checkpoint(origin.parent, origin.at, origin.epoch)` is confirmed present
+    /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
+    /// fork; board 15702).
+    checkpointed: std::sync::atomic::AtomicBool,
 }
 
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
@@ -1447,19 +1484,26 @@ impl<D: Dir> Uploader<D> {
         let at = self.shared.at_version.get().expect("a fork is of a cell at a version");
         let sealing = at.sealing.lock().unwrap().clone();
         let keys = keys::Parents::Held(&sealing);
-        let forking = lifecycle::fork_version_keyed(
+        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
+            lifecycle::CheckpointHint::Confirmed
+        } else {
+            lifecycle::CheckpointHint::State(&at.state)
+        };
+        let forking = lifecycle::fork_version_keyed_with(
             &*self.bucket,
             child.cell,
             at.version,
             at.origin,
             (child.owner, Some(&mut inheriting)),
             keys,
+            hint,
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
             Ok(()) => {}
         }
+        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         inheriting.made();
         mirror_wanted(&self.shared.spawn, &self.bucket, child.cell, at.origin);
         Ok(())
@@ -1520,18 +1564,25 @@ impl<D: Dir> Uploader<D> {
         // 14744).
         let given = inheriting.spend()?;
         let sealing = at.sealing.lock().unwrap().clone();
-        let forking = lifecycle::fork_ephemeral(
+        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
+            lifecycle::CheckpointHint::Confirmed
+        } else {
+            lifecycle::CheckpointHint::State(&at.state)
+        };
+        let forking = lifecycle::fork_ephemeral_with(
             &*self.bucket,
             child.cell,
             at.version,
             at.origin,
             (incarnation, keys::Parents::Held(&sealing)),
+            hint,
         );
         match forking.await {
             Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
             Err(err) => return Err(err.into()),
             Ok(()) => {}
         }
+        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
         let (deks, inherited) = given.deks.unwrap_or_default();
         let keys = EphemeralKeys { owner: child.owner, kek: given.kek, deks, inherited };
         // Its head, below, holds the KEK given.
@@ -2645,6 +2696,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if let Failure::Bucket(bucket_cell::Error::Lost(_) | bucket_cell::Error::Corrupt(_)) = &err
         {
             bucket_cell::buggify::violated(|| format!("uploading cell {}: {err}", writer.cell()));
+        } else if matches!(&err, Failure::Bucket(bucket_cell::Error::Fenced)) {
+            bucket_cell::buggify::probe("upload_fail_fenced");
+        } else {
+            bucket_cell::buggify::probe("upload_fail_other");
         }
         progress.failed = Some(err);
         self.changed.notify(usize::MAX);
@@ -2707,9 +2762,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let old_active_pre = found.fast_wal.as_ref().and_then(|fw| fw.active.as_ref());
         if want_fast_wal_pre || old_active_pre.is_some() {
             let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                Failure::msg(
-                    "cell requires fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured",
-                )
+                Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
             })?;
             if let Some(active) = old_active_pre
                 && cfg.bucket_url != active.bucket
@@ -2764,10 +2817,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Some(Arc::new(move |url: &str| match &cfg {
                 Some(cfg) if cfg.bucket_url == url => Ok(()),
                 Some(cfg) => cfg.opener.is_allowed(url),
-                None => Err(
-                    "cell has an active fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured"
-                        .into(),
-                ),
+                None => {
+                    Err("cell has an active fast WAL, but [fast_wal].bucket is not configured"
+                        .into())
+                }
             }))
         };
         let taking = head::Taking {
@@ -2812,9 +2865,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let target_fast_wal = match want_fast_wal {
             Some(fsync) => {
                 let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                    Failure::msg(
-                        "cell requires fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured",
-                    )
+                    Failure::msg("cell requires fast WAL, but [fast_wal].bucket is not configured")
                 })?;
                 Some(bucket_cell::layout::FastWal {
                     fsync,
@@ -2828,9 +2879,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         };
         if let Some(active) = old_active.as_ref() {
             let cfg = self.options.fast_wal_config.as_ref().ok_or_else(|| {
-                Failure::msg(
-                    "cell has an active fast WAL, but CLADEFSD_FAST_WAL_BUCKET is not configured",
-                )
+                Failure::msg("cell has an active fast WAL, but [fast_wal].bucket is not configured")
             })?;
             let old_bucket = if cfg.bucket_url == active.bucket {
                 cfg.bucket.clone()
@@ -2982,15 +3031,26 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
         let cell_keys = CellKeys::of(cell, &head, self.keys.kms.clone());
         let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
-        let recovering = bucket_cell::recovery::recover_version(&**bucket, cell, version.at, &keys);
-        let recovered = recovering.await?;
+        let recovering = bucket_cell::recovery::recover_version_with_head(
+            &**bucket,
+            cell,
+            Some(&head),
+            version.at,
+            &keys,
+        );
+        let (recovered, exact_checkpoint) = recovering.await?;
         // cladefs: its cell's open segment, which nothing writes, encrypted as every cell's is
         // (TASK-411.28); its forks' checkpoints sealed under its cell's.
         let sealing = keys.clone();
         let keys = keys.for_version(cell);
         let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
-        let at_version =
-            AtVersion { origin, version: id, sealing: std::sync::Mutex::new(sealing), state };
+        let at_version = AtVersion {
+            origin,
+            version: id,
+            sealing: std::sync::Mutex::new(sealing),
+            state,
+            checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
+        };
         assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
         Ok((recovered, keys))
     }

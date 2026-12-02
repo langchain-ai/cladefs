@@ -1,0 +1,261 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! Linux `machined` gRPC API tests (no KVM required): request validation, live-migration state
+//! guards, Unix socket permissions, TCP mutual TLS, and shutdown drain of embedded `cladefsd`.
+//!
+//! Consolidated into one test function because `libcladefs::Daemon` enforces one embedded daemon
+//! per process (so plain `cargo test` and `bazel test` pass without per-test process isolation).
+#![cfg(target_os = "linux")]
+
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+mod common;
+
+use machined::client::{MachinedClient, connect_unix};
+use machined::proto;
+use tonic::Code;
+use tonic::transport::{Certificate, Channel, ClientTlsConfig, Identity};
+
+fn tls_dir() -> PathBuf {
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        let p = Path::new(manifest).join("tests/tls");
+        if p.is_dir() {
+            return p;
+        }
+    }
+    PathBuf::from("crates/machined/tests/tls")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn linux_api_validation_mtls_and_drain() {
+    let dir = tempfile::tempdir_in(std::env::temp_dir()).unwrap();
+    let image_dir = dir.path().join("images");
+    std::fs::create_dir(&image_dir).unwrap();
+    std::fs::write(image_dir.join("vmlinux"), b"not a kernel").unwrap();
+
+    let helper = dir.path().join("firecracker-dummy");
+    std::fs::write(&helper, b"#!/bin/sh\nexit 1\n").unwrap();
+
+    let tls = tls_dir();
+    let state = dir.path().join("state");
+    let config = machined::Config {
+        cladefs: common::cladefs(&state),
+        socket: Some(dir.path().join("machined.sock")),
+        tcp: Some(machined::Tcp {
+            address: "127.0.0.1:0".parse().unwrap(),
+            cert: tls.join("server.crt"),
+            key: tls.join("server.key"),
+            client_ca: tls.join("ca.crt"),
+        }),
+        images: image_dir,
+        helper,
+        state: state.clone(),
+        cgroup_base: None,
+    };
+    let server = machined::start(config).await.unwrap();
+    let socket = server.socket().unwrap().to_owned();
+    let tcp_addr = server.tcp_address().unwrap();
+    let mut client = connect_unix(&socket).await.unwrap();
+
+    // 1. Unix socket is mode 0600, owned by machined's user alone.
+    let mode = std::fs::metadata(&socket).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+
+    // 2. TCP mutual TLS: valid client cert succeeds, wrong CA or no cert is refused.
+    let read = |name: &str| std::fs::read(tls.join(name)).unwrap();
+    let call_tls = async |identity: Option<Identity>| {
+        let mut tls_cfg = ClientTlsConfig::new()
+            .domain_name("machined")
+            .ca_certificate(Certificate::from_pem(read("ca.crt")));
+        if let Some(identity) = identity {
+            tls_cfg = tls_cfg.identity(identity);
+        }
+        let endpoint = Channel::from_shared(format!("https://{tcp_addr}"))
+            .unwrap()
+            .tls_config(tls_cfg)
+            .unwrap();
+        let channel = endpoint.connect().await.map_err(|e| e.to_string())?;
+        let mut c = MachinedClient::new(channel);
+        c.list_machines(proto::ListMachinesRequest {}).await.map(drop).map_err(|e| e.to_string())
+    };
+    call_tls(Some(Identity::from_pem(read("client.crt"), read("client.key")))).await.unwrap();
+    let other = Identity::from_pem(read("other/client.crt"), read("other/client.key"));
+    assert!(call_tls(Some(other)).await.is_err(), "wrong client CA must be refused");
+    assert!(call_tls(None).await.is_err(), "missing client cert must be refused");
+
+    // 3. Request validation & edge refusals on Linux Firecracker.
+    let mut create = async |name: &str, spec: proto::MachineSpec| {
+        let request = proto::CreateMachineRequest { name: name.into(), spec: Some(spec) };
+        client.create_machine(request).await.map(drop).map_err(|s| s.code())
+    };
+    let boot = |k: &str| proto::MachineSpec {
+        boot: Some(proto::Boot { kernel: k.into(), ..Default::default() }),
+        root: Some(proto::Cell { tenant: 0, cell: 1 }),
+        ..Default::default()
+    };
+
+    let cases = vec![
+        ("bad name", create("Bad", boot("vmlinux")).await, Code::InvalidArgument),
+        ("name too long", create(&"a".repeat(64), boot("vmlinux")).await, Code::InvalidArgument),
+        ("no boot", create("a", proto::MachineSpec::default()).await, Code::InvalidArgument),
+        ("traversal kernel", create("a", boot("../machined.sock")).await, Code::InvalidArgument),
+        ("absolute kernel", create("a", boot("/etc/passwd")).await, Code::InvalidArgument),
+        ("missing kernel", create("a", boot("nope")).await, Code::NotFound),
+        (
+            "non-page RAM",
+            create("a", proto::MachineSpec { memory_bytes: 4097, ..boot("vmlinux") }).await,
+            Code::InvalidArgument,
+        ),
+        (
+            "non-MiB RAM",
+            create("a", proto::MachineSpec { memory_bytes: 4096, ..boot("vmlinux") }).await,
+            Code::InvalidArgument,
+        ),
+        (
+            "too many vCPUs",
+            create("a", proto::MachineSpec { vcpus: 33, ..boot("vmlinux") }).await,
+            Code::InvalidArgument,
+        ),
+        (
+            "no root",
+            create("a", proto::MachineSpec { root: None, ..boot("vmlinux") }).await,
+            Code::InvalidArgument,
+        ),
+        (
+            "cell 0",
+            create(
+                "a",
+                proto::MachineSpec {
+                    root: Some(proto::Cell { tenant: 0, cell: 0 }),
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "unaligned DAX",
+            create("a", proto::MachineSpec { root_dax_window_bytes: 4096, ..boot("vmlinux") })
+                .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "duplicate vsock port",
+            create("a", proto::MachineSpec { vsock_listen_ports: vec![5, 5], ..boot("vmlinux") })
+                .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "reserved cladefs stream port",
+            create(
+                "a",
+                proto::MachineSpec { vsock_listen_ports: vec![0x4658_0000], ..boot("vmlinux") },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        (
+            "nested virt on Firecracker",
+            create("a", proto::MachineSpec { nested_virtualization: true, ..boot("vmlinux") })
+                .await,
+            Code::FailedPrecondition,
+        ),
+        (
+            "port forward",
+            create(
+                "a",
+                proto::MachineSpec {
+                    network: Some(proto::Network {
+                        port_forwards: vec![proto::PortForward { host_port: 8080, guest_port: 80 }],
+                        ..Default::default()
+                    }),
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::Unimplemented,
+        ),
+        (
+            "egress port out of range",
+            create(
+                "a",
+                proto::MachineSpec {
+                    network: Some(proto::Network {
+                        egress: vec![proto::EgressRule {
+                            action: 1,
+                            host: "*".into(),
+                            first_port: 0,
+                            last_port: 70000,
+                        }],
+                        ..Default::default()
+                    }),
+                    ..boot("vmlinux")
+                },
+            )
+            .await,
+            Code::InvalidArgument,
+        ),
+        ("valid create", create("a", boot("vmlinux")).await, Code::Ok),
+        ("duplicate name", create("a", boot("vmlinux")).await, Code::AlreadyExists),
+    ];
+    for (label, got, want) in cases {
+        assert_eq!(got.err().unwrap_or(Code::Ok), want, "{label}");
+    }
+
+    // 4. Live-migration RPCs refuse CREATED machine and invalid restore arguments.
+    assert_eq!(
+        client
+            .pause_machine(proto::PauseMachineRequest { name: "a".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .resume_machine(proto::ResumeMachineRequest { name: "a".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .release_machine_cells(proto::ReleaseMachineCellsRequest { name: "a".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .reopen_machine_cells(proto::ReopenMachineCellsRequest { name: "a".into() })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::FailedPrecondition,
+    );
+    assert_eq!(
+        client
+            .restore_machine(proto::RestoreMachineRequest {
+                name: "r".into(),
+                snapshot_path: dir.path().join("s.snap").to_string_lossy().into_owned(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code(),
+        Code::InvalidArgument,
+    );
+
+    // 5. Shutdown still drains embedded cladefsd even if machined's Unix socket was already
+    // unlinked (board 15191).
+    let cladefs_vm_socket = state.join("vsock/cladefs");
+    assert!(std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_ok());
+    std::fs::remove_file(&socket).unwrap();
+    server.shutdown().await.unwrap();
+    assert!(std::os::unix::net::UnixStream::connect(&cladefs_vm_socket).is_err());
+}

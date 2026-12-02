@@ -931,3 +931,32 @@ async fn openings_and_closings_cut_at_their_writes_open_again() {
     }
     assert!(writes > 100, "{writes} writes in 100 openings");
 }
+
+/// Review 402 #2451 & #2459: `required_segment_extents` preserves live `(ExtentId, offset, len)`
+/// tuples sorted by offset and rejects overlapping live ranges within the same segment.
+#[test]
+fn required_segment_extents_rejects_overlapping_ranges() {
+    let seg_key = key(CHILD, 3);
+    let mut ckpt = LocalCheckpoint::root(1 << 20, Vec::new());
+    ckpt.own = vec![
+        (ExtentId::new(CHILD.id, 2), Location { key: seg_key.clone(), offset: 4096, len: 4096 }),
+        (ExtentId::new(CHILD.id, 1), Location { key: seg_key.clone(), offset: 0, len: 4096 }),
+    ];
+    let ok = ckpt.required_segment_extents(CHILD).unwrap();
+    let (seg_num, tuples) = ok.values().next().unwrap();
+    assert_eq!(*seg_num, 3);
+    assert_eq!(
+        tuples,
+        &vec![(ExtentId::new(CHILD.id, 1), 0, 4096), (ExtentId::new(CHILD.id, 2), 4096, 4096),]
+    );
+
+    // Overlap: extent 1 covers 0..8192 while extent 2 starts at 4096.
+    ckpt.own = vec![
+        (ExtentId::new(CHILD.id, 1), Location { key: seg_key.clone(), offset: 0, len: 8192 }),
+        (ExtentId::new(CHILD.id, 2), Location { key: seg_key, offset: 4096, len: 4096 }),
+    ];
+    let err = ckpt
+        .required_segment_extents(CHILD)
+        .expect_err("overlapping live extents in a segment must be rejected");
+    assert!(format!("{err:#}").contains("overlapping"), "expected overlapping error, got: {err:#}");
+}

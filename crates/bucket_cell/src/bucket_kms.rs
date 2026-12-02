@@ -428,7 +428,17 @@ fn select_named_kms<'a>(
                     entry.number
                 ));
             }
-            (Some(url), None) => return Ok(Some((url, true))),
+            (Some(recorded_url), None) => {
+                // If this host locally configured a KMS URL whose portable identity matches the
+                // recorded pin, prefer the host's URL (`Origin::Host`) so host-local `ca=`/`keys=`
+                // options remain active and share the cached client (review 427 #2659).
+                if let Some(host_url) = vars.get(KMS_VAR)
+                    && kms::portable_url(host_url) == kms::portable_url(recorded_url)
+                {
+                    return Ok(Some((host_url, false)));
+                }
+                return Ok(Some((recorded_url, true)));
+            }
             (None, Some(_)) => return Ok(None),
             (None, None) => {}
         }
@@ -474,14 +484,23 @@ async fn shred_buckets_inner(
     };
 
     // Determine whether the home bucket is under a named external KMS or a bucket KMS using the
-    // same selector as wrapping (`ByBucket::other`) (board 15296, review 272 #1519).
+    // same effective numbered home scope as boot (`vars.numbered(n)`) (board 15296, review 272
+    // #1519, review 430 #2683). On an unpinned home bucket, also check global `vars` so a bucket
+    // that auto-formatted on first cell creation under a global named KMS is never treated as a
+    // bucket KMS while the external KEK still lives (review 431 #2699).
     let own_num = own.unwrap_or(NAMED);
     let own_entry = own.and_then(&entry_of);
+    let own_vars = own.map(|n| vars.numbered(n));
+    let effective_own_vars = own_vars.as_ref().unwrap_or(vars);
     let own_selected = match own_override {
         Some(named) => Ok(named.map(str::to_owned)),
-        None => {
-            select_named_kms(own_entry.as_ref(), vars).map(|opt| opt.map(|(u, _)| u.to_owned()))
-        }
+        None => match select_named_kms(own_entry.as_ref(), effective_own_vars) {
+            Ok(Some((u, _))) => Ok(Some(u.to_owned())),
+            Ok(None) => {
+                select_named_kms(own_entry.as_ref(), vars).map(|opt| opt.map(|(u, _)| u.to_owned()))
+            }
+            Err(why) => Err(why),
+        },
     };
     match own_selected {
         Err(why) => shredded.failed.push((own_num, why)),
@@ -705,6 +724,56 @@ impl<B: Bucket> HostKms<B> {
             Self::Bucket(kms) => Some(kms),
         }
     }
+
+    /// Verifies this already-selected host KMS against a formatted home bucket's registry entry
+    /// (review 424 #2635, #2639).
+    pub fn verify_home_entry(&self, entry: &identity::Entry) -> Result<(), String> {
+        match (entry.details.kms.as_deref(), entry.details.master_key_id.as_deref()) {
+            (Some(url), Some(master)) => Err(format!(
+                "bucket {} registry entry sets both kms ({url}) and master_key_id ({master})",
+                entry.number
+            )),
+            (Some(recorded_kms), None) => match self {
+                Self::Named(host_kms, _) => {
+                    if kms::portable_url(host_kms) != kms::portable_url(recorded_kms) {
+                        Err(format!(
+                            "home bucket {} pins KMS {recorded_kms:?}, but host configured \
+                             {host_kms:?}",
+                            entry.number
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Self::Bucket(_) => Err(format!(
+                    "home bucket {} pins external KMS {recorded_kms:?}, but host configured \
+                     bucket KMS (master key)",
+                    entry.number
+                )),
+            },
+            (None, Some(recorded_master)) => match self {
+                Self::Named(host_kms, _) => Err(format!(
+                    "home bucket {} pins bucket KMS master key {recorded_master:?}, but host \
+                     configured external KMS {host_kms:?}",
+                    entry.number
+                )),
+                Self::Bucket(bk) => {
+                    let keys = bk.keys();
+                    if keys.ids().iter().any(|held| held.to_string() == recorded_master) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "home bucket {} pins master key {recorded_master}, which this host has \
+                             not (it has {})",
+                            entry.number,
+                            keys.named_ids()
+                        ))
+                    }
+                }
+            },
+            (None, None) => Ok(()),
+        }
+    }
 }
 
 /// Why a host has no KMS ([`from_env`]): neither variable gives one. Every cell is encrypted
@@ -728,6 +797,98 @@ pub fn from_env<B: Bucket>(
     bucket: impl FnOnce() -> Result<Arc<B>, String>,
 ) -> Result<HostKms<B>, String> {
     from_vars(&Vars::from_env()?, bucket)
+}
+
+/// cladefs: selects and validates the host's home-bucket KMS against the bucket's registry entry
+/// (if the bucket is formatted and pins `kms` or `master_key_id`, board 15645):
+///
+/// - Registry pins `kms`:
+///   - Host sets a different `[kms].url` -> refused.
+///   - Host sets matching `[kms].url` -> opens under [`Origin::Host`].
+///   - Host configures bucket KMS (master key) instead -> refused.
+///   - Host sets neither -> derives the KMS from the bucket registry under [`Origin::Recorded`]
+///     validated against the host's [`Trust`] allowlists.
+/// - Registry pins `master_key_id`:
+///   - Host sets `[kms].url` -> refused.
+///   - Host's master keys do not contain that ID -> refused.
+///   - Otherwise opens [`HostKms::Bucket`] over the home bucket.
+/// - Registry sets both `kms` and `master_key_id` -> refused (conflicting metadata).
+/// - Registry is absent or pins neither -> falls back to [`from_vars`].
+pub fn for_home_bucket<B: Bucket>(
+    entry: Option<&identity::Entry>,
+    vars: &Vars,
+    bucket: impl FnOnce() -> Result<Arc<B>, String>,
+) -> Result<HostKms<B>, String> {
+    let Some(entry) = entry else {
+        return from_vars(vars, bucket);
+    };
+    match (entry.details.kms.as_deref(), entry.details.master_key_id.as_deref()) {
+        (Some(url), Some(master)) => Err(format!(
+            "bucket {} registry entry sets both kms ({url}) and master_key_id ({master})",
+            entry.number
+        )),
+        (Some(recorded_kms), None) => {
+            if let Some(host_kms) = vars.get(KMS_VAR) {
+                if kms::portable_url(host_kms) != kms::portable_url(recorded_kms) {
+                    return Err(format!(
+                        "home bucket {} pins KMS {recorded_kms:?}, but host configured {host_kms:?}",
+                        entry.number
+                    ));
+                }
+                let kms = named(vars, host_kms, Origin::Host, KMS_VAR, None)?;
+                Ok(HostKms::Named(host_kms.to_owned(), kms))
+            } else if vars.get(MASTER_KEY_VAR).is_some() || vars.get(MASTER_KEY_FILE_VAR).is_some()
+            {
+                Err(format!(
+                    "home bucket {} pins external KMS {recorded_kms:?}, but host configured \
+                     bucket KMS (master key)",
+                    entry.number
+                ))
+            } else {
+                let trust = Trust::of(vars)?;
+                let kms = named(
+                    vars,
+                    recorded_kms,
+                    Origin::Recorded(&trust),
+                    "the home bucket's registry",
+                    None,
+                )?;
+                Ok(HostKms::Named(recorded_kms.to_owned(), kms))
+            }
+        }
+        (None, Some(recorded_master)) => {
+            if let Some(host_kms) = vars.get(KMS_VAR) {
+                return Err(format!(
+                    "home bucket {} pins bucket KMS master key {recorded_master:?}, but host \
+                     configured external KMS {host_kms:?}",
+                    entry.number
+                ));
+            }
+            let keys = MasterKeys::from_vars(vars)?.ok_or_else(|| {
+                format!(
+                    "home bucket {} pins master key {recorded_master}, but neither \
+                     {MASTER_KEY_VAR} nor {MASTER_KEY_FILE_VAR} is set",
+                    entry.number
+                )
+            })?;
+            if !keys.ids().iter().any(|held| held.to_string() == recorded_master) {
+                return Err(format!(
+                    "home bucket {} pins master key {recorded_master}, which this host has not \
+                     (it has {})",
+                    entry.number,
+                    keys.named_ids()
+                ));
+            }
+            let bucket = bucket().map_err(|why| {
+                format!(
+                    "{MASTER_KEY_VAR}: the bucket KMS keeps tenants' KEKs in the host's bucket: \
+                     {why}"
+                )
+            })?;
+            Ok(HostKms::Bucket(Arc::new(BucketKms::new(bucket, keys))))
+        }
+        (None, None) => from_vars(vars, bucket),
+    }
 }
 
 /// cladefs: the same, of `vars`, the host's environment as it read it once ([`Vars::from_env`],
@@ -796,9 +957,15 @@ fn over_bucket<B: Bucket>(
 pub struct ByBucket {
     home: Arc<RoutedBucket>,
     own: HostKms<ObjectBucket>,
+    /// Cache/identity key for `own`, credential-scoped when the home bucket was opened with
+    /// bucket-specific credentials (`CLADEFSD_BUCKET_<N>_*`; review 430 #2681).
+    own_key: KmsKey,
     /// The host's environment, as it read it once: the variables its KMSes read alone, zeroed when
     /// dropped (board 8593).
     vars: Arc<Vars>,
+    /// The home bucket number used to open `own` at boot (immutable so `reload` always reads the
+    /// same master-key scope as boot; review 430 #2682).
+    boot_home_number: Option<u16>,
     /// The home bucket's number, cached once it has an identity (board 6400).
     own_number: Mutex<Option<u16>>,
     chosen: Mutex<BTreeMap<u16, Arc<OnceCell<Chosen>>>>,
@@ -817,35 +984,66 @@ pub struct ByBucket {
     reloading: tokio::sync::Mutex<()>,
 }
 
+/// Credential-aware client cache key for `url` under `vars` and optional bucket `number`.
+/// A bucket with its own credentials gets a distinct key from the host's global credentials so
+/// neither home nor member clients can ever leak credentials across the shared cache (board 8485,
+/// review 430 #2681).
+fn kms_key_for(vars: &Vars, number: Option<u16>, url: &str) -> KmsKey {
+    if let Some(n) = number
+        && vars.own_credentials(n, url)
+    {
+        KmsKey(format!("bucket {n}'s credentials: {url}").into())
+    } else {
+        KmsKey(url.into())
+    }
+}
+
 impl ByBucket {
     /// The KMSes of the buckets `home`, the host's routed bucket, reaches, its own `own`, the
     /// others' chosen from the registry and `vars`, the host's environment ([`Vars::from_env`]).
     pub fn new(home: Arc<RoutedBucket>, own: HostKms<ObjectBucket>, vars: Arc<Vars>) -> Self {
+        Self::with_home_number(home, own, vars, None)
+    }
+
+    /// Like [`Self::new`], knowing the home bucket's allocated number so a numbered
+    /// `CLADEFSD_BUCKET_<N>_CLADEFS_MASTER_KEY_FILE` is registered for live reload (review 427
+    /// #2656) and numbered home KMS credentials receive a distinct cache key (review 430 #2681).
+    pub fn with_home_number(
+        home: Arc<RoutedBucket>,
+        own: HostKms<ObjectBucket>,
+        vars: Arc<Vars>,
+        home_number: Option<u16>,
+    ) -> Self {
         let override_files = kms::OverrideFiles::default();
         let mut master_key_files = HashMap::new();
-        let named = match &own {
+        let (own_key, named) = match &own {
             HostKms::Named(url, kms) => {
                 if let Some(names) = kms.names_dyn() {
                     override_files.register(names);
                 }
-                HashMap::from([(
-                    KmsKey(url.as_str().into()),
-                    Arc::new(OnceCell::new_with(Some(kms.clone()))),
-                )])
+                let key = kms_key_for(&vars, home_number, url);
+                (
+                    key.clone(),
+                    HashMap::from([(key, Arc::new(OnceCell::new_with(Some(kms.clone()))))]),
+                )
             }
             HostKms::Bucket(kms) => {
-                if let Some(path) = vars.get(MASTER_KEY_FILE_VAR) {
+                let home_vars = home_number.map(|n| vars.numbered(n));
+                let effective = home_vars.as_ref().unwrap_or(&vars);
+                if let Some(path) = effective.get(MASTER_KEY_FILE_VAR) {
                     master_key_files
                         .insert(PathBuf::from(path), Arc::downgrade(&kms.shared_keys()));
                 }
-                HashMap::new()
+                (KmsKey("the host's bucket KMS".into()), HashMap::new())
             }
         };
         Self {
             home,
             own,
+            own_key,
             vars,
-            own_number: Mutex::default(),
+            boot_home_number: home_number,
+            own_number: Mutex::new(home_number),
             chosen: Mutex::default(),
             named: Mutex::new(named),
             override_files,
@@ -940,9 +1138,17 @@ impl ByBucket {
         let mut master_file_keys: HashMap<PathBuf, Arc<MasterKeys>> = HashMap::new();
         for (number, kms, own) in self.bucket_kmses_held().await? {
             let source = format!("bucket {number}'s bucket KMS");
+            // Keep the exact boot-time numbered scope for the home bucket so reload never switches
+            // a numbered home bucket onto global master keys (review 430 #2682).
             let numbered;
             let vars = match own {
-                true => &*self.vars,
+                true => match self.boot_home_number {
+                    Some(n) => {
+                        numbered = self.vars.numbered(n);
+                        &numbered
+                    }
+                    None => &*self.vars,
+                },
                 false => {
                     numbered = self.vars.numbered(number);
                     &numbered
@@ -1159,8 +1365,8 @@ impl ByBucket {
     /// The host's own KMS, and its name.
     fn own(&self) -> (KmsKey, kms::Shared) {
         match &self.own {
-            HostKms::Named(url, kms) => (KmsKey(url.as_str().into()), kms.clone()),
-            HostKms::Bucket(kms) => (KmsKey("the host's bucket KMS".into()), kms.clone()),
+            HostKms::Named(_, kms) => (self.own_key.clone(), kms.clone()),
+            HostKms::Bucket(kms) => (self.own_key.clone(), kms.clone()),
         }
     }
 
@@ -1269,13 +1475,8 @@ impl ByBucket {
         url: &str,
         trust: Option<&Trust>,
     ) -> Result<(KmsKey, kms::Shared), String> {
-        // A bucket's own credentials give it a distinct name (board 8485). The prefix
-        // cannot collide with a KMS URL (hotbed review 58).
-        let key = if self.vars.own_credentials(number, url) {
-            KmsKey(format!("bucket {number}'s credentials: {url}").into())
-        } else {
-            KmsKey(url.into())
-        };
+        // A bucket's own credentials give it a distinct name (board 8485, review 430 #2681).
+        let key = kms_key_for(&self.vars, Some(number), url);
         let recorded = "the registry of buckets";
         if let Some(trust) = trust {
             // This bucket's trust can differ from that of the first caller, including the
@@ -2896,6 +3097,223 @@ mod tests {
                 ),
                 "bucket 2 must refuse unwrapping tenant 7 after shred"
             );
+        });
+    }
+
+    /// Board 15645: `for_home_bucket` enforces the home bucket's pinned `kms` or `master_key_id`
+    /// against host config at boot, refusing mismatches and cross-mode conflicts while deriving
+    /// an external KMS from the bucket record when the host omits `kms.url` (subject to trust).
+    #[test]
+    fn for_home_bucket_enforces_recorded_kms_and_master_key_id() {
+        use crate::identity::{Details, Entry};
+        use crate::object_bucket::ObjectBucket;
+
+        let dir = tempfile::tempdir().unwrap();
+        let kms_a = dir.path().join("kms-a");
+        let kms_b = dir.path().join("kms-b");
+        extent_keys::kms::LocalKms::open(&kms_a).unwrap().create(1).unwrap();
+        extent_keys::kms::LocalKms::open(&kms_b).unwrap().create(1).unwrap();
+        let kms_a_url = format!("local://{}", kms_a.display());
+        let kms_b_url = format!("local://{}", kms_b.display());
+
+        let key_a = "11".repeat(32);
+        let key_b = "22".repeat(32);
+        let id_a = MasterKeys::parse(&key_a, "test").unwrap().newest().id().to_string();
+
+        let bucket_dir = dir.path().join("bucket");
+        std::fs::create_dir(&bucket_dir).unwrap();
+        let bucket =
+            Arc::new(ObjectBucket::from_url(&format!("file://{}", bucket_dir.display())).unwrap());
+        let open_bucket = || Ok(Arc::clone(&bucket));
+        let entry_with = |kms: Option<&str>, master_key_id: Option<&str>| Entry {
+            number: 1,
+            id: 1,
+            details: Details {
+                kms: kms.map(str::to_owned),
+                master_key_id: master_key_id.map(str::to_owned),
+                ..Details::default()
+            },
+        };
+
+        // 1. Both kms and master_key_id in entry -> refused.
+        let both = entry_with(Some(&kms_a_url), Some(&id_a));
+        let err = for_home_bucket(Some(&both), &vars_of(&[]), open_bucket).err().unwrap();
+        assert!(err.contains("both kms"), "expected conflict error, got: {err}");
+
+        // 2. Entry pins kms_a: matching host kms succeeds.
+        let pinned_kms = entry_with(Some(&kms_a_url), None);
+        let vars = vars_of(&[(KMS_VAR.to_owned(), kms_a_url.clone())]);
+        assert!(matches!(
+            for_home_bucket(Some(&pinned_kms), &vars, open_bucket).unwrap(),
+            HostKms::Named(_, _)
+        ));
+
+        // 3. Entry pins kms_a: mismatched host kms_b -> refused.
+        let vars = vars_of(&[(KMS_VAR.to_owned(), kms_b_url.clone())]);
+        let err = for_home_bucket(Some(&pinned_kms), &vars, open_bucket).err().unwrap();
+        assert!(
+            err.contains("pins KMS") && err.contains("but host configured"),
+            "expected mismatch error, got: {err}"
+        );
+
+        // 4. Entry pins kms_a: host supplies master key instead -> refused.
+        let vars = vars_of(&[(MASTER_KEY_VAR.to_owned(), key_a.clone())]);
+        let err = for_home_bucket(Some(&pinned_kms), &vars, open_bucket).err().unwrap();
+        assert!(err.contains("master key"), "expected mode conflict error, got: {err}");
+
+        // 5. Entry pins kms_a: host omits kms -> refused without allow_local, succeeds with allow_local.
+        let err = for_home_bucket(Some(&pinned_kms), &vars_of(&[]), open_bucket).err().unwrap();
+        assert!(err.contains("CLADEFSD_KMS_LOCAL"), "expected trust refusal, got: {err}");
+        let vars = vars_of(&[(LOCAL_VAR.to_owned(), "1".to_owned())]);
+        assert!(matches!(
+            for_home_bucket(Some(&pinned_kms), &vars, open_bucket).unwrap(),
+            HostKms::Named(_, _)
+        ));
+
+        // 6. Entry pins master_key_id: matching key succeeds (including key list with id_a).
+        let pinned_key = entry_with(None, Some(&id_a));
+        let vars = vars_of(&[(MASTER_KEY_VAR.to_owned(), format!("{key_b},{key_a}"))]);
+        assert!(matches!(
+            for_home_bucket(Some(&pinned_key), &vars, open_bucket).unwrap(),
+            HostKms::Bucket(_)
+        ));
+
+        // 7. Entry pins master_key_id: wrong key -> refused.
+        let vars = vars_of(&[(MASTER_KEY_VAR.to_owned(), key_b.clone())]);
+        let err = for_home_bucket(Some(&pinned_key), &vars, open_bucket).err().unwrap();
+        assert!(err.contains(&id_a), "expected missing key id error, got: {err}");
+
+        // 8. Entry pins master_key_id: no master key supplied -> refused.
+        let err = for_home_bucket(Some(&pinned_key), &vars_of(&[]), open_bucket).err().unwrap();
+        assert!(err.contains(&id_a), "expected missing master key error, got: {err}");
+
+        // 9. Entry pins master_key_id: host supplies external kms -> refused.
+        let vars = vars_of(&[(KMS_VAR.to_owned(), kms_a_url.clone())]);
+        let err = for_home_bucket(Some(&pinned_key), &vars, open_bucket).err().unwrap();
+        assert!(err.contains("external KMS"), "expected external KMS conflict, got: {err}");
+
+        // 10. Entry has neither pinned (legacy unpinned bucket): falls back to host vars.
+        let unpinned = entry_with(None, None);
+        assert!(for_home_bucket(Some(&unpinned), &vars_of(&[]), open_bucket).is_err());
+        let vars = vars_of(&[(MASTER_KEY_VAR.to_owned(), key_a)]);
+        let host_bucket_kms = for_home_bucket(Some(&unpinned), &vars, open_bucket).unwrap();
+        assert!(matches!(host_bucket_kms, HostKms::Bucket(_)));
+
+        // 11. `verify_home_entry` enforces matching/mismatched pins on an already-opened HostKms
+        //     (#2635), and `select_named_kms` keeps host-local `ca=`/`keys=` when a peer's local
+        //     URL matches the recorded portable pin (#2659).
+        let opened = for_home_bucket(
+            Some(&pinned_kms),
+            &vars_of(&[(KMS_VAR.to_owned(), kms_a_url.clone())]),
+            open_bucket,
+        )
+        .unwrap();
+        assert!(matches!(opened, HostKms::Named(_, _)));
+        opened.verify_home_entry(&pinned_kms).unwrap();
+        assert!(opened.verify_home_entry(&entry_with(Some(&kms_b_url), None)).is_err());
+        assert!(opened.verify_home_entry(&pinned_key).is_err());
+        host_bucket_kms.verify_home_entry(&pinned_key).unwrap();
+        let id_b = MasterKeys::parse(&key_b, "test").unwrap().newest().id().to_string();
+        assert!(host_bucket_kms.verify_home_entry(&entry_with(None, Some(&id_b))).is_err());
+        assert!(host_bucket_kms.verify_home_entry(&pinned_kms).is_err());
+
+        let portable_bao = "openbaos://vault.internal:8200/transit?key=t-{tenant}";
+        let local_bao =
+            "openbaos://vault.internal:8200/transit?key=t-{tenant}&ca=/etc/cladefs/ca.pem";
+        let bao_entry = entry_with(Some(portable_bao), None);
+        let matching_vars = vars_of(&[(KMS_VAR.to_owned(), local_bao.to_owned())]);
+        assert_eq!(
+            select_named_kms(Some(&bao_entry), &matching_vars).unwrap(),
+            Some((local_bao, false))
+        );
+        let other_vars = vars_of(&[(KMS_VAR.to_owned(), kms_a_url.clone())]);
+        assert_eq!(
+            select_named_kms(Some(&bao_entry), &other_vars).unwrap(),
+            Some((portable_bao, true))
+        );
+
+        // 12. #2681: credential-scoped home KMS cache key does not collide with global credentials.
+        let aws_url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}";
+        let cred_vars = vars_of(&[
+            ("AWS_PROFILE".to_owned(), "global-prof".to_owned()),
+            ("CLADEFSD_BUCKET_1_AWS_PROFILE".to_owned(), "home-prof".to_owned()),
+        ]);
+        assert_ne!(
+            kms_key_for(&cred_vars, Some(1), aws_url),
+            kms_key_for(&cred_vars, Some(2), aws_url),
+            "home bucket with numbered AWS_PROFILE must not share cache key with global member"
+        );
+    }
+
+    /// Review 430 #2682 & #2683: numbered home master-key file stays on its boot scope during
+    /// live `reload`, and standalone `shred_buckets` honors `[buckets.1].CLADEFS_KMS` on a
+    /// formatted legacy unpinned bucket.
+    #[test]
+    fn numbered_home_reload_and_shred_match_boot_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_a = "11".repeat(32);
+        let key_b = "22".repeat(32);
+        let global_file = dir.path().join("global.key");
+        let home_file = dir.path().join("home.key");
+        std::fs::write(&global_file, format!("{key_b}\n{key_a}\n")).unwrap();
+        std::fs::write(&home_file, format!("{key_a}\n")).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // #2682: reload must keep reading home_file (key_a only), never switching to global_file (key_b).
+            let mem =
+                ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "reload-home");
+            identity::format(&mem, &identity::Details::default()).await.unwrap();
+            let routed = Arc::new(mem.unrouted());
+            let vars = Arc::new(Vars::new([
+                (MASTER_KEY_FILE_VAR.to_owned(), global_file.display().to_string()),
+                (
+                    format!("CLADEFSD_BUCKET_1_{MASTER_KEY_FILE_VAR}"),
+                    home_file.display().to_string(),
+                ),
+            ]));
+            let home_vars = vars.numbered(1);
+            let own = for_home_bucket(None, &home_vars, || Ok(routed.own().clone())).unwrap();
+            let id_a = MasterKeys::parse(&key_a, "a").unwrap().newest().id();
+            let by_bucket = ByBucket::with_home_number(routed, own, vars, Some(1));
+            let reloaded = by_bucket.reload().await.unwrap();
+            assert!(reloaded.master_keys.is_empty(), "must not reload global key_b: {reloaded:?}");
+            match &by_bucket.own {
+                HostKms::Bucket(bk) => assert_eq!(bk.keys().newest().id(), id_a),
+                _ => panic!("expected bucket KMS"),
+            }
+
+            // #2683: standalone shred_buckets honors CLADEFSD_BUCKET_1_CLADEFS_KMS on unpinned root.
+            let kms_dir = dir.path().join("kms-b1");
+            std::fs::create_dir_all(&kms_dir).unwrap();
+            let b1_kms_url = format!("local://{}", kms_dir.display());
+            let legacy =
+                ObjectBucket::new(Arc::new(object_store::memory::InMemory::new()), "shred-legacy");
+            identity::format(&legacy, &identity::Details::default()).await.unwrap();
+            let legacy_routed = legacy.unrouted();
+            let shred_vars =
+                Vars::new([("CLADEFSD_BUCKET_1_CLADEFS_KMS".to_owned(), b1_kms_url.clone())]);
+            let shredded =
+                shred_buckets(&legacy_routed, &shred_vars, 7, Duration::from_secs(5)).await;
+            assert!(
+                shredded.destroyed.is_empty(),
+                "must not tombstone external-KMS bucket: {shredded:?}"
+            );
+            assert_eq!(shredded.named, vec![(1, b1_kms_url.clone())]);
+
+            // #2699: if global CLADEFS_KMS is set alongside bucket-1 master key on an unpinned
+            // bucket, shred_buckets still detects the global external KMS and never tombstones.
+            let mixed_vars = Vars::new([
+                (KMS_VAR.to_owned(), b1_kms_url.clone()),
+                (format!("CLADEFSD_BUCKET_1_{MASTER_KEY_VAR}"), key_a),
+            ]);
+            let shredded =
+                shred_buckets(&legacy_routed, &mixed_vars, 8, Duration::from_secs(5)).await;
+            assert!(
+                shredded.destroyed.is_empty(),
+                "must not tombstone when global external KMS is configured: {shredded:?}"
+            );
+            assert_eq!(shredded.named, vec![(1, b1_kms_url)]);
         });
     }
 }

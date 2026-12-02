@@ -398,7 +398,9 @@ pub(crate) fn reqwest_client(options: &ClientOptions) -> object_store::Result<re
     // Always resolve names on dedicated threads rather than `tokio::task::spawn_blocking` on the
     // caller's runtime: stalled control-call blocking work on the daemon runtime must never starve
     // new bucket connections' DNS lookups (board 15030, board 14869).
-    builder = builder.dns_resolver(Arc::new(Resolver::new(flag(Key::RandomizeAddresses)?)));
+    builder = builder
+        .tcp_nodelay(true)
+        .dns_resolver(Arc::new(Resolver::new(flag(Key::RandomizeAddresses)?)));
     builder
         .build()
         .map_err(|error| object_store::Error::Generic { store: "cladefs", source: Box::new(error) })

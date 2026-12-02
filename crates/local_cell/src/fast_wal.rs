@@ -564,35 +564,73 @@ mod wire {
         seq: u64,
         record: &WalRecord,
     ) -> Result<Vec<u8>, Error> {
+        encode_record_with_prefix(header_bytes, aead, seq, record, false)
+    }
+
+    pub(super) fn encode_record_with_prefix(
+        header_bytes: &[u8; HEADER_LEN],
+        aead: &Aead,
+        seq: u64,
+        record: &WalRecord,
+        prepend_header: bool,
+    ) -> Result<Vec<u8>, Error> {
         if matches!(record, WalRecord::Fence { .. }) {
             return Err(Error::Corrupt("fence records must use encode_fence".into()));
         }
-        let mut payload = bincode::DefaultOptions::new()
+        let prefix_len = if prepend_header { HEADER_LEN } else { 0 };
+        let body_start = prefix_len
+            .checked_add(16)
+            .ok_or_else(|| Error::Corrupt("fast WAL record header overflow".into()))?;
+        let exact_payload = bincode::DefaultOptions::new()
             .with_fixint_encoding()
-            .serialize(record)
-            .map_err(|err| Error::Corrupt(format!("fast WAL serialize: {err}")))?;
-        if payload.len() > MAX_RECORD_PAYLOAD {
+            .serialized_size(record)
+            .map_err(|err| Error::Corrupt(format!("fast WAL size: {err}")))?;
+        let exact_payload = usize::try_from(exact_payload).map_err(|_| {
+            Error::Corrupt(format!("fast WAL record exceeds limit: {exact_payload} bytes"))
+        })?;
+        if exact_payload > MAX_RECORD_PAYLOAD {
             return Err(Error::Corrupt(format!(
-                "fast WAL record exceeds limit: {} bytes",
-                payload.len()
+                "fast WAL record exceeds limit: {exact_payload} bytes"
             )));
         }
-        let len = u32::try_from(payload.len()).map_err(|_| {
-            Error::Corrupt(format!("fast WAL record exceeds limit: {} bytes", payload.len()))
-        })?;
-        let aad = record_aad(header_bytes, seq, len);
-        let tag = aead.seal(seq, &aad, &mut payload);
-        let total = 4usize
-            .checked_add(8)
-            .and_then(|n| n.checked_add(4))
-            .and_then(|n| n.checked_add(payload.len()))
+        let total = body_start
+            .checked_add(exact_payload)
             .and_then(|n| n.checked_add(TAG_LEN))
             .ok_or_else(|| Error::Corrupt("fast WAL record size overflow".into()))?;
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&RECORD_MAGIC);
-        out.extend_from_slice(&seq.to_le_bytes());
-        out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&payload);
+        if prepend_header {
+            out.extend_from_slice(header_bytes);
+        }
+        out.extend_from_slice(&[0u8; 16]);
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize_into(&mut out, record)
+            .map_err(|err| Error::Corrupt(format!("fast WAL serialize: {err}")))?;
+        let payload_len = out
+            .len()
+            .checked_sub(body_start)
+            .ok_or_else(|| Error::Corrupt("fast WAL record header underflow".into()))?;
+        if payload_len > MAX_RECORD_PAYLOAD {
+            return Err(Error::Corrupt(format!(
+                "fast WAL record exceeds limit: {payload_len} bytes"
+            )));
+        }
+        let len = u32::try_from(payload_len).map_err(|_| {
+            Error::Corrupt(format!("fast WAL record exceeds limit: {payload_len} bytes"))
+        })?;
+        let aad = record_aad(header_bytes, seq, len);
+        let body = out
+            .get_mut(body_start..)
+            .ok_or_else(|| Error::Corrupt("fast WAL record body slice out of bounds".into()))?;
+        let tag = aead.seal(seq, &aad, body);
+        let mut rec_hdr = [0u8; 16];
+        rec_hdr[..4].copy_from_slice(&RECORD_MAGIC);
+        rec_hdr[4..12].copy_from_slice(&seq.to_le_bytes());
+        rec_hdr[12..16].copy_from_slice(&len.to_le_bytes());
+        let hdr_slot = out
+            .get_mut(prefix_len..body_start)
+            .ok_or_else(|| Error::Corrupt("fast WAL record header slice out of bounds".into()))?;
+        hdr_slot.copy_from_slice(&rec_hdr);
         out.extend_from_slice(&tag);
         Ok(out)
     }
@@ -1221,6 +1259,9 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                 large_uploads.push((key, std::mem::take(&mut large.framed_bytes)));
             }
         }
+        if !large_uploads.is_empty() {
+            bucket_cell::buggify::probe("fast_wal_large_extent");
+        }
         if rules().wal_after_large {
             put_large(&self.cold_writer, std::mem::take(&mut large_uploads)).await?;
         }
@@ -1313,6 +1354,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             false => true,
         };
         if rolled {
+            bucket_cell::buggify::probe("fast_wal_rolled");
             self.open = None;
             self.rolled.push_back((seg_num, max_epoch));
         }
@@ -1355,19 +1397,18 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
             s
         };
         let mut offset = open.offset;
-        let encoded_record = wire::encode_record(&open.header_bytes, &open.aead, seq, record)?;
-        let mut payload = if offset == 0 {
-            let mut combined = Vec::with_capacity(HEADER_LEN + encoded_record.len());
-            combined.extend_from_slice(&open.header_bytes);
-            combined.extend_from_slice(&encoded_record);
-            Bytes::from(combined)
-        } else {
-            Bytes::from(encoded_record)
-        };
+        let mut payload = Bytes::from(wire::encode_record_with_prefix(
+            &open.header_bytes,
+            &open.aead,
+            seq,
+            record,
+            offset == 0,
+        )?);
 
         loop {
             match self.fast_bucket.append(&key, offset, payload.clone()).await {
                 Ok(new_len) => {
+                    bucket_cell::buggify::probe("fast_wal_append_ok");
                     open.offset = new_len;
                     open.appends = open.appends.saturating_add(1);
                     if is_roll {
@@ -1388,6 +1429,7 @@ impl<C: Bucket, F: Bucket> FastWalWriter<C, F> {
                     };
                 }
                 Err(bucket::Error::Precondition | bucket::Error::AlreadyExists) => {
+                    bucket_cell::buggify::probe("fast_wal_precondition");
                     // Either:
                     // (a) a taker fenced this segment (tombstone or `Fence`),
                     // (b) a previous retry of THIS exact record already landed and lost its reply,

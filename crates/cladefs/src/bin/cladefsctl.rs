@@ -1717,16 +1717,28 @@ mod cli {
         }
 
         /// cladefs: does what it does to buckets, and prints what it says (TASK-633.9).
-        fn on_buckets(self) -> anyhow::Result<()> {
+        fn on_buckets(self, _cfg: &cladefs_config::Config) -> anyhow::Result<()> {
             let printable = |err: cladefs::Error| anyhow::anyhow!("{err:#}");
             match self {
                 Self::FormatBucket { url, details } => {
-                    let identity = cladefs::bucket::format_bucket(&url, details).map_err(printable);
+                    let identity = cladefs::bucket::format_bucket_on(
+                        cladefs::Host::process(),
+                        &url,
+                        details,
+                        true,
+                    )
+                    .map_err(printable);
                     println!("{}", identity.with_context(|| format!("formatting {url}"))?.number);
                 }
                 Self::AddBucket { root, url, details } => {
-                    let identity =
-                        cladefs::bucket::add_bucket(&root, &url, details).map_err(printable);
+                    let identity = cladefs::bucket::add_bucket_on(
+                        cladefs::Host::process(),
+                        &root,
+                        &url,
+                        details,
+                        true,
+                    )
+                    .map_err(printable);
                     let added =
                         identity.with_context(|| format!("adding {url} to {root}'s buckets"))?;
                     println!("{}", added.number);
@@ -1779,22 +1791,21 @@ mod cli {
             Ok(())
         }
 
-        /// Commands when `CLADEFSD_GRPC` is unset (board 11705, hotbed question 542): bucket
-        /// administration alone. cladefs: every command on a cell is the daemon's, which owns its
-        /// host's cells, nothing else opening them (the user, 2026-11-26, board 14305): imports and
-        /// stats too, which opened cell directories here before.
-        fn locally(self) -> anyhow::Result<()> {
+        /// Commands when no control socket is configured (board 11705, hotbed question 542): bucket
+        /// administration alone.
+        fn locally(self, cfg: &cladefs_config::Config) -> anyhow::Result<()> {
             if self.is_on_buckets() {
-                return self.on_buckets();
+                return self.on_buckets(cfg);
             }
-            // Standalone keyless fallback when CLADEFSD_GRPC is unset and CLADEFSD_BUCKET is set.
-            if let Some(url) = std::env::var("CLADEFSD_BUCKET").ok().filter(|v| !v.is_empty()) {
+            // Standalone keyless fallback when no control socket is configured and `[bucket].url`
+            // is set.
+            if let Some(url) = cfg.bucket.url.clone().filter(|v| !v.is_empty()) {
                 match self {
                     Self::ShredTenant { bucket: None, tenant } => {
-                        return Self::ShredTenant { bucket: Some(url), tenant }.on_buckets();
+                        return Self::ShredTenant { bucket: Some(url), tenant }.on_buckets(cfg);
                     }
                     Self::ShredCell { bucket: None, cell } => {
-                        return Self::ShredCell { bucket: Some(url), cell }.on_buckets();
+                        return Self::ShredCell { bucket: Some(url), cell }.on_buckets(cfg);
                     }
                     _ => {}
                 }
@@ -1850,9 +1861,7 @@ mod cli {
                 | Self::Formats { .. }
                 | Self::Ratchet { .. } => unreachable!("handled above"),
             };
-            bail!(
-                "{what} the extent daemon's: name its control socket (CLADEFSD_GRPC), or pass --config"
-            );
+            bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
         }
     }
 
@@ -2225,8 +2234,10 @@ mod cli {
             println!("cladefsctl {}", cladefs::BUILD_COMMIT);
             return Ok(());
         }
-        // Global flags before the subcommand: `--config PATH` / `-c PATH`, `--timeout SECONDS`.
+        // Global flags before the subcommand: `--config PATH` / `-c PATH`, `--socket PATH`,
+        // `--timeout SECONDS`.
         let mut config_path: Option<PathBuf> = None;
+        let mut socket_cli: Option<PathBuf> = None;
         let mut timeout_cli: Option<std::time::Duration> = None;
         let mut idx = 0usize;
         while idx < args.len() {
@@ -2237,6 +2248,21 @@ mod cli {
                     };
                     config_path = Some(PathBuf::from(path));
                     idx += 2;
+                }
+                s if s.starts_with("--config=") => {
+                    config_path = Some(PathBuf::from(s.trim_start_matches("--config=")));
+                    idx += 1;
+                }
+                "--socket" => {
+                    let Some(path) = args.get(idx + 1) else {
+                        bail!("--socket requires a control socket path");
+                    };
+                    socket_cli = Some(PathBuf::from(path));
+                    idx += 2;
+                }
+                s if s.starts_with("--socket=") => {
+                    socket_cli = Some(PathBuf::from(s.trim_start_matches("--socket=")));
+                    idx += 1;
                 }
                 "--timeout" => {
                     let Some(given) = args.get(idx + 1) else {
@@ -2250,36 +2276,28 @@ mod cli {
         }
         let rest = &args[idx..];
         let config_path = config_path.or_else(|| {
-            std::env::var_os("CLADEFS_CONFIG").filter(|v| !v.is_empty()).map(PathBuf::from)
+            std::env::var_os(cladefs_config::CONFIG_ENV)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
         });
-        if let Some(path) = config_path {
-            let cfg = cladefs::config::Config::from_toml_file(&path)
+        let cfg = match config_path {
+            Some(path) => cladefs_config::Config::from_toml_file(&path)
                 .map_err(anyhow::Error::msg)
-                .with_context(|| format!("loading {}", path.display()))?;
-            // SAFETY: invoked at process startup on the main thread before any tokio runtime or
-            // worker threads exist.
-            unsafe { cfg.apply_process_env() };
-        }
-        let timeout = match timeout_cli {
-            Some(t) => Some(t),
-            None => match std::env::var("CLADEFSCTL_TIMEOUT") {
-                Ok(given) if !given.is_empty() => Some(seconds("CLADEFSCTL_TIMEOUT", &given)?),
-                // Unset, or empty: none. Not UTF-8: refused.
-                Err(std::env::VarError::NotUnicode(given)) => {
-                    bail!("CLADEFSCTL_TIMEOUT must be a number of seconds: {given:?}")
-                }
-                _ => None,
-            },
+                .with_context(|| format!("loading {}", path.display()))?,
+            None => cladefs_config::Config::default(),
         };
-        let control_socket = std::env::var_os("CLADEFSD_GRPC").filter(|socket| !socket.is_empty());
+        cladefs::Host::process().configure(&cfg).map_err(anyhow::Error::msg)?;
+        let timeout =
+            timeout_cli.or_else(|| cfg.ctl.timeout_secs.map(std::time::Duration::from_secs));
+        let control_socket = socket_cli.or_else(|| cfg.control_socket().map(Path::to_path_buf));
         let command = Command::parse(rest)?;
         match control_socket {
-            Some(_) if command.is_on_buckets() => command.on_buckets(),
+            Some(_) if command.is_on_buckets() => command.on_buckets(&cfg),
             Some(socket) => tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(command.through(socket.as_ref(), timeout)),
-            None => command.locally(),
+                .block_on(command.through(&socket, timeout)),
+            None => command.locally(&cfg),
         }
     }
 }

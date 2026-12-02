@@ -91,6 +91,9 @@ struct WanBucket {
     get_bytes: AtomicU64,
     in_flight_gets: AtomicU64,
     peak_in_flight_gets: AtomicU64,
+    /// Per-`(key, start, end)` bounded part-range GET counts so Scenario 5 can verify no single
+    /// cold part is fetched twice across the cluster (review 372 finding 2235).
+    per_range_gets: std::sync::Mutex<std::collections::HashMap<(String, u64, u64), u64>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -128,6 +131,7 @@ impl WanBucket {
             get_bytes: AtomicU64::new(0),
             in_flight_gets: AtomicU64::new(0),
             peak_in_flight_gets: AtomicU64::new(0),
+            per_range_gets: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -147,6 +151,11 @@ impl WanBucket {
         self.get_bytes.store(0, Ordering::Relaxed);
         self.peak_in_flight_gets
             .store(self.in_flight_gets.load(Ordering::Relaxed), Ordering::Relaxed);
+        self.per_range_gets.lock().unwrap().clear();
+    }
+
+    fn max_part_range_gets(&self) -> u64 {
+        self.per_range_gets.lock().unwrap().values().copied().max().unwrap_or(0)
     }
 
     fn snapshot(&self) -> WanSnapshot {
@@ -224,7 +233,9 @@ impl ObjectStore for WanBucket {
         }
         let _guard = self.enter_get();
         self.gets.fetch_add(1, Ordering::Relaxed);
-        match &options.range {
+        let req_range = options.range.clone();
+        let result = self.inner.get_opts(location, options).await;
+        match &req_range {
             None => {
                 self.full_gets.fetch_add(1, Ordering::Relaxed);
             }
@@ -232,11 +243,30 @@ impl ObjectStore for WanBucket {
                 self.range_gets.fetch_add(1, Ordering::Relaxed);
                 self.tail_gets.fetch_add(1, Ordering::Relaxed);
             }
+            Some(GetRange::Bounded(r))
+                if r.start == 0
+                    && result.as_ref().is_ok_and(|res| {
+                        res.range.start == 0
+                            && (res.range.end as u64) == (res.meta.size as u64)
+                            && (r.end as u64) > (res.meta.size as u64)
+                    }) =>
+            {
+                // Bounded whole-object hydration GET (`0..MAX_WHOLE_HYDRATE_BYTES + 1`, review
+                // 372 finding 2211) where the entire object fit below the cap.
+                self.full_gets.fetch_add(1, Ordering::Relaxed);
+            }
             Some(_) => {
                 self.range_gets.fetch_add(1, Ordering::Relaxed);
+                if let Ok(res) = &result {
+                    *self
+                        .per_range_gets
+                        .lock()
+                        .unwrap()
+                        .entry((location.to_string(), res.range.start as u64, res.range.end as u64))
+                        .or_insert(0) += 1;
+                }
             }
         }
-        let result = self.inner.get_opts(location, options).await;
         let bytes = match &result {
             Ok(res) => (res.range.end - res.range.start) as u64,
             Err(_) => 0,
@@ -1005,20 +1035,24 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
             let fetcher = cladefs::bucket::HostFetcher::new_on(
                 daemon.host(),
                 bucket_for_h2.clone(),
-                Some(cache),
+                Some(cache.clone()),
             )
             .unwrap();
 
             // --- Launch 128 concurrent Priority::Ahead fetches across segments 3–18 ---
             let mut ahead_tasks = Vec::with_capacity(128);
+            let mut ahead_keys = Vec::with_capacity(128);
             for seq in 9..=72u64 {
                 let id = ExtentId { cell: parent, sequence: seq };
                 let loc = recovered.state.extents.get(&id).unwrap().clone();
                 for part in 0..2u64 {
                     let f = fetcher.clone();
-                    let loc = loc.clone();
+                    let loc_clone = loc.clone();
+                    ahead_keys.push((loc.key.clone(), loc.offset / PART + part));
                     ahead_tasks.push(madsim::task::spawn(async move {
-                        let _ = f.fetch_ahead(id, &loc, part * PART, PART).await;
+                        f.fetch_ahead(id, &loc_clone, part * PART, PART)
+                            .await
+                            .expect("fetch_ahead in Scenario 3 must succeed")
                     }));
                 }
             }
@@ -1036,7 +1070,14 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
             }
 
             for task in ahead_tasks {
-                let _ = task.await;
+                task.await.expect("ahead task must not panic");
+            }
+            for (key, part) in ahead_keys {
+                assert!(
+                    cache.holds(&key, part),
+                    "expected ahead-fetched {key} part {part} to be held in PartCache \
+                     (review 372 finding 2232)"
+                );
             }
             let recent_after = cladefs::bucket::memory_on(daemon.host()).recent_bytes();
             g.close();
@@ -1271,11 +1312,11 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
         nodes.iter().enumerate().map(|(i, n)| delta_node(before[i], snapshot_node(n))).collect();
     let total_bucket_parts: u64 = deltas.iter().map(|d| d.bucket_parts).sum();
     let total_parts = segments * extents_per_seg * 2;
-    let cold_parts = total_parts.saturating_sub(deltas[0].part_cache_parts);
+    let max_part_gets = wan.max_part_range_gets();
     eprintln!(
         "[cold_base/4node_concurrent_h2_h3] 2 concurrent forks × 16 extents (8 segs / {total_parts} parts): \
-         virtual={elapsed:?}, wan_gets={} (tails={}, bytes={} MiB, peak_inflight={}), \
-         cluster_bucket_parts={total_bucket_parts} (cold_parts={cold_parts}), \
+         virtual={elapsed:?}, wan_gets={} (tails={}, bytes={} MiB, peak_inflight={}, max_part_gets={max_part_gets}), \
+         cluster_bucket_parts={total_bucket_parts}, \
          h1(cache={}, bucket={}), h2(peer={}, bucket={}), h3(peer={}, bucket={}), h4(bucket={})",
         snap.gets,
         snap.tail_gets,
@@ -1305,20 +1346,35 @@ async fn cold_cluster_concurrent_forks_coalesce_bucket_fetches_across_peers() {
          (got {} bucket parts out of {total_parts})",
         deltas[3].bucket_parts
     );
-    // 3) Both concurrent forks actively obtain the majority of parts via peers over 1 ms LAN.
+    // 3) Both concurrent forks actively obtain the majority of parts via peers over 1 ms LAN
+    //    (board 15703 removed unconditional `PARTS_AHEAD` on first-touch offset-0 reads, halving
+    //    demanded parts from 2 per extent to 1, so check strict peer majority on both forks).
     assert!(
-        deltas[1].peer_parts + deltas[2].peer_parts >= 48,
-        "expected concurrent forks on host2 ({}) and host3 ({}) to exchange parts via peers",
+        deltas[1].peer_parts > deltas[1].bucket_parts
+            && deltas[2].peer_parts > deltas[2].bucket_parts
+            && deltas[1].peer_parts + deltas[2].peer_parts >= 24,
+        "expected concurrent forks on host2 (peer={}, bucket={}) and host3 (peer={}, bucket={}) \
+         to obtain the majority of parts via peers",
         deltas[1].peer_parts,
-        deltas[2].peer_parts
+        deltas[1].bucket_parts,
+        deltas[2].peer_parts,
+        deltas[2].bucket_parts
     );
-    // 4) Board 15572: local demand reads (`need_stored = false`) and concurrent peer `GetPart`
-    //    RPCs (`need_stored = true`) on the rendezvous owner coalesce into a single bucket GET,
-    //    so cluster-wide bucket part GETs never exceed the cold (non-host1) part count!
+    // 4) Board 15572 + review 372 #2235: local demand reads (`need_stored = false`) and concurrent
+    //    peer `GetPart` RPCs (`need_stored = true`) on the rendezvous owner coalesce into a single
+    //    bucket GET, so no individual cold part range is ever fetched more than once cluster-wide
+    //    and cluster-wide bucket parts stay strictly below total_parts (host1 serves its ring
+    //    share from PartCache; note `deltas[0].part_cache_parts` can exceed distinct host1 parts
+    //    when multiple peers issue `ahead: true` RPCs with `keep_in_memory = false`).
     assert!(
-        total_bucket_parts <= cold_parts,
-        "expected cluster-wide bucket parts ({total_bucket_parts}) <= cold_parts ({cold_parts}) \
-         with board 15572 owner flight coalescing"
+        total_bucket_parts < total_parts,
+        "expected cluster-wide bucket parts ({total_bucket_parts}) < total_parts ({total_parts}) \
+         with board 15572 owner flight coalescing and host1 PartCache hits"
+    );
+    assert!(
+        max_part_gets <= 1,
+        "expected no individual cold part range to be fetched more than once across the cluster \
+         (got max {max_part_gets} GETs for a single part range, review 372 finding 2235)"
     );
     // Board 15591: verify peer_stored coalescing directly in Prometheus across the cold nodes.
     let peer_stored_coalesced: u64 = (1..4)
@@ -1562,8 +1618,16 @@ async fn cold_base_adaptive_hydrator_escalates_and_respects_guardrails() {
     wan.reset_metrics();
 
     // --- Part A: Cold fork drives sustained cross-segment reads -> Stage 1 -> Stage 2 ---
+    // Read 48 distinct parts across segments 1..8 (part 0 of all 32 extents + part 1 of the first
+    // 16 extents = 48 MiB < 64 MiB PartMemory LRU) with 4 concurrent foreground readers so Stage 1
+    // background completion cannot race ahead and keep demand `Source::Bucket` misses under Stage
+    // 2's 28 MiB threshold on fast seeds (board 15638), while leaving segments 9..12 (32 parts)
+    // completely untouched before Stage 2 runs.
     let mut rng = rand::rngs::StdRng::seed_from_u64(0xB45E_A7D0);
-    let mut scattered_8segs: Vec<u64> = (1..=(8 * extents_per_seg)).collect();
+    let mut scattered_8segs: Vec<(u64, u64)> = (1..=(8 * extents_per_seg))
+        .map(|seq| (seq, 0u64))
+        .chain((1..=(4 * extents_per_seg)).map(|seq| (seq, 1u64)))
+        .collect();
     scattered_8segs.shuffle(&mut rng);
     let wan_for_part_a = wan.clone();
     nodes[1]
@@ -1577,14 +1641,16 @@ async fn cold_base_adaptive_hydrator_escalates_and_respects_guardrails() {
             // BaseHydrator WAN requests (verifying 0 bucket LISTs).
             madsim::time::sleep(Duration::from_millis(120)).await;
             wan_for_part_a.reset_metrics();
-            // Shuffled reads of 1 part across 32 extents in the first 8 segments (= 32 MiB of
-            // pure demand reads across 8 segments, crossing Stage 1 at 14 MiB / 4 segs and
-            // Stage 2 at 28 MiB / 7 segs while staying well below the 64 MiB PartMemory LRU).
-            for seq in scattered_8segs {
-                let extent = ExtentId { cell: parent, sequence: seq };
-                let bytes = g.read(extent, 0, 4096).await.unwrap();
-                verify_part_header(seq, 0, &bytes);
-            }
+            let g_ref = &g;
+            futures::stream::iter(scattered_8segs)
+                .map(|(seq, part)| async move {
+                    let extent = ExtentId { cell: parent, sequence: seq };
+                    let bytes = g_ref.read(extent, part * PART, 4096).await.unwrap();
+                    verify_part_header(seq, part, &bytes);
+                })
+                .buffer_unordered(4)
+                .collect::<Vec<()>>()
+                .await;
             // Keep the fork alive briefly while Stage 2 finishes hydrating remaining segments
             // (including untouched segments 9..12) into disk PartCache via whole-object GETs.
             madsim::time::sleep(Duration::from_millis(800)).await;

@@ -91,6 +91,7 @@ impl MemoryBackend {
             offset: 0,
             page_size: cladefs::pages::page_size() as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         };
         let handshake = FromVmm::Handshake { regions: vec![region] };
         protocol::send(&stream, &handshake, &[]).map_err(|e| e.to_string())?;
@@ -117,12 +118,19 @@ impl MemoryBackend {
         let given_tracked = Arc::clone(&tracked);
         ram.on_given_back(move |offset, len| {
             let Some(ram) = given_ram.upgrade() else {
-                return Ok(());
+                return Ok(0);
             };
-            given_tracked.lock().unwrap_or_else(|e| e.into_inner()).give_back(offset..offset + len);
-            // SAFETY: The guest gave these whole host pages back via the balloon; replacing them
-            // with anonymous zeros frees physical memory and rebinds the HVF stage-2 mapping.
-            unsafe { ram.map(offset, len, Backing::Zeros) }.map_err(|e| e.to_string())
+            let mut state = given_tracked.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: The guest gave these whole host pages back via the balloon; discard ONLY
+            // currently-accessible subranges so `Entry::None` holes stay revoked (review 366 #2154).
+            let discarded =
+                unsafe { ram.discard_mapped(offset, len) }.map_err(|e| e.to_string())?;
+            let mut bytes = 0u64;
+            for r in discarded {
+                bytes += r.end - r.start;
+                state.give_back(r);
+            }
+            Ok(bytes)
         });
 
         let writer = Arc::new(Mutex::new(
@@ -185,7 +193,10 @@ impl MemoryBackend {
                                 break;
                             }
                         }
-                        ToVmm::Ready => break,
+                        ToVmm::Ready
+                        | ToVmm::CommitQueueAttached { .. }
+                        | ToVmm::CommitQueueRefused { .. }
+                        | ToVmm::CommitQueueState { .. } => break,
                     }
                 }
                 reader_lost.store(true, Ordering::Release);
@@ -213,21 +224,27 @@ impl MemoryBackend {
             return Err("the memory backend went".into());
         }
         let given_back = self.tracked.lock().unwrap_or_else(|e| e.into_inner()).given_back.clone();
-        let runs = merge_ranges(self.ram.private_runs(), given_back);
         let file = tempfile::tempfile()
             .map_err(|e| format!("creating temporary file for private RAM pages: {e}"))?;
         let host = self.ram.host().as_ptr();
         let page = cladefs::pages::page_size();
-        let pages = write_private(&file, &runs, page, |run| {
-            // SAFETY: A run of the RAM's own pages, which the paused machine doesn't change.
-            unsafe {
-                std::slice::from_raw_parts(
-                    host.add(run.start as usize),
-                    (run.end - run.start) as usize,
-                )
-            }
-        })
-        .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
+        // Hold `GuestRam`'s read lock across private-run discovery and `write_private` so no
+        // concurrent `Entry::None` remap can introduce `PROT_NONE` under the read (review 366 #2153).
+        let pages = self
+            .ram
+            .with_private_runs(&given_back, |runs| {
+                write_private(&file, runs, page, |run| {
+                    // SAFETY: `run` is guaranteed non-`PROT_NONE` under `GuestRam`'s read lock,
+                    // and the paused machine doesn't change it.
+                    unsafe {
+                        std::slice::from_raw_parts(
+                            host.add(run.start as usize),
+                            (run.end - run.start) as usize,
+                        )
+                    }
+                })
+            })
+            .map_err(|e| format!("writing the RAM's private pages: {e}"))?;
         let persist = FromVmm::Persist { private: Some(pages) };
         let sent = protocol::send(
             &self.writer.lock().unwrap_or_else(|e| e.into_inner()),
@@ -273,6 +290,16 @@ fn apply(
         let (offset, len, backing, is_file) = match *entry {
             Entry::File { fd, file_offset, offset, len } => {
                 let file = fds.get(fd).ok_or_else(|| format!("no descriptor {fd}"))?;
+                let file_len =
+                    file.metadata().map_err(|e| format!("stating descriptor {fd}: {e}"))?.len();
+                let end = file_offset.checked_add(len).ok_or_else(|| {
+                    format!("file mapping {file_offset:#x}+{len:#x} overflows u64")
+                })?;
+                if end > file_len {
+                    return Err(format!(
+                        "file mapping {file_offset:#x}..{end:#x} extends past EOF ({file_len:#x})"
+                    ));
+                }
                 (offset, len, Backing::File { fd: file.as_fd(), offset: file_offset }, true)
             }
             Entry::Zeros { offset, len, .. } => (offset, len, Backing::Zeros, false),
@@ -332,12 +359,6 @@ fn intersect_ranges(list: &[Range<u64>], range: Range<u64>) -> Vec<Range<u64>> {
             (start < end).then_some(start..end)
         })
         .collect()
-}
-
-fn merge_ranges(mut a: Vec<Range<u64>>, b: Vec<Range<u64>>) -> Vec<Range<u64>> {
-    a.extend(b);
-    coalesce(&mut a);
-    a
 }
 
 fn coalesce(list: &mut Vec<Range<u64>>) {

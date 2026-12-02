@@ -45,6 +45,7 @@ const DEFLATE: usize = 1;
 const REPORTING: usize = 2;
 /// The balloon's pages, whatever the guest's: 4 KiB (VIRTIO_BALLOON_PFN_SHIFT).
 const PFN_SHIFT: u32 = 12;
+const BALLOON_PAGE: u64 = 1 << PFN_SHIFT;
 /// Its configuration: num_pages, actual, free_page_hint_cmd_id, poison_val.
 const CONFIG_SIZE: usize = 16;
 /// The version of the state it saves: the target and what the driver holds.
@@ -99,9 +100,10 @@ impl Balloon {
 }
 
 /// How guest RAM given back goes back to the host: its guest address, its host address in this
-/// process, its length, whole host pages; the hypervisor's to do ([`discard`]).
+/// process, its length, whole host pages; returns the bytes actually discarded (excluding any
+/// holes skipped under the RAM lock; review 370 #2198).
 pub(crate) type FreeRam =
-    Box<dyn Fn(u64, std::ptr::NonNull<u8>, u64) -> std::io::Result<()> + Send>;
+    Box<dyn Fn(u64, std::ptr::NonNull<u8>, u64) -> std::io::Result<u64> + Send>;
 
 /// The balloon pages the guest holds in the balloon, by host page: a host page goes back to the
 /// host once every balloon page of it is held (a 16 KiB host page, four 4 KiB balloon pages,
@@ -139,20 +141,11 @@ impl Held {
     }
 }
 
-/// The page numbers in the readable buffers of `chain`.
-fn page_numbers(
-    chain: &virtio_queue::DescriptorChain<&GuestMemoryMmap>,
-    mem: &GuestMemoryMmap,
-) -> Vec<u32> {
-    let mut numbers = Vec::new();
-    for desc in chain.clone().readable() {
-        let mut bytes = vec![0u8; (desc.len() as usize) & !3];
-        if mem.read_slice(&mut bytes, desc.addr()).is_ok() {
-            let words = bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w));
-            numbers.extend(words);
-        }
-    }
-    numbers
+/// Whether the 4 KiB balloon page at `page` lies entirely within a region of `mem` (board 14777).
+fn is_guest_balloon_page(mem: &GuestMemoryMmap, page: u64) -> bool {
+    let Some(end) = page.checked_add(BALLOON_PAGE) else { return false };
+    let Some(region) = mem.find_region(GuestAddress(page)) else { return false };
+    region.start_addr().0.checked_add(region.len()).is_some_and(|r_end| end <= r_end)
 }
 
 /// The balloon device.
@@ -183,6 +176,21 @@ impl Device {
     fn give_back(&self, mem: &GuestMemoryMmap, addr: u64, len: u64) {
         let freed = discard(mem, addr, len, &self.free);
         self.shared.discarded.fetch_add(freed, Ordering::Relaxed);
+    }
+
+    fn flush_discards(&self, discards: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>) {
+        for (guest_addr, host, len) in discards.drain(..) {
+            match (self.free)(guest_addr, host, len) {
+                Ok(freed) => {
+                    self.shared.discarded.fetch_add(freed, Ordering::Relaxed);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "libmachine: the balloon giving back {len} bytes at guest {guest_addr:#x}: {e}"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -246,16 +254,32 @@ impl VirtioDevice for Device {
         while let Some(chain) = queue.pop(mem) {
             let head = chain.head_index();
             match index {
-                // Each buffer an array of little-endian u32 page numbers: discarded, in runs.
-                // Each buffer an array of little-endian u32 page numbers: held, and each host page
-                // all of whose balloon pages are held given back.
+                // Each buffer an array of little-endian u32 page numbers, streamed in bounded
+                // chunks (board 14778): only pages within guest memory are held (board 14777), and
+                // each host page all of whose balloon pages are held is given back.
                 INFLATE | DEFLATE => {
-                    for pfn in page_numbers(&chain, mem) {
-                        let page = u64::from(pfn) << PFN_SHIFT;
-                        if index == DEFLATE {
-                            self.held.release(page);
-                        } else if let Some(host_page) = self.held.hold(page) {
-                            self.give_back(mem, host_page, self.held.host_page);
+                    let mut pfn_buf = [0u8; PFN_CHUNK_BYTES];
+                    for desc in chain.readable() {
+                        let total = u64::from(desc.len()) & !3;
+                        let mut off = 0u64;
+                        while off < total {
+                            let take = ((total - off) as usize).min(pfn_buf.len()) & !3;
+                            let Some(at) = desc.addr().0.checked_add(off) else { break };
+                            if mem.read_slice(&mut pfn_buf[..take], GuestAddress(at)).is_err() {
+                                break;
+                            }
+                            for word in pfn_buf[..take].as_chunks::<4>().0 {
+                                let pfn = u32::from_le_bytes(*word);
+                                let page = u64::from(pfn) << PFN_SHIFT;
+                                if index == DEFLATE {
+                                    self.held.release(page);
+                                } else if is_guest_balloon_page(mem, page)
+                                    && let Some(host_page) = self.held.hold(page)
+                                {
+                                    self.give_back(mem, host_page, self.held.host_page);
+                                }
+                            }
+                            off += take as u64;
                         }
                     }
                 }
@@ -270,6 +294,137 @@ impl VirtioDevice for Device {
             if !queue.add_used(mem, head, 0) {
                 return;
             }
+        }
+    }
+
+    /// Runs `self.free` (`Shared::discard_ram`) outside `GuestRam`'s read lock in bounded
+    /// batches using range-local lookup, avoiding both write-lock self-deadlock and O(N*M)
+    /// fragmentation blowup while still completing every discard before returning the descriptor
+    /// chain to the used ring (review 366 #2153/#2154, review 367 #2170).
+    fn process_queue_with_mem(
+        &mut self,
+        index: usize,
+        queues: &mut [DeviceQueue],
+        mem: &crate::backend::GuestMem,
+    ) {
+        if queues.get(index).is_none() {
+            return;
+        }
+        let page = host_page();
+        let _ = mem.with_mapped(|m| queues[index].quiet(m));
+        let mut discards: Vec<(u64, std::ptr::NonNull<u8>, u64)> =
+            Vec::with_capacity(DISCARD_BATCH);
+        let mut pfn_buf = [0u8; PFN_CHUNK_BYTES];
+        let mut valid_pfns = [false; PFN_CHUNK_BYTES / 4];
+        loop {
+            // Pop the chain and record only its descriptor addresses/lengths (at most
+            // `queue_size` entries: <= 256 for inflate/deflate, <= 32 for reporting), then
+            // release `GuestRam`'s lock before streaming/discarding in bounded batches.
+            let popped = mem.with_mapped(|m| {
+                let queue = &mut queues[index];
+                let chain = queue.pop(m)?;
+                let head = chain.head_index();
+                let descs: Vec<(u64, u32)> = match index {
+                    INFLATE | DEFLATE => chain.readable().map(|d| (d.addr().0, d.len())).collect(),
+                    REPORTING => chain.writable().map(|d| (d.addr().0, d.len())).collect(),
+                    _ => Vec::new(),
+                };
+                Some((head, descs))
+            });
+            let Ok(Some((head, descs))) = popped else {
+                return;
+            };
+            match index {
+                INFLATE | DEFLATE => {
+                    for (desc_addr, desc_len) in descs {
+                        let total = u64::from(desc_len) & !3;
+                        let mut off = 0u64;
+                        while off < total {
+                            let take = ((total - off) as usize).min(pfn_buf.len()) & !3;
+                            let Some(at) = desc_addr.checked_add(off) else { break };
+                            // Read this PFN chunk AND validate each inflated PFN against the live
+                            // mapped memory view (which excludes `Backing::None` revoked holes on
+                            // dynamic `GuestRam`), then release the RAM lock before discarding
+                            // (board 14777, review 381 #2290).
+                            let read_ok = mem
+                                .with_mapped(|m| {
+                                    if m.read_slice(&mut pfn_buf[..take], GuestAddress(at)).is_err()
+                                    {
+                                        return false;
+                                    }
+                                    if index == INFLATE {
+                                        for (slot, word) in valid_pfns
+                                            .iter_mut()
+                                            .zip(pfn_buf[..take].as_chunks::<4>().0)
+                                        {
+                                            let guest_page =
+                                                u64::from(u32::from_le_bytes(*word)) << PFN_SHIFT;
+                                            *slot = is_guest_balloon_page(m, guest_page);
+                                        }
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !read_ok {
+                                break;
+                            }
+                            for (i, word) in pfn_buf[..take].as_chunks::<4>().0.iter().enumerate() {
+                                let pfn = u32::from_le_bytes(*word);
+                                let guest_page = u64::from(pfn) << PFN_SHIFT;
+                                if index == DEFLATE {
+                                    self.held.release(guest_page);
+                                } else if valid_pfns[i]
+                                    && let Some(hp) = self.held.hold(guest_page)
+                                    && let Some(hp_end) = hp.checked_add(self.held.host_page)
+                                {
+                                    let mut cur = hp;
+                                    let mut region_cursor = 0;
+                                    while cur < hp_end {
+                                        let room = DISCARD_BATCH - discards.len();
+                                        cur = mem.collect_discards_batch(
+                                            cur,
+                                            hp_end,
+                                            page,
+                                            room,
+                                            &mut region_cursor,
+                                            &mut discards,
+                                        );
+                                        if discards.len() >= DISCARD_BATCH {
+                                            self.flush_discards(&mut discards);
+                                        }
+                                    }
+                                }
+                            }
+                            off += take as u64;
+                        }
+                    }
+                    self.flush_discards(&mut discards);
+                }
+                REPORTING => {
+                    for (desc_addr, desc_len) in descs {
+                        let Some(end) = desc_addr.checked_add(u64::from(desc_len)) else {
+                            continue;
+                        };
+                        let mut cur = desc_addr;
+                        let mut region_cursor = 0;
+                        while cur < end {
+                            cur = mem.collect_discards_batch(
+                                cur,
+                                end,
+                                page,
+                                DISCARD_BATCH,
+                                &mut region_cursor,
+                                &mut discards,
+                            );
+                            self.flush_discards(&mut discards);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            let Ok(true) = mem.with_mapped(|m| queues[index].add_used(m, head, 0)) else {
+                return;
+            };
         }
     }
 
@@ -294,24 +449,99 @@ impl VirtioDevice for Device {
     }
 }
 
+/// Maximum pending discard subranges buffered before flushing `self.free` (review 367 #2170).
+const DISCARD_BATCH: usize = 64;
+/// Stack buffer size for streaming PFN arrays (1024 PFNs per chunk).
+const PFN_CHUNK_BYTES: usize = 4096;
+
 /// The host's page size.
 fn host_page() -> u64 {
     // SAFETY: a plain system call.
     u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096)
 }
 
-/// Gives the host back the whole host pages of `len` bytes of guest memory at `addr`, which the
-/// guest promised not to need the contents of, through `free`. The bytes given back; ranges
-/// outside guest memory are passed over, as the guest's to get right.
-pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam) -> u64 {
-    let page = host_page();
-    let Some(end) = addr.checked_add(len) else { return 0 };
-    let mut freed = 0;
-    for region in mem.iter() {
-        let (start, region_end) = (region.start_addr().0, region.start_addr().0 + region.len());
+fn push_coalesced_discard(
+    out: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>,
+    from: u64,
+    host: std::ptr::NonNull<u8>,
+    len: u64,
+) {
+    if let Some(last) = out.last_mut()
+        && last.0.checked_add(last.2) == Some(from)
+        && (last.1.as_ptr() as usize).checked_add(last.2 as usize) == Some(host.as_ptr() as usize)
+    {
+        last.2 += len;
+    } else {
+        out.push((from, host, len));
+    }
+}
+
+/// Collects up to `limit` whole-host-page subranges of `addr..end` that lie inside `mem`'s mapped
+/// regions without dereferencing any unmapped holes, using O(log R) `find_region` when `addr`
+/// falls in a single region and advancing `region_cursor` across batches so multi-region maps are
+/// never rescanned from index zero (board 15119, review 367 #2170, review 370 #2197).
+/// Returns the guest address to resume from (`end` when done).
+pub(crate) fn collect_discards_batch_mmap(
+    mem: &GuestMemoryMmap,
+    addr: u64,
+    end: u64,
+    page: u64,
+    limit: usize,
+    region_cursor: &mut usize,
+    out: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>,
+) -> u64 {
+    if addr >= end || limit == 0 {
+        return addr.min(end);
+    }
+    // Fast O(log R) path when `addr..end` is contained in a single region (covers all INFLATE
+    // single-host-page discards and contiguous REPORTING ranges).
+    if *region_cursor == 0
+        && let Some(region) = mem.find_region(GuestAddress(addr))
+    {
+        let start = region.start_addr().0;
+        if let Some(region_end) = start.checked_add(region.len())
+            && region_end >= end
+        {
+            if let Some(from) = addr.checked_next_multiple_of(page) {
+                let to = end - end % page;
+                if from < to
+                    && let Some(host) = mem
+                        .get_host_address(GuestAddress(from))
+                        .ok()
+                        .and_then(std::ptr::NonNull::new)
+                {
+                    push_coalesced_discard(out, from, host, to - from);
+                }
+            }
+            return end;
+        }
+    }
+    let start_len = out.len();
+    for (idx, region) in mem.iter().enumerate().skip(*region_cursor) {
+        let start = region.start_addr().0;
+        if start >= end {
+            *region_cursor = idx;
+            break;
+        }
+        let Some(region_end) = start.checked_add(region.len()) else {
+            *region_cursor = idx + 1;
+            continue;
+        };
+        if region_end <= addr {
+            *region_cursor = idx + 1;
+            continue;
+        }
+        if out.len() - start_len >= limit {
+            *region_cursor = idx;
+            return start.max(addr);
+        }
+        *region_cursor = idx + 1;
         let (from, to) = (addr.max(start), end.min(region_end));
-        // Whole host pages of the range, within the region.
-        let (from, to) = (from.next_multiple_of(page), to - to % page);
+        // Whole host pages of the range, within the region (board 15119: checked rounding).
+        let Some(from) = from.checked_next_multiple_of(page) else {
+            continue;
+        };
+        let to = to - to % page;
         if from >= to {
             continue;
         }
@@ -320,13 +550,42 @@ pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam
         else {
             continue;
         };
-        match free(from, host, to - from) {
-            Ok(()) => freed += to - from,
-            // libmachine has no logger: as its extent device says what it can't undo.
-            Err(e) => eprintln!(
-                "libmachine: the balloon giving back {} bytes at guest {from:#x}: {e}",
-                to - from
-            ),
+        push_coalesced_discard(out, from, host, to - from);
+    }
+    end
+}
+
+/// Gives the host back the whole host pages of `len` bytes of guest memory at `addr`, which the
+/// guest promised not to need the contents of, through `free`. The bytes given back; ranges
+/// outside guest memory are passed over, as the guest's to get right.
+pub(crate) fn discard(mem: &GuestMemoryMmap, addr: u64, len: u64, free: &FreeRam) -> u64 {
+    let Some(end) = addr.checked_add(len) else { return 0 };
+    let page = host_page();
+    let mut discards = Vec::with_capacity(DISCARD_BATCH);
+    let mut freed = 0;
+    let mut cur = addr;
+    let mut region_cursor = 0;
+    while cur < end {
+        discards.clear();
+        cur = collect_discards_batch_mmap(
+            mem,
+            cur,
+            end,
+            page,
+            DISCARD_BATCH,
+            &mut region_cursor,
+            &mut discards,
+        );
+        for (from, host, len) in discards.drain(..) {
+            match free(from, host, len) {
+                Ok(actual) => freed += actual,
+                // libmachine has no logger: as its extent device says what it can't undo.
+                Err(e) => {
+                    eprintln!(
+                        "libmachine: the balloon giving back {len} bytes at guest {from:#x}: {e}"
+                    )
+                }
+            }
         }
     }
     freed
@@ -364,7 +623,7 @@ mod tests {
     /// new target is a configuration change.
     #[test]
     fn queues_and_config() {
-        let free: FreeRam = Box::new(|_, _, _| Ok(()));
+        let free: FreeRam = Box::new(|_, _, len| Ok(len));
         let (mut device, balloon) = Device::new(free).unwrap();
         assert_eq!(device.features(), 1 << 2 | 1 << 5);
         balloon.set_target(64 << 20);
@@ -388,10 +647,68 @@ mod tests {
         assert_eq!(d.used(INFLATE).len(), 1);
         assert_eq!(d.used(REPORTING).iter().map(|u| u.1).collect::<Vec<_>>(), [0]);
         let saved = device.save().unwrap();
-        let (mut other, restored) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+        let (mut other, restored) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
         other.restore(&saved).unwrap();
         assert_eq!((restored.target(), restored.actual()), (64 << 20, 7 << 12));
         let bad = DeviceState { version: 2, data: saved.data.clone() };
         assert!(other.restore(&bad).is_err());
+    }
+
+    /// Fragmented `GuestRam` reporting collects discards in bounded batches using range-local
+    /// lookup without scanning unrelated regions or buffering unbounded entries (review 367 #2170).
+    #[test]
+    fn fragmented_guest_ram_discards_in_bounded_batches() {
+        use crate::arch::aarch64::layout::RAM_ADDR;
+        use crate::backend::{Backing, GuestMem, GuestRam};
+
+        let page = host_page();
+        let total_pages: u64 = 200;
+        let ram = GuestRam::reserve((total_pages * page) as usize).unwrap();
+        // Map every odd page as Backing::None -> 100 mapped pages (> DISCARD_BATCH = 64).
+        for i in (1..total_pages).step_by(2) {
+            // SAFETY: Test-owned pre-bind GuestRam.
+            unsafe {
+                ram.map(i * page, page, Backing::None).unwrap();
+            }
+        }
+        let mem = GuestMem::Dynamic(ram);
+        let start = RAM_ADDR;
+        let end = RAM_ADDR + total_pages * page;
+        let mut cur = start;
+        let mut region_cursor = 0;
+        let mut batches = 0usize;
+        let mut seen = Vec::new();
+        while cur < end {
+            let mut batch = Vec::new();
+            let next = mem.collect_discards_batch(
+                cur,
+                end,
+                page,
+                DISCARD_BATCH,
+                &mut region_cursor,
+                &mut batch,
+            );
+            assert!(next > cur, "cursor must advance monotonically");
+            assert!(batch.len() <= DISCARD_BATCH, "batch must respect DISCARD_BATCH");
+            batches += 1;
+            seen.extend(batch.into_iter().map(|(g, _, l)| (g, l)));
+            cur = next;
+        }
+        assert!(batches >= 2, "100 fragments must split into at least 2 batches of 64");
+        let expected: Vec<(u64, u64)> =
+            (0..total_pages).step_by(2).map(|i| (RAM_ADDR + i * page, page)).collect();
+        assert_eq!(seen, expected);
+    }
+
+    /// When a backend skips revoked holes during `self.free`, `Balloon::discarded` counts only
+    /// the bytes actually discarded (review 370 #2198).
+    #[test]
+    fn balloon_accounting_counts_only_actually_discarded_bytes() {
+        let page = host_page();
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (page * 4) as usize)]).unwrap();
+        let free: FreeRam = Box::new(move |_, _, _| Ok(page));
+        let (device, balloon) = Device::new(free).unwrap();
+        device.give_back(&mem, 0, page * 4);
+        assert_eq!(balloon.discarded(), page);
     }
 }

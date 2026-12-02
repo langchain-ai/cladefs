@@ -60,6 +60,9 @@ pub struct ObjectBucket {
     counts: Counts,
     /// Whether [`ObjectBucket::probed`] found it honours conditional writes: what it found holds.
     honoured: std::sync::atomic::AtomicBool,
+    /// Single-flight gate for [`ObjectBucket::probed`] so concurrent opens or daemon boot warm-up
+    /// share one in-flight conditional-write probe instead of running duplicates (board 15702).
+    probe_gate: tokio::sync::Mutex<()>,
     /// cladefs: the checkpoints' states its recoveries decoded ([`Bucket::decoded`]).
     decoded: crate::recovery::Decoded,
     /// cladefs: what gives this process's new cells their IDs, out of blocks of the bucket's
@@ -658,6 +661,9 @@ impl ObjectBucket {
         prefix: &str,
     ) -> Self {
         let prefix = prefix.trim_matches('/').to_owned();
+        #[cfg(any(test, feature = "testing"))]
+        let backend: Arc<dyn ObjectStore> =
+            Arc::new(test_hooks::HookedObjectStore::new(backend, &prefix));
         let (counts, honoured, decoded) = Default::default();
         let objectids = crate::objectid::Allocator::new();
         let rewrites = Default::default();
@@ -668,6 +674,7 @@ impl ObjectBucket {
             prefix,
             counts,
             honoured,
+            probe_gate: tokio::sync::Mutex::new(()),
             decoded,
             objectids,
             rewrites,
@@ -724,13 +731,22 @@ impl ObjectBucket {
         self.objectids.next(self).await
     }
 
+    /// Pre-warms this bucket's object-ID allocator block without consuming an ID (board 15702).
+    pub async fn warm_objectid(&self) -> Result<(), crate::Error> {
+        self.objectids.warm(self).await
+    }
+
     /// Checks that it honours the conditional writes cells rely on ([`probe`]), with an object
     /// of `nonce`'s, unless it found it does before: a host's cells share their bucket, which it
     /// checks once, at their first attach, not at each (doc-7, The head).
     pub async fn probed(&self, nonce: u64) -> Result<(), String> {
-        if !self.honoured.load(Ordering::Relaxed) {
+        if self.honoured.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let _guard = self.probe_gate.lock().await;
+        if !self.honoured.load(Ordering::Acquire) {
             probe(self, nonce).await?;
-            self.honoured.store(true, Ordering::Relaxed);
+            self.honoured.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -1053,6 +1069,20 @@ impl Registered {
 
     pub fn from_env() -> Self {
         Self { vars: env_bucket_options().into() }
+    }
+
+    /// Combines ambient cloud bucket-option environment variables (`AWS_*`, `GOOGLE_*`, `AZURE_*`,
+    /// `CLADEFSD_BUCKET_<N>_*`) with structured per-bucket `[buckets.<N>]` overrides from
+    /// [`cladefs_config::Config`], without mutating the process environment.
+    pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Self {
+        let mut vars = env_bucket_options();
+        for (name, value) in cfg.kms_and_bucket_vars() {
+            let value = Zeroizing::new(value);
+            if is_bucket_option(unnumbered(&name)) {
+                vars.push((name, OptionValue::Valid(value)));
+            }
+        }
+        Self { vars: vars.into() }
     }
 
     #[cfg(test)]
@@ -2072,6 +2102,11 @@ impl ObjectBucket {
 }
 
 /// cladefs: the longest a write is held by [`zombie_hold`].
+/// Under RewindVM (`--config=rewind-sancov` outside tests), capped at 50 ms so `FlipBuggify`
+/// still creates write races without triggering 45-second wall-clock timeouts.
+#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_millis(50);
+#[cfg(not(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing")))))]
 const ZOMBIE_HOLD: std::time::Duration = std::time::Duration::from_secs(8);
 
 /// cladefs: BUGGIFY's (board 14565, doc-24): waits up to [`ZOMBIE_HOLD`] of the clock's time, as
@@ -2295,6 +2330,172 @@ async fn probe_once(bucket: &impl Bucket, nonce: u64) -> Probed {
     match bucket.delete(&key).await {
         Err(Error::Unavailable | Error::Expired) => Probed::Unavailable(key),
         removed => Probed::Answered(removed.map_err(|error| format!("removing {key}: {error}"))),
+    }
+}
+
+/// Test-only observation hooks inside `HookedObjectStore::get_opts` (the `dyn ObjectStore`
+/// backend itself, after `ObjectBucket::object_get_range` submits `backend.get_opts`) so tests
+/// can verify true overlapping bounded range GETs inside the object-store backend (board 15558
+/// AC #2, review 395 #2406, review 396 #2416).
+#[cfg(any(test, feature = "testing"))]
+pub mod test_hooks {
+    use futures::channel::oneshot;
+    use futures::stream::BoxStream;
+    use object_store::path::Path;
+    use object_store::{
+        CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
+        ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::collections::HashMap;
+    use std::fmt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    type GetRangeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
+
+    static BOUNDED_GET_RANGE_GATES: LazyLock<Mutex<HashMap<String, GetRangeGate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static ACTIVE_BOUNDED_GET_RANGES: AtomicUsize = AtomicUsize::new(0);
+
+    struct ActiveBoundedGetRangeGuard;
+    impl ActiveBoundedGetRangeGuard {
+        fn enter() -> Self {
+            ACTIVE_BOUNDED_GET_RANGES.fetch_add(1, Ordering::AcqRel);
+            Self
+        }
+    }
+    impl Drop for ActiveBoundedGetRangeGuard {
+        fn drop(&mut self) {
+            ACTIVE_BOUNDED_GET_RANGES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn active_bounded_get_ranges() -> usize {
+        ACTIVE_BOUNDED_GET_RANGES.load(Ordering::Acquire)
+    }
+
+    pub struct ClearBoundedGetRangeGate(String);
+    impl Drop for ClearBoundedGetRangeGate {
+        fn drop(&mut self) {
+            BOUNDED_GET_RANGE_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub fn on_bounded_get_range(
+        key: impl Into<String>,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>, ClearBoundedGetRangeGate) {
+        let key = key.into();
+        let (started_tx, started_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        BOUNDED_GET_RANGE_GATES.lock().unwrap().insert(key.clone(), (started_tx, release_rx));
+        (started_rx, release_tx, ClearBoundedGetRangeGate(key))
+    }
+
+    fn take_bounded_get_range_gate(key: &str) -> Option<GetRangeGate> {
+        BOUNDED_GET_RANGE_GATES.lock().unwrap().remove(key)
+    }
+
+    /// Transparent `ObjectStore` wrapper used under `test`/`testing` to observe and gate bounded
+    /// `get_opts` requests inside the backend itself (review 396 finding 2416).
+    pub(super) struct HookedObjectStore {
+        inner: Arc<dyn ObjectStore>,
+        prefix: String,
+    }
+
+    impl HookedObjectStore {
+        pub(super) fn new(inner: Arc<dyn ObjectStore>, prefix: &str) -> Self {
+            Self { inner, prefix: prefix.to_owned() }
+        }
+
+        fn key_of<'a>(&self, location: &'a Path) -> &'a str {
+            let raw = location.as_ref();
+            if self.prefix.is_empty() {
+                raw
+            } else {
+                raw.strip_prefix(&self.prefix)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .unwrap_or(raw)
+            }
+        }
+    }
+
+    impl fmt::Debug for HookedObjectStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    impl fmt::Display for HookedObjectStore {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.inner.fmt(f)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HookedObjectStore {
+        async fn put_opts(
+            &self,
+            location: &Path,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Path,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Path,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let is_bounded = matches!(options.range, Some(GetRange::Bounded(_)));
+            let _active = is_bounded.then(ActiveBoundedGetRangeGuard::enter);
+            if is_bounded
+                && let Some((started_tx, release_rx)) =
+                    take_bounded_get_range_gate(self.key_of(location))
+            {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+            }
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Path>>,
+        ) -> BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
     }
 }
 
@@ -5335,5 +5536,25 @@ pub(crate) mod tests {
             block_on(crate::bucket::list_any(&bucket, "p/", &|k| k == "p/direct")),
             Ok(true)
         );
+    }
+
+    /// Review 427 #2667: every key allowed under `[buckets.<N>]` in `cladefs_config` must actually
+    /// be consumed by either `object_store` (`is_bucket_option`) or `extent_keys::kms::vars`.
+    #[test]
+    fn allowed_bucket_override_keys_match_consumers() {
+        let unsupported: Vec<&str> = cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS
+            .iter()
+            .copied()
+            .filter(|&key| !is_bucket_option(key) && !extent_keys::kms::vars::is_known_var(key))
+            .collect();
+        assert!(
+            unsupported.is_empty(),
+            "cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS contains unsupported keys: {unsupported:?}"
+        );
+        assert!(cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&"AWS_ENDPOINT_URL_STS"));
+        assert!(
+            cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&"GOOGLE_CLOUD_QUOTA_PROJECT")
+        );
+        assert!(cladefs_config::ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&"AZURE_AUTHORITY_HOST"));
     }
 }

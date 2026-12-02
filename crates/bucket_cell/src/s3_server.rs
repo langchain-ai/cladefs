@@ -44,6 +44,8 @@ pub struct S3Server {
     connections: Arc<std::sync::atomic::AtomicU64>,
     /// cladefs: its clock (board 8467).
     clock: Arc<Clock>,
+    /// Optional per-prefix simulated request latency (first matching prefix wins).
+    latencies: Arc<Mutex<Vec<(String, Duration)>>>,
 }
 
 /// cladefs: a server's clock (board 8467): so many milliseconds ahead of the host's, and whether
@@ -72,8 +74,49 @@ impl Clock {
 pub const MAX_PARTS: u32 = 10_000;
 
 #[derive(Clone)]
+enum StoredBytes {
+    Frozen(Bytes),
+    Appended(Vec<u8>),
+}
+
+impl StoredBytes {
+    fn len(&self) -> usize {
+        match self {
+            Self::Frozen(b) => b.len(),
+            Self::Appended(v) => v.len(),
+        }
+    }
+
+    fn to_bytes(&self) -> Bytes {
+        match self {
+            Self::Frozen(b) => b.clone(),
+            Self::Appended(v) => Bytes::copy_from_slice(v),
+        }
+    }
+
+    fn slice(&self, range: std::ops::Range<usize>) -> Bytes {
+        match self {
+            Self::Frozen(b) => b.slice(range),
+            Self::Appended(v) => Bytes::copy_from_slice(&v[range]),
+        }
+    }
+
+    fn extend(&mut self, tail: &[u8]) {
+        match self {
+            Self::Frozen(b) => {
+                let mut v = Vec::with_capacity((b.len() + tail.len()).next_power_of_two());
+                v.extend_from_slice(b);
+                v.extend_from_slice(tail);
+                *self = Self::Appended(v);
+            }
+            Self::Appended(v) => v.extend_from_slice(tail),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Stored {
-    bytes: Bytes,
+    bytes: StoredBytes,
     e_tag: String,
     modified: SystemTime,
     /// Number of appends/writes that produced this object (for S3 Express `MaxParts`, doc-29).
@@ -117,7 +160,9 @@ impl S3Server {
     /// a sender feels the link's rate.
     pub fn start(rate: Option<u64>) -> Self {
         let socket = tokio::net::TcpSocket::new_v4().unwrap();
-        socket.set_recv_buffer_size(64 << 10).unwrap();
+        if rate.is_some() {
+            socket.set_recv_buffer_size(64 << 10).unwrap();
+        }
         socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let listener = socket.listen(64).unwrap();
         let address = listener.local_addr().unwrap();
@@ -128,16 +173,21 @@ impl S3Server {
         let accepted = connections.clone();
         let clock = Arc::new(Clock::default());
         let dating = clock.clone();
+        let latencies: Arc<Mutex<Vec<(String, Duration)>>> = Arc::new(Mutex::new(Vec::new()));
+        let delayed = latencies.clone();
         tokio::spawn(async move {
             loop {
                 let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
                 accepted.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let stream = Throttled { stream, link: link.clone(), waiting: None };
-                let (objects, clock) = (objects.clone(), dating.clone());
+                let (objects, clock, latencies) =
+                    (objects.clone(), dating.clone(), delayed.clone());
                 let serve = hyper::service::service_fn(move |request| {
-                    let (objects, clock) = (objects.clone(), clock.clone());
+                    let (objects, clock, latencies) =
+                        (objects.clone(), clock.clone(), latencies.clone());
                     async move {
-                        let mut answer = serve(&objects, &clock, request).await;
+                        let mut answer = serve(&objects, &clock, &latencies, request).await;
                         if clock.dated.load(std::sync::atomic::Ordering::Relaxed) {
                             let date = http_date(clock.now()).parse().unwrap();
                             answer.headers_mut().insert(hyper::header::DATE, date);
@@ -155,12 +205,24 @@ impl S3Server {
                 });
             }
         });
-        Self { address, objects: Some(served), connections, clock }
+        Self { address, objects: Some(served), connections, clock, latencies }
     }
 
     /// One that something else serves at `address`.
     pub fn at(address: SocketAddr) -> Self {
-        Self { address, objects: None, connections: Default::default(), clock: Default::default() }
+        Self {
+            address,
+            objects: None,
+            connections: Default::default(),
+            clock: Default::default(),
+            latencies: Default::default(),
+        }
+    }
+
+    /// Adds a simulated per-request delay for keys (or `ListObjectsV2` prefixes) starting with
+    /// `prefix` (use `""` to match all keys). Checked in insertion order.
+    pub fn set_prefix_latency(&self, prefix: impl Into<String>, latency: Duration) {
+        self.latencies.lock().unwrap().push((prefix.into(), latency));
     }
 
     /// cladefs: sets its clock `ahead` milliseconds ahead of the host's, or behind, negative
@@ -335,14 +397,98 @@ fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// Sleeps for `delay` with sub-millisecond accuracy on Linux using a `CLOCK_MONOTONIC` hrtimer
+/// (`timerfd`) instead of `tokio::time::sleep` (whose 1 ms hashed timer wheel adds +1.0..1.5 ms
+/// of overshoot to every non-zero delay).
+#[cfg(all(target_os = "linux", not(madsim)))]
+async fn precise_sleep(delay: Duration) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Ok(secs) = i64::try_from(delay.as_secs()) else {
+        tokio::time::sleep(delay).await;
+        return;
+    };
+    // SAFETY: Creates a private non-blocking cloexec timerfd.
+    let raw = unsafe {
+        libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC)
+    };
+    if raw < 0 {
+        tokio::time::sleep(delay).await;
+        return;
+    }
+    // SAFETY: `raw` is a fresh owned descriptor returned by `timerfd_create`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `libc::itimerspec` is a plain C struct of integers; all-zero is valid.
+    let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
+    spec.it_value.tv_sec = secs as _;
+    spec.it_value.tv_nsec = delay.subsec_nanos() as _;
+    let started = std::time::Instant::now();
+    // SAFETY: Arms `fd` with a valid relative `itimerspec`.
+    if unsafe { libc::timerfd_settime(raw, 0, &spec, std::ptr::null_mut()) } < 0 {
+        tokio::time::sleep(delay).await;
+        return;
+    }
+    // SAFETY: `fd` is an `OwnedFd` moved into `AsyncFd` so it stays open for the entire
+    // registration lifetime and is not closed externally while registered.
+    let Ok(async_fd) = (unsafe { tokio::io::unix::AsyncFd::register(fd) }) else {
+        if let Some(rem) = delay.checked_sub(started.elapsed()) {
+            tokio::time::sleep(rem).await;
+        }
+        return;
+    };
+    loop {
+        let Ok(mut guard) = async_fd.readable().await else {
+            if let Some(rem) = delay.checked_sub(started.elapsed()) {
+                tokio::time::sleep(rem).await;
+            }
+            return;
+        };
+        let mut expirations = 0u64;
+        let read_res = guard.try_io(|inner| {
+            // SAFETY: Reads the 8-byte timerfd expiration count from our owned fd.
+            let n = unsafe {
+                libc::read(
+                    inner.as_raw_fd(),
+                    std::ptr::addr_of_mut!(expirations).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+        });
+        match read_res {
+            Ok(Ok(_)) if expirations > 0 => return,
+            Ok(Ok(_)) => continue,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Err(_)) => {
+                if let Some(rem) = delay.checked_sub(started.elapsed()) {
+                    tokio::time::sleep(rem).await;
+                }
+                return;
+            }
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+async fn precise_sleep(delay: Duration) {
+    tokio::time::sleep(delay).await;
+}
+
 async fn serve(
     objects: &Mutex<Objects>,
     clock: &Clock,
+    latencies: &Mutex<Vec<(String, Duration)>>,
     request: Request<hyper::body::Incoming>,
 ) -> Answer {
     let (parts, body) = request.into_parts();
-    let header =
-        |name: &str| parts.headers.get(name).map(|value| value.to_str().unwrap().to_owned());
+    let header = |name: &str| -> Result<Option<String>, StatusCode> {
+        match parts.headers.get(name) {
+            None => Ok(None),
+            Some(value) => {
+                value.to_str().map(|s| Some(s.to_owned())).map_err(|_| StatusCode::BAD_REQUEST)
+            }
+        }
+    };
     // Keys of no characters an S3 path escapes, as cladefs's are.
     let path = parts.uri.path();
     assert!(!path.contains('%'), "an escaped key: {path}");
@@ -353,6 +499,30 @@ async fn serve(
     let Ok(body) = body.collect().await.map(|body| body.to_bytes()) else {
         return status(StatusCode::BAD_REQUEST);
     };
+    let delay = {
+        let match_key = if key.is_empty() {
+            parts
+                .uri
+                .query()
+                .and_then(|q| {
+                    url::form_urlencoded::parse(q.as_bytes())
+                        .find(|(k, _)| k == "prefix")
+                        .map(|(_, v)| v.into_owned())
+                })
+                .unwrap_or_default()
+        } else {
+            key.to_owned()
+        };
+        let rules = latencies.lock().unwrap();
+        rules
+            .iter()
+            .find(|(prefix, _)| match_key.starts_with(prefix.as_str()))
+            .map(|(_, d)| *d)
+            .unwrap_or(Duration::ZERO)
+    };
+    if !delay.is_zero() {
+        precise_sleep(delay).await;
+    }
     let mut objects = objects.lock().unwrap();
     if let Some(answer) = objects.answer {
         objects.count("answered");
@@ -429,38 +599,48 @@ async fn serve(
             Response::new(Full::new(Bytes::from(xml)))
         }
         (&Method::PUT, key) => {
-            if let Some(offset_header) = header("x-amz-write-offset-bytes") {
+            let offset_header = match header("x-amz-write-offset-bytes") {
+                Ok(v) => v,
+                Err(code) => return status(code),
+            };
+            if let Some(offset_header) = offset_header {
                 objects.count("append");
                 let Ok(offset) = offset_header.parse::<u64>() else {
                     return status(StatusCode::BAD_REQUEST);
                 };
-                let (new_bytes, appends) = if offset == 0 {
+                let (e_tag, size) = if offset == 0 {
                     if objects.objects.contains_key(key) {
                         return status(StatusCode::PRECONDITION_FAILED);
                     }
-                    (body, 1)
+                    objects.versions += 1;
+                    let e_tag = format!("\"{}\"", objects.versions);
+                    let size = body.len();
+                    let stored = Stored {
+                        bytes: StoredBytes::Frozen(body),
+                        e_tag: e_tag.clone(),
+                        modified: clock.now(),
+                        appends: 1,
+                    };
+                    objects.objects.insert(key.to_owned(), stored);
+                    (e_tag, size)
                 } else {
-                    let Some(there) = objects.objects.get(key) else {
+                    let max_appends = objects.max_appends;
+                    let next_version = objects.versions + 1;
+                    let Some(there) = objects.objects.get_mut(key) else {
                         return status(StatusCode::PRECONDITION_FAILED);
                     };
-                    if there.bytes.len() as u64 != offset || there.appends >= objects.max_appends {
+                    if there.bytes.len() as u64 != offset || there.appends >= max_appends {
                         return status(StatusCode::PRECONDITION_FAILED);
                     }
-                    let mut combined = Vec::with_capacity(there.bytes.len() + body.len());
-                    combined.extend_from_slice(&there.bytes);
-                    combined.extend_from_slice(&body);
-                    (Bytes::from(combined), there.appends + 1)
+                    there.bytes.extend(&body);
+                    there.appends += 1;
+                    there.modified = clock.now();
+                    let e_tag = format!("\"{next_version}\"");
+                    there.e_tag = e_tag.clone();
+                    let size = there.bytes.len();
+                    objects.versions = next_version;
+                    (e_tag, size)
                 };
-                objects.versions += 1;
-                let e_tag = format!("\"{}\"", objects.versions);
-                let size = new_bytes.len();
-                let stored = Stored {
-                    bytes: new_bytes,
-                    e_tag: e_tag.clone(),
-                    modified: clock.now(),
-                    appends,
-                };
-                objects.objects.insert(key.to_owned(), stored);
                 return Response::builder()
                     .header("etag", e_tag)
                     .header("x-amz-object-size", size)
@@ -469,7 +649,15 @@ async fn serve(
             }
             objects.count("put");
             let there = objects.objects.get(key);
-            let refused = match (header("if-none-match"), header("if-match")) {
+            let if_none_match = match header("if-none-match") {
+                Ok(v) => v,
+                Err(code) => return status(code),
+            };
+            let if_match = match header("if-match") {
+                Ok(v) => v,
+                Err(code) => return status(code),
+            };
+            let refused = match (if_none_match, if_match) {
                 (Some(any), _) => {
                     assert_eq!(any, "*");
                     there.is_some()
@@ -482,49 +670,78 @@ async fn serve(
             }
             objects.versions += 1;
             let e_tag = format!("\"{}\"", objects.versions);
-            let stored =
-                Stored { bytes: body, e_tag: e_tag.clone(), modified: clock.now(), appends: 1 };
+            let stored = Stored {
+                bytes: StoredBytes::Frozen(body),
+                e_tag: e_tag.clone(),
+                modified: clock.now(),
+                appends: 1,
+            };
             objects.objects.insert(key.to_owned(), stored);
             Response::builder().header("etag", e_tag).body(Full::default()).unwrap()
         }
         (&Method::GET | &Method::HEAD, key) => {
-            objects.count(if parts.method == Method::HEAD { "head" } else { "get" });
+            let is_head = parts.method == Method::HEAD;
+            objects.count(if is_head { "head" } else { "get" });
             let Some(stored) = objects.objects.get(key) else {
                 return status(StatusCode::NOT_FOUND);
             };
             let size = stored.bytes.len();
-            let range = header("range").map(|range| {
-                let range = range.strip_prefix("bytes=").expect("a range of bytes");
-                let (start, end) = range.split_once('-').expect("a range");
-                match (start, end) {
-                    ("", suffix) => size.saturating_sub(suffix.parse().unwrap())..size,
-                    (start, "") => start.parse().unwrap()..size,
-                    (start, last) => {
-                        start.parse().unwrap()..(last.parse::<usize>().unwrap() + 1).min(size)
-                    }
+            let range = match header("range") {
+                Err(code) => return status(code),
+                Ok(None) => None,
+                Ok(Some(raw)) => {
+                    let Some(spec) = raw.strip_prefix("bytes=") else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let Some((start, end)) = spec.split_once('-') else {
+                        return status(StatusCode::BAD_REQUEST);
+                    };
+                    let parsed = match (start, end) {
+                        ("", suffix) => match suffix.parse::<usize>() {
+                            Ok(0) => return status(StatusCode::RANGE_NOT_SATISFIABLE),
+                            Ok(n) => size.saturating_sub(n)..size,
+                            Err(_) => return status(StatusCode::BAD_REQUEST),
+                        },
+                        (start, "") => match start.parse::<usize>() {
+                            Ok(s) => s..size,
+                            Err(_) => return status(StatusCode::BAD_REQUEST),
+                        },
+                        (start, last) => match (start.parse::<usize>(), last.parse::<usize>()) {
+                            (Ok(s), Ok(l)) if s <= l => {
+                                let end = l.checked_add(1).map_or(size, |e| e.min(size));
+                                s..end
+                            }
+                            (Ok(_), Ok(_)) => return status(StatusCode::RANGE_NOT_SATISFIABLE),
+                            _ => return status(StatusCode::BAD_REQUEST),
+                        },
+                    };
+                    Some(parsed)
                 }
-            });
+            };
             let answer = Response::builder()
                 .header("etag", &stored.e_tag)
                 .header("last-modified", http_date(stored.modified));
-            let (answer, bytes) = match range {
-                None => (answer.status(StatusCode::OK), stored.bytes.clone()),
-                Some(range) if range.start >= size => {
+            let (answer, content_len, bytes) = match range {
+                None => (
+                    answer.status(StatusCode::OK),
+                    size,
+                    if is_head { Bytes::new() } else { stored.bytes.to_bytes() },
+                ),
+                Some(range) if range.start >= size || range.start >= range.end => {
                     let answer = answer.status(StatusCode::RANGE_NOT_SATISFIABLE);
                     let answer = answer.header("content-range", format!("bytes */{size}"));
                     return answer.body(Full::default()).unwrap();
                 }
                 Some(range) => {
+                    let len = range.end - range.start;
                     let answer = answer.status(StatusCode::PARTIAL_CONTENT).header(
                         "content-range",
                         format!("bytes {}-{}/{size}", range.start, range.end - 1),
                     );
-                    (answer, stored.bytes.slice(range))
+                    (answer, len, if is_head { Bytes::new() } else { stored.bytes.slice(range) })
                 }
             };
-            let answer = answer.header("content-length", bytes.len());
-            let bytes = if parts.method == Method::HEAD { Bytes::new() } else { bytes };
-            answer.body(Full::new(bytes)).unwrap()
+            answer.header("content-length", content_len).body(Full::new(bytes)).unwrap()
         }
         // DeleteObjects, which `object_store` deletes with.
         (&Method::POST, "") => {
@@ -547,5 +764,71 @@ async fn serve(
             status(StatusCode::NO_CONTENT)
         }
         _ => status(StatusCode::NOT_IMPLEMENTED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bucket::Bucket as _;
+
+    #[tokio::test]
+    async fn s3_server_appends_and_prefix_latencies() {
+        let server = S3Server::start(None);
+        server.set_prefix_latency("wal/", Duration::from_millis(15));
+        server.set_prefix_latency("cold/", Duration::from_millis(0));
+
+        let wal = crate::object_bucket::tests::s3(&server, "wal", &crate::client::Client::DEFAULT);
+        let cold =
+            crate::object_bucket::tests::s3(&server, "cold", &crate::client::Client::DEFAULT);
+
+        let t0 = std::time::Instant::now();
+        assert_eq!(wal.append("seg", 0, Bytes::from_static(b"hello ")).await.unwrap(), 6);
+        assert_eq!(wal.append("seg", 6, Bytes::from_static(b"fast ")).await.unwrap(), 11);
+        assert_eq!(wal.append("seg", 11, Bytes::from_static(b"wal!")).await.unwrap(), 15);
+        assert!(
+            t0.elapsed() >= Duration::from_millis(40),
+            "expected >= 3 * 15ms prefix latency on wal/, got {:?}",
+            t0.elapsed()
+        );
+        assert_eq!(wal.get("seg").await.unwrap().bytes, b"hello fast wal!");
+        assert_eq!(
+            wal.get_range("seg", crate::bucket::ByteRange::Bounded(6..11)).await.unwrap(),
+            b"fast "
+        );
+
+        cold.put("obj", Bytes::from_static(b"cold-bytes"), crate::bucket::PutMode::Overwrite)
+            .await
+            .unwrap();
+        assert_eq!(cold.get("obj").await.unwrap().bytes, b"cold-bytes");
+        let reqs = server.requests();
+        assert_eq!(reqs.get("append").copied(), Some(2));
+        assert_eq!(reqs.get("put").copied(), Some(2));
+
+        // Verify `precise_sleep` does not suffer Tokio's +1.15 ms 1 ms-wheel overshoot on Linux,
+        // and measure 0 ms vs 2 ms loopback append timing.
+        let fast = S3Server::start(None);
+        fast.set_prefix_latency("wal0/", Duration::ZERO);
+        fast.set_prefix_latency("wal2/", Duration::from_millis(2));
+        let b0 = crate::object_bucket::tests::s3(&fast, "wal0", &crate::client::Client::DEFAULT);
+        let b2 = crate::object_bucket::tests::s3(&fast, "wal2", &crate::client::Client::DEFAULT);
+        let chunk = Bytes::from(vec![0x5Au8; 16 << 10]);
+        b0.append("s", 0, chunk.clone()).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let mut off = chunk.len() as u64;
+        for _ in 0..100 {
+            off = b0.append("s", off, chunk.clone()).await.unwrap();
+        }
+        let avg0_us = t0.elapsed().as_micros() / 100;
+
+        b2.append("s", 0, chunk.clone()).await.unwrap();
+        let t2 = std::time::Instant::now();
+        let mut off2 = chunk.len() as u64;
+        for _ in 0..20 {
+            off2 = b2.append("s", off2, chunk.clone()).await.unwrap();
+        }
+        let avg2_us = t2.elapsed().as_micros() / 20;
+        eprintln!("s3_server 16KiB append avg: 0ms={avg0_us}us  2ms={avg2_us}us");
+        assert!(avg2_us >= 1900, "2ms append faster than 1.9ms: {avg2_us}us");
     }
 }

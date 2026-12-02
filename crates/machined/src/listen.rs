@@ -202,8 +202,14 @@ pub async fn start(config: Config) -> io::Result<Server> {
     let cladefs = libcladefs::Daemon::start(config.cladefs.clone())
         .await
         .map_err(|e| io::Error::other(format!("starting cladefs's daemon: {e:#}")))?;
-    let machines =
-        Arc::new(Machines::new(&config.images, &config.helper, &config.state, cladefs.clone())?);
+    let machines = Arc::new(Machines::new(
+        &config.images,
+        &config.helper,
+        &config.state,
+        cladefs.clone(),
+        #[cfg(target_os = "linux")]
+        config.cgroup_base,
+    )?);
     let service = Service::new(machines.clone());
     // cladefs's daemon's control API (its Cladefsd service, and the health service, which says
     // whether the daemon serves) and machined's own, on each endpoint.

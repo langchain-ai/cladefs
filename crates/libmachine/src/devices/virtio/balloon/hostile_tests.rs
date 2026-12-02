@@ -27,9 +27,8 @@ fn peak_resident() -> u64 {
 /// 16 KiB): the device holds none of them. Holding them, its map grows by an entry per page
 /// number, up to the 2^32 a guest can name, whatever its RAM.
 #[test]
-#[ignore = "board 14777: balloon holds inflated pfns outside guest memory, unbounded"]
 fn inflated_pages_outside_guest_memory_are_not_held() {
-    let (mut device, _balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
     let pfns: Vec<u8> = (0..1024u32).flat_map(|i| ((1 << 20) + 4 * i).to_le_bytes()).collect();
     d.post(INFLATE, &[(pfns, false)]);
@@ -43,12 +42,11 @@ fn inflated_pages_outside_guest_memory_are_not_held() {
 /// MiB. Gathering every page number of the chain first, it holds 4 bytes of host memory for every
 /// 4 the chain names, up to 4 GiB a chain (112 MiB here, from a guest of 8 MiB).
 #[test]
-#[ignore = "board 14778: balloon gathers a whole inflate chain's pfns in memory"]
 fn an_inflate_chain_is_not_gathered_whole() {
     const DESC_F_NEXT: u16 = 1;
     const DATA: u64 = 1 << 20;
     const LEN: u32 = 7 << 20;
-    let (mut device, _balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
     // The guest's memory resident before measuring: page number 0 throughout.
     d.mem.write_slice(&vec![0u8; LEN as usize], GuestAddress(DATA)).unwrap();
@@ -77,10 +75,9 @@ fn an_inflate_chain_is_not_gathered_whole() {
 /// overflow in debug builds and wrapping `from` to 0 in release builds (discarding the entire RAM
 /// region if it starts at 0).
 #[test]
-#[ignore = "board 15119: balloon::discard panics/wraps on next_multiple_of overflow for addr near u64::MAX"]
 fn reporting_descriptor_near_u64_max_does_not_panic_or_discard_ram() {
     const DESC_F_WRITE: u16 = 2;
-    let (mut device, balloon) = Device::new(Box::new(|_, _, _| Ok(()))).unwrap();
+    let (mut device, balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
     let mut d = Driver::new(3, false);
     let table = Driver::ring_base(REPORTING);
     let mut desc = Vec::new();
@@ -94,4 +91,96 @@ fn reporting_descriptor_near_u64_max_does_not_panic_or_discard_ram() {
     device.process_queue(REPORTING, &mut d.queues, &d.mem);
     assert_eq!(d.used(REPORTING).len(), 1);
     assert_eq!(balloon.discarded(), 0);
+}
+
+/// `process_queue_with_mem` (used by the live PCI device thread) also refuses inflated PFNs outside
+/// guest RAM, including `u32::MAX` and addresses adjacent to the RAM boundary (board 14777).
+#[test]
+fn process_queue_with_mem_refuses_out_of_range_pfns() {
+    let (mut device, _balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
+    let mut d = Driver::new(3, false);
+    // Driver::new has 8 MiB at 0..0x80_0000 (PFNs 0..2048).
+    let bad_pfns: Vec<u8> =
+        [2048u32, 2049, 1 << 20, u32::MAX].iter().flat_map(|p| p.to_le_bytes()).collect();
+    d.post(INFLATE, &[(bad_pfns, false)]);
+    let guest_mem = crate::backend::GuestMem::Fixed(d.mem.clone());
+    device.process_queue_with_mem(INFLATE, &mut d.queues, &guest_mem);
+    assert_eq!(d.used(INFLATE).len(), 1);
+    assert!(device.held.pages.is_empty(), "out-of-range PFNs must not be held");
+}
+
+/// On dynamic `GuestRam`, PFNs inside a revoked `Backing::None` hole must not be recorded in
+/// `Held` (otherwise stale bits can survive a remap and trigger a spurious discard; review 381
+/// #2290), while PFNs inside a mapped host page are still held and discarded.
+#[test]
+fn dynamic_guest_ram_refuses_revoked_backing_none_pfns_in_held() {
+    use crate::arch::aarch64::layout::RAM_ADDR;
+    use crate::backend::{Backing, GuestMem, GuestRam};
+
+    let page = host_page();
+    let ram = GuestRam::reserve((page * 32) as usize).unwrap();
+    // Place the virtio ring and descriptor buffers in the first few host pages, revoke host page
+    // 16 (`Backing::None`), and keep host page 17 mapped.
+    let revoked_addr = RAM_ADDR + page * 16;
+    let mapped_addr = RAM_ADDR + page * 17;
+    // SAFETY: Test-owned pre-bind GuestRam; `page * 16..page * 17` is page-aligned within `page * 32`.
+    unsafe {
+        ram.map(page * 16, page, Backing::None).unwrap();
+    }
+    let guest_mem = GuestMem::Dynamic(ram);
+    let (mut device, balloon) = Device::new(Box::new(|_, _, len| Ok(len))).unwrap();
+
+    // Build a single ready INFLATE queue at RAM_ADDR + 0x10000 with ring size 16.
+    let desc_table = RAM_ADDR + 0x10000;
+    let avail_ring = desc_table + 0x1000;
+    let used_ring = desc_table + 0x2000;
+    let data_addr = desc_table + 0x4000;
+    let mut queue = DeviceQueue::new(16).unwrap();
+    assert!(queue.try_set_size(16));
+    queue.set_desc_table_address(Some(desc_table as u32), Some((desc_table >> 32) as u32));
+    queue.set_avail_ring_address(Some(avail_ring as u32), Some((avail_ring >> 32) as u32));
+    queue.set_used_ring_address(Some(used_ring as u32), Some((used_ring >> 32) as u32));
+    queue.set_ready(true);
+    let mut queues = vec![queue];
+
+    // Inflate every 4 KiB balloon PFN of the revoked host page: must not enter `device.held`.
+    let per_host = (page >> PFN_SHIFT) as u32;
+    let revoked_base_pfn = (revoked_addr >> PFN_SHIFT) as u32;
+    let revoked_pfns: Vec<u8> =
+        (0..per_host).flat_map(|i| (revoked_base_pfn + i).to_le_bytes()).collect();
+    guest_mem
+        .with_mapped(|m| {
+            m.write_slice(&revoked_pfns, GuestAddress(data_addr)).unwrap();
+            let mut desc = Vec::with_capacity(16);
+            desc.extend_from_slice(&data_addr.to_le_bytes());
+            desc.extend_from_slice(&(revoked_pfns.len() as u32).to_le_bytes());
+            desc.extend_from_slice(&0u16.to_le_bytes());
+            desc.extend_from_slice(&0u16.to_le_bytes());
+            m.write_slice(&desc, GuestAddress(desc_table)).unwrap();
+            m.write_obj(0u16, GuestAddress(avail_ring + 4)).unwrap();
+            m.write_obj(1u16, GuestAddress(avail_ring + 2)).unwrap();
+        })
+        .unwrap();
+    device.process_queue_with_mem(INFLATE, &mut queues, &guest_mem);
+    assert!(
+        device.held.pages.is_empty(),
+        "revoked Backing::None PFNs must not be held: {:?}",
+        device.held.pages
+    );
+    assert_eq!(balloon.discarded(), 0);
+
+    // Inflating the adjacent mapped host page must still hold all its balloon pages and discard it.
+    let mapped_base_pfn = (mapped_addr >> PFN_SHIFT) as u32;
+    let mapped_pfns: Vec<u8> =
+        (0..per_host).flat_map(|i| (mapped_base_pfn + i).to_le_bytes()).collect();
+    guest_mem
+        .with_mapped(|m| {
+            m.write_slice(&mapped_pfns, GuestAddress(data_addr)).unwrap();
+            m.write_obj(0u16, GuestAddress(avail_ring + 6)).unwrap();
+            m.write_obj(2u16, GuestAddress(avail_ring + 2)).unwrap();
+        })
+        .unwrap();
+    device.process_queue_with_mem(INFLATE, &mut queues, &guest_mem);
+    assert_eq!(device.held.pages.len(), 1);
+    assert_eq!(balloon.discarded(), page);
 }

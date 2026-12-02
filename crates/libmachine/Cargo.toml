@@ -25,6 +25,7 @@ libcladefs = { path = "../libcladefs" }
 libmachine-agent.workspace = true
 sha2.workspace = true
 # The network's userspace stack and its host sockets (board 14131).
+machine_net.workspace = true
 smoltcp.workspace = true
 socket2.workspace = true
 tempfile.workspace = true
@@ -38,7 +39,7 @@ zerocopy.workspace = true
 [features]
 # The fuzz harness (libmachine::net::fuzz), for the cargo-fuzz targets in
 # fuzz/.
-fuzzing = []
+fuzzing = ["machine_net/fuzzing"]
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
 # The extent tests' daemons' cells encrypt under the tests' KMS (TASK-411.28).

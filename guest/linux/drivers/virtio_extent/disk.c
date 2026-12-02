@@ -130,6 +130,12 @@ static int vext_disk_commit_runs(struct vext_disk *vd, unsigned int n_runs)
 	struct vext_request *req;
 	int err;
 
+	if (virtio_extent_has_commit_vq(vd->vext)) {
+		err = virtio_extent_commit_dirty_vq(vd->vext, vd->flush_buf, n_runs);
+		if (err != -E2BIG && err != -ENODEV)
+			return err;
+	}
+
 	req = kzalloc(sizeof(*req), GFP_NOIO);
 	if (!req)
 		return -ENOMEM;

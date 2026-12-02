@@ -739,10 +739,11 @@ fn refuses_other_users(test: &str, jailed: fn(Sockets) -> PathBuf) {
     };
     everyone(dir.path(), 0o755);
     let (vms, control) = (dir.path().join("cladefsd.sock"), dir.path().join("cladefsd.control"));
+    let mut cfg = common::test_daemon_config(&vms, dir.path(), "memory:///cells", 1);
+    cfg.daemon.control_socket = Some(control.clone());
+    let config_path = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let mut daemon = std::process::Command::new(env!("CARGO_BIN_EXE_cladefsd"));
-    daemon.arg(&vms).env("CLADEFSD_GRPC", &control);
-    daemon.env("CLADEFSD_BUCKET", "memory:///cells").env("CLADEFSD_TOKEN", "1");
-    daemon.env("CLADEFSD_ROOTS", dir.path());
+    daemon.args(["--config", config_path.to_str().unwrap()]);
     // SAFETY: umask is async-signal-safe.
     unsafe {
         daemon.pre_exec(|| {

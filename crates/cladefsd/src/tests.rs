@@ -257,8 +257,7 @@ fn keeps_object_storage_and_daemon_stats() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("stats.txt");
-    // SAFETY: as in host.
-    unsafe { std::env::set_var("CLADEFSD_STATS", &file) };
+    crate::Daemon::process().set_stats_file(file.clone());
     let path = dir.path().join("store");
     let (client, served) = connect(&path, 1 << 20);
     let cell = client.cell();
@@ -2254,9 +2253,13 @@ fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let parts = dir.path().join("parts");
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", &parts) };
+    std::fs::create_dir_all(&parts).unwrap();
+    crate::Daemon::process()
+        .configure_part_cache(
+            std::slice::from_ref(&parts),
+            crate::storage::DEFAULT_PART_CACHE_BYTES,
+        )
+        .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -2283,7 +2286,6 @@ fn restores_of_versions_never_made_leave_no_cell_at_a_version() {
 /// sees the larger one, its fresh cell's and its `INFO`'s, rather than its version's cell's.
 /// (Hotbed question 631: honour it.)
 #[test]
-#[ignore = "board 14805: a restore ignores the capacity it asks for, taking its version's cell's"]
 fn restores_are_of_the_capacity_they_ask_for() {
     host();
     let dir = tempfile::tempdir().unwrap();
@@ -2301,7 +2303,408 @@ fn restores_are_of_the_capacity_they_ask_for() {
         (1 << 25, 1 << 25),
         "a restore asking for 32 MiB of a 16 MiB cell's version"
     );
-    drop((restored, client));
+    // Asking for a nonzero capacity smaller than the source version's is refused (`EINVAL`)
+    // without creating the cell (board 14805, hotbed question 631).
+    let smaller_path = dir.path().join("smaller");
+    let smaller = CellClient::connect_forked(&socket, &smaller_path, version, 1 << 23);
+    assert_eq!(smaller.err().and_then(|e| e.errno()), Some(Errno::EINVAL));
+    assert!(!smaller_path.exists());
+    // Asking for 0 inherits the source version's capacity.
+    let inherited =
+        CellClient::connect_forked(&socket, dir.path().join("inherited"), version, 0).unwrap();
+    assert_eq!((inherited.capacity(), inherited.info().unwrap().capacity), (1 << 24, 1 << 24));
+    drop((inherited, restored, client));
+
+    // Review 417 #2589/#2590: restoring an initialized `Kind::Disk` snapshot with a larger
+    // capacity must grow both `OpenCell` capacity and the persisted `BlockDevice` image size.
+    let disk_src = dir.path().join("disk-src");
+    let disk_dst = dir.path().join("disk-restored");
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let (disk_version, first_disk_extent) = control(async {
+        use std::sync::Arc;
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &disk_src,
+            (1 << 24, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let src = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_src,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let init_src = Arc::clone(&src);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(init_src, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(1 << 24).unwrap();
+            blocks.write(0, &vec![0x5au8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let info = src.info().unwrap();
+        let seq_start = info.sequence_floor.min(info.next_sequence);
+        let first_extent = (seq_start..info.next_sequence)
+            .map(|sequence| ExtentId { cell: cell_id.id, sequence })
+            .find(|&id| src.stored_extent(id).unwrap().is_some())
+            .expect("BlockDevice must have written at least one live extent");
+        let ver = src.make_version(None).await.unwrap();
+        src.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(src).await;
+        Ok::<_, Errno>((
+            cladefs_core::CellVersion { tenant: cell_id.tenant, cell: cell_id.id, version: ver },
+            first_extent,
+        ))
+    })
+    .unwrap();
+    let restored_disk =
+        CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25).unwrap();
+    assert_eq!(
+        (restored_disk.capacity(), restored_disk.info().unwrap().capacity),
+        (1 << 25, 1 << 25),
+        "disk restore must report grown capacity"
+    );
+    drop(restored_disk);
+    let (disk_size, first_block) = control(async {
+        use std::sync::Arc;
+        // Wait for the daemon's connection teardown to finish releasing `disk_dst`.
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&disk_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        let opened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_dst,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let check = Arc::clone(&opened);
+        let res = tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(check, None).unwrap();
+            let blocks = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            let size = blocks.size().unwrap();
+            let mut buf = vec![0u8; 4096];
+            blocks.read(0, &mut buf).unwrap();
+            (size, buf)
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(opened).await;
+        Ok::<_, Errno>(res)
+    })
+    .unwrap();
+    assert_eq!(
+        disk_size,
+        1 << 25,
+        "persisted BlockDevice size must match grown OPEN_FORK capacity"
+    );
+    assert_eq!(first_block, vec![0x5au8; 4096]);
+
+    // Review 421 #2619: retrying the exact same growing restore against `disk_dst` before any
+    // guest writes must succeed (recognizing the daemon's own pure resize), whereas a real guest
+    // write into the grown range must cause the retry to return `EEXIST`.
+    let retried_disk =
+        CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25).unwrap();
+    assert_eq!(
+        (retried_disk.capacity(), retried_disk.info().unwrap().capacity),
+        (1 << 25, 1 << 25),
+        "retrying an untouched grown disk restore must succeed"
+    );
+    drop(retried_disk);
+    control(async {
+        use std::sync::Arc;
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&disk_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        let opened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_dst,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let writer = Arc::clone(&opened);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(writer, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.write(1 << 24, &vec![0x77u8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(opened).await;
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let after_guest_write = CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25);
+    assert_eq!(
+        after_guest_write.err().and_then(|e| e.errno()),
+        Some(Errno::EEXIST),
+        "guest write into grown disk must cause restore retry to fail with EEXIST"
+    );
+
+    // Review 423 #2629: freeing an inherited extent on a grown disk child without touching its
+    // `CLADEBLK` root must still cause a restore retry to fail with `EEXIST`.
+    let freed_dst = dir.path().join("disk-restored-freed");
+    let grown_for_free =
+        CellClient::connect_forked(&socket, &freed_dst, disk_version, 1 << 25).unwrap();
+    grown_for_free.free(first_disk_extent).unwrap();
+    grown_for_free.commit(None).unwrap();
+    drop(grown_for_free);
+    control(async {
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&freed_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let after_free = CellClient::connect_forked(&socket, &freed_dst, disk_version, 1 << 25);
+    assert_eq!(
+        after_free.err().and_then(|e| e.errno()),
+        Some(Errno::EEXIST),
+        "freeing an inherited extent on a grown disk must cause restore retry to fail with EEXIST"
+    );
+
+    // Review 421 #2618: a 32 MiB cell whose disk image was initialized to a smaller 16 MiB window
+    // must keep its 16 MiB `BlockDevice` size on a same-capacity (32 MiB) restore.
+    let win_src = dir.path().join("win-src");
+    let win_dst = dir.path().join("win-restored");
+    let win_version = control(async {
+        use std::sync::Arc;
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &win_src,
+            (1 << 25, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let src = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &win_src,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let init_src = Arc::clone(&src);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(init_src, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(1 << 24).unwrap();
+            blocks.write(0, &vec![0x33u8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let ver = src.make_version(None).await.unwrap();
+        src.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(src).await;
+        Ok::<_, Errno>(cladefs_core::CellVersion {
+            tenant: cell_id.tenant,
+            cell: cell_id.id,
+            version: ver,
+        })
+    })
+    .unwrap();
+    let restored_win = CellClient::connect_forked(&socket, &win_dst, win_version, 1 << 25).unwrap();
+    drop(restored_win);
+    let preserved_size = control(async {
+        use std::sync::Arc;
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&win_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        let opened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &win_dst,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let check = Arc::clone(&opened);
+        let size = tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(check, None).unwrap();
+            let blocks = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.size().unwrap()
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(opened).await;
+        Ok::<_, Errno>(size)
+    })
+    .unwrap();
+    assert_eq!(
+        preserved_size,
+        1 << 24,
+        "same-capacity restore must preserve smaller window-sized BlockDevice image"
+    );
+
+    // Review 421 #2620: if post-fork growth fails (e.g. corrupt `CLADEBLK` root on an explicit
+    // grow), cleanup must delete both the local directory AND the newly created bucket child head
+    // rather than leaving a live bucket child pinning inherited data.
+    let bad_src = dir.path().join("bad-disk-src");
+    let bad_dst = dir.path().join("bad-disk-restored");
+    let (bad_version, live_heads_before) = control(async {
+        use std::sync::Arc;
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &bad_src,
+            (1 << 24, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let src = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &bad_src,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        src.commit(Some(b"CLADEBLKcorrupt")).await.unwrap();
+        let ver = src.make_version(None).await.unwrap();
+        src.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(src).await;
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let keys = bucket_cell::Bucket::list(&*bucket, "tenants/").await.unwrap();
+        let mut live = 0usize;
+        for meta in keys {
+            if meta.key.ends_with("/head") {
+                let obj = bucket_cell::bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
+                if let Ok(head) = bucket_cell::layout::Head::decode(
+                    cladefs_core::CellId { tenant: 0, id: 0 },
+                    &obj.bytes,
+                ) && !head.deleted()
+                {
+                    live += 1;
+                }
+            }
+        }
+        Ok::<_, Errno>((
+            cladefs_core::CellVersion { tenant: cell_id.tenant, cell: cell_id.id, version: ver },
+            live,
+        ))
+    })
+    .unwrap();
+    let failed_grow = CellClient::connect_forked(&socket, &bad_dst, bad_version, 1 << 25);
+    assert_eq!(failed_grow.err().and_then(|e| e.errno()), Some(Errno::EIO));
+    assert!(!bad_dst.exists(), "failed restore growth must remove local child directory");
+    let live_heads_after = control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        let keys = bucket_cell::Bucket::list(&*bucket, "tenants/").await.unwrap();
+        let mut live = 0usize;
+        for meta in keys {
+            if meta.key.ends_with("/head") {
+                let obj = bucket_cell::bucket::get(&*bucket, &meta.key).await.unwrap().unwrap();
+                if let Ok(head) = bucket_cell::layout::Head::decode(
+                    cladefs_core::CellId { tenant: 0, id: 0 },
+                    &obj.bytes,
+                ) && !head.deleted()
+                {
+                    live += 1;
+                }
+            }
+        }
+        Ok::<_, Errno>(live)
+    })
+    .unwrap();
+    assert_eq!(
+        live_heads_after, live_heads_before,
+        "failed restore growth must retire the bucket child head instead of leaving it live"
+    );
+
+    // Review 425 #2631: if a previous failed fork left both `store` (a live published bucket
+    // child) and an `unmade` marker on disk (e.g. local FS went read-only before close/cleanup),
+    // retrying `OPEN_FORK` at that path must retire the orphaned bucket child BEFORE creating the
+    // replacement fork.
+    let unmade_retry_dst = dir.path().join("disk-unmade-retry");
+    let first_child =
+        CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 24).unwrap();
+    let old_child_id =
+        cladefs_core::CellId { tenant: first_child.tenant(), id: first_child.cell() };
+    drop(first_child);
+    control(async {
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&unmade_retry_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        // Simulate an unsettled `unmade` marker left behind alongside the published `store`.
+        std::fs::write(unmade_retry_dst.join("unmade"), b"").unwrap();
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_some(),
+            "old published child head must be live before retry"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
+    let replacement =
+        CellClient::connect_forked(&socket, &unmade_retry_dst, disk_version, 1 << 25).unwrap();
+    assert_eq!(replacement.capacity(), 1 << 25);
+    assert_ne!(replacement.cell(), old_child_id.id);
+    drop(replacement);
+    control(async {
+        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, old_child_id).await.unwrap().is_none(),
+            "retrying OPEN_FORK over an unmade published child must retire the old bucket head"
+        );
+        Ok::<_, Errno>(())
+    })
+    .unwrap();
 }
 
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
@@ -2333,8 +2736,7 @@ fn daemons_with_roots_serve_no_cells_outside_them() {
     let (ours, theirs) = (dir.path().join("ours"), dir.path().join("theirs"));
     std::fs::create_dir(&ours).unwrap();
     std::fs::create_dir(&theirs).unwrap();
-    // SAFETY: as in host.
-    unsafe { std::env::set_var("CLADEFSD_ROOTS", &ours) };
+    crate::Daemon::process().set_roots(std::slice::from_ref(&ours)).unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -3803,11 +4205,10 @@ async fn requests_attach_nothing() {
     assert_eq!(read, Err(Errno::ENOENT));
 }
 
-/// doc-26: a VM process is handed its tenant's arena and the default one read-only: it copies its
-/// guest's writes into memory of its own, and writes no page the daemon's cache holds.
+/// doc-26, board 13541: a VM process is handed its tenant's arena and the default one read-only on
+/// both Linux and macOS: it copies its guest's writes into memory of its own, and writes no page
+/// the daemon's cache holds.
 #[test]
-// cladefs: on macOS its arenas are files unlinked as they are made, handed writable (board 13541).
-#[cfg(target_os = "linux")]
 fn vm_processes_are_handed_their_memory_read_only() {
     use crate::wire::*;
     host();
@@ -3838,6 +4239,81 @@ fn vm_processes_are_handed_their_memory_read_only() {
     }
 }
 
+/// Board 13541, hotbed review 428 #2679: arena descriptors handed to VM processes (both the
+/// tenant's own arena and the default/public arena) must be read-only on both Linux and macOS,
+/// refusing `PROT_WRITE MAP_SHARED` mappings and direct `pwrite` calls while still allowing
+/// `PROT_READ MAP_SHARED`.
+#[test]
+fn vm_processes_cannot_map_handed_arenas_writable() {
+    use std::os::fd::AsRawFd as _;
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (client, served) = connect(&dir.path().join("store"), 1 << 24);
+    let extent = ExtentId { cell: client.cell(), sequence: 1 };
+    write(&client, extent, 0, &pattern(7, BLOCK)).unwrap();
+    client.commit(None).unwrap();
+    // Fault into the tenant arena so its backing object is non-empty on both Linux and macOS.
+    assert_eq!(read(&client, extent, 0, BLOCK), Ok(pattern(7, BLOCK)));
+
+    let ps = page_size() as usize;
+    for (name, fd) in [
+        ("tenant", client.physical_memory().as_raw_fd()),
+        ("public", client.public_memory().as_raw_fd()),
+    ] {
+        // SAFETY: Attempts a shared writable mapping of the handed read-only arena descriptor.
+        let rw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                ps,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_eq!(
+            rw,
+            libc::MAP_FAILED,
+            "{name} arena descriptor must refuse PROT_WRITE MAP_SHARED"
+        );
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES),
+            "{name} arena writable MAP_SHARED must fail with EACCES"
+        );
+        // SAFETY: Attempts `pwrite` on the handed read-only arena descriptor.
+        let wrote = unsafe { libc::pwrite(fd, [0xAAu8; 4].as_ptr().cast(), 4, 0) };
+        assert_eq!(wrote, -1, "{name} arena descriptor must refuse pwrite");
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EBADF),
+            "{name} arena pwrite must fail with EBADF"
+        );
+    }
+    // SAFETY: Verifies `PROT_READ MAP_SHARED` still succeeds on the non-empty tenant arena fd.
+    let ro = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            ps,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            client.physical_memory().as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(
+        ro,
+        libc::MAP_FAILED,
+        "tenant arena descriptor must allow PROT_READ MAP_SHARED: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: Unmaps the read-only mapping created immediately above.
+    assert_eq!(unsafe { libc::munmap(ro, ps) }, 0);
+    drop(client);
+    served.join().unwrap();
+}
+
 /// TASK-702.1: with `CLADEFSD_READ_TRACES` naming a directory, a VM's reads are traced, and the
 /// trace written as its connection goes: its `MAP`, its `READ`, then its window's fault, a load's,
 /// each naming the extent, its length, and the range read, in the order made. cladefs: its write,
@@ -3848,10 +4324,7 @@ fn vm_processes_are_handed_their_memory_read_only() {
 fn a_vms_reads_are_traced() {
     host();
     let traces = tempfile::tempdir().unwrap();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_READ_TRACES", traces.path()) };
-    crate::reads::configure().unwrap();
+    crate::reads::configure(Some(traces.path())).unwrap();
     let ps = page_size() as usize;
     let dir = tempfile::tempdir().unwrap();
     let (client, served) = connect(&dir.path().join("store"), 1 << 24);
@@ -3958,9 +4431,11 @@ fn forks_read_their_prediction_into_memory_from_the_part_cache() {
     use bucket_cell::evidence::UNIT;
     host();
     let dir = tempfile::tempdir().unwrap();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", dir.path().join("parts")) };
+    let parts = dir.path().join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    crate::Daemon::process()
+        .configure_part_cache(&[parts], crate::storage::DEFAULT_PART_CACHE_BYTES)
+        .unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
     std::thread::spawn(move || serve(listener));
@@ -4129,10 +4604,14 @@ fn forks_go_through_versions_on_the_part_caches_filesystem() {
     let elsewhere = tempfile::tempdir_in("/dev/shm").unwrap();
     let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
     assert_ne!(device(dir.path()), device(elsewhere.path()), "two filesystems");
+    let parts = dir.path().join("parts");
+    std::fs::create_dir_all(&parts).unwrap();
+    crate::Daemon::process()
+        .configure_part_cache(&[parts], crate::storage::DEFAULT_PART_CACHE_BYTES)
+        .unwrap();
     // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
     // environment yet.
     unsafe {
-        std::env::set_var("CLADEFSD_PART_CACHE", dir.path().join("parts"));
         std::env::set_var("TMPDIR", elsewhere.path());
     }
     let socket = dir.path().join("cladefsd.sock");
@@ -4672,7 +5151,6 @@ fn tenants_take_no_cell_by_naming_it() {
 /// alone): it opens and recovers the other tenant's version, and answers `Ok` if the cell holds
 /// what the version does and `EEXIST` if not, an oracle of another tenant's state.
 #[test]
-#[ignore = "board 2770: a restore into an existing cell opens another tenant's unshared version, answering whether it holds it"]
 fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
     host();
     let dir = tempfile::tempdir().unwrap();
@@ -4684,6 +5162,7 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
     theirs.commit(Some(b"theirs")).unwrap();
     let version = theirs.make_version().unwrap();
     assert_eq!(version.tenant, 1);
+    let their_cell = cladefs_core::CellId { tenant: version.tenant, id: version.cell };
     // Tenant 2's cells: one holding what the version does, one another state.
     let ours = |root: &[u8]| {
         let client = CellClient::connect(&our_socket, "0/0", 1 << 24).unwrap();
@@ -4707,6 +5186,42 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         "(restores into the cell holding the version's state, into the other), the version's \
          cell opened"
     );
+
+    // Even after tenant 1 opens its own unshared version (populating the daemon's kept-version
+    // cache), tenant 2 must still be refused with EACCES rather than hitting the kept fast path.
+    let own_restore = CellClient::connect_forked(&their_socket, "0/0", version, 1 << 24).unwrap();
+    drop(own_restore);
+    assert_eq!(
+        (restored(&same), restored(&other)),
+        (Err(Some(Errno::EACCES)), Err(Some(Errno::EACCES))),
+        "kept unshared version must still be refused cross-tenant"
+    );
+
+    // Review 417 #2594: a denied cross-tenant restore must authorize BEFORE removing any
+    // unfinished destination directory or allocating a new managed cell ID.
+    let unmade_cell = cladefs_core::CellId { tenant: 2, id: 0xfeed };
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let unmade_dir = crate::disks::DiskPool::cell_path(&disk, unmade_cell);
+    std::fs::create_dir_all(&unmade_dir).unwrap();
+    let marker = unmade_dir.join("incomplete");
+    std::fs::write(&marker, b"partial").unwrap();
+    assert_eq!(
+        restored(&unmade_cell.to_string()),
+        Err(Some(Errno::EACCES)),
+        "denied cross-tenant restore into unfinished destination must fail EACCES"
+    );
+    assert!(
+        marker.exists(),
+        "denied cross-tenant restore must not remove an unfinished destination directory"
+    );
+    std::fs::remove_dir_all(&unmade_dir).unwrap();
+
+    // Positive control: once tenant 1 shares the version, tenant 2's restore into the matching
+    // cell succeeds and into the diverging cell returns EEXIST.
+    let their_path =
+        daemon.disk_pool().unwrap().find_cell(their_cell).unwrap().expect("victim cell path");
+    control(crate::cells::share_version(daemon, their_path, version.version, true)).unwrap();
+    assert_eq!((restored(&same), restored(&other)), (Ok(()), Err(Some(Errno::EEXIST))));
     drop(theirs);
 }
 
@@ -5929,7 +6444,6 @@ fn reads_past_a_messages_payload_are_refused() {
 /// them as fast as it likes (a WRITE of no bytes: `check_io`'s `Unaligned`, EINVAL): one VM fills
 /// the host's journal and stderr's lock with lines, the daemon serving every tenant.
 #[test]
-#[ignore = "board 14754: every refused EINVAL request logs a warning, unbounded"]
 fn floods_of_refused_requests_log_a_bounded_number_of_lines() {
     use crate::wire::*;
     let lines = crate::logging::capture();
@@ -5949,6 +6463,108 @@ fn floods_of_refused_requests_log_a_bounded_number_of_lines() {
         lines.lock().unwrap().iter().filter(|line| line.contains("refused with EINVAL")).count();
     // The first 1,000, then 1,024, 2,048, 4,096.
     assert_eq!(logged, 1_003, "lines logged of 5,000 refusals");
+}
+
+/// Board 14754: refusal warning bounds are shared across connections on the same daemon and cover
+/// `ENOSPC` cell-full refusals too.
+#[test]
+fn floods_of_enospc_and_multi_connection_refusals_log_a_bounded_number_of_lines() {
+    use crate::wire::*;
+    let lines = crate::logging::capture();
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let daemon = crate::Daemon::new();
+    let serving = std::sync::Arc::clone(&daemon);
+    std::thread::spawn(move || crate::server::serve_on(&serving, listener));
+
+    // 1. Multi-connection EINVAL flood: 2,500 on each of two connections share the daemon's bound
+    //    (1,003 total lines, not 2,000).
+    let (s1, mut r1, _st1, c1) = raw_connection(&socket, &dir.path().join("store1"), 1 << 24);
+    let (s2, mut r2, _st2, c2) = raw_connection(&socket, &dir.path().join("store2"), 1 << 24);
+    let body1 = WriteBody { cell: c1, sequence: 1, offset: 0, transfer_at: 0, data_len: 0 };
+    let body2 = WriteBody { cell: c2, sequence: 1, offset: 0, transfer_at: 0, data_len: 0 };
+    for id in 2..2_502 {
+        let reply = call(&s1, &mut r1, Header::new(WRITE, id).with_body(&body1), &[]);
+        assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+    }
+    for id in 2..2_502 {
+        let reply = call(&s2, &mut r2, Header::new(WRITE, id).with_body(&body2), &[]);
+        assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+    }
+    let einval_logged =
+        lines.lock().unwrap().iter().filter(|line| line.contains("refused with EINVAL")).count();
+    assert_eq!(einval_logged, 1_003, "EINVAL lines across 2 connections (5,000 refusals)");
+
+    // 2. ENOSPC flood against a 1-block cell: 1,030 oversized writes log 1,001 lines (1..=1000
+    //    plus 1024).
+    let (s3, mut r3, _st3, c3) = raw_connection(&socket, &dir.path().join("store3"), BLOCK as u64);
+    let payload = vec![0xab; 2 * BLOCK];
+    let body3 = WriteBody {
+        cell: c3,
+        sequence: 1,
+        offset: 0,
+        transfer_at: 0,
+        data_len: payload.len() as u64,
+    };
+    for id in 2..1_032 {
+        let reply = call(&s3, &mut r3, Header::new(WRITE, id).with_body(&body3), &payload);
+        assert_eq!(reply.header.status, -Errno::ENOSPC.raw());
+    }
+    let enospc_logged =
+        lines.lock().unwrap().iter().filter(|line| line.contains("found the cell full")).count();
+    assert_eq!(enospc_logged, 1_001, "ENOSPC lines of 1,030 cell-full refusals");
+
+    // 3. Review 388 #2349: saturating refusal counter pins at u64::MAX without rolling over.
+    let counter = std::sync::atomic::AtomicU64::new(u64::MAX - 2);
+    assert!(!crate::server::should_log_refusal(&counter));
+    assert!(!crate::server::should_log_refusal(&counter));
+    assert!(!crate::server::should_log_refusal(&counter));
+    assert_eq!(counter.load(std::sync::atomic::Ordering::Relaxed), u64::MAX);
+
+    // 4. Review 388 #2348: refused TRANSFER requests sample handler warnings too, not only the
+    //    generic EINVAL reply line.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsFd as _, FromRawFd as _, OwnedFd};
+        lines.lock().unwrap().clear();
+        let transfer_daemon = crate::Daemon::new();
+        let transfer_sock = dir.path().join("transfer.sock");
+        let transfer_listener = UnixListener::bind(&transfer_sock).unwrap();
+        let serving_transfer = std::sync::Arc::clone(&transfer_daemon);
+        std::thread::spawn(move || crate::server::serve_on(&serving_transfer, transfer_listener));
+        let (ts, mut tr, _tst, _tc) =
+            raw_connection(&transfer_sock, &dir.path().join("store_transfer"), 1 << 24);
+        // SAFETY: memfd_create + ftruncate + F_SEAL_SHRINK | F_SEAL_SEAL on a test-owned memfd
+        // so `mmap` succeeds and every `TRANSFER` fails `seals::against_writes` with `EINVAL`.
+        let sealed = unsafe {
+            let fd = libc::memfd_create(
+                c"seal_flood".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING,
+            );
+            assert!(fd >= 0);
+            assert_eq!(libc::ftruncate(fd, page_size() as libc::off_t), 0);
+            assert_eq!(
+                libc::fcntl(fd, libc::F_ADD_SEALS, libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL),
+                0
+            );
+            OwnedFd::from_raw_fd(fd)
+        };
+        let body = TransferBody { len: page_size() };
+        for id in 2..1_032 {
+            ts.send(Header::new(TRANSFER, id).with_body(&body), &[], &[sealed.as_fd()]).unwrap();
+            let reply = tr.receive(|| 0).unwrap().expect("daemon closed connection");
+            assert_eq!(reply.header.status, -Errno::EINVAL.raw());
+        }
+        let captured = lines.lock().unwrap();
+        let handler_logged =
+            captured.iter().filter(|line| line.contains("a transfer area")).count();
+        let reply_logged =
+            captured.iter().filter(|line| line.contains("refused with EINVAL")).count();
+        assert_eq!(handler_logged, 1_001, "transfer handler warnings of 1,030 refusals");
+        assert_eq!(reply_logged, 1_001, "generic EINVAL warnings of 1,030 transfer refusals");
+    }
 }
 
 /// Sends `header` and `payload`, a request, through `sender`, and returns its reply, which
@@ -6331,7 +6947,6 @@ async fn frozen_vm_processes_hold_no_other_tenants_memory() {
 /// allowed to shrink by a slab evicts the frozen one's extent, held, and one of the live one's
 /// to make up for it: not all four.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14813: past PARKED_WAIT a governor look evicts live VMs' extents without waiting"]
 async fn governor_looks_past_their_parked_wait_still_wait_for_live_vm_processes() {
     use crate::governor::ReclaimMode;
     use crate::wire::*;
@@ -7672,9 +8287,12 @@ fn imports_read_what_they_made_from_the_hosts_cache() {
     let dir = tempfile::tempdir().unwrap();
     let cache = dir.path().join("cache");
     std::fs::create_dir(&cache).unwrap();
-    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
-    // environment yet.
-    unsafe { std::env::set_var("CLADEFSD_PART_CACHE", &cache) };
+    crate::Daemon::process()
+        .configure_part_cache(
+            std::slice::from_ref(&cache),
+            crate::storage::DEFAULT_PART_CACHE_BYTES,
+        )
+        .unwrap();
     let bucket = crate::cells::daemon_bucket().unwrap();
     // Files of a few parts each, so that what the check reads is in segments the bucket
     // acknowledged before it, as the import's close waits for its uploads.
@@ -8357,10 +8975,11 @@ fn targets_take_a_cells_migrations_by_its_epoch() {
     host();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    // SAFETY: as `host`'s: no other thread of this test's process reads the environment yet.
-    unsafe { std::env::set_var("CLADEFSD_EPHEMERAL_CELLS", &root) };
+    crate::Daemon::process().configure_disks(std::slice::from_ref(&root)).unwrap();
+    let cells_root =
+        crate::Daemon::process().disk_pool().unwrap().cell_roots().into_iter().next().unwrap();
     let ephemeral = cladefs_core::ephemeral_host::open(&root.join("ephemeral")).unwrap();
-    let path = root.join("cell");
+    let path = cells_root.join("cell");
     let staged = |migration| cladefs_core::ephemeral_host::staging(&path, migration);
     let (parent, child) =
         (cladefs_core::CellId { tenant: 1, id: 2 }, cladefs_core::CellId { tenant: 1, id: 7 });
@@ -10043,10 +10662,14 @@ fn closed_disk_cell_resize_grows_block_device() {
             .unwrap(),
         );
         assert_eq!(reopened.info().unwrap().capacity, grown);
+        assert!(
+            reopened.root().unwrap().is_empty(),
+            "board 15626: resizing an uninitialized disk cell must not commit a CLADEBLK root"
+        );
         let check_empty = Arc::clone(&reopened);
         tokio::task::spawn_blocking(move || {
             let dev = cladefs_fs::OpenCellDevice::new(check_empty, None).unwrap();
-            let blocks = block_device::BlockDevice::open(
+            let blocks = block_device::BlockDevice::open_read_only(
                 storage_device::DeviceHolder::new(dev),
                 block_device::Options { max_extent_blocks: 512 },
             )
@@ -10056,6 +10679,665 @@ fn closed_disk_cell_resize_grows_block_device() {
         .await
         .unwrap();
         cladefs_core::open_cell::release(reopened).await;
+    });
+}
+
+/// Board 15626 & comment #15627:
+/// - `cells::set_capacity` inspects `BlockDevice` read-only and refuses `EPERM` (public cell) and
+///   `ENOTSUP` (shrink below `BlockDevice::size()`) without running `BlockDevice::open` recovery,
+///   root commits, or flushes.
+/// - `memory_backend::open_diff_files` uses `open_blocks_read_only` so an uninitialized
+///   (`root.is_empty()`) memory cell rejected on `open_diff_files` never commits a `CLADEBLK` root.
+#[cfg(not(madsim))]
+#[test]
+fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let initial: u64 = 16 << 20;
+    let grown: u64 = 32 << 20;
+
+    control(async {
+        // 1. Public populated `Kind::Disk` cell: rejected grow (`EPERM`) and shrink (`ENOTSUP`
+        //    when OpenCell capacity allows shrink but BlockDevice size > target) must not advance
+        //    the cell's committed epoch.
+        let disk_path = dir.path().join("public-disk");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &disk_path,
+            (initial, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_path,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let seed = Arc::clone(&cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(seed, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(initial).unwrap();
+            blocks.write(0, &vec![0x3c; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        // Seed a real orphan extent past `BlockDevice`'s committed root so a regressed writable
+        // `BlockDevice::open` WOULD recover, free it, and advance `committed` (hotbed review 404
+        // #2468).
+        let orphan_seq = cell.info().unwrap().next_sequence;
+        let orphan = ExtentId::new(cell.cell().id, orphan_seq);
+        cell.write(orphan, 0, &[VolatileSlice::from(&[0x77u8; 4096][..])]).await.unwrap();
+        cell.commit(None).await.unwrap();
+        cladefs_core::open_cell::release(cell).await;
+
+        crate::cells::make_public(daemon, disk_path.clone()).await.unwrap();
+        let before_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap();
+        assert_eq!(crate::cells::resize(daemon, disk_path.clone(), grown).await, Err(Errno::EPERM));
+        let after_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap();
+        assert_eq!(
+            (after_public.committed, after_public.holding.extents),
+            (before_public.committed, before_public.holding.extents),
+            "board 15626: EPERM resize rejection must not run recovery or mutate public disk cell"
+        );
+
+        // Cell whose OpenCell capacity is 4 MiB while its populated BlockDevice size is 16 MiB:
+        // resizing to 8 MiB passes CellTable::resize_cell's capacity check (8 MiB >= 4 MiB) and
+        // hits `cells::set_capacity`'s `current > capacity` -> `ENOTSUP`.
+        let shrink_disk = dir.path().join("shrink-disk");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &shrink_disk,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let shrink_cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &shrink_disk,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let seed_shrink = Arc::clone(&shrink_cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(seed_shrink, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(initial).unwrap();
+            blocks.write(0, &vec![0x3c; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let shrink_orphan_seq = shrink_cell.info().unwrap().next_sequence;
+        let shrink_orphan = ExtentId::new(shrink_cell.cell().id, shrink_orphan_seq);
+        shrink_cell
+            .write(shrink_orphan, 0, &[VolatileSlice::from(&[0x77u8; 4096][..])])
+            .await
+            .unwrap();
+        shrink_cell.commit(None).await.unwrap();
+        cladefs_core::open_cell::release(shrink_cell).await;
+
+        let before_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
+        assert_eq!(
+            crate::cells::resize(daemon, shrink_disk.clone(), 8 << 20).await,
+            Err(Errno::ENOTSUP)
+        );
+        let after_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
+        assert_eq!(
+            (after_shrink.committed, after_shrink.holding.extents),
+            (before_shrink.committed, before_shrink.holding.extents),
+            "board 15626: ENOTSUP shrink rejection must not run recovery or mutate disk cell"
+        );
+        // Prove the seeded orphan truly triggers writable recovery when `BlockDevice::open` runs.
+        let verify_cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &shrink_disk,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let verify_open = Arc::clone(&verify_cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(verify_open, None).unwrap();
+            let _blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(verify_cell).await;
+        let after_recovery = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
+        assert!(
+            after_recovery.committed > before_shrink.committed
+                && after_recovery.holding.extents.own < before_shrink.holding.extents.own,
+            "seeded orphan must trigger writable BlockDevice::open recovery (before={:?}, \
+             after={:?})",
+            (before_shrink.committed, before_shrink.holding.extents),
+            (after_recovery.committed, after_recovery.holding.extents),
+        );
+
+        // 2. Comment #15627: `open_diff_files` on an uninitialized (`root.is_empty()`) `Kind::Memory`
+        //    cell must fail `EINVAL` without committing a `CLADEBLK` root.
+        let mem_path = dir.path().join("empty-mem");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &mem_path,
+            (initial, cladefs_core::CellOf::New(0), None),
+            Kind::Memory,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let tenant = default_tenant().unwrap();
+        let arena = tenant.memory_arena().clone();
+        let embedded = crate::embedded::embed_at(daemon, &mem_path, arena).await.unwrap();
+        let diff_file = dir.path().join("dummy.diff");
+        std::fs::write(&diff_file, vec![0u8; 65536]).unwrap();
+        let emb_for_diff = Arc::clone(&embedded);
+        let diff_err = tokio::task::spawn_blocking(move || {
+            crate::memory_backend::open_diff_files(&emb_for_diff, &[diff_file]).unwrap_err()
+        })
+        .await
+        .unwrap();
+        assert_eq!(diff_err, Errno::EINVAL);
+        drop(embedded);
+        // Wait for EmbeddedCell background teardown to finish before reopening.
+        daemon.embedded_work.done().await;
+        let mem_reopened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &mem_path,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping),
+            )
+            .await
+            .unwrap(),
+        );
+        assert!(
+            mem_reopened.root().unwrap().is_empty(),
+            "board 15626 #15627: rejected open_diff_files must not commit a CLADEBLK root"
+        );
+        cladefs_core::open_cell::release(mem_reopened).await;
+    });
+}
+
+/// Board 15620:
+/// - `cells::stat` reuses a lingering `held.instance()` instead of double-opening the cell
+///   directory (`EBUSY`), and closes cleanly through `Here` + `finish_here`.
+/// - Caller cancellation during `cells::make_public` and `cells::stat` does not release the path
+///   `Hold` early or drop `OpenCell` synchronously without `close().await`.
+#[cfg(not(madsim))]
+#[test]
+fn board_15620_make_public_and_stat_cancellation_and_held_instance() {
+    use std::sync::Arc;
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+
+    control(async {
+        let cell_path = dir.path().join("stat-and-public");
+        cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &cell_path,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+
+        // 1. Simulate a closing connection (`writer.going() == true`) whose `OpenCell` lingers in
+        //    `daemon.table` after the writer hold drops: `cells::stat` skips `open_by_connection`
+        //    (seeing `going()`), waits for the hold, and then reuses `held.instance()` instead of
+        //    double-opening the directory (`EBUSY`).
+        struct GoingWriter(Arc<cladefs_core::OpenCell>);
+        impl cladefs_core::cell_table::Writer for GoingWriter {
+            fn going(&self) -> bool {
+                true
+            }
+        }
+        impl crate::cells::CellWriter for GoingWriter {
+            fn cell(&self) -> Option<&Arc<cladefs_core::OpenCell>> {
+                Some(&self.0)
+            }
+            fn resize(
+                &self,
+                _capacity: u64,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Errno>> + Send + '_>>
+            {
+                Box::pin(async { Err(Errno::EBUSY) })
+            }
+            fn connection(self: Arc<Self>) -> Option<Arc<crate::server::Connection>> {
+                None
+            }
+        }
+        let key = crate::cells::cell_dir_key(&cell_path);
+        let live = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &cell_path,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let writer = Arc::new(GoingWriter(Arc::clone(&live)));
+        let writer_weak: std::sync::Weak<dyn crate::cells::CellWriter> =
+            Arc::downgrade(&writer) as _;
+        let writer_hold = crate::cells::hold_to_write(daemon, &key, writer_weak).await.unwrap();
+        writer_hold.open(&live).unwrap();
+        let mut stat_fut = Box::pin(crate::cells::stat(daemon, cell_path.clone()));
+        // Poll `stat` once so it runs `open_by_connection` (seeing `writer.going() == true` ->
+        // `None`) and parks inside `hold(daemon, &path)` waiting for `writer_hold`.
+        tokio::select! {
+            biased;
+            res = &mut stat_fut => panic!("stat should wait for going writer's hold: {res:?}"),
+            () = std::future::ready(()) => {}
+        }
+        // Writer releases its hold while `live` stays open (closing), matching a closing
+        // connection's lingering `Arc<OpenCell>`. `cells::stat` wakes up with `held.instance()`.
+        drop(writer_hold);
+        drop(writer);
+        let st = stat_fut.await.unwrap();
+        assert_eq!(st.cell, live.cell());
+        assert!(!st.open);
+        cladefs_core::open_cell::release(live).await;
+
+        // 2a. Deterministic mid-`Here::open` cancellation of `stat`: dropping the future while
+        //     paused inside `Here::open` must keep the path `Hold` held and `cleanup_work > 0`
+        //     until `open_here` + asynchronous `OpenCell::close` finish (hotbed review 404 #2467).
+        let (open_entered, open_release) = crate::cells::arm_open_pause(&cell_path);
+        let mut paused_stat = Box::pin(crate::cells::stat(daemon, cell_path.clone()));
+        tokio::select! {
+            biased;
+            res = &mut paused_stat => panic!("stat should pause inside Here::open: {res:?}"),
+            entered = open_entered => entered.unwrap(),
+        }
+        drop(paused_stat);
+        assert!(
+            daemon.table.try_hold(&key).is_none(),
+            "board 15620: cancelling stat mid-Here::open must not release Hold early"
+        );
+        assert!(
+            daemon.cleanup_work.count() > 0,
+            "board 15620: cancelling stat mid-Here::open must keep cleanup_work > 0"
+        );
+        open_release.send(()).unwrap();
+        daemon.cleanup_work.done().await;
+        assert!(
+            daemon.table.try_hold(&key).is_some(),
+            "board 15620: Hold must be released once cancelled Here::open cleanup completes"
+        );
+
+        // 2b. Deterministic mid-blocking-worker cancellation of `make_public`: dropping the future
+        //     while paused inside `blocking(...)` must keep both the path `Hold` held and
+        //     `cleanup_work > 0` across the worker and its handoff to `release_held_behind`
+        //     (hotbed review 404 #2465, #2467).
+        let (pub_entered, pub_release) = crate::cells::arm_make_public_pause(&cell_path);
+        let mut paused_pub = Box::pin(crate::cells::make_public(daemon, cell_path.clone()));
+        let pub_entered_fut = tokio::task::spawn_blocking(move || pub_entered.recv().unwrap());
+        tokio::select! {
+            biased;
+            res = &mut paused_pub => panic!("make_public should pause inside blocking: {res:?}"),
+            entered = pub_entered_fut => entered.unwrap(),
+        }
+        drop(paused_pub);
+        assert!(
+            daemon.table.try_hold(&key).is_none(),
+            "board 15620: cancelling make_public mid-blocking must not release Hold early"
+        );
+        assert!(
+            daemon.cleanup_work.count() > 0,
+            "board 15620 / #2465: cancelled make_public blocking worker must stay tracked in \
+             cleanup_work"
+        );
+        pub_release.send(()).unwrap();
+        daemon.cleanup_work.done().await;
+        assert!(
+            daemon.table.try_hold(&key).is_some(),
+            "board 15620: Hold must be released once cancelled make_public cleanup completes"
+        );
+        let final_state = crate::cells::stat(daemon, cell_path).await.unwrap();
+        assert!(final_state.public, "completed blocking make_public must have persisted public");
+    });
+}
+
+/// Board 15630: `DeleteCell` resuming an interrupted `DropCell` (whose `store` was already renamed
+/// to `store.deleted`, or already unlinked right before `rmdir`) must never return `Ok(())` while
+/// leaving the bucket branch live.
+#[cfg(not(madsim))]
+#[test]
+fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let bucket = crate::cells::daemon_bucket().unwrap();
+
+    control(async {
+        // Case 1: `DropCell` interrupted after renaming `store` -> `store.deleted` (before rmdir).
+        let path1 = dir.path().join("interrupted-drop-1");
+        let id1 = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path1,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, id1).await.unwrap().is_some(),
+            "cell 1 must have a live bucket head before interrupted drop"
+        );
+        std::fs::rename(path1.join(local_cell::DESCRIPTION), path1.join("store.deleted")).unwrap();
+        crate::cells::delete(daemon, path1.clone()).await.unwrap();
+        assert!(!path1.exists(), "local directory must be removed");
+        assert!(
+            bucket_cell::head::live(&*bucket, id1).await.unwrap().is_none(),
+            "board 15630: DeleteCell resuming store.deleted must delete the bucket branch, not \
+             leave it live"
+        );
+
+        // Case 2: `DropCell` interrupted after unlinking `store.deleted` (right before `rmdir`),
+        // leaving an empty directory with neither `store` nor `store.deleted` nor `unmade`.
+        let path2 = dir.path().join("interrupted-drop-2");
+        let id2 = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &path2,
+            (4 << 20, cladefs_core::CellOf::New(0), None),
+            Kind::Disk,
+            keeping,
+        )
+        .await
+        .unwrap();
+        assert!(
+            bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
+            "cell 2 must have a live bucket head before interrupted drop"
+        );
+        std::fs::remove_file(path2.join(local_cell::DESCRIPTION)).unwrap();
+        let key2 = crate::cells::cell_dir_key(&path2);
+        daemon
+            .upload_intervals
+            .lock()
+            .unwrap()
+            .insert(key2.clone(), std::time::Duration::from_secs(42));
+        let err = crate::cells::delete(daemon, path2.clone()).await.unwrap_err();
+        assert_eq!(
+            err,
+            Errno::ENOENT,
+            "board 15630: DeleteCell on directory missing both store and store.deleted must \
+             return ENOENT instead of Ok(()) while bucket branch stays live"
+        );
+        assert!(!path2.exists(), "leftover directory must be cleaned up");
+        assert!(
+            !daemon.upload_intervals.lock().unwrap().contains_key(&key2),
+            "hotbed review 404 #2466: local removal returning ENOENT must clear upload_intervals"
+        );
+        assert!(
+            bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
+            "bucket branch stays untouched when no description remained on disk"
+        );
+    });
+}
+
+/// Board 15614 (hotbed review 404 #2469, review 405 #2475, #2476, review 406 #2484, #2485): real
+/// gRPC `ImportMemory` and `ImportImage` (`Raw`, plus `Ext4` on Linux) through the `Drained`
+/// control service succeed on regular files (proving token/bucket/importer setup is active),
+/// reject a FIFO immediately with `InvalidArgument` (`EINVAL`), allow `drain_daemon` to complete
+/// promptly, and cleanly stop the control listener task on teardown. Bounded by an independent
+/// OS-thread watchdog so a blocking `open(2)` fails fast.
+#[cfg(all(unix, not(madsim)))]
+#[test]
+fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
+    use crate::control::proto::{ImportFilesystem, ImportImageRequest, ImportMemoryRequest};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    // Initialize `CLADEFSD_BUCKET` and `CLADEFSD_TOKEN` BEFORE spawning any threads so
+    // `keeping(daemon)` succeeds and the RPC handlers genuinely reach the filesystem importers
+    // (hotbed review 406 #2484).
+    host();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let worker = std::thread::spawn(move || {
+        let dir = tempfile::tempdir().unwrap();
+        let disk_root = dir.path().join("disk0");
+        let grants_dir = dir.path().join("grants");
+        let control_sock = dir.path().join("control.sock");
+        std::fs::create_dir(&disk_root).unwrap();
+        std::fs::create_dir(&grants_dir).unwrap();
+
+        let valid_file = dir.path().join("valid-import.bin");
+        std::fs::write(&valid_file, vec![0x5Au8; 4096]).unwrap();
+        let valid_str = valid_file.to_string_lossy().into_owned();
+
+        let fifo = dir.path().join("daemon-evil.fifo");
+        let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
+        let fifo_str = fifo.to_string_lossy().into_owned();
+
+        let daemon = crate::Daemon::new();
+        daemon.configure_disks(&[disk_root]).unwrap();
+
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+            let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+            let serving = tokio::spawn(crate::control::serve_control_with(
+                Arc::clone(&daemon),
+                incoming,
+                grants_dir.clone(),
+            ));
+
+            let mut client = {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    if let Ok(c) = crate::control::connect(&control_sock).await {
+                        break c;
+                    }
+                    assert!(Instant::now() < deadline, "control socket never ready");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            };
+
+            // 1. Positive control: valid regular files succeed through both RPCs, proving
+            //    `keeping(daemon)` passed and the importers are actually reached (#2484).
+            let mem_ok = client
+                .import_memory(ImportMemoryRequest {
+                    file: valid_str.clone(),
+                    tenant: 0,
+                    make_version: false,
+                    ephemeral: true,
+                })
+                .await
+                .expect("valid ImportMemory must succeed so FIFO rejection is not an auth/token error");
+            assert_ne!(mem_ok.into_inner().cell, 0);
+
+            let raw_ok = client
+                .import_image(ImportImageRequest {
+                    capacity: 4 << 20,
+                    image: valid_str,
+                    reference: String::new(),
+                    tenant: 0,
+                    filesystem: ImportFilesystem::Raw as i32,
+                    make_version: false,
+                    ephemeral: true,
+                })
+                .await
+                .expect("valid ImportImage(Raw) must succeed so FIFO rejection is not an auth/token error");
+            assert_ne!(raw_ok.into_inner().cell, 0);
+
+            // 2. FIFO inputs are rejected immediately with `InvalidArgument` without blocking.
+            let mem_status = client
+                .import_memory(ImportMemoryRequest {
+                    file: fifo_str.clone(),
+                    tenant: 0,
+                    make_version: false,
+                    ephemeral: true,
+                })
+                .await
+                .unwrap_err();
+            assert_eq!(
+                mem_status.code(),
+                tonic::Code::InvalidArgument,
+                "ImportMemory on FIFO: {mem_status}"
+            );
+
+            let mut filesystems = vec![ImportFilesystem::Raw];
+            #[cfg(target_os = "linux")]
+            filesystems.push(ImportFilesystem::Ext4);
+            for fs in filesystems {
+                let img_status = client
+                    .import_image(ImportImageRequest {
+                        capacity: 4 << 20,
+                        image: fifo_str.clone(),
+                        reference: String::new(),
+                        tenant: 0,
+                        filesystem: fs as i32,
+                        make_version: false,
+                        ephemeral: true,
+                    })
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    img_status.code(),
+                    tonic::Code::InvalidArgument,
+                    "ImportImage({fs:?}) on FIFO: {img_status}"
+                );
+            }
+            drop(client);
+
+            let drained = crate::drain::drain_daemon(&daemon, Duration::from_secs(5)).await;
+            assert_eq!(
+                drained,
+                Ok(()),
+                "drain_daemon must complete cleanly after FIFO import refusals: {drained:?}"
+            );
+            assert_eq!(daemon.calls_work.count(), 0);
+            assert_eq!(daemon.cleanup_work.count(), 0);
+
+            // Explicitly stop the owned control listener task during teardown (#2485).
+            serving.abort();
+            let _ = serving.await;
+        });
+
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("daemon FIFO import + drain test blocked past 10s watchdog");
+    worker.join().unwrap();
+}
+
+/// Hotbed review 406 #2483: if syncing the parent directory fails after `rmdir` already removed
+/// the cell directory, `DeleteCell` still propagates the error while clearing `upload_intervals`
+/// and `DiskPool` bookkeeping so no stale index entry outlives path reuse.
+#[cfg(all(unix, not(madsim)))]
+#[test]
+fn board_15630_parent_sync_failure_after_rmdir_clears_daemon_bookkeeping() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DeleteCellRequest};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let grants_dir = dir.path().join("grants");
+    let control_sock = dir.path().join("control.sock");
+    std::fs::create_dir(&disk_root).unwrap();
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::new();
+    daemon.configure_disks(&[disk_root]).unwrap();
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    runtime.block_on(async {
+        let listener = tokio::net::UnixListener::bind(&control_sock).unwrap();
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(listener);
+        let serving = tokio::spawn(crate::control::serve_control_with(
+            Arc::clone(&daemon),
+            incoming,
+            grants_dir.clone(),
+        ));
+
+        let mut client = {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(c) = crate::control::connect(&control_sock).await {
+                    break c;
+                }
+                assert!(Instant::now() < deadline, "control socket never ready");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        let created = client
+            .create_cell(CreateCellRequest {
+                capacity: 4 << 20,
+                tenant: 0,
+                cell: 0,
+                kind: CellKind::Disk as i32,
+                upload_interval_ms: Some(15_000),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+        let pool = daemon.disk_pool().unwrap();
+        let cell_dir = local_cell::upload::blocking(|| pool.find_cell(id))
+            .unwrap()
+            .expect("created cell must be in disk pool");
+        let key = crate::cells::cell_dir_key(&cell_dir);
+        daemon.upload_intervals.lock().unwrap().insert(key.clone(), Duration::from_secs(15));
+        assert!(pool.has_indexed_cell(id), "created cell must be indexed in DiskPool");
+
+        fail::cfg("local_cell::sync_parent_after_rmdir", "1*return").unwrap();
+        let status = client
+            .delete_cell(DeleteCellRequest { tenant: created.tenant, cell: created.cell })
+            .await
+            .unwrap_err();
+        fail::remove("local_cell::sync_parent_after_rmdir");
+
+        assert_eq!(status.code(), tonic::Code::Internal, "expected EIO/Internal: {status}");
+        assert!(!cell_dir.exists(), "cell directory was unlinked before parent sync failed");
+        assert!(
+            !daemon.upload_intervals.lock().unwrap().contains_key(&key),
+            "upload_intervals must be cleared when parent sync fails after rmdir"
+        );
+        // Check raw index membership BEFORE any `find_cell` call so stale-entry eviction inside
+        // `find_cell` cannot mask a missing `forget_cell` call (hotbed review 407 #2494).
+        assert!(
+            !pool.has_indexed_cell(id),
+            "disk pool index must forget cell when parent sync fails after rmdir"
+        );
+
+        drop(client);
+        serving.abort();
+        let _ = serving.await;
     });
 }
 

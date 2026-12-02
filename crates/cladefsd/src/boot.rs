@@ -2,198 +2,23 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! cladefs: the daemon's core (doc-24, TASK-685.9): what a cladefsd is, configured by its
-//! environment (`node_local::env`), as `cladefsd`'s `main` and its docs say, apart from what is
-//! its process's: its logger, its signals, its panics and failpoints, its limits, its spans'
-//! export. `main` sets those up and boots it; the full-stack simulation boots one in each
-//! simulated host, each with its own environment.
+//! cladefs: the daemon's core boot sequence (`boot_with_config` / `boot_embedded`, doc-24,
+//! board 15645): boots an extent daemon exclusively from a validated [`cladefs_config::Config`],
+//! plumbing typed sub-configs directly to every subsystem without mutating the process
+//! environment, loading and enforcing the home bucket's `formats` ratchet (doc-28) and bucket
+//! registry KMS pin (board 15645) before serving any cell.
 
 use crate::Daemon;
 use anyhow::Context;
-use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-/// Boots the process's default daemon serving VM processes at `socket`.
-#[cfg(all(target_os = "linux", not(madsim)))]
-pub async fn boot(socket: &Path, memory: Option<u64>) -> anyhow::Result<()> {
-    boot_daemon(Daemon::process(), socket, memory).await
-}
-
-/// Boots `daemon` serving VM processes at `socket`, its memory `memory` bytes, fixed, or, if
-/// none, a page cache as large as the host's, governed (TASK-358), configured by its environment:
-/// its bucket and placement token, its KMS, its part cache, its disks, its peers and replicas,
-/// its uploads' memory, its FUSE mount, its control API and its metrics. Returns once it serves,
-/// or why it can't; it serves until it drains (`super::drain`), its VM processes on a thread of
-/// its own.
-///
-/// cladefs: under madsim, a simulated host's (doc-24): no VM socket, the simulation's guests
-/// calling its requests' handling in the process; no FUSE mount nor metrics, outside the
-/// simulation; its control API (`CLADEFSD_GRPC`) and its peers (`CLADEFSD_PEER_ADDRESS`) at
-/// addresses of the simulated network; its memory given, the host's being the simulation's.
-pub(super) async fn boot_daemon(
-    daemon: &Arc<Daemon>,
-    socket: &Path,
-    memory: Option<u64>,
-) -> anyhow::Result<()> {
-    // Unset, or not UTF-8, which no value it takes is: none.
-    let set = |name| node_local::env::var(name).ok().filter(|value| !value.is_empty());
-    let set_os = |name| node_local::env::var_os(name).filter(|value| !value.is_empty());
-    // A host of the multi-node system: the bucket and this host's placement token named.
-    let _ = cladefs_core::bucket::Host::from_env().map_err(anyhow::Error::msg)?;
-    // cladefs: its KMS, which every cell is encrypted under: none chosen, it refuses to start,
-    // naming CLADEFS_KMS and CLADEFS_MASTER_KEY (TASK-411.28).
-    cladefs_core::bucket::require_kms_on(&daemon.host).map_err(anyhow::Error::msg)?;
-    // cladefs: load and validate the home bucket's storage-version ratchet (`formats`, doc-28)
-    // before opening ephemeral host state, peers, or serving any cell so a host never writes a
-    // format newer than the bucket's gate and refuses to boot against a bucket ratcheted past it.
-    load_format_gates(daemon).await?;
-    // cladefs: the host checked by its doctor, every limit and kernel feature at once, refusing
-    // what running without would make wrong (board 14217), outside the simulation, whose hosts
-    // share its process's; then roots it can't resolve, and a part cache it can't open, missing,
-    // locked, or unable to bypass the page cache, whether or not it has peers (TASK-406.1).
-    #[cfg(not(madsim))]
-    crate::doctor::at_boot(crate::doctor::Needs { governed: memory.is_none() })?;
-    local_cell::upload::blocking(|| crate::server::resolve_roots_on(daemon))
-        .map_err(anyhow::Error::msg)?;
-    if daemon.disk_pool.get().is_none() {
-        let legacy_roots: Option<Vec<std::path::PathBuf>> = if let Ok(Some(roots)) =
-            daemon.roots.get().cloned().unwrap_or(Ok(None))
-            && !roots.is_empty()
-        {
-            Some(roots.to_vec())
-        } else if set_os("CLADEFSD_EPHEMERAL_CELLS").is_some() {
-            let roots = local_cell::upload::blocking(crate::migration::target::cells_roots)
-                .map_err(anyhow::Error::msg)?;
-            Some(roots)
-        } else {
-            None
-        };
-        if let Some(roots) = legacy_roots {
-            let pool = local_cell::upload::blocking(|| {
-                crate::disks::DiskPool::from_roots(daemon.host.bucket_host(), &roots)
-            })
-            .map_err(anyhow::Error::msg)?;
-            let reaped = local_cell::upload::blocking(|| pool.reap_staging());
-            if reaped > 0 {
-                log::info!("cladefsd: removed {reaped} leftover staging cell directories");
-            }
-            // OnceLock: keeps any pool already configured before boot_daemon ran.
-            let _ = daemon.disk_pool.set(Arc::new(pool));
-        }
-    }
-    // cladefs: a host's one daemon owns the disks its cells are on, each root locked as it
-    // opens (`disks::own`), which a second daemon is refused: one owning none would serve cells at
-    // any path, another daemon's too (review 170; board 14305).
-    anyhow::ensure!(
-        daemon.disk_pool.get().is_some(),
-        "the extent daemon owns no disk: name its disks, CLADEFSD_ROOTS or [[disks]] of --config; \
-         a host's one daemon owns the directories its cells are kept in"
-    );
-    local_cell::upload::blocking(|| crate::storage::open_part_cache(daemon))
-        .map_err(anyhow::Error::msg)?;
-    // cladefs: its appendable zonal fast WAL bucket, if configured: opened and append-probed at
-    // boot so misconfigured buckets fail hard before serving any cell (doc-29).
-    crate::storage::open_fast_wal(daemon).await.map_err(anyhow::Error::msg)?;
-    // cladefs: where traces of what VMs read go, if anywhere (TASK-702.1).
-    crate::reads::configure_on(daemon).map_err(anyhow::Error::msg)?;
-    // cladefs: its disks governed, each but a headroom of it its, or as much as CLADEFSD_DISK_BYTES
-    // says (doc-22, TASK-539.9).
-    let disks = crate::disk::DiskConfig::from_env().map_err(anyhow::Error::msg)?;
-    crate::disk::start_on(daemon, disks).map_err(anyhow::Error::msg)?;
-    // cladefs: how long an ephemeral migration to this host is kept, heard nothing of (board 5734).
-    crate::migration::idle().map_err(anyhow::Error::msg)?;
-    // cladefs: where ephemeral cells migrated to it go (board 8447).
-    if set_os("CLADEFSD_EPHEMERAL_CELLS").is_some() {
-        let roots = local_cell::upload::blocking(crate::migration::target::cells_roots)
-            .map_err(anyhow::Error::msg)?;
-        let shown = roots.iter().map(|r| r.display().to_string()).collect::<Vec<_>>().join(":");
-        log::info!("cladefsd: migrated cells roots {shown}");
-    }
-    // cladefs: its ephemeral cells' directory, if it keeps any (doc-25, TASK-698.3): those it
-    // handed over let go of (board 5730), and the references of those it holds no more retired,
-    // before it serves.
-    if let Some(dir) = set_os("CLADEFSD_EPHEMERAL") {
-        let ephemeral = local_cell::upload::blocking(|| {
-            cladefs_core::ephemeral_host::open_on(&daemon.host, Path::new(&dir))
-        })?;
-        let let_go = crate::migration::let_go_handed_over_on(daemon, &ephemeral).await?;
-        log::info!("cladefsd: let go of {let_go} ephemeral cells handed over");
-        let retired = ephemeral.retire_stale().await?;
-        log::info!("cladefsd: retired {retired} references of ephemeral cells held no more");
-    }
-    // cladefs: the hosts sharing its bucket, which it serves parts and asks for theirs
-    // (TASK-406.2).
-    let peers = set("CLADEFSD_PEERS");
-    if let Some(address) = set("CLADEFSD_PEER_ADDRESS") {
-        let listening = listen(&address).with_context(|| format!("serving peers at {address}"))?;
-        let peers = peers.iter().flat_map(|peers| peers.split(',')).filter(|peer| !peer.is_empty());
-        crate::peers::start_on(daemon, &address, listening, peers)
-            .await
-            .map_err(anyhow::Error::msg)?;
-    } else if peers.is_some() {
-        anyhow::bail!("CLADEFSD_PEERS is set, but CLADEFSD_PEER_ADDRESS names no address");
-    }
-    // cladefs: background poller of the root bucket's global control-plane `events` object
-    // (shredded tenants/cells, decommissioned hosts, peer list updates).
-    crate::events::start_on(daemon)?;
-    // cladefs: what its uploads may hold at once (TASK-317).
-    if let Some(bytes) = set_os("CLADEFSD_UPLOAD_MEMORY") {
-        // Not UTF-8, or not a number: the error below says what it must be.
-        let bytes = bytes.to_str().and_then(|bytes| bytes.parse().ok());
-        let bytes = bytes.context("CLADEFSD_UPLOAD_MEMORY must be a number of bytes")?;
-        cladefs_core::bucket::set_upload_memory_on(&daemon.host, bytes)
-            .map_err(anyhow::Error::msg)?;
-    }
-    if let Some(memory) = memory {
-        cladefs_core::pages::configure_on(
-            &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory),
-        )?;
-    } else {
-        anyhow::ensure!(!cfg!(madsim), "a simulated host is given its memory");
-        // cladefs: its memory a page cache, as large as the host's, governed by what is free
-        // (TASK-358).
-        let memory = crate::governor::memory_bytes().map_err(anyhow::Error::msg)?;
-        cladefs_core::pages::configure_on(
-            &daemon.host,
-            cladefs_core::pages::Config::with_memory(memory),
-        )?;
-        crate::governor::start_on(daemon).map_err(anyhow::Error::msg)?;
-    }
-    let control = set_os("CLADEFSD_GRPC");
-    if let Some(control) = control {
-        let tenants = match set_os("CLADEFSD_TENANTS") {
-            Some(dir) => std::path::PathBuf::from(dir),
-            None => Path::new(&control).with_file_name("tenants"),
-        };
-        local_cell::upload::blocking(|| host_fs::create_dir_all_durably(&tenants))
-            .with_context(|| format!("making {}", tenants.display()))?;
-        serve_control(daemon, &control, tenants)?;
-    }
-    // cladefs: its metrics and z-pages over HTTP, where CLADEFSD_METRICS and CLADEFSD_ZPAGES say
-    // (board 8559); outside the simulation (doc-24).
-    #[cfg(not(madsim))]
-    crate::http::start_on(daemon)?;
-    // cladefs: its VM socket bound last, once all else serves: that a VM process, or what waits
-    // for the daemon, connects to it says the control API answers too. Routed through
-    // `serve_vm_socket` so `accepting_work` and `StopAccepting` are established before `bind`
-    // (board 15191, review 362 #2130-#2131).
-    #[cfg(not(madsim))]
-    daemon.serve_vm_socket(socket)?;
-    #[cfg(madsim)]
-    {
-        let _ = socket;
-        daemon.serving.send_replace(true);
-    }
-    Ok(())
-}
-
-/// Boots `daemon` from a validated TOML [`crate::config::Config`] (hotbed question 547): opens its
-/// managed [`super::disks::DiskPool`], part-cache shards, per-disk governor, peers/replicas,
-/// optional FUSE mount, control API, HTTP metrics/z-pages, and VM socket.
+/// Boots `daemon` from a validated TOML [`cladefs_config::Config`] (hotbed question 547, board
+/// 15645): opens its managed [`super::disks::DiskPool`], part-cache shards, Fast WAL, per-disk
+/// governor, peers, control API, HTTP metrics/z-pages, and VM socket.
 pub(super) async fn boot_with_config(
     daemon: &Arc<Daemon>,
-    config: cladefs_core::config::Config,
+    config: cladefs_config::Config,
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         config.daemon.vm_socket.is_some(),
@@ -203,21 +28,55 @@ pub(super) async fn boot_with_config(
 }
 
 /// cladefs: boots `daemon` as [`boot_with_config`] does, embedded in a process of another's
-/// (libcladefs, board 13471): a VM socket only if `daemon.vm_socket` names one, the process
-/// serving VM processes in its own ways otherwise (`Daemon::connect_in_process`,
-/// `Daemon::serve_vm_process`), and serving from its boot on.
+/// (libcladefs, board 13471) or under `madsim` (doc-24): a VM socket only if `daemon.vm_socket`
+/// names one, the process serving VM processes in its own ways otherwise
+/// (`Daemon::connect_in_process`, `Daemon::serve_vm_process`), and serving from its boot on.
 pub(super) async fn boot_embedded(
     daemon: &Arc<Daemon>,
-    config: cladefs_core::config::Config,
+    mut config: cladefs_config::Config,
 ) -> anyhow::Result<()> {
+    // Allow an orchestrator (e.g. systemd drop-in) to inject the placement fencing token via
+    // `CLADEFSD_TOKEN` when `[daemon].token` is omitted from the static TOML file.
+    if config.daemon.token.is_none()
+        && let Ok(raw) = node_local::env::var("CLADEFSD_TOKEN")
+        && !raw.is_empty()
+    {
+        let token: u64 = raw
+            .parse()
+            .with_context(|| format!("CLADEFSD_TOKEN must be a positive integer, got {raw:?}"))?;
+        config.daemon.token = Some(token);
+    }
     config.validate_for_daemon().map_err(anyhow::Error::msg)?;
+
+    // Install typed host configuration (home bucket URL, token, KMS & per-bucket overrides,
+    // zstd level, bucket & pager worker thread counts) before opening any bucket or cell.
+    daemon.host.configure(&config).map_err(anyhow::Error::msg)?;
+    let _ = daemon.stats_file.set(config.telemetry.stats_file.clone());
+    let _ = daemon.peer_tls_dir.set(config.peers.tls_dir.clone());
+    let _ = daemon.migration_idle.set(
+        config.peers.migration_idle_secs.map(Duration::from_secs).unwrap_or(crate::migration::IDLE),
+    );
+
     let socket = config.daemon.vm_socket.clone();
-    let _ = cladefs_core::bucket::Host::from_env().map_err(anyhow::Error::msg)?;
-    cladefs_core::bucket::require_kms_on(&daemon.host).map_err(anyhow::Error::msg)?;
-    load_format_gates(daemon).await?;
-    // cladefs: the host checked by its doctor (board 14217), as `boot_daemon` has it.
+    let _ = cladefs_core::bucket::Host::from_host(&daemon.host).map_err(anyhow::Error::msg)?;
+
+    // cladefs: load and validate the home bucket's storage-version ratchet (`formats`, doc-28)
+    // and its bucket-registry KMS pin (board 15645) before opening disks, ephemeral state, peers,
+    // or serving any cell so a host never writes a newer format than the bucket's gate or wraps
+    // keys under a different KMS than the bucket recorded at format/add time.
+    let home_entry = load_home_bucket_metadata(daemon).await?;
+    cladefs_core::bucket::initialize_kms_on(&daemon.host, home_entry.as_ref())
+        .map_err(anyhow::Error::msg)?;
+
+    // cladefs: the host checked by its doctor, every limit and kernel feature at once, refusing
+    // what running without would make wrong (board 14217), outside the simulation, whose hosts
+    // share its process's.
     #[cfg(not(madsim))]
-    crate::doctor::at_boot(crate::doctor::Needs { governed: config.memory.bytes.is_none() })?;
+    crate::doctor::at_boot(crate::doctor::Needs {
+        governed: config.memory.bytes.is_none(),
+        floor: config.memory.floor.map(cladefs_config::ByteSize::bytes),
+        vm_cgroup_delegated: config.memory.vm_cgroup_delegated.unwrap_or(false),
+    })?;
 
     let enable_part_cache = config.disk.part_cache;
     let disk_entries = config.disks.clone();
@@ -238,9 +97,9 @@ pub(super) async fn boot_embedded(
         log::info!("cladefsd: removed {reaped} leftover staging cell directories");
     }
     let cell_roots: Arc<[std::path::PathBuf]> = pool.cell_roots().into();
-    // OnceLock: boot_with_config initializes roots once for this Daemon instance.
+    // OnceLock: boot_embedded initializes roots once for this Daemon instance.
     let _ = daemon.roots.set(Ok(Some(cell_roots)));
-    // OnceLock: boot_with_config initializes disk_pool once for this Daemon instance.
+    // OnceLock: boot_embedded initializes disk_pool once for this Daemon instance.
     let _ = daemon.disk_pool.set(Arc::clone(&pool));
 
     if enable_part_cache {
@@ -251,12 +110,12 @@ pub(super) async fn boot_embedded(
         })
         .map_err(anyhow::Error::msg)?;
     }
-    crate::storage::open_fast_wal(daemon).await.map_err(anyhow::Error::msg)?;
+    crate::storage::open_fast_wal(daemon, &config.fast_wal).await.map_err(anyhow::Error::msg)?;
 
-    crate::reads::configure_on(daemon).map_err(anyhow::Error::msg)?;
+    crate::reads::configure_on(daemon, config.telemetry.read_traces_dir.as_deref())
+        .map_err(anyhow::Error::msg)?;
     let disk_cfg = crate::disk::DiskConfig::from_toml(&config.disk);
     crate::disk::start_on(daemon, disk_cfg).map_err(anyhow::Error::msg)?;
-    crate::migration::idle().map_err(anyhow::Error::msg)?;
 
     if let Some(dir) = &config.disk.ephemeral_journal {
         let ephemeral = local_cell::upload::blocking(|| {
@@ -275,11 +134,14 @@ pub(super) async fn boot_embedded(
             .map_err(anyhow::Error::msg)?;
     }
 
-    crate::events::start_on(daemon)?;
+    crate::events::start_on(daemon, config.daemon.events_poll_ms.map(Duration::from_millis))?;
 
     if let Some(upload_mem) = config.bucket.upload_memory {
         cladefs_core::bucket::set_upload_memory_on(&daemon.host, upload_mem.bytes())
             .map_err(anyhow::Error::msg)?;
+    }
+    if let Some(secs) = config.bucket.upload_interval_secs {
+        let _ = daemon.default_upload_interval.set(Duration::from_secs(secs));
     }
 
     if let Some(memory) = config.memory.bytes {
@@ -294,7 +156,8 @@ pub(super) async fn boot_embedded(
             &daemon.host,
             cladefs_core::pages::Config::with_memory(memory),
         )?;
-        crate::governor::start_on(daemon).map_err(anyhow::Error::msg)?;
+        let gov_cfg = crate::governor::MemoryGovernorConfig::from_toml(&config.memory);
+        crate::governor::start_on(daemon, gov_cfg).map_err(anyhow::Error::msg)?;
     }
 
     if let Some(control) = &config.daemon.control_socket {
@@ -308,7 +171,7 @@ pub(super) async fn boot_embedded(
     }
 
     #[cfg(not(madsim))]
-    crate::http::start_on(daemon)?;
+    crate::http::start_on(daemon, &config.telemetry)?;
 
     // cladefs: under madsim, which has no Unix sockets, its guests connect in memory.
     #[cfg(madsim)]
@@ -323,11 +186,14 @@ pub(super) async fn boot_embedded(
     Ok(())
 }
 
-/// Loads and validates the home bucket's `formats` ratchet (doc-28) before serving any cells.
-async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
+/// Loads and validates the home bucket's `formats` ratchet (doc-28) and returns its `buckets`
+/// registry entry (if formatted and recorded) so boot can enforce its pinned KMS (board 15645).
+async fn load_home_bucket_metadata(
+    daemon: &Arc<Daemon>,
+) -> anyhow::Result<Option<bucket_cell::identity::Entry>> {
     let home_bucket = crate::storage::daemon_bucket_on(daemon)
         .map_err(|errno| anyhow::anyhow!("opening home bucket for format gates: {errno}"))?;
-    match bucket_cell::gates::load_for_host(
+    let has_formats = match bucket_cell::gates::load_for_host(
         &*home_bucket.own(),
         daemon.host.bucket_host().ratchet(),
     )
@@ -340,7 +206,7 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
             if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
                 bucket_ratchet.load(gates)?;
             }
-            if let Some(url) = cladefs_core::host_cell::host_bucket_url() {
+            if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
                 cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
             }
             log::info!(
@@ -348,7 +214,7 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
                 gates.storage,
                 gates.removed_fxfs
             );
-            Ok(())
+            true
         }
         Ok(None) => {
             let gates = daemon.host.bucket_host().ratchet().snapshot();
@@ -356,7 +222,7 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
             if !std::ptr::eq(bucket_ratchet, daemon.host.bucket_host().ratchet().as_ref()) {
                 bucket_ratchet.load(gates)?;
             }
-            if let Some(url) = cladefs_core::host_cell::host_bucket_url() {
+            if let Some(url) = cladefs_core::host_cell::host_bucket_url_on(&daemon.host) {
                 cladefs_core::host_cell::mark_home_gates_loaded_on(&daemon.host, &url);
             }
             if gates.storage < formats::gates::CURRENT_STORAGE {
@@ -368,10 +234,86 @@ async fn load_format_gates(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
                     gates.removed_fxfs
                 );
             }
-            Ok(())
+            false
         }
         Err(err) => anyhow::bail!("loading home bucket format gates: {err}"),
+    };
+
+    // Check the home bucket's identity and registry entry for pinned KMS metadata (board 15645,
+    // review 424 #2634): once an identity object exists, require a matching registry entry (both
+    // number and random ID) rather than silently treating incomplete metadata as unformatted.
+    let identity = bucket_cell::identity::get(&*home_bucket.own())
+        .await
+        .map_err(|err| anyhow::anyhow!("reading home bucket identity: {err}"))?;
+    let Some(identity) = identity else {
+        return Ok(None);
+    };
+    let registry = bucket_cell::identity::registry(&*home_bucket.own())
+        .await
+        .map_err(|err| anyhow::anyhow!("reading home bucket registry: {err}"))?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "home bucket {} has an identity object ({}) but no buckets registry (`buckets`): \
+                 refusing to boot with incomplete cluster metadata",
+                identity.number,
+                identity.id
+            )
+        })?;
+    let entry = registry.bucket(identity.number).ok_or_else(|| {
+        anyhow::anyhow!(
+            "home bucket {} has an identity object ({}) missing from its buckets registry: \
+             finish `cladefsctl add-bucket` before booting",
+            identity.number,
+            identity.id
+        )
+    })?;
+    bucket_cell::identity::verified(entry, Some(identity)).map_err(|err| {
+        anyhow::anyhow!(
+            "home bucket {} identity does not match its registry entry: {err}",
+            identity.number
+        )
+    })?;
+    // Only pre-warm once the home bucket already carries validated `formats`, `identity`, and
+    // `buckets` registry metadata so boot never writes `probes/` or `objectids/` into an
+    // unformatted empty or pre-ratchet bucket (board 15702).
+    if has_formats {
+        #[cfg(not(madsim))]
+        spawn_bucket_warm(daemon);
     }
+    Ok(Some(entry.clone()))
+}
+
+/// Best-effort background warm-up of the home bucket's conditional-write probe and initial
+/// object-ID allocator block at daemon boot so the first `ForkCell` / `CreateCell` does not pay
+/// one-time bucket initialization RTTs on its critical path (board 15702). Both `probed()` and
+/// `warm_objectid()` coalesce in flight with foreground callers.
+#[cfg(not(madsim))]
+fn spawn_bucket_warm(daemon: &Arc<Daemon>) {
+    let Ok(bucket) = crate::storage::daemon_bucket_on(daemon) else {
+        return;
+    };
+    let mut draining = daemon.draining.subscribe();
+    if *draining.borrow() {
+        return;
+    }
+    let work = daemon.cleanup_work.track();
+    drop(daemon.spawn(async move {
+        let _work = work;
+        let warm = async {
+            let (probed, ids) =
+                futures::future::join(bucket.probed(rand::random()), bucket.warm_objectid()).await;
+            if let Err(err) = probed {
+                log::debug!("cladefsd: background bucket probe deferred: {err}");
+            }
+            if let Err(err) = ids {
+                log::debug!("cladefsd: background objectid warm deferred: {err}");
+            }
+        };
+        tokio::select! {
+            _ = warm => {}
+            _ = draining.wait_for(|&d| d) => {}
+        }
+    }));
 }
 
 /// cladefs: what serves at `address`: a TCP listener bound there; under madsim, the address itself,
@@ -407,7 +349,10 @@ fn serve_control(
     }
     #[cfg(madsim)]
     {
-        let address = control.to_str().context("CLADEFSD_GRPC must be an address")?.parse()?;
+        let address = control
+            .to_str()
+            .context("daemon.control_socket must be an address under madsim")?
+            .parse()?;
         let serving = Arc::clone(daemon);
         drop(tokio::spawn(async move {
             if let Err(err) = crate::control::serve_control_on(serving, address, tenants).await {

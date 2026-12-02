@@ -72,9 +72,21 @@ impl Tail {
 /// before issuing any second ranged read (board 15312).
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub async fn tail(bucket: &impl Bucket, key: &str) -> Result<Option<Tail>, Error> {
+    Ok(tail_counted(bucket, key).await?.map(|(tail, _, _)| tail))
+}
+
+/// Like [`tail`], also returning `(transport_gets, received_wire_bytes)` measured directly at the
+/// bucket range-GET boundary so metrics reflect real suffix/second-GET traffic (review 372 #2228).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub async fn tail_counted(
+    bucket: &impl Bucket,
+    key: &str,
+) -> Result<Option<(Tail, u64, u64)>, Error> {
     let Some(mut suffix) = bucket::get_range(bucket, key, ByteRange::Suffix(TAIL)).await? else {
         return Ok(None);
     };
+    let mut gets = 1u64;
+    let mut wire_bytes = suffix.len() as u64;
     let frame = Frame::of_trailer(&suffix)?;
     // An object shorter than the read is in it whole.
     if (suffix.len() as u64) < TAIL && frame.size() != suffix.len() as u64 {
@@ -90,10 +102,12 @@ pub async fn tail(bucket: &impl Bucket, key: &str) -> Result<Option<Tail>, Error
         let Some(longer) = bucket::get_range(bucket, key, ByteRange::Bounded(tail)).await? else {
             return Ok(None);
         };
+        gets = gets.saturating_add(1);
+        wire_bytes = wire_bytes.saturating_add(longer.len() as u64);
         suffix = longer;
     }
     let bytes = suffix.split_off(suffix.len().saturating_sub(len));
-    Ok(Some(Tail::of(key, bytes)?))
+    Ok(Some((Tail::of(key, bytes)?, gets, wire_bytes)))
 }
 
 #[cfg(all(test, feature = "full"))]

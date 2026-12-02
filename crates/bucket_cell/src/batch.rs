@@ -286,6 +286,12 @@ pub struct Data {
 }
 
 impl Data {
+    /// A segment payload of `segment` bytes with no own-extent payloads (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_segment(segment: Vec<u8>) -> Self {
+        Self { segment, ..Self::default() }
+    }
+
     /// The objects of the segment `footer` stamps (tests only: production callers must use
     /// [`Data::frame_as`] with the bucket's storage-gated format, board 15048).
     #[cfg(any(test, feature = "testing"))]

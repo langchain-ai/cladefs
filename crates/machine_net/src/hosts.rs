@@ -32,12 +32,12 @@ pub const MAX_ADDRS_PER_HOST: usize = 16;
 ///
 /// ```
 /// use std::net::Ipv4Addr;
-/// use libmachine::net::Hosts;
+/// use machine_net::Hosts;
 /// let hosts = Hosts::new()
 ///     .with("mock.service", Ipv4Addr::LOCALHOST)?
 ///     .with("db.internal", Ipv4Addr::new(192, 168, 1, 20))?;
 /// assert_eq!(hosts.get("MOCK.service."), [Ipv4Addr::LOCALHOST]);
-/// # Ok::<(), libmachine::Error>(())
+/// # Ok::<(), machine_net::Error>(())
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hosts {

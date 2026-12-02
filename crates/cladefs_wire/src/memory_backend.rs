@@ -51,6 +51,11 @@ pub struct GuestRegion {
     /// Of a pmem device's memory, the device's ID; none of guest memory's.
     #[serde(default)]
     pub pmem_id: Option<String>,
+    /// Starting guest physical address of a guest memory region (for translating direct commit
+    /// virtqueue descriptor GPAs without `MAP_SHARED`); none for pmem regions or VMMs that do not
+    /// use direct commit virtqueues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_phys_addr: Option<u64>,
 }
 
 /// What the VM process sends.
@@ -70,6 +75,23 @@ pub enum FromVmm {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         private: Option<PrivatePages>,
     },
+    /// Attach a direct `F_DISK` commit virtqueue (queue 0, `F_COMMIT_VQ`) for pmem region
+    /// `device`. Carries 2 file descriptors via `SCM_RIGHTS`: `[kick_fd (ioeventfd), call_fd (irqfd)]`.
+    AttachCommitQueue {
+        id: u64,
+        device: String,
+        size: u16,
+        desc_table: u64,
+        avail_ring: u64,
+        used_ring: u64,
+        next_avail: u16,
+        next_used: u16,
+    },
+    /// Drain pending entries on `device`'s direct commit virtqueue and return its ring indices
+    /// without detaching (used before saving device state for a snapshot).
+    SyncCommitQueue { id: u64, device: String },
+    /// Drain and detach `device`'s direct commit virtqueue (reset, deactivate, or handover).
+    DetachCommitQueue { id: u64, device: String },
 }
 
 /// The private pages a VM process with no userfaultfd read itself for a persist: the frame's file
@@ -228,6 +250,25 @@ pub enum ToVmm {
     Ready,
     /// Guest memory persisted, as `result` says.
     Persisted { result: serde_json::Value },
+    /// Answer to [`FromVmm::AttachCommitQueue`]: accepted.
+    CommitQueueAttached { id: u64 },
+    /// Answer to [`FromVmm::AttachCommitQueue`], [`FromVmm::SyncCommitQueue`], or
+    /// [`FromVmm::DetachCommitQueue`]: refused or drain failed.
+    CommitQueueRefused { id: u64, error: String },
+    /// Answer to [`FromVmm::SyncCommitQueue`] or [`FromVmm::DetachCommitQueue`].
+    /// `dirty_pages` lists page-aligned guest physical addresses written outside KVM (e.g.
+    /// `VqCommitResp` pages) since the last sync/attach so diff snapshots mark them dirty.
+    /// If `dirty_all` is true, the tracked page set exceeded its cap and the VMM must mark all
+    /// guest RAM dirty.
+    CommitQueueState {
+        id: u64,
+        next_avail: u16,
+        next_used: u16,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dirty_pages: Vec<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        dirty_all: bool,
+    },
 }
 
 /// A map has an entry for each run of an image node: many, of a fragmented one.
@@ -473,6 +514,15 @@ fn send_with_fds(
         return Err(std::io::Error::last_os_error());
     }
     Ok(sent as usize)
+}
+
+/// Non-blocking `recvmsg(..., MSG_DONTWAIT)` into `buf`, returning bytes read and any attached
+/// `SCM_RIGHTS` descriptors for async `AsyncFd` readers.
+pub fn try_recv_with_fds(
+    stream: &UnixStream,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, Vec<File>)> {
+    recv_with_fds(stream, buf, libc::MSG_DONTWAIT)
 }
 
 /// `recvmsg` into `buf`: how many bytes came, and the descriptors attached, each this process's.

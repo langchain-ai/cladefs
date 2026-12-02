@@ -238,6 +238,10 @@ pub struct OpenCell {
     /// cladefs: RAII membership guard for the host-wide adaptive [`crate::hydrate::HostHydrator`]
     /// keyed by parent version [`bucket_cell::layout::Origin`] (board 15562).
     hydration: Option<crate::hydrate::ForkGuard>,
+    /// cladefs: parent/version [`bucket_cell::layout::Origin`] for forks and read-only version
+    /// stores (even when `guest == false`), enabling explicit [`OpenCell::warm_base`] pre-warming
+    /// ahead of guest opens (board 15656).
+    forked_origin: Option<bucket_cell::layout::Origin>,
     /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
     /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
     opening: CellRwLock<()>,
@@ -504,7 +508,14 @@ impl Drop for OpenCell {
         if cfg!(madsim) && self.incarnation.is_gone() {
             return;
         }
-        if cfg!(madsim) && !std::thread::panicking() {
+        // cladefs: under madsim or RewindVM coverage builds (`rewind_cov`, board 15732), dropping
+        // an open cell unclosed is a daemon lifecycle bug (never reachable on a clean shutdown or
+        // error path once every holder closes via `open_cell::release`).
+        if (cfg!(madsim) || cfg!(rewind_cov)) && !std::thread::panicking() {
+            bucket_cell::buggify::always_fail(
+                "open_cell_dropped_open",
+                &format!("an open cell dropped open: {}", self.path.display()),
+            );
             panic!(
                 "an open cell dropped open, {}: the daemon closes its open cells \
                  (open_cell::release)",
@@ -562,13 +573,18 @@ impl OpenCell {
         self.closed = true;
     }
 
-    /// Best-effort control hook: pushes this forked cell's parent version `Origin` straight to
+    /// Best-effort control hook: pushes this forked cell's or kept version's `Origin` straight to
     /// Stage 2 full `PartCache` hydration (subject to disk-pressure and capacity guardrails,
-    /// board 15562). Returns `false` if this cell is not a guest fork or has no `PartCache`.
+    /// board 15562, board 15656). Returns `false` if this cell has no version origin or no
+    /// `PartCache`.
     pub fn warm_base(&self) -> bool {
-        self.hydration
-            .as_ref()
-            .is_some_and(|guard| self.host.hydrator().warm_origin(guard.origin()))
+        if let Some(guard) = self.hydration.as_ref() {
+            return self.host.hydrator().warm_origin(guard.origin());
+        }
+        if let Some(origin) = self.forked_origin {
+            return self.host.hydrator().warm_origin_with(origin, &self.local, &self.fetcher);
+        }
+        false
     }
 
     /// The size of the blocks extents are read and written in.
@@ -1072,6 +1088,18 @@ impl OpenCell {
         })
     }
 
+    /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth so
+    /// copy-on-write metadata and dirty-page writes during the growth never hit `ENOSPC` under the
+    /// old quota while the next root-bearing commit atomically persists both the new root and the
+    /// new capacity together (board 15661, hotbed review 428 #2675/#2676).
+    pub fn stage_capacity_growth(
+        &self,
+        capacity: u64,
+    ) -> Result<Option<local_cell::CapacityGrowth<HostDir>>> {
+        let admitted = self.admit(Changing::Capacity)?;
+        admitted.local().stage_capacity_growth(capacity).map_err(errno)
+    }
+
     /// Sets the most bytes the open cell's extents may hold, in a commit of its own: grows it, or
     /// shrinks it no lower than what its extents hold (`ENOSPC`). The guest's filesystem, which may
     /// hold more, agrees to a shrink first (the extent daemon's `RESIZE` asks it).
@@ -1220,7 +1248,7 @@ impl OpenCell {
             return Err(Errno::EINVAL);
         }
         if barriers.before {
-            self.commit_request(None, CommitRequest::Barrier).await?;
+            self.commit_request(None, None, CommitRequest::Barrier).await?;
         }
         self.write(extent, offset, buffers).await?;
         match barriers.after {
@@ -1255,17 +1283,16 @@ impl OpenCell {
         admitted.local().free(extent).map_err(errno)?;
         // cladefs: its pages, unless another open cell that asked for them holds it still, which
         // reads them through itself (TASK-79.7): one that holds it reads them anew.
-        let Some(cached) = self.host.cache().freed(&self.local, self.arenas.of(extent), extent)
-        else {
-            return Ok(());
-        };
+        let _ = self.host.cache().freed(&self.local, self.arenas.of(extent), extent);
         // cladefs: the window's mappings of it, which kept its pages, map zeros instead: a guest
         // rewriting the same blocks, sealing each version (a database's log, fsynced at each
         // transaction), filled the cache with pages only the window's mappings kept, which no
-        // eviction could take (ENOMEM).
+        // eviction could take (ENOMEM). Match by stable `ExtentId` so a concurrent public
+        // promotion rebind can never hide the freed extent from `map_zeros_over_extent` (hotbed
+        // review 408 #2496).
         let mut dax = self.dax.lock(&self.halt)?;
         let Some(dax) = dax.as_mut() else { return Ok(()) };
-        let freed = dax.map_zeros_over(&cached);
+        let freed = dax.map_zeros_over_extent(extent);
         if !freed.is_empty() {
             self.window_freed.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
@@ -1296,6 +1323,16 @@ impl OpenCell {
     /// commits ordered so far local.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<()> {
         self.commit_with(root, Commit::Ordered).await
+    }
+
+    /// Like [`OpenCell::commit_ordered`], atomically setting the cell's durable capacity to
+    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689).
+    pub async fn commit_ordered_with_capacity(
+        &self,
+        root: Option<&[u8]>,
+        capacity: u64,
+    ) -> Result<()> {
+        self.commit_request(root, Some(capacity), CommitRequest::Commit(Commit::Ordered)).await
     }
 
     /// cladefs: closes the open segment at a commit, as a commit waiting for its upload does, and
@@ -1421,18 +1458,26 @@ impl OpenCell {
     /// children are its phases: `commit.seal` and `commit.write`, the open cell's; then, local or
     /// uploaded, `store.flush`, and `commit.upload_wait` as it waits for object storage.
     async fn commit_with(&self, root: Option<&[u8]>, commit: Commit) -> Result<()> {
-        self.commit_request(root, CommitRequest::Commit(commit)).await
+        self.commit_request(root, None, CommitRequest::Commit(commit)).await
     }
 
     /// Commits for `request`, tracing and counting the commit (board 7409).
-    async fn commit_request(&self, root: Option<&[u8]>, request: CommitRequest) -> Result<()> {
+    async fn commit_request(
+        &self,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        request: CommitRequest,
+    ) -> Result<()> {
         let span = trace::Span::start("store.commit");
         span.set_cell(self.cell());
         span.set(trace::LEVEL, request.level());
         span.run_async(async {
             let admitted = self.admit(Changing::Contents)?;
+            if capacity.is_some() {
+                let _ = self.admit(Changing::Capacity)?;
+            }
             let started = std::time::Instant::now();
-            let committed = self.commit_and_wait(&admitted, root, request).await;
+            let committed = self.commit_and_wait(&admitted, root, capacity, request).await;
             stats::count_since(Counter::Commits, Counter::CommitNs, started);
             committed
         })
@@ -1445,6 +1490,7 @@ impl OpenCell {
         &self,
         admitted: &Admitted<'_>,
         root: Option<&[u8]>,
+        capacity: Option<u64>,
         request: CommitRequest,
     ) -> Result<()> {
         /// What a commit waits for: a level of [`Commit`]'s, or fast WAL (doc-29).
@@ -1453,7 +1499,12 @@ impl OpenCell {
             FastWal,
         }
         let committing = std::time::Instant::now();
-        admitted.local().commit_ordered(root).await.map_err(errno)?;
+        match capacity {
+            Some(cap) => {
+                admitted.local().commit_ordered_with_capacity(root, cap).await.map_err(errno)?
+            }
+            None => admitted.local().commit_ordered(root).await.map_err(errno)?,
+        }
         stats::add_since(Counter::CommitStoreNs, committing);
         let waiting = std::time::Instant::now();
         // cladefs: in a fast-WAL cell (doc-29), the guest's fsync waits for its configured
@@ -1506,6 +1557,12 @@ impl OpenCell {
             uploader.fast_wal_lag(epoch).await
         };
         upload_wait(epoch).run_async(waited).await.map_err(upload_errno)
+    }
+
+    /// Whether `Commit::Ordered` waits for remote Fast WAL durability (`Fsync::FastWal`, doc-29).
+    pub fn waits_for_fast_wal(&self) -> bool {
+        self.uploader.as_ref().and_then(|uploader| uploader.fast_wal_fsync())
+            == Some(bucket_cell::layout::Fsync::FastWal)
     }
 
     /// The root as of the last commit, empty if none set one (`ROOT`).
@@ -1587,14 +1644,22 @@ impl OpenCell {
         window_offset: u64,
     ) -> Result<()> {
         let (cached, within) = self.mapped_of(extent, offset, len, window_offset).await?;
-        let source: Arc<dyn Source> = cached;
         let mut dax = self.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
         // go: one freed since it was looked up maps not (board 14723).
         self.held_sealed(extent)?;
         if within > 0 {
+            let cached = cached.current();
+            let source: Arc<dyn Source> = cached.clone();
             dax.map(window_offset, &source, offset, within);
+            // If `cached` was promoted to the default arena concurrently after `current()` and
+            // after the promoter snapshotted `from.windows()`, rebind immediately so no stale
+            // tenant source stays installed past promotion (hotbed review 408 #2496).
+            if let Some(promoted) = cached.promoted_to() {
+                let promoted_source: Arc<dyn Source> = promoted;
+                dax.rebind(&source, promoted_source);
+            }
         }
         if len > within {
             dax.map_zeros(window_offset + within, len - within);
@@ -1654,6 +1719,77 @@ impl OpenCell {
         Ok((cached, within - offset))
     }
 
+    /// Non-blocking fast path of [`OpenCell::extent_for_list`]: returns `Ok(Some((cached, within)))`
+    /// only when `extent` is already present in `ExtentCache` at its target arena, or `Ok(None)`
+    /// when creating or promoting the cache entry would need async work (board 15558, review 380
+    /// finding 2297).
+    pub fn try_extent_for_list_hot(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
+        self.halt.check()?;
+        let extent_len = match self.local.extent(extent).map_err(errno)? {
+            Some((_, true)) => return Err(refuse_open_map(extent)),
+            Some((len, false)) => len,
+            None => return Err(Errno::ENOENT),
+        };
+        let unit = crate::dax::map_unit();
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        if !offset.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        let cached_in = match self.arenas.public_reach(&self.local, extent) {
+            Some(reach) => CachedIn::Public(reach),
+            None => CachedIn::Arena(self.arenas.of(extent)),
+        };
+        let Some(cached) =
+            self.host.cache().try_cached_sync(&self.local, cached_in, Some(self.fetcher()), extent)
+        else {
+            return Ok(None);
+        };
+        let within = end.min(extent_len.next_multiple_of(unit)).max(offset);
+        Ok(Some((cached, within - offset)))
+    }
+
+    /// Speculative lookahead variant of [`OpenCell::extent_for_list`]: resolves or creates the
+    /// `CachedExtent` without ever triggering an unbudgeted tenant-to-public promotion copy
+    /// (review 387 finding 2335).
+    pub fn extent_for_lookahead(
+        &self,
+        extent: ExtentId,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
+        self.halt.check()?;
+        let extent_len = match self.local.extent(extent).map_err(errno)? {
+            Some((_, true)) => return Err(refuse_open_map(extent)),
+            Some((len, false)) => len,
+            None => return Err(Errno::ENOENT),
+        };
+        let unit = crate::dax::map_unit();
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        if !offset.is_multiple_of(unit) {
+            return Err(Errno::EINVAL);
+        }
+        let cached_in = match self.arenas.public_reach(&self.local, extent) {
+            Some(reach) => CachedIn::Public(reach),
+            None => CachedIn::Arena(self.arenas.of(extent)),
+        };
+        let Some(cached) = self.host.cache().cached_for_lookahead(
+            &self.local,
+            cached_in,
+            Some(self.fetcher()),
+            extent,
+            extent_len,
+        ) else {
+            return Ok(None);
+        };
+        let within = end.min(extent_len.next_multiple_of(unit)).max(offset);
+        Ok(Some((cached, within - offset)))
+    }
+
     /// cladefs: maps each of `mappings`, in order, as [`OpenCell::map`] or
     /// [`OpenCell::map_zeros_at`] would, in one change of the window (`MAP_MANY`): the first
     /// that fails fails the call, those before it mapped. A snapshot's window's mappings
@@ -1686,6 +1822,12 @@ impl OpenCell {
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
         let mut pieces = Vec::with_capacity(mappings.len());
+        // Parallel `(piece_index, mapping_at, cached, offset, within)` list for extent-backed
+        // pieces so `map_many_with` can resolve promotions (and re-warm promoted default sources
+        // outside the DAX lock for `MAP_MANY_WARM`) before and after installing into the DAX
+        // window (hotbed review 409 #2501, review 410 #2517).
+        let mut piece_extents: Vec<(usize, usize, Arc<CachedExtent>, u64, u64)> =
+            Vec::with_capacity(mappings.len());
         // Where each mapping's pieces begin in `pieces`.
         let mut starts = Vec::with_capacity(mappings.len());
         let mut failed = None;
@@ -1696,14 +1838,29 @@ impl OpenCell {
                 MappingContents::Extent { extent, offset } => {
                     match self.mapped_of(extent, offset, len, window_offset).await {
                         Ok((cached, within)) => {
-                            let warmed = if warm && within > 0 {
-                                cached.warm(offset, within).await
-                            } else {
-                                Ok(())
-                            };
+                            let mut cached = cached.current();
+                            let mut warmed = Ok(());
+                            if warm && within > 0 {
+                                loop {
+                                    warmed = cached.warm(offset, within).await;
+                                    if warmed.is_err() {
+                                        break;
+                                    }
+                                    if let Some(promoted) = cached.promoted_to() {
+                                        cached = promoted;
+                                        continue;
+                                    }
+                                    break;
+                                }
+                            }
                             warmed.map(|()| {
                                 if within > 0 {
-                                    let source: Arc<dyn Source> = cached;
+                                    // Preserve the exact `cached` identity that was warmed so
+                                    // `warm` reconciliation below always detects a promotion that
+                                    // happened right after `warm()` returned (hotbed review 414
+                                    // #2554).
+                                    let source: Arc<dyn Source> = cached.clone();
+                                    piece_extents.push((pieces.len(), at, cached, offset, within));
                                     pieces.push(DaxMapping {
                                         offset: window_offset,
                                         len: within,
@@ -1728,26 +1885,119 @@ impl OpenCell {
                 break;
             }
         }
-        {
-            let mut dax = self.dax.lock(&self.halt)?;
-            let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-            // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723): the
-            // first freed since it was looked up fails there, as its lookup would have.
-            let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
-            let mut kept = pieces.len();
-            for (at, mapping) in mappings[..looked_up].iter().enumerate() {
-                if let MappingContents::Extent { extent, .. } = mapping.contents
-                    && let Err(errno) = self.held_sealed(extent)
-                {
-                    failed = Some((at, errno));
-                    kept = starts[at];
-                    break;
+        // Reconcile any piece promoted while later pieces in the batch were collected/warmed (or
+        // right before acquiring `self.dax`), warming promoted default-arena ranges outside the
+        // DAX lock so `MAP_MANY_WARM` never installs a cold public extent (hotbed review 410
+        // #2517). Each piece can transition tenant -> default at most once, so this loop always
+        // terminates in bounded steps.
+        loop {
+            if warm {
+                let mut warm_failed: Option<(usize, Errno)> = None;
+                for (idx, at, cached, offset, within) in &mut piece_extents {
+                    while let Some(promoted) = cached.promoted_to() {
+                        match promoted.warm(*offset, *within).await {
+                            Ok(()) => {
+                                if let Some((source, _)) = &mut pieces[*idx].source {
+                                    *source = promoted.clone();
+                                }
+                                *cached = promoted;
+                            }
+                            Err(errno) => {
+                                warm_failed = Some((*at, errno));
+                                break;
+                            }
+                        }
+                    }
+                    if warm_failed.is_some() {
+                        break;
+                    }
+                }
+                if let Some((fail_at, errno)) = warm_failed {
+                    let prefix = starts[fail_at];
+                    failed = Some((fail_at, errno));
+                    pieces.truncate(prefix);
+                    piece_extents.retain(|(p_idx, _, _, _, _)| *p_idx < prefix);
                 }
             }
-            match private {
-                crate::dax::Private::End => dax.map_many(&pieces[..kept]),
-                crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces[..kept]),
+            let post_warm: Option<Vec<(Arc<CachedExtent>, u64, u64)>> = {
+                let mut dax_guard = self.dax.lock(&self.halt)?;
+                let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
+                // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723):
+                // the first freed since it was looked up fails there, as its lookup would have.
+                let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
+                let mut kept = pieces.len();
+                for (at, mapping) in mappings[..looked_up].iter().enumerate() {
+                    if let MappingContents::Extent { extent, .. } = mapping.contents
+                        && let Err(errno) = self.held_sealed(extent)
+                    {
+                        failed = Some((at, errno));
+                        kept = starts[at];
+                        break;
+                    }
+                }
+                pieces.truncate(kept);
+                piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
+                // If `warm` is requested and any kept piece was promoted right before acquiring
+                // `self.dax`, release the lock and warm the promoted default-arena source before
+                // installing (hotbed review 410 #2517).
+                if warm
+                    && piece_extents
+                        .iter()
+                        .any(|(_, _, cached, _, _)| cached.promoted_to().is_some())
+                {
+                    None
+                } else {
+                    // Resolve any tenant-to-public promotions that happened while collecting a
+                    // non-warm batch before installing into the window (hotbed review 409 #2501;
+                    // warm batches already looped above so they never substitute an unwarmed
+                    // source, review 414 #2554).
+                    if !warm {
+                        for (idx, _, cached, _, _) in &mut piece_extents {
+                            if let Some(promoted) = cached.promoted_to() {
+                                if let Some((source, _)) = &mut pieces[*idx].source {
+                                    *source = promoted.clone();
+                                }
+                                *cached = promoted;
+                            }
+                        }
+                    }
+                    match private {
+                        crate::dax::Private::End => dax.map_many(&pieces),
+                        crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                    }
+                    // If any kept piece's source was promoted concurrently after `promoted_to()`
+                    // above and after the promoter snapshotted `from.windows()`, rebind
+                    // immediately under the window lock so no stale tenant source stays installed
+                    // past promotion (hotbed review 409 #2501). For `MAP_MANY_WARM`, also record
+                    // those newly rebound default ranges and warm them after releasing `dax_guard`
+                    // before returning (hotbed review 414 #2554).
+                    let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
+                    let mut post_warm: Vec<(Arc<CachedExtent>, u64, u64)> = Vec::new();
+                    for (_, _, cached, offset, within) in &piece_extents {
+                        if let Some(promoted) = cached.promoted_to() {
+                            if rebound
+                                .get_or_insert_with(std::collections::BTreeSet::new)
+                                .insert(Arc::as_ptr(cached) as usize)
+                            {
+                                let from_source: Arc<dyn Source> = cached.clone();
+                                let to_source: Arc<dyn Source> = promoted.clone();
+                                dax.rebind(&from_source, to_source);
+                            }
+                            if warm {
+                                post_warm.push((promoted, *offset, *within));
+                            }
+                        }
+                    }
+                    Some(post_warm)
+                }
+            };
+            let Some(post_warm) = post_warm else {
+                continue;
+            };
+            for (promoted, offset, within) in post_warm {
+                let _ = promoted.warm(offset, within).await;
             }
+            break;
         }
         // Each recorded as its own MAP would have it, the one that failed too, but zeros'. When no
         // refused accesses wait to be matched, only the tail of `WindowChanges::MOST` entries can
@@ -2050,7 +2300,7 @@ impl OpenCell {
         id: u64,
         extra: impl FnOnce() -> Result<(), Error>,
     ) -> Result<(), Error> {
-        host_fs::create_dir(path).map_err(|err| match err.kind() {
+        local_cell::create_cell_dir(path).map_err(|err| match err.kind() {
             std::io::ErrorKind::AlreadyExists => Error::new(Errno::EEXIST),
             _ => Error::new(anyhow::Error::new(err).context(format!("making {}", path.display()))),
         })?;
@@ -2134,6 +2384,16 @@ impl OpenCell {
             Ok((local.root()?, local.extents()?))
         };
         Ok(held(&self.local).map_err(errno)? == held(&other.local).map_err(errno)?)
+    }
+
+    /// Whether `self` still holds every extent `other` holds, at the same lengths (review 423
+    /// #2629): required before an O(1) equal-`Ref` subtree comparison may skip reading leaf
+    /// extents in `self`.
+    pub fn holds_extents_of(&self, other: &OpenCell) -> Result<bool> {
+        let mine: std::collections::HashSet<(ExtentId, u64)> =
+            self.local.extents().map_err(errno)?.into_iter().collect();
+        let theirs = other.local.extents().map_err(errno)?;
+        Ok(theirs.iter().all(|entry| mine.contains(entry)))
     }
 
     /// Whether nothing is open: nothing changed since the last commit, no extent written nor a free

@@ -39,9 +39,20 @@ bool_flag(
     build_setting_default = False,
 )
 
+# Enables RewindVM zero-exit SanCov edge coverage + /dev/rewind-cov BUGGIFY (--config=rewind-sancov).
+bool_flag(
+    name = "rewind_cov",
+    build_setting_default = False,
+)
+
 config_setting(
     name = "madsim_enabled",
     flag_values = {":madsim": "true"},
+)
+
+config_setting(
+    name = "rewind_cov_enabled",
+    flag_values = {":rewind_cov": "true"},
 )
 
 config_setting(

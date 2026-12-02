@@ -3,29 +3,57 @@
 #
 # Run with:
 #   cladefsd --config /etc/cladefs/cladefs.toml
-#   cladefsctl --config /etc/cladefs/cladefs.toml list
+#   cladefsctl --config /etc/cladefs/cladefs.toml cells
 #   cladefs-gc --config /etc/cladefs/cladefs.toml
+#
+# Secrets (AWS_*, GOOGLE_*, AZURE_*, CLADEFS_MASTER_KEY_FILE,
+# CLADEFS_KMS_OPENBAO_TOKEN_FILE, CLADEFSD_BUCKET_<N>_*) and the optional
+# per-boot placement fencing token (`CLADEFSD_TOKEN`) are injected via the
+# environment or systemd `LoadCredential=`. Cluster/bucket invariants
+# (identity, bucket registry including KMS / master_key_id pin, and format
+# ratchet) live in the bucket itself (set at `format-bucket` / `add-bucket`).
 
 [daemon]
 vm_socket = "/run/cladefsd/vm.sock"
 control_socket = "/run/cladefsd/control.sock"
 tenants_dir = "/run/cladefsd/tenants"
+# Placement fencing token (or omit here and inject via --token / CLADEFSD_TOKEN).
 token = 1
 drain_secs = 60
+# Optional pager Tokio worker thread count (1..=32; default scales with CPU count).
+# pager_threads = 6
 
 [bucket]
 url = "s3://my-cladefs-bucket/prod"
 upload_memory = "512MiB"
+# upload_interval_secs = 1
+# zstd_level = 3
+# Optional bucket Tokio worker thread count (1..=64; default scales with CPU count).
+# threads = 8
 
-# Optional per-bucket overrides (replaces CLADEFSD_BUCKET_<N>_*):
+# Optional per-bucket overrides (non-secret routing/options; secrets stay in CLADEFSD_BUCKET_<N>_*):
 # [buckets.2]
 # AWS_REGION = "eu-west-1"
-# CLADEFS_KMS = "aws-kms://eu-west-1"
+# CLADEFS_KMS = "aws-kms://eu-west-1?key=alias/cladefs-tenant-{tenant}"
+
+# Optional appendable zonal Fast WAL object store (doc-29; S3 Express One Zone directory bucket):
+# [fast_wal]
+# bucket = "s3://my-bucket--use1-az4--x-s3/wal"
+# allowed_buckets = ["s3://my-bucket--use1-az6--x-s3/wal"]
+# large_extent_bytes = "256KiB"
 
 [kms]
-url = "aws-kms://us-east-1"
-# Or bucket KMS with a local master key file:
+# Must match the home bucket's pinned `kms` recorded at `format-bucket` / `add-bucket` time.
+url = "aws-kms://us-east-1?key=alias/cladefs-tenant-{tenant}"
+# Or bucket KMS with a master key file (never inline secret keys in TOML; or use
+# systemd LoadCredential + CLADEFS_MASTER_KEY_FILE=%d/master-key):
 # master_key_file = "/etc/cladefs/master.key"
+# openbao_token_file = "/run/credentials/cladefsd.service/openbao-token"
+# Trust allowlists for external KMS URLs recorded on member buckets in the registry:
+# allowed_hosts = ["vault.internal:8200"]
+# allowed_gcp_projects = ["my-kms-project"]
+# allowed_aws_accounts = ["123456789012"]
+# allow_local = false
 
 [memory]
 # Omit `bytes` to govern dynamically from free host/cgroup memory (recommended on VM hosts;
@@ -76,16 +104,14 @@ peers = ["10.0.0.2:9185", "10.0.0.3:9185"]
 tls_dir = "/etc/cladefs/peer-tls"
 migration_idle_secs = 300
 
-# Optional host FUSE mount served by cladefsd on the same control socket:
-# [mount]
-# mountpoint = "/mnt/cladefs"
-# allow_other = false
-
 [telemetry]
 metrics = "127.0.0.1:9184"
 zpages = "127.0.0.1:9184"
 log_level = "info"
-log_format = "text"
+log_format = "json"
+# traces = "otlp"
+# stats_file = "/var/log/cladefsd/stats.txt"
+# read_traces_dir = "/var/log/cladefsd/read-traces"
 
 [ctl]
 timeout_secs = 60
@@ -94,3 +120,9 @@ timeout_secs = 60
 every_secs = 300
 at_once = 16
 lease_secs = 600
+# metrics_file = "/var/lib/node_exporter/textfile_collector/cladefs-gc.prom"
+# report_file = "/var/log/cladefs-gc/report.json"
+# max_delete_objects = 100000
+# max_delete_bytes = "500GiB"
+# max_requests_per_second = 500.0
+# max_refused_passes = 3

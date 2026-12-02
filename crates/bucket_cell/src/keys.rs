@@ -1478,11 +1478,15 @@ impl CachingKms {
             }
         });
         let mut wrapped = Vec::new();
-        let mut failed = None;
+        let mut failed: Option<kms::Error> = None;
         for answer in futures::future::join_all(wraps).await {
             match answer {
                 Ok(kek) => wrapped.push(kek),
-                Err(error) => failed = Some(error),
+                // Preserve any revoking error (`Revoked`/`Destroyed`/`NoSuchTenant`) over
+                // transient failures elsewhere in the batch so a pool refill never drops a
+                // revocation (board 14811).
+                Err(error) if !failed.as_ref().is_some_and(revokes) => failed = Some(error),
+                Err(_) => {}
             }
         }
         match failed {
@@ -3750,7 +3754,6 @@ mod tests {
     /// KMS (a throttle, a timeout) logs the failure and drops the revocation, the pool kept, cells
     /// made from it and forks inheriting the tenant's keys as before.
     #[test]
-    #[ignore = "board 14811: a pool refill's revocation is lost when a later wrap of its batch fails otherwise"]
     fn refills_hearing_a_revocation_amid_failures_drop_the_pool() {
         let dir = tempfile::tempdir().unwrap();
         let inner = LocalKms::open(dir.path().join("kms")).unwrap();

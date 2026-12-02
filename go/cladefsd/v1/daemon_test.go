@@ -48,8 +48,6 @@ func daemon(t *testing.T, dir string) *cladefsdv1.Client {
 		"token = 1\n" +
 		"\n[bucket]\n" +
 		`url = "memory:///cells"` + "\n" +
-		"\n[kms]\n" +
-		`master_key = "7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e"` + "\n" +
 		"\n[memory]\n" +
 		`bytes = "64 MiB"` + "\n" +
 		"\n[[disks]]\n" +
@@ -59,6 +57,7 @@ func daemon(t *testing.T, dir string) *cladefsdv1.Client {
 		t.Fatal(err)
 	}
 	command := exec.Command(binary, "--config", configPath)
+	command.Env = append(os.Environ(), "CLADEFS_MASTER_KEY=7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e7e")
 	command.Stderr = os.Stderr
 	if err := command.Start(); err != nil {
 		t.Fatal(err)

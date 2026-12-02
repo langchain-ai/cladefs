@@ -364,8 +364,12 @@ impl ArenaState {
     /// depopulated, board 14629) is punched, in case anything put pages there, but makes no room:
     /// a spare never, nor counted as being punched.
     pub(super) fn free(&mut self, run: Run, keep: bool, populated: bool) -> Freed {
-        self.relief.exhausted = false;
-        self.relief.backoff.clear();
+        // An unpopulated placed run makes no room; leave exhaustion and empty-pass backoff intact
+        // (board 14820).
+        if populated {
+            self.relief.exhausted = false;
+            self.relief.backoff.clear();
+        }
         let slot = &mut self.slots[run.slab as usize];
         if run.pages == self.pps {
             assert!(matches!(slot, Slot::Whole), "slab {} freed, not whole", run.slab);

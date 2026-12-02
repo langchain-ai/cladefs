@@ -50,20 +50,39 @@ fn daemon(dir: &Path, bucket: &Path, peers: Option<&[String]>) -> Daemon {
     let (vms, control, stats) =
         (dir.join("cladefsd.sock"), dir.join("control.sock"), dir.join("stats"));
     let [metrics, _] = addresses();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
-    command
-        .arg(&vms)
-        .env("CLADEFSD_METRICS", &metrics)
-        .env("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()))
-        .env("CLADEFSD_TOKEN", "1")
-        .env("CLADEFSD_ROOTS", &disk)
-        .env("CLADEFSD_PART_CACHE", dir.join("cache"))
-        .env("CLADEFSD_STATS", &stats)
-        .env("CLADEFSD_GRPC", &control);
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(vms.clone());
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.daemon.token = Some(1);
+    cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
+    cfg.telemetry.metrics = Some(metrics.clone());
+    cfg.telemetry.stats_file = Some(stats.clone());
+    cfg.disk.part_cache = true;
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: Some("disk0".to_owned()),
+        path: disk,
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
     if let Some(peers) = peers {
-        command.env("CLADEFSD_PEER_ADDRESS", &peers[0]);
-        command.env("CLADEFSD_PEERS", peers.join(","));
+        cfg.peers.address = Some(peers[0].clone());
+        cfg.peers.peers = peers.to_vec();
+        cfg.peers.tls_dir = Some(
+            std::env::var_os("CLADEFSD_PEER_TLS")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| {
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer-tls")
+                }),
+        );
     }
+    let config_path = dir.join("cladefs.toml");
+    std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
+    command.args(["--config", config_path.to_str().unwrap()]);
     let process = KillOnDrop(command.spawn().unwrap());
     let deadline = Instant::now() + Duration::from_secs(30);
     while std::os::unix::net::UnixStream::connect(&vms).is_err() {
@@ -333,24 +352,26 @@ fn peers_are_set_at_runtime() {
     assert_eq!(refused.errno(), Some(cladefs::Errno::ENOTSUP));
 }
 
-/// A part cache budget that is no positive number of bytes stops the daemon at its start, naming
-/// the variable (TASK-406.1).
+/// A part cache budget that is invalid in TOML stops the daemon at its start (TASK-406.1, board 15645).
 #[test]
 fn a_cache_budget_the_daemon_cant_take_stops_it() {
     let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("cladefs.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[daemon]\nvm_socket = {:?}\ntoken = 1\n[bucket]\nurl = {:?}\n[disk]\npart_cache = true\ncache_cap = \"1bogus\"\n[[disks]]\npath = {:?}\n",
+            dir.path().join("cladefsd.sock"),
+            format!("file://{}/", dir.path().display()),
+            dir.path(),
+        ),
+    )
+    .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(dir.path().join("cladefsd.sock"))
-        .env("CLADEFSD_BUCKET", format!("file://{}/", dir.path().display()))
-        .env("CLADEFSD_TOKEN", "1")
-        .env("CLADEFSD_ROOTS", dir.path())
-        .env("CLADEFSD_PART_CACHE", dir.path().join("cache"))
-        .env("CLADEFSD_PART_CACHE_BYTES", "1G")
+        .args(["--config", config_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!output.status.success(), "the daemon started");
     let said = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        said.contains("CLADEFSD_PART_CACHE_BYTES must be a positive number of bytes: \"1G\""),
-        "{said}"
-    );
+    assert!(said.contains("unknown byte size unit") || said.contains("cache_cap"), "{said}");
 }

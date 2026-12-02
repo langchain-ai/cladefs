@@ -52,51 +52,61 @@ pub const INTERVAL: Duration = Duration::from_millis(100);
 /// `CLADEFSD_HEADROOM` bytes, or a sixteenth of the memory the daemon may have, `limit`
 /// ([`limit`]), 1 GiB at least and half of `limit` at most: room for VMs' memory to grow into
 /// between looks, and for the host's own (board 8357).
-pub fn headroom_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
-    match set {
-        Some(bytes) if !bytes.is_empty() => {
-            bytes.parse().map_err(|_| format!("CLADEFSD_HEADROOM is bytes, not {bytes:?}"))
+/// Typed memory governor configuration from TOML `[memory]` (board 15645).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryGovernorConfig {
+    /// Free memory headroom left for VMs and host (`None` = `max(limit / 16, 1 GiB)`, capped at `limit / 2`).
+    pub headroom: Option<u64>,
+    /// Minimum working-set floor kept before declaring the host full (`None` = `limit / 8`).
+    pub floor: Option<u64>,
+    /// Whether VM cgroups are delegated to `cladefsd`'s user instead of holding `CAP_DAC_OVERRIDE`.
+    pub vm_cgroup_delegated: bool,
+}
+
+impl MemoryGovernorConfig {
+    /// Builds a [`MemoryGovernorConfig`] from the TOML `[memory]` section.
+    pub fn from_toml(cfg: &cladefs_config::MemoryConfig) -> Self {
+        Self {
+            headroom: cfg.headroom.map(cladefs_config::ByteSize::bytes),
+            floor: cfg.floor.map(cladefs_config::ByteSize::bytes),
+            vm_cgroup_delegated: cfg.vm_cgroup_delegated.unwrap_or(false),
         }
-        _ => Ok((limit / 16).max(1 << 30).min(limit / 2)),
     }
 }
 
-/// What the governor leaves free of the memory available to the daemon, reading
-/// `CLADEFSD_HEADROOM` ([`headroom_of`]).
-pub fn headroom(limit: u64) -> Result<u64, String> {
-    match node_local::env::var("CLADEFSD_HEADROOM") {
-        Ok(bytes) => headroom_of(limit, Some(&bytes)),
-        // Unset or non-UTF8: use the default headroom for `limit`.
-        Err(_) => headroom_of(limit, None),
+/// Computes the headroom left free of the memory available to the daemon for `limit`.
+pub fn headroom_for(limit: u64, set: Option<u64>) -> u64 {
+    set.unwrap_or_else(|| (limit / 16).max(1 << 30).min(limit / 2))
+}
+
+/// Computes the memory governor's minimum working-set floor for `limit`, rounded down to whole
+/// slabs (at least one slab).
+pub fn floor_for(limit: u64, set: Option<u64>) -> u64 {
+    let bytes = set.unwrap_or(limit / 8);
+    (bytes / SLAB * SLAB).max(SLAB)
+}
+
+pub fn headroom_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
+    match set {
+        Some(bytes) if !bytes.is_empty() => bytes
+            .parse()
+            .map(|b| headroom_for(limit, Some(b)))
+            .map_err(|_| format!("memory.headroom is bytes, not {bytes:?}")),
+        _ => Ok(headroom_for(limit, None)),
     }
 }
 
 /// cladefs: the least the governor leaves the daemon's memory, however little the host has left:
-/// `CLADEFSD_MEMORY_FLOOR` bytes, or an eighth of the memory the daemon may have, `limit`
-/// ([`limit`]), in whole slabs (one slab at least): a viable shared DAX cache working-set floor
-/// for every VM on the host (e.g. ~3.5 GiB on a 28 GiB host, 8 GiB on a 64 GiB host; previously
-/// `limit / 64` = 443 MiB on 28 GiB, which caused a DAX refault death spiral when sibling VMs
-/// grew anonymous RAM). Of the cgroup's limit, not the host's, where that is less: a floor past
-/// what the cgroup holds would have its OOM killer end what relief would have shrunk (board 5662,
-/// board 8357).
+/// `[memory].floor` bytes, or an eighth of the memory the daemon may have, `limit`
+/// ([`limit`]), in whole slabs (one slab at least).
 pub fn floor_of(limit: u64, set: Option<&str>) -> Result<u64, String> {
     let bytes = match set {
         Some(bytes) if !bytes.is_empty() => {
-            bytes.parse().map_err(|_| format!("CLADEFSD_MEMORY_FLOOR is bytes, not {bytes:?}"))?
+            Some(bytes.parse().map_err(|_| format!("memory.floor is bytes, not {bytes:?}"))?)
         }
-        _ => limit / 8,
+        _ => None,
     };
-    Ok((bytes / SLAB * SLAB).max(SLAB))
-}
-
-/// cladefs: the least the governor leaves the daemon's memory, reading `CLADEFSD_MEMORY_FLOOR`
-/// ([`floor_of`]).
-pub fn floor(limit: u64) -> Result<u64, String> {
-    match node_local::env::var("CLADEFSD_MEMORY_FLOOR") {
-        Ok(bytes) => floor_of(limit, Some(&bytes)),
-        // Unset or non-UTF8: use the default floor for `limit`.
-        Err(_) => floor_of(limit, None),
-    }
+    Ok(floor_for(limit, bytes))
 }
 
 /// cladefs: the memory the daemon may have: the host's, `total`, or, if less, the least limit of
@@ -171,6 +181,24 @@ pub(super) struct State {
 /// memory was under its floor ([`allowance`]), so that the daemon makes no cell more (board 5662).
 pub(super) fn full_on(daemon: &Daemon) -> bool {
     daemon.governor.full.load(Ordering::Relaxed)
+}
+
+/// Whether speculative `ExtentCache` lookahead (e.g. `BlockDevice` sequential node lookahead,
+/// board 15559) is permitted on `daemon`: immediately suppressed whenever the memory governor
+/// reports full, pressured, or refault-thrashing.
+#[cfg_attr(any(not(target_os = "linux"), madsim), allow(dead_code))]
+pub(crate) fn lookahead_allowed_on(daemon: &Daemon) -> bool {
+    let g = &daemon.governor;
+    !g.full.load(Ordering::Relaxed)
+        && !g.pressured.load(Ordering::Relaxed)
+        && !g.thrashing.load(Ordering::Relaxed)
+}
+
+/// Test-only helper to toggle memory pressure on `daemon.governor` for lookahead suppression tests
+/// (board 15559).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_pressured_for_test(daemon: &Daemon, pressured: bool) {
+    daemon.governor.pressured.store(pressured, Ordering::Relaxed);
 }
 
 /// cladefs: whether the process's default daemon's host is full.
@@ -356,7 +384,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
 /// Reads and parses a Linux PSI file (`/proc/pressure/memory` or `<cgroup>/memory.pressure`).
 /// Missing or unsupported PSI (kernels without `CONFIG_PSI`) returns `None`.
 #[cfg(target_os = "linux")]
-fn read_psi(path: &std::path::Path) -> Option<MemoryPressure> {
+pub(crate) fn read_psi(path: &std::path::Path) -> Option<MemoryPressure> {
     // Missing or unsupported PSI on kernels without CONFIG_PSI (or restricted cgroups): fall back
     // to watermark-based governance rather than failing the governor tick.
     let text = std::fs::read_to_string(path).ok()?;
@@ -556,14 +584,21 @@ pub const VM_RECLAIM_PSI_LIMIT_BPS: u32 = 100;
 pub const VM_RECLAIM_MIN_SWAP_FREE: u64 = 256 << 20;
 
 /// Maximum total bytes requested across all VM cgroups in one 1-second proactive reclaim pass
-/// (128 MiB/s), further bounded by the current host headroom deficit (`headroom - available`).
-pub const VM_RECLAIM_PASS_MAX: u64 = 128 << 20;
+/// (512 MiB/s), further bounded by the current host watermark deficit (`watermark - available`).
+/// Sized so rapid multi-VM spawn bursts compress cold guest pages into zram before `allowance()`
+/// trips `host full`.
+pub const VM_RECLAIM_PASS_MAX: u64 = 512 << 20;
 
 /// Maximum bytes requested per VM cgroup per proactive reclaim pass (64 MiB/s).
 pub const VM_RECLAIM_STEP_MAX: u64 = 64 << 20;
 
 /// Minimum non-zero reclaim step worth writing to `memory.reclaim` (4 MiB).
 pub const VM_RECLAIM_STEP_MIN: u64 = 4 << 20;
+
+/// Resident memory floor per VM cgroup below which proactive TMO reclaim stops (32 MiB): leaves
+/// the active guest kernel + agent hot working set uncompressed in RAM and avoids continuous
+/// re-reclaim CPU churn once cold pages have already moved to zram.
+pub const VM_RECLAIM_MIN_RESIDENT: u64 = 32 << 20;
 
 /// Minimum interval between budgeted background `cachestat(2)` cold-part harvesting scans.
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -600,8 +635,19 @@ pub fn vm_reclaim_swap_reserve(host_swap_total: u64) -> u64 {
     (host_swap_total / 8).max(VM_RECLAIM_MIN_SWAP_FREE)
 }
 
+/// Host `MemAvailable` watermark below which proactive TMO VM `memory.reclaim` nudges cold guest
+/// pages into swap/zram: equals `headroom` when `cladefsd` already holds at least
+/// `floor + floor / 4`, and rises by the remaining `floor` exit-band deficit when `held` is
+/// smaller (such as high-density shared-DAX hosts where many VMs share one rootfs) so cold VM
+/// pages are compressed into zram before `allowance()` trips `host full`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn vm_reclaim_watermark(headroom: u64, floor: u64, held: u64) -> u64 {
+    let floor_exit_band = floor.saturating_add(floor / 4);
+    headroom.saturating_add(floor_exit_band.saturating_sub(held))
+}
+
 /// Total bytes proactive VM reclaim may request in one 1-second pass: bounded by the current
-/// headroom deficit (`headroom - host_available`) and [`VM_RECLAIM_PASS_MAX`].
+/// watermark deficit (`watermark - host_available`) and [`VM_RECLAIM_PASS_MAX`].
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn vm_reclaim_pass_budget(headroom: u64, host_available: u64) -> u64 {
     let deficit = headroom.saturating_sub(host_available).min(VM_RECLAIM_PASS_MAX);
@@ -636,7 +682,8 @@ pub fn vm_reclaim_target(
         Some(max) => max.saturating_sub(vm.swap_current_bytes),
         None => u64::MAX,
     };
-    let vm_share = vm.current_bytes / 8;
+    let above_floor = vm.current_bytes.saturating_sub(VM_RECLAIM_MIN_RESIDENT);
+    let vm_share = (vm.current_bytes / 8).min(above_floor);
     let raw = max_step.min(host_room).min(cgroup_swap_room).min(vm_share);
     let aligned = (raw / SLAB).saturating_mul(SLAB);
     if aligned < VM_RECLAIM_STEP_MIN { 0 } else { aligned }
@@ -719,10 +766,10 @@ pub fn shares(target: u64, tenants: &[(u64, u64)]) -> Vec<(u64, u64)> {
 /// configuration.
 /// cladefs: a supervised service on the daemon's runtime ([`super::run::service`]), as its shrinks
 /// wait for the pages they evict holding no thread (board 2946).
-pub(super) fn start_on(daemon: &Arc<Daemon>) -> Result<(), String> {
+pub(super) fn start_on(daemon: &Arc<Daemon>, cfg: MemoryGovernorConfig) -> Result<(), String> {
     let host = host_memory().map_err(|err| format!("reading the host's memory: {err}"))?;
     let limit = limit(host.total);
-    let (headroom, floor) = (headroom(limit)?, floor(limit)?);
+    let (headroom, floor) = (headroom_for(limit, cfg.headroom), floor_for(limit, cfg.floor));
     // cladefs: its host's support checked by the doctor before the daemon started (board 14217).
     daemon.governor.floor.store(floor, Ordering::Relaxed);
     // Unify periodic memory governance with reactive slab relief onto one OS eviction thread
@@ -760,7 +807,10 @@ pub(super) fn start_on(daemon: &Arc<Daemon>) -> Result<(), String> {
 /// plus either `CAP_DAC_OVERRIDE` or explicit `CLADEFSD_VM_CGROUP_DELEGATED=1` when VM cgroups are
 /// delegated to the daemon's user. Each check's name, and what it found, or what is wrong.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn governed_checks(floor: u64) -> Vec<(&'static str, Result<String, String>)> {
+pub fn governed_checks(
+    floor: u64,
+    vm_cgroup_delegated: bool,
+) -> Vec<(&'static str, Result<String, String>)> {
     let cachestat = cladefs_core::slabs::require_cachestat()
         .map(|()| "cachestat(2) works".to_owned())
         .map_err(|err| format!("{err} (Linux 6.5 or later)"));
@@ -783,10 +833,8 @@ pub fn governed_checks(floor: u64) -> Vec<(&'static str, Result<String, String>)
                  `cladefsd --setup-host` to provision zram or configure swap"
             )),
         });
-    let delegated = node_local::env::var("CLADEFSD_VM_CGROUP_DELEGATED")
-        .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
-    let reclaim = match delegated {
-        true => Ok("VM cgroups delegated (CLADEFSD_VM_CGROUP_DELEGATED)".to_owned()),
+    let reclaim = match vm_cgroup_delegated {
+        true => Ok("VM cgroups delegated ([memory].vm_cgroup_delegated)".to_owned()),
         false => std::fs::read_to_string("/proc/self/status")
             .map_err(|err| format!("reading /proc/self/status: {err}"))
             .and_then(|status| match has_cap_dac_override(&status) {
@@ -794,7 +842,7 @@ pub fn governed_checks(floor: u64) -> Vec<(&'static str, Result<String, String>)
                 false => Err("missing CAP_DAC_OVERRIDE for proactive VM memory.reclaim (set \
                      AmbientCapabilities=CAP_CHOWN CAP_FOWNER CAP_KILL CAP_DAC_OVERRIDE, or \
                      delegate VM cgroups to the daemon user and set \
-                     CLADEFSD_VM_CGROUP_DELEGATED=1)"
+                     [memory].vm_cgroup_delegated = true)"
                     .to_owned()),
             }),
     };
@@ -841,8 +889,9 @@ fn cgroup2_writable() -> Result<String, String> {
 
 /// Governed mode's prerequisites, as [`governed_checks`] finds them: the first failing.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn require_host_support(floor: u64) -> Result<(), String> {
-    match governed_checks(floor).into_iter().find(|(_, found)| found.is_err()) {
+pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(), String> {
+    match governed_checks(floor, vm_cgroup_delegated).into_iter().find(|(_, found)| found.is_err())
+    {
         Some((check, Err(err))) => Err(format!("memory governor: {check}: {err}")),
         _ => Ok(()),
     }
@@ -850,10 +899,11 @@ pub fn require_host_support(floor: u64) -> Result<(), String> {
 
 /// Idempotent root pre-start host setup (`cladefsd --setup-host`, e.g. systemd
 /// `ExecStartPre=+/usr/local/bin/cladefsd --setup-host`): verifies `cachestat(2)`, enables MGLRU
-/// and sets `min_ttl_ms` if zero, and provisions a zstd zram swap device (`MemTotal / 2`) if host
-/// swap is below the governed floor.
+/// and sets `min_ttl_ms` if zero, and provisions a zstd zram swap device sized to `MemTotal`
+/// (zero physical RAM used until pages compress into it at ~4–5×) if host swap is below the
+/// governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
-pub fn setup_host() -> Result<(), String> {
+pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     use std::process::Command;
 
     struct ZramCleanup(Option<u32>);
@@ -892,7 +942,7 @@ pub fn setup_host() -> Result<(), String> {
         .map_err(|err| format!("setup-host: reading /proc/meminfo: {err}"))?;
     let (total, _) = meminfo_of(&meminfo)
         .ok_or_else(|| "setup-host: /proc/meminfo missing MemTotal/MemAvailable".to_owned())?;
-    let required = floor(limit(total))?;
+    let required = floor_for(limit(total), floor);
     let swap_total = swap_total_of(&meminfo);
     if swap_total >= required {
         log::info!(
@@ -932,9 +982,11 @@ pub fn setup_host() -> Result<(), String> {
         }
     }
 
-    // Reserve one extra slab above `required` so `mkswap`'s swap header page never leaves
+    // Size logical zstd zram to `MemTotal` (zero physical RAM until swapped into; at ~4.5x
+    // compression this holds hundreds to 1,000+ cold VM working sets in ~20% physical RAM),
+    // reserving at least one extra slab above `required` so `mkswap`'s header never leaves
     // `SwapTotal` one page short of `floor`.
-    let disksize = ((total / 2) / SLAB * SLAB).max(required.saturating_add(SLAB));
+    let disksize = (total / SLAB * SLAB).max(required.saturating_add(SLAB));
     let size_path = sys_dev.join("disksize");
     std::fs::write(&size_path, format!("{disksize}\n")).map_err(|err| {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())
@@ -964,7 +1016,7 @@ pub fn setup_host() -> Result<(), String> {
 /// Starts the process's default daemon's memory governor.
 #[cfg(not(madsim))]
 pub fn start() -> Result<(), String> {
-    start_on(Daemon::process())
+    start_on(Daemon::process(), MemoryGovernorConfig::default())
 }
 
 /// Part refaults/sec at or above which the governor considers the extent cache actively thrashing
@@ -1303,8 +1355,10 @@ impl GovernorLoop {
                 self.last_vm_reclaim = now;
                 // Budget proactive VM reclaim strictly from raw host `MemAvailable`,
                 // never `cladefsd`'s own cgroup limit (swapping sibling VMs cannot free
-                // room inside `cladefsd`'s cgroup).
-                let pass_budget = vm_reclaim_pass_budget(self.headroom, sample.host_available);
+                // room inside `cladefsd`'s cgroup). Raise the watermark when `held < floor`
+                // so cold VM pages compress into zram before `allowance()` trips `host full`.
+                let watermark = vm_reclaim_watermark(self.headroom, self.floor, held);
+                let pass_budget = vm_reclaim_pass_budget(watermark, sample.host_available);
                 if pass_budget > 0
                     && sample.host_swap_free > vm_reclaim_swap_reserve(sample.host_swap_total)
                 {
@@ -1422,7 +1476,7 @@ fn spawn_vm_reclaim(
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
+pub(crate) fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
     // Missing cgroup file (process exited or memory controller absent): skip this cgroup.
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -1440,7 +1494,7 @@ fn read_cgroup_limit(path: &std::path::Path) -> Option<Option<u64>> {
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> {
+pub(crate) fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> {
     let mut dir = leaf.to_path_buf();
     let mut tightest: Option<u64> = None;
     loop {
@@ -1540,6 +1594,11 @@ fn reclaim_connected_vms(
     if eligible.is_empty() {
         return;
     }
+    // Reclaim the largest resident cold VMs first so every pass trims the biggest
+    // un-reclaimed working sets rather than repeatedly hitting only the first few peers.
+    eligible.sort_unstable_by(|a, b| {
+        b.2.current_bytes.cmp(&a.2.current_bytes).then_with(|| a.0.cmp(b.0))
+    });
 
     let per_vm_cap =
         (pass_budget / eligible.len() as u64).clamp(VM_RECLAIM_STEP_MIN, VM_RECLAIM_STEP_MAX);
@@ -1595,20 +1654,29 @@ fn reclaim_connected_vms(
                 remaining_budget = remaining_budget.saturating_sub(reclaimed);
                 host_swap_free = host_swap_free.saturating_sub(reclaimed);
                 any_progress = true;
-                daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
+                if actual_reclaimed >= target / 2 {
+                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
+                } else {
+                    // Low net resident/swap delta (VM actively allocating/refaulting): apply a
+                    // brief cooldown so we don't churn zram every second on an active VM.
+                    record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
+                }
             }
             // Linux memory.reclaim returns EAGAIN when reclaim stopped short of the full target
             // (including 0 bytes reclaimed) and EINTR if interrupted by a signal. Count only
-            // measured progress and back off exponentially on 0-byte passes so we never spin.
+            // measured progress and back off exponentially on 0-byte or low-yield passes so we
+            // never spin.
             Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
                 if actual_reclaimed > 0 {
                     daemon.governor.vm_reclaim_bytes.fetch_add(actual_reclaimed, Ordering::Relaxed);
                     remaining_budget = remaining_budget.saturating_sub(actual_reclaimed);
                     host_swap_free = host_swap_free.saturating_sub(actual_reclaimed);
                     any_progress = true;
-                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
-                } else {
+                }
+                if actual_reclaimed < target / 2 {
                     record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
+                } else {
+                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
                 }
             }
             Err(err) => {

@@ -82,7 +82,11 @@ fn mincore(at: *mut u8) -> u8 {
 fn guest_ram_follows_its_host_mapping_once_mapped_anew() {
     let (vm, vcpus) = Vm::new(64 << 20, Platform::Bare, 1, Ram::Anonymous).expect("the VM");
     let page = |i: u64| RAM_ADDR + (1 << 20) + i * crate::sys::page_size() as u64;
-    let host = |i: u64| vm.guest_memory().get_host_address(GuestAddress(page(i))).unwrap();
+    let host = |i: u64| {
+        vm.guest_memory()
+            .with_mapped(|m| m.get_host_address(GuestAddress(page(i))).unwrap())
+            .unwrap()
+    };
     let mut ops =
         dynasmrt::VecAssembler::<dynasmrt::aarch64::Aarch64Relocation>::new(RAM_ADDR as usize);
     // x0: the report's address; x1: page A, x2: page B.
@@ -149,7 +153,6 @@ fn guest_ram_follows_its_host_mapping_once_mapped_anew() {
 /// `GuestRam::rebind` nor wedge the vCPU in an infinite `ExitKind::AccessRetried` loop when
 /// accessed by the guest.
 #[test]
-#[ignore = "board 15102: GuestRam::map(Backing::None) maps PROT_NONE as RWX in HVF"]
 fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
     let size = 64 << 20;
     let page_size = crate::sys::page_size() as u64;
@@ -176,17 +179,35 @@ fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
     // SAFETY: vCPU is not running yet.
     unsafe { ram.map(target_offset, page_size, ram::Backing::None) }.expect("map Backing::None");
 
+    // Host reads/writes to the Backing::None hole must fail cleanly rather than crashing with SIGSEGV
+    // (review 366 #2153).
+    let mut probe = [0u8; 8];
+    assert!(
+        vm.read_memory(target_ipa, &mut probe).is_err(),
+        "host read of Backing::None must fail"
+    );
+    assert!(vm.write_memory(target_ipa, &probe).is_err(), "host write of Backing::None must fail");
+
     std::thread::scope(|scope| {
         scope.spawn(|| {
             let mut vcpus = vcpus;
             let vcpu = &mut vcpus[0];
             let boot = BootCpu { pc: RAM_ADDR, x: [REPORT, target_ipa, 0, 0] };
             vcpu.set_boot_cpu(&boot).unwrap();
+            let target_hex = format!("{target_ipa:#x}");
             let mut retries = 0u32;
             for _ in 0..100 {
                 match vcpu.run_once() {
                     Ok(Exit::Handled(ExitKind::AccessRetried)) => {
                         retries += 1;
+                    }
+                    Ok(Exit::Interrupted) => {}
+                    Err(Error::AccessRefused(msg)) => {
+                        assert!(
+                            msg.contains(&target_hex),
+                            "AccessRefused should name {target_hex}, got: {msg}"
+                        );
+                        return;
                     }
                     Ok(Exit::MmioWrite { addr, data }) if addr == REPORT => {
                         let got = u64::from_le_bytes(data.try_into().expect("8 bytes"));
@@ -195,18 +216,11 @@ fn guest_ram_backing_none_must_not_panic_or_hang_vcpu() {
                              instead of faulting!"
                         );
                     }
-                    Err(e) => {
-                        // A clean error (e.g. AccessRefused) terminates instead of spinning forever.
-                        eprintln!("cleanly stopped with error: {e}");
-                        return;
-                    }
-                    Ok(Exit::Done(reason)) => {
-                        eprintln!("exited with Done({reason:?})");
-                        return;
-                    }
-                    Ok(_) => {
-                        eprintln!("exited with other Ok exit");
-                        return;
+                    other => {
+                        panic!(
+                            "expected Error::AccessRefused for {target_hex}, got: {:?}",
+                            other.map(|_| "Ok(Exit)")
+                        );
                     }
                 }
             }

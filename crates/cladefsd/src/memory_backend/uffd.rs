@@ -26,8 +26,13 @@ const UFFDIO_WRITEPROTECT: u64 = ioc(IOC_READ_WRITE, 0x06, size_of::<WriteProtec
 const UFFDIO_CONTINUE: u64 = ioc(IOC_READ_WRITE, 0x07, size_of::<Continue>());
 /// `UFFDIO_REGISTER_MODE_WP`.
 const UFFDIO_REGISTER_MODE_WP: u64 = 1 << 1;
+/// `UFFDIO_COPY_MODE_DONTWAKE`: install the copy without waking parked fault waiters (caller wakes
+/// explicitly via [`Uffd::wake`] only after final health checks succeed; review 398 finding 2431).
+const UFFDIO_COPY_MODE_DONTWAKE: u64 = 1 << 0;
 /// `UFFDIO_COPY_MODE_WP`: the page installed write-protected.
 const UFFDIO_COPY_MODE_WP: u64 = 1 << 1;
+/// `UFFDIO_CONTINUE_MODE_DONTWAKE`: install the file page without waking parked fault waiters.
+const UFFDIO_CONTINUE_MODE_DONTWAKE: u64 = 1 << 0;
 /// `UFFDIO_CONTINUE_MODE_WP`: the file page installed write-protected.
 const UFFDIO_CONTINUE_MODE_WP: u64 = 1 << 1;
 /// `UFFDIO_WRITEPROTECT_MODE_WP`: arm write-protection (clear when 0).
@@ -222,11 +227,31 @@ impl Uffd {
     /// Write-protected if `protected`, so a disk's first store faults and marks the page dirty
     /// (board 14870).
     pub fn continue_(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
-        let mut arg = Continue {
-            range: Range { start, len },
-            mode: if protected { UFFDIO_CONTINUE_MODE_WP } else { 0 },
-            mapped: 0,
-        };
+        self.continue_inner(start, len, protected, false)
+    }
+
+    /// Like [`Uffd::continue_`], but sets `UFFDIO_CONTINUE_MODE_DONTWAKE` so waiting threads stay
+    /// parked until the caller explicitly invokes [`Uffd::wake`] after final health validation
+    /// (review 398 finding 2431).
+    pub fn continue_dontwake(&self, start: u64, len: u64, protected: bool) -> std::io::Result<()> {
+        self.continue_inner(start, len, protected, true)
+    }
+
+    fn continue_inner(
+        &self,
+        start: u64,
+        len: u64,
+        protected: bool,
+        dontwake: bool,
+    ) -> std::io::Result<()> {
+        let mut mode = 0;
+        if dontwake {
+            mode |= UFFDIO_CONTINUE_MODE_DONTWAKE;
+        }
+        if protected {
+            mode |= UFFDIO_CONTINUE_MODE_WP;
+        }
+        let mut arg = Continue { range: Range { start, len }, mode, mapped: 0 };
         self.ioctl(UFFDIO_CONTINUE, (&mut arg as *mut Continue).cast())
     }
 
@@ -260,13 +285,32 @@ impl Uffd {
     /// `protected`, in a range registered so: a disk's, whose writes the kernel tracks (board
     /// 14870), where an unprotected copy would be taken for one the guest wrote.
     pub fn copy(&self, start: u64, bytes: &[u8], protected: bool) -> std::io::Result<()> {
-        let mut arg = Copy {
-            dst: start,
-            src: bytes.as_ptr() as u64,
-            len: bytes.len() as u64,
-            mode: if protected { UFFDIO_COPY_MODE_WP } else { 0 },
-            copy: 0,
-        };
+        self.copy_inner(start, bytes, protected, false)
+    }
+
+    /// Like [`Uffd::copy`], but sets `UFFDIO_COPY_MODE_DONTWAKE` so parked readers remain blocked
+    /// until the caller explicitly calls [`Uffd::wake`] after final health validation (review 398
+    /// finding 2431).
+    pub fn copy_dontwake(&self, start: u64, bytes: &[u8], protected: bool) -> std::io::Result<()> {
+        self.copy_inner(start, bytes, protected, true)
+    }
+
+    fn copy_inner(
+        &self,
+        start: u64,
+        bytes: &[u8],
+        protected: bool,
+        dontwake: bool,
+    ) -> std::io::Result<()> {
+        let mut mode = 0;
+        if dontwake {
+            mode |= UFFDIO_COPY_MODE_DONTWAKE;
+        }
+        if protected {
+            mode |= UFFDIO_COPY_MODE_WP;
+        }
+        let mut arg =
+            Copy { dst: start, src: bytes.as_ptr() as u64, len: bytes.len() as u64, mode, copy: 0 };
         self.ioctl(UFFDIO_COPY, (&mut arg as *mut Copy).cast())
     }
 

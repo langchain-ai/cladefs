@@ -1472,28 +1472,47 @@ impl Shard {
         Ok(true)
     }
 
-    fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
+    /// Keeps `bytes` as part `part` of `key`, returning `Ok(true)` iff the part was newly written
+    /// and settled on disk, or `Ok(false)` if already present, busy, mismatched with the cached
+    /// tail generation (checked in both debug and release builds, review 372 #2212/#2219), or
+    /// unable to fit.
+    fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
         let stored = {
             let kept = self.kept.lock().unwrap();
             let stored =
                 kept.objects.get(key).and_then(|object| object.parts.stored.get(part as usize));
-            let Some(&stored) = stored else { return Ok(()) };
+            let Some(&stored) = stored else { return Ok(false) };
             stored
         };
-        debug_assert!(stored.check(bytes).is_ok(), "part {part} of {key}, kept unchecked");
+        let len_usize = usize::try_from(stored.len).unwrap_or(usize::MAX);
+        if bytes.len() != len_usize {
+            log::warn!(
+                "cladefs: skipping part {part} of {key}: buffer len {} != cached tail stored len {}",
+                bytes.len(),
+                stored.len
+            );
+            return Ok(false);
+        }
+        let slice = bytes;
+        if stored.check(slice).is_err() {
+            log::warn!(
+                "cladefs: skipping part {part} of {key}: CRC/length mismatch with cached tail"
+            );
+            return Ok(false);
+        }
         let len = stored.len;
         if len > self.capacity() {
-            return Ok(());
+            return Ok(false);
         }
         let (fits, evicted) = {
             let mut kept = self.kept.lock().unwrap();
-            let Some(object) = kept.objects.get_mut(key) else { return Ok(()) };
+            let Some(object) = kept.objects.get_mut(key) else { return Ok(false) };
             if !object.readable()
                 || object.parts.stored.get(part as usize) != Some(&stored)
                 || object.kept.contains_key(&part)
                 || object.busy.contains_key(&part)
             {
-                return Ok(());
+                return Ok(false);
             }
             object.busy.insert(part, Busy::Writing);
             let (fits, mut evicted) = kept.make_room(self.capacity(), len);
@@ -1507,11 +1526,12 @@ impl Shard {
         };
         let evicting = self.evict(evicted);
         if !fits {
-            return evicting;
+            evicting?;
+            return Ok(false);
         }
-        let written =
-            evicting.and_then(|()| self.files.write(key, stored.offset, &bytes[..len as usize]));
-        self.record_io(self.settle(key, part, written))
+        let written = evicting.and_then(|()| self.files.write(key, stored.offset, slice));
+        self.record_io(self.settle(key, part, written))?;
+        Ok(true)
     }
 
     fn settle(&self, key: &str, part: u64, written: io::Result<()>) -> io::Result<()> {
@@ -1645,10 +1665,23 @@ impl Shard {
                     }
                 }
                 Evicted::Remove { key, rollback } => {
-                    let res = present(self.files.remove_file(&key));
+                    // Pin the parent directory inode BEFORE unlinking so concurrent directory
+                    // pruning + recreation cannot redirect the subsequent fsync onto a replacement
+                    // directory inode (review 394 #2397).
+                    let res = self.files.open_parent_for_remove(&key).and_then(|pinned| {
+                        present(self.files.remove_file(&key))?;
+                        Ok(pinned)
+                    });
                     match res {
-                        Ok(()) => {
-                            if let Err(err) = self.files.prune_empty_parents(&self.files.path(&key))
+                        Ok(pinned) => {
+                            // Sync the pinned parent directory inode and surviving ancestors
+                            // before clearing `kept.removing` so an ordinary eviction cannot
+                            // appear gone to a peer `Cache::adopt` before its unlink is durable
+                            // across power loss (board 15553, review 394 #2397).
+                            if let Err(err) =
+                                self.files.sync_removed_parent(&key, pinned).and_then(|()| {
+                                    self.files.prune_empty_parents(&self.files.path(&key))
+                                })
                             {
                                 self.health.on_io_error(&self.files.dir, &err);
                                 done = done.and(Err(err));
@@ -2440,9 +2473,16 @@ impl Cache {
     /// Keeps `bytes`, the stored bytes of part `part` of the object at `key`, on the shard that
     /// holds its tail.
     pub fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {
+        let _ = self.keep_part_checked(key, part, bytes)?;
+        Ok(())
+    }
+
+    /// Like [`Cache::keep_part`], returning `Ok(true)` only when the part was newly written and
+    /// settled on disk (review 372 #2212/#2219).
+    pub fn keep_part_checked(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<bool> {
         if self.shards.len() == 1 {
             if !self.shards[0].allows_fills() {
-                return Ok(());
+                return Ok(false);
             }
             return self.shards[0].keep_part(key, part, bytes);
         }
@@ -2451,7 +2491,44 @@ impl Cache {
                 return shard.keep_part(key, part, bytes);
             }
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Returns whether both the aggregate cache and the destination shard for `key` (or all
+    /// writable shards when `key` is `None`) remain strictly below `max_pct`% of capacity even
+    /// after adding `extra_bytes` of speculative hydration writes (review 372 #2216).
+    pub fn has_headroom(&self, key: Option<&str>, max_pct: u64, extra_bytes: u64) -> bool {
+        let cap = self.capacity();
+        if cap == 0 {
+            return false;
+        }
+        if self.bytes().saturating_add(extra_bytes).saturating_mul(100)
+            >= cap.saturating_mul(max_pct)
+        {
+            return false;
+        }
+        if let Some(key) = key
+            && self.shards.len() > 1
+        {
+            let target =
+                self.shards.iter().find(|s| s.allows_fills() && s.has_key(key)).or_else(|| {
+                    self.ranked_shards(key, true)
+                        .into_iter()
+                        .map(|idx| &self.shards[idx])
+                        .find(|s| s.allows_fills())
+                });
+            let Some(shard) = target else {
+                return false;
+            };
+            let sc = shard.capacity();
+            if sc == 0
+                || shard.bytes().saturating_add(extra_bytes).saturating_mul(100)
+                    >= sc.saturating_mul(max_pct)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// Takes the object framed whole in the file at `from`, on one of the cache's filesystems, as
@@ -2740,6 +2817,12 @@ struct Files {
     /// The bytes read of its files, an opening's included.
     #[cfg(test)]
     bytes_read: AtomicU64,
+    #[cfg(test)]
+    fail_sync_parent: AtomicBool,
+    #[cfg(test)]
+    sync_parent_calls: AtomicUsize,
+    #[cfg(test)]
+    walk_sync_calls: AtomicUsize,
 }
 
 impl Files {
@@ -2752,6 +2835,12 @@ impl Files {
             cut: None,
             #[cfg(test)]
             bytes_read: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_sync_parent: AtomicBool::new(false),
+            #[cfg(test)]
+            sync_parent_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            walk_sync_calls: AtomicUsize::new(0),
         })
     }
 
@@ -2764,6 +2853,12 @@ impl Files {
             cut: None,
             #[cfg(test)]
             bytes_read: AtomicU64::new(0),
+            #[cfg(test)]
+            fail_sync_parent: AtomicBool::new(false),
+            #[cfg(test)]
+            sync_parent_calls: AtomicUsize::new(0),
+            #[cfg(test)]
+            walk_sync_calls: AtomicUsize::new(0),
         }
     }
 
@@ -2801,10 +2896,13 @@ impl Files {
     }
 
     /// Finds the objects in the files under `rel`, removing files of none, and directories left
-    /// empty. Returns whether there is any.
+    /// empty, syncing every walked directory post-order so any unsynced unlink from before a
+    /// daemon restart is durable before the shard omits that key from `may_hold` (review 394
+    /// #2396). Returns whether there is any.
     fn walk(&self, rel: &Path, found: &mut Vec<(String, Found)>) -> io::Result<bool> {
         let mut any = false;
-        for entry in host_fs::read_dir(self.dir.join(rel))? {
+        let dir = self.dir.join(rel);
+        for entry in host_fs::read_dir(&dir)? {
             let entry = entry?;
             let (rel, kind) = (rel.join(entry.file_name()), entry.file_type()?);
             let path = self.dir.join(&rel);
@@ -2839,6 +2937,9 @@ impl Files {
                 }
             }
         }
+        #[cfg(test)]
+        self.walk_sync_calls.fetch_add(1, Ordering::Relaxed);
+        host_fs::sync_dir(&dir)?;
         Ok(any)
     }
 
@@ -2933,23 +3034,74 @@ impl Files {
         }
     }
 
+    /// Opens `key`'s parent directory before `unlink` so [`Files::sync_removed_parent`] fsyncs the
+    /// exact directory inode that held `key` even if a concurrent prune + create replaces that
+    /// path name (review 394 #2397). Returns `Ok(None)` if the parent directory is already absent.
+    fn open_parent_for_remove(&self, key: &str) -> io::Result<Option<File>> {
+        let path = self.path(key);
+        let parent = path.parent().unwrap_or(&self.dir);
+        match host_fs::File::open(parent) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Syncs the pinned parent directory inode (if opened before unlink) AND every surviving
+    /// ancestor directory up to `self.dir` inclusive so neither an unlink in a concurrently
+    /// pruned-and-recreated directory nor an ancestor `rmdir` can remain unsynced across power
+    /// loss before peers treat the shard as no longer holding `key` (board 15553, review 394
+    /// #2397).
+    fn sync_removed_parent(&self, key: &str, pinned_parent: Option<File>) -> io::Result<()> {
+        #[cfg(test)]
+        {
+            self.sync_parent_calls.fetch_add(1, Ordering::Relaxed);
+            if self.fail_sync_parent.load(Ordering::Relaxed) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+        }
+        let path = self.path(key);
+        let parent = path.parent().unwrap_or(&self.dir);
+        let mut dir = match pinned_parent {
+            Some(file) => {
+                file.sync_all()?;
+                if parent == self.dir {
+                    return Ok(());
+                }
+                match parent.parent() {
+                    Some(ancestor) if ancestor.starts_with(&self.dir) => ancestor,
+                    _ => &self.dir,
+                }
+            }
+            None => parent,
+        };
+        loop {
+            match host_fs::sync_dir(dir) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound && dir != self.dir => {}
+                Err(err) => return Err(err),
+            }
+            if dir == self.dir {
+                return Ok(());
+            }
+            dir = match dir.parent() {
+                Some(ancestor) if ancestor.starts_with(&self.dir) => ancestor,
+                _ => &self.dir,
+            };
+        }
+    }
+
     /// cladefs: removes the file of the object at `key`, if there, durably: its directory synced,
     /// so that a marker settled after ([`SUPERSEDING`]) goes no sooner than it on another disk
     /// (Codex's review, hotbed review 212), then prunes any empty parent directories (board 15051).
     fn remove_durably(&self, key: &str) -> io::Result<()> {
+        let pinned = self.open_parent_for_remove(key)?;
         match self.remove_file(key) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             removed => removed?,
         }
-        let path = self.path(key);
-        let parent = path.parent().unwrap_or(&self.dir);
-        match host_fs::sync_dir(parent) {
-            Err(err) if err.kind() == io::ErrorKind::NotFound && parent != self.dir => {
-                host_fs::sync_dir(&self.dir)?;
-            }
-            synced => synced?,
-        }
-        self.prune_empty_parents(&path)
+        self.sync_removed_parent(key, pinned)?;
+        self.prune_empty_parents(&self.path(key))
     }
 
     /// Moves the file at `from` to be that of the object at `key`, replacing any there.
@@ -5094,6 +5246,132 @@ mod tests {
                 .expect("#2113: recovery must succeed once marker fault clears");
             assert!(!c.shards[1].has_key(OTHER));
             assert!(!c.shards[0].has_superseding_marker(OTHER).unwrap());
+        }
+    }
+
+    /// Board 15553: ordinary eviction must sync the parent directory before clearing `removing`
+    /// (`may_hold`); if `sync_parent` fails, `may_hold` stays true so a peer adoption writes a
+    /// durable superseding marker and a power-loss resurrection of the evicted v1 copy is dropped
+    /// on reopen.
+    #[test]
+    fn ordinary_eviction_syncs_parent_before_peer_adopt_can_skip_marker() {
+        let wal = tempfile::tempdir().unwrap();
+        let d_a = tempfile::tempdir().unwrap();
+        let v1 = Object::noise(OTHER, PART, 61);
+        let v2 = Object::noise(OTHER, PART, 62);
+        let filler = Object::noise("versions/filler", PART, 63);
+        let v1_bytes = v1.part(0).to_vec();
+        let v2_bytes = v2.part(0).to_vec();
+        // Exact budget for one object so adopting `filler` must evict `OTHER` whole (tail + part).
+        let shard_budget = v1.len();
+
+        // 1. Normal ordinary eviction calls `sync_parent` before clearing `removing`.
+        {
+            let host = crate::host::Host::new();
+            let sa = Shard::open_on(&host, d_a.path(), shard_budget).unwrap();
+            assert!(sa.adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+            let before = sa.files.sync_parent_calls.load(Ordering::Relaxed);
+            // Adopting `filler` forces ordinary eviction of `OTHER`.
+            assert!(sa.adopt("versions/filler", &filler.write_to(wal.path())).unwrap());
+            let after = sa.files.sync_parent_calls.load(Ordering::Relaxed);
+            assert!(
+                after > before,
+                "ordinary eviction must sync parent directory before clearing removing"
+            );
+            assert!(!sa.may_hold(OTHER), "durable ordinary eviction clears may_hold");
+        }
+
+        // 2. When `sync_parent` fails during ordinary eviction on shard A, `may_hold(OTHER)`
+        //    must remain true so peer shard B writes a durable superseding marker on `adopt(v2)`
+        //    and a simulated power-loss resurrection of v1 on shard A is dropped on reopen.
+        let d_0 = tempfile::tempdir().unwrap();
+        let d_1 = tempfile::tempdir().unwrap();
+        let (evict_idx, resurrected, v1_disk_bytes) = {
+            let host = crate::host::Host::new();
+            let s0 = Shard::open_on(&host, d_0.path(), 4 * shard_budget).unwrap();
+            let s1 = Shard::open_on(&host, d_1.path(), 4 * shard_budget).unwrap();
+            let score0 = weighted_score(s0.disk_id(), s0.weight(), OTHER);
+            let score1 = weighted_score(s1.disk_id(), s1.weight(), OTHER);
+            let (adopt_idx, evict_idx) = if score0 >= score1 { (0, 1) } else { (1, 0) };
+            let jbod = Cache {
+                shards: vec![s0, s1],
+                total_budget: 8 * shard_budget,
+                versions_rr: AtomicUsize::new(0),
+                marker_locks: new_marker_locks(),
+            };
+            jbod.shards[evict_idx].budget.store(shard_budget, Ordering::Relaxed);
+            assert!(jbod.shards[evict_idx].adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+            let v1_path = jbod.shards[evict_idx].files.path(OTHER);
+            let saved = std::fs::read(&v1_path).unwrap();
+
+            // Inject parent-dir sync failure on `evict_idx` and trigger ordinary eviction of `OTHER`.
+            jbod.shards[evict_idx].files.fail_sync_parent.store(true, Ordering::Relaxed);
+            let err = jbod.shards[evict_idx]
+                .adopt("versions/filler", &filler.write_to(wal.path()))
+                .expect_err("ordinary eviction with failed sync_parent must return Err");
+            assert_eq!(err.raw_os_error(), Some(libc::EIO));
+            assert!(
+                jbod.shards[evict_idx].may_hold(OTHER),
+                "board 15553: failed parent sync during ordinary eviction must keep may_hold true"
+            );
+            assert!(jbod.shards[evict_idx].pending(OTHER));
+
+            // Peer `adopt_idx` adopts v2 while `evict_idx`'s sync still fails so `adopt_idx` must
+            // write a durable superseding marker.
+            assert!(jbod.adopt(OTHER, &v2.write_to(wal.path())).unwrap());
+            assert!(
+                jbod.shards[adopt_idx].has_superseding_marker(OTHER).unwrap(),
+                "board 15553: peer adopt must write durable superseding marker while peer unlink is unsynced"
+            );
+            (evict_idx, v1_path, saved)
+        };
+
+        // Simulate power loss on `evict_idx`: the unsynced unlink of v1 is lost so v1 reappears on
+        // disk at its exact original cache path. Reopening the JBOD cache must drop stale v1 using
+        // the peer's marker and serve v2.
+        std::fs::create_dir_all(resurrected.parent().unwrap()).unwrap();
+        std::fs::write(&resurrected, &v1_disk_bytes).unwrap();
+        let reopened = Cache::open_all(
+            &[d_0.path().to_path_buf(), d_1.path().to_path_buf()],
+            8 * shard_budget,
+        )
+        .unwrap();
+        let got =
+            reopened.part(OTHER, 0).unwrap().expect("v2 must remain cached on adopting shard");
+        assert_eq!(got.as_slice(), v2_bytes.as_slice(), "reopen must serve v2, not stale v1");
+        assert_ne!(got.as_slice(), v1_bytes.as_slice());
+        assert!(
+            !reopened.shards[evict_idx].has_key(OTHER),
+            "stale v1 on evicted shard must be dropped on reopen"
+        );
+        // Review 394 #2396: reopening walks and fsyncs every directory on the shard so any
+        // unsynced unlink before a daemon restart becomes durable before peers omit the key.
+        assert!(
+            reopened.shards[evict_idx].files.walk_sync_calls.load(Ordering::Relaxed) >= 1,
+            "review 394 #2396: Shard::open_on must sync walked directories"
+        );
+
+        // 3. Review 394 #2397: if a parent directory is pruned and recreated between `unlink` and
+        //    `sync_removed_parent`, pinning the original parent fd before unlink ensures the old
+        //    inode AND its surviving ancestors up to `files.dir` are synced.
+        {
+            let d_race = tempfile::tempdir().unwrap();
+            let host = crate::host::Host::new();
+            let shard = Shard::open_on(&host, d_race.path(), 4 * shard_budget).unwrap();
+            assert!(shard.adopt(OTHER, &v1.write_to(wal.path())).unwrap());
+            let obj_path = shard.files.path(OTHER);
+            let parent_dir = obj_path.parent().unwrap().to_path_buf();
+            let pinned = shard.files.open_parent_for_remove(OTHER).unwrap();
+            assert!(pinned.is_some());
+            shard.files.remove_file(OTHER).unwrap();
+            // Simulate another thread pruning the now-empty parent dir and recreating a new dir
+            // inode at the same path before `sync_removed_parent` runs.
+            std::fs::remove_dir(&parent_dir).unwrap();
+            std::fs::create_dir(&parent_dir).unwrap();
+            shard
+                .files
+                .sync_removed_parent(OTHER, pinned)
+                .expect("review 394 #2397: pinned parent fd + ancestor sync must succeed");
         }
     }
 }

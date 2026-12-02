@@ -18,7 +18,7 @@ use tonic::Status;
 use crate::checks;
 use crate::console::Console;
 use crate::proto::{self, MachineState};
-use crate::vmm::{Ended, Vm};
+use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, StartContext, Vm};
 
 /// The most machines machined holds, running or not.
 const MAX_MACHINES: usize = 4096;
@@ -166,11 +166,17 @@ struct Entries {
 /// Every machine.
 pub(crate) struct Machines {
     images: PathBuf,
-    /// The helper binary each machine's VM runs in (`crate::helper`).
+    /// The VMM binary each machine runs in (`firecracker` on Linux, `machined-vm` on macOS).
     helper: PathBuf,
-    /// Where the daemon serves helpers, as VM processes (its VM-process wire).
+    #[cfg(target_os = "linux")]
+    state: PathBuf,
+    /// Where the daemon serves VM processes (its VM-process wire).
     cladefs_socket: PathBuf,
     vsock_dir: PathBuf,
+    #[cfg(target_os = "linux")]
+    cladefs: Option<libcladefs::Daemon>,
+    #[cfg(target_os = "linux")]
+    cgroup_base: Option<PathBuf>,
     entries: Mutex<Entries>,
     /// The next vsock socket's number.
     next_socket: AtomicU32,
@@ -194,6 +200,7 @@ impl Machines {
         helper: &Path,
         state: &Path,
         cladefs: libcladefs::Daemon,
+        #[cfg(target_os = "linux")] cgroup_base: Option<PathBuf>,
     ) -> io::Result<Self> {
         use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
         if !images.is_dir() {
@@ -205,7 +212,7 @@ impl Machines {
         if !helper.is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("the helper binary {} is not there", helper.display()),
+                format!("the VMM binary {} is not there", helper.display()),
             ));
         }
         match std::fs::DirBuilder::new().mode(0o700).create(state) {
@@ -236,18 +243,47 @@ impl Machines {
             ));
         }
         fresh(&vsock_dir)?;
+        #[cfg(target_os = "linux")]
+        fresh(&state.join("fc"))?;
         // Beside the vsock sockets, in a directory only machined's user may enter, made afresh.
         let cladefs_socket = vsock_dir.join("cladefs");
         cladefs.serve_vm_processes(&cladefs_socket).map_err(|e| {
-            io::Error::other(format!("serving helpers at {}: {e:#}", cladefs_socket.display()))
+            io::Error::other(format!("serving VM processes at {}: {e:#}", cladefs_socket.display()))
         })?;
         Ok(Self {
             images: images.to_owned(),
             helper: helper.to_owned(),
+            #[cfg(target_os = "linux")]
+            state: state.to_owned(),
             cladefs_socket,
             vsock_dir,
+            #[cfg(target_os = "linux")]
+            cladefs: Some(cladefs),
+            #[cfg(target_os = "linux")]
+            cgroup_base,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
+        })
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    fn start_context(&self, name: &str, vsock_socket: PathBuf) -> Result<StartContext, Status> {
+        Ok(StartContext {
+            #[cfg(target_os = "linux")]
+            name: name.to_owned(),
+            helper: self.helper.clone(),
+            images: self.images.clone(),
+            #[cfg(target_os = "linux")]
+            state: self.state.clone(),
+            cladefs_socket: self.cladefs_socket.clone(),
+            vsock_socket,
+            #[cfg(target_os = "linux")]
+            cladefs: self
+                .cladefs
+                .clone()
+                .ok_or_else(|| Status::internal("embedded cladefs daemon unavailable"))?,
+            #[cfg(target_os = "linux")]
+            cgroup_base: self.cgroup_base.clone(),
         })
     }
 
@@ -337,15 +373,10 @@ impl Machines {
         let socket =
             self.vsock_dir.join(self.next_socket.fetch_add(1, Ordering::Relaxed).to_string());
         let console = entry.console.writer();
-        let started = Vm::start(
-            &self.helper,
-            entry.spec.clone(),
-            &self.images,
-            &self.cladefs_socket,
-            socket,
-            console,
-        )
-        .await;
+        let started = match self.start_context(&entry.name, socket) {
+            Ok(ctx) => Vm::start(ctx, entry.spec.clone(), console).await,
+            Err(status) => Err(status),
+        };
         let vm = match started {
             Ok(vm) => vm,
             Err(status) => {
@@ -450,14 +481,8 @@ impl Machines {
         let running = entry.running().ok_or_else(|| {
             Status::failed_precondition(format!("machine {:?} is not running", entry.name))
         })?;
-        let reply = running
-            .vm
-            .snapshot(crate::helper::wire::SnapshotCmd {
-                snapshot_path,
-                memory_path,
-                for_migration,
-            })
-            .await?;
+        let reply =
+            running.vm.snapshot(SnapshotCmd { snapshot_path, memory_path, for_migration }).await?;
         Ok(proto::SnapshotMachineResponse {
             memory_tenant: reply.memory_tenant,
             memory_cell: reply.memory_cell,
@@ -546,7 +571,7 @@ impl Machines {
         let console = Console::new();
         let socket =
             self.vsock_dir.join(self.next_socket.fetch_add(1, Ordering::Relaxed).to_string());
-        let restore_wire = crate::helper::wire::Restore {
+        let restore_spec = RestoreSpec {
             snapshot_path: req.snapshot_path,
             memory_path: req.memory_path,
             memory_backend_socket: req.memory_backend_socket,
@@ -555,15 +580,8 @@ impl Machines {
             vsock_listen_ports: req.vsock_listen_ports,
             resume: req.resume,
         };
-        let (vm, mut spec) = Vm::restore(
-            &self.helper,
-            restore_wire,
-            &self.images,
-            &self.cladefs_socket,
-            socket,
-            console.writer(),
-        )
-        .await?;
+        let ctx = self.start_context(&req.name, socket)?;
+        let (vm, mut spec) = Vm::restore(ctx, restore_spec, console.writer()).await?;
         spec.labels = req.labels;
 
         let initial_state =
@@ -638,8 +656,13 @@ mod tests {
         let machines = Machines {
             images: dir.path().to_owned(),
             helper: dir.path().join("machined-vm"),
+            state: dir.path().to_owned(),
             cladefs_socket: dir.path().join("cladefs"),
             vsock_dir: dir.path().join("vsock"),
+            #[cfg(target_os = "linux")]
+            cladefs: None,
+            #[cfg(target_os = "linux")]
+            cgroup_base: None,
             entries: Mutex::default(),
             next_socket: AtomicU32::new(1),
         };

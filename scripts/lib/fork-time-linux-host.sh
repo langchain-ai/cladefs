@@ -87,18 +87,55 @@ for pair in "$@"; do
     out=$results/$label.tsv
     : > "$out"
     echo "== $label: timing" >&2
-    CLADEFSD_BUCKET="file://$dir/bucket/" CLADEFSD_TOKEN=1 \
-        CLADEFSD_ROOTS="$dir/stores" \
-        CLADEFSD_PART_CACHE="$dir/cache" CLADEFSD_GRPC="$dir/cladefsd.control" \
-        CLADEFSD_STATS="$results/$label-stats.txt" \
-        "$bin/cladefsd" "$dir/cladefsd.sock" $(( 8 << 30 )) > "$results/$label-cladefsd.log" 2>&1 &
-    daemon=$!
+    if grep -qa -- '--socket' "$bin/cladefsctl"; then
+        # Post-cutover unified TOML daemon and cladefsctl (board 15645).
+        {
+            cat <<EOF
+[daemon]
+vm_socket = "$dir/cladefsd.sock"
+control_socket = "$dir/cladefsd.control"
+token = 1
+
+[bucket]
+url = "file://$dir/bucket/"
+
+[memory]
+bytes = $(( 8 << 30 ))
+
+[disk]
+part_cache = true
+
+[[disks]]
+id = "disk0"
+path = "$dir/stores"
+
+[telemetry]
+stats_file = "$results/$label-stats.txt"
+EOF
+            if [[ -n ${CLADEFS_KMS:-} ]]; then
+                printf '\n[kms]\nurl = "%s"\n' "$CLADEFS_KMS"
+            fi
+        } > "$dir/cladefs.toml"
+        "$bin/cladefsd" --config "$dir/cladefs.toml" > "$results/$label-cladefsd.log" 2>&1 &
+        daemon=$!
+        ctl=("$bin/cladefsctl" --config "$dir/cladefs.toml")
+    else
+        # Pre-cutover baseline binary (env-var daemon and CLADEFSD_GRPC cladefsctl). Clear any
+        # inherited CLADEFS_CONFIG so the baseline CLI cannot be redirected elsewhere (#2669).
+        env -u CLADEFS_CONFIG \
+            CLADEFSD_BUCKET="file://$dir/bucket/" CLADEFSD_TOKEN=1 \
+            CLADEFSD_ROOTS="$dir/stores" \
+            CLADEFSD_PART_CACHE="$dir/cache" CLADEFSD_GRPC="$dir/cladefsd.control" \
+            CLADEFSD_STATS="$results/$label-stats.txt" \
+            "$bin/cladefsd" "$dir/cladefsd.sock" $(( 8 << 30 )) > "$results/$label-cladefsd.log" 2>&1 &
+        daemon=$!
+        ctl=(env -u CLADEFS_CONFIG "CLADEFSD_GRPC=$dir/cladefsd.control" "$bin/cladefsctl")
+    fi
     for _ in {1..600}; do
         [[ -S $dir/cladefsd.control ]] && break
         kill -0 "$daemon" || { echo "$label: the daemon exited" >&2; exit 1; }
         sleep 0.1
     done
-    export CLADEFSD_GRPC=$dir/cladefsd.control
     # timed STEP ITERATION COMMAND... runs COMMAND and records how long it took.
     timed() {
         local step=$1 iteration=$2 start end
@@ -109,19 +146,19 @@ for pair in "$@"; do
         printf '%s\t%s\t%.3f\n' "$step" "$iteration" "$(echo "$end - $start" | bc)" | tee -a "$out" >&2
     }
     start=$(date +%s.%N)
-    base_cell=$("$bin/cladefsctl" import "$capacity" "$layer")
+    base_cell=$("${ctl[@]}" import "$capacity" "$layer")
     end=$(date +%s.%N)
     echo "$base_cell" >> "$results/$label-stat.txt"
     printf '%s\t%s\t%.3f\n' import 0 "$(echo "$end - $start" | bc)" | tee -a "$out" >&2
-    timed sync 0 "$bin/cladefsctl" sync "$base_cell"
-    timed stat 0 "$bin/cladefsctl" stat "$base_cell"
+    timed sync 0 "${ctl[@]}" sync "$base_cell"
+    timed stat 0 "${ctl[@]}" stat "$base_cell"
     for (( i = 1; i <= forks; i++ )); do
         start=$(date +%s.%N)
-        fork_cell=$("$bin/cladefsctl" fork "$base_cell")
+        fork_cell=$("${ctl[@]}" fork "$base_cell")
         end=$(date +%s.%N)
         echo "$fork_cell" >> "$results/$label-stat.txt"
         printf '%s\t%s\t%.3f\n' fork "$i" "$(echo "$end - $start" | bc)" | tee -a "$out" >&2
-        timed stat "$i" "$bin/cladefsctl" stat "$fork_cell"
+        timed stat "$i" "${ctl[@]}" stat "$fork_cell"
     done
     kill -TERM "$daemon"
     wait "$daemon" || echo "$label: the daemon exited $?" >&2

@@ -215,9 +215,11 @@ pub use bucket_cell::cell::Kind;
 pub use cached::{CachedDir, CachedFile};
 #[cfg(any(test, feature = "unkept"))]
 pub use cell::UNKEPT_DEK;
+#[cfg(any(test, feature = "testing"))]
+pub use cell::test_hooks;
 pub use cell::{
-    BucketData, DirHold, EphemeralDelta, EphemeralOpening, Info, LastSequence, LocalCell,
-    LocalCheckpoint, NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER,
+    BucketData, CapacityGrowth, DirHold, EphemeralDelta, EphemeralOpening, Info, LastSequence,
+    LocalCell, LocalCheckpoint, NoSpace, NotQuiescent, Opening, Options, PROMOTE_PREPARED_MARKER,
     PROMOTED_MARKER, PROMOTING_MARKER, Parent, PartlyRelocated, Recovering, Relocated, Relocating,
     SpentExtent, TooLong, TooSmall, Unaligned, Unmade, Usage, Write,
 };
@@ -232,16 +234,21 @@ pub use dir::{
 pub use extent_frame::segment::CellId;
 #[cfg(not(madsim))]
 pub use framed::unpacked;
-pub use framed::{Aligned, Located, Packed, Unpacked, read_object, read_whole, unpacks};
+pub use framed::{
+    Aligned, Located, MAX_FRAMED_BYTES, Packed, Unpacked, read_object, read_whole, unpacks,
+};
 pub use framing::{
     buffers_bytes as framing_buffers_bytes, evict_buffers_to as evict_framing_buffers_to,
 };
 pub use host::{
-    Host, commit_delete_host, create_host_at_version_on, create_host_ephemeral_on, create_host_on,
-    create_host_with_on, delete_host_on, deleting_host, host_bucket, host_cell,
+    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, RemovedAfterSyncError,
+    TombstonedDir, commit_delete_host, create_cell_dir, create_host_at_version_on,
+    create_host_ephemeral_on, create_host_on, create_host_with_on, delete_host_on,
+    delete_live_host_on, deleting_host, host_bucket, host_cell, host_deleted_bucket_cell,
     host_deleted_ephemeral_cell, host_ephemeral, host_kind, host_local_checkpoint_on, host_token,
-    host_version, left_unmade_on, made_host_on, mark_promote_prepared_on, mark_promoting_on, place,
-    place_host_on, promote_host_dir_on, read_promote_prepared_token_on, remove_cell_dir_on,
+    host_version, left_unmade_on, local_removed_despite_error, made_host_on,
+    mark_promote_prepared_on, mark_promoting_on, place, place_host_on, promote_host_dir_on,
+    read_promote_prepared_token_on, remove_cell_dir_on, remove_empty_cell_dir_on,
     remove_local_checkpoint_host, unmade_host_on, unmade_marked_host_on,
 };
 #[cfg(not(madsim))]

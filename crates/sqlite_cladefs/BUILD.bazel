@@ -18,7 +18,10 @@ _PROD_DEPS = [
     "//crates/block_device",
     "//crates/storage_device",
 ] + select({
-    "@platforms//os:linux": ["//crates/cladefs"],
+    "@platforms//os:linux": [
+        "//crates/bucket_cell",
+        "//crates/cladefs",
+    ],
     "//conditions:default": [],
 })
 
@@ -32,17 +35,31 @@ _TEST_LIB_DEPS = [
 
 cladefs_rust_library(
     name = "sqlite_cladefs",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**/*.rs"],
+    ),
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _PROD_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_library(
     name = "sqlite_cladefs_for_test",
-    srcs = glob(["src/**/*.rs"]),
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/bin/**/*.rs"],
+    ),
     crate_name = "sqlite_cladefs",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _TEST_LIB_DEPS + all_crate_deps(normal = True),
+)
+
+cladefs_rust_binary(
+    name = "cladefs-rewind-driver",
+    srcs = ["src/bin/cladefs-rewind-driver.rs"],
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [":sqlite_cladefs"] + _PROD_DEPS + all_crate_deps(normal = True),
 )
 
 cladefs_rust_test(

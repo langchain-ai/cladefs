@@ -115,14 +115,15 @@ fn a_full_disk_refuses_guests_alone_and_the_cache_gives_way_first() {
     let dir = tempfile::tempdir().unwrap();
     let faults = dir.path().join("bucket-faults");
     std::fs::write(&faults, "failing=not").unwrap();
-    std::fs::create_dir(root.join("cache")).unwrap();
+    let cache_dir = root.join("cache");
+    std::fs::create_dir(&cache_dir).unwrap();
     // SAFETY: nextest runs each test in a process of its own, whose other threads don't read the
     // environment yet.
     unsafe {
         std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
         std::env::set_var("CLADEFSD_BUCKET", format!("file://{}/bucket/", dir.path().display()));
-        std::env::set_var("CLADEFSD_PART_CACHE", root.join("cache"));
     }
+    cladefs::cladefsd::Daemon::process().configure_part_cache(&[cache_dir], u64::MAX).unwrap();
     // Its governor first, leaving this test's headroom: the daemon's own start changes nothing.
     start(DiskConfig { headroom: Some(DiskHeadroom::Bytes(HEADROOM)), fixed: None }).unwrap();
     let mut daemon = Daemon::with_disks(dir.path(), &[root.clone()]);

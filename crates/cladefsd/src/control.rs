@@ -112,6 +112,7 @@ pub(super) async fn serve_control_with(
     + 'static,
     tenants: PathBuf,
 ) -> std::io::Result<()> {
+    crate::rewind_faults::install();
     let routes = routes(daemon, tenants).await;
     let failed = Arc::new(std::sync::OnceLock::new());
     let incoming = crate::run::accepting("a control API caller's", incoming, failed.clone());
@@ -752,17 +753,24 @@ impl Control {
         response: R,
     ) -> Result<Response<R>, Status> {
         let (id, cell_dir) = self.resolve_cell(tenant, cell).await?;
-        let done = if drop_only {
-            cells::drop_here(&self.daemon, cell_dir).await
+        let result = if drop_only {
+            cells::drop_here_result(&self.daemon, cell_dir).await
         } else {
-            cells::delete(&self.daemon, cell_dir).await
+            cells::delete_result(&self.daemon, cell_dir).await
         };
-        if done.is_ok()
+        if result.local_removed
             && let Some(pool) = self.daemon.disk_pool()
         {
             pool.forget_cell(id);
         }
-        reply(done.map(|()| response))
+        let done = match result.outcome {
+            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(response),
+            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
+                Err(Errno::ENOENT)
+            }
+            Err(errno) => Err(errno),
+        };
+        reply(done)
     }
 
     /// Resolves `(tenant, cell)` for migration hand-over / abort, falling back to the ephemeral
@@ -857,7 +865,7 @@ fn check_disk_storage_gate(daemon: &Daemon, what: &str) -> Result<(), Status> {
     let gated = daemon.host.bucket_host().ratchet().storage();
     let needed = bucket_cell::layout::STORAGE_DISK_KIND;
     if gated < needed {
-        let url = cladefs_core::host_cell::host_bucket_url()
+        let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
             .filter(|u| !u.contains('@') && !u.contains('?'))
             .unwrap_or_else(|| "URL".to_owned());
         let message = format!(
@@ -926,6 +934,94 @@ impl Daemon {
             .await
             .map_err(|status| anyhow::anyhow!("importing a disk image: {}", status.message()))
     }
+
+    /// Returns the logical capacity (in bytes) of the existing managed cell `cell`.
+    pub async fn cell_capacity(self: &Arc<Self>, cell: cladefs_core::CellId) -> Result<u64, Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let state = cells::stat(self, cell_dir).await?;
+        Ok(state.info.capacity)
+    }
+
+    /// Creates a host-local standalone ephemeral `Kind::Memory` cell of `capacity` bytes under
+    /// `tenant` on the daemon's managed disk pool (zero bucket uploads).
+    pub async fn create_ephemeral_memory_cell(
+        self: &Arc<Self>,
+        tenant: u64,
+        capacity: u64,
+    ) -> Result<cladefs_core::CellId, Errno> {
+        room_for_a_cell(self).map_err(|_| Errno::ENOSPC)?;
+        let (disk, staging) = stage_for(self, tenant).await.map_err(|_| Errno::EIO)?;
+        let made = match cells::create(
+            self,
+            staging.clone(),
+            capacity,
+            cladefs_core::CellId { tenant, id: 0 },
+            (None, Kind::Memory, None, None, true),
+        )
+        .await
+        {
+            Ok(made) => made,
+            Err(err) => {
+                cleanup_staging(self, staging).await;
+                return Err(err);
+            }
+        };
+        commit_staged(self, disk, made, staging).await.map_err(|_| Errno::EIO)?;
+        Ok(made)
+    }
+
+    /// Serves an existing managed `Kind::Memory` cell over Firecracker's `Mappings` Unix socket
+    /// at `socket`, accessible to `(uid, gid)`.
+    pub async fn serve_memory_cell(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+        socket: PathBuf,
+        uid: u32,
+        gid: u32,
+    ) -> Result<(), Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let cell_dir = cells::blocking(move || pool.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let served = MemoryServed {
+            socket,
+            owner: (Some(uid), Some(gid)),
+            connect_deadline: None,
+            persist_deadline: None,
+            diff_files: Vec::new(),
+        };
+        serve_memory(self, cell.tenant, &cell_dir, served).await.map(|_| ())
+    }
+
+    /// Deletes the managed cell `cell` from this host (and its bucket if persistent).
+    pub async fn delete_managed_cell(
+        self: &Arc<Self>,
+        cell: cladefs_core::CellId,
+    ) -> Result<(), Errno> {
+        if cell.id == 0 {
+            return Err(Errno::EINVAL);
+        }
+        let pool = Arc::clone(self.disk_pool().ok_or(Errno::ENOTSUP)?);
+        let pool_find = Arc::clone(&pool);
+        let cell_dir =
+            cells::blocking(move || pool_find.find_cell(cell)?.ok_or(Errno::ENOENT)).await?;
+        let result = cells::delete_result(self, cell_dir).await;
+        if result.local_removed {
+            pool.forget_cell(cell);
+        }
+        match result.outcome {
+            Ok(cladefs_core::host_cell::DeleteOutcome::Deleted) => Ok(()),
+            Ok(cladefs_core::host_cell::DeleteOutcome::LocalRemovedMissingMetadata) => {
+                Err(Errno::ENOENT)
+            }
+            Err(errno) => Err(errno),
+        }
+    }
 }
 
 #[tonic::async_trait]
@@ -934,6 +1030,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<CreateCellRequest>,
     ) -> Result<Response<CreateCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::create_cell").await;
         let CreateCellRequest {
             capacity,
             token,
@@ -966,7 +1063,7 @@ impl Cladefsd for Control {
                 return Err(saying(
                     Errno::ENOTSUP,
                     "a fast WAL cell needs the daemon's appendable zonal bucket \
-                     (CLADEFSD_FAST_WAL_BUCKET)"
+                     ([fast_wal].bucket)"
                         .to_owned(),
                 ));
             }
@@ -1158,6 +1255,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<ForkCellRequest>,
     ) -> Result<Response<ForkCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::fork_cell").await;
         #[allow(deprecated)]
         let ForkCellRequest {
             version,
@@ -1166,6 +1264,7 @@ impl Cladefsd for Control {
             ephemeral,
             target_tenant,
             persistent,
+            warm,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
         // Contradictory request: deprecated `ephemeral: true` alongside `persistent: Some(true)`.
@@ -1201,6 +1300,9 @@ impl Cladefsd for Control {
             .await
             .map_err(status)?;
             pool.register_cell(forked, final_path);
+            if warm == Some(true) {
+                let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+            }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
         let (disk, staging) = stage_for(&self.daemon, dest_tenant).await?;
@@ -1222,13 +1324,35 @@ impl Cladefsd for Control {
             }
         };
         let _ = commit_staged(&self.daemon, disk, forked, staging).await?;
+        if warm == Some(true) && version != 0 {
+            let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+        }
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
+    }
+
+    async fn warm_version(
+        &self,
+        request: Request<WarmVersionRequest>,
+    ) -> Result<Response<WarmVersionResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::warm_version").await;
+        let WarmVersionRequest { tenant: of_tenant, cell, version, target_tenant } =
+            request.into_inner();
+        let of = cell_id(of_tenant, cell)?;
+        if version == 0 {
+            return Err(status(Errno::EINVAL));
+        }
+        let explicit_tenant = target_tenant.filter(|&t| t != 0);
+        let scheduled = cells::warm_version(&self.daemon, of, version, explicit_tenant)
+            .await
+            .map_err(status)?;
+        Ok(Response::new(WarmVersionResponse { scheduled }))
     }
 
     async fn migrate_ephemeral_cell(
         &self,
         request: Request<MigrateEphemeralCellRequest>,
     ) -> Result<Response<MigrateEphemeralCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::migrate").await;
         let MigrateEphemeralCellRequest { peer, tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         let migration = crate::migration::migrate_on(&self.daemon, cell_dir, peer).await?;
@@ -1295,6 +1419,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<PromoteEphemeralCellRequest>,
     ) -> Result<Response<PromoteEphemeralCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::promote").await;
         let PromoteEphemeralCellRequest { tenant, cell, token } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         let promoted = crate::promote::promote_on(&self.daemon, cell_dir, token).await?;
@@ -1447,6 +1572,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<ResizeCellRequest>,
     ) -> Result<Response<ResizeCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::resize_cell").await;
         let ResizeCellRequest { capacity, tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         reply(cells::resize(&self.daemon, cell_dir, capacity).await.map(|()| ResizeCellResponse {}))
@@ -1456,6 +1582,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<PlaceCellRequest>,
     ) -> Result<Response<PlaceCellResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::place_cell").await;
         let PlaceCellRequest { token, tenant, cell } = request.into_inner();
         let (_, cell_dir) = self.resolve_cell(tenant, cell).await?;
         reply(cells::place(&self.daemon, cell_dir, token).await.map(|()| PlaceCellResponse {}))
@@ -1729,6 +1856,7 @@ impl Cladefsd for Control {
         &self,
         request: Request<ShrinkMemoryRequest>,
     ) -> Result<Response<ShrinkMemoryResponse>, Status> {
+        bucket_cell::buggify::maybe_yield("control::shrink_memory").await;
         let ShrinkMemoryRequest { tenant, target_bytes } = request.into_inner();
         // cladefs: on the call's task: its evictions' passes are synchronous, and it waits for the
         // pages they evict holding no thread (board 2946).
@@ -1915,7 +2043,7 @@ impl Cladefsd for Control {
         use bucket_cell::host_disk::{DiskHealthState, DiskPlacement};
         let pool = Arc::clone(self.disk_pool()?);
         let disks = cells::blocking(move || {
-            let mut out = Vec::with_capacity(pool.disks().len());
+            let mut out = Vec::with_capacity(pool.disks().len() + pool.degraded().len());
             for disk in pool.disks() {
                 let hd = &disk.host_disk;
                 let device = hd.dev().map_or_else(String::new, |dev| {
@@ -1957,6 +2085,31 @@ impl Cladefsd for Control {
                     spare_bytes: disk.spare(),
                     under_pressure: hd.under_pressure(),
                     dirty_budget_bytes: disk.dirty_budget().unwrap_or(0),
+                });
+            }
+            for degraded in pool.degraded() {
+                let placement = match degraded.policy.placement {
+                    DiskPlacement::ReadWrite => DiskPlacementMode::DiskPlacementReadWrite,
+                    DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
+                    DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
+                } as i32;
+                out.push(DiskInfo {
+                    id: degraded.id.clone(),
+                    device: String::new(),
+                    state: DiskHealthMode::DiskHealthOffline as i32,
+                    placement,
+                    size_bytes: 0,
+                    free_bytes: 0,
+                    cap_bytes: degraded.policy.cap.unwrap_or(0),
+                    headroom_bytes: 0,
+                    allowance_bytes: 0,
+                    cells_bytes: 0,
+                    reserved_bytes: 0,
+                    cache_bytes: 0,
+                    cache_cap_bytes: degraded.policy.cache_cap.unwrap_or(0),
+                    spare_bytes: 0,
+                    under_pressure: false,
+                    dirty_budget_bytes: degraded.policy.dirty_budget.unwrap_or(0),
                 });
             }
             Ok(out)

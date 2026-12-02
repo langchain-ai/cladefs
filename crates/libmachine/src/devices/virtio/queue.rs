@@ -60,20 +60,41 @@ impl DeviceQueue {
         &mut self,
         mem: &'m GuestMemoryMmap,
     ) -> Option<DescriptorChain<&'m GuestMemoryMmap>> {
-        if let Some(chain) = self.queue.pop_descriptor_chain(mem) {
-            return Some(chain);
-        }
-        match self.queue.enable_notification(mem) {
-            // More arrived meanwhile: drain it quietly again. (Looking only
-            // once more: an index the ring refuses, a driver lying about
-            // it, must not spin the device.)
-            Ok(true) => {
-                self.quiet(mem);
-                self.queue.pop_descriptor_chain(mem)
+        let size = self.queue.size();
+        // Skip at most one ring's worth of out-of-range heads (`head >= size`) so a broken
+        // avail-ring entry cannot strand valid entries behind it or leave notifications suppressed
+        // when returning `None` (review 382 #2311, review 383 #2314, review 384 #2317).
+        let max_skip = usize::from(size);
+        let mut skipped = 0usize;
+        let mut empty_rechecks = 0usize;
+        loop {
+            if let Some(chain) = self.queue.pop_descriptor_chain(mem) {
+                if chain.head_index() < size {
+                    return Some(chain);
+                }
+                skipped += 1;
+                if skipped >= max_skip {
+                    return None;
+                }
+                // An invalid head was consumed; if the ring is now empty, allow a fresh
+                // `enable_notification` check so a valid entry posted concurrently is never
+                // stranded behind a stale EVENT_IDX threshold (review 384 #2317).
+                empty_rechecks = 0;
+                continue;
             }
-            // Empty and asked to notify; or the rings are unreadable, and
-            // the driver must reset the device.
-            Ok(false) | Err(_) => None,
+            if empty_rechecks > 0 {
+                return None;
+            }
+            empty_rechecks += 1;
+            match self.queue.enable_notification(mem) {
+                // More arrived meanwhile: drain it quietly again. (Looking only
+                // once more when nothing is popped: an index the ring refuses, a
+                // driver lying about it, must not spin the device.)
+                Ok(true) => self.quiet(mem),
+                // Empty and asked to notify; or the rings are unreadable, and
+                // the driver must reset the device.
+                Ok(false) | Err(_) => return None,
+            }
         }
     }
 
@@ -233,11 +254,68 @@ pub(crate) struct WritableBuffer {
 }
 
 impl WritableBuffer {
-    pub(crate) fn new(chain: DescriptorChain<&GuestMemoryMmap>) -> Self {
+    /// Validates and sums writable segments, shared between live chain construction and snapshot
+    /// restore so devices never hold a buffer their own decoder would refuse (board 14780, review
+    /// 381 #2289).
+    fn validate_segments(
+        raw: impl IntoIterator<Item = Result<(u64, u64)>>,
+        capacity_hint: usize,
+    ) -> Result<(Vec<(GuestAddress, usize)>, usize)> {
+        let mut segments = Vec::with_capacity(capacity_hint.min(usize::from(u16::MAX)));
+        let mut room = 0u32;
+        for item in raw {
+            let (addr, len_u64) = item?;
+            if segments.len() >= usize::from(u16::MAX) {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer has more than {} segments",
+                    u16::MAX
+                )));
+            }
+            let len = u32::try_from(len_u64).map_err(|_| {
+                Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer segment length {len_u64} exceeds u32::MAX"
+                ))
+            })?;
+            addr.checked_add(u64::from(len)).ok_or_else(|| {
+                Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer segment {addr:#x}+{len:#x} overflows u64"
+                ))
+            })?;
+            room = room.checked_add(len).ok_or_else(|| {
+                Error::Snapshot(
+                    "the snapshot's held virtqueue buffer total length exceeds u32::MAX".into(),
+                )
+            })?;
+            segments.push((GuestAddress(addr), len as usize));
+        }
+        Ok((segments, room as usize))
+    }
+
+    /// Builds a `WritableBuffer` from a live descriptor chain, returning `None` if the chain
+    /// terminated prematurely (e.g. `virtio-queue` stopped on aggregate byte-length `u32` overflow,
+    /// unreadable/out-of-range descriptor, or cycle limit) or fails the structural bounds enforced
+    /// by [`restore`](Self::restore) (review 381 #2289, review 382 #2312).
+    pub(crate) fn from_chain(chain: DescriptorChain<&GuestMemoryMmap>) -> Option<Self> {
         let head = chain.head_index();
-        let segments: Vec<_> = chain.writable().map(|d| (d.addr(), d.len() as usize)).collect();
-        let room = segments.iter().map(|s| s.1).sum();
-        Self { head, segments, room }
+        let mut saw_any = false;
+        let mut last_had_next = false;
+        let mut writable = Vec::new();
+        for desc in chain {
+            saw_any = true;
+            last_had_next = desc.has_next();
+            if desc.is_write_only() {
+                writable.push(Ok((desc.addr().0, u64::from(desc.len()))));
+            }
+        }
+        // A complete chain yields at least one descriptor and clears `VRING_DESC_F_NEXT` on its
+        // final descriptor; if `last_had_next` is still true, `DescriptorChain::next()` aborted
+        // early (e.g. on `yielded_bytes.checked_add` overflow; review 382 #2312).
+        if !saw_any || last_had_next {
+            return None;
+        }
+        let hint = writable.len();
+        let (segments, room) = Self::validate_segments(writable, hint).ok()?;
+        Some(Self { head, segments, room })
     }
 
     /// The buffer, for a snapshot of a device that holds it.
@@ -253,11 +331,49 @@ impl WritableBuffer {
     pub(crate) fn restore(d: &mut Decoder<'_>) -> Result<Self> {
         let head = d.u16()?;
         let n = d.count(16)?;
-        let segments: Vec<(GuestAddress, usize)> = (0..n)
-            .map(|_| Ok((GuestAddress(d.u64()?), d.u64()? as usize)))
-            .collect::<Result<_>>()?;
-        let room = segments.iter().map(|s| s.1).sum();
+        if n > usize::from(u16::MAX) {
+            return Err(Error::Snapshot(format!(
+                "the snapshot's held virtqueue buffer has {n} segments, past the {} a chain holds",
+                u16::MAX
+            )));
+        }
+        let (segments, room) =
+            Self::validate_segments((0..n).map(|_| Ok((d.u64()?, d.u64()?))), n)?;
         Ok(Self { head, segments, room })
+    }
+
+    /// Restores a device's held RX buffers, bounding their count, descriptor head indices, and
+    /// head uniqueness to `max_queue_size` (board 14779, board 14780).
+    pub(crate) fn restore_held(
+        d: &mut Decoder<'_>,
+        max_queue_size: u16,
+    ) -> Result<std::collections::VecDeque<Self>> {
+        let n = d.count(6)?;
+        if n > usize::from(max_queue_size) {
+            return Err(Error::Snapshot(format!(
+                "the snapshot holds {n} virtqueue buffers; the queue holds at most {max_queue_size}"
+            )));
+        }
+        let mut held = std::collections::VecDeque::with_capacity(n);
+        let mut seen = std::collections::HashSet::with_capacity(n);
+        for _ in 0..n {
+            let buf = Self::restore(d)?;
+            if buf.head >= max_queue_size {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer head {} is out of range for queue size \
+                     {max_queue_size}",
+                    buf.head
+                )));
+            }
+            if !seen.insert(buf.head) {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot holds duplicate virtqueue buffer head {}",
+                    buf.head
+                )));
+            }
+            held.push_back(buf);
+        }
+        Ok(held)
     }
 
     /// Writes as much of `parts`, in order, as fits, consuming what it
@@ -350,7 +466,7 @@ mod tests {
         d.post(0, &[(vec![0; 16], true), (vec![0; 32], true)]);
         d.post(0, &[(vec![0; 16], true)]);
         let chain = d.queues[0].pop(&mem).unwrap();
-        let held = WritableBuffer::new(chain);
+        let held = WritableBuffer::from_chain(chain).unwrap();
         let mut e = Encoder::default();
         d.queues[0].save(&mut e);
         held.save(&mut e);

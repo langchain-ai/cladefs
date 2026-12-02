@@ -1,0 +1,96 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+//! machined's one seam over its machines' VMs: a running (or suspended) machine ([`Vm`]), its
+//! vsock socket, and its live-migration commands (`pause`, `resume`, `snapshot`, `release_cells`,
+//! `reopen_cells`, `restore`). Nothing else of machined touches a VM.
+//!
+//! - On Linux: [`firecracker`] spawns Firecracker directly (`--api-sock`, `--enable-pci`), places
+//!   each VM in a per-VM cgroup v2 leaf for `cladefsd`'s TMO+zram governor, configures `F_DISK`
+//!   XFS-DAX (`cladefs` + backend-served `pmem` + `Mappings` memory backend), optional
+//!   `virtio-balloon` (`free_page_reporting: true`), and optional TAP + userspace egress-policy
+//!   networking (`machine_net`).
+//! - On arm64 macOS: [`hvf`] spawns `machined-vm` (board 13460) running `libmachine` on
+//!   Hypervisor.framework.
+
+use std::path::PathBuf;
+
+use crate::proto;
+
+#[cfg(target_os = "linux")]
+mod cgroup;
+#[cfg(target_os = "linux")]
+mod fc_http;
+#[cfg(target_os = "linux")]
+mod firecracker;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod hvf;
+#[cfg(target_os = "linux")]
+mod net_linux;
+
+/// How a machine ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// [`Vm::stop`] stopped it.
+    Stopped,
+    Poweroff,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Reset,
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    Shutdown,
+    /// Running it failed (the hypervisor's error, an unhandled exit, or the process died): why.
+    Failed(String),
+}
+
+/// Snapshot command arguments passed to [`Vm::snapshot`].
+#[derive(Debug, Clone)]
+pub(crate) struct SnapshotCmd {
+    pub(crate) snapshot_path: String,
+    pub(crate) memory_path: String,
+    pub(crate) for_migration: bool,
+}
+
+/// Snapshot result returned by [`Vm::snapshot`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SnapshotReply {
+    pub(crate) memory_tenant: u64,
+    pub(crate) memory_cell: u64,
+    pub(crate) memory_version: u64,
+    pub(crate) memory_ephemeral: bool,
+    pub(crate) cpu_fingerprint: String,
+}
+
+/// Snapshot restore parameters passed to [`Vm::restore`].
+#[derive(Debug, Clone)]
+pub(crate) struct RestoreSpec {
+    pub(crate) snapshot_path: String,
+    pub(crate) memory_path: String,
+    pub(crate) memory_backend_socket: String,
+    pub(crate) root: Option<proto::Cell>,
+    pub(crate) network: Option<proto::Network>,
+    pub(crate) vsock_listen_ports: Vec<u32>,
+    pub(crate) resume: bool,
+}
+
+/// Host runtime context needed to start or restore a VM.
+#[derive(Clone)]
+pub(crate) struct StartContext {
+    #[cfg(target_os = "linux")]
+    pub(crate) name: String,
+    pub(crate) helper: PathBuf,
+    pub(crate) images: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub(crate) state: PathBuf,
+    pub(crate) cladefs_socket: PathBuf,
+    pub(crate) vsock_socket: PathBuf,
+    #[cfg(target_os = "linux")]
+    pub(crate) cladefs: libcladefs::Daemon,
+    #[cfg(target_os = "linux")]
+    pub(crate) cgroup_base: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use firecracker::{Vm, default_helper};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+pub(crate) use hvf::{Vm, default_helper};

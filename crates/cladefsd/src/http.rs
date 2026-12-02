@@ -88,18 +88,19 @@ enum Zpages {
     At(String),
 }
 
-/// cladefs: binds and serves `daemon`'s HTTP servers as its environment says, each on a thread
-/// of its own (`CLADEFSD_METRICS`, `CLADEFSD_ZPAGES`): none, if it names no address; an address
-/// it can't bind to, an error, the daemon refusing to start.
+/// cladefs: binds and serves `daemon`'s HTTP servers as TOML `[telemetry]` says (`metrics`,
+/// `zpages`): none, if it names no address; an address it can't bind to, an error, the daemon
+/// refusing to start.
 #[cfg(not(madsim))]
-pub(super) fn start_on(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
+pub(super) fn start_on(
+    daemon: &Arc<Daemon>,
+    telemetry: &cladefs_config::TelemetryConfig,
+) -> anyhow::Result<()> {
     use anyhow::Context;
-    let address = |name: &str| -> anyhow::Result<Option<String>> {
-        let value = node_local::env::var_os(name).filter(|value| !value.is_empty());
-        let value = value.map(|value| value.into_string());
-        value.transpose().map_err(|_| anyhow::anyhow!("{name} must be an address"))
-    };
-    let zpages = match address("CLADEFSD_ZPAGES")?.as_deref() {
+    fn non_empty(opt: &Option<String>) -> Option<&str> {
+        opt.as_deref().filter(|v| !v.is_empty())
+    }
+    let zpages = match non_empty(&telemetry.zpages) {
         None => Zpages::WithMetrics,
         Some("off") => Zpages::Off,
         Some(address) => Zpages::At(address.to_owned()),
@@ -116,16 +117,16 @@ pub(super) fn start_on(daemon: &Arc<Daemon>) -> anyhow::Result<()> {
         })?;
         Ok(())
     };
-    if let Some(metrics) = address("CLADEFSD_METRICS")? {
+    if let Some(metrics) = non_empty(&telemetry.metrics) {
         let pages = match zpages {
             Zpages::WithMetrics => Pages::All,
             Zpages::Off | Zpages::At(_) => Pages::Metrics,
         };
-        serve(&metrics, pages)?;
+        serve(metrics, pages)?;
     }
     match zpages {
         Zpages::At(address) => serve(&address, Pages::Zpages)?,
-        Zpages::Off => log::info!("cladefsd: z-pages off (CLADEFSD_ZPAGES=off)"),
+        Zpages::Off => log::info!("cladefsd: z-pages off ([telemetry].zpages = \"off\")"),
         Zpages::WithMetrics => {}
     }
     Ok(())

@@ -31,11 +31,12 @@ impl Drop for KillOnDrop {
 /// A daemon serving at `socket`, of placement `token`, keeping its cells in the bucket
 /// `bucket`, a directory: what it uploads stays there once it exits, for another to read.
 fn daemon(socket: &Path, bucket: &Path, token: u64) -> KillOnDrop {
+    let dir = socket.parent().unwrap();
+    let cfg =
+        common::test_daemon_config(socket, dir, &format!("file://{}", bucket.display()), token);
+    let config_path = common::write_config(&dir.join(format!("cladefs-{token}.toml")), &cfg);
     let daemon = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(socket)
-        .env("CLADEFSD_ROOTS", socket.parent().unwrap())
-        .env("CLADEFSD_BUCKET", format!("file://{}", bucket.display()))
-        .env("CLADEFSD_TOKEN", token.to_string())
+        .args(["--config", config_path.to_str().unwrap()])
         .spawn()
         .unwrap();
     let daemon = KillOnDrop(daemon);
@@ -124,13 +125,13 @@ async fn drains_whose_health_reporter_went_fail_within_their_bound() {
     let (socket, control) = (dir.path().join("cladefsd.sock"), dir.path().join("control.sock"));
     let log = dir.path().join("log");
     let bound = Duration::from_secs(10);
+    let mut cfg =
+        common::test_daemon_config(&socket, dir.path(), &format!("file://{}", bucket.display()), 1);
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.daemon.drain_secs = Some(bound.as_secs());
+    let config_path = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let daemon = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(&socket)
-        .env("CLADEFSD_ROOTS", dir.path())
-        .env("CLADEFSD_BUCKET", format!("file://{}", bucket.display()))
-        .env("CLADEFSD_TOKEN", "1")
-        .env("CLADEFSD_GRPC", &control)
-        .env("CLADEFSD_DRAIN", bound.as_secs().to_string())
+        .args(["--config", config_path.to_str().unwrap()])
         .env("FAILPOINTS", "cladefsd::health_reporter_gone=return")
         .stderr(std::fs::File::create(&log).unwrap())
         .spawn()

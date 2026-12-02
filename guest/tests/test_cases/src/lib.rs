@@ -15,6 +15,8 @@ pub mod encrypted;
 
 mod test_dax_disk;
 use test_dax_disk::TestDaxDisk;
+mod test_dax_disk_cold_fork;
+use test_dax_disk_cold_fork::TestDaxDiskColdFork;
 mod test_dax_disk_import;
 use test_dax_disk_import::{DiskFsKind, TestDaxDiskImport};
 mod test_dax_disk_resize;
@@ -175,6 +177,7 @@ pub fn test_cases() -> Vec<TestCase> {
     // Register your test here, with the suites it is in (cladefs: TASK-160.29):
     vec![
         TestCase::new("dax-disk", &[Tag::E2e, Tag::Kernel, Tag::Nightly], Box::new(TestDaxDisk)),
+        TestCase::new("dax-disk-cold-fork", &[Tag::Manual], Box::new(TestDaxDiskColdFork)),
         TestCase::new(
             "dax-disk-import-xfs",
             &[Tag::E2e, Tag::Kernel, Tag::Nightly],
@@ -426,6 +429,27 @@ impl TestSetup {
             .open(path)
             .expect("Failed to open cleanup.pids");
         writeln!(file, "{}", pid).expect("Failed to write cleanup PID");
+    }
+
+    /// Unregister a PID that has already been stopped and reaped by the test so runner cleanup
+    /// cannot later signal a recycled PID.
+    pub fn unregister_cleanup_pid(&self, pid: u32) -> anyhow::Result<()> {
+        let path = self.tmp_dir.join("cleanup.pids");
+        let contents = match std::fs::read_to_string(&path) {
+            Ok(c) => c,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        let target = pid.to_string();
+        let kept: String = contents
+            .lines()
+            .filter(|line| line.trim() != target)
+            .map(|line| format!("{line}\n"))
+            .collect();
+        let tmp = self.tmp_dir.join(format!("cleanup.pids.{pid}.tmp"));
+        std::fs::write(&tmp, kept)?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(())
     }
 }
 

@@ -175,6 +175,7 @@ fn fill_rx(
     queue: &mut DeviceQueue,
     mem: &GuestMemoryMmap,
 ) {
+    let max_held = usize::from(queue.size());
     while state.has_packet() {
         if let Some(buffer) = held.front() {
             // Held buffers always have room for a header.
@@ -187,11 +188,29 @@ fn fill_rx(
                 continue;
             }
         }
+        // A valid driver has at most `queue.size()` descriptors in flight on the ring at once;
+        // stop holding more once a full ring's worth are already held (board 14779).
+        if held.len() >= max_held {
+            return;
+        }
         // Out of buffers, the driver was asked to notify on its next one.
         let Some(chain) = queue.pop(mem) else {
             return;
         };
-        let buffer = WritableBuffer::new(chain);
+        let head = chain.head_index();
+        // An out-of-range head cannot be returned via `add_used` or restored; a duplicate head we
+        // still hold must not be completed or retained (review 381 #2287, review 382 #2311).
+        if head >= queue.size() || held.iter().any(|b| b.head == head) {
+            return;
+        }
+        let Some(buffer) = WritableBuffer::from_chain(chain) else {
+            // Structurally invalid chain (e.g. addr+len overflow or total > u32::MAX): give it
+            // back empty without retaining a buffer that restore would reject (review 381 #2289).
+            if !queue.add_used(mem, head, 0) {
+                return;
+            }
+            continue;
+        };
         let Some(room) = payload_room(buffer.room) else {
             // A buffer too small for a header: give it back empty.
             if !queue.add_used(mem, buffer.head, 0) {
@@ -301,6 +320,21 @@ impl VirtioDevice for VsockDevice {
         self.shared.notify();
     }
 
+    /// Resumes an active vsock device after `restore()` loaded `self.held`:
+    /// activates the state without clearing restored RX buffers, then schedules
+    /// the post-restore `EVENT_TRANSPORT_RESET` now that `driver_ready` is true
+    /// (review 366 #2147, #2148).
+    fn resume(&mut self, _features: u64, _config_vector: Option<EventFd>) -> Result<()> {
+        self.active = true;
+        let mut s = self.shared.lock();
+        s.activate();
+        s.transport_reset();
+        drop(s);
+        self.shared.notify();
+        let _ = self.wake.write(1);
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.held.clear();
         self.active = false;
@@ -328,28 +362,12 @@ impl VirtioDevice for VsockDevice {
     /// random generation, so that the agent client has the guest's agent
     /// reseed its RNG before anything else.
     fn restore(&mut self, state: &DeviceState) -> Result<()> {
-        if state.version != STATE_VERSION {
-            return Err(other_version(VIRTIO_ID_VSOCK, state.version, STATE_VERSION));
-        }
-        let mut d = Decoder::new(&state.data);
-        let n = d.count(2)?;
-        let held =
-            (0..n).map(|_| WritableBuffer::restore(&mut d)).collect::<Result<VecDeque<_>>>()?;
-        let next_port = d.u32()?;
-        d.end()?;
-        let mut s = self.shared.lock();
-        if !s.set_next_port(next_port) {
-            return Err(Error::Snapshot(format!(
-                "the vsock's next host port {next_port:#x} is not an ephemeral port"
-            )));
-        }
-        self.held = held;
-        s.generation = nonzero_random();
-        s.transport_reset();
-        drop(s);
-        self.shared.notify();
-        let _ = self.wake.write(1);
-        Ok(())
+        self.restore_inner(state, QUEUE_SIZES[RX])
+    }
+
+    fn restore_with_queues(&mut self, state: &DeviceState, queues: &[DeviceQueue]) -> Result<()> {
+        let rx_limit = queues.get(RX).filter(|q| q.ready()).map_or(0, DeviceQueue::size);
+        self.restore_inner(state, rx_limit)
     }
 
     fn process_queue(&mut self, index: usize, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
@@ -362,6 +380,45 @@ impl VirtioDevice for VsockDevice {
 
     fn woken(&mut self, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
         self.serve(queues, mem, false);
+    }
+}
+
+impl VsockDevice {
+    fn restore_inner(&mut self, state: &DeviceState, max_rx_size: u16) -> Result<()> {
+        if state.version != STATE_VERSION {
+            return Err(other_version(VIRTIO_ID_VSOCK, state.version, STATE_VERSION));
+        }
+        let mut d = Decoder::new(&state.data);
+        let held = WritableBuffer::restore_held(&mut d, max_rx_size)?;
+        // Live `fill_rx` completes undersized buffers immediately and never holds them; uphold the
+        // same invariant on restore so a held buffer never drops/truncates a control packet
+        // (review 381 #2291).
+        if let Some(bad) = held.iter().find(|b| payload_room(b.room).is_none()) {
+            return Err(Error::Snapshot(format!(
+                "the vsock snapshot holds an rx buffer of {} bytes, smaller than the \
+                 {HEADER_LEN}-byte header",
+                bad.room
+            )));
+        }
+        let next_port = d.u32()?;
+        d.end()?;
+        let mut s = self.shared.lock();
+        if !s.set_next_port(next_port) {
+            return Err(Error::Snapshot(format!(
+                "the vsock's next host port {next_port:#x} is not an ephemeral port"
+            )));
+        }
+        self.held = held;
+        s.generation = nonzero_random();
+        if self.active {
+            s.transport_reset();
+        }
+        drop(s);
+        if self.active {
+            self.shared.notify();
+            let _ = self.wake.write(1);
+        }
+        Ok(())
     }
 }
 

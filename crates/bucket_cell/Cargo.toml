@@ -17,6 +17,7 @@ required-features = ["full"]
 [dependencies]
 formats.workspace = true
 fprint.workspace = true
+cladefs_config = { workspace = true, optional = true }
 host_fs = { workspace = true, optional = true }
 base32_id.workspace = true
 async-trait = { workspace = true, optional = true }
@@ -48,7 +49,6 @@ reqwest = { version = "0.13.5", default-features = false, features = ["stream"],
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json = { version = "1.0.154", optional = true }
-toml = { workspace = true, optional = true }
 sha2.workspace = true
 storage_device = { path = "../storage_device", default-features = false }
 thiserror.workspace = true
@@ -84,6 +84,7 @@ workspace = true
 # or aws-lc dependencies.
 default = ["full"]
 full = [
+    "dep:cladefs_config",
     "dep:node_local",
     "extent_frame/crypto",
     "extent_keys/crypto",
@@ -99,7 +100,6 @@ full = [
     "dep:rand",
     "dep:reqwest",
     "dep:serde_json",
-    "dep:toml",
     "dep:tokio",
     "dep:url",
 ]

@@ -63,6 +63,12 @@ pub fn physical_memory_on(
     host.slabs().default_fd()
 }
 
+/// A read-only descriptor of the default arena's physical memory on `host`, suitable for handing
+/// to untrusted VM processes on both Linux and macOS (board 13541).
+pub fn physical_memory_read_only_on(host: &crate::Host) -> std::io::Result<std::os::fd::OwnedFd> {
+    host.slabs().default_read_only_fd()
+}
+
 /// The physical memory of the default arena: a shared memory object (a memfd on Linux), which the
 /// pages of everything but tenants' extents are of (TASK-43), and which a process sharing it maps
 /// them from. cladefs: or why it couldn't be made, as with as many files open as the process may
@@ -78,6 +84,15 @@ pub fn arena_memory_on(
     arena: ArenaId,
 ) -> Option<std::sync::Arc<std::os::fd::OwnedFd>> {
     host.slabs().arena_fd(arena)
+}
+
+/// A read-only descriptor of `arena`'s physical memory on `host`, while it exists, suitable for
+/// handing to untrusted VM processes on both Linux and macOS (board 13541).
+pub fn arena_memory_read_only_on(
+    host: &crate::Host,
+    arena: ArenaId,
+) -> Option<std::io::Result<std::os::fd::OwnedFd>> {
+    host.slabs().arena_read_only_fd(arena)
 }
 
 /// The shared memory object of the physical memory of `arena`, while it exists.

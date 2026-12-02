@@ -311,6 +311,21 @@ pub struct DirHold<D: Dir> {
     _taken: Arc<TakenDir<D>>,
 }
 
+/// RAII guard for purely in-memory quota headroom staged during an in-flight disk growth
+/// ([`LocalCell::stage_capacity_growth`]). Dropping the guard before a root-bearing commit clears
+/// the staged headroom without touching durable cell state (board 15661, hotbed review 428
+/// #2675/#2676).
+pub struct CapacityGrowth<D: Dir> {
+    state: Arc<SharedLock<Mutex<State<D::File>>>>,
+    id: u64,
+}
+
+impl<D: Dir> Drop for CapacityGrowth<D> {
+    fn drop(&mut self) {
+        self.state.with(Mutex::lock).space.clear_staged_capacity(Some(self.id));
+    }
+}
+
 /// What a commit ordered but not yet durable leaves for the flush that makes it durable.
 struct Pending<F> {
     /// Commit epoch of this pending commit.
@@ -444,6 +459,12 @@ pub struct Write<'a, D: Dir> {
     offset: u64,
     /// The segment written to, if it isn't the extent's own file.
     segment: Option<SegmentId>,
+    /// True when this write overwrites already-written sectors of an open `Packing::Own` extent
+    /// via a segment overlay so abandoning it never corrupts the raw file (board 15552).
+    own_overlay: bool,
+    /// Overlay waste bytes reserved in `Uncommitted::in_flight_wasted` while this write is
+    /// outstanding, released on finish or abandonment (review 394 #2394).
+    reserved_wasted: u64,
     /// The bytes it reserved, which it may add to the cell.
     grows: u64,
     finished: bool,
@@ -569,10 +590,17 @@ impl<D: Dir> Drop for HeldWrites<'_, D> {
 /// abandoned raw file, no unbounded staged FDs, and no premature `segment.sealed` entry
 /// (board 15015, reviews 245 & 250).
 enum StagedOwn<F> {
-    /// Framed copy written to `path` from an open raw file (`Packing::Own`), already fallibly
-    /// written back and closed so staged sealing holds at most one extra FD at a time and
+    /// Framed copy written to `path` from an open raw file (`Packing::Own`, plus any segment
+    /// overlay pieces recorded for overwrites of already-written sectors; board 15552), already
+    /// fallibly written back and closed so staged sealing holds at most one extra FD at a time and
     /// `OwnFiles` LRU eviction can never lose dirty pages (review 256 #1395/#1396).
-    CopyFromRaw { extent: ExtentId, size: u64, raw_path: String, path: String },
+    CopyFromRaw {
+        extent: ExtentId,
+        size: u64,
+        old_pieces: Vec<Piece>,
+        raw_path: String,
+        path: String,
+    },
     /// Deferred in-place seal of an open raw file (`Packing::Own`): tail write and hard-link run
     /// only in the final phase after all copies succeed (review 250 #1337/#1338).
     InPlaceFromRaw {
@@ -1400,14 +1428,17 @@ impl<D: Dir> Recovering<D> {
         for (_, number) in wal.segments() {
             tracked.insert(SegmentId { cell: cell.id, number: *number }, (0, false));
         }
-        let holding = Holding::of(cell.id, extents.lens());
+        let holding = Holding::try_of(cell.id, extents.lens())?;
         let mut own_sizes = HashMap::new();
         // What of their data is here is in its own layer: the bucket's layer's is in the bucket.
         for (extent, entry) in extents.own() {
             match &entry.data {
                 Data::Pieces(pieces) => {
                     for piece in pieces {
-                        tracked.entry(piece.segment).or_insert((0, false)).0 += piece.len;
+                        let bytes = &mut tracked.entry(piece.segment).or_insert((0, false)).0;
+                        *bytes = bytes.checked_add(piece.len).with_context(|| {
+                            format!("segment {:?} tracked bytes overflow", piece.segment)
+                        })?;
                     }
                 }
                 Data::Own => {
@@ -1428,10 +1459,20 @@ impl<D: Dir> Recovering<D> {
             segments.place(*extent, &entry.data);
         }
         let mut queued = Vec::new();
+        let mut queued_total: u64 = 0;
         for (footer, number) in wal.segments() {
             let restamped = stamped.get(number) != Some(footer);
-            let own: u64 = footer.contents.own.iter().map(|(_, len)| len).sum();
-            let bytes = segments.len(SegmentId { cell: cell.id, number: *number }) + own;
+            let own = footer.contents.own.iter().try_fold(0u64, |acc, &(_, len)| {
+                acc.checked_add(len)
+                    .with_context(|| format!("segment {number} own extent bytes overflow"))
+            })?;
+            let bytes = segments
+                .len(SegmentId { cell: cell.id, number: *number })
+                .checked_add(own)
+                .with_context(|| format!("segment {number} queued bytes overflow"))?;
+            queued_total = queued_total
+                .checked_add(bytes)
+                .context("recovered WAL queued bytes total overflow")?;
             queued.push(Queued::new(*number, footer.clone(), restamped, bytes));
         }
         // cladefs: the versions its log's segments cut, which its cell's head names once their
@@ -1937,13 +1978,32 @@ impl<D: Dir> LocalCell<D> {
         Ok(extents)
     }
 
-    /// Returns the unique bucket segment object keys referenced by this cell's in-memory extents,
-    /// paired with the sum of uncompressed extent bytes each key holds, ordered by each key's
-    /// earliest [`ExtentId`] (board 15562). Performs zero disk I/O and zero bucket `LIST`s.
-    pub fn bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+    /// Returns the unique bucket segment object keys referenced by this cell's inherited
+    /// (non-own-cell) in-memory extents, paired with the sum of uncompressed extent bytes each key
+    /// holds, ordered by each key's earliest [`ExtentId`] (board 15562, review 372 #2225).
+    /// Excludes private extents written by this child cell itself, performs zero disk I/O, and
+    /// issues zero bucket `LIST`s.
+    /// Returns `(segment_key, live_extent_bytes)` for every bucket segment referenced by this
+    /// cell's inherited (parent/ancestor) extents, ordered by lowest extent ID (board 15562).
+    pub fn inherited_bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+        self.bucket_segments(false)
+    }
+
+    /// Returns `(segment_key, live_extent_bytes)` for every bucket segment referenced by this
+    /// cell's extents (including the cell's own extents, for read-only version snapshots warmed
+    /// ahead of forks via `WarmVersion`; board 15656).
+    pub fn all_bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+        self.bucket_segments(true)
+    }
+
+    fn bucket_segments(&self, include_own: bool) -> Result<Vec<(String, u64)>, Error> {
+        let own_cell_id = self.description().cell.id;
         let state = self.state()?;
         let mut by_key: HashMap<String, (ExtentId, u64)> = HashMap::new();
         for (extent, entry) in state.extents.iter() {
+            if !include_own && extent.cell == own_cell_id {
+                continue;
+            }
             if let Place::Bucket(location) = place_of(entry) {
                 let len = entry.len();
                 by_key
@@ -2403,22 +2463,28 @@ impl<D: Dir> LocalCell<D> {
         len: u64,
     ) -> Result<Write<'_, D>, Error> {
         let end = offset + len;
-        let (grows, to_segment, overwrites) = {
+        let (grows, to_segment, own_overlay, overwrites) = {
             let life = state.life(extent);
             Self::check_opens(&state, &life, extent)?;
             let current = life.held();
             let grows = end.saturating_sub(current.map_or(0, Entry::len));
+            let own_overlay = matches!(state.uncommitted.packing(extent), Some(Packing::Own(_)))
+                && state.uncommitted.needs_own_overlay(extent, offset, end);
             let to_segment = match state.uncommitted.packing(extent) {
-                Some(packing) => matches!(packing, Packing::Segment),
+                Some(Packing::Segment) => true,
+                Some(Packing::Own(_)) => own_overlay,
                 None => !self.opens_own(&state.uncommitted, end),
             };
             // cladefs: what it writes over, in a segment, takes room too (TASK-79.2), as the writes
-            // that finished left the extent: not its holes (TASK-160.16).
+            // that finished left the extent: not its holes (TASK-160.16). For `Packing::Own`
+            // overwrite overlays (board 15552), all `len` bytes are staged in a segment on top of
+            // the raw file until sealing.
             let overwrites = match current.and_then(Entry::own).map(|entry| &entry.data) {
                 Some(Data::Pieces(pieces)) if to_segment => covered(pieces, offset, end),
+                Some(Data::Own) if own_overlay => len,
                 _ => 0,
             };
-            (grows, to_segment, overwrites)
+            (grows, to_segment, own_overlay, overwrites)
         };
         // cladefs: whole sectors, which the open segment takes, and its seal, copying it whole from
         // its start, appends there (TASK-411.8): refused before the extent opens. cladefs: and
@@ -2474,6 +2540,11 @@ impl<D: Dir> LocalCell<D> {
                 }
             };
             let (file, file_offset, segment) = match packing {
+                Packing::Own(_) if own_overlay => {
+                    let (number, file, at) = state.segments.reserve(len)?;
+                    state.uncommitted.begin_own_write(extent, offset, end, false);
+                    (file, at, Some(number))
+                }
                 Packing::Own(file) => {
                     // If an aborted in-place seal wrote a framing tail past the extent's former
                     // end, overwrite it with encrypted zeros before any sparse extension can
@@ -2495,7 +2566,7 @@ impl<D: Dir> LocalCell<D> {
                         write_encrypted_zeros(&file, gap_start, gap_end)?;
                         state.uncommitted.mark_own_initialized(extent, gap_start, gap_end);
                     }
-                    state.uncommitted.begin_own_write(extent, offset, end);
+                    state.uncommitted.begin_own_write(extent, offset, end, true);
                     (file, offset, None)
                 }
                 Packing::Segment => {
@@ -2517,7 +2588,11 @@ impl<D: Dir> LocalCell<D> {
                 return Err(err);
             }
         };
+        let reserved_wasted = if own_overlay { len } else { 0 };
         state.space.reserve(grows);
+        if reserved_wasted > 0 {
+            state.uncommitted.reserve_wasted(reserved_wasted);
+        }
         Self::regrant(&mut state);
         state.gate.pass();
         Ok(Write {
@@ -2529,6 +2604,8 @@ impl<D: Dir> LocalCell<D> {
             file,
             offset: file_offset,
             segment,
+            own_overlay,
+            reserved_wasted,
             grows,
             finished: false,
             pledge,
@@ -2620,6 +2697,9 @@ impl<D: Dir> LocalCell<D> {
             return None;
         }
         state.space.unreserve(write.grows);
+        if write.reserved_wasted > 0 {
+            state.uncommitted.unreserve_wasted(write.reserved_wasted);
+        }
         let extent = write.extent;
         let end = write.extent_offset + write.len;
         // A write's extent is its cell's.
@@ -2654,9 +2734,28 @@ impl<D: Dir> LocalCell<D> {
                 state.uncommitted.wrote_over(extent, over);
                 state.uncommitted.push(Change::Write { extent, piece });
             }
+            // Overwrite of already-written `Packing::Own` sectors staged in a segment overlay
+            // (board 15552): record the overlay piece infallibly and account its bytes as
+            // overwritten until the commit frames the merged own-extent file.
+            (Some(number), Data::Own) if write.own_overlay => {
+                let piece = Piece {
+                    segment: number,
+                    offset: write.offset,
+                    extent_offset: write.extent_offset,
+                    len: write.len,
+                };
+                state.uncommitted.add_own_overlay(extent, piece);
+                if state.segments.held(number, (write.offset, write.len)) {
+                    self.idle.notify(usize::MAX);
+                }
+                state.uncommitted.wrote_over(extent, write.len);
+                state.uncommitted.end_own_write(extent, write.extent_offset, end, true, false);
+                state.uncommitted.push(Change::WriteOwn { extent, len: entry.len });
+                self.idle.notify(usize::MAX);
+            }
             // Its file is the cell's to claim once it is sealed, and framed.
             (None, Data::Own) => {
-                state.uncommitted.end_own_write(extent, write.extent_offset, end, true);
+                state.uncommitted.end_own_write(extent, write.extent_offset, end, true, true);
                 state.uncommitted.push(Change::WriteOwn { extent, len: entry.len });
                 self.idle.notify(usize::MAX);
             }
@@ -2696,12 +2795,18 @@ impl<D: Dir> LocalCell<D> {
     /// next commit (TASK-79.2).
     fn drop_write(&self, state: &mut State<D::File>, write: &Write<'_, D>) {
         state.space.unreserve(write.grows);
-        if write.segment.is_none() && state.uncommitted.is_open_in(write.extent, write.opening) {
+        if write.reserved_wasted > 0 {
+            state.uncommitted.unreserve_wasted(write.reserved_wasted);
+        }
+        if (write.segment.is_none() || write.own_overlay)
+            && state.uncommitted.is_open_in(write.extent, write.opening)
+        {
             state.uncommitted.end_own_write(
                 write.extent,
                 write.extent_offset,
                 write.extent_offset + write.len,
                 false,
+                !write.own_overlay,
             );
             self.idle.notify(usize::MAX);
         }
@@ -2765,18 +2870,46 @@ impl<D: Dir> LocalCell<D> {
             Data::Own => {
                 if held_end > offset {
                     if let Some(Packing::Own(file)) = state.uncommitted.packing(extent).cloned() {
-                        for (seg_start, seg_end, is_init) in
-                            state.uncommitted.own_read_ranges(extent, offset, held_end)
-                        {
-                            if is_init {
-                                Source::Raw(file.clone()).locate(
-                                    seg_start,
-                                    seg_end - seg_start,
-                                    &unpacked,
-                                    &mut parts,
-                                )?;
-                            } else {
-                                parts.push(Located::Zeros(seg_end - seg_start));
+                        let overlays = state.uncommitted.own_overlays(extent);
+                        if overlays.is_empty() {
+                            for (seg_start, seg_end, is_init) in
+                                state.uncommitted.own_read_ranges(extent, offset, held_end)
+                            {
+                                if is_init {
+                                    Source::Raw(file.clone()).locate(
+                                        seg_start,
+                                        seg_end - seg_start,
+                                        &unpacked,
+                                        &mut parts,
+                                    )?;
+                                } else {
+                                    parts.push(Located::Zeros(seg_end - seg_start));
+                                }
+                            }
+                        } else {
+                            for (start, end, source) in paint(&overlays, offset, held_end) {
+                                match source {
+                                    Some((number, at)) => {
+                                        let source = self.segment_file(state, number)?;
+                                        source.locate(at, end - start, &unpacked, &mut parts)?;
+                                    }
+                                    None => {
+                                        for (seg_start, seg_end, is_init) in
+                                            state.uncommitted.own_read_ranges(extent, start, end)
+                                        {
+                                            if is_init {
+                                                Source::Raw(file.clone()).locate(
+                                                    seg_start,
+                                                    seg_end - seg_start,
+                                                    &unpacked,
+                                                    &mut parts,
+                                                )?;
+                                            } else {
+                                                parts.push(Located::Zeros(seg_end - seg_start));
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -2952,14 +3085,22 @@ impl<D: Dir> LocalCell<D> {
                 defer_unlink = Some(path);
             }
         }
-        let was_open = state.uncommitted.remove(extent).is_some();
+        let removed = state.uncommitted.remove(extent);
+        let was_open = removed.is_some();
+        let own_overlays = removed.map(|(_, overlays)| overlays).unwrap_or_default();
         if was_open {
             self.idle.notify(usize::MAX);
         }
         if let Some(path) = defer_unlink {
             state.unreferenced.doomed.push(path);
         }
-        let Some(entry) = state.extents.remove(&extent) else { return Ok(()) };
+        let Some(entry) = state.extents.remove(&extent) else {
+            for piece in &own_overlays {
+                state.segments.let_go(piece);
+                state.uncommitted.let_go(piece.len);
+            }
+            return Ok(());
+        };
         if was_open {
             state.uncommitted.shrank(entry.len);
             if let Some(footprint) = self.dir.footprint() {
@@ -2993,7 +3134,13 @@ impl<D: Dir> LocalCell<D> {
                         state.uncommitted.let_go(piece.len);
                     }
                 }
-                Data::Own => state.uncommitted.let_go(entry.len),
+                Data::Own => {
+                    for piece in &own_overlays {
+                        state.segments.let_go(piece);
+                        state.uncommitted.let_go(piece.len);
+                    }
+                    state.uncommitted.let_go(entry.len);
+                }
                 Data::Bucket(_) => {
                     unreachable!("an open extent's data is in segments or a raw file")
                 }
@@ -3024,7 +3171,20 @@ impl<D: Dir> LocalCell<D> {
     /// durable in order: doc-4's `COMMIT` without `COMMIT_UPLOADED`.
     pub async fn commit_ordered(&self, root: Option<&[u8]>) -> Result<(), Error> {
         let committing = self.acquire_committing().await?;
-        self.commit_locked(&committing, root).await
+        self.commit_locked(&committing, root, None).await
+    }
+
+    /// Like [`LocalCell::commit_ordered`], atomically setting the cell's durable capacity to
+    /// `capacity` in the same commit as `root` (board 15661, hotbed review 429 #2689). Only
+    /// commits calling this method alter capacity; unrelated root commits never consume a staged
+    /// headroom guard.
+    pub async fn commit_ordered_with_capacity(
+        &self,
+        root: Option<&[u8]>,
+        capacity: u64,
+    ) -> Result<(), Error> {
+        let committing = self.acquire_committing().await?;
+        self.commit_locked(&committing, root, Some(capacity)).await
     }
 
     /// Flushes any requeued WAL backlog, acquires `committing`, re-verifies that no intervening
@@ -3072,11 +3232,24 @@ impl<D: Dir> LocalCell<D> {
         &self,
         committing: &AsyncMutexGuard<'_, ()>,
         root: Option<&[u8]>,
+        capacity: Option<u64>,
     ) -> Result<(), Error> {
         let mut state = self.between_writes(committing).await?;
+        let effective_capacity = match capacity {
+            Some(target) => {
+                let block_size = self.block_size as u64;
+                ensure!(target >= block_size, "a capacity of {target} is less than a block");
+                target
+            }
+            None => state.space.capacity(),
+        };
+        // Refuse any commit (including an unrelated commit while `stage_capacity_growth` holds
+        // temporary in-memory headroom) that would durably persist extents exceeding the commit's
+        // durable capacity (hotbed review 432 #2702).
+        state.space.check_capacity(effective_capacity)?;
         // Transient host I/O/resource failures in `commit_in` leave `state` consistent and
         // retryable (board 15015, hotbed question 666); non-transient failures fail the cell.
-        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root));
+        let committed = crate::upload::blocking(|| self.commit_in(&mut state, root, capacity));
         if let Err(error) = &committed
             && !is_transient_io(error)
         {
@@ -3295,14 +3468,19 @@ impl<D: Dir> LocalCell<D> {
         self.committed(state, epoch, records, Some(prepared))
     }
 
-    fn commit_in(&self, state: &mut State<D::File>, root: Option<&[u8]>) -> Result<(), Error> {
+    fn commit_in(
+        &self,
+        state: &mut State<D::File>,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+    ) -> Result<(), Error> {
         let epoch = state.epoch + 1;
         let seal = trace::Span::start("commit.seal");
         seal.run(|| self.seal_open(state, &seal))?;
         drop(seal);
         let write = trace::Span::start("commit.write");
         write.set_count(trace::COMMIT, epoch);
-        write.run(|| self.write_commit(state, epoch, root))
+        write.run(|| self.write_commit(state, epoch, root, capacity))
     }
 
     /// Writes commit `epoch`, which sets `root`, if any, its open extents sealed: lets go of the
@@ -3312,7 +3490,11 @@ impl<D: Dir> LocalCell<D> {
         state: &mut State<D::File>,
         epoch: u64,
         root: Option<&[u8]>,
+        explicit_capacity: Option<u64>,
     ) -> Result<(), Error> {
+        if let Some(target) = explicit_capacity {
+            state.space.check_capacity(target)?;
+        }
         // cladefs: the frees it makes are its, by its number, from now on: kept as freed by a
         // commit to come until one makes them, whichever commits come between (a relocation's,
         // doc-27).
@@ -3320,7 +3502,10 @@ impl<D: Dir> LocalCell<D> {
             state.kept.freed_by(extent, epoch);
         }
         state.trim_kept(epoch);
-        let (changes, capacity) = (state.uncommitted.take(), state.uncommitted.take_capacity());
+        let (changes, mut capacity) = (state.uncommitted.take(), state.uncommitted.take_capacity());
+        if let Some(target) = explicit_capacity {
+            capacity = Some(target);
+        }
         self.count_open(state);
         // The open segment's footer records them, before the segment closes; cladefs: and its log,
         // unless it closes with them (TASK-165.9).
@@ -3329,6 +3514,14 @@ impl<D: Dir> LocalCell<D> {
             state.segments.record(epoch, &changes, changed, &state.extents, state.next_sequence)?;
         if let Some(root) = root {
             state.root = root.to_vec();
+        }
+        if let Some(target) = explicit_capacity {
+            state.space.set_capacity(target);
+            if let Some(granted) = state.granted.as_mut() {
+                granted.ceiling = granted.ceiling.min(target);
+            }
+            Self::regrant(state);
+            state.space.clear_staged_capacity(None);
         }
         self.committed(state, epoch, records, None)
     }
@@ -3509,12 +3702,13 @@ impl<D: Dir> LocalCell<D> {
                     // write back fallibly, and close immediately so `raw_path` remains intact on
                     // any failure and peak extra FDs stay <= 1 (review 250 #1338, review 256
                     // #1395/#1396).
-                    self.write_own_framed(*extent, *end, |at, buf| raw.read_at(buf, at)).map(
-                        |size| {
-                            linked_in_place.push(path.clone());
-                            FinalizedInPlace::Evicted(size)
-                        },
-                    )
+                    self.write_own_framed(*extent, *end, |at, buf| {
+                        raw.read_at(buf, at).map_err(Error::from)
+                    })
+                    .map(|size| {
+                        linked_in_place.push(path.clone());
+                        FinalizedInPlace::Evicted(size)
+                    })
                 }
                 Err(err) => Err(Error::new(err).context(format!("linking {raw_path} {path}"))),
             };
@@ -3537,7 +3731,10 @@ impl<D: Dir> LocalCell<D> {
         // segment placements.
         for (item, in_place_framed) in staged.own.into_iter().zip(finalized_in_place) {
             match item {
-                StagedOwn::CopyFromRaw { extent, size, raw_path, .. } => {
+                StagedOwn::CopyFromRaw { extent, size, old_pieces, raw_path, .. } => {
+                    for piece in &old_pieces {
+                        state.segments.let_go(piece);
+                    }
                     state.own_files.sealed_evicted(extent, size);
                     state.unreferenced.doomed.push(raw_path);
                 }
@@ -3660,6 +3857,22 @@ impl<D: Dir> LocalCell<D> {
             (Data::Bucket(_), _) => return Ok(0),
             // Written to a raw file of its own, which it is framed from, or in.
             (Data::Own, Some((Packing::Own(raw), opening))) => {
+                let overlays = state.uncommitted.own_overlays(extent);
+                if !overlays.is_empty() {
+                    let size = self.write_own_framed(extent, entry.len, |at, buf| {
+                        let parts =
+                            self.parts_locked(state, extent, &entry, at, buf.len() as u64)?;
+                        self.read_parts(parts, buf)
+                    })?;
+                    staged.own.push(StagedOwn::CopyFromRaw {
+                        extent,
+                        size,
+                        old_pieces: overlays,
+                        raw_path: open_extent_path(extent, opening),
+                        path: extent_path(extent),
+                    });
+                    return Ok(entry.len);
+                }
                 // Fill any remaining uninitialized sectors in `0..entry.len` (e.g. from an
                 // abandoned concurrent write before commit) with encrypted zeros before framing
                 // (board 15198).
@@ -3807,9 +4020,19 @@ impl<D: Dir> LocalCell<D> {
                 // Its raw parts before are no parts of a cell at a version's, encrypted with
                 // AES-GCM: framed anew, whole.
                 None if end > 0 => {
-                    let size =
-                        self.write_own_framed(extent, len, |at, buf| raw.read_at(buf, at))?;
-                    return Ok((len, StagedOwn::CopyFromRaw { extent, size, raw_path, path }));
+                    let size = self.write_own_framed(extent, len, |at, buf| {
+                        raw.read_at(buf, at).map_err(Error::from)
+                    })?;
+                    return Ok((
+                        len,
+                        StagedOwn::CopyFromRaw {
+                            extent,
+                            size,
+                            old_pieces: Vec::new(),
+                            raw_path,
+                            path,
+                        },
+                    ));
                 }
                 None => {
                     let file =
@@ -3837,7 +4060,10 @@ impl<D: Dir> LocalCell<D> {
                     return Err(err.into());
                 }
                 written::wrote(written::Kind::Own, tail.len());
-                Ok((len, StagedOwn::CopyFromRaw { extent, size, raw_path, path }))
+                Ok((
+                    len,
+                    StagedOwn::CopyFromRaw { extent, size, old_pieces: Vec::new(), raw_path, path },
+                ))
             }
             None => {
                 let mut in_place = extent_frame::Packer::in_place(raw.sectors().clone());
@@ -3887,7 +4113,7 @@ impl<D: Dir> LocalCell<D> {
         &self,
         extent: ExtentId,
         len: u64,
-        mut read: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         let path = extent_path(extent);
         let file = self.create_fresh_own(&path).with_context(|| format!("creating {path}"))?;
@@ -5420,7 +5646,14 @@ impl<D: Dir> LocalCell<D> {
         buf: &mut [u8],
         reader: Reader,
     ) -> Result<(), Error> {
+        #[cfg(any(test, feature = "testing"))]
+        let _active_read = test_hooks::ActiveReadGuard::enter();
         let parts = self.locate_entry(extent, offset, buf.len() as u64, reader)?;
+        #[cfg(any(test, feature = "testing"))]
+        if let Some((started_tx, release_rx)) = test_hooks::take_read_gate(extent) {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+        }
         self.read_parts(parts, buf)
     }
 
@@ -5492,6 +5725,22 @@ impl<D: Dir> LocalCell<D> {
             write.finish();
             Ok(())
         })
+    }
+
+    /// Stages purely in-memory quota headroom up to `capacity` for an in-flight disk growth, so
+    /// copy-on-write metadata and dirty-page writes during the growth never hit `ENOSPC` under the
+    /// old quota while the next root-bearing commit atomically persists both the new root and the
+    /// new capacity together (board 15661, hotbed review 428 #2675/#2676). Dropping the returned
+    /// guard without a root commit reverts the in-memory headroom cleanly without touching disk.
+    pub fn stage_capacity_growth(&self, capacity: u64) -> Result<Option<CapacityGrowth<D>>, Error> {
+        let mut state = self.writable()?;
+        let block_size = self.block_size as u64;
+        ensure!(capacity >= block_size, "a capacity of {capacity} is less than a block");
+        state.space.check_capacity(capacity)?;
+        let Some(id) = state.space.stage_capacity_growth(capacity)? else {
+            return Ok(None);
+        };
+        Ok(Some(CapacityGrowth { state: Arc::clone(&self.state), id }))
     }
 
     /// Sets the most bytes the cell's extents may hold, durably: cladefs: a commit of its own,
@@ -5783,6 +6032,57 @@ fn write_encrypted_zeros<F: File>(file: &RawFile<F>, start: u64, end: u64) -> io
         pos += chunk as u64;
     }
     Ok(())
+}
+
+/// Test-only gates observing in-progress backing reads inside [`LocalCell::read_into_entry`]
+/// (after `locate_entry` submission and before `read_parts` completion; review 393 finding 2376).
+#[cfg(any(test, feature = "testing"))]
+pub mod test_hooks {
+    use super::ExtentId;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{LazyLock, Mutex, mpsc};
+
+    type ReadGate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+
+    static READ_GATES: LazyLock<Mutex<HashMap<ExtentId, ReadGate>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    static ACTIVE_READS: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) struct ActiveReadGuard;
+    impl ActiveReadGuard {
+        pub(super) fn enter() -> Self {
+            ACTIVE_READS.fetch_add(1, Ordering::AcqRel);
+            Self
+        }
+    }
+    impl Drop for ActiveReadGuard {
+        fn drop(&mut self) {
+            ACTIVE_READS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn active_reads() -> usize {
+        ACTIVE_READS.load(Ordering::Acquire)
+    }
+
+    pub struct ClearReadGate(ExtentId);
+    impl Drop for ClearReadGate {
+        fn drop(&mut self) {
+            READ_GATES.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+
+    pub fn on_read(extent: ExtentId) -> (mpsc::Receiver<()>, mpsc::Sender<()>, ClearReadGate) {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        READ_GATES.lock().unwrap().insert(extent, (started_tx, release_rx));
+        (started_rx, release_tx, ClearReadGate(extent))
+    }
+
+    pub(super) fn take_read_gate(extent: ExtentId) -> Option<ReadGate> {
+        READ_GATES.lock().unwrap().remove(&extent)
+    }
 }
 
 #[cfg(test)]
@@ -6595,5 +6895,292 @@ mod tests {
         cell.read(ext, 0, &mut got).unwrap();
         assert_eq!(got, vec![0xBBu8; 4096]);
         cell.close().await.unwrap();
+    }
+
+    /// Review 388 #2347, review 390 #2370: `Recovering::open` rejects both per-segment queued byte
+    /// overflow (`segments.len(seg) + own > u64::MAX`) and aggregate WAL queue byte overflow across
+    /// individually representable segments, even when `Contents::validate()` and `Holding::try_of()`
+    /// both succeed.
+    #[test]
+    fn recovering_open_rejects_per_segment_and_aggregate_wal_queue_byte_overflow() {
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let encrypting = bucket_cell::testing::encrypting(cell_id);
+
+        // 1. Per-segment charge overflow: frame `data_len` (4096 unreferenced bytes) + `own`
+        //    (`u64::MAX`) overflows `u64`, while `Contents::validate()` sees `u64::MAX` and
+        //    `Holding::try_of()` sees 0 live extents (extent 1 is freed in the same footer).
+        {
+            let dir = crate::MemDir::new();
+            let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+            drop(cell);
+            let seg0 = SegmentId { cell: cell_id.id, number: 0 };
+            let footer = bucket_cell::layout::Footer {
+                cell: cell_id,
+                segment: 0,
+                epoch: 1,
+                contents: bucket_cell::layout::Contents {
+                    commits: vec![bucket_cell::layout::tag(1, 1)],
+                    own: vec![(1, u64::MAX)],
+                    frees: vec![ExtentId::new(cell_id.id, 1)],
+                    ..bucket_cell::layout::Contents::default()
+                },
+            };
+            let framed =
+                bucket_cell::layout::Segment { data: vec![0u8; 4096], footer }.encode(encrypting);
+            let file = dir.create(&segment_path(seg0), true).unwrap();
+            file.write_at(&framed, 0).unwrap();
+
+            let err = LocalCell::open(dir, Options::default())
+                .err()
+                .expect("per-segment queued bytes overflow must fail Recovering::open");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("queued bytes overflow"),
+                "expected per-segment queued bytes overflow error, got: {msg}"
+            );
+        }
+
+        // 2. Aggregate queue byte overflow: two segments whose own charges individually fit
+        //    (`u64::MAX / 2 + 1` each, freed in-place so `Holding::try_of()` sees 0 live extents)
+        //    overflow `queued_total` across the WAL queue.
+        {
+            let dir = crate::MemDir::new();
+            let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+            drop(cell);
+            let half_plus = (u64::MAX / 2) + 1;
+            for (seg_num, seq, commit_epoch) in [(0u64, 1u64, 1u64), (1u64, 2u64, 2u64)] {
+                let seg = SegmentId { cell: cell_id.id, number: seg_num };
+                let footer = bucket_cell::layout::Footer {
+                    cell: cell_id,
+                    segment: seg_num,
+                    epoch: 1,
+                    contents: bucket_cell::layout::Contents {
+                        commits: vec![bucket_cell::layout::tag(1, commit_epoch)],
+                        own: vec![(seq, half_plus)],
+                        frees: vec![ExtentId::new(cell_id.id, seq)],
+                        ..bucket_cell::layout::Contents::default()
+                    },
+                };
+                let framed =
+                    bucket_cell::layout::Segment { data: Vec::new(), footer }.encode(encrypting);
+                let file = dir.create(&segment_path(seg), true).unwrap();
+                file.write_at(&framed, 0).unwrap();
+            }
+
+            let err = LocalCell::open(dir, Options::default())
+                .err()
+                .expect("aggregate WAL queue bytes overflow must fail Recovering::open");
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("queued bytes total overflow"),
+                "expected aggregate queued bytes total overflow error, got: {msg}"
+            );
+        }
+    }
+
+    /// Board 15552: abandoning an overwrite of an already-written `Packing::Own` sector must
+    /// leave the previously finished bytes intact before commit, after commit, and after reopen.
+    /// Finished overwrites (including partial overlap and extension) merge cleanly at commit and
+    /// freeing an open `Packing::Own` extent with overlays releases its overlay pieces cleanly.
+    #[tokio::test]
+    async fn abandoned_overwrite_of_open_own_extent_preserves_finished_bytes() {
+        let dir = crate::MemDir::new();
+        let cell_id = bucket_cell::layout::test_cell(1);
+        let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+        let options = Options { large_extent: 4096, ..Options::default() };
+        let cell = LocalCell::create(dir.clone(), description, options.clone()).unwrap();
+
+        // 1. Write A to an open `Packing::Own` extent, then start overwrite B, write B's bytes,
+        //    and drop B without calling `finish()`. A must survive before commit, after commit,
+        //    and after reopen.
+        let ext_a = ExtentId::new(cell_id.id, 1);
+        let data_a = vec![0xA1u8; 8192];
+        cell.write(ext_a, 0, &data_a).await.unwrap();
+        {
+            let abandoned = cell.begin_write(ext_a, 0, 4096).await.unwrap();
+            abandoned.write(&vec![0xB2u8; 4096], 0).unwrap();
+            drop(abandoned);
+        }
+        // Also abandon an overlapping write that would have extended `ext_a`.
+        {
+            let abandoned_ext = cell.begin_write(ext_a, 4096, 8192).await.unwrap();
+            abandoned_ext.write(&vec![0xC3u8; 8192], 0).unwrap();
+            drop(abandoned_ext);
+        }
+        let mut got = vec![0u8; 8192];
+        cell.read(ext_a, 0, &mut got).unwrap();
+        assert_eq!(got, data_a, "abandoned overwrite must not corrupt open Packing::Own data");
+
+        // 2. Partial overwrite + extension that finishes, followed by another abandoned overwrite
+        //    on the same range and a disjoint raw write past a hole.
+        let ext_b = ExtentId::new(cell_id.id, 2);
+        let base_b = vec![0x11u8; 8192];
+        cell.write(ext_b, 0, &base_b).await.unwrap();
+        let overlay_b = vec![0x22u8; 8192];
+        cell.write(ext_b, 4096, &overlay_b).await.unwrap();
+        {
+            let abandoned = cell.begin_write(ext_b, 4096, 4096).await.unwrap();
+            abandoned.write(&vec![0xFFu8; 4096], 0).unwrap();
+            drop(abandoned);
+        }
+        let tail_b = vec![0x33u8; 4096];
+        cell.write(ext_b, 16384, &tail_b).await.unwrap();
+        let mut expected_b = vec![0u8; 20480];
+        expected_b[0..4096].fill(0x11);
+        expected_b[4096..12288].fill(0x22);
+        // 12288..16384 is a sparse zero hole.
+        expected_b[16384..20480].fill(0x33);
+        let mut got_b = vec![0xEEu8; expected_b.len()];
+        cell.read(ext_b, 0, &mut got_b).unwrap();
+        assert_eq!(got_b, expected_b, "merged open Packing::Own + overlay read before commit");
+
+        // 3. Open `Packing::Own` extent with finished overlays freed before commit.
+        let ext_c = ExtentId::new(cell_id.id, 3);
+        cell.write(ext_c, 0, &vec![0x44u8; 4096]).await.unwrap();
+        cell.write(ext_c, 0, &vec![0x55u8; 4096]).await.unwrap();
+        cell.free(ext_c).unwrap();
+
+        cell.commit(None).await.unwrap();
+
+        let mut got_a_sealed = vec![0u8; 8192];
+        cell.read(ext_a, 0, &mut got_a_sealed).unwrap();
+        assert_eq!(got_a_sealed, data_a, "sealed Packing::Own data after abandoned overwrite");
+        let mut got_b_sealed = vec![0u8; expected_b.len()];
+        cell.read(ext_b, 0, &mut got_b_sealed).unwrap();
+        assert_eq!(got_b_sealed, expected_b, "sealed merged Packing::Own + overlay data");
+        cell.close().await.unwrap();
+
+        // Reopen and re-verify both sealed own extents from disk.
+        let reopened = LocalCell::open(dir, options).unwrap();
+        let mut got_a_reopen = vec![0u8; 8192];
+        reopened.read(ext_a, 0, &mut got_a_reopen).unwrap();
+        assert_eq!(got_a_reopen, data_a, "reopened Packing::Own data after abandoned overwrite");
+        let mut got_b_reopen = vec![0u8; expected_b.len()];
+        reopened.read(ext_b, 0, &mut got_b_reopen).unwrap();
+        assert_eq!(got_b_reopen, expected_b, "reopened merged Packing::Own + overlay data");
+        reopened.close().await.unwrap();
+
+        // 4. Review 394 #2394: concurrent disjoint overlays must reserve their waste at admission
+        //    so two in-flight overlays cannot both spend the same remaining capacity allowance.
+        {
+            let dir = crate::MemDir::new();
+            let capacity = 3 * 4096;
+            let description = Description { block_size: 4096, capacity, cell: cell_id };
+            let options = Options { large_extent: 4096, ..Options::default() };
+            let cell = LocalCell::create(dir, description, options).unwrap();
+            let ext = ExtentId::new(cell_id.id, 10);
+            // Fill the full 3-sector capacity, then spend 2 sectors of overlay waste.
+            cell.write(ext, 0, &vec![0x11u8; 3 * 4096]).await.unwrap();
+            cell.write(ext, 0, &vec![0x22u8; 2 * 4096]).await.unwrap();
+            // Only 1 sector of waste budget remains (2x capacity = 6 sectors; 3 held + 2 wasted).
+            let w1 = cell.begin_write(ext, 0, 4096).await.unwrap();
+            // Starting a second concurrent 1-sector disjoint overlay must be refused with NoSpace!
+            let w2 = cell.begin_write(ext, 4096, 4096).await;
+            assert!(
+                w2.as_ref().is_err_and(|err| err.downcast_ref::<NoSpace>().is_some()),
+                "review 394 #2394: second concurrent overlay must fail with NoSpace, got {:?}",
+                w2.err()
+            );
+            w1.write(&vec![0x33u8; 4096], 0).unwrap();
+            w1.finish();
+            cell.close().await.unwrap();
+        }
+
+        // 5. Review 394 #2395: after an extending overlay on `Packing::Own`, a subsequent append
+        //    must stay in segments rather than zero-filling the raw file across the overlay range
+        //    past its admitted growth pledge.
+        {
+            let dir = crate::MemDir::new();
+            let description = Description { block_size: 4096, capacity: 1 << 20, cell: cell_id };
+            let options = Options { large_extent: 4096, ..Options::default() };
+            let cell = LocalCell::create(dir.clone(), description, options).unwrap();
+            let ext = ExtentId::new(cell_id.id, 11);
+            cell.write(ext, 0, &vec![0xAAu8; 4096]).await.unwrap();
+            let raw_len = || dir.open(&open_extent_path(ext, 1), false).unwrap().size().unwrap();
+            assert_eq!(raw_len(), 4096);
+            // Extending overlay 0..64 KiB leaves raw file at 4 KiB.
+            cell.write(ext, 0, &vec![0xBBu8; 64 * 1024]).await.unwrap();
+            assert_eq!(raw_len(), 4096);
+            // Appending 4 KiB at 64 KiB must NOT grow/zero-fill the raw file from 4 KiB to 68 KiB.
+            cell.write(ext, 64 * 1024, &vec![0xCCu8; 4096]).await.unwrap();
+            assert_eq!(
+                raw_len(),
+                4096,
+                "review 394 #2395: append after extending overlay must not grow raw file"
+            );
+            let mut got = vec![0u8; 68 * 1024];
+            cell.read(ext, 0, &mut got).unwrap();
+            assert!(got[..64 * 1024].iter().all(|&b| b == 0xBB));
+            assert!(got[64 * 1024..].iter().all(|&b| b == 0xCC));
+            cell.commit(None).await.unwrap();
+            let mut got_after = vec![0u8; 68 * 1024];
+            cell.read(ext, 0, &mut got_after).unwrap();
+            assert_eq!(got_after, got);
+            cell.close().await.unwrap();
+        }
+    }
+
+    /// Board 15661, hotbed review 428 #2675/#2676: `stage_capacity_growth` gives in-memory quota
+    /// headroom so a full cell can write growth metadata/dirty data without prematurely persisting
+    /// the new capacity, reverts cleanly on drop without a root commit, and atomically persists
+    /// both the new root and new capacity in a single commit when a root-bearing commit runs.
+    #[tokio::test]
+    async fn staged_capacity_growth_provides_headroom_and_commits_atomically_with_root() {
+        let cell_id = CellId { tenant: 7, id: 77 };
+        let initial_cap = 3 * 4096u64;
+        let grown_cap = 6 * 4096u64;
+        let dir = crate::MemDir::new();
+        let description = Description { block_size: 4096, capacity: initial_cap, cell: cell_id };
+        let cell = LocalCell::create(dir.clone(), description, Options::default()).unwrap();
+
+        let ext1 = ExtentId::new(cell_id.id, 1);
+        let ext2 = ExtentId::new(cell_id.id, 2);
+        cell.write(ext1, 0, &vec![0x11u8; initial_cap as usize]).await.unwrap();
+        cell.commit(Some(b"root-v1")).await.unwrap();
+
+        // Cell is 100% full: writing another block fails with NoSpace.
+        let err = cell.write(ext2, 0, &vec![0x22u8; 4096]).await.unwrap_err();
+        assert!(err.downcast_ref::<NoSpace>().is_some(), "expected NoSpace, got {err:#}");
+
+        // Staging headroom allows writing past `initial_cap` while keeping `info().capacity` at
+        // `initial_cap`, and dropping without a root commit reverts the headroom cleanly.
+        let growth = cell.stage_capacity_growth(grown_cap).unwrap().expect("growth staged");
+        assert_eq!(cell.info().unwrap().capacity, initial_cap);
+        assert!(
+            cell.stage_capacity_growth(grown_cap).is_err(),
+            "concurrent staged growth must be rejected"
+        );
+        drop(growth);
+        let err = cell.write(ext2, 0, &vec![0x22u8; 4096]).await.unwrap_err();
+        assert!(err.downcast_ref::<NoSpace>().is_some(), "headroom must revert on drop");
+
+        // Now stage growth, write a new extent past `initial_cap`, and verify an unrelated
+        // `commit(Some(..))` is refused (hotbed review 429 #2689, review 432 #2702) so it can
+        // neither publish `grown_cap` nor durably persist 16 KiB under a 12 KiB quota, while
+        // `commit_ordered_with_capacity` + `flush` atomically persists both `root-v2` and
+        // `grown_cap`.
+        let growth = cell.stage_capacity_growth(grown_cap).unwrap().expect("growth staged");
+        cell.write(ext2, 0, &vec![0x33u8; 4096]).await.unwrap();
+        assert_eq!(cell.info().unwrap().capacity, initial_cap);
+        let unrelated = cell.commit(Some(b"root-v1-unrelated")).await.unwrap_err();
+        assert!(
+            unrelated.downcast_ref::<TooSmall>().is_some(),
+            "unrelated commit exceeding durable quota must fail with TooSmall, got {unrelated:#}"
+        );
+        assert_eq!(cell.info().unwrap().capacity, initial_cap);
+        assert_eq!(cell.root().unwrap(), b"root-v1");
+        cell.commit_ordered_with_capacity(Some(b"root-v2"), grown_cap).await.unwrap();
+        cell.flush().await.unwrap();
+        drop(growth);
+        assert_eq!(cell.info().unwrap().capacity, grown_cap);
+        assert_eq!(cell.root().unwrap(), b"root-v2");
+        cell.close().await.unwrap();
+
+        // Reopen and confirm both `root-v2` and `grown_cap` survived durably together.
+        let reopened = LocalCell::open(dir, Options::default()).unwrap();
+        assert_eq!(reopened.info().unwrap().capacity, grown_cap);
+        assert_eq!(reopened.root().unwrap(), b"root-v2");
+        reopened.close().await.unwrap();
     }
 }

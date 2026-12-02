@@ -254,6 +254,10 @@ message GetPartRequest {
   uint32 home = 8;
   // The asker's root bucket's identity's ID, naming its system of buckets: 0 if it has none yet.
   fixed64 root = 9;
+  // True when requested by background prefetch/hydration (`Priority::Ahead`, `PartCacheOnly` on
+  // the owner so cold peer hydration never consumes foreground Demand budget or evicts PartMemory;
+  // review 372 #2215).
+  bool ahead = 10;
 }
 
 // A part's stored bytes, as asked for.

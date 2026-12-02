@@ -659,11 +659,10 @@ fn standalone_shred_halts_open_cells_on_uncalled_daemon_via_events() {
     unsafe {
         std::env::remove_var("CLADEFS_KMS");
         std::env::set_var("CLADEFS_MASTER_KEY", &master);
-        std::env::set_var("CLADEFSD_EVENTS_POLL_MS", "50");
     }
     let dir = tempfile::tempdir().unwrap();
     let mut daemon = Daemon::new(dir.path());
-    cladefs::cladefsd::events::start().unwrap();
+    cladefs::cladefsd::events::start_with(Some(std::time::Duration::from_millis(50))).unwrap();
     let bucket_url = std::env::var("CLADEFSD_BUCKET").unwrap();
     let of = |tenant| CellId { tenant, id: 0 };
     let victim = daemon.create(of(11), None).unwrap();
@@ -721,10 +720,9 @@ fn trimmed_cell_shred_event_reconciles_open_cell_via_head_get() {
         std::env::set_var("CLADEFS_MASTER_KEY", &master);
         std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
         std::env::set_var("CLADEFSD_TOKEN", "1");
-        std::env::set_var("CLADEFSD_EVENTS_POLL_MS", "50");
     }
     let mut daemon = Daemon::new(dir.path());
-    cladefs::cladefsd::events::start().unwrap();
+    cladefs::cladefsd::events::start_with(Some(std::time::Duration::from_millis(50))).unwrap();
     let of = |tenant| CellId { tenant, id: 0 };
     let victim_cell = daemon.create(of(13), None).unwrap();
     let survivor_cell = daemon.create(of(13), None).unwrap();
@@ -1340,10 +1338,17 @@ fn cells_are_made_fast_wal_through_the_control_api() {
     unsafe {
         std::env::set_var("CLADEFSD_BUCKET", "memory:///fast-wal-ctl");
         std::env::set_var("CLADEFSD_TOKEN", "1");
-        std::env::set_var("CLADEFSD_FAST_WAL_BUCKET", &fast_wal_url);
     }
     let dir2 = tempfile::tempdir().unwrap();
     let mut daemon2 = Daemon::new(dir2.path());
+    daemon2
+        .runtime
+        .block_on(daemon2.inner.open_fast_wal(&cladefs::config::FastWalSectionConfig {
+            bucket: Some(fast_wal_url.clone()),
+            large_extent_bytes: None,
+            allowed_buckets: Vec::new(),
+        }))
+        .unwrap();
     let create = |daemon: &mut Daemon, request: CreateCellRequest| {
         daemon.runtime.block_on(daemon.client.create_cell(request)).map(|made| made.into_inner())
     };
@@ -1683,15 +1688,15 @@ fn fork_cell_persistent_and_deprecated_ephemeral() {
             let _ = self.0.wait();
         }
     }
+    let mut cfg =
+        common::test_daemon_config(&vms, &disk, &format!("file://{}/", bucket.display()), 1);
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.disk.part_cache = true;
+    cfg.disk.ephemeral_journal = Some(ephemeral);
+    let config_path = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let _process = KillOnDrop(
         std::process::Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-            .arg(&vms)
-            .env("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()))
-            .env("CLADEFSD_TOKEN", "1")
-            .env("CLADEFSD_ROOTS", &disk)
-            .env("CLADEFSD_PART_CACHE", dir.path().join("cache"))
-            .env("CLADEFSD_GRPC", &control)
-            .env("CLADEFSD_EPHEMERAL", &ephemeral)
+            .args(["--config", config_path.to_str().unwrap()])
             .spawn()
             .unwrap(),
     );
@@ -2072,4 +2077,116 @@ fn stale_and_deleted_take_cell_loops_fail_fast_without_recovery() {
         delta(object_counts(&mut daemon.client, &daemon.runtime), before_missing),
         (1, 0, 0, 0, 0)
     );
+}
+
+/// board 15656: `WarmVersion` RPC and `ForkCellRequest.warm` kick off Stage 2 whole-segment
+/// hydration of a base version into a cold daemon's `PartCache` even before any guest opens a
+/// fork, and refuse `version == 0` with `EINVAL`.
+#[test]
+fn warm_version_and_fork_warm_hydrate_cold_part_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket");
+    let seed_dir = dir.path().join("seed");
+    let cold_dir = dir.path().join("cold");
+    let part_cache_dir = dir.path().join("part-cache");
+    std::fs::create_dir(&bucket_dir).unwrap();
+    std::fs::create_dir(&seed_dir).unwrap();
+    std::fs::create_dir(&cold_dir).unwrap();
+    std::fs::create_dir(&part_cache_dir).unwrap();
+    let bucket_url = format!("file://{}/", bucket_dir.display());
+    let master_key: String = (0..32u8).map(|b| format!("{b:02x}")).collect();
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::remove_var("CLADEFS_KMS");
+        std::env::set_var("CLADEFS_MASTER_KEY", &master_key);
+        std::env::set_var("CLADEFSD_BUCKET", &bucket_url);
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+
+    // Seed a cell with several MiB of data and make a version.
+    let (base, version) = {
+        let mut seed = Daemon::cold(&seed_dir);
+        let base = seed.create(NEW, None).unwrap();
+        let vm = seed.open(base);
+        let payload: Vec<u8> = (0..(4 << 20)).map(|i| ((i * 31) ^ (i >> 8)) as u8).collect();
+        vm.write(
+            cladefs::ExtentId { cell: vm.cell(), sequence: 1 },
+            0,
+            &[cladefs::VolatileSlice::from(payload.as_slice())],
+        )
+        .unwrap();
+        vm.commit(Some(b"warm-base")).unwrap();
+        drop(vm);
+        seed.wait_closed(base);
+        seed.sync(base).unwrap();
+        let version = seed.version(base).unwrap().version;
+        (base, version)
+    };
+
+    // Start a fresh cold daemon with an empty PartCache sharing the bucket.
+    // SAFETY: nextest runs each test in its own process.
+    unsafe {
+        std::env::set_var("CLADEFSD_PART_CACHE", &part_cache_dir);
+        std::env::set_var("CLADEFSD_PART_CACHE_BYTES", format!("{}", 512u64 << 20));
+    }
+    let mut cold = Daemon::cold(&cold_dir);
+
+    // version == 0 -> EINVAL.
+    let bad = cold.runtime.block_on(cold.client.warm_version(WarmVersionRequest {
+        tenant: base.tenant,
+        cell: base.id,
+        version: 0,
+        target_tenant: None,
+    }));
+    assert_eq!(failure(bad), (Code::InvalidArgument, Errno::EINVAL));
+
+    // Call WarmVersion with zero guest forks open -> schedules Stage 2 hydration immediately.
+    let resp = cold
+        .runtime
+        .block_on(cold.client.warm_version(WarmVersionRequest {
+            tenant: base.tenant,
+            cell: base.id,
+            version,
+            target_tenant: None,
+        }))
+        .unwrap()
+        .into_inner();
+    assert!(resp.scheduled, "WarmVersion must schedule Stage 2 hydration when PartCache is active");
+
+    // Wait for Stage 2 hydration to complete into the cold PartCache.
+    use cladefs_core::hydrate::{HydrationMode, StopReason};
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut hydrated_parts = 0u64;
+    while std::time::Instant::now() < deadline {
+        let stats = cold.inner.host().hydrator().stats();
+        hydrated_parts = stats.parts(HydrationMode::Whole) + stats.parts(HydrationMode::Coalesced);
+        if hydrated_parts > 0
+            && stats.promotions_stage2 >= 1
+            && stats.stopped(StopReason::Complete) >= 1
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let stats = cold.inner.host().hydrator().stats();
+    assert!(
+        stats.promotions_stage2 >= 1
+            && stats.stopped(StopReason::Complete) >= 1
+            && hydrated_parts > 0,
+        "expected WarmVersion to complete Stage 2 hydration with zero forks open, got {stats:?}"
+    );
+
+    // ForkCell with `warm: Some(true)` also succeeds cleanly.
+    let forked = cold
+        .runtime
+        .block_on(cold.client.fork_cell(ForkCellRequest {
+            tenant: base.tenant,
+            cell: base.id,
+            version,
+            warm: Some(true),
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    assert_ne!(forked.cell, base.id);
 }

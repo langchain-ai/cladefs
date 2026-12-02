@@ -9,10 +9,11 @@
 use cladefs::cladefsd::governor::{
     HostMemory, INTERVAL, MAPPED_SHRINK_MAX, MAPPED_SHRINK_MIN, MemoryPressure, MemorySample,
     PolicyState, REFAULT_THRASH_ENTER, REFAULT_THRASH_EXIT, ReclaimMode, RefaultWindow,
-    VM_RECLAIM_MIN_SWAP_FREE, VM_RECLAIM_PASS_MAX, VM_RECLAIM_PSI_LIMIT_BPS, VM_RECLAIM_STEP_MAX,
-    VM_RECLAIM_STEP_MIN, VmCgroupStats, allowance, cgroup_v2_path_of, decide, floor_of,
-    has_cap_dac_override, headroom_of, mglru_enabled_of, psi_of, swap_free_of, swap_total_of,
-    vm_reclaim_pass_budget, vm_reclaim_swap_reserve, vm_reclaim_target,
+    VM_RECLAIM_MIN_RESIDENT, VM_RECLAIM_MIN_SWAP_FREE, VM_RECLAIM_PASS_MAX,
+    VM_RECLAIM_PSI_LIMIT_BPS, VM_RECLAIM_STEP_MAX, VM_RECLAIM_STEP_MIN, VmCgroupStats, allowance,
+    cgroup_v2_path_of, decide, floor_of, has_cap_dac_override, headroom_of, mglru_enabled_of,
+    psi_of, swap_free_of, swap_total_of, vm_reclaim_pass_budget, vm_reclaim_swap_reserve,
+    vm_reclaim_target, vm_reclaim_watermark,
 };
 use cladefs::slabs::SLAB;
 use std::time::Duration;
@@ -387,11 +388,27 @@ fn tmo_vm_reclaim_policy_reclaims_only_cold_vms_with_swap_headroom() {
     assert_eq!(vm_reclaim_swap_reserve(swap_total), 2 * GIB);
     assert_eq!(vm_reclaim_swap_reserve(GIB), VM_RECLAIM_MIN_SWAP_FREE);
 
-    // Pass budget is bounded by headroom deficit and VM_RECLAIM_PASS_MAX.
+    // Pass budget is bounded by watermark deficit and VM_RECLAIM_PASS_MAX.
     assert_eq!(vm_reclaim_pass_budget(GIB, GIB), 0);
     assert_eq!(vm_reclaim_pass_budget(GIB, GIB - 2 * MIB), 0);
     assert_eq!(vm_reclaim_pass_budget(GIB, GIB - 20 * MIB), 20 * MIB);
     assert_eq!(vm_reclaim_pass_budget(2 * GIB, 0), VM_RECLAIM_PASS_MAX);
+
+    // Watermark equals headroom when daemon already holds >= floor + floor/4, and rises
+    // above the `host full` threshold when shared DAX `held` is smaller than `floor`.
+    let headroom = 4 * GIB;
+    let floor = 8 * GIB;
+    assert_eq!(vm_reclaim_watermark(headroom, floor, 10 * GIB), headroom);
+    assert_eq!(vm_reclaim_watermark(headroom, floor, 16 * GIB), headroom);
+    let shared_held = 512 * MIB;
+    let wm = vm_reclaim_watermark(headroom, floor, shared_held);
+    let full_threshold = headroom + floor - shared_held;
+    assert!(wm > full_threshold, "proactive reclaim watermark must trigger before host full");
+    assert!(
+        vm_reclaim_pass_budget(wm, full_threshold) > 0,
+        "TMO must reclaim before allowance trips full"
+    );
+    assert_eq!(vm_reclaim_pass_budget(wm, 32 * GIB), 0);
 
     let cold_vm = VmCgroupStats {
         current_bytes: 4 * GIB,
@@ -438,9 +455,28 @@ fn tmo_vm_reclaim_policy_reclaims_only_cold_vms_with_swap_headroom() {
         VmCgroupStats { swap_current_bytes: 4 * GIB, swap_max_bytes: Some(4 * GIB), ..cold_vm };
     assert_eq!(vm_reclaim_target(full_swap_vm, 8 * GIB, swap_total, VM_RECLAIM_STEP_MAX), 0);
 
-    // Target caps at current_bytes / 8 and cgroup swap headroom, skipping sub-threshold slivers.
+    // Target caps at current_bytes / 8, resident excess above VM_RECLAIM_MIN_RESIDENT (32 MiB),
+    // and cgroup swap headroom, skipping sub-threshold slivers.
     let small_vm = VmCgroupStats { current_bytes: 200 * MIB, swap_max_bytes: None, ..cold_vm };
     assert_eq!(vm_reclaim_target(small_vm, 8 * GIB, swap_total, VM_RECLAIM_STEP_MAX), 25 * MIB);
+    let at_floor_vm =
+        VmCgroupStats { current_bytes: VM_RECLAIM_MIN_RESIDENT, swap_max_bytes: None, ..cold_vm };
+    assert_eq!(vm_reclaim_target(at_floor_vm, 8 * GIB, swap_total, VM_RECLAIM_STEP_MAX), 0);
+    let just_above_floor_vm = VmCgroupStats {
+        current_bytes: VM_RECLAIM_MIN_RESIDENT + 2 * MIB,
+        swap_max_bytes: None,
+        ..cold_vm
+    };
+    assert_eq!(vm_reclaim_target(just_above_floor_vm, 8 * GIB, swap_total, VM_RECLAIM_STEP_MAX), 0);
+    let reclaimable_above_floor_vm = VmCgroupStats {
+        current_bytes: VM_RECLAIM_MIN_RESIDENT + 6 * MIB,
+        swap_max_bytes: None,
+        ..cold_vm
+    };
+    assert_eq!(
+        vm_reclaim_target(reclaimable_above_floor_vm, 8 * GIB, swap_total, VM_RECLAIM_STEP_MAX),
+        4 * MIB
+    );
     let tiny_vm = VmCgroupStats { current_bytes: 20 * MIB, swap_max_bytes: None, ..cold_vm };
     assert_eq!(vm_reclaim_target(tiny_vm, 8 * GIB, swap_total, VM_RECLAIM_STEP_MAX), 0);
     let tight_swap_vm = VmCgroupStats {

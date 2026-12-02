@@ -79,7 +79,7 @@ impl NetDevice {
 
     /// The device side alone, for tests that play the network thread.
     #[cfg(test)]
-    fn detached() -> (Self, Arc<Link>) {
+    pub(crate) fn detached() -> (Self, Arc<Link>) {
         let link = Link::new().unwrap();
         let shared = Shared::new(crate::net::NetworkConfig::default()).unwrap();
         // A thread that only waits: the test takes frames off the link.
@@ -162,8 +162,26 @@ impl NetDevice {
     /// Writes `frame` into receive buffers: as many as it takes with
     /// MRG_RXBUF, else one, which must hold it all.
     fn place(&mut self, frame: &[u8], queue: &mut DeviceQueue, mem: &GuestMemoryMmap) -> Placed {
+        const MIN_ETH_FRAME: usize = 14;
         let need = HEADER_LEN + frame.len();
+        // A zero-capacity buffer can never carry bytes in any mode; in non-mergeable mode a buffer
+        // smaller than the virtio-net header plus the 14-byte Ethernet header can never carry any
+        // Ethernet frame (review 382 #2313, review 383 #2315, review 384 #2318).
+        let min_buf = if self.mrg_rxbuf { 1 } else { HEADER_LEN + MIN_ETH_FRAME };
         loop {
+            // Reconcile any unusable buffers (e.g. restored from older snapshots) so they cannot
+            // wedge non-mergeable RX delivery or consume ring slots.
+            let mut i = 0;
+            while i < self.held.len() {
+                if self.held[i].room < min_buf {
+                    let unusable = self.held.remove(i).unwrap();
+                    if !queue.add_used(mem, unusable.head, 0) {
+                        return Placed::Dropped;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
             let room: usize = self.held.iter().map(|b| b.room).sum();
             if room >= need || (!self.mrg_rxbuf && !self.held.is_empty()) {
                 break;
@@ -175,7 +193,29 @@ impl NetDevice {
             let Some(chain) = queue.pop(mem) else {
                 return Placed::NoRoom;
             };
-            self.held.push_back(WritableBuffer::new(chain));
+            let head = chain.head_index();
+            // Refuse an out-of-range head (cannot be returned via `add_used` or restored) and
+            // refuse a duplicate head we already hold (review 381 #2288, review 382 #2311).
+            if head >= queue.size() || self.held.iter().any(|b| b.head == head) {
+                return Placed::Dropped;
+            }
+            let Some(buffer) = WritableBuffer::from_chain(chain) else {
+                // Structurally invalid chain: return empty without holding what restore would
+                // reject (review 381 #2289, review 382 #2312).
+                if !queue.add_used(mem, head, 0) {
+                    return Placed::Dropped;
+                }
+                continue;
+            };
+            if buffer.room < min_buf {
+                // An unusable buffer can never carry a frame; return it empty rather than holding
+                // it and wedging non-mergeable RX (review 382 #2313, review 383 #2315).
+                if !queue.add_used(mem, buffer.head, 0) {
+                    return Placed::Dropped;
+                }
+                continue;
+            }
+            self.held.push_back(buffer);
         }
         if !self.mrg_rxbuf && self.held[0].room < need {
             // One buffer, too small: the driver posts buffers for its MTU,
@@ -264,6 +304,13 @@ impl VirtioDevice for NetDevice {
         self.held.clear();
     }
 
+    /// Resumes an active net device after `restore()` loaded `self.held`
+    /// without discarding the restored RX buffers (review 366 #2148).
+    fn resume(&mut self, features: u64, _config_vector: Option<EventFd>) -> Result<()> {
+        self.mrg_rxbuf = features & (1 << VIRTIO_NET_F_MRG_RXBUF) != 0;
+        Ok(())
+    }
+
     fn reset(&mut self) {
         self.held.clear();
         // Frames for a driver that is gone; the stack may send again.
@@ -300,14 +347,22 @@ impl VirtioDevice for NetDevice {
     }
 
     fn restore(&mut self, state: &DeviceState) -> Result<()> {
+        self.restore_inner(state, QUEUE_SIZES[RX])
+    }
+
+    fn restore_with_queues(&mut self, state: &DeviceState, queues: &[DeviceQueue]) -> Result<()> {
+        let rx_limit = queues.get(RX).filter(|q| q.ready()).map_or(0, DeviceQueue::size);
+        self.restore_inner(state, rx_limit)
+    }
+}
+
+impl NetDevice {
+    fn restore_inner(&mut self, state: &DeviceState, max_rx_size: u16) -> Result<()> {
         if state.version != STATE_VERSION {
             return Err(other_version(VIRTIO_ID_NET, state.version, STATE_VERSION));
         }
         let mut d = Decoder::new(&state.data);
-        let n = d.count(2)?;
-        let held = (0..n)
-            .map(|_| WritableBuffer::restore(&mut d))
-            .collect::<Result<std::collections::VecDeque<_>>>()?;
+        let held = WritableBuffer::restore_held(&mut d, max_rx_size)?;
         d.end()?;
         self.held = held;
         Ok(())
@@ -473,5 +528,119 @@ mod tests {
         dev.reset();
         assert!(link.lock().to_guest.is_empty());
         assert!(link.lock().to_stack.is_empty());
+    }
+
+    /// `NetDevice::place` rejects duplicate descriptor heads so saved state always restores cleanly,
+    /// and `restore_with_queues` enforces the negotiated RX ring size (review 381 #2286, #2288).
+    #[test]
+    fn place_refuses_duplicate_heads_and_restore_checks_negotiated_ring_size() {
+        use vm_memory::Bytes as _;
+
+        let (mut dev, link) = NetDevice::detached();
+        dev.activate(1 << VIRTIO_NET_F_MRG_RXBUF);
+        let mut d = Driver::new(2, false);
+        // Queue a mergeable frame larger than one 1000-byte RX buffer so head 0 stays held.
+        link.lock().to_guest.push_back(frame(2000, 7));
+        d.post(RX, &[(vec![0; 1000], true)]);
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+        assert_eq!(dev.held.len(), 1);
+        assert_eq!(dev.held[0].head, 0);
+
+        // Manually post duplicate head 0 in the avail ring while head 0 is still held.
+        let avail = Driver::ring_base(RX) + 0x1000;
+        d.mem.write_obj(0u16, vm_memory::GuestAddress(avail + 4 + 2)).unwrap();
+        d.mem.write_obj(2u16, vm_memory::GuestAddress(avail + 2)).unwrap();
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+        assert_eq!(dev.held.len(), 1, "duplicate head must not be appended to held");
+
+        // Saving and restoring against the negotiated 16-entry ring succeeds.
+        let saved = dev.save().unwrap();
+        let (mut restored, _) = NetDevice::detached();
+        restored.restore_with_queues(&saved, &d.queues).unwrap();
+        assert_eq!(restored.held.len(), 1);
+
+        // Restoring a held buffer whose head >= negotiated ring size (16 < 256) is refused.
+        let mut e = Encoder::default();
+        e.count(1);
+        e.u16(Driver::SIZE); // head 16 is valid for max 256, invalid for negotiated 16
+        e.count(1);
+        e.u64(0x1000);
+        e.u64(1000);
+        let bad_head = DeviceState { version: STATE_VERSION, data: e.finish() };
+        let err = restored.restore_with_queues(&bad_head, &d.queues).unwrap_err();
+        assert!(
+            matches!(&err, crate::error::Error::Snapshot(m) if m.contains("out of range")),
+            "got {err:?}"
+        );
+    }
+
+    /// Out-of-range RX heads are never retained in `held`, and zero-capacity RX buffers (whether
+    /// posted live or restored from an older snapshot) are returned empty without wedging
+    /// non-mergeable RX delivery (review 382 #2311, #2313).
+    #[test]
+    fn out_of_range_head_and_zero_capacity_buffer_do_not_corrupt_or_wedge_net_rx() {
+        use vm_memory::Bytes as _;
+
+        let (mut dev, link) = NetDevice::detached();
+        dev.activate(0); // non-mergeable mode
+        let mut d = Driver::new(2, false);
+
+        // 1. Hostile avail ring posts an out-of-range head (`Driver::SIZE`).
+        let avail = Driver::ring_base(RX) + 0x1000;
+        d.mem.write_obj(Driver::SIZE, vm_memory::GuestAddress(avail + 4)).unwrap();
+        d.mem.write_obj(1u16, vm_memory::GuestAddress(avail + 2)).unwrap();
+        link.lock().to_guest.push_back(frame(100, 3));
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+        assert!(dev.held.is_empty(), "out-of-range head must never be held");
+        let saved = dev.save().unwrap();
+        let (mut restored, _) = NetDevice::detached();
+        restored.restore_with_queues(&saved, &d.queues).unwrap();
+
+        // 2. Live zero-capacity AND sub-Ethernet-frame RX buffers (12..25 bytes, e.g. 25 bytes)
+        //    followed by a usable RX buffer in non-mergeable mode: both unusable buffers are
+        //    returned empty and the frame is delivered into the usable buffer (review 382 #2313,
+        //    review 383 #2315, review 384 #2318).
+        let (mut dev2, link2) = NetDevice::detached();
+        dev2.activate(0);
+        let mut d2 = Driver::new(2, false);
+        d2.post(RX, &[(vec![0; 16], false)]); // head 0: read-only => 0 writable capacity
+        d2.post(RX, &[(vec![0; HEADER_LEN + 13], true)]); // head 1: 25 bytes (< virtio + eth hdr)
+        d2.post(RX, &[(vec![0; 1500], true)]); // head 2: usable
+        link2.lock().to_guest.push_back(frame(100, 9));
+        dev2.process_queue(RX, &mut d2.queues, &d2.mem);
+        let used = d2.used(RX);
+        assert_eq!(used, vec![(0, 0), (1, 0), (2, (HEADER_LEN + 100) as u32)]);
+        assert!(dev2.held.is_empty());
+
+        // 3. Restored legacy snapshot containing zero-capacity and 25-byte held buffers matching
+        //    two previously-consumed descriptors (heads 0 and 1) reconciles both empty on receive
+        //    and delivers the frame into the newly posted head 2 (review 383 #2315, review 384
+        //    #2318, #2319).
+        let mut d3 = Driver::new(2, false);
+        d3.post(RX, &[(vec![0; 16], false)]); // head 0
+        d3.post(RX, &[(vec![0; HEADER_LEN + 13], true)]); // head 1
+        assert_eq!(d3.queues[RX].pop(&d3.mem).unwrap().head_index(), 0);
+        assert_eq!(d3.queues[RX].pop(&d3.mem).unwrap().head_index(), 1);
+        let mut e = Encoder::default();
+        e.count(2);
+        e.u16(0);
+        e.count(0);
+        e.u16(1);
+        e.count(1);
+        e.u64(0x1000);
+        e.u64((HEADER_LEN + 13) as u64);
+        let legacy = DeviceState { version: STATE_VERSION, data: e.finish() };
+        let (mut dev3, link3) = NetDevice::detached();
+        dev3.restore_with_queues(&legacy, &d3.queues).unwrap();
+        dev3.resume(0, None).unwrap();
+        d3.post(RX, &[(vec![0; 1500], true)]); // head 2 (3rd submission total)
+        link3.lock().to_guest.push_back(frame(100, 5));
+        dev3.process_queue(RX, &mut d3.queues, &d3.mem);
+        let used3 = d3.used(RX);
+        assert_eq!(
+            used3,
+            vec![(0, 0), (1, 0), (2, (HEADER_LEN + 100) as u32)],
+            "legacy unusable buffers reconciled empty with consistent queue cursors"
+        );
     }
 }

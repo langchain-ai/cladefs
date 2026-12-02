@@ -208,6 +208,19 @@ impl Opening {
         cell: CellId,
         token: Option<u64>,
     ) -> Result<OpenCell, Error> {
+        self.take_with_head(path, capacity, cell, token, None).await
+    }
+
+    /// Like [`Opening::take`], forwarding an already-fetched [`bucket_cell::head::Read`] when
+    /// opening an existing cell directory (board 15702).
+    pub async fn take_with_head(
+        self,
+        path: impl AsRef<Path>,
+        capacity: u64,
+        cell: CellId,
+        token: Option<u64>,
+        initial_head: Option<bucket_cell::head::Read>,
+    ) -> Result<OpenCell, Error> {
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
@@ -235,7 +248,8 @@ impl Opening {
             if let Some(token) = token {
                 local_cell::upload::blocking(|| OpenCell::place_on(&self.host, path, token))?;
             }
-            host_cell::take_on(&self.host, path, self.keeping.clone()).await?
+            host_cell::take_with_head_on(&self.host, path, self.keeping.clone(), initial_head)
+                .await?
         };
         OpenCell::new(path, opened, self).await
     }
@@ -379,6 +393,10 @@ impl OpenCell {
         opening: Opening,
     ) -> Result<Self, Error> {
         let origin = forked.as_ref().filter(|_| opening.guest).map(|f| f.origin);
+        let forked_origin = forked
+            .as_ref()
+            .map(|f| f.origin)
+            .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
         let made = local_cell::upload::blocking(|| -> Result<_, Error> {
             opening.host.cache().relieve_pressure();
@@ -390,6 +408,7 @@ impl OpenCell {
                 bucket.clone(),
                 cache,
                 origin,
+                Some(local.description().cell.id),
             )?;
             Ok((public, forked_from, fetcher))
         });
@@ -438,6 +457,7 @@ impl OpenCell {
             host,
             evidence,
             hydration,
+            forked_origin,
             arenas,
             forked_from,
             local,
@@ -466,6 +486,17 @@ impl OpenCell {
         opening: Opening,
     ) -> Result<Self, Error> {
         opening.take(path, capacity, cell, token).await
+    }
+
+    /// Like [`OpenCell::take_with`], forwarding an already-fetched [`bucket_cell::head::Read`]
+    /// (board 15702).
+    pub async fn take_with_head(
+        path: impl AsRef<Path>,
+        (capacity, cell, token): (u64, CellId, Option<u64>),
+        opening: Opening,
+        initial_head: Option<bucket_cell::head::Read>,
+    ) -> Result<Self, Error> {
+        opening.take_with_head(path, capacity, cell, token, initial_head).await
     }
 
     /// cladefs: makes a new cell directory at `path` on `host`, placed at `token` if given, closes
@@ -549,7 +580,26 @@ impl OpenCell {
         path: impl AsRef<Path>,
         bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
     ) -> Result<(), Error> {
-        host_cell::delete_on(host, path.as_ref(), bucket, crate::bucket::host_token).await
+        host_cell::delete_on(host, path.as_ref(), bucket, || crate::bucket::host_token_on(host))
+            .await
+    }
+
+    /// cladefs: deletes the cell directory at `path` on `host`, returning [`host_cell::DeleteOutcome`]
+    /// so callers can distinguish local removal of an unmarked directory from a bucket-side
+    /// `ENOENT` that left the local directory intact (hotbed review 405 #2474).
+    pub async fn delete_on_outcome(
+        host: &crate::Host,
+        path: impl AsRef<Path>,
+        bucket: Option<&bucket_cell::object_bucket::RoutedBucket>,
+    ) -> Result<host_cell::DeleteOutcome, Error> {
+        let target = match bucket {
+            Some(bucket) => host_cell::DeleteTarget::Bucket(Some(bucket)),
+            None => host_cell::DeleteTarget::LocalOnly,
+        };
+        host_cell::delete_on_target(host, path.as_ref(), target, || {
+            crate::bucket::host_token_on(host)
+        })
+        .await
     }
 
     /// cladefs: deletes the cell directory at `path`, which nothing has open.

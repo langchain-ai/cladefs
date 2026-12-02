@@ -374,8 +374,9 @@ pub(super) async fn govern_with_on(
     use crate::governor::ReclaimMode;
     use cladefs_core::cache::EvictScope;
 
-    // cladefs: its shrinks wait for what they evict this long at most, together (board 8535).
-    let deadline = std::time::Instant::now() + PARKED_WAIT;
+    // cladefs: its shrinks wait for what they evict this long at most, together (board 8535,
+    // board 14813).
+    let mut budget = WaitBudget::new();
     trim_derived_caches(daemon, allowance);
 
     if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
@@ -392,7 +393,7 @@ pub(super) async fn govern_with_on(
         let now = std::time::Instant::now();
         let seq_before = daemon.host.cache().idle_change_seq();
         if !skip_idle_scan(daemon, mode, now, seq_before, before_idle) {
-            shrink_weighted(daemon, &weighted, allowance, EvictScope::IdleOnly, deadline).await;
+            shrink_weighted(daemon, &weighted, allowance, EvictScope::IdleOnly, &mut budget).await;
             record_idle_scan(daemon, now, seq_before, before_idle, allowance);
         }
     }
@@ -403,7 +404,7 @@ pub(super) async fn govern_with_on(
     if let ReclaimMode::Mapped { .. } = mode
         && daemon.host.slabs().arenas_bytes() > effective_cap
     {
-        shrink_weighted(daemon, &weighted, effective_cap, EvictScope::GovernorMapped, deadline)
+        shrink_weighted(daemon, &weighted, effective_cap, EvictScope::GovernorMapped, &mut budget)
             .await;
     }
 }
@@ -458,7 +459,7 @@ fn govern_with_sync_on_wait(
     use crate::governor::ReclaimMode;
     use cladefs_core::cache::EvictScope;
 
-    let deadline = std::time::Instant::now() + PARKED_WAIT;
+    let mut budget = WaitBudget::new();
     trim_derived_caches(daemon, allowance);
     wait.service_relief();
 
@@ -481,7 +482,7 @@ fn govern_with_sync_on_wait(
                 &weighted,
                 allowance,
                 EvictScope::IdleOnly,
-                deadline,
+                &mut budget,
                 wait,
             );
             record_idle_scan(daemon, now, seq_before, before_idle, allowance);
@@ -499,7 +500,7 @@ fn govern_with_sync_on_wait(
             &weighted,
             effective_cap,
             EvictScope::GovernorMapped,
-            deadline,
+            &mut budget,
             wait,
         );
     }
@@ -537,24 +538,25 @@ fn shrink_weighted_sync(
     weighted: &[(u64, u64)],
     target: u64,
     scope: cladefs_core::cache::EvictScope,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
     wait: &mut SyncWait<'_>,
 ) {
     for (id, share) in weighted_over_share(daemon, weighted, target) {
-        if daemon.host.slabs().arenas_bytes() <= target {
+        if budget.is_exhausted() || daemon.host.slabs().arenas_bytes() <= target {
             break;
         }
         if let Some(tenant_target) = tenant_shrink_target(daemon, id, share, target)
             && let Err(err) =
-                shrink_scoped_by_sync(daemon, Some(id), tenant_target, scope, deadline, wait)
+                shrink_scoped_by_sync(daemon, Some(id), tenant_target, scope, budget, wait)
             && err != Errno::ENOENT
         {
             log::error!("cladefsd: shrinking a tenant's memory to its share: {err}");
         }
         wait.service_relief();
     }
-    if daemon.host.slabs().arenas_bytes() > target
-        && let Err(err) = shrink_scoped_by_sync(daemon, None, target, scope, deadline, wait)
+    if !budget.is_exhausted()
+        && daemon.host.slabs().arenas_bytes() > target
+        && let Err(err) = shrink_scoped_by_sync(daemon, None, target, scope, budget, wait)
     {
         log::error!("cladefsd: shrinking the daemon's memory to the host's: {err}");
     }
@@ -566,7 +568,7 @@ fn shrink_scoped_by_sync(
     tenant: Option<u64>,
     target: u64,
     scope: cladefs_core::cache::EvictScope,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
     wait: &mut SyncWait<'_>,
 ) -> Result<u64, Errno> {
     let slabs = daemon.host.slabs();
@@ -576,7 +578,7 @@ fn shrink_scoped_by_sync(
             None,
             scope,
             || slabs.arenas_bytes_in_use().saturating_sub(target),
-            deadline,
+            budget,
             wait,
         );
         slabs.release_spares(None);
@@ -592,12 +594,15 @@ fn shrink_scoped_by_sync(
     let held = || arenas.iter().map(|arena| slabs.arena_bytes(*arena)).sum::<u64>();
     let in_use = || arenas.iter().map(|arena| slabs.arena_bytes_in_use(*arena)).sum::<u64>();
     for arena in &arenas {
+        if budget.is_exhausted() {
+            break;
+        }
         evict_until_sync(
             daemon,
             Some(*arena),
             scope,
             || in_use().saturating_sub(target),
-            deadline,
+            budget,
             wait,
         );
         slabs.release_spares(Some(*arena));
@@ -611,11 +616,14 @@ fn evict_until_sync(
     arena: Option<cladefs_core::slabs::ArenaId>,
     scope: cladefs_core::cache::EvictScope,
     deficit: impl Fn() -> u64,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
     wait: &mut SyncWait<'_>,
 ) {
     let slabs = daemon.host.slabs();
     loop {
+        if budget.is_exhausted() {
+            return;
+        }
         let want = deficit().min(MAX_SHRINK_BATCH);
         if want == 0 {
             return;
@@ -647,12 +655,16 @@ fn evict_until_sync(
             }
             continue;
         }
+        let Some((batch_deadline, post_deadline, waited_from)) = budget.next_batch_deadline()
+        else {
+            return;
+        };
         while parking.parked() {
             wait.service_relief();
             if !parking.parked() {
                 break;
             }
-            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let left = batch_deadline.saturating_duration_since(std::time::Instant::now());
             if left.is_zero() {
                 break;
             }
@@ -670,6 +682,9 @@ fn evict_until_sync(
                 }
             }
         }
+        if budget.account_wait(post_deadline, waited_from, parking.parked()) {
+            return;
+        }
     }
 }
 
@@ -682,22 +697,22 @@ async fn shrink_weighted(
     weighted: &[(u64, u64)],
     target: u64,
     scope: cladefs_core::cache::EvictScope,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
 ) {
     for (id, share) in weighted_over_share(daemon, weighted, target) {
-        if daemon.host.slabs().arenas_bytes() <= target {
+        if budget.is_exhausted() || daemon.host.slabs().arenas_bytes() <= target {
             break;
         }
         if let Some(tenant_target) = tenant_shrink_target(daemon, id, share, target)
-            && let Err(err) =
-                shrink_scoped_by(daemon, Some(id), tenant_target, scope, deadline).await
+            && let Err(err) = shrink_scoped_by(daemon, Some(id), tenant_target, scope, budget).await
             && err != Errno::ENOENT
         {
             log::error!("cladefsd: shrinking a tenant's memory to its share: {err}");
         }
     }
-    if daemon.host.slabs().arenas_bytes() > target
-        && let Err(err) = shrink_scoped_by(daemon, None, target, scope, deadline).await
+    if !budget.is_exhausted()
+        && daemon.host.slabs().arenas_bytes() > target
+        && let Err(err) = shrink_scoped_by(daemon, None, target, scope, budget).await
     {
         log::error!("cladefsd: shrinking the daemon's memory to the host's: {err}");
     }
@@ -725,6 +740,76 @@ pub async fn govern(allowance: u64) {
 /// memory ungoverned until the daemon restarted (hotbed question 484).
 pub(super) const PARKED_WAIT: std::time::Duration = crate::server::UNRESPONSIVE.saturating_mul(2);
 
+/// Per-batch acknowledgement wait granted to healthy VMs once a look's shared [`PARKED_WAIT`]
+/// deadline has already been consumed by a wedged VM (board 14813). Prevents post-deadline rounds
+/// from spinning with zero wait and over-evicting live VMs' working sets.
+const POST_DEADLINE_BATCH_WAIT: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Cumulative cap on post-deadline waits across a single governor look or shrink call so many
+/// consecutive wedged VMs cannot extend a look unboundedly (board 14813).
+const POST_DEADLINE_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Shared quarantine acknowledgement budget across one governor look or shrink call (board 8535,
+/// board 14813).
+struct WaitBudget {
+    deadline: std::time::Instant,
+    post_deadline_left: std::time::Duration,
+    exhausted: bool,
+}
+
+impl WaitBudget {
+    fn new() -> Self {
+        Self {
+            deadline: std::time::Instant::now() + PARKED_WAIT,
+            post_deadline_left: POST_DEADLINE_BUDGET,
+            exhausted: false,
+        }
+    }
+
+    /// Whether the shared wait budget has already been exhausted (review 417 #2593): once true,
+    /// no further eviction batches may be dispatched in any arena or tenant for this pass.
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    /// Returns `(batch_deadline, is_post_deadline, started)` for the current batch, or `None` if
+    /// both `PARKED_WAIT` and `POST_DEADLINE_BUDGET` are exhausted.
+    fn next_batch_deadline(&mut self) -> Option<(std::time::Instant, bool, std::time::Instant)> {
+        let now = std::time::Instant::now();
+        if let Some(left) = self.deadline.checked_duration_since(now)
+            && !left.is_zero()
+        {
+            return Some((self.deadline, false, now));
+        }
+        if self.post_deadline_left.is_zero() {
+            self.exhausted = true;
+            return None;
+        }
+        let grant = self.post_deadline_left.min(POST_DEADLINE_BATCH_WAIT);
+        Some((now + grant, true, now))
+    }
+
+    /// Deducts elapsed post-deadline wait time and returns `true` if the pass should stop because
+    /// the post-deadline budget is now exhausted (review 417 #2593).
+    fn account_wait(
+        &mut self,
+        post_deadline: bool,
+        started: std::time::Instant,
+        still_parked: bool,
+    ) -> bool {
+        if !post_deadline {
+            return false;
+        }
+        self.post_deadline_left = self.post_deadline_left.saturating_sub(started.elapsed());
+        if self.post_deadline_left.is_zero() {
+            self.exhausted = true;
+            return true;
+        }
+        let _ = still_parked;
+        false
+    }
+}
+
 /// What the tenants alive of the ID `id` on `daemon` hold.
 fn held_by(daemon: &Daemon, id: u64) -> u64 {
     let registry = daemon.memory.registry.lock().unwrap();
@@ -741,7 +826,8 @@ pub(super) async fn shrink_on(
     tenant: Option<u64>,
     target: u64,
 ) -> Result<u64, Errno> {
-    shrink_by(daemon, tenant, target, std::time::Instant::now() + PARKED_WAIT).await
+    let mut budget = WaitBudget::new();
+    shrink_by(daemon, tenant, target, &mut budget).await
 }
 
 /// Evicts clean pages on the process's default daemon.
@@ -750,14 +836,15 @@ pub async fn shrink(tenant: Option<u64>, target: u64) -> Result<u64, Errno> {
     shrink_on(Daemon::process(), tenant, target).await
 }
 
-/// cladefs: [`shrink_on`], waiting for the pages it evicts until `deadline` at most (board 8535).
+/// cladefs: [`shrink_on`], waiting for the pages it evicts within `budget` (board 8535, board
+/// 14813).
 async fn shrink_by(
     daemon: &Daemon,
     tenant: Option<u64>,
     target: u64,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
 ) -> Result<u64, Errno> {
-    shrink_scoped_by(daemon, tenant, target, cladefs_core::cache::EvictScope::All, deadline).await
+    shrink_scoped_by(daemon, tenant, target, cladefs_core::cache::EvictScope::All, budget).await
 }
 
 /// cladefs: [`shrink_by`] restricted to `scope` (`IdleOnly` or `All`).
@@ -766,7 +853,7 @@ async fn shrink_scoped_by(
     tenant: Option<u64>,
     target: u64,
     scope: cladefs_core::cache::EvictScope,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
 ) -> Result<u64, Errno> {
     let slabs = daemon.host.slabs();
     let Some(id) = tenant else {
@@ -775,7 +862,7 @@ async fn shrink_scoped_by(
             None,
             scope,
             || slabs.arenas_bytes_in_use().saturating_sub(target),
-            deadline,
+            budget,
         )
         .await;
         // Then the spare slabs, which its evictions' frees may have kept.
@@ -792,8 +879,10 @@ async fn shrink_scoped_by(
     let held = || arenas.iter().map(|arena| slabs.arena_bytes(*arena)).sum::<u64>();
     let in_use = || arenas.iter().map(|arena| slabs.arena_bytes_in_use(*arena)).sum::<u64>();
     for arena in &arenas {
-        evict_until(daemon, Some(*arena), scope, || in_use().saturating_sub(target), deadline)
-            .await;
+        if budget.is_exhausted() {
+            break;
+        }
+        evict_until(daemon, Some(*arena), scope, || in_use().saturating_sub(target), budget).await;
         slabs.release_spares(Some(*arena));
     }
     Ok(held())
@@ -811,9 +900,12 @@ async fn evict_until(
     arena: Option<cladefs_core::slabs::ArenaId>,
     scope: cladefs_core::cache::EvictScope,
     deficit: impl Fn() -> u64,
-    deadline: std::time::Instant,
+    budget: &mut WaitBudget,
 ) {
     loop {
+        if budget.is_exhausted() {
+            return;
+        }
         let want = deficit().min(MAX_SHRINK_BATCH);
         if want == 0 {
             return;
@@ -828,9 +920,15 @@ async fn evict_until(
             }
             continue;
         }
-        // Past it, at once: what is quarantined still, held, the next pass evicts others' for.
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let Some((batch_deadline, post_deadline, waited_from)) = budget.next_batch_deadline()
+        else {
+            return;
+        };
+        let left = batch_deadline.saturating_duration_since(std::time::Instant::now());
         drop(tokio::time::timeout(left, parking.wait()).await);
+        if budget.account_wait(post_deadline, waited_from, parking.parked()) {
+            return;
+        }
     }
 }
 

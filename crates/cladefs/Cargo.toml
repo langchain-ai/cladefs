@@ -19,6 +19,7 @@ tests-kms = ["testing", "cladefs_core/tests-kms", "cladefs_fs/tests-kms", "clade
 anyhow.workspace = true
 base32_id.workspace = true
 bucket_cell.workspace = true
+cladefs_config.workspace = true
 cladefs_core.workspace = true
 cladefs_fs.workspace = true
 cladefs_wire.workspace = true
@@ -36,7 +37,6 @@ rand.workspace = true
 serde_json = "1.0.154"
 tar = { version = "0.4.46", default-features = false }
 tokio.workspace = true
-toml.workspace = true
 url.workspace = true
 cladefsd.workspace = true
 tonic = { package = "madsim-tonic", version = "=0.6.0", features = ["tls-aws-lc"] }

@@ -94,6 +94,12 @@ impl Error {
                 .is_some_and(|err| err.kind() == std::io::ErrorKind::WouldBlock)
         })
     }
+
+    /// Whether the local cell directory was already unlinked from the running host before a final
+    /// durability step (such as syncing the parent directory) failed (hotbed review 406 #2483).
+    pub fn local_removed_despite_error(&self) -> bool {
+        local_cell::local_removed_despite_error(&self.0)
+    }
 }
 
 /// cladefs: an uploader's failure, or an opening's (`local_cell::upload`): its errno, as cladefs's

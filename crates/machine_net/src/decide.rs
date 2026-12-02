@@ -52,7 +52,7 @@ type Callback = dyn Fn(&ConnectionRequest) -> Option<Verdict> + Send + Sync;
 ///
 /// ```
 /// use std::time::Duration;
-/// use libmachine::net::{Decider, Verdict};
+/// use machine_net::{Decider, Verdict};
 /// let decider = Decider::new(|req| Some(if req.port == 443 { Verdict::Allow } else { Verdict::Deny }))
 ///     .with_timeout(Duration::from_secs(2))
 ///     .with_default(Verdict::Deny);
@@ -102,7 +102,7 @@ impl Decider {
     }
 
     /// Asks the callback: its answer, or None if it gave none or panicked.
-    pub(crate) fn call(&self, request: &ConnectionRequest) -> Option<Verdict> {
+    pub fn call(&self, request: &ConnectionRequest) -> Option<Verdict> {
         catch_unwind(AssertUnwindSafe(|| (self.callback)(request))).unwrap_or(None)
     }
 }

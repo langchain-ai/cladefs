@@ -86,13 +86,114 @@ pub(crate) struct Gic {
     pub(crate) msi_size: u64,
 }
 
+/// Synchronized, hole-aware handle to guest RAM (review 366 #2153): fixed anonymous/snapshot RAM
+/// uses a static `GuestMemoryMmap`, while caller-supplied `GuestRam` accesses a lazily-rebuilt
+/// `GuestMemoryMmap` excluding `Backing::None` (`PROT_NONE`) holes under `GuestRam`'s lock.
+#[derive(Clone)]
+pub(crate) enum GuestMem {
+    Fixed(GuestMemoryMmap),
+    Dynamic(Arc<ram::GuestRam>),
+}
+
+impl From<GuestMemoryMmap> for GuestMem {
+    fn from(mem: GuestMemoryMmap) -> Self {
+        Self::Fixed(mem)
+    }
+}
+
+impl GuestMem {
+    pub(crate) fn with_mapped<R>(&self, f: impl FnOnce(&GuestMemoryMmap) -> R) -> Result<R> {
+        match self {
+            Self::Fixed(mem) => Ok(f(mem)),
+            Self::Dynamic(ram) => ram.with_mapped_mem(f),
+        }
+    }
+
+    pub(crate) fn with_mapped_and_holes<R>(
+        &self,
+        f: impl FnOnce(&GuestMemoryMmap, bool) -> R,
+    ) -> Result<R> {
+        match self {
+            Self::Fixed(mem) => Ok(f(mem, false)),
+            Self::Dynamic(ram) => ram.with_mapped_mem_and_holes(f),
+        }
+    }
+
+    pub(crate) fn with_raw_host<R>(
+        &self,
+        f: impl FnOnce(std::ptr::NonNull<u8>, usize) -> R,
+    ) -> Result<R> {
+        match self {
+            Self::Fixed(m) => {
+                use vm_memory::GuestMemoryRegion as _;
+                let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
+                let host = m.get_host_address(region.start_addr())?;
+                let host = std::ptr::NonNull::new(host).expect("RAM's host address");
+                Ok(f(host, region.len() as usize))
+            }
+            Self::Dynamic(ram) => ram.with_raw_host(f),
+        }
+    }
+
+    pub(crate) fn with_mapped_and_locked_ram<R>(
+        &self,
+        f: impl FnOnce(&GuestMemoryMmap, &ram::LockedRam<'_>) -> R,
+    ) -> Result<R> {
+        match self {
+            Self::Fixed(m) => {
+                use vm_memory::GuestMemoryRegion as _;
+                let region = m.iter().next().ok_or_else(|| Error::MemoryMap("no RAM".into()))?;
+                let host = m.get_host_address(region.start_addr())?;
+                let host = std::ptr::NonNull::new(host).expect("RAM's host address");
+                // SAFETY: Fixed anonymous/snapshot RAM is mapped RW with no holes for the VM's life.
+                let locked = unsafe { ram::LockedRam::new(host, region.len() as usize) };
+                Ok(f(m, &locked))
+            }
+            Self::Dynamic(ram) => ram.with_mapped_and_locked_ram(f),
+        }
+    }
+
+    pub(crate) fn has_no_access(&self) -> bool {
+        match self {
+            Self::Fixed(_) => false,
+            Self::Dynamic(ram) => ram.has_no_access(),
+        }
+    }
+
+    /// Collects up to `limit` whole-host-page mapped subranges of `addr..end` using range-local
+    /// lookup and returns the guest address to resume from (`end` when complete; review 367 #2170,
+    /// review 370 #2197).
+    pub(crate) fn collect_discards_batch(
+        &self,
+        addr: u64,
+        end: u64,
+        page: u64,
+        limit: usize,
+        region_cursor: &mut usize,
+        out: &mut Vec<(u64, std::ptr::NonNull<u8>, u64)>,
+    ) -> u64 {
+        match self {
+            Self::Dynamic(ram) => ram.collect_discards_batch(addr, end, page, limit, out),
+            Self::Fixed(mem) => crate::devices::virtio::balloon::collect_discards_batch_mmap(
+                mem,
+                addr,
+                end,
+                page,
+                limit,
+                region_cursor,
+                out,
+            ),
+        }
+    }
+}
+
 /// A VM: its RAM, mapped once, its GIC, and the irqfds, ioeventfds and memory slots the VMM
 /// keeps itself.
 pub(crate) struct Vm {
     // Field order matters for drop: the irqfd thread stops before the VM goes.
     irqfds: irqfd::Forwarder,
     shared: Arc<Shared>,
-    mem: GuestMemoryMmap,
+    mem: GuestMem,
     layout: MemoryLayout,
     gic: Gic,
 }
@@ -178,20 +279,29 @@ impl Shared {
         guest_addr: u64,
         host: std::ptr::NonNull<u8>,
         len: u64,
-    ) {
+    ) -> u64 {
         let live = self.live.read().unwrap_or_else(|e| e.into_inner());
         if !*live {
-            return;
+            return 0;
         }
-        // RAM its caller gave, which takes what the guest gives back, if it says so: a memory
-        // cell's window maps the cell's pages there again.
-        if let Some(taken) = self.ram.as_ref().and_then(|ram| ram.given_back()) {
+        // RAM its caller gave: delegate to `on_given_back` if set, otherwise discard only
+        // currently-mapped subranges so `Backing::None` holes stay revoked (review 366 #2154,
+        // review 370 #2198).
+        if let Some(ram) = &self.ram {
             let offset = guest_addr - layout::RAM_ADDR;
-            taken(offset, len).unwrap_or_else(|why| {
-                panic!("the RAM's {len:#x} bytes at {offset:#x}, given back: {why}")
-            });
-            return;
+            return if let Some(taken) = ram.given_back() {
+                taken(offset, len).unwrap_or_else(|why| {
+                    panic!("the RAM's {len:#x} bytes at {offset:#x}, given back: {why}")
+                })
+            } else {
+                // SAFETY: The guest gave back these whole host pages via the balloon.
+                let discarded = unsafe { ram.discard_mapped(offset, len) }.unwrap_or_else(|err| {
+                    panic!("discarding {len:#x} bytes of given RAM at {offset:#x}: {err}")
+                });
+                discarded.iter().map(|r| r.end - r.start).sum()
+            };
         }
+        let byte_len = len;
         let len = len as usize;
         // SAFETY: As the caller promises; the VM exists while `live` is held.
         check("unmap guest RAM given back", unsafe { hv_vm_unmap(guest_addr, len) })
@@ -219,6 +329,7 @@ impl Shared {
             hv_vm_map(host.as_ptr().cast(), guest_addr, len, flags)
         })
         .unwrap_or_else(|err| panic!("{len:#x} bytes at {guest_addr:#x}: {err}"));
+        byte_len
     }
 
     /// Wakes every vCPU waiting for an interrupt: one was just sent to the GIC.
@@ -267,10 +378,12 @@ pub(crate) enum Ram<'a> {
 }
 
 /// Guest RAM for `ranges` (guest address, size), from `ram`.
-fn guest_ram(ranges: &[(GuestAddress, usize)], ram: Ram<'_>) -> Result<GuestMemoryMmap> {
+fn guest_ram(ranges: &[(GuestAddress, usize)], ram: Ram<'_>) -> Result<GuestMem> {
     let alloc = |e: &dyn std::fmt::Display| Error::MemoryAllocation(e.to_string());
     match ram {
-        Ram::Anonymous => GuestMemoryMmap::<()>::from_ranges(ranges).map_err(|e| alloc(&e)),
+        Ram::Anonymous => {
+            GuestMemoryMmap::<()>::from_ranges(ranges).map(GuestMem::Fixed).map_err(|e| alloc(&e))
+        }
         Ram::Snapshot { file, offsets } => {
             assert_eq!(ranges.len(), offsets.len(), "a file offset per RAM region");
             let regions = ranges
@@ -288,29 +401,16 @@ fn guest_ram(ranges: &[(GuestAddress, usize)], ram: Ram<'_>) -> Result<GuestMemo
                         .ok_or_else(|| alloc(&"a RAM region past the address space"))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            GuestMemoryMmap::from_regions(regions).map_err(|e| alloc(&e))
+            GuestMemoryMmap::from_regions(regions).map(GuestMem::Fixed).map_err(|e| alloc(&e))
         }
         Ram::Given(ram) => {
-            let &[(addr, size)] = ranges else {
+            let &[(_, size)] = ranges else {
                 return Err(alloc(&format!("given RAM is one region, not {}", ranges.len())));
             };
             if size != ram.size() {
                 return Err(alloc(&format!("RAM of {size} bytes, given {}", ram.size())));
             }
-            // SAFETY: The RAM's reservation, of its size, which the VM holds as long as it maps
-            // it (`Shared::ram`); not this region's to unmap.
-            let region = unsafe {
-                vm_memory::MmapRegion::build_raw(
-                    ram.host().as_ptr(),
-                    size,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                )
-            }
-            .map_err(|e| alloc(&e))?;
-            let region = vm_memory::GuestRegionMmap::new(region, addr)
-                .ok_or_else(|| alloc(&"a RAM region past the address space"))?;
-            GuestMemoryMmap::from_regions(vec![region]).map_err(|e| alloc(&e))
+            Ok(GuestMem::Dynamic(ram.clone()))
         }
     }
 }
@@ -371,7 +471,7 @@ impl Vm {
                 return Ok((gic, mem));
             }
             for &(start, size) in &regions {
-                let host = mem.get_host_address(start)?;
+                let host = mem.with_mapped(|m| m.get_host_address(start))??;
                 // SAFETY: `mem` maps the region and outlives the VM (field order, and vCPUs
                 // keep the mapping: `Vcpu::_mem`).
                 let ret = unsafe {
@@ -433,7 +533,7 @@ impl Vm {
         host_fingerprint()
     }
 
-    pub(crate) fn guest_memory(&self) -> &GuestMemoryMmap {
+    pub(crate) fn guest_memory(&self) -> &GuestMem {
         &self.mem
     }
 
@@ -450,11 +550,13 @@ impl Vm {
     }
 
     pub(crate) fn write_memory(&self, addr: u64, bytes: &[u8]) -> Result<()> {
-        Ok(self.mem.write_slice(bytes, GuestAddress(addr))?)
+        self.mem.with_mapped(|m| m.write_slice(bytes, GuestAddress(addr)))??;
+        Ok(())
     }
 
     pub(crate) fn read_memory(&self, addr: u64, buf: &mut [u8]) -> Result<()> {
-        Ok(self.mem.read_slice(buf, GuestAddress(addr))?)
+        self.mem.with_mapped(|m| m.read_slice(buf, GuestAddress(addr)))??;
+        Ok(())
     }
 }
 
@@ -739,7 +841,7 @@ pub(crate) struct Vcpu {
     /// cladefs: its accesses to a DAX window refused, retried a while before the machine stops
     /// for them, as KVM's VMMs retry a `KVM_RUN` that fails with `EFAULT` (`virtio_extent::vcpu`).
     window_failures: cladefs::AccessFailures,
-    _mem: GuestMemoryMmap,
+    _mem: GuestMem,
 }
 
 impl Vcpu {
@@ -955,14 +1057,23 @@ impl Vcpu {
         let syndrome = e.syndrome;
         let class = (syndrome >> 26) & 0x3f;
         match class {
-            // An access to given RAM as it was being mapped anew: retried once it is.
-            EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER
-                if self.shared.ram.as_ref().is_some_and(|ram| ram.holds(e.physical_address)) =>
-            {
-                self.shared.ram.as_ref().expect("given RAM").wait();
-                Ok(Exit::Handled(ExitKind::AccessRetried))
-            }
+            // An access to given RAM: retry if a transient rebind just completed (`Mapped`), or
+            // fault cleanly if the range is intentionally unmapped (`Backing::None`; board 15102).
             EC_DATA_ABORT_LOWER | EC_INSTRUCTION_ABORT_LOWER => {
+                if let Some(ram) = &self.shared.ram {
+                    match ram.state_at(e.physical_address) {
+                        ram::RamAccess::Mapped => {
+                            return Ok(Exit::Handled(ExitKind::AccessRetried));
+                        }
+                        ram::RamAccess::Unmapped => {
+                            return Err(Error::AccessRefused(format!(
+                                "guest accessed unmapped RAM at {:#x}",
+                                e.physical_address
+                            )));
+                        }
+                        ram::RamAccess::Outside => {}
+                    }
+                }
                 // A cache maintenance instruction's abort (CM) says it writes (WnR), which it
                 // doesn't: a load's, as far as the window goes.
                 let write = class == EC_DATA_ABORT_LOWER

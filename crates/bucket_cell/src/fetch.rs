@@ -53,7 +53,7 @@ use crate::trace::{self, Source};
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, FutureExt as _, Shared};
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -206,11 +206,13 @@ impl AheadLimits {
     /// - Single-slot budgets (`requests <= 1`) keep `idle_requests = requests` so background work
     ///   can still run when idle; `Limits::UNBOUNDED` stays unbounded.
     pub fn for_limits(limits: Limits) -> Self {
-        if limits.requests == usize::MAX {
-            return Self::UNBOUNDED;
-        }
-        let idle_requests =
-            if limits.requests <= 1 { limits.requests } else { (limits.requests / 2).max(1) };
+        let idle_requests = if limits.requests == usize::MAX {
+            usize::MAX
+        } else if limits.requests <= 1 {
+            limits.requests
+        } else {
+            (limits.requests / 2).max(1)
+        };
         let idle_bytes = if limits.bytes == u64::MAX {
             u64::MAX
         } else if limits.requests <= 1 {
@@ -218,8 +220,13 @@ impl AheadLimits {
         } else {
             (limits.bytes / 2).max(1)
         };
-        let under_demand_requests =
-            if limits.requests < 8 { 0 } else { (limits.requests / 8).max(1) };
+        let under_demand_requests = if limits.requests == usize::MAX {
+            usize::MAX
+        } else if limits.requests < 8 {
+            0
+        } else {
+            (limits.requests / 8).max(1)
+        };
         let under_demand_bytes = if limits.bytes == u64::MAX {
             u64::MAX
         } else if limits.requests < 8 {
@@ -469,9 +476,26 @@ impl Budget {
 
     /// cladefs: a place for `bytes` held outside a request, as long as what it returns is: what a
     /// writer's relocation round holds read (doc-27), in the budget of the host's uploads, behind
-    /// them.
+    /// them. Dropping the future while queued immediately removes its ticket from the budget queue
+    /// so cancelled callers never stall later waiters (review 372 #2230).
     pub async fn hold(self: &Arc<Self>, priority: Priority, bytes: u64) -> Slot {
-        self.enter(priority, bytes).1.await
+        let (ticket, given) = self.enter(priority, bytes);
+        struct WaiterGuard<'a> {
+            budget: &'a Arc<Budget>,
+            ticket: u64,
+            armed: bool,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.budget.cancel(self.ticket);
+                }
+            }
+        }
+        let mut guard = WaiterGuard { budget: self, ticket, armed: true };
+        let slot = given.await;
+        guard.armed = false;
+        slot
     }
 
     /// Moves the request of `ticket`, if it waits behind demand, up to it.
@@ -546,24 +570,52 @@ impl Budget {
         }
         // 2. Background Ahead goes only when no Demand waits, bounded by `AheadLimits` so
         //    foreground Demand retains reserved headroom and throttles Ahead while active.
-        while let Some(front) = queues.waiting[Priority::Ahead as usize].front() {
-            let bytes = front.bytes;
-            let fits_total = queues.requests < self.limits.requests
-                && queues.bytes.saturating_add(bytes) <= self.limits.bytes;
-            let allowed = if queues.demand_requests > 0 {
-                fits_total
-                    && queues.ahead_requests < self.ahead.under_demand_requests
-                    && queues.ahead_bytes.saturating_add(bytes) <= self.ahead.under_demand_bytes
+        //    While `demand_requests > 0`, an oversized Ahead waiter (e.g. a 16 MiB whole-object
+        //    GET that exceeds the 8 MiB under-demand cap) cannot fit until demand drains, so scan
+        //    past oversized waiters to admit smaller eligible Ahead requests (review 372 #2234);
+        //    when idle (`demand_requests == 0`), strict FIFO prevents starving large waiters.
+        loop {
+            let ahead_queue = &mut queues.waiting[Priority::Ahead as usize];
+            if ahead_queue.is_empty() {
+                return;
+            }
+            let next_idx = if queues.demand_requests > 0 {
+                if queues.ahead_requests >= self.ahead.under_demand_requests
+                    || queues.requests >= self.limits.requests
+                {
+                    return;
+                }
+                let mut chosen = None;
+                for (i, waiter) in ahead_queue.iter().enumerate() {
+                    let b = waiter.bytes;
+                    let fits_total = queues.bytes.saturating_add(b) <= self.limits.bytes;
+                    let fits_under_demand =
+                        queues.ahead_bytes.saturating_add(b) <= self.ahead.under_demand_bytes;
+                    if fits_total && fits_under_demand {
+                        chosen = Some(i);
+                        break;
+                    }
+                    // Preserve FIFO among waiters that could fit under demand once current Ahead
+                    // bytes drain; only skip past waiters intrinsically larger than the cap.
+                    if b <= self.ahead.under_demand_bytes {
+                        break;
+                    }
+                }
+                chosen
             } else {
+                let bytes = ahead_queue.front().unwrap().bytes;
+                let fits_total = queues.requests < self.limits.requests
+                    && queues.bytes.saturating_add(bytes) <= self.limits.bytes;
                 let fits_idle = queues.requests < self.ahead.idle_requests
                     && queues.bytes.saturating_add(bytes) <= self.ahead.idle_bytes;
                 let alone = queues.requests == 0 && self.ahead.idle_requests > 0;
-                (fits_total && fits_idle) || alone
+                ((fits_total && fits_idle) || alone).then_some(0)
             };
-            if !allowed {
+            let Some(idx) = next_idx else {
                 return;
-            }
-            let waiter = queues.waiting[Priority::Ahead as usize].pop_front().unwrap();
+            };
+            let waiter = ahead_queue.remove(idx).unwrap();
+            let bytes = waiter.bytes;
             queues.requests += 1;
             queues.bytes += bytes;
             queues.ahead_requests += 1;
@@ -614,19 +666,11 @@ impl Tail {
             // cladefs: and those of the commit it goes on with, sealed in it too (TASK-92.41).
             Kind::Segment { .. } => {
                 let decoded = Footer::decode(footer, layout::FORMAT)?;
+                decoded
+                    .validate_runs_within(parts.frame.data_len)
+                    .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
                 let mut extents = HashMap::new();
                 for &(extent, offset, len) in decoded.contents.runs() {
-                    let end = offset.checked_add(len).ok_or_else(|| {
-                        Error::Corrupt(format!(
-                            "{key} extent {extent:?} range {offset:#x} + {len:#x} overflows u64"
-                        ))
-                    })?;
-                    if end > parts.frame.data_len {
-                        return Err(Error::Corrupt(format!(
-                            "{key} extent {extent:?} range {offset:#x}..{end:#x} past data_len {:#x}",
-                            parts.frame.data_len
-                        )));
-                    }
                     extents.insert(extent, (offset, len));
                 }
                 (extents, None)
@@ -702,6 +746,12 @@ pub struct Memory {
     parts: Mutex<Parts>,
     /// Whole-object hydration flights in progress, keyed by object key (board 15561).
     hydrating: Mutex<HashMap<String, HydratingFlight>>,
+    /// Coalesced fallback stored-byte GETs for late peer callers that joined an already-unpacking
+    /// flight whose stored bytes were not kept in `PartCache` (review 372 #2233).
+    stored_fallbacks: Mutex<HashMap<(String, u64), (usize, Flight<Option<Arc<[u8]>>>)>>,
+    /// Active coalesced range-hydration parts `(key, part)` in flight so overlapping range calls
+    /// never duplicate the same part GETs (review 372 #2226).
+    range_parts: Mutex<HashSet<(String, u64)>>,
     /// cladefs: the keys of the cells the host serves, which what it keeps is opened with
     /// (TASK-411.3).
     keys: Arc<HostRing>,
@@ -823,6 +873,8 @@ impl Memory {
             recent,
             parts: Mutex::default(),
             hydrating: Mutex::default(),
+            stored_fallbacks: Mutex::default(),
+            range_parts: Mutex::default(),
             keys: Arc::default(),
             fetches: Fetches::default(),
         }
@@ -1483,6 +1535,11 @@ struct Waited {
     /// foreground demand, sequential read-ahead, and peer serving; false for bulk `fetch_ahead`
     /// (`PartCacheOnly`) unless a memory-keeping reader joins the flight.
     keep_in_memory: bool,
+    /// Whether a foreground `Priority::Demand` reader has already claimed this flight for
+    /// `ReadBytes::bucket_bytes` accounting so N coalesced `Demand` waiters charge the bucket
+    /// miss once while a `Demand` reader promoting an in-flight `Ahead` read still records its
+    /// cold bucket stall (review 372 finding 2227).
+    demand_claimed: bool,
     ticket: Option<u64>,
     readers: usize,
     flight: Flight<FetchedPart>,
@@ -1500,6 +1557,10 @@ struct HydratingFlight {
 /// sized so at most ~2 whole-segment GETs run concurrently under the 32 MiB idle `Ahead` cap and
 /// new whole-segment GETs yield immediately when foreground `Demand` is active.
 const HYDRATE_BUDGET_BYTES: u64 = 16 << 20;
+
+/// Hard upper bound on bytes buffered by a single whole-object hydration GET (review 372 #2211);
+/// objects exceeding this cap fall back to bounded [`MAX_COALESCED_BYTES`] range GETs.
+const MAX_WHOLE_HYDRATE_BYTES: u64 = 64 << 20;
 
 /// Maximum contiguous byte span merged into one bounded range GET by [`Fetcher::fetch_ahead_range`]
 /// (board 15561).
@@ -1669,7 +1730,7 @@ impl<B: Bucket> Fetcher<B> {
                 // A `PartCacheOnly` flight (`keep_in_memory = false`) so bulk read-ahead does not
                 // evict foreground demand entries from `PartMemory` (board 15557); a demand reader
                 // joining the flight promotes both priority and memory retention.
-                let (flight, new, _reading) =
+                let (flight, new, _, _reading) =
                     self.join_kind(&key, part, &tail, ahead, owner, false, false)?;
                 match land(flight).await? {
                     FetchedPart::Data(_, _) => fetched += u64::from(new),
@@ -1696,50 +1757,120 @@ impl<B: Bucket> Fetcher<B> {
         }
         let (flight, new, _guard) = self.join_hydrate(key);
         let res = land(flight).await?;
-        if new { Ok(res) } else { Ok(Hydrated { gets: 0, ..res }) }
+        // Only the flight leader reports written parts/bytes/gets so coalesced joiners never
+        // double-count the leader's disk writes (review 372 #2219).
+        if new { Ok(res) } else { Ok(Hydrated::default()) }
     }
 
     /// Fetches a range of parts of the framed object at `key` into the disk part cache
     /// (`PartCacheOnly`, board 15561):
+    /// - Ensures the object's tail is persisted on disk before writing parts (review 372 #2218).
+    /// - Reuses stored bytes already resident in `PartMemory` without issuing a bucket GET, while
+    ///   still filling disk-missing parts (review 372 #2218).
+    /// - Coalesces with active whole-object hydrations, active demand part flights, and
+    ///   overlapping range hydrations (review 372 #2226).
     /// - Parts owned by a remote peer (`CLADEFSD_PEERS`) are fetched from that peer over LAN
-    ///   without bypassing warm peers.
+    ///   with `Priority::Ahead` / `PartCacheOnly` without bypassing warm peers.
     /// - Contiguous missing parts with no remote peer owner (peerless mode, or parts owned by this
     ///   host) are coalesced into bounded multi-part range GETs (up to [`MAX_COALESCED_BYTES`]
     ///   each) under `Priority::Ahead`, validating every constituent part's CRC before caching.
     pub async fn fetch_ahead_range(&self, key: &str, parts: Range<u64>) -> Result<Hydrated, Error> {
+        self.fetch_ahead_range_inner(key, parts, true).await
+    }
+
+    async fn fetch_ahead_range_inner(
+        &self,
+        key: &str,
+        parts: Range<u64>,
+        check_whole: bool,
+    ) -> Result<Hydrated, Error> {
         let Some(cache) = &self.shared.cache else { return Ok(Hydrated::default()) };
-        if parts.is_empty() {
+        if parts.is_empty() || cache.holds_all(key) {
             return Ok(Hydrated::default());
+        }
+        // If a whole-object hydration is already running for `key`, wait for it rather than
+        // issuing overlapping range GETs (review 372 #2226).
+        if check_whole {
+            let existing_whole = {
+                let mut hydrating = self.shared.memory.hydrating.lock().unwrap();
+                hydrating.get_mut(key).map(|entry| {
+                    entry.readers += 1;
+                    entry.flight.clone()
+                })
+            };
+            if let Some(flight) = existing_whole {
+                let _guard =
+                    HydratingGuard { map: &self.shared.memory.hydrating, key: key.to_owned() };
+                let _ = land(flight).await?;
+                if cache.holds_all(key) {
+                    return Ok(Hydrated::default());
+                }
+            }
         }
         let Some(tail) = land(self.shared.tail_at(key, Priority::Ahead)).await? else {
             return Ok(Hydrated::default());
         };
+        // Ensure the matching tail is persisted on disk `PartCache` even if `tail_at` returned an
+        // in-memory tail whose disk copy was evicted (review 372 #2218).
+        {
+            let cache = cache.clone();
+            let key_owned = key.to_owned();
+            let raw_tail = tail.raw.clone();
+            let kept_tail = blocking(move || cache.keep_tail(&key_owned, &raw_tail));
+            if let Err(err) = kept_tail {
+                log::warn!("cladefs: keeping tail of {key} before range hydration: {err}");
+                return Ok(Hydrated::default());
+            }
+        }
         let end = parts.end.min(tail.parts().frame.parts());
         if parts.start >= end {
             return Ok(Hydrated::default());
         }
+        let mut total = Hydrated::default();
         let mut peer_parts: Vec<(u64, Arc<dyn Peer>)> = Vec::new();
         let mut local_missing: Vec<(u64, extent_frame::Stored)> = Vec::new();
         for part in parts.start..end {
-            if cache.holds(key, part) || self.shared.memory.recent.contains_bucket(key, part) {
+            if cache.holds(key, part) {
+                continue;
+            }
+            // If stored bytes are already resident in `PartMemory` RAM, write them straight to
+            // disk `PartCache` with zero bucket/peer GETs (review 372 #2218).
+            if let Some(stored_bytes) = self.shared.recent_stored(key, part) {
+                let cache = cache.clone();
+                let key_owned = key.to_owned();
+                let bytes_len = stored_bytes.len() as u64;
+                if blocking(move || cache.keep_part_checked(&key_owned, part, &stored_bytes))
+                    .unwrap_or(false)
+                {
+                    total.parts += 1;
+                    total.bytes += bytes_len;
+                }
                 continue;
             }
             let opened = tail.part(key, part)?;
             if let Some(owner) = self.shared.peers.as_ref().and_then(|p| p.owner(key, part)) {
                 peer_parts.push((part, owner));
             } else {
-                local_missing.push((part, opened.stored));
+                // Skip parts already being fetched by an in-flight demand/ahead part flight
+                // (review 372 #2226).
+                let in_part_flight = {
+                    let flights = &self.shared.memory.parts.lock().unwrap().flights;
+                    flights.contains_key(&(key.to_owned(), part, false))
+                        || flights.contains_key(&(key.to_owned(), part, true))
+                };
+                if !in_part_flight {
+                    local_missing.push((part, opened.stored));
+                }
             }
         }
-        let mut total = Hydrated::default();
         // 1. Fetch peer-owned parts from their rendezvous owners (`PartCacheOnly`).
         for (part, owner) in peer_parts {
             let stored_len = tail.part(key, part)?.stored.len;
-            let (flight, new, _reading) =
+            let (flight, new, _, _reading) =
                 self.join_kind(key, part, &tail, Priority::Ahead, Some(owner), false, false)?;
             match land(flight).await? {
                 FetchedPart::Data(_, source) => {
-                    if new {
+                    if new && cache.holds(key, part) {
                         total.parts += 1;
                         total.bytes += stored_len;
                         if source == Source::Peer {
@@ -1753,6 +1884,34 @@ impl<B: Bucket> Fetcher<B> {
                 FetchedPart::Gone => return Ok(total),
             }
         }
+        // Claim unclaimed local parts in `range_parts` so overlapping `fetch_ahead_range` calls
+        // never issue duplicate range GETs for the same parts (review 372 #2226).
+        struct RangePartsGuard<'a> {
+            set: &'a Mutex<HashSet<(String, u64)>>,
+            claimed: Vec<(String, u64)>,
+        }
+        impl Drop for RangePartsGuard<'_> {
+            fn drop(&mut self) {
+                let mut set = self.set.lock().unwrap();
+                for k in self.claimed.drain(..) {
+                    set.remove(&k);
+                }
+            }
+        }
+        let mut claimed = Vec::new();
+        {
+            let mut active = self.shared.memory.range_parts.lock().unwrap();
+            local_missing.retain(|&(part, _)| {
+                let k = (key.to_owned(), part);
+                if active.insert(k.clone()) {
+                    claimed.push(k);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        let _range_guard = RangePartsGuard { set: &self.shared.memory.range_parts, claimed };
         // 2. Group contiguous missing non-peer parts into coalesced bounded range GETs.
         //    `extent_frame` aligns each stored part to a 4 KiB block boundary for hole-punching
         //    in `PartCache`, so adjacent parts may have up to 4095 bytes of alignment padding
@@ -1780,14 +1939,16 @@ impl<B: Bucket> Fetcher<B> {
             let run = &local_missing[idx..run_end];
             if run.len() == 1 {
                 let (part, stored) = run[0];
-                let (flight, new, _reading) =
+                let (flight, new, _, _reading) =
                     self.join_kind(key, part, &tail, Priority::Ahead, None, false, false)?;
                 match land(flight).await? {
-                    FetchedPart::Data(_, _) => {
-                        if new {
+                    FetchedPart::Data(_, source) => {
+                        if new && cache.holds(key, part) {
                             total.parts += 1;
                             total.bytes += stored.len;
-                            total.gets += 1;
+                            if source == Source::Bucket {
+                                total.gets += 1;
+                            }
                         }
                     }
                     FetchedPart::Gone => return Ok(total),
@@ -1905,13 +2066,13 @@ impl<B: Bucket> Fetcher<B> {
         let forget_gen = self.shared.memory.recent.forget_gen();
         let opened = tail.opened(&self.shared.memory.keys, key)?;
         let numbers = tail.parts().frame.parts_of(range.clone());
-        let parts = numbers.clone().map(|part| self.part(key, part, tail, priority));
+        let parts = numbers.clone().map(|part| self.part_counted(key, part, tail, priority));
         let parts = futures::future::try_join_all(parts).await?;
         let Range { start, end } = range;
         let mut bytes = Vec::with_capacity((end - start) as usize);
         let mut bucket_bytes = 0u64;
         let mut farthest: Option<Source> = None;
-        for (number, part) in numbers.zip(parts) {
+        for (number, (part, is_leader)) in numbers.zip(parts) {
             let opened_part = part_of(&opened, key, number)?;
             let (part, source) = match part {
                 FetchedPart::Data(Fetched::Unpacked(plain), source) => {
@@ -1957,7 +2118,9 @@ impl<B: Bucket> Fetcher<B> {
                 FetchedPart::Gone => return Ok(FoundSourced::Gone),
             };
             farthest = Some(farthest.map_or(source, |prev| prev.max(source)));
-            if source == Source::Bucket {
+            // Charge each fetched bucket part once (to the flight leader) so N coalesced waiters
+            // on one bucket GET never inflate origin miss volume by N× (review 372 #2227).
+            if source == Source::Bucket && is_leader {
                 bucket_bytes = bucket_bytes.saturating_add(opened_part.len());
             }
             let at = start + bytes.len() as u64;
@@ -1970,9 +2133,11 @@ impl<B: Bucket> Fetcher<B> {
 
     /// Reads ahead of a read of parts `first..=last` of the object at `key`: the part after them,
     /// and twice as many as the time before, up to [`AHEAD`], while reads go on where the last
-    /// stopped, so that a sequential reader finds its parts kept, and a random one their
-    /// neighbours. Parts the cache holds are not read again, from the bucket or the cache
-    /// (TASK-225).
+    /// stopped, dispatching via [`Fetcher::fetch_ahead_range`] (`PartCacheOnly`, coalesced range
+    /// GETs, warm-peer aware; board 15655) so speculative parts never pollute `PartMemory` LRU and
+    /// multi-part sequential windows coalesce into single bounded range GETs while single-part
+    /// lookahead still joins `parts.flights` for demand coalescing. Parts the cache holds are
+    /// skipped (TASK-225).
     fn read_ahead(&self, key: &str, first: u64, last: u64) {
         let Some(spawn) = self.spawn.as_ref().filter(|_| self.shared.cache.is_some()) else {
             return;
@@ -2004,19 +2169,8 @@ impl<B: Bucket> Fetcher<B> {
         }
         let (this, key) = (self.clone(), key.to_owned());
         spawn(Box::pin(async move {
-            // None past the object's end.
-            let Ok(Some(tail)) = land(this.shared.tail(&key)).await else { return };
-            let parts = parts.start..parts.end.min(tail.parts().frame.parts());
-            let held = |part: &u64| match (&this.shared.cache, tail.part(&key, *part)) {
-                (Some(cache), Ok(_)) => cache.holds(&key, *part),
-                _ => false,
-            };
-            let parts = parts.filter(|part| !held(part));
-            let reads = parts.map(|part| this.part(&key, part, &tail, Priority::Ahead));
-            for read in futures::future::join_all(reads).await {
-                if let Err(err) = read {
-                    log::debug!("cladefs: reading {key} ahead: {err}");
-                }
+            if let Err(err) = this.fetch_ahead_range(&key, parts).await {
+                log::debug!("cladefs: reading {key} ahead: {err}");
             }
         }));
     }
@@ -2037,33 +2191,45 @@ impl<B: Bucket> Fetcher<B> {
         key: &str,
         part: u64,
     ) -> Result<Option<(Arc<[u8]>, Source)>, Error> {
-        let Some(tail) = land(self.shared.tail(key)).await? else { return Ok(None) };
+        self.stored_part_sourced_with(key, part, Priority::Demand, true).await
+    }
+
+    /// Like [`Fetcher::stored_part_sourced`], honoring `priority` and `keep_in_memory` propagated
+    /// across peer RPCs (review 372 #2215) and coalescing rare fallback bucket GETs (review 372
+    /// #2233).
+    pub async fn stored_part_sourced_with(
+        &self,
+        key: &str,
+        part: u64,
+        priority: Priority,
+        keep_in_memory: bool,
+    ) -> Result<Option<(Arc<[u8]>, Source)>, Error> {
+        let Some(tail) = land(self.shared.tail_at(key, priority)).await? else { return Ok(None) };
         if tail.part(key, part).is_err() {
             return Ok(None);
         }
         if let Some(bytes) = self.shared.recent_stored(key, part) {
-            self.shared.memory.found_part(Source::Memory, bytes.len() as u64, Priority::Demand);
+            self.shared.memory.found_part(Source::Memory, bytes.len() as u64, priority);
             return Ok(Some((bytes, Source::Memory)));
         }
-        match self.flight_kind(key, part, &tail, Priority::Demand, None, true, true).await? {
+        match self.flight_kind(key, part, &tail, priority, None, true, keep_in_memory).await? {
             FetchedPart::Data(Fetched::Stored { bytes }, source) => Ok(Some((bytes, source))),
             FetchedPart::Data(Fetched::Unpacked(_), _) => {
                 // Rare race: we joined a local demand flight after it already began unpacking in
                 // place, or it hit an already-unpacked `PartMemory` entry. The flight wrote stored
                 // bytes to `PartCache` via `keep()` before unpacking, so read them locally first.
                 if let Some(bytes) = self.shared.kept(key, part)? {
-                    self.shared.memory.found_part(
-                        Source::PartCache,
-                        bytes.len() as u64,
-                        Priority::Demand,
-                    );
+                    self.shared.memory.found_part(Source::PartCache, bytes.len() as u64, priority);
                     return Ok(Some((bytes.into(), Source::PartCache)));
                 }
-                // `PartCache` evicted or skipped keeping the part; fetch stored bytes once from
-                // the bucket under the budget.
+                // `PartCache` evicted or skipped keeping the part; coalesce concurrent late peer
+                // callers onto one stored-byte bucket GET under `priority` (review 372 #2233).
                 let opened = tail.part(key, part)?;
-                let fetched = self.shared.fetch_stored_fallback(key, part, &opened.stored).await?;
-                Ok(fetched.map(|b| (b.into(), Source::Bucket)))
+                let fetched = self
+                    .shared
+                    .fetch_stored_fallback_coalesced(key, part, opened.stored, priority)
+                    .await?;
+                Ok(fetched.map(|b| (b, Source::Bucket)))
             }
             FetchedPart::Gone => Ok(None),
         }
@@ -2072,41 +2238,32 @@ impl<B: Bucket> Fetcher<B> {
     /// Part `part` of the object at `key`, whose tail is `tail`: kept in the host's memory, which
     /// needs no GET, nor the lock of those in flight, which the host's fetchers share; or the GET
     /// for it in flight ([`Fetcher::flight`]), which asks the host that owns it first, if another
-    /// does (TASK-406.2).
-    async fn part(
+    /// does (TASK-406.2). Also reports whether this caller led a new flight (`true`) vs joined an
+    /// existing in-flight fetch or hit memory (`false`, review 372 #2227).
+    async fn part_counted(
         &self,
         key: &str,
         part: u64,
         tail: &Arc<Tail>,
         priority: Priority,
-    ) -> Result<FetchedPart, Error> {
+    ) -> Result<(FetchedPart, bool), Error> {
         if let Some(fetched) = self.shared.recent_part(key, part) {
             self.shared.memory.found_part(
                 Source::Memory,
                 tail.part(key, part)?.stored.len,
                 priority,
             );
-            return Ok(FetchedPart::Data(fetched, Source::Memory));
+            return Ok((FetchedPart::Data(fetched, Source::Memory), false));
         }
         let owner = self.shared.peers.as_ref().and_then(|peers| peers.owner(key, part));
-        self.flight(key, part, tail, priority, owner).await
+        let (flight, _, claimed_demand, _reading) =
+            self.join_kind(key, part, tail, priority, owner, false, true)?;
+        Ok((land(flight).await?, claimed_demand))
     }
 
     /// Part `part` of the object at `key`, whose tail is `tail`, by the GET for it in flight, this
     /// fetcher's or another of the host's, asking `owner` first or not as it does ([`Flown`]), or
-    /// a new one. The GET goes, and gives up its
-    /// place in the budget, once no read waits for it.
-    async fn flight(
-        &self,
-        key: &str,
-        part: u64,
-        tail: &Arc<Tail>,
-        priority: Priority,
-        owner: Option<Arc<dyn Peer>>,
-    ) -> Result<FetchedPart, Error> {
-        self.flight_kind(key, part, tail, priority, owner, false, true).await
-    }
-
+    /// a new one. The GET goes, and gives up its place in the budget, once no read waits for it.
     #[allow(clippy::too_many_arguments)]
     async fn flight_kind(
         &self,
@@ -2118,7 +2275,7 @@ impl<B: Bucket> Fetcher<B> {
         need_stored: bool,
         keep_in_memory: bool,
     ) -> Result<FetchedPart, Error> {
-        let (flight, _, _reading) =
+        let (flight, _, _, _reading) =
             self.join_kind(key, part, tail, priority, owner, need_stored, keep_in_memory)?;
         land(flight).await
     }
@@ -2133,11 +2290,12 @@ impl<B: Bucket> Fetcher<B> {
         owner: Option<Arc<dyn Peer>>,
         need_stored: bool,
         keep_in_memory: bool,
-    ) -> Result<(Flight<FetchedPart>, bool, Reading<'_>), Error> {
+    ) -> Result<(Flight<FetchedPart>, bool, bool, Reading<'_>), Error> {
         tail.part(key, part)?;
         let id: Flown = (key.to_owned(), part, owner.is_some());
         let parts = &self.shared.memory.parts;
         let mut new = false;
+        let mut claimed_demand = false;
         let flight = {
             let mut parts = parts.lock().unwrap();
             let waited = parts.flights.entry(id.clone()).or_insert_with(|| {
@@ -2152,6 +2310,7 @@ impl<B: Bucket> Fetcher<B> {
                     priority,
                     need_stored,
                     keep_in_memory,
+                    demand_claimed: false,
                     ticket: None,
                     readers: 0,
                     flight: fly(flight),
@@ -2159,6 +2318,10 @@ impl<B: Bucket> Fetcher<B> {
             });
             if priority == Priority::Demand {
                 waited.priority = Priority::Demand;
+                if !waited.demand_claimed {
+                    waited.demand_claimed = true;
+                    claimed_demand = true;
+                }
                 if let Some(ticket) = waited.ticket {
                     waited.budget.promote(ticket);
                 }
@@ -2182,7 +2345,7 @@ impl<B: Bucket> Fetcher<B> {
             };
             self.shared.memory.record_coalesced(kind);
         }
-        Ok((flight, new, Reading { parts, id }))
+        Ok((flight, new, claimed_demand, Reading { parts, id }))
     }
 }
 
@@ -2411,7 +2574,10 @@ impl<B: Bucket> Fetching<B> {
             }
             None => {
                 let from_peer = match owner {
-                    Some(owner) => match owner.part(key, part).await {
+                    Some(owner) => match owner
+                        .part_with_priority(key, part, initial_priority == Priority::Ahead)
+                        .await
+                    {
                         Some(bytes)
                             if bytes.len() as u64 == stored.len && stored.check(&bytes).is_ok() =>
                         {
@@ -2528,36 +2694,74 @@ impl<B: Bucket> Fetching<B> {
         Ok(FetchedPart::Data(fetched, source))
     }
 
-    /// Fallback single-part bucket GET for [`Fetcher::stored_part`] when a coalesced flight
-    /// unpacked in place before the peer joined and `PartCache` no longer held the stored bytes.
-    async fn fetch_stored_fallback(
-        &self,
+    /// Coalesced fallback single-part bucket GET for [`Fetcher::stored_part_sourced_with`] when a
+    /// coalesced flight unpacked in place before late peer callers joined and `PartCache` no
+    /// longer held the stored bytes (review 372 #2233).
+    async fn fetch_stored_fallback_coalesced(
+        self: &Arc<Self>,
         key: &str,
         part: u64,
-        stored: &extent_frame::Stored,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        let budget = self.budgets.of(key);
-        let slot = budget.hold(Priority::Demand, PART).await;
-        let fetched = self.fetch_bucket(key, part, stored).await;
-        drop(slot);
-        let fetched = fetched?;
-        if let Some(bytes) = &fetched {
-            self.memory.found_part(Source::Bucket, stored.len, Priority::Demand);
-            self.keep(key, part, bytes);
+        stored: extent_frame::Stored,
+        priority: Priority,
+    ) -> Result<Option<Arc<[u8]>>, Error> {
+        let map = &self.memory.stored_fallbacks;
+        let id = (key.to_owned(), part);
+        let flight = {
+            let mut fallbacks = map.lock().unwrap();
+            let entry = fallbacks.entry(id.clone()).or_insert_with(|| {
+                let shared = Arc::clone(self);
+                let key = key.to_owned();
+                let fut = async move {
+                    let budget = shared.budgets.of(&key);
+                    let slot = budget.hold(priority, PART).await;
+                    let fetched = shared.fetch_bucket(&key, part, &stored).await;
+                    drop(slot);
+                    let fetched = fetched?;
+                    if let Some(bytes) = fetched {
+                        shared.memory.found_part(Source::Bucket, stored.len, priority);
+                        shared.keep(&key, part, &bytes);
+                        Ok(Some(Arc::<[u8]>::from(bytes)))
+                    } else {
+                        Ok(None)
+                    }
+                };
+                (0, fly(fut))
+            });
+            entry.0 += 1;
+            entry.1.clone()
+        };
+        struct Guard<'a> {
+            map: &'a Mutex<HashMap<(String, u64), (usize, Flight<Option<Arc<[u8]>>>)>>,
+            id: (String, u64),
         }
-        Ok(fetched)
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                let mut map = self.map.lock().unwrap();
+                if let Some(entry) = map.get_mut(&self.id) {
+                    entry.0 = entry.0.saturating_sub(1);
+                    if entry.0 == 0 {
+                        map.remove(&self.id);
+                    }
+                }
+            }
+        }
+        let _guard = Guard { map, id };
+        land(flight).await
     }
 
-    /// Fetches a whole framed object (`key`) in one bucket GET under `Priority::Ahead`, validates
-    /// its tail and every part CRC, and writes missing parts directly into `PartCache` without
-    /// inserting into `PartMemory` (board 15561).
+    /// Fetches a whole framed object (`key`) in one bounded bucket GET under `Priority::Ahead`
+    /// (`<= MAX_WHOLE_HYDRATE_BYTES`, falling back to bounded range GETs if oversized; review 372
+    /// #2211), validates its tail and every part CRC, and writes missing parts directly into
+    /// `PartCache` without inserting into `PartMemory` while holding the budget slot until the
+    /// buffer is released (board 15561, review 372 #2211/#2212/#2219).
     async fn hydrate_object_now(self: &Arc<Self>, key: &str) -> Result<Hydrated, Error> {
         let Some(cache) = &self.cache else { return Ok(Hydrated::default()) };
         if cache.holds_all(key) {
             return Ok(Hydrated::default());
         }
         let budget = self.budgets.of(key);
-        let reserve = HYDRATE_BUDGET_BYTES.min(budget.limits().bytes);
+        let cap = MAX_WHOLE_HYDRATE_BYTES.min(budget.limits().bytes);
+        let reserve = HYDRATE_BUDGET_BYTES.min(cap);
         let given = {
             let mut hydrating = self.memory.hydrating.lock().unwrap();
             let (ticket, given) = budget.enter(Priority::Ahead, reserve);
@@ -2572,11 +2776,34 @@ impl<B: Bucket> Fetching<B> {
             return Ok(Hydrated::default());
         }
         trace::note(Some(Source::Bucket));
-        let got = bucket::get(&*self.bucket, key).await;
-        drop(slot);
-        let Some(object) = got? else { return Ok(Hydrated::default()) };
-        self.memory.record_bucket_get(BucketGetKind::Whole, object.bytes.len() as u64);
-        let (raw_tail, part_slices) = validate_whole_object(key, &object.bytes)?;
+        let got =
+            bucket::get_range(&*self.bucket, key, ByteRange::Bounded(0..cap.saturating_add(1)))
+                .await;
+        let bytes = match got {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                drop(slot);
+                return Ok(Hydrated::default());
+            }
+            Err(bucket::Unread::Past(_)) => {
+                drop(slot);
+                return Err(Error::Corrupt(format!("{key}: empty object")));
+            }
+            Err(bucket::Unread::Refused(refused)) => {
+                drop(slot);
+                return Err(refused.into());
+            }
+        };
+        self.memory.record_bucket_get(BucketGetKind::Whole, bytes.len() as u64);
+        if (bytes.len() as u64) > cap {
+            // Object exceeds the bounded whole-GET ceiling: drop the buffer and slot before
+            // falling back to bounded `MAX_COALESCED_BYTES` range GETs (review 372 #2211).
+            drop(bytes);
+            drop(slot);
+            let helper = Fetcher { shared: Arc::clone(self), streams: Arc::default(), spawn: None };
+            return helper.fetch_ahead_range_inner(key, 0..u64::MAX, false).await;
+        }
+        let (raw_tail, part_slices) = validate_whole_object(key, &bytes)?;
         let parsed_tail = Tail::of(key, raw_tail.clone())?;
         let tail_size = parsed_tail.size();
         self.memory.found_tail(Source::Bucket);
@@ -2588,17 +2815,18 @@ impl<B: Bucket> Fetching<B> {
                 return (0u64, 0u64);
             }
             let mut count = 0u64;
-            let mut bytes = 0u64;
+            let mut written_bytes = 0u64;
             for &(part, ref range) in &part_slices {
                 if cache.holds(&key_owned, part) {
                     continue;
                 }
-                let slice = &object.bytes[range.start..range.end];
-                match cache.keep_part(&key_owned, part, slice) {
-                    Ok(()) => {
+                let slice = &bytes[range.start..range.end];
+                match cache.keep_part_checked(&key_owned, part, slice) {
+                    Ok(true) => {
                         count += 1;
-                        bytes += slice.len() as u64;
+                        written_bytes += slice.len() as u64;
                     }
+                    Ok(false) => {}
                     Err(err) => {
                         log::warn!(
                             "cladefs: keeping hydrated part {part} of {key_owned} in the cache: {err}"
@@ -2606,8 +2834,11 @@ impl<B: Bucket> Fetching<B> {
                     }
                 }
             }
-            (count, bytes)
+            (count, written_bytes)
         });
+        // Release the full object buffer BEFORE releasing the budget byte reservation (review 372 #2211).
+        drop(bytes);
+        drop(slot);
         for &(part, ref range) in &part_slices {
             if range.end >= range.start {
                 self.memory.found_part(
@@ -2623,7 +2854,8 @@ impl<B: Bucket> Fetching<B> {
 
     /// Fetches a contiguous run of >= 2 missing parts in one bounded range GET under
     /// `Priority::Ahead`, validates every part CRC, and writes them to `PartCache` without
-    /// polluting `PartMemory` (board 15561).
+    /// polluting `PartMemory`, retaining the budget reservation until the buffer is released
+    /// (board 15561, review 372 #2211/#2212/#2219).
     async fn fetch_coalesced_run(
         &self,
         key: &str,
@@ -2643,16 +2875,22 @@ impl<B: Bucket> Fetching<B> {
         let slot = budget.hold(Priority::Ahead, reserve).await;
         trace::note(Some(Source::Bucket));
         let got = bucket::get_range(&*self.bucket, key, ByteRange::Bounded(start..end)).await;
-        drop(slot);
         let fetched = match got {
             Ok(Some(bytes)) => bytes,
-            Ok(None) => return Ok(Hydrated::default()),
+            Ok(None) => {
+                drop(slot);
+                return Ok(Hydrated::default());
+            }
             Err(bucket::Unread::Past(_)) => {
+                drop(slot);
                 return Err(Error::Corrupt(format!(
                     "{key}: coalesced range {start}..{end} past end"
                 )));
             }
-            Err(bucket::Unread::Refused(refused)) => return Err(refused.into()),
+            Err(bucket::Unread::Refused(refused)) => {
+                drop(slot);
+                return Err(refused.into());
+            }
         };
         self.memory.record_bucket_get(BucketGetKind::Coalesced, fetched.len() as u64);
         let slices = validate_coalesced_run(key, start, &fetched, run)?;
@@ -2665,11 +2903,12 @@ impl<B: Bucket> Fetching<B> {
                     continue;
                 }
                 let slice = &fetched[range.start..range.end];
-                match cache.keep_part(&key_owned, part, slice) {
-                    Ok(()) => {
+                match cache.keep_part_checked(&key_owned, part, slice) {
+                    Ok(true) => {
                         count += 1;
                         bytes += slice.len() as u64;
                     }
+                    Ok(false) => {}
                     Err(err) => {
                         log::warn!(
                             "cladefs: keeping coalesced part {part} of {key_owned} in the cache: {err}"
@@ -2679,6 +2918,8 @@ impl<B: Bucket> Fetching<B> {
             }
             (count, bytes)
         });
+        drop(fetched);
+        drop(slot);
         for &(_, stored) in run {
             self.memory.found_part(Source::Bucket, stored.len, Priority::Ahead);
         }
@@ -2815,10 +3056,15 @@ impl<B: Bucket> Fetching<B> {
             None => {
                 let slot = given.await;
                 trace::note(Some(Source::Bucket));
-                let read = object::tail(&*self.bucket, key).await;
+                let read = object::tail_counted(&*self.bucket, key).await;
                 drop(slot);
-                let Some(tail) = read? else { return Ok(None) };
-                self.memory.record_bucket_get(BucketGetKind::Tail, tail.bytes.len() as u64);
+                let Some((tail, gets, wire_bytes)) = read? else { return Ok(None) };
+                for _ in 0..gets {
+                    self.memory.record_bucket_get(BucketGetKind::Tail, 0);
+                }
+                self.memory.fetches.bucket_gets[BucketGetKind::Tail as usize]
+                    .bytes
+                    .fetch_add(wire_bytes, Ordering::Relaxed);
                 self.memory.found_tail(Source::Bucket);
                 self.keep_tail(key, &tail);
                 tail
@@ -3538,18 +3784,21 @@ mod tests {
     }
 
     /// Reads read ahead the part after them, and twice as many each time they go on where the
-    /// last stopped; a read elsewhere reads only the part after it ahead again.
+    /// last stopped, coalescing multi-part lookahead windows into single `PartCacheOnly` range
+    /// GETs without polluting `PartMemory` LRU (board 15655).
     #[test]
     fn read_ahead_grows_along_sequential_reads() {
         let data = noise(12 * PART);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
+        let mem = memory();
         let mut reads = Reads::new();
-        let fetcher = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone()));
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
         let fetcher = Rc::new(fetcher.reading_ahead(reads.spawn()));
         let location = location(12 * PART);
         let get = |part: u64| format!("get {KEY} {}..{}", part * PART, (part + 1) * PART);
+        let get_range = |from: u64, to: u64| format!("get {KEY} {}..{}", from * PART, to * PART);
         let mut read_part = |part: u64| {
             let read = reads.read(&fetcher, location.clone(), part * PART, 10, Priority::Demand);
             let mut requests = complete_all(&bucket, &mut reads);
@@ -3558,13 +3807,20 @@ mod tests {
             assert_eq!(reads.result(read), Some(Ok(data[at..at + 10].to_vec())));
             requests
         };
+        // First touch reads demand part 0 + 1 part ahead (part 1, PartCacheOnly).
         assert_eq!(read_part(0), [get(0), get(1), format!("get {KEY} last {TAIL}")]);
-        assert_eq!(read_part(1), [get(2), get(3)]);
-        assert_eq!(read_part(2), [get(4), get(5), get(6)]);
-        // Not past the object's end.
-        assert_eq!(read_part(3), [get(10), get(11), get(7), get(8), get(9)]);
+        // Part 1 is in PartCache; window = 2 -> one coalesced range GET for parts 2..4.
+        assert_eq!(read_part(1), [get_range(2, 4)]);
+        // Part 2 is in PartCache; window = 4 -> one coalesced range GET for parts 4..7.
+        assert_eq!(read_part(2), [get_range(4, 7)]);
+        // Part 3 is in PartCache; window = 8 clamped to object end -> one coalesced GET for 7..12.
+        assert_eq!(read_part(3), [get_range(7, 12)]);
+        // Already cached and past object end.
         assert_eq!(read_part(7), Vec::<String>::new());
         assert_eq!(cache.bytes(), 12 * PART + tail_len(&data));
+        // Only the 5 demand-read parts (0, 1, 2, 3, 7) entered PartMemory; the 7 unread
+        // read-ahead parts stayed PartCacheOnly without polluting PartMemory LRU.
+        assert_eq!(mem.recent_bytes(), 5 * PART);
     }
 
     /// TASK-225: another fetcher of the host's, following reads afresh, reads ahead none of the
@@ -3583,9 +3839,9 @@ mod tests {
         let first = Rc::new(first.reading_ahead(reads.spawn()));
         for part in 0..2 {
             reads.read(&first, location.clone(), part * PART, 10, Priority::Demand);
+            complete_all(&bucket, &mut reads);
         }
-        // Parts 0 and 1, read, and 2 and 3, read ahead; and the tail.
-        assert_eq!(complete_all(&bucket, &mut reads).len(), 5);
+        assert!((0..4).all(|p| cache.holds(KEY, p)));
         let file = std::fs::OpenOptions::new().write(true).open(cache.path(KEY)).unwrap();
         std::os::unix::fs::FileExt::write_all_at(&file, &vec![0; 4 * PART as usize], 0).unwrap();
         let other = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone()));
@@ -3677,7 +3933,6 @@ mod tests {
     /// halts every cell, every fork of a base, that reads the segment (AGENTS.md, "Trust
     /// boundaries": a bucket's objects before their MACs are checked).
     #[test]
-    #[ignore = "board 14713: a segment footer's extent offset overflows Fetcher::located, a panic"]
     fn footers_naming_extents_past_a_u64_are_corrupt() {
         let bucket = holding(segment(&noise(PART), vec![(EXTENT, u64::MAX, 1)]));
         let read_back = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3690,6 +3945,66 @@ mod tests {
                 .or(panic.downcast_ref::<&str>().map(|s| s.to_string()))
         });
         assert!(matches!(read_back, Ok(Err(Error::Corrupt(_)))), "{read_back:?}");
+    }
+
+    /// Board 14713: segment footers with edge offsets (`0`, `1`, `data_len`, `u64::MAX`) are
+    /// validated against `data_len` on every reader (`Fetcher` / `Tail::of` and `Segment::footer`),
+    /// for both `extents` and `continued.extents`.
+    #[test]
+    fn footers_with_edge_offsets_are_validated_against_data_len() {
+        let data = noise(PART);
+        let data_len = data.len() as u64;
+        for (offset, len, valid) in [
+            (0, 0, true),
+            (0, 1, true),
+            (1, data_len - 1, true),
+            (data_len, 0, true),
+            (data_len, 1, false),
+            (1, data_len, false),
+            (u64::MAX, 0, false),
+            (u64::MAX, 1, false),
+        ] {
+            for as_continued in [false, true] {
+                let contents = if as_continued {
+                    layout::Contents {
+                        continued: Some(layout::Continued {
+                            commit: layout::tag(1, 1),
+                            extents: vec![(EXTENT, offset, len)],
+                        }),
+                        ..layout::Contents::default()
+                    }
+                } else {
+                    layout::Contents {
+                        extents: vec![(EXTENT, offset, len)],
+                        ..layout::Contents::default()
+                    }
+                };
+                let footer = layout::Chain::new(test_cell(1), 1, 0, 0).close(contents);
+                let bytes = layout::Segment { data: data.clone(), footer }
+                    .encode(crate::testing::encrypting(test_cell(1)));
+
+                let decoded = layout::Segment::footer(&bytes);
+                assert_eq!(
+                    decoded.is_ok(),
+                    valid,
+                    "Segment::footer offset={offset} len={len} continued={as_continued}: {decoded:?}"
+                );
+
+                let bucket = holding(bytes);
+                let res = bucket.served(read(&bucket, &ring(), EXTENT, &location(len.min(16)))).0;
+                if valid {
+                    assert!(
+                        res.is_ok(),
+                        "Fetcher read valid offset={offset} len={len} continued={as_continued}: {res:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(res, Err(Error::Corrupt(_))),
+                        "Fetcher must reject offset={offset} len={len} continued={as_continued}, got {res:?}"
+                    );
+                }
+            }
+        }
     }
 
     /// A range of an object's data is read from the parts it touches; an empty one reads none; one
@@ -3875,21 +4190,25 @@ mod tests {
         );
     }
 
-    /// TASK-92.21: a demand read of a part read ahead takes it from what the read ahead fetched:
-    /// neither from the bucket again nor from the cache's copy of it, removed here, so that
-    /// reading it there would show as a GET.
+    /// TASK-92.21 + board 15655: a demand read of a part read ahead takes it from the disk
+    /// `PartCache` populated by `fetch_ahead_range` (`PartCacheOnly`) without issuing another
+    /// bucket GET and without polluting `PartMemory` ahead of demand.
     #[test]
     fn demand_reads_of_parts_read_ahead_take_what_was_fetched() {
         let data = pattern(4 * PART);
         let bucket = bucket(&data);
         let dir = tempfile::tempdir().unwrap();
         let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
+        let mem = memory();
         let mut reads = Reads::new();
-        let fetcher = Fetcher::new(bucket.clone(), limits(8), memory(), Some(cache.clone()));
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
         let fetcher = Rc::new(fetcher.reading_ahead(reads.spawn()));
         let location = location(4 * PART);
         let parts = extent_frame::Parts::of(&whole(&data), &extent_frame::NoKeys).unwrap();
         let get = |part: usize| format!("get {KEY} {:?}", parts.stored[part].range());
+        let get_span = |from: usize, to: usize| {
+            format!("get {KEY} {}..{}", parts.stored[from].offset, parts.stored[to].range().end)
+        };
         let mut read_at = |at: u64| {
             let read = reads.read(&fetcher, location.clone(), at, 10, Priority::Demand);
             let mut asked = complete_all(&bucket, &mut reads);
@@ -3900,10 +4219,13 @@ mod tests {
         let mut first = vec![get(0), get(1), format!("get {KEY} last {TAIL}")];
         first.sort();
         assert_eq!(read_at(0), first);
-        std::fs::remove_file(cache.path(KEY)).unwrap();
-        let mut ahead = vec![get(2), get(3)];
-        ahead.sort();
-        assert_eq!(read_at(PART), ahead);
+        assert!(cache.holds(KEY, 1));
+        // Part 1 was read ahead into PartCacheOnly and did NOT enter PartMemory.
+        assert_eq!(mem.recent_bytes(), PART);
+        // Demand read of part 1 takes it from PartCache (0 bucket GETs for part 1) and issues
+        // one coalesced range GET for parts 2..4.
+        assert_eq!(read_at(PART), [get_span(2, 3)]);
+        assert_eq!(mem.recent_bytes(), 2 * PART);
     }
 
     /// TASK-92.21: a benchmark of reads of an object's data from the bucket, one after another,
@@ -4209,7 +4531,7 @@ mod tests {
     }
 
     /// Reads within the part the last read ended in go on from it, and read further ahead; a read
-    /// elsewhere, after it or before, reads only the part after it ahead.
+    /// elsewhere, after it or before, restarts with `window = 1` ahead (PartCacheOnly).
     #[test]
     fn read_ahead_follows_reads_within_a_part_and_restarts_elsewhere() {
         let data = noise(12 * PART);
@@ -4934,11 +5256,15 @@ mod tests {
         let f2 = fetcher.clone();
         let (h2, _) = reads.spawned(async move { f2.hydrate_object(KEY).await });
         let asked = complete_all(&bucket, &mut reads);
-        assert_eq!(asked, [format!("get {KEY}")], "expected exactly 1 full-object GET");
+        assert_eq!(
+            asked,
+            [format!("get {KEY} 0..{}", MAX_WHOLE_HYDRATE_BYTES + 1)],
+            "expected exactly 1 bounded whole-object GET"
+        );
         let r1 = h1.borrow().clone().unwrap().unwrap();
         let r2 = h2.borrow().clone().unwrap().unwrap();
         assert_eq!((r1.parts, r1.gets), (8, 1));
-        assert_eq!((r2.parts, r2.gets), (8, 0));
+        assert_eq!((r2.parts, r2.gets), (0, 0), "joiner must not double-count leader writes");
         assert!(cache.holds_all(KEY));
         assert_eq!(mem.recent_bytes(), 0, "hydrate_object must not pollute PartMemory LRU");
 
@@ -5118,5 +5444,126 @@ mod tests {
         pm.put_local(1, 1, PartBytes::from_box(vec![0u8; PART as usize].into_boxed_slice()));
         pm.put_local(1, 2, PartBytes::from_box(vec![0u8; PART as usize].into_boxed_slice()));
         assert_eq!(pm.evictions(), (1, 0));
+    }
+
+    /// Review 372 findings 2230, 2234, 2236:
+    /// - Dropping a queued `Budget::hold` future cancels its waiter cleanly.
+    /// - An oversized `Ahead` waiter does not head-of-line block a smaller `Ahead` waiter while
+    ///   `Demand` is active.
+    /// - `AheadLimits::for_limits` keeps finite byte bounds even when `requests == usize::MAX`.
+    #[test]
+    fn budget_hold_cancels_on_drop_skips_oversized_ahead_under_demand_and_keeps_byte_bounds() {
+        // 1. Finding 2236: finite bytes with unlimited requests keeps bounded Ahead bytes.
+        let al = AheadLimits::for_limits(Limits { requests: usize::MAX, bytes: 16 * PART });
+        assert_eq!(al.idle_requests, usize::MAX);
+        assert_eq!(al.idle_bytes, 8 * PART);
+        assert_eq!(al.under_demand_bytes, 2 * PART);
+
+        // 2. Finding 2230: dropping a queued `Budget::hold` removes its waiter cleanly.
+        let budget = Budget::new(Limits { requests: 1, bytes: PART });
+        let slot = budget.hold(Priority::Demand, PART).now_or_never().unwrap();
+        let mut queued = Box::pin(budget.hold(Priority::Demand, PART));
+        let waker = futures::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(queued.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(budget.stats().waiting_demand, 1);
+        drop(queued);
+        assert_eq!(budget.stats().waiting_demand, 0);
+        drop(slot);
+        let next = budget.hold(Priority::Demand, PART).now_or_never();
+        assert!(next.is_some(), "budget must remain unblocked after cancelled hold");
+        drop(next);
+
+        // 3. Finding 2234: oversized Ahead waiter queued ahead of small Ahead waiter does not
+        //    head-of-line block the small waiter while Demand is active.
+        let budget = Budget::new(Limits { requests: 16, bytes: 16 * PART });
+        let demand = budget.hold(Priority::Demand, PART).now_or_never().unwrap();
+        // under_demand_requests = 2, under_demand_bytes = 2 * PART.
+        // Queue an oversized 8 * PART Ahead waiter first, then a 1 * PART Ahead waiter.
+        let mut big = Box::pin(budget.hold(Priority::Ahead, 8 * PART));
+        assert!(big.as_mut().poll(&mut cx).is_pending());
+        let small = budget.hold(Priority::Ahead, PART).now_or_never();
+        assert!(
+            small.is_some(),
+            "small Ahead request must bypass oversized Ahead waiter under Demand"
+        );
+        drop(small);
+        drop(demand);
+        // Once Demand drains, idle_bytes = 8 * PART admits the oversized waiter.
+        assert!(big.as_mut().poll(&mut cx).is_ready());
+    }
+
+    /// Review 372 finding 2212: `Cache::keep_part_checked` refuses mismatched length or CRC in
+    /// release builds instead of panicking on `debug_assert!`.
+    #[test]
+    fn keep_part_checked_rejects_mismatched_bytes_without_panicking() {
+        let data = pattern(2 * PART);
+        let object = whole(&data);
+        let frame = extent_frame::Frame::of_trailer(&object).unwrap();
+        let tail_range = frame.tail();
+        let tail = crate::object::Tail::of(
+            KEY,
+            object[tail_range.start as usize..tail_range.end as usize].to_vec(),
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path(), 8 * PART).unwrap();
+        cache.keep_tail(KEY, &tail).unwrap();
+
+        // Wrong length (shorter and longer).
+        let short = vec![0u8; 7];
+        assert!(!cache.keep_part_checked(KEY, 0, &short).unwrap());
+        assert!(!cache.holds(KEY, 0));
+
+        // Right length, wrong CRC.
+        let stored = tail.parts.part(0).unwrap().stored;
+        let mut bad = object[stored.range().start as usize..stored.range().end as usize].to_vec();
+        bad[0] ^= 0xff;
+        assert!(!cache.keep_part_checked(KEY, 0, &bad).unwrap());
+        assert!(!cache.holds(KEY, 0));
+
+        // Extra trailing bytes (longer than stored.len).
+        let mut long = object[stored.range().start as usize..stored.range().end as usize].to_vec();
+        long.push(0);
+        assert!(!cache.keep_part_checked(KEY, 0, &long).unwrap());
+        assert!(!cache.holds(KEY, 0));
+
+        // Valid bytes write cleanly and return `Ok(true)`, second call returns `Ok(false)`.
+        let good = &object[stored.range().start as usize..stored.range().end as usize];
+        assert!(cache.keep_part_checked(KEY, 0, good).unwrap());
+        assert!(!cache.keep_part_checked(KEY, 0, good).unwrap());
+        assert!(cache.holds(KEY, 0));
+    }
+
+    /// board 15655: `Fetcher::read_ahead` keeps speculative parts `PartCacheOnly` (never
+    /// polluting or evicting `PartMemory` LRU) and coalesces sequential multi-part windows into
+    /// bounded range GETs while still overlapping single-part lookahead on scattered seeks.
+    #[test]
+    fn read_ahead_coalesces_sequential_and_never_pollutes_part_memory() {
+        let data = noise(12 * PART);
+        let bucket = bucket(&data);
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::open(dir.path(), 64 * PART).unwrap());
+        // Tight 4-part PartMemory budget: 4 scattered demand reads + 4 ahead parts would evict
+        // 4 times if read-ahead inserted into PartMemory; with PartCacheOnly, evictions stay 0.
+        let pm = PartMemory::new(4 * PART);
+        let mem = Memory::with_parts(pm.clone());
+        std::mem::forget(mem.keys().hold(ring()));
+        let mut reads = Reads::new();
+        let fetcher = Fetcher::new(bucket.clone(), limits(8), mem.clone(), Some(cache.clone()));
+        let fetcher = Rc::new(fetcher.reading_ahead(reads.spawn()));
+        let location = location(12 * PART);
+        for &part in &[0u64, 3, 6, 9] {
+            let read = reads.read(&fetcher, location.clone(), part * PART, 10, Priority::Demand);
+            complete_all(&bucket, &mut reads);
+            assert_eq!(reads.result(read), Some(Ok(data[(part * PART) as usize..][..10].to_vec())));
+        }
+        // All 4 demand parts + their 4 ahead neighbours are cached on disk, while PartMemory
+        // holds ONLY the 4 demand parts with 0 evictions.
+        for p in [0u64, 1, 3, 4, 6, 7, 9, 10] {
+            assert!(cache.holds(KEY, p), "expected part {p} in disk PartCache");
+        }
+        assert_eq!(mem.recent_bytes(), 4 * PART);
+        assert_eq!(pm.evictions(), (0, 0), "PartCacheOnly read-ahead must not evict PartMemory");
     }
 }

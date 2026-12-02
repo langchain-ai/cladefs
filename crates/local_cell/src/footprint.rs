@@ -1289,13 +1289,15 @@ pub(crate) fn removing_on<T>(
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => return Err(anyhow::Error::new(err).context(format!("{}", path.display()))),
     };
-    let removed = forgotten()?;
-    let mut ledger = host.footprints.ledger.lock().unwrap();
-    let footprint = id.and_then(|id| ledger.as_mut().and_then(|ledger| ledger.remove(&id)));
-    if let Some(footprint) = footprint {
-        footprint.forget();
+    let removed = forgotten();
+    if removed.is_ok() || removed.as_ref().is_err_and(crate::host::local_removed_despite_error) {
+        let mut ledger = host.footprints.ledger.lock().unwrap();
+        let footprint = id.and_then(|id| ledger.as_mut().and_then(|ledger| ledger.remove(&id)));
+        if let Some(footprint) = footprint {
+            footprint.forget();
+        }
     }
-    Ok(removed)
+    removed
 }
 
 #[cfg(test)]

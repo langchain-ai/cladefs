@@ -545,22 +545,48 @@ impl Vmm {
             SnapshotOptions { ram, for_migration: create.for_migration, caller_data: &kept };
         let backend = &mut self.backend;
         // The memory as of the state's moment, the devices held meanwhile: none writes it.
-        let made = self.machine.snapshot_with_ram(&create.snapshot, &options, |base, _size| {
-            match (&create.memory, backend) {
-                (MemoryTo::Backend, Some(backend)) => backend.persist().map(Some),
-                (MemoryTo::File(_), Some(backend)) => {
-                    // SAFETY: The microVM is paused and its devices held; `base` is its RAM.
-                    unsafe { backend.snapshotted(base) };
-                    Ok(None)
-                }
-                (MemoryTo::File(_), None) => Ok(None),
-                (MemoryTo::Diff(path), Some(backend)) => {
-                    // SAFETY: The microVM is paused and its devices held; `base` is its RAM.
-                    unsafe { backend.write_diff(base, path) }.map(|()| None)
-                }
-                (MemoryTo::Diff(_) | MemoryTo::Backend, None) => unreachable!("checked above"),
+        // - `Backend` runs hole-aware `persist` before publishing the state file (`snapshot_quiesced`).
+        // - `File` + backend writes Full RAM and hashes the diff baseline under ONE continuous
+        //   `GuestRam` read lock (`snapshot_with_locked_ram`; review 370 #2192).
+        // - `Diff` writes the diff file under the `GuestRam` read lock before publishing the state
+        //   file so a hole or I/O refusal never overwrites an existing state file (review 370 #2191).
+        let made = match (&create.memory, backend) {
+            (MemoryTo::Backend, Some(backend)) => {
+                self.machine
+                    .snapshot_quiesced(&create.snapshot, &options, || backend.persist().map(Some))
             }
-        });
+            (MemoryTo::File(_), None) => {
+                self.machine.snapshot_with(&create.snapshot, &options).map(|()| None)
+            }
+            (MemoryTo::File(_), Some(backend)) => {
+                let digests = self.machine.snapshot_with_locked_ram(
+                    &create.snapshot,
+                    &options,
+                    || backend.given_back(),
+                    |locked, given_back| Ok(backend.snapshotted_locked(locked, &given_back)),
+                );
+                digests.map(|d| {
+                    backend.commit_digests(d);
+                    None
+                })
+            }
+            (MemoryTo::Diff(path), Some(backend)) => {
+                let digests = self.machine.snapshot_with_paired_ram(
+                    &create.snapshot,
+                    path,
+                    &options,
+                    || backend.given_back(),
+                    |locked, given_back, diff_file| {
+                        backend.write_diff_into_file_locked(locked, &given_back, diff_file)
+                    },
+                );
+                digests.map(|d| {
+                    backend.commit_digests(d);
+                    None
+                })
+            }
+            (MemoryTo::Diff(_) | MemoryTo::Backend, None) => unreachable!("checked above"),
+        };
         let made = made.map_err(|e| format!("creating the snapshot: {e}"))?;
         // As Firecracker's: the vsock's connections reset, its host ends closed at once, the
         // guest told as it runs again (a transport reset), as a restore of the snapshot is.
@@ -814,16 +840,24 @@ fn action(method: &str, path: &str, body: &[u8]) -> Result<Action, String> {
                 "Diff" => true,
                 other => return Err(format!("no snapshot type {other:?}")),
             };
+            let snapshot: PathBuf = string(&body, "snapshot_path")?.into();
             let memory = match &body["mem_file_path"] {
-                Value::String(path) if diff => MemoryTo::Diff(path.into()),
-                Value::String(path) => MemoryTo::File(path.into()),
+                Value::String(path) => {
+                    let mem_path = PathBuf::from(path);
+                    if mem_path == snapshot {
+                        return Err(
+                            "snapshot_path and mem_file_path must name distinct files".into()
+                        );
+                    }
+                    if diff { MemoryTo::Diff(mem_path) } else { MemoryTo::File(mem_path) }
+                }
                 // Its memory backend's to persist (`Mappings`), as Firecracker's is.
                 Value::Null if !diff => MemoryTo::Backend,
                 Value::Null => return Err("a Diff snapshot names mem_file_path".into()),
                 _ => return Err("mem_file_path must be a string".into()),
             };
             Ok(Action::Create(Create {
-                snapshot: string(&body, "snapshot_path")?.into(),
+                snapshot,
                 memory,
                 for_migration: body["for_migration"].as_bool().unwrap_or(false),
             }))
@@ -924,7 +958,7 @@ mod tests {
         buf
     }
 
-    /// Writes a minimal valid v4 `lmsnap` file with two extent-store devices and `caller_data`.
+    /// Writes a minimal valid v6 `lmsnap` file with two extent-store devices and `caller_data`.
     fn write_two_device_snapshot(path: &Path, old_socket: &str) {
         let mut state = Vec::new();
         put_snap_bytes(&mut state, b"test-cpu"); // cpu_fingerprint
@@ -932,6 +966,7 @@ mod tests {
         put_u64(&mut state, 16 << 20); // mem_size
         put_u32(&mut state, 0); // layout.regions: []
         state.push(0); // balloon: false
+        state.push(0); // network: false (added in v6; board 15595)
         put_u32(&mut state, 0); // disks: []
         put_u32(&mut state, 2); // extent_stores: 2 devices
         put_snap_bytes(&mut state, &encode_extent_state_v3("dev0", "root", "cell:1:1", old_socket));
@@ -1078,5 +1113,23 @@ mod tests {
         });
         let err = plan(&config).err().expect("overflowing size_mib must be rejected");
         assert!(err.contains("overflows"), "unexpected error: {err}");
+    }
+
+    /// `PUT /snapshot/create` rejects identical `snapshot_path` and `mem_file_path` for both
+    /// `Full` and `Diff` snapshots (review 374 #2256).
+    #[test]
+    fn create_rejects_aliased_snapshot_and_mem_paths() {
+        for snapshot_type in ["Full", "Diff"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "snapshot_type": snapshot_type,
+                "snapshot_path": "/tmp/same",
+                "mem_file_path": "/tmp/same",
+            }))
+            .unwrap();
+            let err = action("PUT", "/snapshot/create", &body)
+                .err()
+                .expect("aliased snapshot_path and mem_file_path must be rejected");
+            assert!(err.contains("distinct"), "unexpected error for {snapshot_type}: {err}");
+        }
     }
 }

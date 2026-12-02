@@ -18,6 +18,7 @@ anyhow.workspace = true
 async-trait.workspace = true
 base32_id.workspace = true
 bucket_cell.workspace = true
+cladefs_config.workspace = true
 event-listener.workspace = true
 extent_frame.workspace = true
 extent_keys.workspace = true
@@ -40,7 +41,6 @@ smallvec.workspace = true
 storage_device.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-toml.workspace = true
 url.workspace = true
 zerocopy.workspace = true
 

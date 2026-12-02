@@ -28,6 +28,7 @@ cargo_build_script(
 _BASE_DEPS = [
     ":bucket_cell_build_script",
     "//crates/base32_id",
+    "//crates/cladefs_config",
     "//crates/formats",
     "//crates/fprint",
     "//crates/host_fs",

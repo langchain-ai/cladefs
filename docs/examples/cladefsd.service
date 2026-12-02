@@ -34,39 +34,32 @@ RuntimeDirectoryMode=0750
 StateDirectory=cladefsd
 StateDirectoryMode=0700
 
-# What it needs said: the bucket and the placement's token, which the control plane gives, in a
-# file only root reads (CLADEFSD_BUCKET, CLADEFSD_TOKEN, the bucket's credentials); the master key
-# as a credential, never in the environment's file (CLADEFS_MASTER_KEY_FILE), or CLADEFS_KMS in
-# the file instead.
+# Host-local daemon settings (sockets, disks, bucket URL, KMS URL/allowlists, memory, peers,
+# telemetry, drain_secs) live in /etc/cladefs/cladefs.toml (see docs/cladefs.example.toml).
+# Only secrets (cloud credentials, optional per-bucket credentials, and optional per-boot
+# CLADEFSD_TOKEN if omitted from TOML) live in /etc/cladefs/cladefsd.env (mode 0600, root-owned);
+# the master key is passed as a systemd credential (never in TOML or env).
 EnvironmentFile=/etc/cladefs/cladefsd.env
 LoadCredential=master-key:/etc/cladefs/master-key
 Environment=CLADEFS_MASTER_KEY_FILE=%d/master-key
-Environment=CLADEFSD_GRPC=/run/cladefsd/control.sock
-# The disk its cells are kept on, which it owns (board 14305): one directory a filesystem,
-# colon-separated, or [[disks]] of a TOML config.
-Environment=CLADEFSD_ROOTS=/var/lib/cladefsd/disk0
-Environment=CLADEFSD_PART_CACHE=/var/lib/cladefsd/part-cache
-Environment=CLADEFSD_METRICS=127.0.0.1:9184
-Environment=CLADEFS_LOG_FORMAT=json
-# The drain's bound, which TimeoutStopSec must exceed.
-Environment=CLADEFSD_DRAIN=60
 
-# Governed memory (recommended on VM hosts): omit MEMORY_BYTES so the governor sizes the shared
-# DAX cache dynamically against host MemAvailable and protects at least its floor (1/8 of host RAM
-# or MemoryMax by default, or CLADEFSD_MEMORY_FLOOR). Set MemoryLow= to at least that floor so the
-# kernel protects cladefsd's shared DAX cache working set from global reclaim when sibling VM
-# cgroups grow anonymous RAM. Note: Linux cgroup v2 caps effective memory.low by every ancestor
-# cgroup's memory.low, so MemoryLow= only takes effect if system.slice (or a dedicated top-level
-# Slice=cladefs.slice) also sets MemoryLow= at least as high. The cgroup is charged for every VM's
-# cached file pages (docs/operating-a-host.md, "The daemon's memory").
+# Governed memory (recommended on VM hosts): omit `[memory].bytes` in cladefs.toml so the governor
+# sizes the shared DAX cache dynamically against host MemAvailable and protects at least its floor
+# (1/8 of host RAM or MemoryMax by default, or `[memory].floor`). Set MemoryLow= to at least that
+# floor so the kernel protects cladefsd's shared DAX cache working set from global reclaim when
+# sibling VM cgroups grow anonymous RAM. Note: Linux cgroup v2 caps effective memory.low by every
+# ancestor cgroup's memory.low, so MemoryLow= only takes effect if system.slice (or a dedicated
+# top-level Slice=cladefs.slice) also sets MemoryLow= at least as high. The cgroup is charged for
+# every VM's cached file pages (docs/operating-a-host.md, "The daemon's memory").
 # Provision host prerequisites (MGLRU, min_ttl_ms, and zram swap if below floor) as root (`+`)
 # before dropping to User=cladefsd; governed cladefsd fails hard at startup if any prerequisite is
 # missing. Hosts that delegate VM cgroups to User=cladefsd may drop CAP_DAC_OVERRIDE and set
-# Environment=CLADEFSD_VM_CGROUP_DELEGATED=1 instead. To run with a fixed cache size instead of
-# the memory governor, pass MEMORY_BYTES to ExecStart (e.g. `68719476736` with `MemoryMax=72G` for
-# the daemon's heap `cladefsd_process_anon_budget_bytes`) and drop ExecStartPre/CAP_DAC_OVERRIDE.
-ExecStartPre=+/usr/local/bin/cladefsd --setup-host
-ExecStart=/usr/local/bin/cladefsd /run/cladefsd/vm.sock
+# `vm_cgroup_delegated = true` under `[memory]` in cladefs.toml instead. To run with a fixed cache
+# size instead of the memory governor, set `[memory].bytes = "64GiB"` in cladefs.toml (with
+# `MemoryMax=72G` for the daemon's heap `cladefsd_process_anon_budget_bytes`) and drop
+# ExecStartPre/CAP_DAC_OVERRIDE.
+ExecStartPre=+/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml --setup-host
+ExecStart=/usr/local/bin/cladefsd --config /etc/cladefs/cladefs.toml
 MemoryLow=8G
 MemoryMax=72G
 # The kernel's OOM killer takes VMs before it: the daemon's death takes every VM on the host.
@@ -80,7 +73,7 @@ OOMScoreAdjust=-900
 LimitNOFILE=1048576
 
 # SIGTERM drains it: no new VM processes or control calls, every connection closed (its VM exits
-# 158), every cell closed and uploaded, within CLADEFSD_DRAIN seconds, then exit 0, or 1 past them
+# 158), every cell closed and uploaded, within [daemon].drain_secs seconds, then exit 0, or 1 past them
 # saying what was left (docs/upgrading-a-host.md). systemd's stop waits longer than the drain, so
 # that it never SIGKILLs one under way.
 KillSignal=SIGTERM
@@ -91,7 +84,7 @@ Restart=always
 RestartSec=2
 
 # Sandboxing systemd gives for nothing; no system call filter, whose call missed would kill the
-# daemon and every VM with it (hotbed question 510). FUSE mounts (CLADEFSD_MOUNT) by a user other than root need
+# daemon and every VM with it (hotbed question 510). FUSE mounts ([mount].path) by a user other than root need
 # fusermount3's setuid, which NoNewPrivileges takes away: drop it on such a host.
 NoNewPrivileges=yes
 ProtectSystem=strict

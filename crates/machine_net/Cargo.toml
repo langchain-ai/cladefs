@@ -1,0 +1,19 @@
+[package]
+name = "machine_net"
+description = "Userspace TCP/IP, DNS, and egress-policy stack shared by libmachine (macOS) and machined (Linux Firecracker)"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+libc.workspace = true
+smoltcp.workspace = true
+socket2.workspace = true
+thiserror.workspace = true
+
+[features]
+fuzzing = []
+
+[lints]
+workspace = true

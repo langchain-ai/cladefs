@@ -92,20 +92,50 @@ fn daemon_logging(
     for socket in [&vms, &control] {
         let _ = std::fs::remove_file(socket);
     }
-    let process = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(&vms)
-        .env("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()))
-        .env("CLADEFSD_TOKEN", "1")
-        .env("CLADEFSD_ROOTS", &disk)
-        .env("CLADEFSD_PART_CACHE", dir.join("cache"))
-        .env("CLADEFSD_GRPC", &control)
-        .env("CLADEFSD_EPHEMERAL", &ephemeral)
-        .env("CLADEFSD_PEER_ADDRESS", &peers[0])
-        .env("CLADEFSD_PEERS", peers.join(","))
-        .envs(env.iter().copied())
-        .stderr(log)
-        .spawn()
-        .unwrap();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(vms.clone());
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.daemon.token = Some(1);
+    cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
+    cfg.disk.part_cache = true;
+    cfg.disk.ephemeral_journal = Some(ephemeral.clone());
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: Some("disk0".to_owned()),
+        path: disk,
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
+    cfg.peers.address = Some(peers[0].clone());
+    cfg.peers.peers = peers.to_vec();
+    cfg.peers.tls_dir = Some(
+        std::env::var_os("CLADEFSD_PEER_TLS")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer-tls")
+            }),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
+    for (name, value) in env {
+        match *name {
+            "CLADEFSD_MIGRATION_IDLE" => {
+                cfg.peers.migration_idle_secs = Some(value.parse().unwrap())
+            }
+            "CLADEFSD_UPLOAD_INTERVAL" => {
+                cfg.bucket.upload_interval_secs = Some(value.parse().unwrap());
+            }
+            other => {
+                command.env(other, value);
+            }
+        }
+    }
+    let config_path = dir.join("cladefs.toml");
+    std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
+    let process =
+        command.args(["--config", config_path.to_str().unwrap()]).stderr(log).spawn().unwrap();
     let process = KillOnDrop(process);
     let deadline = Instant::now() + Duration::from_secs(30);
     while std::os::unix::net::UnixStream::connect(&vms).is_err() {
@@ -886,18 +916,48 @@ fn daemon_bucket_only(dir: &Path, bucket: &Path, peers: &[String], env: &[(&str,
     for socket in [&vms, &control] {
         let _ = std::fs::remove_file(socket);
     }
-    let process = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
-        .arg(&vms)
-        .env("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()))
-        .env("CLADEFSD_TOKEN", "1")
-        .env("CLADEFSD_PART_CACHE", dir.join("cache"))
-        .env("CLADEFSD_GRPC", &control)
-        .env("CLADEFSD_ROOTS", &disk)
-        .env("CLADEFSD_PEER_ADDRESS", &peers[0])
-        .env("CLADEFSD_PEERS", peers.join(","))
-        .envs(env.iter().copied())
-        .spawn()
-        .unwrap();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.daemon.vm_socket = Some(vms.clone());
+    cfg.daemon.control_socket = Some(control.clone());
+    cfg.daemon.token = Some(1);
+    cfg.bucket.url = Some(format!("file://{}/", bucket.display()));
+    cfg.disk.part_cache = true;
+    cfg.disks.push(cladefs::config::DiskEntryConfig {
+        id: Some("disk0".to_owned()),
+        path: disk,
+        cap: None,
+        headroom: None,
+        cache_cap: None,
+        dirty_budget: None,
+        placement: cladefs::config::PlacementSpec::ReadWrite,
+    });
+    cfg.peers.address = Some(peers[0].clone());
+    cfg.peers.peers = peers.to_vec();
+    cfg.peers.tls_dir = Some(
+        std::env::var_os("CLADEFSD_PEER_TLS")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/peer-tls")
+            }),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_cladefsd"));
+    for (name, value) in env {
+        match *name {
+            "CLADEFSD_MIGRATION_IDLE" => {
+                cfg.peers.migration_idle_secs = Some(value.parse().unwrap())
+            }
+            "CLADEFSD_UPLOAD_INTERVAL" => {
+                cfg.bucket.upload_interval_secs = Some(value.parse().unwrap());
+            }
+            other => {
+                command.env(other, value);
+            }
+        }
+    }
+    let config_path = dir.join("cladefs-bucket-only.toml");
+    std::fs::write(&config_path, cfg.to_toml_string().unwrap()).unwrap();
+    let process = command.args(["--config", config_path.to_str().unwrap()]).spawn().unwrap();
     let process = KillOnDrop(process);
     let deadline = Instant::now() + Duration::from_secs(30);
     while std::os::unix::net::UnixStream::connect(&vms).is_err() {

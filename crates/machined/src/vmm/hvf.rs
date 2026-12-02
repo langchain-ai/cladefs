@@ -2,13 +2,8 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! machined's one seam over its machines' VMs: a running (or suspended) machine ([`Vm`]), its
-//! vsock socket, and its live-migration commands (`pause`, `resume`, `snapshot`, `release_cells`,
-//! `reopen_cells`, `restore`). Nothing else of machined touches a VM.
-//!
-//! Each machine's VM runs in a helper process of its own (`crate::helper`, board 13460), which
-//! machined starts from the helper binary beside it and speaks to over the helper's standard
-//! input (`helper::wire`).
+//! macOS Hypervisor.framework VMM backend: each machine runs in a `machined-vm` helper process
+//! (`crate::helper`, board 13460) spoken to over its standard input (`helper::wire`).
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -22,23 +17,9 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{oneshot, watch};
 use tonic::{Code, Status};
 
-use crate::helper::wire::{
-    self, Command, Event, How, Reply, SnapshotCmd, SnapshotReply, command, event,
-};
+use crate::helper::wire::{self, Command, Event, How, Reply, command, event};
 use crate::proto;
-
-/// How a machine ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Ended {
-    /// [`Vm::stop`] stopped it.
-    Stopped,
-    Poweroff,
-    Reset,
-    Shutdown,
-    /// Running it failed (the hypervisor's error, an exit libmachine doesn't handle, its helper
-    /// gone): why.
-    Failed(String),
-}
+use crate::vmm::{Ended, RestoreSpec, SnapshotCmd, SnapshotReply, StartContext};
 
 /// A running (or suspended) machine, in its helper. Dropping it stops it, and kills its helper.
 pub(crate) struct Vm {
@@ -67,43 +48,45 @@ pub(crate) fn default_helper() -> std::io::Result<PathBuf> {
 impl Vm {
     /// Starts `helper` and boots the machine of `spec` (its paths in `images`).
     pub(crate) async fn start(
-        helper: &Path,
+        ctx: StartContext,
         spec: proto::MachineSpec,
-        images: &Path,
-        cladefs_socket: &Path,
-        vsock_socket: PathBuf,
         console: impl Write + Send + 'static,
     ) -> Result<Self, Status> {
         let start = wire::Start {
             protocol: wire::PROTOCOL,
             spec: Some(spec),
-            images: images.to_string_lossy().into_owned(),
-            vsock_socket: vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket: cladefs_socket.to_string_lossy().into_owned(),
+            images: ctx.images.to_string_lossy().into_owned(),
+            vsock_socket: ctx.vsock_socket.to_string_lossy().into_owned(),
+            cladefs_socket: ctx.cladefs_socket.to_string_lossy().into_owned(),
             restore: None,
         };
-        let (vm, _restored) = Self::spawn(helper, start, vsock_socket, console).await?;
+        let (vm, _restored) = Self::spawn(&ctx.helper, start, ctx.vsock_socket, console).await?;
         Ok(vm)
     }
 
     /// Starts `helper` and restores a machine from a snapshot, returning `(Vm, restored_spec)`.
     pub(crate) async fn restore(
-        helper: &Path,
-        restore: wire::Restore,
-        images: &Path,
-        cladefs_socket: &Path,
-        vsock_socket: PathBuf,
+        ctx: StartContext,
+        restore: RestoreSpec,
         console: impl Write + Send + 'static,
     ) -> Result<(Self, proto::MachineSpec), Status> {
         let start = wire::Start {
             protocol: wire::PROTOCOL,
             spec: None,
-            images: images.to_string_lossy().into_owned(),
-            vsock_socket: vsock_socket.to_string_lossy().into_owned(),
-            cladefs_socket: cladefs_socket.to_string_lossy().into_owned(),
-            restore: Some(restore),
+            images: ctx.images.to_string_lossy().into_owned(),
+            vsock_socket: ctx.vsock_socket.to_string_lossy().into_owned(),
+            cladefs_socket: ctx.cladefs_socket.to_string_lossy().into_owned(),
+            restore: Some(wire::Restore {
+                snapshot_path: restore.snapshot_path,
+                memory_path: restore.memory_path,
+                memory_backend_socket: restore.memory_backend_socket,
+                root: restore.root,
+                network: restore.network,
+                vsock_listen_ports: restore.vsock_listen_ports,
+                resume: restore.resume,
+            }),
         };
-        let (vm, restored) = Self::spawn(helper, start, vsock_socket, console).await?;
+        let (vm, restored) = Self::spawn(&ctx.helper, start, ctx.vsock_socket, console).await?;
         let spec = restored.ok_or_else(|| {
             Status::internal("helper restored a machine without reporting its spec")
         })?;
@@ -222,9 +205,22 @@ impl Vm {
 
     /// Takes a snapshot of the paused machine.
     pub(crate) async fn snapshot(&self, cmd: SnapshotCmd) -> Result<SnapshotReply, Status> {
-        self.command(command::Kind::Snapshot(cmd))
+        let wire_cmd = wire::SnapshotCmd {
+            snapshot_path: cmd.snapshot_path,
+            memory_path: cmd.memory_path,
+            for_migration: cmd.for_migration,
+        };
+        let reply = self
+            .command(command::Kind::Snapshot(wire_cmd))
             .await?
-            .ok_or_else(|| Status::internal("helper answered Snapshot without a result"))
+            .ok_or_else(|| Status::internal("helper answered Snapshot without a result"))?;
+        Ok(SnapshotReply {
+            memory_tenant: reply.memory_tenant,
+            memory_cell: reply.memory_cell,
+            memory_version: reply.memory_version,
+            memory_ephemeral: reply.memory_ephemeral,
+            cpu_fingerprint: reply.cpu_fingerprint,
+        })
     }
 
     /// Releases the paused machine's extent store cells.
@@ -237,7 +233,7 @@ impl Vm {
         self.command(command::Kind::ReopenCells(wire::Empty {})).await.map(|_| ())
     }
 
-    async fn command(&self, kind: command::Kind) -> Result<Option<SnapshotReply>, Status> {
+    async fn command(&self, kind: command::Kind) -> Result<Option<wire::SnapshotReply>, Status> {
         let id = self.next_cmd.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         self.shared.pending.lock().unwrap_or_else(|e| e.into_inner()).insert(id, tx);

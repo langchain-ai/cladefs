@@ -565,14 +565,27 @@ impl Inner {
             request.send().await.map_err(|err| Failed::transient(http::chain(&err), None))?;
         let status = response.status();
         let after = retry::retry_after(response.headers());
-        let body = http::body(response, http::TOKEN_MAX).await.map_err(|unread: Unread| {
-            match unread.transient() {
-                true => Failed::transient(unread.why(), None),
-                false => Failed::refused(unread.why()),
+        let transient_code =
+            status == StatusCode::PRECONDITION_FAILED || retry::transient_status(status.as_u16());
+        let body_after = transient_code.then_some(after).flatten();
+        let body = match http::body(response, http::TOKEN_MAX).await {
+            Ok(body) => body,
+            // A 412/429/5xx is transient whatever its body (board 14812).
+            Err(Unread::TooLong(max)) if transient_code => {
+                return Err(Failed::transient(
+                    format!("{status}: {}", Unread::TooLong(max).why()),
+                    after,
+                ));
             }
-        })?;
+            Err(unread) => {
+                return Err(match unread.transient() {
+                    true => Failed::transient(unread.why(), body_after),
+                    false => Failed::refused(unread.why()),
+                });
+            }
+        };
         let reply = Received { status, body };
-        if status == StatusCode::PRECONDITION_FAILED || retry::transient_status(status.as_u16()) {
+        if transient_code {
             Err(Failed::transient(format!("{}: {}", reply.status, reply.errors()), after))
         } else {
             Ok(reply)
@@ -1176,6 +1189,26 @@ mod tests {
             )
         );
         assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Board 14812: a 503 from OpenBao with a body exceeding `http::TOKEN_MAX` is retried rather
+    /// than refused immediately on `Unread::TooLong`.
+    #[test]
+    fn failures_of_the_service_with_long_bodies_are_tried_again() {
+        use crate::kms::fake_http::{Response, Server};
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let served = asked.clone();
+        let server = Server::start(move |_, _| {
+            if served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                return Response::of(503, "x".repeat(http::TOKEN_MAX + 1));
+            }
+            Response::of(200, r#"{"data":{"ciphertext":"vault:v1:YWJjZGVm"}}"#)
+        });
+        let port = url::Url::parse(server.base()).unwrap().port().unwrap();
+        let url = format!("openbao://127.0.0.1:{port}/{MOUNT}?{QUERY}");
+        let kms = OpenBao::new(&url, token("s.token")).unwrap();
+        wrap(&kms, 7, &Secret::random()).unwrap();
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// A `derived` key derives a key of its own for each header, its `context`: wraps and unwraps

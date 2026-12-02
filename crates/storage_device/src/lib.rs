@@ -93,6 +93,9 @@ pub struct WriteOptions<'a> {
     /// ([`Device::commit_root`]): in the write's one request, where a device's requests are round
     /// trips to its host (doc-4).
     pub root: Option<&'a [u8]>,
+    /// cladefs: with `POST_BARRIER`, an explicit new cell capacity to commit atomically alongside
+    /// `root` in the same extent-store commit (board 15661, hotbed review 429 #2689).
+    pub capacity: Option<u64>,
 }
 
 #[async_trait]
@@ -225,6 +228,13 @@ pub trait Device: Send + Sync {
     /// as doc-2 asks only of sync and unmount: a crash keeps the root and what came before it, or
     /// neither (doc-4, Ordering).
     async fn commit_root(&self, root: &[u8]) -> Result<(), Error>;
+
+    /// cladefs: like [`Device::commit_root`], atomically committing a new cell `capacity` alongside
+    /// `root` in the same extent-store commit (board 15661, hotbed review 429 #2689). Devices that
+    /// do not manage cell capacity fall back to [`Device::commit_root`].
+    async fn commit_root_with_capacity(&self, root: &[u8], _capacity: u64) -> Result<(), Error> {
+        self.commit_root(root).await
+    }
 
     /// Closes the block device. It is an error to continue using the device after this, but close
     /// itself is idempotent.

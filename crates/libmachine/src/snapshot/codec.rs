@@ -15,15 +15,66 @@ use crate::error::{Error, Result};
 #[derive(Default)]
 pub(crate) struct Encoder {
     buf: Vec<u8>,
+    limit: Option<usize>,
+    error: Option<Error>,
 }
 
 impl Encoder {
+    /// Creates an encoder that stops allocating and records an error if the
+    /// encoded output would exceed `limit` bytes or any length exceeds `u32::MAX`
+    /// (review 367 #2171).
+    pub(crate) fn capped(limit: usize) -> Self {
+        Self { buf: Vec::new(), limit: Some(limit), error: None }
+    }
+
     pub(crate) fn finish(self) -> Vec<u8> {
+        debug_assert!(self.error.is_none(), "Encoder error ignored: {:?}", self.error);
         self.buf
     }
 
+    pub(crate) fn finish_checked(self) -> Result<Vec<u8>> {
+        if let Some(err) = self.error {
+            return Err(err);
+        }
+        Ok(self.buf)
+    }
+
+    pub(crate) fn has_error(&self) -> bool {
+        self.error.is_some()
+    }
+
+    /// Remaining bytes allowed before hitting this encoder's cap, if any (review 370 #2194).
+    pub(crate) fn remaining_budget(&self) -> Option<u64> {
+        self.limit.map(|limit| limit.saturating_sub(self.buf.len()) as u64)
+    }
+
+    pub(crate) fn fail(&mut self, err: Error) {
+        if self.error.is_none() {
+            self.error = Some(err);
+        }
+    }
+
+    fn push_bytes(&mut self, b: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        if let Some(limit) = self.limit
+            && self.buf.len().checked_add(b.len()).is_none_or(|n| n > limit)
+        {
+            self.error =
+                Some(Error::Snapshot(format!("snapshot state exceeds limit of {limit} bytes")));
+            return;
+        }
+        self.buf.extend_from_slice(b);
+    }
+
+    /// Appends already-encoded bytes without a length prefix.
+    pub(crate) fn raw_tail(&mut self, b: &[u8]) {
+        self.push_bytes(b);
+    }
+
     pub(crate) fn u8(&mut self, v: u8) {
-        self.buf.push(v);
+        self.push_bytes(&[v]);
     }
 
     pub(crate) fn bool(&mut self, v: bool) {
@@ -31,24 +82,24 @@ impl Encoder {
     }
 
     pub(crate) fn u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_bytes(&v.to_le_bytes());
     }
 
     pub(crate) fn u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_bytes(&v.to_le_bytes());
     }
 
     pub(crate) fn u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_bytes(&v.to_le_bytes());
     }
 
     pub(crate) fn i64(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+        self.push_bytes(&v.to_le_bytes());
     }
 
     pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.count(b.len());
-        self.buf.extend_from_slice(b);
+        self.push_bytes(b);
     }
 
     pub(crate) fn str(&mut self, s: &str) {
@@ -57,7 +108,16 @@ impl Encoder {
 
     /// A list's item count.
     pub(crate) fn count(&mut self, n: usize) {
-        self.u32(u32::try_from(n).expect("snapshot lists hold fewer than 2^32 items"));
+        if self.error.is_some() {
+            return;
+        }
+        match u32::try_from(n) {
+            Ok(v) => self.u32(v),
+            Err(_) => {
+                self.error =
+                    Some(Error::Snapshot(format!("snapshot field length {n} exceeds u32::MAX")));
+            }
+        }
     }
 
     /// A plain-data structure as its bytes, with its length (so that a

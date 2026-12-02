@@ -1555,6 +1555,12 @@ impl Recount {
         }
     }
 
+    /// The cell holds an open `Packing::Own` overlay piece in segments until seal or free
+    /// (board 15552).
+    pub fn hold_open_piece(&mut self, piece: Piece) {
+        self.held.entry(piece.segment).or_default().0.push(piece);
+    }
+
     /// The cell keeps `entry`'s data, freed.
     pub fn keeps(&mut self, entry: &Extent) {
         let Data::Pieces(pieces) = &entry.data else { return };
@@ -2261,9 +2267,20 @@ impl Window {
     /// they sealed, and are the footer's; what it seals is no free of the footer's, though freed
     /// before, as readers apply its frees after its extents (TASK-79.1).
     fn fold(&mut self, commit: &Contents) {
+        self.try_fold(commit).expect("live segment window fold invariants")
+    }
+
+    /// Fallible [`Window::fold`] for untrusted WAL recovery records: checks cumulative byte sums
+    /// against `u64` overflow and refuses multiple continued commits in one segment (review 388
+    /// #2344).
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn try_fold(&mut self, commit: &Contents) -> Result<(), Error> {
         for extent in &commit.frees {
             if let Some((_, len)) = self.sealed.remove(extent) {
-                self.sealed_bytes -= len;
+                self.sealed_bytes = self
+                    .sealed_bytes
+                    .checked_sub(len)
+                    .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes underflow"))?;
             }
             self.frees.insert(*extent);
         }
@@ -2276,9 +2293,15 @@ impl Window {
         for (extent, sealed) in runs.chain(own).collect::<Vec<_>>() {
             self.frees.remove(&extent);
             if let Some((_, prev)) = self.sealed.insert(extent, sealed) {
-                self.sealed_bytes -= prev;
+                self.sealed_bytes = self
+                    .sealed_bytes
+                    .checked_sub(prev)
+                    .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes underflow"))?;
             }
-            self.sealed_bytes += sealed.1;
+            self.sealed_bytes = self
+                .sealed_bytes
+                .checked_add(sealed.1)
+                .ok_or_else(|| anyhow::anyhow!("segment window sealed bytes overflow"))?;
         }
         if commit.root.is_some() {
             self.root.clone_from(&commit.root);
@@ -2291,9 +2314,10 @@ impl Window {
             self.last = Some(epoch_of(last));
         }
         if let Some(continued) = &commit.continued {
-            debug_assert!(self.continued.is_none(), "a segment goes on with two commits");
+            ensure!(self.continued.is_none(), "a segment goes on with two commits");
             self.continued = Some(continued.clone());
         }
+        Ok(())
     }
 
     /// The footer's contents, of `commits`, naming `next_sequence`.
@@ -2322,18 +2346,21 @@ impl Window {
 /// cladefs: the contents of a segment of `cell`'s whose commits' contents are `commits`, in order,
 /// as its footer names them: their last commit, and the largest next sequence number they name
 /// (TASK-165.9). The one fold of a segment's commits ([`Window`]), of a log of them as of the
-/// commits as they are made.
-pub(crate) fn fold(cell: u64, commits: &[Contents]) -> Contents {
+/// commits as they are made. Fails if cumulative lengths overflow `u64`, multiple records continue
+/// commits, or the folded contents fail [`Contents::validate`] (review 388 #2344).
+pub(crate) fn fold(cell: u64, commits: &[Contents]) -> Result<Contents, Error> {
     let mut window = Window::starting(cell, 0);
     for commit in commits {
-        window.fold(commit);
+        window.try_fold(commit)?;
     }
     // cladefs: the last a commit's record names: a segment's last record may go on with a commit,
     // naming none (TASK-92.41).
     let last = commits.iter().rev().find(|commit| !commit.commits.is_empty());
     let last = last.map_or(Vec::new(), |last| last.commits.clone());
     let next_sequence = commits.iter().map(|commit| commit.next_sequence).max().unwrap_or(0);
-    window.contents(last, next_sequence)
+    let contents = window.contents(last, next_sequence);
+    contents.validate().context("folded segment contents")?;
+    Ok(contents)
 }
 
 /// cladefs: writes the header of `segment`'s log, its records salted `salt`, to `log`, and syncs it

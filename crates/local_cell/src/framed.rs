@@ -21,7 +21,7 @@ pub(crate) const ALIGNMENT: usize = 4096;
 
 /// The largest framed local file (segment or own extent) read whole or by tail before checking
 /// CRCs/MACs: a raw segment's ceiling plus the largest valid `extent_frame` tail (board 14728).
-pub(crate) const MAX_FRAMED_BYTES: u64 = crate::MAX_RAW_SEGMENT_BYTES + extent_frame::MAX_TAIL_LEN;
+pub const MAX_FRAMED_BYTES: u64 = crate::MAX_RAW_SEGMENT_BYTES + extent_frame::MAX_TAIL_LEN;
 
 /// A buffer aligned for I/O that bypasses the host's page cache: what reads of extents' files
 /// read into, and what holds the parts of framed files unpacked lately.

@@ -48,12 +48,76 @@ use cladefs_core::{
     Commit, Errno, ExtentId, ExtentInfo, OpenCell, VolatileSlice, VolatileSliceMut, WindowMapping,
     WriteBarriers,
 };
-use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::sync::{Notify, mpsc, oneshot};
 use zerocopy::{FromBytes, IntoBytes};
+
+/// Wrapper around `Arc<OwnedFd>` implementing `AsRawFd` for `tokio::io::unix::AsyncFd`.
+struct SharedFd(Arc<OwnedFd>);
+
+impl AsRawFd for SharedFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+/// Sets `O_NONBLOCK` on `fd` so it can be registered with Tokio's `AsyncFd` reactor.
+fn set_nonblocking(fd: RawFd) -> std::io::Result<()> {
+    // SAFETY: `fd` is a valid open descriptor held by the caller.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if flags & libc::O_NONBLOCK != 0 {
+        return Ok(());
+    }
+    // SAFETY: `fd` is a valid open descriptor held by the caller.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Reads exactly `buf.len()` bytes from an `AsyncFd<UnixStream>` without blocking an OS thread.
+async fn read_exact_async(afd: &AsyncFd<UnixStream>, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let mut guard = afd.readable().await?;
+        // SAFETY: Valid descriptor owned by `afd`; writes within `buf[pos..]`.
+        let n = unsafe {
+            libc::recv(
+                afd.as_raw_fd(),
+                buf[pos..].as_mut_ptr().cast(),
+                buf.len() - pos,
+                libc::MSG_DONTWAIT,
+            )
+        };
+        if n > 0 {
+            pos += n as usize;
+        } else if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "guest stream closed",
+            ));
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                guard.clear_ready();
+                continue;
+            }
+            return Err(err);
+        }
+    }
+    Ok(())
+}
 
 /// The bounds a guest's data requests on a stream keep to: its device's, with no window; a pmem
 /// window's requests', those of the window ([`Connection::window`]).
@@ -100,7 +164,7 @@ struct StreamingState {
 #[derive(Default)]
 pub(super) struct Streaming {
     state: Mutex<StreamingState>,
-    idle: Condvar,
+    idle: Notify,
 }
 
 impl Streaming {
@@ -115,7 +179,7 @@ impl Streaming {
         }
         state.active_accept_seq = accept_seq;
         state.generation = state.generation.wrapping_add(1);
-        self.idle.notify_all();
+        self.idle.notify_waiters();
         Some(state.generation)
     }
 
@@ -125,7 +189,7 @@ impl Streaming {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.active_accept_seq = u64::MAX;
         state.generation = state.generation.wrapping_add(1);
-        self.idle.notify_all();
+        self.idle.notify_waiters();
     }
 
     fn is_current(&self, generation: u64) -> bool {
@@ -146,18 +210,26 @@ impl Streaming {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         state.in_flight -= 1;
         if state.in_flight == 0 {
-            self.idle.notify_all();
+            self.idle.notify_waiters();
         }
     }
 
-    /// Waits for none to be in flight, exiting early if `generation` is superseded or stopped
-    /// (review 273 #1517, board 15067). Returns whether `generation` is still current.
-    fn wait_idle(&self, generation: u64) -> bool {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        while state.in_flight > 0 && state.generation == generation {
-            state = self.idle.wait(state).unwrap_or_else(PoisonError::into_inner);
+    /// Waits asynchronously for none to be in flight, exiting early if `generation` is superseded
+    /// or stopped (review 273 #1517, board 15067). Returns whether `generation` is still current.
+    async fn wait_idle(&self, generation: u64) -> bool {
+        loop {
+            let notified = self.idle.notified();
+            tokio::pin!(notified);
+            // Register waiter before inspecting state so concurrent `notify_waiters()` is never missed.
+            notified.as_mut().enable();
+            {
+                let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.in_flight == 0 || state.generation != generation {
+                    return state.generation == generation;
+                }
+            }
+            notified.await;
         }
-        state.generation == generation
     }
 }
 
@@ -224,17 +296,16 @@ pub(super) enum GuestStream {
     Starting,
     Listening {
         listener: Arc<OwnedFd>,
-        /// Write end of the wakeup pipe polled alongside `listener`; dropping it wakes
-        /// `accept_streams` on macOS too, where `shutdown()` on a listening Unix socket returns
-        /// `ENOTCONN` without waking `poll()`.
-        _stop: OwnedFd,
+        /// Dropping `_stop` wakes the async `accept_streams` task immediately on both Linux and
+        /// macOS without allocating a per-VM wakeup pipe or OS thread.
+        _stop: oneshot::Sender<()>,
         streams: Streams,
     },
     Stopped,
 }
 
 /// A connection's streams that began with their token, from then to their last reply ([`Slot`]).
-type Streams = Arc<Mutex<Vec<Arc<UnixStream>>>>;
+type Streams = Arc<Mutex<Vec<Arc<AsyncFd<UnixStream>>>>>;
 
 /// A guest's request a stream received, to serve in its connection's turns: the bytes the device
 /// reads, the bytes it writes, and the reply it is owed.
@@ -277,17 +348,21 @@ impl Reply {
         size_of::<StreamReply>() + self.written.len()
     }
 
-    /// Writes what is left of it to `stream`, failing with `TimedOut` if the guest accepts no
-    /// reply bytes for `stall` (board 15124) or if the reply's total reservation age exceeds
-    /// `4 * stall` (review 265 finding 1464, preventing slow-drip starvation of shared
+    /// Writes what is left of it to `stream` asynchronously, failing with `TimedOut` if the guest
+    /// accepts no reply bytes for `stall` (board 15124) or if the reply's total reservation age
+    /// exceeds `4 * stall` (review 265 finding 1464, preventing slow-drip starvation of shared
     /// `total_in_flight`).
-    fn write_rest(&self, stream: &UnixStream, stall: std::time::Duration) -> std::io::Result<()> {
+    async fn write_rest_async(
+        &self,
+        afd: &AsyncFd<UnixStream>,
+        stall: std::time::Duration,
+    ) -> std::io::Result<()> {
         let mut skip = self.skip;
         let total = self.len();
         let mut moved = std::time::Instant::now();
         let max_hold = stall.saturating_mul(4);
         while skip < total {
-            let wrote = self.write_from(stream, skip)?;
+            let wrote = self.write_from(afd.get_ref(), skip)?;
             if wrote > 0 {
                 skip += wrote;
                 moved = std::time::Instant::now();
@@ -304,22 +379,20 @@ impl Reply {
                 };
                 return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, reason));
             }
-            // Cap each `poll(POLLOUT)` wait so Linux Unix stream sockets (whose `POLLOUT`
-            // watermark is ~1/4 of `sk_sndbuf` while `sendmsg` succeeds whenever room exists below
+            // Cap each `writable()` wait so Linux Unix stream sockets (whose `POLLOUT` watermark
+            // is ~1/4 of `sk_sndbuf` while `sendmsg` succeeds whenever room exists below
             // `sk_sndbuf`) retry nonblocking sends before timing out (review 265 finding 1465).
             let step = left.min(std::time::Duration::from_millis(50));
-            let wait_ms =
-                i32::try_from(step.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX).max(1);
-            let mut pfd =
-                libc::pollfd { fd: stream.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
-            // SAFETY: Polls a socket descriptor this holds.
-            let ready = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
-            if ready < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            if let Ok(ready) = tokio::time::timeout(step, afd.writable()).await {
+                let mut guard = ready?;
+                // Clear readiness if the immediate retry below still returns WouldBlock.
+                let wrote = self.write_from(afd.get_ref(), skip)?;
+                if wrote > 0 {
+                    skip += wrote;
+                    moved = std::time::Instant::now();
+                } else {
+                    guard.clear_ready();
                 }
-                return Err(err);
             }
         }
         Ok(())
@@ -389,29 +462,32 @@ enum Queued {
 /// writer thread, which costs a reply a wakeup (board 14663's A/B: one each fsync waits on); or
 /// the writer thread, the rest.
 struct Writer {
-    stream: Arc<UnixStream>,
+    stream: Arc<AsyncFd<UnixStream>>,
     writing: Mutex<Writing>,
 }
 
 /// What its writers share: a reply a serving thread began and the socket had no room for the rest
-/// of, which the writer thread writes before any other; and whether the stream failed, after which
-/// replies go unwritten, their credit given back.
+/// of, which the async writer task writes before any other; whether the async writer task is
+/// currently draining; and whether the stream failed, after which replies go unwritten, their
+/// credit given back.
 #[derive(Default)]
 struct Writing {
     partial: Option<Reply>,
+    in_progress: bool,
     failed: bool,
 }
 
 impl Writer {
-    /// Writes what is left of `reply`, waiting for room, with `writing` held, then gives back its
-    /// credit: the stream shut down if it fails.
-    fn write(&self, writing: &mut Writing, reply: Reply, credit: &Credit) {
-        if !writing.failed
-            && let Err(err) = reply.write_rest(&self.stream, super::stall_bound())
+    /// Writes what is left of `reply` asynchronously, waiting for room without holding `writing`
+    /// across `.await`, then gives back its credit: the stream shut down if it fails.
+    async fn write_async(&self, reply: Reply, credit: &Credit) {
+        let failed = self.writing.lock().unwrap_or_else(PoisonError::into_inner).failed;
+        if !failed
+            && let Err(err) = reply.write_rest_async(&self.stream, super::stall_bound()).await
         {
             log::warn!("cladefsd: replying on a guest's stream: {err}");
-            let _ = self.stream.shutdown(std::net::Shutdown::Both);
-            writing.failed = true;
+            let _ = self.stream.get_ref().shutdown(std::net::Shutdown::Both);
+            self.writing.lock().unwrap_or_else(PoisonError::into_inner).failed = true;
         }
         credit.give(reply.bytes);
     }
@@ -425,7 +501,7 @@ impl Owed {
     }
 
     /// Writes the reply at once, if no one writes, or what of it the socket has room for, the rest
-    /// the writer thread's; or hands it to the writer thread.
+    /// the writer task's; or hands it to the writer task.
     fn reply(replies: &Replies, tag: u64, bytes: u64, written: Vec<u8>, held: Option<InFlight>) {
         // At most MAX_WRITABLE, a u32's.
         let len = written.len() as u32;
@@ -444,13 +520,14 @@ impl Owed {
                 drop(writing);
                 return replies.credit.give(bytes);
             }
-            if writing.partial.is_none() {
-                match reply.write_now(&writer.stream) {
+            if !writing.in_progress && writing.partial.is_none() {
+                match reply.write_now(writer.stream.get_ref()) {
                     Ok(wrote) if wrote == reply.len() => {
                         drop(writing);
                         return replies.credit.give(bytes);
                     }
                     Ok(wrote) => {
+                        bucket_cell::buggify::probe("stream_partial_write");
                         writing.partial = Some(Reply { skip: wrote, ..reply });
                         drop(writing);
                         // Its writer gone, the stream ended: the partial reply is no one's.
@@ -459,7 +536,7 @@ impl Owed {
                     }
                     Err(err) => {
                         log::info!("cladefsd: replying on a guest's stream: {err}");
-                        let _ = writer.stream.shutdown(std::net::Shutdown::Both);
+                        let _ = writer.stream.get_ref().shutdown(std::net::Shutdown::Both);
                         writing.failed = true;
                         drop(writing);
                         return replies.credit.give(bytes);
@@ -468,7 +545,7 @@ impl Owed {
             }
         }
         // Its writer gone, the stream ended: no guest to tell, its credit given back here.
-        if let Err(mpsc::SendError(Queued::Reply(reply))) =
+        if let Err(mpsc::error::SendError(Queued::Reply(reply))) =
             replies.sender.send(Queued::Reply(reply))
         {
             replies.credit.give(reply.bytes);
@@ -489,7 +566,7 @@ impl Drop for Owed {
 /// requests' own, gives up as it goes.
 #[derive(Clone)]
 struct Replies {
-    sender: mpsc::Sender<Queued>,
+    sender: mpsc::UnboundedSender<Queued>,
     credit: Arc<Credit>,
     writer: Arc<Writer>,
     slot: Arc<std::sync::OnceLock<Slot>>,
@@ -499,40 +576,54 @@ struct Replies {
 /// what its reading waits on; and its connection's count of every stream's ([`Streaming`]).
 struct Credit {
     held: Mutex<(usize, u64)>,
-    done: Condvar,
+    done: Notify,
     connection: Arc<Streaming>,
 }
 
 impl Credit {
     fn new(connection: Arc<Streaming>) -> Self {
-        Self { held: Mutex::new((0, 0)), done: Condvar::new(), connection }
+        Self { held: Mutex::new((0, 0)), done: Notify::new(), connection }
     }
 
-    /// Waits for room for a request more, of `bytes`, and counts it if `generation` is still the
-    /// active stream: room for one whatever its size, with none held. Returns `false` if a newer
-    /// stream superseded `generation` (board 15315).
-    fn take(
+    /// Waits asynchronously for room for a request more, of `bytes`, and counts it if `generation`
+    /// is still the active stream: room for one whatever its size, with none held. Returns `false`
+    /// if a newer stream superseded `generation` (board 15315).
+    async fn take(
         &self,
         bytes: u64,
         generation: u64,
         #[cfg(test)] probe: Option<&test_hooks::Probe>,
     ) -> bool {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        while held.0 >= STREAM_REQUESTS || (held.0 > 0 && held.1 + bytes > STREAM_BYTES) {
-            if !self.connection.is_current(generation) {
-                return false;
+        loop {
+            let done_wait = self.done.notified();
+            let gen_wait = self.connection.idle.notified();
+            tokio::pin!(done_wait);
+            tokio::pin!(gen_wait);
+            done_wait.as_mut().enable();
+            gen_wait.as_mut().enable();
+            {
+                let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+                if !(held.0 >= STREAM_REQUESTS || (held.0 > 0 && held.1 + bytes > STREAM_BYTES)) {
+                    if !self.connection.try_add(generation) {
+                        return false;
+                    }
+                    *held = (held.0 + 1, held.1 + bytes);
+                    return true;
+                }
+                bucket_cell::buggify::probe("stream_credit_wait");
+                if !self.connection.is_current(generation) {
+                    return false;
+                }
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.credit_waits.fetch_add(1, Ordering::Release);
+                }
             }
-            #[cfg(test)]
-            if let Some(probe) = probe {
-                probe.credit_waits.fetch_add(1, Ordering::Release);
+            tokio::select! {
+                _ = done_wait => {}
+                _ = gen_wait => {}
             }
-            held = self.done.wait(held).unwrap_or_else(PoisonError::into_inner);
         }
-        if !self.connection.try_add(generation) {
-            return false;
-        }
-        *held = (held.0 + 1, held.1 + bytes);
-        true
     }
 
     /// A request of `bytes` is done.
@@ -542,15 +633,15 @@ impl Credit {
             *held = (held.0 - 1, held.1 - bytes);
         }
         self.connection.sub();
-        self.done.notify_one();
+        self.done.notify_waiters();
     }
 }
 
 /// A stream its reading holds: shut down as the reading ends, however, a panic serving a request on
-/// its thread included, so that no guest waits on a stream no one reads; counted among those yet
+/// its task included, so that no guest waits on a stream no one reads; counted among those yet
 /// to send their token until it does (`pending`).
 struct Reading {
-    stream: Arc<UnixStream>,
+    stream: Arc<AsyncFd<UnixStream>>,
     streams: Streams,
     pending: Option<Pending>,
     /// Monotonic acceptance sequence assigned when `accept()` returned this socket so a delayed
@@ -579,7 +670,7 @@ impl Drop for Pending {
 
 impl Drop for Reading {
     fn drop(&mut self) {
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.stream.get_ref().shutdown(std::net::Shutdown::Both);
     }
 }
 
@@ -587,7 +678,7 @@ impl Drop for Reading {
 /// every request of the stream's is answered ([`Replies::slot`]): a stream whose requests are
 /// served still is among them, which a stream superseding it waits for, though its guest left it.
 struct Slot {
-    stream: Arc<UnixStream>,
+    stream: Arc<AsyncFd<UnixStream>>,
     streams: Streams,
 }
 
@@ -712,10 +803,11 @@ impl Connection {
             if disk && window.is_none() {
                 return Err(Errno::EINVAL);
             }
-            let (stop_read, stop_write) = make_stop_pipe().map_err(|err| {
-                log::error!("cladefsd: creating guest stream stop pipe: {err}");
-                Errno::EMFILE
-            })?;
+            if let Err(err) = set_nonblocking(listener.as_raw_fd()) {
+                log::error!("cladefsd: setting guest stream listener non-blocking: {err}");
+                return Err(Errno::EIO);
+            }
+            let (stop_tx, stop_rx) = oneshot::channel::<()>();
             // cladefs: claim `Starting` under the lock `stop_guest_stream` takes so two
             // concurrent `GUEST_STREAM` requests serialize (`EEXIST`) and a stopped connection
             // refuses (`EBADF`) before any setup runs (board 15314). Also enforce mutual
@@ -733,12 +825,12 @@ impl Connection {
                 return Err(Errno::EEXIST);
             }
             *state = GuestStream::Starting;
-            Ok((listener, stop_read, stop_write))
+            Ok((listener, stop_rx, stop_tx))
         });
 
         let outcome = match prepared {
             Err(errno) => Err(errno),
-            Ok((listener, stop_read, stop_write)) => {
+            Ok((listener, stop_rx, stop_tx)) => {
                 let mut guard = StartingGuard { conn: self, armed: true };
                 // Its window, restored, maps what it did before the guest runs (board 14696); a
                 // disk's is its cell's image, from then on (board 14870). For a DAX-window disk
@@ -769,20 +861,28 @@ impl Connection {
                                         let streams = Arc::new(Mutex::new(Vec::new()));
                                         let (connection, accepting, accepted) =
                                             (self.clone(), listener.clone(), streams.clone());
-                                        // cladefs: outside the simulation: the VM socket, which
-                                        // madsim never builds (doc-24).
-                                        match std::thread::Builder::new()
-                                            .name("cladefsd stream accept".into())
-                                            .spawn(move || {
-                                                connection.accept_streams(
-                                                    &accepting,
-                                                    &stop_read,
-                                                    &accepted,
-                                                    ordered_only,
-                                                    token,
-                                                )
-                                            }) {
-                                            Ok(_) => {
+                                        let runtime = self.tenant.daemon.runtime();
+                                        let _enter = runtime.enter();
+                                        // SAFETY: `SharedFd` holds an `Arc<OwnedFd>` that keeps
+                                        // the listener open for the entire lifetime of `AsyncFd`.
+                                        match unsafe {
+                                            AsyncFd::register_with_interest(
+                                                SharedFd(accepting),
+                                                Interest::READABLE,
+                                            )
+                                        } {
+                                            Ok(afd) => {
+                                                runtime.spawn(async move {
+                                                    connection
+                                                        .accept_streams(
+                                                            afd,
+                                                            stop_rx,
+                                                            accepted,
+                                                            ordered_only,
+                                                            token,
+                                                        )
+                                                        .await
+                                                });
                                                 self.frozen.store(frozen, Ordering::Release);
                                                 if let Some(window) = window {
                                                     let _ = self.stream_window.set(window.into());
@@ -794,10 +894,12 @@ impl Connection {
                                                 if let Some(size) = disk_size {
                                                     self.stream_disk_size
                                                         .store(size, Ordering::Release);
+                                                    self.notified_disk_size
+                                                        .store(size, Ordering::Release);
                                                 }
                                                 *state = GuestStream::Listening {
                                                     listener,
-                                                    _stop: stop_write,
+                                                    _stop: stop_tx,
                                                     streams,
                                                 };
                                                 guard.armed = false;
@@ -837,16 +939,16 @@ impl Connection {
         self.stream_disk.load(Ordering::Acquire)
     }
 
-    /// Accepts its guest's streams on `listener`, recording each in `streams`, and serves each on
-    /// threads of its own: any connection from another process closed, until the connection's stop
-    /// closes `stop_read`'s peer (or shuts the listener down), or it fails permanently. Transient
-    /// resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`) backs off and retries (board
-    /// 14983, matching `server::serve_as`).
-    fn accept_streams(
+    /// Accepts its guest's streams asynchronously on `listener`, recording each in `streams`, and
+    /// serves each as a Tokio task on the daemon runtime: any connection from another process
+    /// closed, until the connection's stop drops `stop_rx` (or shuts the listener down), or it
+    /// fails permanently. Transient resource exhaustion (`EMFILE`/`ENFILE`/`ENOBUFS`/`ENOMEM`)
+    /// backs off and retries (board 14983, matching `server::serve_as`).
+    async fn accept_streams(
         self: Arc<Self>,
-        listener: &OwnedFd,
-        stop_read: &OwnedFd,
-        streams: &Streams,
+        listener: AsyncFd<SharedFd>,
+        mut stop_rx: oneshot::Receiver<()>,
+        streams: Streams,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) {
@@ -859,117 +961,154 @@ impl Connection {
         let mut failing = false;
         let mut next_accept_seq = 0u64;
         loop {
-            // Waited for here, not in the accept, which the VM process may make return at once
-            // (`O_NONBLOCK`, the listener's file its too), which would spin; woken by `stop_read`
-            // closing on stop (portable across Linux and macOS) or by a shutdown.
-            let mut polls = [
-                libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: stop_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-            ];
-            // SAFETY: Polls two descriptors this holds.
-            if unsafe { libc::poll(polls.as_mut_ptr(), polls.len() as libc::nfds_t, -1) } < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
+            let mut guard = tokio::select! {
+                biased;
+                _ = &mut stop_rx => {
+                    // SAFETY: Shuts down a listener this holds.
+                    unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+                    return;
+                }
+                ready = listener.readable() => match ready {
+                    Ok(guard) => guard,
+                    Err(err) => {
+                        if err.raw_os_error() == Some(libc::ENOMEM) && !stopped() {
+                            if !failing {
+                                log::warn!(
+                                    "cladefsd: waiting for a guest's stream: {err}: trying again"
+                                );
+                                failing = true;
+                            }
+                            self.tenant
+                                .daemon
+                                .stream_accept_retries
+                                .fetch_add(1, Ordering::Relaxed);
+                            tokio::time::sleep(super::ACCEPT_AGAIN).await;
+                            continue;
+                        }
+                        log::error!("cladefsd: waiting for a guest's stream: {err}");
+                        return;
+                    }
+                }
+            };
+            let mut backoff = false;
+            loop {
+                let accepted = accept(&listener.get_ref().0);
+                if accepted < 0 {
+                    let err = std::io::Error::last_os_error();
+                    match err.raw_os_error() {
+                        Some(libc::EAGAIN) => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        Some(libc::EINTR | libc::ECONNABORTED | libc::EPROTO) => {
+                            continue;
+                        }
+                        // Transient resource exhaustion: back off and retry while the connection is
+                        // still open so one fd-starved moment never kills a VM's disk for good
+                        // (board 14983).
+                        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+                            if !stopped() =>
+                        {
+                            if !failing {
+                                log::warn!(
+                                    "cladefsd: accepting a guest stream: {err}: trying again"
+                                );
+                                failing = true;
+                            }
+                            self.tenant
+                                .daemon
+                                .stream_accept_retries
+                                .fetch_add(1, Ordering::Relaxed);
+                            backoff = true;
+                            break;
+                        }
+                        // Shut down by the connection's stop, or a permanent listener error: shut
+                        // down so any guest reconnect fails immediately rather than hanging.
+                        _ => {
+                            match stopped() {
+                                true => {
+                                    log::info!("cladefsd: no more guest streams accepted: {err}")
+                                }
+                                false => {
+                                    log::warn!("cladefsd: no more guest streams accepted: {err}")
+                                }
+                            }
+                            // SAFETY: Shuts down a listener this holds.
+                            unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
+                            return;
+                        }
+                    }
+                }
+                failing = false;
+                // SAFETY: Just accepted, owned here.
+                let socket = unsafe { OwnedFd::from_raw_fd(accepted) };
+                let (theirs, ours) = (peer_pid(&socket), self.vm_pid());
+                if theirs.is_none() || theirs != ours {
+                    log::warn!(
+                        "cladefsd: refused a guest stream from pid {theirs:?}, not the VM \
+                         process's ({ours:?})"
+                    );
                     continue;
                 }
-                if err.raw_os_error() == Some(libc::ENOMEM) && !stopped() {
-                    if !failing {
-                        log::warn!("cladefsd: waiting for a guest's stream: {err}: trying again");
-                        failing = true;
-                    }
-                    self.tenant.daemon.stream_accept_retries.fetch_add(1, Ordering::Relaxed);
-                    std::thread::sleep(super::ACCEPT_AGAIN);
+                let Some(pending) = Pending::new(&self.streams_pending) else {
+                    log::warn!(
+                        "cladefsd: a guest's stream past the {MAX_PENDING} yet to send their \
+                         token: closed"
+                    );
+                    continue;
+                };
+                if let Err(err) = set_nonblocking(socket.as_raw_fd()) {
+                    log::error!("cladefsd: setting guest stream non-blocking: {err}");
                     continue;
                 }
-                log::error!("cladefsd: waiting for a guest's stream: {err}");
-                return;
-            }
-            if polls[1].revents != 0 {
-                // SAFETY: Shuts down a listener this holds.
-                unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
-                return;
-            }
-            let accepted = accept(listener);
-            if accepted < 0 {
-                let err = std::io::Error::last_os_error();
-                match err.raw_os_error() {
-                    // The connection that came went first, or none came: the next.
-                    Some(libc::EINTR | libc::EAGAIN | libc::ECONNABORTED | libc::EPROTO) => {
+                // SAFETY: `AsyncFd` owns the `UnixStream`, so the descriptor stays open until
+                // `AsyncFd` drops and deregisters it from the reactor.
+                let afd = match unsafe { AsyncFd::register(UnixStream::from(socket)) } {
+                    Ok(afd) => Arc::new(afd),
+                    Err(err) => {
+                        log::error!("cladefsd: registering guest stream with reactor: {err}");
                         continue;
                     }
-                    // Transient resource exhaustion: back off and retry while the connection is
-                    // still open so one fd-starved moment never kills a VM's disk for good
-                    // (board 14983).
-                    Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-                        if !stopped() =>
-                    {
-                        if !failing {
-                            log::warn!("cladefsd: accepting a guest stream: {err}: trying again");
-                            failing = true;
-                        }
-                        self.tenant.daemon.stream_accept_retries.fetch_add(1, Ordering::Relaxed);
-                        std::thread::sleep(super::ACCEPT_AGAIN);
-                        continue;
-                    }
-                    // Shut down by the connection's stop, or a permanent listener error: shut down
-                    // so any guest reconnect fails immediately rather than hanging in the queue.
-                    _ => {
-                        match stopped() {
-                            true => log::info!("cladefsd: no more guest streams accepted: {err}"),
-                            false => log::warn!("cladefsd: no more guest streams accepted: {err}"),
-                        }
+                };
+                next_accept_seq += 1;
+                let reading = Reading {
+                    stream: afd,
+                    streams: streams.clone(),
+                    pending: Some(pending),
+                    accept_seq: next_accept_seq,
+                };
+                self.clone().serve_stream(reading, ordered_only, token);
+            }
+            drop(guard);
+            if backoff {
+                tokio::select! {
+                    biased;
+                    _ = &mut stop_rx => {
                         // SAFETY: Shuts down a listener this holds.
                         unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
                         return;
                     }
+                    _ = tokio::time::sleep(super::ACCEPT_AGAIN) => {}
                 }
-            }
-            failing = false;
-            // SAFETY: Just accepted, owned here.
-            let socket = unsafe { OwnedFd::from_raw_fd(accepted) };
-            let (theirs, ours) = (peer_pid(&socket), self.vm_pid());
-            if theirs.is_none() || theirs != ours {
-                log::warn!(
-                    "cladefsd: refused a guest stream from pid {theirs:?}, not the VM process's \
-                     ({ours:?})"
-                );
-                continue;
-            }
-            let Some(pending) = Pending::new(&self.streams_pending) else {
-                log::warn!(
-                    "cladefsd: a guest's stream past the {MAX_PENDING} yet to send their token: \
-                     closed"
-                );
-                continue;
-            };
-            next_accept_seq += 1;
-            let stream = Arc::new(UnixStream::from(socket));
-            let reading = Reading {
-                stream,
-                streams: streams.clone(),
-                pending: Some(pending),
-                accept_seq: next_accept_seq,
-            };
-            if let Err(err) = self.clone().serve_stream(reading, ordered_only, token) {
-                log::error!("cladefsd: serving a guest's stream: {err}");
             }
         }
     }
 
-    /// Serves the stream `reading` holds on its reader thread; the replies writer thread is only
-    /// spawned once `begins()` authenticates the stream and finishes waiting for prior requests to
-    /// drain, keeping pending reconnects bounded to one thread per `Pending` slot (board 15067).
+    /// Serves the stream `reading` holds as a Tokio task on the daemon runtime; the async replies
+    /// writer task is only spawned once `begins()` authenticates the stream and finishes waiting
+    /// for prior requests to drain, keeping pending reconnects bounded to `MAX_PENDING` slots
+    /// (board 15067).
     fn serve_stream(
         self: Arc<Self>,
         reading: Reading,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
-    ) -> std::io::Result<()> {
-        // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
-        std::thread::Builder::new()
-            .name("cladefsd stream requests".into())
-            .spawn(move || self.read_requests(reading, ordered_only, token))?;
-        Ok(())
+    ) {
+        let conn = self.clone();
+        self.tenant
+            .daemon
+            .runtime()
+            .spawn(async move { conn.read_requests(reading, ordered_only, token).await });
     }
 
     /// Whether the stream `reading` holds begins with `token`, the device's: a process of the
@@ -977,17 +1116,25 @@ impl Connection {
     /// it supersedes the streams before it, which are shut down, and waits for every request they
     /// took to be done: none of theirs, its guest sending it again on this one, is applied after
     /// it again. Keeps `reading.pending` held until `wait_idle()` returns so a reconnect storm
-    /// while a request is in flight cannot spawn unbounded OS threads (board 15067).
-    fn begins(&self, reading: &mut Reading, token: &[u8; STREAM_TOKEN_LEN]) -> Option<(u64, Slot)> {
+    /// while a request is in flight stays bounded by `MAX_PENDING` (board 15067).
+    async fn begins(
+        &self,
+        reading: &mut Reading,
+        token: &[u8; STREAM_TOKEN_LEN],
+    ) -> Option<(u64, Slot)> {
         let mut said = [0u8; STREAM_TOKEN_LEN];
-        let stream = &*reading.stream;
-        let heard = stream
-            .set_read_timeout(Some(TOKEN_WAIT))
-            .and_then(|()| (&*stream).read_exact(&mut said))
-            .and_then(|()| stream.set_read_timeout(None));
-        if let Err(err) = heard {
-            log::info!("cladefsd: a guest's stream ended, or waited, before its token: {err}");
-            return None;
+        match tokio::time::timeout(TOKEN_WAIT, read_exact_async(&reading.stream, &mut said)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                log::info!("cladefsd: a guest's stream ended, or waited, before its token: {err}");
+                return None;
+            }
+            Err(_) => {
+                log::info!(
+                    "cladefsd: a guest's stream ended, or waited, before its token: timed out"
+                );
+                return None;
+            }
         }
         // Compared whole, in as long whatever its bytes.
         if said.iter().zip(token).fold(0u8, |differ, (a, b)| differ | (a ^ b)) != 0 {
@@ -1015,13 +1162,15 @@ impl Connection {
                 return None;
             };
             for older in open.iter() {
-                let _ = older.shutdown(std::net::Shutdown::Both);
+                bucket_cell::buggify::probe("stream_supersede");
+                let _ = older.get_ref().shutdown(std::net::Shutdown::Both);
             }
             open.push(reading.stream.clone());
+            bucket_cell::buggify::probe("stream_auth_ok");
             generation
         };
         let slot = Slot { stream: reading.stream.clone(), streams: reading.streams.clone() };
-        if !self.streaming.wait_idle(generation) {
+        if !self.streaming.wait_idle(generation).await {
             return None;
         }
         // Authenticated and promoted to the sole active stream: release the pending slot now.
@@ -1029,11 +1178,12 @@ impl Connection {
         Some((generation, slot))
     }
 
-    /// Reads the requests of the stream `reading` holds, admitting each in the connection's turns,
-    /// until it ends or breaks the protocol's bounds; then it is shut down ([`Reading`]).
-    fn read_requests(
+    /// Reads the requests of the stream `reading` holds asynchronously, admitting each in the
+    /// connection's turns, until it ends or breaks the protocol's bounds; then it is shut down
+    /// ([`Reading`]).
+    async fn read_requests(
         self: Arc<Self>,
-        reading: Reading,
+        mut reading: Reading,
         ordered_only: bool,
         token: [u8; STREAM_TOKEN_LEN],
     ) {
@@ -1051,30 +1201,23 @@ impl Connection {
         }
         #[cfg(test)]
         let _exit_mark = ExitMark(probe.clone());
-        let mut reading = reading;
-        let Some((generation, slot)) = self.begins(&mut reading, &token) else {
+        let Some((generation, slot)) = self.begins(&mut reading, &token).await else {
             return;
         };
-        let (sender, queued) = mpsc::channel::<Queued>();
+        let (sender, queued) = mpsc::unbounded_channel::<Queued>();
         let credit = Arc::new(Credit::new(self.streaming.clone()));
         let writer = Arc::new(Writer { stream: reading.stream.clone(), writing: Mutex::default() });
         let (writing, giving) = (writer.clone(), credit.clone());
-        // cladefs: outside the simulation: the VM socket, which madsim never builds (doc-24).
-        if let Err(err) = std::thread::Builder::new()
-            .name("cladefsd stream replies".into())
-            .spawn(move || write_replies(&writing, &queued, &giving))
-        {
-            log::error!("cladefsd: spawning guest stream replies thread: {err}");
-            return;
-        }
+        self.tenant.daemon.runtime().spawn(async move {
+            write_replies(writing, queued, giving).await;
+        });
         let replies = Replies { sender, credit, writer, slot: Arc::default() };
         let _ = replies.slot.set(slot);
         let replies = &replies;
-        let stream = &*reading.stream;
-        let mut reading = stream;
+        let stream = reading.stream.clone();
         loop {
             let mut head = StreamRequest::default();
-            if let Err(err) = reading.read_exact(head.as_mut_bytes()) {
+            if let Err(err) = read_exact_async(&stream, head.as_mut_bytes()).await {
                 // Its guest's connection closed, or reset as its VM was snapshotted, or the
                 // connection's stop shut it down.
                 if err.kind() != std::io::ErrorKind::UnexpectedEof {
@@ -1091,6 +1234,7 @@ impl Connection {
             if !(size_of::<RequestHeader>()..=MAX_READABLE).contains(&readable)
                 || !(size_of::<Response>()..=MAX_WRITABLE).contains(&writable)
             {
+                bucket_cell::buggify::probe("stream_bounds_err");
                 log::warn!(
                     "cladefsd: a guest's request of {readable} bytes to read and {writable} to \
                      write, out of the protocol's bounds: its stream closed"
@@ -1103,14 +1247,14 @@ impl Connection {
             // (board 15315).
             let held = (readable + writable) as u64;
             #[cfg(test)]
-            let took = replies.credit.take(held, generation, probe.as_deref());
+            let took = replies.credit.take(held, generation, probe.as_deref()).await;
             #[cfg(not(test))]
-            let took = replies.credit.take(held, generation);
+            let took = replies.credit.take(held, generation).await;
             if !took {
                 return;
             }
             let mut bytes = vec![0u8; readable];
-            if let Err(err) = reading.read_exact(&mut bytes) {
+            if let Err(err) = read_exact_async(&stream, &mut bytes).await {
                 log::info!("cladefsd: a guest's stream ended within a request: {err}");
                 replies.credit.give(held);
                 return;
@@ -1160,7 +1304,7 @@ impl Connection {
             // SAFETY: Shuts down a listener this holds.
             unsafe { libc::shutdown(listener.as_raw_fd(), libc::SHUT_RDWR) };
             for stream in streams.lock().unwrap_or_else(PoisonError::into_inner).drain(..) {
-                let _ = stream.shutdown(std::net::Shutdown::Both);
+                let _ = stream.get_ref().shutdown(std::net::Shutdown::Both);
             }
         }
         // Then its streams' requests read from now on admitted none ([`Connection::admit`]):
@@ -1378,15 +1522,62 @@ impl Connection {
 /// written, until every sender is gone. A stream that fails is shut down, its reading with it, and
 /// the replies after it go unwritten, their credit given back, so that a reading waiting for room
 /// reads on, to the stream's end.
-fn write_replies(writer: &Writer, queued: &mpsc::Receiver<Queued>, credit: &Credit) {
-    for item in queued {
-        let mut writing = writer.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        // A reply a serving thread began goes first, whole, before any other.
-        if let Some(partial) = writing.partial.take() {
-            writer.write(&mut writing, partial, credit);
-        }
-        if let Queued::Reply(reply) = item {
-            writer.write(&mut writing, reply, credit);
+async fn write_replies(
+    writer: Arc<Writer>,
+    mut queued: mpsc::UnboundedReceiver<Queued>,
+    credit: Arc<Credit>,
+) {
+    while let Some(item) = queued.recv().await {
+        let mut next_item = Some(item);
+        loop {
+            let partial = {
+                let mut writing = writer.writing.lock().unwrap_or_else(PoisonError::into_inner);
+                writing.in_progress = true;
+                writing.partial.take()
+            };
+            // A reply a serving thread began goes first, whole, before any other.
+            if let Some(partial) = partial {
+                writer.write_async(partial, &credit).await;
+            }
+            if let Some(Queued::Reply(reply)) = next_item.take() {
+                writer.write_async(reply, &credit).await;
+            }
+            match queued.try_recv() {
+                Ok(next) => {
+                    next_item = Some(next);
+                    continue;
+                }
+                Err(_) => {
+                    enum NextStep {
+                        Partial(Reply),
+                        Queued(Queued),
+                        Done,
+                    }
+                    let step = {
+                        let mut writing =
+                            writer.writing.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(partial) = writing.partial.take() {
+                            NextStep::Partial(partial)
+                        } else if let Ok(next) = queued.try_recv() {
+                            NextStep::Queued(next)
+                        } else {
+                            writing.in_progress = false;
+                            NextStep::Done
+                        }
+                    };
+                    match step {
+                        NextStep::Partial(partial) => {
+                            writer.write_async(partial, &credit).await;
+                            continue;
+                        }
+                        NextStep::Queued(next) => {
+                            next_item = Some(next);
+                            continue;
+                        }
+                        NextStep::Done => break,
+                    }
+                }
+            }
         }
     }
 }
@@ -1812,12 +2003,24 @@ impl Connection {
         if capacity < held {
             return Err(Errno::ENOSPC);
         }
-        open_cell.set_capacity(capacity).await?;
+        // Resize and flush the `BlockDevice` (and remap the VM window) BEFORE persisting
+        // `open_cell`'s new capacity: `resize_disk_inner` stages in-memory quota headroom up to
+        // `capacity` so full disks never hit `ENOSPC` during CoW metadata growth and atomically
+        // commits both the new `BlockDevice` root and new cell capacity together (board 15661,
+        // hotbed review 428 #2674/#2676).
         if capacity > current {
             let device = self.stream_window.get().ok_or(Errno::EINVAL)?;
             window.resize_disk(device, open_cell.clone(), capacity).await?;
             self.stream_disk_size.store(capacity, Ordering::Release);
+        }
+        if open_cell.info()?.capacity != capacity {
+            open_cell.set_capacity(capacity).await?;
+        } else {
+            open_cell.flush().await?;
+        }
+        if capacity > self.notified_disk_size.load(Ordering::Acquire) {
             self.tell_capacity(capacity, false)?;
+            self.notified_disk_size.store(capacity, Ordering::Release);
         }
         Ok(())
     }
@@ -1966,6 +2169,7 @@ impl Connection {
             }
         };
         self.stream_disk_size.store(size, Ordering::Release);
+        self.notified_disk_size.store(size, Ordering::Release);
         *guard = Some(DaxDisk {
             blocks,
             window_len,
@@ -2061,8 +2265,21 @@ impl Connection {
 
     #[cfg(target_os = "macos")]
     fn flush_dax_disk(disk: &mut DaxDisk, open_cell: &OpenCell) -> Result<(), Errno> {
+        Self::flush_dax_disk_with_capacity(disk, open_cell, None)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn flush_dax_disk_with_capacity(
+        disk: &mut DaxDisk,
+        open_cell: &OpenCell,
+        capacity: Option<u64>,
+    ) -> Result<(), Errno> {
         let freed_before = open_cell.window_freed_seq();
-        if let Err(err) = disk.blocks.flush() {
+        let flushed = match capacity {
+            Some(cap) => disk.blocks.flush_with_capacity(cap),
+            None => disk.blocks.flush(),
+        };
+        if let Err(err) = flushed {
             log::error!("cladefsd: flushing DAX disk: {err:#}");
             disk.failed = true;
             return Err(Errno::EIO);
@@ -2106,22 +2323,45 @@ impl Connection {
         if capacity < held {
             return Err(Errno::ENOSPC);
         }
-        open_cell.set_capacity(capacity).await?;
         if capacity > disk.size {
-            // Pull and apply dirty guest pages coherently before flushing the resize so
-            // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board 15269,
-            // hotbed review 270 finding 1494).
-            self.pull_and_apply_dirty_disk(disk).await?;
-            if let Err(err) = disk.blocks.resize(capacity) {
-                log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
-                let _ = disk.blocks.abort_staged();
-                disk.failed = true;
-                return Err(Errno::EIO);
+            // Stage purely in-memory quota headroom up to `capacity` so dirty guest writes and
+            // CoW metadata writes during growth never hit `ENOSPC` under the old quota, while
+            // `flush_dax_disk` atomically commits both the new `BlockDevice` root and new cell
+            // capacity together with zero premature durable quota bump (board 15661, hotbed
+            // review 428 #2674/#2675/#2676).
+            let growth = open_cell.stage_capacity_growth(capacity)?;
+            let res: Result<(), Errno> = async {
+                // Pull and apply dirty guest pages coherently before flushing the resize so
+                // uncommitted `disk_discard`s are never flushed ahead of dirty rewrites (board
+                // 15269, hotbed review 270 finding 1494).
+                self.pull_and_apply_dirty_disk(disk).await?;
+                if let Err(err) = disk.blocks.resize(capacity) {
+                    log::error!("cladefsd: resizing DAX disk to {capacity} bytes: {err:#}");
+                    let _ = disk.blocks.abort_staged();
+                    disk.failed = true;
+                    return Err(Errno::EIO);
+                }
+                Self::flush_dax_disk_with_capacity(
+                    disk,
+                    open_cell,
+                    growth.as_ref().map(|_| capacity),
+                )?;
+                Ok(())
             }
-            Self::flush_dax_disk(disk, open_cell)?;
+            .await;
+            drop(growth);
+            res?;
             disk.size = capacity;
             self.stream_disk_size.store(capacity, Ordering::Release);
+        }
+        if open_cell.info()?.capacity != capacity {
+            open_cell.set_capacity(capacity).await?;
+        } else {
+            open_cell.flush().await?;
+        }
+        if capacity > self.notified_disk_size.load(Ordering::Acquire) {
             self.tell_capacity(capacity, false)?;
+            self.notified_disk_size.store(capacity, Ordering::Release);
         }
         Ok(())
     }
@@ -2388,7 +2628,7 @@ fn apply_dirty_disk_file(
     unit: u64,
     disk_size: u64,
 ) -> Result<(), Errno> {
-    use std::io::{Seek as _, SeekFrom};
+    use std::io::{Read as _, Seek as _, SeekFrom};
     let unit_len = usize::try_from(unit).map_err(|_| Errno::EINVAL)?;
     let record_len = 8u64.checked_add(unit).ok_or(Errno::EINVAL)?;
     let expected_len = units.checked_mul(record_len).ok_or(Errno::EINVAL)?;
@@ -2440,37 +2680,6 @@ fn apply_dirty_disk_file(
         done = done.checked_add(1).ok_or(Errno::EIO)?;
     }
     Ok(())
-}
-
-/// Creates a close-on-exec wakeup pipe `(read_end, write_end)` so `stop_guest_stream` wakes
-/// `accept_streams` portably on both Linux and macOS.
-fn make_stop_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
-    let mut fds = [-1 as libc::c_int; 2];
-    #[cfg(not(target_os = "linux"))]
-    {
-        // SAFETY: `fds` points to 2 valid `c_int` slots.
-        if unsafe { libc::pipe(fds.as_mut_ptr()) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: Both descriptors were just created by `pipe`.
-        let (r, w) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-        for fd in [&r, &w] {
-            // SAFETY: Valid descriptor owned by `r`/`w`.
-            if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        Ok((r, w))
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: `fds` points to 2 valid `c_int` slots.
-        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: Both descriptors were just created by `pipe2`.
-        Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
-    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

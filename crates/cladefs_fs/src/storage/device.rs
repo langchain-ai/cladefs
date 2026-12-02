@@ -103,12 +103,18 @@ impl OpenCellDevice {
 
     /// Commits the cell as `commit` says, `root` its root if given, on the bucket runtime; then
     /// starts a pass of the image's own bucket's collector, if one is due.
-    async fn commit(&self, root: Option<&[u8]>, commit: Commit) -> Result<(), Error> {
+    async fn commit(
+        &self,
+        root: Option<&[u8]>,
+        capacity: Option<u64>,
+        commit: Commit,
+    ) -> Result<(), Error> {
         let (cell, root) = (self.cell.clone(), root.map(<[u8]>::to_vec));
         let committing = async move {
-            match commit {
-                Commit::Uploaded => cell.commit(root.as_deref()).await,
-                Commit::Ordered => cell.commit_ordered(root.as_deref()).await,
+            match (commit, capacity) {
+                (Commit::Uploaded, None) => cell.commit(root.as_deref()).await,
+                (Commit::Ordered, None) => cell.commit_ordered(root.as_deref()).await,
+                (_, Some(cap)) => cell.commit_ordered_with_capacity(root.as_deref(), cap).await,
             }
         };
         let runtime = local_cell::upload::bucket_runtime_on(self.cell.host.local())?;
@@ -188,7 +194,7 @@ impl Device for OpenCellDevice {
             "write flags {flags:?}"
         );
         if flags.contains(WriteFlags::PRE_BARRIER) {
-            self.commit(None, Commit::Ordered).await?;
+            self.commit(None, None, Commit::Ordered).await?;
         }
         let res = match slices {
             [a] => self.cell.write(extent, offset, &[VolatileSlice::from(*a)]).await,
@@ -210,7 +216,7 @@ impl Device for OpenCellDevice {
         };
         written.with_context(|| format!("writing {extent:?} at {offset}"))?;
         if flags.contains(WriteFlags::POST_BARRIER) {
-            self.commit(write_opts.root, Commit::Ordered).await?;
+            self.commit(write_opts.root, write_opts.capacity, Commit::Ordered).await?;
         }
         Ok(())
     }
@@ -236,16 +242,22 @@ impl Device for OpenCellDevice {
     }
 
     async fn commit_root(&self, root: &[u8]) -> Result<(), Error> {
-        self.commit(Some(root), Commit::Ordered).await.context("committing the image's root")
+        self.commit(Some(root), None, Commit::Ordered).await.context("committing the image's root")
+    }
+
+    async fn commit_root_with_capacity(&self, root: &[u8], capacity: u64) -> Result<(), Error> {
+        self.commit(Some(root), Some(capacity), Commit::Ordered)
+            .await
+            .context("committing the image's root and capacity")
     }
 
     /// Commits, uploaded: a closed image's cell is whole in its bucket.
     async fn close(&self) -> Result<(), Error> {
-        self.commit(None, Commit::Uploaded).await.context("uploading the image's commits")
+        self.commit(None, None, Commit::Uploaded).await.context("uploading the image's commits")
     }
 
     async fn flush(&self) -> Result<(), Error> {
-        self.commit(None, Commit::Ordered).await.context("flushing the image")
+        self.commit(None, None, Commit::Ordered).await.context("flushing the image")
     }
 
     fn atomic_commits(&self) -> bool {
@@ -685,7 +697,11 @@ mod tests {
                     e3,
                     0,
                     &[&a[..bs], &b, &c],
-                    WriteOptions { flags: WriteFlags::POST_BARRIER, root: Some(root_bytes) },
+                    WriteOptions {
+                        flags: WriteFlags::POST_BARRIER,
+                        root: Some(root_bytes),
+                        ..Default::default()
+                    },
                 )
                 .await
                 .unwrap();

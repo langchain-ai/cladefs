@@ -69,13 +69,12 @@ pub const ERRNO: &str = "cladefs.errno";
 // The process's tracer provider, as OpenTelemetry's global one is: every simulated host's spans go to it.
 static PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
-/// Starts the daemon's spans if OTLP is configured, using the environment's sampler and exporter.
-pub fn from_env() -> Result<Tracing, String> {
-    let option = std::env::var(OPTION).unwrap_or_default();
-    match option.as_str() {
-        "" | "off" => return Ok(Tracing::Off),
-        "otlp" => {}
-        other => return Err(format!("{OPTION} must be `otlp`, `off` or unset, not `{other}`")),
+/// Starts the daemon's spans if `enabled` (`[telemetry].otlp = true`), using OpenTelemetry's
+/// standard `OTEL_*` environment variables for collector endpoint, service name, sampler, and
+/// batching.
+pub fn configure(enabled: bool) -> Result<Tracing, String> {
+    if !enabled {
+        return Ok(Tracing::Off);
     }
     let sampler = sampler()?;
     let exporter = opentelemetry_otlp::SpanExporter::builder()
@@ -86,6 +85,17 @@ pub fn from_env() -> Result<Tracing, String> {
         .map_err(|err| format!("starting the OTLP exporter's thread: {err}"))?;
     install(sampler, processor);
     Ok(Tracing::Exported)
+}
+
+/// Starts the daemon's spans if `CLADEFSD_TRACES=otlp` (unit tests).
+#[cfg(test)]
+pub fn from_env() -> Result<Tracing, String> {
+    let option = std::env::var(OPTION).unwrap_or_default();
+    match option.as_str() {
+        "" | "off" => Ok(Tracing::Off),
+        "otlp" => configure(true),
+        other => Err(format!("{OPTION} must be `otlp`, `off` or unset, not `{other}`")),
+    }
 }
 
 /// Installs the process's tracer provider with the given sampler and processor.

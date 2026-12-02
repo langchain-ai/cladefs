@@ -60,6 +60,17 @@ pub trait GuestRam: Send + Sync {
     /// guest's RAM is mapped. A failure leaves the guest's memory unlike the RAM's: the VMM
     /// panics.
     fn rebind(&self, offset: u64, len: u64);
+
+    /// Replaces host mappings via `apply` and rebinds each returned byte range in stage-2 under
+    /// one exclusive RAM-mapping lock so host mapping changes cannot race snapshot scanners
+    /// holding the RAM read lock (review 370 #2195).
+    ///
+    /// The default implementation runs `apply` and calls [`rebind`](Self::rebind) for each range.
+    fn remap_and_rebind(&self, apply: &mut dyn FnMut() -> Vec<Range<u64>>) {
+        for range in apply() {
+            self.rebind(range.start, range.end - range.start);
+        }
+    }
 }
 
 /// `mincore`'s bits (`<sys/mman.h>`): resident, compressed or paged out, and of an anonymous
@@ -326,8 +337,12 @@ impl HvfRamStage {
         if state.released || len == 0 {
             return;
         }
-        self.unmap_locked(&mut state, offset, len, Private::End);
-        self.ram.rebind(offset, len);
+        // Hold the VMM's exclusive RAM lock across host replacement and stage-2 rebind so a
+        // concurrent snapshot scanner never observes reclaimed pages mid-scan (review 371 #2203).
+        self.ram.remap_and_rebind(&mut || {
+            self.unmap_locked(&mut state, offset, len, Private::End);
+            std::iter::once(offset..offset + len).collect()
+        });
     }
 
     /// The runs of the RAM's private pages, its own, by offset, in order: those written since
@@ -389,9 +404,13 @@ impl HvfRamStage {
                 _ => runs.push((at, self.page)),
             }
         }
-        for (start, len) in runs {
-            self.zero(start, len);
-            self.ram.rebind(start, len);
+        if !runs.is_empty() {
+            self.ram.remap_and_rebind(&mut || {
+                for &(start, len) in &runs {
+                    self.zero(start, len);
+                }
+                runs.iter().map(|&(start, len)| start..start + len).collect()
+            });
         }
     }
 }
@@ -407,33 +426,37 @@ impl SecondStage for HvfRamStage {
 
     fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
         self.check(offset, len);
-        let mut state = self.state.lock().unwrap();
-        if state.released {
-            return;
-        }
-        let mut changed: Vec<Range<u64>> = Vec::new();
-        if len > 0 && self.unmap_locked(&mut state, offset, len, private) {
-            changed.push(offset..offset + len);
-        }
         for anew in anew {
             if let Anew::Map { offset, phys, len } = *anew {
                 self.check(offset, len);
                 assert!(phys.offset.is_multiple_of(self.page), "a map from {phys:?}");
-                self.map_locked(&mut state, offset, phys, len);
+            }
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.released {
+            return;
+        }
+        self.ram.remap_and_rebind(&mut || {
+            let mut changed: Vec<Range<u64>> = Vec::new();
+            if len > 0 && self.unmap_locked(&mut state, offset, len, private) {
                 changed.push(offset..offset + len);
             }
-        }
-        changed.sort_by_key(|range| range.start);
-        let mut joined: Vec<Range<u64>> = Vec::new();
-        for range in changed {
-            match joined.last_mut() {
-                Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
-                _ => joined.push(range),
+            for anew in anew {
+                if let Anew::Map { offset, phys, len } = *anew {
+                    self.map_locked(&mut state, offset, phys, len);
+                    changed.push(offset..offset + len);
+                }
             }
-        }
-        for range in joined {
-            self.ram.rebind(range.start, range.end - range.start);
-        }
+            changed.sort_by_key(|range| range.start);
+            let mut joined: Vec<Range<u64>> = Vec::new();
+            for range in changed {
+                match joined.last_mut() {
+                    Some(last) if last.end >= range.start => last.end = last.end.max(range.end),
+                    _ => joined.push(range),
+                }
+            }
+            joined
+        });
     }
 }
 

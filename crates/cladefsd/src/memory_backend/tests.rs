@@ -155,6 +155,10 @@ struct FakeVmm {
     /// Whether window regions register uffd-wp and pre-arm `Entry::Zeros` (board 14870).
     wp: bool,
     stream: UnixStream,
+    /// Number of `ToVmm::Map` messages applied on window regions (`region > 0`).
+    window_maps: std::sync::atomic::AtomicUsize,
+    /// Last `Entry::File` arena file offset mapped into region 0 (for reservation reclamation tests).
+    last_file_offset: std::sync::atomic::AtomicU64,
 }
 
 /// Reserves `size` bytes of anonymous memory, the test's.
@@ -221,6 +225,7 @@ impl FakeVmm {
             offset: 0,
             page_size: page_size() as usize,
             pmem_id: None,
+            guest_phys_addr: Some(0),
         }];
         // Laid out after guest memory, one after another.
         let mut offset = size;
@@ -231,6 +236,7 @@ impl FakeVmm {
                 offset,
                 page_size: page_size() as usize,
                 pmem_id: Some(id.to_owned()),
+                guest_phys_addr: None,
             });
             offset += len;
         }
@@ -238,14 +244,23 @@ impl FakeVmm {
         let fds: Vec<_> = uffd.iter().map(File::as_raw_fd).collect();
         protocol::send(&stream, &handshake, &fds).unwrap();
         let windows = windows.into_iter().map(|(at, len, _)| (at, len)).collect();
-        let vmm = Self { base, size, windows, uffd, wp, stream };
+        let vmm = Self {
+            base,
+            size,
+            windows,
+            uffd,
+            wp,
+            stream,
+            window_maps: std::sync::atomic::AtomicUsize::new(0),
+            last_file_offset: std::sync::atomic::AtomicU64::new(u64::MAX),
+        };
         // Its maps until it is ready.
         loop {
             let (message, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
             match message {
                 ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
                 ToVmm::Ready => break,
-                ToVmm::Persisted { .. } => panic!("persisted before ready"),
+                other => panic!("unexpected {other:?} before ready"),
             }
         }
         vmm
@@ -262,6 +277,9 @@ impl FakeVmm {
     /// Maps `entries` over region `region` as Firecracker does: inaccessible, registered, opened;
     /// and answers map `id`.
     fn apply(&self, id: u64, region: usize, entries: &[Entry], fds: &[File]) {
+        if region > 0 {
+            self.window_maps.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         self.apply_entries(region, entries, fds);
         protocol::send(&self.stream, &FromVmm::Mapped { id }, &[]).unwrap();
     }
@@ -276,14 +294,20 @@ impl FakeVmm {
         let tracked = if self.wp && region > 0 { WP } else { 0 };
         for entry in entries {
             let (offset, len, fd, file_offset, mode, open) = match *entry {
-                Entry::File { fd, file_offset, offset, len } => (
-                    offset,
-                    len,
-                    fds[fd].as_raw_fd(),
-                    file_offset,
-                    Some(MISSING | MINOR | tracked),
-                    true,
-                ),
+                Entry::File { fd, file_offset, offset, len } => {
+                    if region == 0 {
+                        self.last_file_offset
+                            .store(file_offset, std::sync::atomic::Ordering::Release);
+                    }
+                    (
+                        offset,
+                        len,
+                        fds[fd].as_raw_fd(),
+                        file_offset,
+                        Some(MISSING | MINOR | tracked),
+                        true,
+                    )
+                }
                 Entry::Zeros { offset, len } => (offset, len, -1, 0, None, true),
                 Entry::None { offset, len } => (offset, len, -1, 0, None, false),
                 Entry::Lazy { offset, len } => (offset, len, -1, 0, Some(MISSING | tracked), true),
@@ -399,6 +423,9 @@ impl FakeVmm {
                 match message {
                     ToVmm::Map { id, region, entries } => vmm.apply(id, region, &entries, &fds),
                     ToVmm::Persisted { result } => persisted.send(result).unwrap(),
+                    ToVmm::CommitQueueAttached { .. }
+                    | ToVmm::CommitQueueRefused { .. }
+                    | ToVmm::CommitQueueState { .. } => {}
                     ToVmm::Ready => panic!("ready twice"),
                 }
             }
@@ -1049,6 +1076,7 @@ fn apply_diff_files_overlays_sparse_diffs_before_serving() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&bad_stream, &bad_handshake, &[]).unwrap();
@@ -1131,10 +1159,20 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&stream, &handshake, &[uffd.as_raw_fd()]).unwrap();
-    let vmm = FakeVmm { base, size, windows: Vec::new(), uffd: Some(uffd), wp: false, stream };
+    let vmm = FakeVmm {
+        base,
+        size,
+        windows: Vec::new(),
+        uffd: Some(uffd),
+        wp: false,
+        stream,
+        window_maps: std::sync::atomic::AtomicUsize::new(0),
+        last_file_offset: std::sync::atomic::AtomicU64::new(u64::MAX),
+    };
     let (msg, fds) = protocol::recv::<ToVmm>(&vmm.stream).unwrap();
     match msg {
         ToVmm::Map { id, region: 0, entries } => {
@@ -1191,6 +1229,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&stream2, &handshake2, &[uffd2.as_raw_fd()]).unwrap();
@@ -1201,6 +1240,8 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
         uffd: Some(uffd2),
         wp: false,
         stream: stream2,
+        window_maps: std::sync::atomic::AtomicUsize::new(0),
+        last_file_offset: std::sync::atomic::AtomicU64::new(u64::MAX),
     };
     let (msg2, fds2) = protocol::recv::<ToVmm>(&vmm2.stream).unwrap();
     match msg2 {
@@ -1289,6 +1330,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
                 offset: 0,
                 page_size: ps as usize,
                 pmem_id: None,
+                guest_phys_addr: None,
             },
             GuestRegion {
                 base_host_virt_addr: base_b.as_ptr() as u64,
@@ -1296,6 +1338,7 @@ fn fresh_boot_and_sparse_restore_list_empty_ram_as_zeros() {
                 offset: region_len,
                 page_size: ps as usize,
                 pmem_id: None,
+                guest_phys_addr: None,
             },
         ],
     };
@@ -1459,6 +1502,35 @@ fn child_vmm() {
             loop {
                 std::thread::park();
             }
+        }
+        "eager-disconnect" => {
+            use std::io::{Read, Write};
+            let mut parts = args.splitn(3, ':');
+            let size: u64 = parts.next().unwrap().parse().unwrap();
+            let ctl_path = parts.next().unwrap();
+            let backend_path = parts.next().unwrap();
+            let vmm = FakeVmm::start_eager(Path::new(backend_path), size);
+            let ps = page_size();
+            assert_eq!(vmm.read(0, ps), vec![0x11u8; ps as usize]);
+            // Disconnect the memory backend socket while retaining our `MAP_PRIVATE` mapping.
+            vmm.stream.shutdown(std::net::Shutdown::Both).unwrap();
+            let mut ctl = UnixStream::connect(ctl_path).unwrap();
+            let mapped_offset = vmm.last_file_offset.load(std::sync::atomic::Ordering::Acquire);
+            assert_ne!(mapped_offset, u64::MAX, "eager VM received no Entry::File mapping");
+            ctl.write_all(b"D").unwrap();
+            ctl.write_all(&mapped_offset.to_le_bytes()).unwrap();
+            let mut cmd = [0u8; 1];
+            ctl.read_exact(&mut cmd).unwrap();
+            assert_eq!(cmd[0], b'C');
+            // Re-read our still-open `MAP_PRIVATE` mapping (checking offset 0 and page 1 — the
+            // latter wasn't faulted before disconnect so it would minor-fault from the memfd if
+            // the offset were reused!). Note: `vmm.read(at, end)` takes start..end offsets.
+            let first = vmm.read(0, 16);
+            let second = vmm.read(ps, ps + 16);
+            ctl.write_all(&first).unwrap();
+            ctl.write_all(&second).unwrap();
+            // Wait for parent to tell us to exit cleanly.
+            let _ = ctl.read_exact(&mut cmd);
         }
         _ => panic!("a child VM process's role: {role}"),
     }
@@ -1631,6 +1703,7 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             offset: ram_end - 16 * ps,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: 17 * ps,
@@ -1638,6 +1711,7 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: Some("a".into()),
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: 1u64 << 63,
@@ -1645,6 +1719,7 @@ fn audit_handshake_overflowing_pmem_sizes_panics_memory_backend() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: Some("b".into()),
+            guest_phys_addr: None,
         },
     ];
     protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
@@ -1675,6 +1750,7 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: win_a.as_ptr() as u64,
@@ -1682,6 +1758,7 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
             offset: 16 * ps,
             page_size: ps as usize,
             pmem_id: Some("dup".into()),
+            guest_phys_addr: None,
         },
         GuestRegion {
             base_host_virt_addr: win_b.as_ptr() as u64,
@@ -1689,6 +1766,7 @@ fn audit_handshake_duplicate_pmem_id_is_refused() {
             offset: 20 * ps,
             page_size: ps as usize,
             pmem_id: Some("dup".into()),
+            guest_phys_addr: None,
         },
     ];
     protocol::send(&stream, &FromVmm::Handshake { regions }, &[uffd.as_raw_fd()]).unwrap();
@@ -1962,6 +2040,7 @@ fn partial_handshake_frame_enforces_absolute_connect_deadline() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     let body = serde_json::to_vec(&handshake).unwrap();
@@ -2085,6 +2164,113 @@ fn live_eager_vm_must_not_read_reused_subslab_after_cache_revoke() {
         "live eager VM silently read another cell's plaintext 0xDD after bucket::forget / \
          CachedExtent::revoke() freed pinned sub-slab while the VM still mapped it"
     );
+}
+
+/// Board 15421: an out-of-process `Filling::Eager` VM that disconnects its memory backend socket
+/// while retaining its `MAP_PRIVATE` mapping of the shared arena memfd must NOT have its pinned
+/// slab offsets released for reuse until the VM process actually exits. Once the VM exits, the
+/// fenced pinned slabs are released and reclaimed.
+#[test]
+fn disconnected_eager_vm_retaining_mapping_cannot_observe_reused_arena_plaintext() {
+    use cladefs_core::slabs::Wait;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let ps = page_size();
+    let pages = 4u64;
+    let size = pages * ps;
+    let image = vec![0x11u8; size as usize];
+    let versions = Versions::of(&image, 0..0);
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..super::Limits::default() };
+    let (backend, serving) =
+        versions.serve_fork_limited(versions.version, "eager-disconnect-fence", limits, size);
+
+    let ctl_path = versions.dir.path().join("ctl.sock");
+    let ctl_listener = UnixListener::bind(&ctl_path).unwrap();
+    let role = format!("eager-disconnect:{size}:{}:{}", ctl_path.display(), backend.display());
+    let mut child = child_vmm_as(&role);
+
+    let (mut ctl, _) = ctl_listener.accept().unwrap();
+    ctl.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+    let mut ready = [0u8; 9];
+    ctl.read_exact(&mut ready).unwrap();
+    assert_eq!(ready[0], b'D');
+    let mapped_offset = u64::from_le_bytes(ready[1..9].try_into().unwrap());
+
+    // Backend thread finishes promptly after the child closes its backend socket, while the
+    // exit-fencing task retains the child's pinned `Placed` guards until process exit.
+    let _ = joined_within(serving, std::time::Duration::from_secs(10));
+
+    let tenant = default_tenant().unwrap();
+    let arena = tenant.memory_arena().id();
+
+    // Evict while the disconnected child is still alive: its pinned slab MUST NOT be evicted or
+    // unpinned until the child exits.
+    let _ = cladefs_core::cache::evict_least_used(Some(arena), |_| false);
+    assert!(
+        cladefs_core::slabs::arena_bytes(arena) >= size,
+        "pinned slab must stay resident and un-evicted while disconnected eager VM is still alive"
+    );
+
+    // Revoke the cached extent (`bucket::forget` punches pages while keeping the pinned `Home`
+    // offset reserved), then allocate new memory in the same arena and fill it with `0xDD`.
+    // Because the disconnected child is still alive, its pinned sub-slab offset MUST remain
+    // reserved and MUST NOT be reused for `0xDD`.
+    let _ = cladefs_core::bucket::forget(
+        bucket_cell::keys::Scope::Tenant(versions.version.tenant),
+        "revoke disconnected eager vm",
+    );
+    let reused = cladefs_core::slabs::alloc(arena, pages, Wait::No).unwrap();
+    assert_ne!(
+        reused.location().offset,
+        mapped_offset,
+        "pinned arena offset {mapped_offset:#x} was reused while disconnected eager VM was still alive"
+    );
+    reused.write(0, &vec![0xDDu8; size as usize]).unwrap();
+
+    // Ask the still-alive disconnected child to read both a previously faulted page (0) and a
+    // previously unfaulted page (`ps`) from its retained `MAP_PRIVATE` arena mapping.
+    ctl.write_all(b"C").unwrap();
+    let mut observed = [0u8; 32];
+    ctl.read_exact(&mut observed).unwrap();
+    drop(reused);
+
+    assert!(
+        observed.iter().all(|&b| b != 0xDD),
+        "disconnected eager VM observed reused arena plaintext 0xDD while still alive: {observed:02x?}"
+    );
+
+    // Let the child exit cleanly and confirm the exit-fencing task releases the specific pinned
+    // offset reservation so it can be allocated again (hotbed review 428 #2680).
+    let _ = ctl.write_all(b"X");
+    drop(ctl);
+    let status = exited_within(&mut child, std::time::Duration::from_secs(5));
+    assert!(status.success(), "child VM process exited abnormally: {status}");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let mut probe = Vec::new();
+        let mut reclaimed = false;
+        for _ in 0..64 {
+            let Ok(slab) = cladefs_core::slabs::alloc(arena, pages, Wait::No) else {
+                break;
+            };
+            if slab.location().offset == mapped_offset {
+                reclaimed = true;
+                break;
+            }
+            probe.push(slab);
+        }
+        drop(probe);
+        if reclaimed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fenced eager arena offset {mapped_offset:#x} was not released for reuse after child VM exited"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -2642,6 +2828,7 @@ fn failed_multi_window_diff_overlay_leaves_base_cell_untouched() {
             offset: 0,
             page_size: ps as usize,
             pmem_id: None,
+            guest_phys_addr: None,
         }],
     };
     protocol::send(&stream, &handshake, &[]).unwrap();
@@ -3223,6 +3410,12 @@ fn disk_resize_must_not_commit_uncommitted_discard() {
     // have wiped committed `0xAB` without a commit.
     let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
     let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    assert_eq!(
+        fresh_blocks.size().unwrap(),
+        grown_size,
+        "acknowledged online resize_disk must be durable even when pending_discards is non-empty \
+         (board 15661)"
+    );
     let mut got0 = vec![0u8; ps as usize];
     let mut got1 = vec![0u8; ps as usize];
     assert_eq!(fresh_blocks.read(0, &mut got0).unwrap(), ps as usize);
@@ -3317,6 +3510,136 @@ fn disk_resize_with_pending_discard_commits_coherently_on_next_commit() {
         assert_eq!(fresh_blocks.read(off, &mut buf).unwrap(), ps as usize);
         assert_eq!(buf, vec![expected; ps as usize], "mismatch at {off:#x}");
     }
+}
+
+/// Board 15661:
+/// 1. `F_DISK` `discard` -> `resize_disk` -> clean `detach_disk` -> reopen preserves `grown_size`
+///    durably without prematurely committing the uncommitted discard.
+/// 2. A failed online `Connection::resize_disk` (e.g. disconnected memory backend) leaves
+///    `open_cell.capacity` unchanged rather than diverging ahead of `BlockDevice::size()`.
+#[test]
+fn disk_resize_with_pending_discard_survives_clean_detach_and_failed_resize_keeps_cell_capacity() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(3, (16 * ps) as usize), 0..0);
+    let initial_size: u64 = 1 << 20;
+    let grown_size: u64 = 2 << 20;
+    let window_len: u64 = 4 << 20;
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+
+    // Part A: `discard` -> `resize_disk` -> clean `detach_disk` -> reopen.
+    let disk_path = versions.dir.path().join("f-disk-resize-detach-15661");
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0xABu8; ps as usize]).unwrap();
+    });
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(
+            tenant.daemon(),
+            &disk_path,
+            tenant.memory_arena().clone(),
+        ))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+
+    let (backend, serving) = versions.serve_fork(
+        versions.version,
+        "disk-resize-detach-15661-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let windows = [("disk", window_len)];
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(&backend, versions.size, &windows));
+    vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("disk", disk_cell.clone())), Ok(initial_size));
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0xABu8; ps as usize]);
+    assert_eq!(runtime.block_on(window.discard("disk", disk_cell.clone(), 0, ps)), Ok(()));
+    assert_eq!(runtime.block_on(window.resize_disk("disk", disk_cell.clone(), grown_size)), Ok(()));
+    assert_eq!(runtime.block_on(window.detach_disk("disk", disk_cell.clone())), Ok(()));
+
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving, std::time::Duration::from_secs(30));
+
+    let fresh_dev = storage_device::DeviceHolder::new(disk_embedded.device().unwrap());
+    let fresh_blocks = block_device::BlockDevice::open(fresh_dev, Default::default()).unwrap();
+    assert_eq!(
+        fresh_blocks.size().unwrap(),
+        grown_size,
+        "clean detach after discard + resize_disk must preserve grown_size"
+    );
+    let mut got0 = vec![0u8; ps as usize];
+    assert_eq!(fresh_blocks.read(0, &mut got0).unwrap(), ps as usize);
+    assert_eq!(
+        got0,
+        vec![0xABu8; ps as usize],
+        "resize_disk must not commit uncommitted discard of page 0"
+    );
+    drop(fresh_blocks);
+    drop(disk_cell);
+    drop(disk_embedded);
+
+    // Part B: failed online `Connection::resize_disk` must leave `open_cell.capacity` unchanged.
+    let fail_disk = versions.dir.path().join("f-disk-resize-fail-15661");
+    create_disk_cell(&runtime, &fail_disk, initial_size);
+    {
+        let embedded = runtime
+            .block_on(crate::embedded::embed_at(
+                tenant.daemon(),
+                &fail_disk,
+                tenant.memory_arena().clone(),
+            ))
+            .unwrap();
+        let dev = storage_device::DeviceHolder::new(embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.resize(initial_size).unwrap();
+        blocks.write(0, &vec![0x55u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+    }
+    let (backend2, serving2) = versions.serve_fork(
+        versions.version,
+        "disk-resize-fail-15661-vm",
+        std::time::Duration::from_secs(30),
+    );
+    let vmm2 = std::sync::Arc::new(FakeVmm::start_with_wp(&backend2, versions.size, &windows));
+    vmm2.serve_maps();
+
+    let (client_sock, srv_sock) = UnixStream::pair().unwrap();
+    let srv_tenant = tenant.clone();
+    let conn_thread =
+        std::thread::spawn(move || crate::server::serve_connection(srv_sock, srv_tenant));
+    let client = cladefs_wire::CellClient::over(
+        client_sock,
+        &fail_disk,
+        cladefs_wire::codec::Opening::Create(initial_size, bucket_cell::cell::Kind::Disk),
+    )
+    .unwrap();
+    let vsock_path = versions.dir.path().join("resize-fail-15661.vsock");
+    let bound = UnixListener::bind(&vsock_path).unwrap();
+    client
+        .guest_stream(false, false, [0x42; 16], Some("disk"), true, false, bound.as_fd())
+        .unwrap();
+    drop(bound);
+    assert_eq!(client.info().unwrap().capacity, initial_size);
+
+    // Tear down the memory backend so `window.resize_disk` fails.
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    let _ = joined_within(serving2, std::time::Duration::from_secs(30));
+
+    let err = runtime
+        .block_on(crate::cells::resize(tenant.daemon(), fail_disk.clone(), grown_size))
+        .expect_err("online resize_disk must fail once memory backend is disconnected");
+    assert_ne!(err, Errno::EINVAL, "expected backend-disconnected resize error, got {err}");
+    assert_eq!(
+        client.info().unwrap().capacity,
+        initial_size,
+        "failed online resize_disk must leave open_cell.capacity unchanged (board 15661)"
+    );
+
+    drop(client);
+    conn_thread.join().unwrap();
 }
 
 /// Clean private anonymous pages written to an `F_DISK` window are reclaimed back to `Entry::Lazy`
@@ -4324,6 +4647,143 @@ fn live_promote_ephemeral_memory_abort_safety_and_bucket_refusal() {
     joined_within(serving_e, std::time::Duration::from_secs(30)).unwrap();
 }
 
+/// Hotbed review 409 #2504: live promotion of an ephemeral memory cell must succeed and keep a
+/// valid refill source even when a placed guest-RAM extent was promoted from the tenant arena into
+/// `ArenaId::DEFAULT` (via a public base) before live swap resume.
+#[test]
+fn live_promote_ephemeral_memory_survives_public_extent_promotion() {
+    let _ = crate::logging::to_stderr();
+    // SAFETY: nextest runs each test in a process of its own, whose other threads don't read
+    // the environment yet.
+    unsafe {
+        std::env::set_var("CLADEFSD_BUCKET", "memory:///live-mem-pub-promo");
+        std::env::set_var("CLADEFSD_TOKEN", "1");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let _ephemeral = cladefs_core::ephemeral_host::open(&dir.path().join("ephemeral")).unwrap();
+    let daemon = crate::Daemon::process();
+    let tenant = default_tenant().unwrap();
+    let runtime = daemon.runtime().handle().clone();
+    let ps = page_size();
+    let ram_size = 8 * ps;
+    let limits = super::Limits { persist: PERSIST_DEADLINE, ..Default::default() };
+
+    let p0 = pattern(0x31, ps as usize);
+    let p1 = pattern(0x62, ps as usize);
+
+    // 1. Create a bucket-backed base memory cell, write two pages in the same node/extent,
+    //    persist real bucket version `v1`, sync, and shut down VM 1.
+    let base_path = dir.path().join("base-mem");
+    let base_open = runtime
+        .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+            &base_path,
+            ram_size,
+            cladefs_core::CellOf::New(0),
+            bucket_cell::cell::Kind::Memory,
+        ))
+        .unwrap();
+    let base_id = base_open.cell();
+    runtime.block_on(base_open.close());
+
+    let base_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &base_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock1 = dir.path().join("base.sock");
+    let serving1 = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock1).unwrap(), socket: sock1.clone() },
+        tenant.clone(),
+        base_embedded,
+        limits,
+    );
+    let vmm1 = std::sync::Arc::new(FakeVmm::start(&sock1, ram_size));
+    let results1 = vmm1.serve_maps();
+    vmm1.store(0, &p0);
+    vmm1.store(ps, &p1);
+    let v1_json = vmm1.persist(&results1);
+    let v1: cladefs_core::CellVersion = serde_json::from_value(v1_json).unwrap();
+    assert_ne!(v1.version, 0);
+    runtime.block_on(crate::cells::sync(daemon, base_path.clone())).unwrap();
+    let _ = vmm1.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving1, std::time::Duration::from_secs(30)).unwrap();
+
+    // 2. Fork `(base_id, v1)` ephemerally (`eph_mem`) and start VM 2 under the tenant's arena.
+    //    Fault page 0 so `eph_mem`'s guest RAM piece caches and places the shared extent in
+    //    `tenant.memory_arena()` while leaving page 1 unfaulted.
+    let eph_root = dir.path().join("eph-cells");
+    std::fs::create_dir_all(&eph_root).unwrap();
+    let (eph_id, eph_path) = runtime
+        .block_on(crate::cells::fork_ephemeral_of_version_in(
+            daemon,
+            base_id,
+            v1.version,
+            eph_root,
+            Some(0),
+        ))
+        .unwrap();
+    let eph_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &eph_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let sock2 = dir.path().join("eph.sock");
+    let serving2 = super::serve(
+        super::Listening { listener: UnixListener::bind(&sock2).unwrap(), socket: sock2.clone() },
+        tenant.clone(),
+        eph_embedded,
+        limits,
+    );
+    let vmm2 = std::sync::Arc::new(FakeVmm::start(&sock2, ram_size));
+    let _results2 = vmm2.serve_maps();
+    assert_eq!(vmm2.read(0, ps), p0);
+
+    // 3. Collect the shared image extents from `base_path`, mark `base_path` public, reopen it as
+    //    a read-only public `OpenCell`, and resolve those extents through `extent_for_list`,
+    //    promoting `eph_mem`'s tenant-arena `CachedExtent` into `ArenaId::DEFAULT` while VM 2
+    //    still holds the pre-promotion tenant handle.
+    let inspect_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &base_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let inspect_blocks = super::handler::open_blocks(&inspect_embedded).unwrap();
+    let (runs, _, lease) = runtime.block_on(inspect_blocks.runs_async_pinned(0, ram_size)).unwrap();
+    let shared_extents: Vec<(cladefs_core::ExtentId, u64, u64)> = runs
+        .into_iter()
+        .filter_map(|(run, contents)| match contents {
+            Some(block_device::Contents::Extent { extent, offset }) => Some((
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence },
+                offset,
+                run.end - run.start,
+            )),
+            _ => None,
+        })
+        .collect();
+    assert!(!shared_extents.is_empty(), "expected at least one shared extent in base memory cell");
+    drop(lease);
+    drop(inspect_blocks);
+    inspect_embedded.open_cell().make_public().unwrap();
+    drop(inspect_embedded);
+
+    let pub_cell = runtime.block_on(cladefs_core::OpenCell::open(&base_path)).unwrap();
+    assert!(pub_cell.is_public(), "base memory cell must reopen as public");
+    for (ext_id, offset, len) in shared_extents {
+        let (cached, _) = runtime.block_on(pub_cell.extent_for_list(ext_id, offset, len)).unwrap();
+        assert_eq!(cached.arena(), cladefs_core::pages::ArenaId::DEFAULT);
+    }
+    runtime.block_on(pub_cell.close());
+
+    // 4. Live-promote `eph_mem` (`handle_swap` + `rebind_memory_extents`): must accept the
+    //    promoted default-arena `CachedExtent` and update `piece.cached` so subsequent refills
+    //    use the reopened bucket-backed cell.
+    let res = runtime.block_on(crate::promote::promote_on(daemon, eph_path.clone(), 0)).unwrap();
+    assert_eq!(res.cell, eph_id);
+    assert!(!local_cell::host_ephemeral(&eph_path).unwrap());
+
+    // 5. Evict all cached extents and fault page 1 (which sits in the promoted extent): MUST page
+    //    in cleanly through the reopened bucket-backed cell after the ephemeral handle closed.
+    daemon.host.cache().evict_least_used(None, |_| false);
+    assert_eq!(vmm2.read(ps, 2 * ps), p1);
+
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving2, std::time::Duration::from_secs(30)).unwrap();
+}
+
 /// board 15444: on Linux < 6.10, `preadv2(..., RWF_NOWAIT)` on a userfaultfd fails with
 /// `EOPNOTSUPP`. Simulate that kernel via seccomp and verify `F_DISK` window attachment
 /// (`UFFD_EVENT_REMAP` while waiting for the map), lazy guest RAM and disk faults, persist, and
@@ -4692,4 +5152,1051 @@ fn disk_async_ordered_commits_snapshot_fence_and_survive_vmm_drop() {
             "reopened F_DISK mismatch at page {page}: expected {expected:#x}"
         );
     }
+}
+
+/// board 15558:
+/// 1. Concurrent cold UFFD faults on distinct `BlockDevice` nodes overlap their `bring_in` futures
+///    in parallel instead of serializing behind a single thread.
+/// 2. Hot faults (an unmapped node whose backing part is already in `ExtentCache`, and an
+///    `Entry::Zeros` node) complete immediately while multiple cold faults remain blocked in-flight.
+/// 3. Barrier operations (`discard`, `commit_dirty`, `detach_disk`) drain in-flight cold faults
+///    before mutating mappings or `BlockDevice`, and `cladefsd_uffd_faults_in_flight` returns to 0.
+#[test]
+fn concurrent_uffd_cold_faults_overlap_do_not_block_hot_faults_and_fence_barriers() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x31, (16 * ps) as usize), 0..0);
+    let disk_seed_path = versions.dir.path().join("concurrent-cold-faults-seed");
+    let disk_fork_path = versions.dir.path().join("concurrent-cold-faults-fork");
+
+    // Probe BlockDevice logical node size (~680 KiB) and size disk to 6 nodes.
+    let probe_path = versions.dir.path().join("probe-node-size");
+    let nb =
+        seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let disk_size = 6 * nb;
+    let disk_capacity = cladefs_core::memory::memory_capacity(disk_size);
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
+
+    // Seed a REAL bucket-backed `Kind::Disk` cell with separate uploaded segments for nodes 0+1,
+    // node 2, node 3, and node 4, then delete the parent directory and fork the uploaded version
+    // into a fresh cold directory with ZERO local segment files so every cold UFFD fault exercises
+    // real `ObjectBucket::object_get_range` GETs (board 15558 AC #2, review 395 finding 2406).
+    let parent_cell = runtime
+        .block_on(crate::cells::create(
+            daemon,
+            disk_seed_path.clone(),
+            disk_capacity,
+            bucket_cell::layout::CellId { tenant: cladefs_core::host_cell::DEFAULT_TENANT, id: 0 },
+            (None, bucket_cell::cell::Kind::Disk, None, None, false),
+        ))
+        .unwrap();
+    let list_seg_keys = || -> std::collections::BTreeSet<String> {
+        let prefix = bucket_cell::layout::segments(parent_cell);
+        runtime
+            .block_on(bucket_cell::bucket::list(&*bucket, &prefix))
+            .unwrap()
+            .into_iter()
+            .map(|m| m.key)
+            .collect()
+    };
+    let (eid0, seg_key_0, seg_key_2, seg_key_3, disk_version) = {
+        let seed_embedded = runtime
+            .block_on(crate::embedded::embed_at(
+                daemon,
+                &disk_seed_path,
+                tenant.memory_arena().clone(),
+            ))
+            .unwrap();
+        let dev = storage_device::DeviceHolder::new(seed_embedded.device().unwrap());
+        let blocks = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+        blocks.resize(disk_size).unwrap();
+
+        let segs_before = list_seg_keys();
+        // Round 1: contiguous run spanning node 0 and node 1 (faulting node 0 warms the shared
+        // part in ExtentCache while leaving node 1 unmapped yet hot).
+        let mut span01 = vec![0xA0u8; (nb + ps) as usize];
+        span01[nb as usize..].fill(0xA1);
+        blocks.write(0, &span01).unwrap();
+        blocks.flush().unwrap();
+        let _ = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        let segs_after_0 = list_seg_keys();
+        let seg_key_0 = segs_after_0
+            .difference(&segs_before)
+            .last()
+            .expect("round 1 must upload a bucket segment for nodes 0+1")
+            .clone();
+
+        // Round 2: node 2 in its own uploaded bucket segment.
+        blocks.write(2 * nb, &vec![0xA2u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        let _ = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        let segs_after_2 = list_seg_keys();
+        let seg_key_2 = segs_after_2
+            .difference(&segs_after_0)
+            .last()
+            .expect("round 2 must upload a distinct bucket segment for node 2")
+            .clone();
+
+        // Round 3: node 3 in its own uploaded bucket segment.
+        blocks.write(3 * nb, &vec![0xA3u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        let _ = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        let segs_after_3 = list_seg_keys();
+        let seg_key_3 = segs_after_3
+            .difference(&segs_after_2)
+            .last()
+            .expect("round 3 must upload a distinct bucket segment for node 3")
+            .clone();
+
+        // Round 4: node 4 + final version (node 5 stays all zeros).
+        blocks.write(4 * nb, &vec![0xA4u8; ps as usize]).unwrap();
+        blocks.flush().unwrap();
+        let eid0 = match blocks.runs(0, ps).unwrap().into_iter().next() {
+            Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
+            }
+            other => panic!("expected extent at 0, got {other:?}"),
+        };
+        let disk_version = runtime.block_on(seed_embedded.open_cell().make_version(None)).unwrap();
+        runtime.block_on(crate::cells::uploaded(seed_embedded.open_cell())).unwrap();
+        drop(blocks);
+        drop(seed_embedded);
+        (eid0, seg_key_0, seg_key_2, seg_key_3, disk_version)
+    };
+    assert_ne!(seg_key_2, seg_key_3, "nodes 2 and 3 must reside in distinct bucket segments");
+    cladefs_core::host_cell::dropped_versions_on(
+        &daemon.host,
+        parent_cell,
+        &std::collections::BTreeSet::from([disk_version]),
+    );
+    std::fs::remove_dir_all(&disk_seed_path).unwrap();
+    runtime
+        .block_on(crate::cells::fork_version(
+            daemon,
+            (parent_cell, disk_version),
+            disk_capacity,
+            (&disk_fork_path, Some(cladefs_core::host_cell::DEFAULT_TENANT), None),
+        ))
+        .unwrap();
+    // Evict any cached parts left over from seeding the parent so the fork starts 100% cold
+    // and every demand fault must fetch directly from `ObjectBucket::object_get_range`.
+    daemon.host.cache().evict_least_used(None, |_| false);
+
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_fork_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime.block_on(disk_cell.set_capacity(disk_capacity)).unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "concurrent-faults-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    let parse_metric = |body: &str, name: &str| -> u64 {
+        body.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("metric {name:?} missing in:\n{body}"))
+    };
+    let queue_before = parse_metric(
+        &crate::metrics::render_on(daemon),
+        "cladefsd_uffd_fault_queue_seconds_count ",
+    );
+    let win_base = vmm.window_addr(0, 0) as u64;
+
+    // Warm node 0 first so the shared extent part covering node 1 is already present in
+    // `ExtentCache`, while node 1 itself remains unmapped (`Entry::Lazy`).
+    assert_eq!(vmm.read_window(0, 0, ps), vec![0xA0u8; ps as usize]);
+
+    // Gate BOTH real bucket `ObjectBucket::object_get_range` bounded GETs (for nodes 2 and 3 in
+    // distinct bucket segments) so the test proves true overlapping bucket GETs inside the bucket
+    // backend (board 15558 AC #2, review 380 #2308, review 393 #2376, review 395 #2406).
+    let (started2_rx, release2_tx, _clear2) =
+        bucket_cell::object_bucket::test_hooks::on_bounded_get_range(&seg_key_2);
+    let (started3_rx, release3_tx, _clear3) =
+        bucket_cell::object_bucket::test_hooks::on_bounded_get_range(&seg_key_3);
+
+    let vmm2 = std::sync::Arc::clone(&vmm);
+    let reader2 = std::thread::spawn(move || vmm2.read_window(0, 2 * nb, 2 * nb + ps));
+    let vmm3 = std::sync::Arc::clone(&vmm);
+    let reader3 = std::thread::spawn(move || vmm3.read_window(0, 3 * nb, 3 * nb + ps));
+
+    // AC #2: BOTH cold faults must be actively inside `ObjectBucket::object_get_range` concurrently
+    // BEFORE either gate is released (impossible if Vm::run, HostFetcher, or bucket GETs serialize).
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started2_rx).await })
+        .expect("node 2 bucket GET did not start in parallel")
+        .unwrap();
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), started3_rx).await })
+        .expect("node 3 bucket GET did not start in parallel")
+        .unwrap();
+    assert!(
+        bucket_cell::object_bucket::test_hooks::active_bounded_get_ranges() >= 2,
+        "expected >= 2 overlapping ObjectBucket::object_get_range requests in progress"
+    );
+
+    assert_eq!(super::handler::test_hooks::vm_inflight_faults(win_base), 2);
+    let mid_metrics = crate::metrics::render_on(daemon);
+    assert!(
+        parse_metric(&mid_metrics, "cladefsd_uffd_faults_in_flight ") >= 2,
+        "expected >= 2 in-flight cold faults while nodes 2 & 3 are gated:\n{mid_metrics}"
+    );
+
+    // AC #1: Hot faults (unmapped node 1 whose part is already in ExtentCache, and Entry::Zeros
+    // node 5) must resolve within a bounded timeout while nodes 2 and 3 remain blocked inside
+    // `read_part` (review 380 finding 2308).
+    let vmm_hot = std::sync::Arc::clone(&vmm);
+    let (hot_tx, hot_rx) = std::sync::mpsc::channel();
+    let hot_thread = std::thread::spawn(move || {
+        let p1 = vmm_hot.read_window(0, nb, nb + ps);
+        let p5 = vmm_hot.read_window(0, 5 * nb, 5 * nb + ps);
+        let _ = hot_tx.send((p1, p5));
+    });
+    let (hot1, hot5) = hot_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("hot faults blocked behind in-flight cold read_part");
+    hot_thread.join().unwrap();
+    assert_eq!(hot1, vec![0xA1u8; ps as usize]);
+    assert_eq!(hot5, vec![0x00u8; ps as usize]);
+
+    // AC #3: Synchronize on actual `discard_disk` barrier entry, release ONLY node 2, and prove
+    // `discard_disk` remains blocked until node 3 also drains (review 380 finding 2307).
+    let (discard_entered_rx, _clear_discard) =
+        super::handler::test_hooks::on_discard_barrier_entered(win_base);
+    let rt_barrier = runtime.clone();
+    let win_barrier = window.clone();
+    let cell_barrier = disk_cell.clone();
+    let barrier_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let barrier_flag = std::sync::Arc::clone(&barrier_done);
+    let barrier_thread = std::thread::spawn(move || {
+        let res = rt_barrier.block_on(win_barrier.discard("root", cell_barrier, 4 * nb, ps));
+        barrier_flag.store(true, std::sync::atomic::Ordering::Release);
+        res
+    });
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), discard_entered_rx).await })
+        .expect("discard_disk did not reach barrier entry")
+        .unwrap();
+    // Release node 2 alone: reader 2 completes, while discard must STILL wait for node 3.
+    release2_tx.send(()).unwrap();
+    assert_eq!(reader2.join().unwrap(), vec![0xA2u8; ps as usize]);
+    std::thread::sleep(Duration::from_millis(25));
+    assert!(
+        !barrier_done.load(std::sync::atomic::Ordering::Acquire),
+        "discard barrier returned before the second in-flight cold fault drained"
+    );
+    assert_eq!(super::handler::test_hooks::vm_inflight_faults(win_base), 1);
+
+    // Release node 3: reader 3 and the fenced discard barrier both complete cleanly.
+    release3_tx.send(()).unwrap();
+    assert_eq!(reader3.join().unwrap(), vec![0xA3u8; ps as usize]);
+    assert_eq!(barrier_thread.join().unwrap(), Ok(()));
+    assert_eq!(vmm.read_window(0, 4 * nb, 4 * nb + ps), vec![0x00u8; ps as usize]);
+
+    // Per-VM in-flight fault count returns to 0 after drain (independent of any parallel tests;
+    // review 380 finding 2309).
+    assert_eq!(
+        super::handler::test_hooks::vm_inflight_faults(win_base),
+        0,
+        "this VM's in-flight cold fault count must return to 0 after drain"
+    );
+    let after_metrics = crate::metrics::render_on(daemon);
+    assert!(
+        parse_metric(&after_metrics, "cladefsd_uffd_fault_queue_seconds_count ")
+            >= queue_before + 2,
+        "expected >= 2 resolved cold faults recorded in queue histogram"
+    );
+
+    // Review 380 finding 2292 + review 387 finding 2340: require actual eviction of node 0's
+    // already-mapped extent part, observe the real bucket refill triggered by `process_vm_readv`
+    // inside `commit_dirty`, and bound completion so a nested-fault deadlock fails fast.
+    let (cached0, _) = disk_cell
+        .try_extent_for_list_hot(eid0, 0, ps)
+        .unwrap()
+        .expect("node 0 extent must be cached before eviction");
+    assert!(cached0.evict() > 0, "expected node 0 part eviction before commit_dirty");
+    drop(cached0);
+    let (copy_fill_rx, copy_release_tx, _clear0) =
+        bucket_cell::object_bucket::test_hooks::on_bounded_get_range(&seg_key_0);
+    let rt_commit = runtime.clone();
+    let win_commit = window.clone();
+    let cell_commit = disk_cell.clone();
+    let (commit_tx, commit_rx) = std::sync::mpsc::channel();
+    let commit_thread = std::thread::spawn(move || {
+        let res = rt_commit.block_on(win_commit.commit_dirty("root", cell_commit, vec![0..ps]));
+        let _ = commit_tx.send(res);
+    });
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), copy_fill_rx).await })
+        .expect("commit_dirty did not trigger expected cold bucket refill on evicted page 0")
+        .unwrap();
+    copy_release_tx.send(()).unwrap();
+    let commit_res = commit_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("commit_dirty deadlocked on nested evicted-page copy fault");
+    commit_thread.join().unwrap();
+    assert_eq!(commit_res, Ok(()));
+
+    assert_eq!(runtime.block_on(window.detach_disk("root", disk_cell)), Ok(()));
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, Duration::from_secs(30)).unwrap();
+}
+
+/// board 15559: Host-side sequential `BlockDevice` node lookahead warms subsequent logical nodes
+/// into `ExtentCache` across 2 MiB extent boundaries without blocking `Vm::run`, is immediately
+/// suppressed whenever the memory governor reports pressure, and drops all cell references before
+/// `detach_disk` returns even while lookahead work is in flight (review 380 #2299/#2305,
+/// review 387 #2339).
+#[test]
+fn disk_sequential_node_lookahead_warms_across_extents_and_respects_governor() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x41, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("sequential-lookahead-disk");
+    let probe_path = versions.dir.path().join("probe-lookahead-node");
+    let nb =
+        seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    // 10 logical nodes (~6.8 MiB) written as distinct 1-node chunks so sequential reads cross
+    // multiple extent boundaries (> 2 MiB max_extent_blocks).
+    let disk_size = 10 * nb;
+    let eid3 = seed_disk_cell(&disk_path, disk_size, |blocks| {
+        for n in 0..10u64 {
+            blocks.write(n * nb, &vec![(0x50 + n) as u8; ps as usize]).unwrap();
+            blocks.flush().unwrap();
+        }
+        match blocks.runs(3 * nb, ps).unwrap().into_iter().next() {
+            Some((_, Some(block_device::Contents::Extent { extent, .. }))) => {
+                cladefs_core::ExtentId { cell: extent.cell, sequence: extent.sequence }
+            }
+            other => panic!("expected extent at {:#x}, got {other:?}", 3 * nb),
+        }
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    // Capture exact baseline strong count BEFORE cloning `disk_cell` or attaching to `Vm`
+    // (review 387 finding 2339).
+    let baseline_refs = std::sync::Arc::strong_count(disk_embedded.open_cell());
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
+        .unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "lookahead-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    let parse_metric = |body: &str, name: &str| -> u64 {
+        body.lines()
+            .find_map(|line| line.strip_prefix(name)?.trim().parse::<u64>().ok())
+            .unwrap_or_else(|| panic!("metric {name:?} missing in:\n{body}"))
+    };
+    let warmed_before =
+        parse_metric(&crate::metrics::render_on(daemon), "cladefsd_disk_lookahead_extents_total ");
+
+    // Fault nodes 0, 1, 2 sequentially -> lookahead warms untouched future nodes 3 & 4 into
+    // `ExtentCache` across extent boundaries.
+    for n in 0..3u64 {
+        assert_eq!(vmm.read_window(0, n * nb, n * nb + ps), vec![(0x50 + n) as u8; ps as usize]);
+    }
+    // Directly verify BOTH the metric AND actual `ExtentCache` residency of untouched node 3
+    // (review 380 finding 2305).
+    use cladefs_core::dax::Source as _;
+    let mut node3_resident = false;
+    let mut warmed_after = warmed_before;
+    for _ in 0..80 {
+        warmed_after = parse_metric(
+            &crate::metrics::render_on(daemon),
+            "cladefsd_disk_lookahead_extents_total ",
+        );
+        if let Ok(Some((cached, _))) = disk_cell.try_extent_for_list_hot(eid3, 0, ps) {
+            cached.each_present(0..1, &mut |_| node3_resident = true);
+        }
+        if warmed_after > warmed_before && node3_resident {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        node3_resident,
+        "expected sequential lookahead to populate untouched node 3 into ExtentCache"
+    );
+    assert!(
+        warmed_after > warmed_before,
+        "expected sequential disk node faults to warm lookahead extents into ExtentCache \
+         (before={warmed_before}, after={warmed_after})"
+    );
+
+    // AC #2: Under memory governor pressure, sequential lookahead is suppressed immediately.
+    struct ResetPressure<'a>(&'a crate::Daemon);
+    impl Drop for ResetPressure<'_> {
+        fn drop(&mut self) {
+            crate::governor::set_pressured_for_test(self.0, false);
+        }
+    }
+    let _reset = ResetPressure(daemon);
+    crate::governor::set_pressured_for_test(daemon, true);
+    let suppressed_before = parse_metric(
+        &crate::metrics::render_on(daemon),
+        "cladefsd_disk_lookahead_suppressed_total ",
+    );
+    // Non-sequential jump to node 6 resets lookahead, then sequential fault on node 7 triggers
+    // lookahead check which must be suppressed by governor pressure.
+    assert_eq!(vmm.read_window(0, 6 * nb, 6 * nb + ps), vec![0x56u8; ps as usize]);
+    assert_eq!(vmm.read_window(0, 7 * nb, 7 * nb + ps), vec![0x57u8; ps as usize]);
+    let suppressed_after = parse_metric(
+        &crate::metrics::render_on(daemon),
+        "cladefsd_disk_lookahead_suppressed_total ",
+    );
+    assert!(
+        suppressed_after > suppressed_before,
+        "expected lookahead suppression counter to increment under governor pressure \
+         (before={suppressed_before}, after={suppressed_after})"
+    );
+    drop(_reset);
+
+    // Review 380 #2299 + review 387 #2339 + review 389 #2365 + review 393 #2383 + review 395
+    // #2407 + review 396 #2417: gate the lookahead worker inside `blocks.upgrade()` (owning
+    // `Arc<BlockDevice>` -> `Arc<OpenCell>`), install a controlled cleanup acknowledgement in
+    // `Drop` that runs BEFORE `blocks` drops and BEFORE `leave_task()`, observe both entry into
+    // `LookaheadTracker::abort_and_wait` AND the server's exact reply boundary `(active_after_fence,
+    // cell_refs_at_reply)` captured on the server thread right after `stop_and_wait_lookahead()`
+    // and right before returning `Ok(Ok(()))`, proving deterministically with zero scheduler-timing
+    // dependence that removing the wait loop fails `assert!(!active_after_fence)` and that zero
+    // lookahead refs survive at the reply boundary.
+    let win_base = vmm.window_addr(0, 0) as u64;
+    let (lookup_started_rx, lookup_release_tx, cancelling_rx, finish_tx, _clear_lookup) =
+        super::handler::test_hooks::on_lookahead_lookup(win_base);
+    let (detach_waiting_rx, _clear_detach_waiting) =
+        super::handler::test_hooks::on_detach_waiting_for_lookahead(win_base);
+    let (detach_boundary_rx, _clear_detach_boundary) =
+        super::handler::test_hooks::on_detach_reply_boundary(win_base);
+    assert_eq!(vmm.read_window(0, 8 * nb, 8 * nb + ps), vec![0x58u8; ps as usize]);
+    runtime
+        .block_on(async { tokio::time::timeout(Duration::from_secs(10), lookup_started_rx).await })
+        .expect("sequential fault on node 8 did not enter lookahead tree lookup")
+        .unwrap();
+    let rt_detach = runtime.clone();
+    let win_detach = window.clone();
+    let cell_detach = disk_cell.clone();
+    let (detach_tx, detach_rx) = std::sync::mpsc::channel();
+    let detach_thread = std::thread::spawn(move || {
+        let res = rt_detach.block_on(win_detach.detach_disk("root", cell_detach));
+        let _ = detach_tx.send(res);
+    });
+    // Wait for `detach_disk` to abort the lookahead task (hitting `LookupCleanupGate::drop`) AND
+    // explicitly observe `detach_disk` entering `LookaheadTracker::abort_and_wait` while
+    // `state.tasks > 0`.
+    cancelling_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("detach_disk did not cancel the gated lookahead worker");
+    detach_waiting_rx.recv_timeout(Duration::from_secs(5)).expect(
+        "detach_disk did not enter LookaheadTracker::abort_and_wait while worker was active",
+    );
+    assert!(
+        matches!(detach_boundary_rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)),
+        "detach_disk reached the reply boundary before the cancelled lookahead worker finished"
+    );
+    finish_tx.send(()).unwrap();
+    let (active_after_fence, cell_refs_at_reply) = detach_boundary_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("detach_disk did not reach reply boundary after lookahead cleanup was released");
+    assert!(
+        !active_after_fence,
+        "detach_disk crossed stop_and_wait_lookahead() while a lookahead/reclaim worker was still active"
+    );
+    // At the server reply boundary (before this test drops `disk_cell` and while `detach_disk`
+    // holds `&Arc<OpenCell>` in the RPC payload), `baseline_refs` + test `disk_cell` + RPC
+    // `cell_detach` leaves zero extra lookahead/reclaim references.
+    assert_eq!(
+        cell_refs_at_reply,
+        baseline_refs + 2,
+        "detach_disk replied while an OpenCell reference from an active lookahead task was still held"
+    );
+    let detach_res = detach_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("detach_disk hung after lookahead cleanup was released");
+    detach_thread.join().unwrap();
+    assert_eq!(detach_res, Ok(()));
+    drop(disk_cell);
+    assert_eq!(
+        std::sync::Arc::strong_count(disk_embedded.open_cell()),
+        baseline_refs,
+        "detach_disk leaked an OpenCell reference from an active lookahead task"
+    );
+    drop(lookup_release_tx);
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    joined_within(serving, Duration::from_secs(30)).unwrap();
+}
+
+/// Direct `vhost`-style `ioeventfd` + `irqfd` `F_DISK` commit virtqueue (`F_COMMIT_VQ`):
+/// verifies attach, normal `COMMIT_DIRTY` kick -> irqfd completion + persistence, hostile invalid
+/// flags returning `EINVAL` without terminating the VM, `SyncCommitQueue`, and `DetachCommitQueue`.
+#[cfg(target_os = "linux")]
+#[test]
+fn direct_commit_virtqueue_persists_dirty_runs_and_syncs_state() {
+    use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
+
+    let ps = page_size();
+    let versions = Versions::of(&vec![0u8; (16 * ps) as usize], 0..0);
+    let disk_path = versions.dir.path().join("vq-commit-disk");
+    let window_size = 16 * ps;
+    let initial_size = 8 * ps;
+    seed_disk_cell(&disk_path, initial_size, |blocks| {
+        blocks.write(0, &vec![0u8; (4 * ps) as usize]).unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(window_size)))
+        .unwrap();
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "vq-commit-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", window_size)],
+    ));
+
+    // Custom map/reply router on `vmm.stream` so we can assert `CommitQueue*` replies directly.
+    let (cq_tx, cq_rx) = std::sync::mpsc::channel::<ToVmm>();
+    let vmm_reader = vmm.clone();
+    std::thread::spawn(move || {
+        while let Ok((message, fds)) = protocol::recv::<ToVmm>(&vmm_reader.stream) {
+            match message {
+                ToVmm::Map { id, region, entries } => vmm_reader.apply(id, region, &entries, &fds),
+                msg @ (ToVmm::CommitQueueAttached { .. }
+                | ToVmm::CommitQueueRefused { .. }
+                | ToVmm::CommitQueueState { .. }) => {
+                    let _ = cq_tx.send(msg);
+                }
+                ToVmm::Persisted { .. } | ToVmm::Ready => {}
+            }
+        }
+    });
+
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(initial_size));
+
+    // Allocate two eventfds: `kick` (ioeventfd) and `call` (irqfd).
+    // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+    let kick_fd =
+        unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)) };
+    // SAFETY: `eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)` returns a new owned fd.
+    let call_fd =
+        unsafe { OwnedFd::from_raw_fd(libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)) };
+
+    // Lay out split virtqueue (size 64) in guest RAM page 0..4 (GPA 0..4*ps).
+    let qsize = 64u16;
+    let desc_gpa = 0u64;
+    let avail_gpa = 1024u64;
+    let used_gpa = 2048u64;
+    let req_gpa = ps;
+    let runs_gpa = ps + 64;
+    let resp_gpa = ps + 256;
+    let ram = vmm.base.as_ptr();
+
+    // Hostile attach with overlapping rings must be refused.
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 100,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: desc_gpa + 16,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 100, .. }
+    ));
+
+    // Hostile attach with non-eventfd descriptors must be refused.
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: Creates a temporary pipe to verify non-eventfd rejection.
+    assert_eq!(unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: Owns the two fresh pipe descriptors.
+    let (pipe_r, pipe_w) =
+        unsafe { (OwnedFd::from_raw_fd(pipe_fds[0]), OwnedFd::from_raw_fd(pipe_fds[1])) };
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 101,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[pipe_r.as_raw_fd(), pipe_w.as_raw_fd()],
+    )
+    .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 101, .. }
+    ));
+    drop((pipe_r, pipe_w));
+
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 1,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 0,
+            next_used: 0,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueAttached { id: 1 }
+    );
+
+    let write_ram = |gpa: u64, bytes: &[u8]| {
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, versions.size)`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ram.add(gpa as usize), bytes.len())
+        };
+    };
+    let read_u32 = |gpa: u64| -> u32 {
+        let mut b = [0u8; 4];
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, versions.size)`.
+        unsafe { std::ptr::copy_nonoverlapping(ram.add(gpa as usize), b.as_mut_ptr(), 4) };
+        u32::from_le_bytes(b)
+    };
+    let read_u16 = |gpa: u64| -> u16 {
+        let mut b = [0u8; 2];
+        // SAFETY: `FakeVmm` owns guest RAM mapping `[0, versions.size)`.
+        unsafe { std::ptr::copy_nonoverlapping(ram.add(gpa as usize), b.as_mut_ptr(), 2) };
+        u16::from_le_bytes(b)
+    };
+    let put_desc = |idx: u16, addr: u64, len: u32, flags: u16, next: u16| {
+        let mut b = [0u8; 16];
+        b[0..8].copy_from_slice(&addr.to_le_bytes());
+        b[8..12].copy_from_slice(&len.to_le_bytes());
+        b[12..14].copy_from_slice(&flags.to_le_bytes());
+        b[14..16].copy_from_slice(&next.to_le_bytes());
+        write_ram(desc_gpa + u64::from(idx) * 16, &b);
+    };
+    let wait_irq = |fd: RawFd| {
+        let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: Polls our owned `call_fd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 5000) };
+        assert!(rc > 0, "timed out waiting for commit virtqueue irqfd");
+        let mut count = 0u64;
+        // SAFETY: Reads 8-byte counter from our owned `call_fd`.
+        assert_eq!(unsafe { libc::read(fd, (&mut count as *mut u64).cast(), 8) }, 8);
+        assert!(count >= 1);
+    };
+    let kick = |fd: RawFd| {
+        let one = 1u64;
+        // SAFETY: Writes 8-byte increment to our owned `kick_fd`.
+        assert_eq!(unsafe { libc::write(fd, (&one as *const u64).cast(), 8) }, 8);
+    };
+
+    // Write `0xAB` to disk page 1 and `0xCD` to disk page 3, then submit via queue 0.
+    let disk_base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the disk window mapping.
+    unsafe {
+        std::ptr::write_bytes(disk_base.add(ps as usize), 0xAB, ps as usize);
+        std::ptr::write_bytes(disk_base.add((3 * ps) as usize), 0xCD, ps as usize);
+    }
+    let mut hdr = [0u8; 8];
+    hdr[0..4].copy_from_slice(
+        &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+    );
+    hdr[4..8].copy_from_slice(&2u32.to_le_bytes());
+    write_ram(req_gpa, &hdr);
+    let mut runs_raw = [0u8; 32];
+    runs_raw[0..8].copy_from_slice(&ps.to_le_bytes());
+    runs_raw[8..16].copy_from_slice(&ps.to_le_bytes());
+    runs_raw[16..24].copy_from_slice(&(3 * ps).to_le_bytes());
+    runs_raw[24..32].copy_from_slice(&ps.to_le_bytes());
+    write_ram(runs_gpa, &runs_raw);
+    write_ram(resp_gpa, &0xFFFF_FFFFu32.to_le_bytes());
+    put_desc(0, req_gpa, 8, 1, 1);
+    put_desc(1, runs_gpa, 32, 1, 2);
+    put_desc(2, resp_gpa, 4, 2, 0);
+    write_ram(avail_gpa + 4, &0u16.to_le_bytes());
+    write_ram(avail_gpa + 2, &1u16.to_le_bytes());
+    kick(kick_fd.as_raw_fd());
+    wait_irq(call_fd.as_raw_fd());
+
+    assert_eq!(read_u16(used_gpa + 2), 1);
+    assert_eq!(read_u32(used_gpa + 4), 0);
+    assert_eq!(read_u32(used_gpa + 8), 4);
+    assert_eq!(read_u32(resp_gpa), 0);
+
+    // Hostile request with unknown flags must return EINVAL without killing the VM.
+    let mut bad_hdr = [0u8; 8];
+    bad_hdr[0..4].copy_from_slice(&0x80u32.to_le_bytes());
+    bad_hdr[4..8].copy_from_slice(&0u32.to_le_bytes());
+    write_ram(req_gpa, &bad_hdr);
+    write_ram(resp_gpa, &0u32.to_le_bytes());
+    put_desc(3, req_gpa, 8, 1, 4);
+    put_desc(4, resp_gpa, 4, 2, 0);
+    write_ram(avail_gpa + 6, &3u16.to_le_bytes());
+    write_ram(avail_gpa + 2, &2u16.to_le_bytes());
+    kick(kick_fd.as_raw_fd());
+    wait_irq(call_fd.as_raw_fd());
+
+    assert_eq!(read_u16(used_gpa + 2), 2);
+    assert_eq!(read_u32(resp_gpa), cladefs_core::Errno::EINVAL.raw().cast_unsigned());
+
+    // Hostile request with unaligned dirty run must return EINVAL without panicking flush worker.
+    let mut unaligned_hdr = [0u8; 8];
+    unaligned_hdr[0..4].copy_from_slice(
+        &cladefs_core::extent_requests::protocol::VIRTIO_EXTENT_COMMIT_DIRTY.to_le_bytes(),
+    );
+    unaligned_hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut unaligned_run = [0u8; 16];
+    unaligned_run[0..8].copy_from_slice(&ps.to_le_bytes());
+    unaligned_run[8..16].copy_from_slice(&(ps - 512).to_le_bytes());
+    write_ram(req_gpa, &unaligned_hdr);
+    write_ram(runs_gpa, &unaligned_run);
+    write_ram(resp_gpa, &0u32.to_le_bytes());
+    put_desc(5, req_gpa, 8, 1, 6);
+    put_desc(6, runs_gpa, 16, 1, 7);
+    put_desc(7, resp_gpa, 4, 2, 0);
+    write_ram(avail_gpa + 8, &5u16.to_le_bytes());
+    write_ram(avail_gpa + 2, &3u16.to_le_bytes());
+    kick(kick_fd.as_raw_fd());
+    wait_irq(call_fd.as_raw_fd());
+
+    assert_eq!(read_u16(used_gpa + 2), 3);
+    assert_eq!(read_u32(resp_gpa), cladefs_core::Errno::EINVAL.raw().cast_unsigned());
+
+    // SyncCommitQueue must return exact ring indices (3, 3) and report the dirty response page.
+    let resp_page = resp_gpa & !(ps - 1);
+    protocol::send(&vmm.stream, &FromVmm::SyncCommitQueue { id: 2, device: "root".into() }, &[])
+        .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueState {
+            id: 2,
+            next_avail: 3,
+            next_used: 3,
+            dirty_pages: vec![resp_page],
+            dirty_all: false,
+        }
+    );
+    // DetachCommitQueue with no further writes reports empty dirty_pages.
+    protocol::send(&vmm.stream, &FromVmm::DetachCommitQueue { id: 3, device: "root".into() }, &[])
+        .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueState {
+            id: 3,
+            next_avail: 3,
+            next_used: 3,
+            dirty_pages: Vec::new(),
+            dirty_all: false,
+        }
+    );
+
+    // DetachCommitQueue on an already-detached device must be refused rather than returning zeros.
+    protocol::send(&vmm.stream, &FromVmm::DetachCommitQueue { id: 30, device: "root".into() }, &[])
+        .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 30, .. }
+    ));
+
+    // Re-attach and inject an impossible avail_idx advance (> queue size); Sync must refuse it
+    // and mark the backend broken so the VM cannot resume with a dead worker.
+    protocol::send(
+        &vmm.stream,
+        &FromVmm::AttachCommitQueue {
+            id: 4,
+            device: "root".into(),
+            size: qsize,
+            desc_table: desc_gpa,
+            avail_ring: avail_gpa,
+            used_ring: used_gpa,
+            next_avail: 3,
+            next_used: 3,
+        },
+        &[kick_fd.as_raw_fd(), call_fd.as_raw_fd()],
+    )
+    .unwrap();
+    assert_eq!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueAttached { id: 4 }
+    );
+    write_ram(avail_gpa + 2, &(3u16 + qsize + 5).to_le_bytes());
+    protocol::send(&vmm.stream, &FromVmm::SyncCommitQueue { id: 5, device: "root".into() }, &[])
+        .unwrap();
+    assert!(matches!(
+        cq_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+        ToVmm::CommitQueueRefused { id: 5, .. }
+    ));
+
+    // Vm must terminate on its own with an error once `vq_broken` is set on Sync drain failure
+    // (without the VMM closing its socket), preventing a failed snapshot from resuming a dead VQ.
+    assert!(joined_within(serving, std::time::Duration::from_secs(30)).is_err());
+
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(disk_cell, None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    let mut got = vec![0u8; ps as usize];
+    assert_eq!(reopened.read(ps, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, vec![0xABu8; ps as usize]);
+    assert_eq!(reopened.read(3 * ps, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, vec![0xCDu8; ps as usize]);
+}
+
+/// board 15654: when `ExtentCache` already holds a disk's metadata and data extents, `attach_disk`
+/// pre-warms the `BlockDevice` radix tree non-blockingly and sequential hot faults batch multiple
+/// contiguous nodes into fewer coalesced `ToVmm::Map` IPCs, while single-node discard and
+/// `detach_disk` preserve per-node isolation and drop all cell references cleanly.
+#[test]
+fn disk_hot_sequential_batching_and_attach_tree_warm() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x41, (16 * ps) as usize), 0..0);
+    let disk_path = versions.dir.path().join("hot-batch-disk");
+    let probe_path = versions.dir.path().join("probe-hot-batch-node");
+    let nb =
+        seed_disk_cell(&probe_path, 64 * ps, |blocks| blocks.node_bytes().next_multiple_of(ps));
+    let nodes = 8u64;
+    let disk_size = nodes * nb;
+
+    // Populate an 8-node disk with distinct byte patterns per node and flush.
+    seed_disk_cell(&disk_path, disk_size, |blocks| {
+        for n in 0..nodes {
+            blocks.write(n * nb, &vec![(0x30 + n) as u8; nb as usize]).unwrap();
+        }
+        blocks.flush().unwrap();
+    });
+
+    let tenant = default_tenant().unwrap();
+    let daemon = tenant.daemon();
+    let runtime = daemon.runtime().handle().clone();
+    let disk_embedded = runtime
+        .block_on(crate::embedded::embed_at(daemon, &disk_path, tenant.memory_arena().clone()))
+        .unwrap();
+    let baseline_refs = std::sync::Arc::strong_count(disk_embedded.open_cell());
+    let disk_cell = disk_embedded.open_cell().clone();
+    runtime
+        .block_on(disk_cell.set_capacity(cladefs_core::memory::memory_capacity(disk_size)))
+        .unwrap();
+
+    // VM 1 warms all 8 nodes (metadata + data extents) into ExtentCache.
+    let (backend1, serving1) =
+        versions.serve_fork(versions.version, "hot-batch-warm", PERSIST_DEADLINE);
+    let vmm1 = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend1,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _p1 = vmm1.serve_maps();
+    let win1 = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(win1.disk("root", disk_cell.clone())), Ok(disk_size));
+    for n in 0..nodes {
+        assert_eq!(vmm1.read_window(0, n * nb, n * nb + ps), vec![(0x30 + n) as u8; ps as usize]);
+    }
+    assert_eq!(runtime.block_on(win1.detach_disk("root", disk_cell.clone())), Ok(()));
+    let _ = vmm1.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm1);
+    joined_within(serving1, Duration::from_secs(30)).unwrap();
+
+    // VM 2 attaches the same warm cell (fresh empty BlockDevice tree cache) -> `attach_disk`
+    // pre-warms resident radix-tree nodes, and sequential reads batch multiple nodes per Map IPC.
+    let (backend2, serving2) =
+        versions.serve_fork(versions.version, "hot-batch-vm2", PERSIST_DEADLINE);
+    let vmm2 = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend2,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _p2 = vmm2.serve_maps();
+    let win2 = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(win2.disk("root", disk_cell.clone())), Ok(disk_size));
+    // Give the non-blocking `spawn_disk_tree_warm` task a brief moment to populate the 8 leaves.
+    std::thread::sleep(Duration::from_millis(50));
+
+    let maps_before = vmm2.window_maps.load(std::sync::atomic::Ordering::Relaxed);
+    for n in 0..nodes {
+        assert_eq!(vmm2.read_window(0, n * nb, n * nb + ps), vec![(0x30 + n) as u8; ps as usize]);
+    }
+    let maps_after = vmm2.window_maps.load(std::sync::atomic::Ordering::Relaxed);
+    let maps_sent = maps_after - maps_before;
+    // 8 sequential nodes ramp 1 -> 2 -> 4 -> 1 = at most 4 ToVmm::Map IPCs (strictly < 8).
+    assert!(
+        maps_sent < nodes as usize,
+        "expected sequential hot batching to use fewer than {nodes} Map IPCs, got {maps_sent}"
+    );
+
+    // Per-node discard on a node mapped inside a multi-node batch zeroes ONLY that node while
+    // leaving its neighbours untouched.
+    assert_eq!(runtime.block_on(win2.discard("root", disk_cell.clone(), 4 * nb, nb)), Ok(()));
+    assert_eq!(vmm2.read_window(0, 4 * nb, 4 * nb + ps), vec![0u8; ps as usize]);
+    assert_eq!(vmm2.read_window(0, 3 * nb, 3 * nb + ps), vec![0x33u8; ps as usize]);
+    assert_eq!(vmm2.read_window(0, 5 * nb, 5 * nb + ps), vec![0x35u8; ps as usize]);
+
+    assert_eq!(runtime.block_on(win2.detach_disk("root", disk_cell.clone())), Ok(()));
+    drop(disk_cell);
+    assert_eq!(
+        std::sync::Arc::strong_count(disk_embedded.open_cell()),
+        baseline_refs,
+        "detach_disk must release all OpenCell references after tree warm and hot batching"
+    );
+    let _ = vmm2.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm2);
+    joined_within(serving2, Duration::from_secs(30)).unwrap();
+}
+
+/// board 15747: if a `GUEST_STREAM` (`F_DISK`) connection releases its `Arc<OpenCell>` before the
+/// VM's memory backend detaches or tears down (e.g. concurrent stream close and VMM exit), `Vm` /
+/// `Disk` / `CommitWorker` teardown must drop `BlockDevice` first and close the final `OpenCell`
+/// asynchronously on the Tokio runtime rather than running `OpenCell::drop` synchronously on
+/// `thread 'cladefsd memory'`.
+#[test]
+fn attached_disk_releases_final_open_cell_asynchronously_on_vm_teardown() {
+    use std::os::fd::AsFd;
+    use std::time::Duration;
+
+    let ps = page_size();
+    let versions = Versions::of(&pattern(0x52, (16 * ps) as usize), 0..0);
+    let disk_size: u64 = 1 << 20;
+    let disk_path = versions.dir.path().join("fdisk-async-release");
+
+    let tenant = default_tenant().unwrap();
+    let runtime = tenant.daemon().runtime().handle().clone();
+
+    let disk_cell = std::sync::Arc::new(
+        runtime
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().create_kind(
+                &disk_path,
+                disk_size,
+                cladefs_core::host_cell::CellOf::New(cladefs_core::host_cell::DEFAULT_TENANT),
+                bucket_cell::cell::Kind::Disk,
+            ))
+            .unwrap(),
+    );
+    let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+    disk_cell.on_close(move || {
+        let name = std::thread::current().name().map(str::to_owned);
+        let in_tokio = tokio::runtime::Handle::try_current().is_ok();
+        let _ = closed_tx.send((name, in_tokio));
+    });
+
+    let (backend, serving) =
+        versions.serve_fork(versions.version, "fdisk-async-release-vm", PERSIST_DEADLINE);
+    let vmm = std::sync::Arc::new(FakeVmm::start_with_wp(
+        &backend,
+        versions.size,
+        &[("root", disk_size)],
+    ));
+    let _persisted = vmm.serve_maps();
+    let window = tenant.memory_windows().of(own_pidfd().as_fd()).unwrap().expect("its windows");
+    assert_eq!(runtime.block_on(window.disk("root", disk_cell.clone())), Ok(disk_size));
+
+    // Write page 0 and enqueue an async ordered commit so `CommitWorker` is also active.
+    let base = vmm.window_addr(0, 0) as *mut u8;
+    // SAFETY: `FakeVmm` owns the window mapping and serves UFFD faults.
+    unsafe { std::ptr::write_bytes(base, 0x5B, ps as usize) };
+    assert_eq!(
+        runtime.block_on(window.commit_dirty("root", disk_cell.clone(), vec![0..ps])),
+        Ok(())
+    );
+
+    // Release the caller's `Arc<OpenCell>` BEFORE detaching or stopping the VM, reproducing the
+    // board 15747 race where `Connection` calls `open_cell::release` while `Vm` still holds refs.
+    runtime.block_on(cladefs_core::open_cell::release(disk_cell));
+    assert!(
+        closed_rx.try_recv().is_err(),
+        "OpenCell must still be held open by the attached F_DISK before Vm tears down"
+    );
+
+    // Tear down the VMM without `detach_disk`: `Vm` / `Disk` / `CommitWorker` drop the final
+    // `Arc<OpenCell>` and must close it asynchronously on the Tokio runtime (zero sync drop panic).
+    let _ = vmm.stream.shutdown(std::net::Shutdown::Both);
+    drop(vmm);
+    joined_within(serving, Duration::from_secs(30)).unwrap();
+
+    let (close_thread, closed_in_tokio) = closed_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("attached F_DISK OpenCell must close asynchronously after Vm teardown");
+    assert!(
+        closed_in_tokio,
+        "OpenCell closed synchronously outside Tokio on thread {close_thread:?}"
+    );
+    assert_ne!(
+        close_thread.as_deref(),
+        Some("cladefsd memory"),
+        "OpenCell must not close synchronously on thread 'cladefsd memory'"
+    );
+    assert!(
+        close_thread.as_deref().is_none_or(|n| !n.starts_with("cladefsd disk ")),
+        "OpenCell must not close synchronously on a disk commit pool thread ({close_thread:?})"
+    );
+
+    // Reopen the cell immediately to confirm clean close and durability of the async commit.
+    let reopened_cell = std::sync::Arc::new(
+        runtime
+            .block_on(cladefs_core::open_cell::Opening::here().unwrap().open(&disk_path))
+            .expect("reopen F_DISK cell after asynchronous close"),
+    );
+    let dev = storage_device::DeviceHolder::new(
+        cladefs_fs::OpenCellDevice::new(reopened_cell.clone(), None).unwrap(),
+    );
+    let reopened = block_device::BlockDevice::open(dev, Default::default()).unwrap();
+    let mut got = vec![0u8; ps as usize];
+    assert_eq!(reopened.read(0, &mut got).unwrap(), ps as usize);
+    assert_eq!(got, vec![0x5Bu8; ps as usize]);
+    drop(reopened);
+    runtime.block_on(cladefs_core::open_cell::release(reopened_cell));
 }

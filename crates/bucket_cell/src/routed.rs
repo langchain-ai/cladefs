@@ -299,6 +299,11 @@ impl RoutedBucket<ObjectBucket> {
         self.home.new_objectid().await
     }
 
+    /// Pre-warms the home bucket's object-ID allocator block without consuming an ID (board 15702).
+    pub async fn warm_objectid(&self) -> Result<(), crate::Error> {
+        self.home.warm_objectid().await
+    }
+
     /// Checks conditional write support on the home bucket.
     pub async fn probed(&self, nonce: u64) -> Result<(), String> {
         self.home.probed(nonce).await

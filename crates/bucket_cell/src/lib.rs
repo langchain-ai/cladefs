@@ -26,9 +26,18 @@
 /// to do happens. Nothing without the crate's `failpoints` feature, which `cladefs/failpoints`
 /// turns on.
 macro_rules! failpoint {
-    ($name:literal) => {
-        fail::fail_point!($name, |_| Err($crate::Error::Read(format!("failpoint {}", $name))))
-    };
+    ($name:literal) => {{
+        fail::fail_point!($name, |_| Err($crate::Error::Read(format!("failpoint {}", $name))));
+        #[cfg(all(
+            feature = "full",
+            rewind_cov,
+            target_os = "linux",
+            not(any(test, feature = "testing"))
+        ))]
+        if $crate::buggify::fires_named($name, 0.10) {
+            return Err($crate::Error::Read(format!("buggify failpoint {}", $name)));
+        }
+    }};
 }
 
 // cladefs: tests' features, which a measurement must not have: the fail crate's failpoints, whoever

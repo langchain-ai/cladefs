@@ -40,7 +40,7 @@ impl Rtc {
     }
 
     fn count(&self) -> u32 {
-        (Self::now() + self.offset.load(Ordering::Relaxed)) as u32
+        Self::now().wrapping_add(self.offset.load(Ordering::Relaxed)) as u32
     }
 
     /// The 32-bit register at `offset` in the device's page.
@@ -79,7 +79,9 @@ impl Rtc {
     /// count; the rest (the interrupt's mask and clear) mean nothing here.
     pub(crate) fn write(&self, offset: u64, value: u32) {
         match offset {
-            RTCLR => self.offset.store(i64::from(value) - Self::now(), Ordering::Relaxed),
+            RTCLR => {
+                self.offset.store(i64::from(value).wrapping_sub(Self::now()), Ordering::Relaxed)
+            }
             RTCMR => self.alarm.store(value, Ordering::Relaxed),
             _ => {}
         }
@@ -94,7 +96,6 @@ mod tests {
     /// Restoring an untrusted snapshot whose RTC `offset` is near `i64::MAX` must not panic the
     /// VMM with `attempt to add with overflow` when the guest reads `RTCDR`.
     #[test]
-    #[ignore = "board 15104: Rtc::count panics with i64 overflow on snapshot-restored offset"]
     fn restore_extreme_offset_does_not_panic_on_read() {
         let mut enc = Encoder::default();
         enc.i64(i64::MAX);

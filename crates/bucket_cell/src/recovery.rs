@@ -592,13 +592,38 @@ pub async fn recover_version(
     at: u64,
     ring: &Ring,
 ) -> Result<Recovered, Error> {
+    recover_version_with_head(bucket, cell, None, at, ring).await.map(|(recovered, _)| recovered)
+}
+
+/// Like [`recover_version`], reusing an already-fetched `head` on the first attempt (re-fetching
+/// from `bucket` on restart), probing `layout::checkpoint(cell, at, epoch)` directly before
+/// falling back to listing checkpoints, and returning `(recovered, exact_checkpoint)` where
+/// `exact_checkpoint` is `true` iff the exact checkpoint object for `(cell, at, epoch)` was
+/// loaded directly from `bucket` (board 15702).
+pub async fn recover_version_with_head(
+    bucket: &impl Bucket,
+    cell: CellId,
+    head: Option<&Head>,
+    at: u64,
+    ring: &Ring,
+) -> Result<(Recovered, bool), Error> {
     let checkpoints = Checkpoints::new(bucket, 0).holding(ring);
-    for _ in 0..RESTARTS {
+    for attempt in 0..RESTARTS {
         let mut touched = BTreeSet::new();
-        match state_at(&checkpoints, cell, at, &mut touched, false).await {
+        let initial_head = (attempt == 0).then_some(head).flatten();
+        match state_at_with_head(&checkpoints, cell, at, &mut touched, false, true, initial_head)
+            .await
+        {
             Ok(state) => {
+                let exact_checkpoint = touched.len() == 1
+                    && touched.iter().next().is_some_and(|key| {
+                        matches!(layout::kind(key), layout::Kind::Checkpoint { segment, .. } if segment == at)
+                    });
                 let recovered = State::clone(&state);
-                return Ok(Recovered { state: recovered, head: None, touched, layer: Some(state) });
+                return Ok((
+                    Recovered { state: recovered, head: None, touched, layer: Some(state) },
+                    exact_checkpoint,
+                ));
             }
             Err(Attempt::Restart) => {}
             Err(Attempt::Failed(error)) => return Err(error),
@@ -1332,6 +1357,9 @@ async fn segment_footer(
         tail.open(&keys.of(cell.id))?;
     }
     let footer = placed(&key, layout::decode_segment_footer(tail.footer())?, cell, segment, epoch)?;
+    footer
+        .validate_runs_within(tail.parts.frame.data_len)
+        .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
     Ok(Some((footer, tail.parts.frame.data_len)))
 }
 
@@ -1407,8 +1435,10 @@ async fn state_of_origin<B: Bucket>(
     from: CellId,
     touched: &mut BTreeSet<String>,
 ) -> Result<Arc<State>, Attempt> {
+    // A head naming its own cell as its origin is corrupt; never recurse into `state_at`
+    // (board 14525).
     if origin.parent == from {
-        return state_at(checkpoints, origin.parent, origin.at, touched, false).await;
+        return Err(own_origin(from));
     }
     let key = layout::checkpoint(origin.parent, origin.at, origin.epoch);
     match checkpoints.read_key(&key, origin.parent).await? {
@@ -1429,6 +1459,7 @@ async fn state_of_origin<B: Bucket>(
 ///
 /// cladefs: `kept`, an origin's state a pass keeps ([`recover_at`]), checks the checkpoint at `at`'s
 /// exact key first and uses the pass's listing of the cell ([`Checkpoints::listed`]).
+#[cfg(feature = "full")]
 fn state_at<'a, B: Bucket>(
     checkpoints: &'a Checkpoints<'_, B>,
     cell: CellId,
@@ -1436,14 +1467,34 @@ fn state_at<'a, B: Bucket>(
     touched: &'a mut BTreeSet<String>,
     kept: bool,
 ) -> BucketFuture<'a, Result<Arc<State>, Attempt>> {
+    state_at_with_head(checkpoints, cell, at, touched, kept, kept, None)
+}
+
+fn state_at_with_head<'a, B: Bucket>(
+    checkpoints: &'a Checkpoints<'_, B>,
+    cell: CellId,
+    at: u64,
+    touched: &'a mut BTreeSet<String>,
+    kept: bool,
+    try_exact_checkpoint: bool,
+    initial_head: Option<&'a Head>,
+) -> BucketFuture<'a, Result<Arc<State>, Attempt>> {
     Box::pin(async move {
         let bucket = checkpoints.bucket;
-        // cladefs: no head, no segment named, whatever is kept (board 8543): the cell removed, or
-        // being removed, its checkpoints listed still.
-        let Some(head) = head::get(bucket, cell).await? else {
-            return Err(Attempt::Failed(Error::Lost(layout::head(cell))));
+        let fetched;
+        let head = match initial_head {
+            Some(head) => head,
+            None => {
+                // cladefs: no head, no segment named, whatever is kept (board 8543): the cell
+                // removed, or being removed, its checkpoints listed still.
+                let Some(head) = head::get(bucket, cell).await? else {
+                    return Err(Attempt::Failed(Error::Lost(layout::head(cell))));
+                };
+                fetched = head;
+                &fetched
+            }
         };
-        if kept {
+        if kept || try_exact_checkpoint {
             let Some(epoch) = head.epoch_of(at) else {
                 return Err(Attempt::Failed(Error::Lost(format!(
                     "segment {at} of {cell}",
@@ -1464,7 +1515,7 @@ fn state_at<'a, B: Bucket>(
             }
         }
         let listed = checkpoints.list(cell, kept.then_some(at)).await?;
-        walk(checkpoints, cell, &head, newest_to(&listed, &head, at), at, touched).await
+        walk(checkpoints, cell, head, newest_to(&listed, head, at), at, touched).await
     })
 }
 
@@ -1551,37 +1602,85 @@ pub async fn checkpoint_at(
     at: u64,
     keys: crate::keys::Parents<'_>,
 ) -> Result<(), Error> {
-    let head = head::get(bucket, cell).await?;
-    let Some(epoch) = head.as_ref().and_then(|head| head.epoch_of(at)) else {
+    checkpoint_at_with(bucket, cell, at, keys, None, None).await
+}
+
+/// Like [`checkpoint_at`], reusing an already-fetched `known_head` and/or already-authenticated
+/// `known_state` (at `state.through == Some(at)`), and probing the exact checkpoint key via
+/// `bucket::head` instead of listing all checkpoints of `cell` (board 15702).
+#[cfg(feature = "full")]
+pub(crate) async fn checkpoint_at_with(
+    bucket: &impl Bucket,
+    cell: CellId,
+    at: u64,
+    keys: crate::keys::Parents<'_>,
+    known_head: Option<&Head>,
+    known_state: Option<&Arc<State>>,
+) -> Result<(), Error> {
+    let fetched;
+    let head = match known_head {
+        Some(head) => head,
+        None => {
+            let Some(head) = head::get(bucket, cell).await? else {
+                return Err(Error::Lost(format!(
+                    "segment {at} of {cell}",
+                    at = base32_id::Short(at)
+                )));
+            };
+            fetched = head;
+            &fetched
+        }
+    };
+    let Some(epoch) = head.epoch_of(at) else {
         return Err(Error::Lost(format!("segment {at} of {cell}", at = base32_id::Short(at))));
     };
     let key = layout::checkpoint(cell, at, epoch);
-    let listed = bucket::list(bucket, &layout::checkpoints(cell)).await?;
-    if listed.iter().any(|meta| meta.key == key) {
+    if bucket::head(bucket, &key).await?.is_some() {
         return Ok(());
     }
     let keys = keys.ring(bucket, cell).await?;
-    let checkpoints = Checkpoints::new(bucket, 0).holding(&keys);
-    for _ in 0..RESTARTS {
-        match state_at(&checkpoints, cell, at, &mut BTreeSet::new(), false).await {
-            Ok(state) => {
-                // cladefs: refused, not a panic, for a ring its tenant's keys were forgotten from
-                // meanwhile, revoked in place (board 14744).
-                let encrypting = keys.try_encrypting()?;
-                debug_assert_eq!(encrypting.1.cell, cell.id);
-                let format = layout::format_for_storage(bucket.storage_for(cell).await?);
-                let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format);
-                bucket::create(bucket, &key, checkpoint).await?;
-                return Ok(());
+    let state = match known_state.filter(|state| state.through == Some(at)) {
+        Some(state) => Arc::clone(state),
+        None => {
+            let checkpoints = Checkpoints::new(bucket, 0).holding(&keys);
+            let mut recovered = None;
+            for attempt in 0..RESTARTS {
+                let initial_head = (attempt == 0).then_some(head);
+                match state_at_with_head(
+                    &checkpoints,
+                    cell,
+                    at,
+                    &mut BTreeSet::new(),
+                    false,
+                    false,
+                    initial_head,
+                )
+                .await
+                {
+                    Ok(state) => {
+                        recovered = Some(state);
+                        break;
+                    }
+                    Err(Attempt::Restart) => {}
+                    Err(Attempt::Failed(error)) => return Err(error),
+                }
             }
-            Err(Attempt::Restart) => {}
-            Err(Attempt::Failed(error)) => return Err(error),
+            recovered.ok_or_else(|| {
+                Error::Lost(format!(
+                    "cell {cell} at {at}: what its recovery starts from keeps going",
+                    at = base32_id::Short(at)
+                ))
+            })?
         }
-    }
-    Err(Error::Lost(format!(
-        "cell {cell} at {at}: what its recovery starts from keeps going",
-        at = base32_id::Short(at)
-    )))
+    };
+    // cladefs: refused, not a panic, for a ring its tenant's keys were forgotten from
+    // meanwhile, revoked in place (board 14744).
+    let encrypting = keys.try_encrypting()?;
+    debug_assert_eq!(encrypting.1.cell, cell.id);
+    let format = layout::format_for_storage(bucket.storage_for(cell).await?);
+    let (checkpoint, _) = crate::checkpoint::encode_kept_as(&state, encrypting, format);
+    bucket::create(bucket, &key, checkpoint).await?;
+    Ok(())
 }
 
 /// What `failed` gives, a recovery of `cell` that found no checkpoint of it up to its segment
@@ -2156,7 +2255,6 @@ mod tests {
     /// the bucket's, before any MAC: what one who can write the disk or the bucket, holding no key,
     /// halts. AGENTS.md: the decoder refuses "an extent of the last sequence".
     #[test]
-    #[ignore = "board 14727: segment footers are decoded unchecked; a free of the last sequence panics replay"]
     fn footers_naming_the_last_sequence_are_refused_as_decoded() {
         let cell = test_cell(1);
         let footer = layout::Footer {
@@ -2181,6 +2279,75 @@ mod tests {
             matches!(decoded, Err(_)),
             "a footer freeing an extent of the last sequence decoded; its replay panicked: {replayed:?}"
         );
+    }
+
+    /// Boards 14713, 14727: footers at edge values (`0`, `1`, `u64::MAX - 1`, `u64::MAX`, sums at
+    /// and past `u64::MAX`) either fail decode as `Corrupt` or replay cleanly without panicking;
+    /// `segment_footer` rejects runs past `data_len`, and `decode_own_extent_footer` rejects
+    /// `u64::MAX`.
+    #[test]
+    fn footers_at_edges_decode_and_replay_without_panicking() {
+        let cell = test_cell(1);
+        // Own-extent footer rejects last sequence, accepts u64::MAX - 1.
+        let own_ok = ExtentId::new(cell.id, u64::MAX - 1);
+        assert_eq!(
+            layout::decode_own_extent_footer(&layout::own_extent_footer(own_ok)).unwrap(),
+            own_ok
+        );
+        let own_bad = ExtentId::new(cell.id, u64::MAX);
+        assert!(matches!(
+            layout::decode_own_extent_footer(&layout::own_extent_footer(own_bad)),
+            Err(Error::Corrupt(_))
+        ));
+
+        // Edge footers through decode + State::apply_contents + Chain::admit.
+        let edge_seqs = [0u64, 1, u64::MAX - 1, u64::MAX];
+        for seg in edge_seqs {
+            for seq in edge_seqs {
+                let footer = layout::Footer {
+                    cell,
+                    segment: seg,
+                    epoch: 1,
+                    contents: layout::Contents {
+                        commits: vec![layout::tag(1, 1)],
+                        extents: vec![(ExtentId::new(cell.id, seq), 0, 4096)],
+                        own: vec![(seq, 4096)],
+                        frees: vec![ExtentId::new(cell.id, seq)],
+                        ..layout::Contents::default()
+                    },
+                };
+                let decoded =
+                    layout::decode_segment_footer(&layout::encode_segment_footer(&footer));
+                let should_succeed = seg != u64::MAX && seq != u64::MAX;
+                assert_eq!(decoded.is_ok(), should_succeed, "seg={seg} seq={seq}: {decoded:?}");
+                if let Ok(decoded) = decoded {
+                    let mut state = State::new(cell);
+                    state.apply_contents(decoded.segment, decoded.epoch, &decoded.contents);
+                    let chain = layout::Chain::new(cell, 1, decoded.segment, 0);
+                    assert!(chain.admit(&decoded).is_ok());
+                }
+            }
+        }
+
+        // `segment_footer` refuses a segment whose run extends past its frame `data_len`.
+        let bucket = crate::testing::Direct(SimBucket::new());
+        let key = layout::segment(cell, 0, 1);
+        let bad_oob = layout::Footer {
+            cell,
+            segment: 0,
+            epoch: 1,
+            contents: layout::Contents {
+                extents: vec![(ExtentId::new(cell.id, 1), 64, 64)],
+                ..layout::Contents::default()
+            },
+        };
+        let bytes = layout::Segment { data: vec![0u8; 64], footer: bad_oob }
+            .encode(crate::testing::encrypting(cell));
+        futures::executor::block_on(bucket.put(&key, bytes.into(), crate::bucket::PutMode::Create))
+            .unwrap();
+        let res =
+            futures::executor::block_on(segment_footer((&bucket, &Ring::keyless()), cell, 0, 1));
+        assert!(matches!(res, Err(Error::Corrupt(_))), "expected Corrupt for OOB run, got {res:?}");
     }
 
     /// TASK-453: a map of extents made of another, `rebased`, holds no more of the heap past the
@@ -3020,6 +3187,175 @@ mod tests {
                 "recover_keys must reject an untrusted checkpoint with through == Some(u64::MAX) \
                  as Corrupt instead of overflowing/wrapping `through + 1` (got {:?})",
                 res.err()
+            );
+        });
+    }
+
+    /// Board 14525: a crafted or corrupt head naming its own cell as its origin must be rejected
+    /// as `Corrupt` at `Head::decode` and must never recurse without bound in `recovery.rs`.
+    #[test]
+    fn self_origin_head_is_refused_without_recursion() {
+        futures::executor::block_on(async {
+            let bucket = ObjectBucket::new(Arc::new(InMemory::new()), "");
+            let cell = test_cell(25);
+            let self_origin = Origin { parent: cell, at: 0, epoch: 1 };
+            for made in [
+                crate::record::Made::Clone(self_origin),
+                crate::record::Made::Forking { origin: self_origin, version: 1 },
+            ] {
+                let mut head = Head::of(made, 1);
+                head.epoch = 1;
+                let bytes = layout::encode(&head);
+                let decoded = Head::decode(cell, &bytes);
+                assert!(
+                    matches!(decoded, Err(Error::Corrupt(_))),
+                    "Head::decode must reject self-origin head {made:?} as Corrupt (got {decoded:?})"
+                );
+
+                crate::bucket::Bucket::put(
+                    &bucket,
+                    &layout::head(cell),
+                    bytes.into(),
+                    crate::bucket::PutMode::Overwrite,
+                )
+                .await
+                .unwrap();
+
+                let checkpoints = Checkpoints::new(&bucket, 1);
+                let direct =
+                    state_of_origin(&checkpoints, self_origin, cell, &mut BTreeSet::new()).await;
+                assert!(
+                    matches!(direct, Err(Attempt::Failed(Error::Corrupt(_)))),
+                    "state_of_origin must reject self-origin without recursing"
+                );
+                let recovered = recover_keys(&checkpoints, cell, None).await;
+                assert!(
+                    matches!(recovered, Err(Error::Corrupt(_))),
+                    "recover_keys must reject self-origin head as Corrupt (got {:?})",
+                    recovered.err()
+                );
+            }
+        });
+    }
+
+    /// Board 15702: `recover_version_with_head` reuses the already-fetched head and probes the
+    /// exact checkpoint key directly (0 LISTs, 0 extra head GETs), and `checkpoint_at_with` reuses
+    /// both `known_head` and `known_state` (and probes via `HEAD`, never `LIST`).
+    #[test]
+    fn recover_version_with_head_and_checkpoint_at_with_avoid_redundant_gets_and_lists() {
+        futures::executor::block_on(async {
+            let memory = Arc::new(InMemory::new());
+            let setup = Arc::new(ObjectBucket::new(memory.clone(), ""));
+            let cell = test_cell(23);
+            lifecycle::create(&*setup, cell, 0).await.unwrap();
+            let writer = Writer::open(setup.clone(), cell, 1, 0).await.unwrap();
+            let mut chain = writer.chain();
+            let seg0 = SegmentBuilder::from(Commit {
+                tag: chain.tag(1),
+                root: Some(b"v1-root".to_vec()),
+                ..Commit::default()
+            })
+            .close(&mut chain)
+            .frame(writer.keys().encrypting());
+            let at = writer.add_segment(seg0).unwrap();
+            writer.upload(at).await.unwrap();
+            writer.acknowledge().await.unwrap();
+            let head = crate::head::get(&ObjectBucket::new(memory.clone(), ""), cell)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // 1) Before any checkpoint exists: `recover_version_with_head` falls back to walk and
+            // reports `exact_checkpoint == false`.
+            let cold_bucket = ObjectBucket::new(memory.clone(), "");
+            let (recovered, exact_before) =
+                recover_version_with_head(&cold_bucket, cell, Some(&head), at, writer.keys())
+                    .await
+                    .unwrap();
+            assert!(!exact_before);
+            assert_eq!(recovered.state.root.as_deref(), Some(b"v1-root".as_slice()));
+            let state_arc = recovered.layer.unwrap();
+
+            // 2) `checkpoint_at_with` with `known_head` + `known_state` writes the checkpoint
+            // using 1 HEAD + 1 PUT (0 GETs, 0 LISTs).
+            let cp_writer = ObjectBucket::new(memory.clone(), "");
+            let before_cp = cp_writer.stats();
+            checkpoint_at_with(
+                &cp_writer,
+                cell,
+                at,
+                crate::keys::Parents::Held(writer.keys()),
+                Some(&head),
+                Some(&state_arc),
+            )
+            .await
+            .unwrap();
+            let after_cp = cp_writer.stats();
+            assert_eq!(
+                after_cp.requests[crate::object_bucket::Request::List as usize]
+                    - before_cp.requests[crate::object_bucket::Request::List as usize],
+                0,
+                "checkpoint_at_with must probe via HEAD, never LIST"
+            );
+            assert_eq!(
+                after_cp.requests[crate::object_bucket::Request::Get as usize]
+                    - before_cp.requests[crate::object_bucket::Request::Get as usize],
+                0,
+                "checkpoint_at_with with known_head + known_state must not re-GET head or segments"
+            );
+
+            // 3) Once the checkpoint exists: `recover_version_with_head` takes 1 GET, 0 LISTs,
+            // and reports `exact_checkpoint == true`.
+            let warm_cp = ObjectBucket::new(memory.clone(), "");
+            let before_rec = warm_cp.stats();
+            let (recovered2, exact_after) =
+                recover_version_with_head(&warm_cp, cell, Some(&head), at, writer.keys())
+                    .await
+                    .unwrap();
+            let after_rec = warm_cp.stats();
+            assert!(exact_after);
+            assert_eq!(recovered2.state.root.as_deref(), Some(b"v1-root".as_slice()));
+            assert_eq!(
+                after_rec.requests[crate::object_bucket::Request::List as usize]
+                    - before_rec.requests[crate::object_bucket::Request::List as usize],
+                0,
+                "recover_version_with_head must hit direct checkpoint GET without LIST"
+            );
+            assert_eq!(
+                after_rec.requests[crate::object_bucket::Request::Get as usize]
+                    - before_rec.requests[crate::object_bucket::Request::Get as usize],
+                1,
+                "recover_version_with_head with Some(&head) must perform exactly 1 GET"
+            );
+
+            // 4) `checkpoint_at_with` when checkpoint already exists: 1 HEAD, 0 GETs, 0 LISTs, 0 PUTs.
+            let check_only = ObjectBucket::new(memory.clone(), "");
+            let before_chk = check_only.stats();
+            checkpoint_at_with(
+                &check_only,
+                cell,
+                at,
+                crate::keys::Parents::Held(writer.keys()),
+                Some(&head),
+                Some(&state_arc),
+            )
+            .await
+            .unwrap();
+            let after_chk = check_only.stats();
+            assert_eq!(
+                after_chk.requests[crate::object_bucket::Request::List as usize]
+                    - before_chk.requests[crate::object_bucket::Request::List as usize],
+                0
+            );
+            assert_eq!(
+                after_chk.requests[crate::object_bucket::Request::Get as usize]
+                    - before_chk.requests[crate::object_bucket::Request::Get as usize],
+                0
+            );
+            assert_eq!(
+                after_chk.requests[crate::object_bucket::Request::Create as usize]
+                    - before_chk.requests[crate::object_bucket::Request::Create as usize],
+                0
             );
         });
     }

@@ -201,29 +201,124 @@ impl EvictionIndex {
     }
 }
 
+/// Indexed table of cached extents by `(ArenaId, ExtentId)`, paired with a secondary index of
+/// non-default (tenant) arenas currently holding each `ExtentId` so public-hit checks are O(1)
+/// and public promotion visits only arenas that actually hold a copy (board 14750, hotbed review
+/// 409 #2505).
+#[derive(Default)]
+struct ExtentsIndex {
+    entries: HashMap<(ArenaId, ExtentId), Cached>,
+    /// For every `ExtentId` currently cached in at least one non-default (tenant) arena, the exact
+    /// set of tenant arenas holding it. Always kept in sync with `entries`.
+    tenant_copies: HashMap<ExtentId, BTreeSet<ArenaId>>,
+}
+
+impl ExtentsIndex {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn contains_key(&self, key: &(ArenaId, ExtentId)) -> bool {
+        self.entries.contains_key(key)
+    }
+
+    fn get(&self, key: &(ArenaId, ExtentId)) -> Option<&Cached> {
+        self.entries.get(key)
+    }
+
+    fn get_mut(&mut self, key: &(ArenaId, ExtentId)) -> Option<&mut Cached> {
+        self.entries.get_mut(key)
+    }
+
+    fn iter(&self) -> std::collections::hash_map::Iter<'_, (ArenaId, ExtentId), Cached> {
+        self.entries.iter()
+    }
+
+    fn values(&self) -> std::collections::hash_map::Values<'_, (ArenaId, ExtentId), Cached> {
+        self.entries.values()
+    }
+
+    #[cfg(test)]
+    fn keys(&self) -> std::collections::hash_map::Keys<'_, (ArenaId, ExtentId), Cached> {
+        self.entries.keys()
+    }
+
+    fn insert(&mut self, key: (ArenaId, ExtentId), value: Cached) -> Option<Cached> {
+        let prev = self.entries.insert(key, value);
+        if key.0 != ArenaId::DEFAULT && prev.is_none() {
+            self.tenant_copies.entry(key.1).or_default().insert(key.0);
+        }
+        prev
+    }
+
+    fn remove(&mut self, key: &(ArenaId, ExtentId)) -> Option<Cached> {
+        let removed = self.entries.remove(key)?;
+        if key.0 != ArenaId::DEFAULT
+            && let Some(arenas) = self.tenant_copies.get_mut(&key.1)
+        {
+            arenas.remove(&key.0);
+            if arenas.is_empty() {
+                self.tenant_copies.remove(&key.1);
+            }
+        }
+        Some(removed)
+    }
+
+    /// Removes and returns every entry belonging to `arena`.
+    fn remove_arena(&mut self, arena: ArenaId) -> Vec<Cached> {
+        let mut removed = Vec::new();
+        for ((of, extent), cached) in self.entries.extract_if(|(of, _), _| *of == arena) {
+            if of != ArenaId::DEFAULT
+                && let Some(arenas) = self.tenant_copies.get_mut(&extent)
+            {
+                arenas.remove(&of);
+                if arenas.is_empty() {
+                    self.tenant_copies.remove(&extent);
+                }
+            }
+            removed.push(cached);
+        }
+        removed
+    }
+
+    /// O(1) check for whether any non-default (tenant) arena currently holds `extent`.
+    fn has_tenant_copies(&self, extent: ExtentId) -> bool {
+        self.tenant_copies.contains_key(&extent)
+    }
+
+    /// Removes and returns all non-default (tenant) arena copies of `extent` in O(copies).
+    fn take_tenant_copies(&mut self, extent: ExtentId) -> Vec<Cached> {
+        let Some(arenas) = self.tenant_copies.remove(&extent) else {
+            return Vec::new();
+        };
+        arenas.into_iter().filter_map(|arena| self.entries.remove(&(arena, extent))).collect()
+    }
+}
+
 /// Explicit per-host cache of sealed extents (see the module docs, board 10962): its pager's
 /// threads, which read their pages from the cells, and the extents, by arena and ID.
 pub struct ExtentCache {
     /// Physical memory slabs this cache allocates parts in.
     slabs: Arc<slabs::HostSlabs>,
-    /// Dedicated pager runtime (`"cladefs pager"`, [`PAGER_THREADS`] workers), kept separate from
+    /// Worker thread count chosen for this host's `cladefs pager` runtime at construction time
+    /// Worker thread count for this host's `cladefs pager` runtime (board 15560, board 15645).
+    pager_threads: AtomicUsize,
+    /// Dedicated pager runtime (`"cladefs pager"`, `pager_threads` workers), kept separate from
     /// `cladefsd::Daemon`'s consolidated runtime for DAX page-in latency isolation (board 10774):
     /// page-ins execute synchronous disk reads, zstd decompression, and `slab.write` directly on
-    /// pager workers and size `buffers` to `PAGER_THREADS`. Lazily initialized on first page-in;
+    /// pager workers and size `buffers` to `pager_threads`. Lazily initialized on first page-in;
     /// under Shuttle, never initialized (`spawn_page_in` uses Shuttle's tasks).
     #[cfg_attr(feature = "shuttle", allow(dead_code))]
     pager: OnceLock<tokio::runtime::Runtime>,
-    /// By the arena their pages are of (TASK-43), and their IDs. Every tenant's, which a panic
-    /// holding aborts the daemon (`local_cell::shared`, TASK-149.24); as do the others here.
-    extents: SharedLock<Mutex<HashMap<(ArenaId, ExtentId), Cached>>>,
+    /// By the arena their pages are of (TASK-43), and their IDs, with a secondary index of
+    /// non-default arena copies per extent. Every tenant's, which a panic holding aborts the
+    /// daemon (`local_cell::shared`, TASK-149.24); as do the others here.
+    extents: SharedLock<Mutex<ExtentsIndex>>,
     /// Ordered index of resident extents (`present > 0`) for O(log N) relief eviction without
     /// scanning or locking every cached extent (board 12315). Pure leaf lock.
     eviction: SharedLock<Mutex<EvictionIndex>>,
     /// Monotonic unique ID per `CachedExtent` instance in [`Self::eviction`].
     next_eviction_id: AtomicU64,
-    /// The arenas but the default that extents were cached of, to look for an extent's copy in,
-    /// taken after `extents` (TASK-234).
-    arenas: SharedLock<Mutex<HashSet<ArenaId>>>,
     /// The cache's clock, which counts the extents asked for.
     clock: AtomicU64,
     /// Monotonic milliseconds advanced by the memory governor using real wall-clock `Instant`
@@ -270,13 +365,15 @@ pub struct ExtentCache {
 
 impl ExtentCache {
     pub fn new(slabs: Arc<slabs::HostSlabs>) -> Arc<Self> {
+        let pager_threads = pager_threads();
+        buffers::note_pager_threads(pager_threads);
         Arc::new(Self {
             slabs,
+            pager_threads: AtomicUsize::new(pager_threads),
             pager: OnceLock::new(),
             extents: SharedLock::new("extent cache", Mutex::default()),
             eviction: SharedLock::new("extent cache eviction", Mutex::default()),
             next_eviction_id: AtomicU64::new(1),
-            arenas: SharedLock::new("extent cache arenas", Mutex::default()),
             clock: AtomicU64::new(0),
             clock_ms: AtomicU64::new(1),
             refaults: AtomicU64::new(0),
@@ -316,6 +413,9 @@ impl ExtentCache {
         for cached in extents.values() {
             let holders = cached.holders.0.with(Mutex::lock);
             for holder in holders.list.iter() {
+                if holder.swap_hold.is_some() && !holder.is_open() {
+                    continue;
+                }
                 cells.push(holder.cell);
             }
         }
@@ -328,11 +428,25 @@ impl ExtentCache {
         windows.iter().filter_map(Weak::upgrade).collect()
     }
 
+    /// Configures the worker thread count for this host's `cladefs pager` runtime (from TOML
+    /// `[daemon].pager_threads`, clamped to `1..=64`). Must be called before the pager runtime
+    /// starts.
+    pub fn set_pager_threads(&self, threads: usize) {
+        let clamped = threads.clamp(1, 64);
+        self.pager_threads.store(clamped, Ordering::Relaxed);
+        buffers::note_pager_threads(clamped);
+    }
+
+    /// Worker thread count chosen for this host's `cladefs pager` runtime (board 15560).
+    pub fn pager_threads(&self) -> usize {
+        self.pager_threads.load(Ordering::Relaxed)
+    }
+
     #[cfg(not(feature = "shuttle"))]
     fn pager(&self) -> &tokio::runtime::Runtime {
         self.pager.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(pager_threads())
+                .worker_threads(self.pager_threads())
                 .thread_name("cladefs pager")
                 // cladefs: for page-ins waiting for memory (`CachedExtent::read_pages`, board 5662).
                 .enable_all()
@@ -382,6 +496,7 @@ impl Default for Holders {
 
 /// A cell a cached extent's pages are read from, and its object storage, which holds them if the
 /// cell holds them without their data.
+#[derive(Clone)]
 struct Holder {
     /// Its cell ID, kept so `Holders::forget` still identifies and evicts extents cached by a
     /// store that has since closed (TASK-601, board 2598, board 2704).
@@ -437,9 +552,10 @@ impl Holders {
         let mut state = self.0.with(Mutex::lock);
         state.list.retain(|holder| {
             if holder.swap_hold.is_some() {
-                // Drop dead swap holds and supersede any active swap hold for the same cell now
-                // that its real `LocalCell` is open again (review 300 finding 1751).
-                holder.is_open() && holder.cell != cell
+                // Keep all live swap holds (including for `cell` itself: `handle_swap` acquires a
+                // `SwapHold` before closing its `LocalCell`, so a concurrent `add` must not wipe
+                // the live token before `LocalCell` drops; hotbed review 409 #2502).
+                holder.is_open()
             } else {
                 holder.is_open() || holder.cell != cell
             }
@@ -479,11 +595,58 @@ impl Holders {
         state.list.retain(|holder| holder.swap_hold.is_none() || holder.is_open());
     }
 
-    /// Adds those of `other` open still, as [`Holders::add`] does.
-    fn adopt(&self, other: &Holders) {
-        for (local, fetcher) in other.open() {
-            self.add(&local, fetcher.as_ref());
+    /// Adopts all open holders, active swap holds, closed-holder history, and `closed_overflow`
+    /// from `others` in O(|self| + sum(|other|)) time using hash indexes while preserving read
+    /// order, distinct live swap tokens (even alongside a live `LocalCell` for the same cell), and
+    /// bounded closed-holder history (hotbed review 408 #2497, review 409 #2502, review 410 #2518).
+    fn adopt_all(&self, others: &[&Holders]) {
+        let mut incoming_lists = Vec::with_capacity(others.len());
+        let mut incoming_overflow = false;
+        let mut incoming_count = 0usize;
+        for other in others {
+            let state = other.0.with(Mutex::lock);
+            incoming_overflow |= state.closed_overflow;
+            incoming_count += state.list.len();
+            incoming_lists.push(state.list.clone());
         }
+        let mut state = self.0.with(Mutex::lock);
+        state.closed_overflow |= incoming_overflow;
+        let total = state.list.len() + incoming_count;
+        // Classify each holder once (single `strong_count()` read) so a cell closing mid-adoption
+        // cannot be skipped from both `merged` and `closed_buf` (hotbed review 414 #2553).
+        let mut retained_live_local_cells: HashSet<crate::CellId> = HashSet::new();
+        let mut seen_locals: HashSet<usize> = HashSet::new();
+        let mut seen_swaps: HashSet<(crate::CellId, usize)> = HashSet::new();
+        let mut seen_closed_cells: HashSet<crate::CellId> = HashSet::new();
+        let mut merged: Vec<Holder> = Vec::with_capacity(total);
+        let mut closed_buf: Vec<Holder> = Vec::new();
+        let existing = std::mem::take(&mut state.list);
+        for holder in existing.into_iter().chain(incoming_lists.into_iter().flatten()) {
+            if let Some(swap) = &holder.swap_hold {
+                if swap.strong_count() == 0 {
+                    continue;
+                }
+                if seen_swaps.insert((holder.cell, swap.as_ptr() as usize)) {
+                    merged.push(holder);
+                }
+            } else if holder.local.strong_count() > 0 {
+                retained_live_local_cells.insert(holder.cell);
+                if seen_locals.insert(holder.local.as_ptr() as usize) {
+                    merged.push(holder);
+                }
+            } else if seen_closed_cells.insert(holder.cell) {
+                closed_buf.push(holder);
+            }
+        }
+        closed_buf.retain(|holder| !retained_live_local_cells.contains(&holder.cell));
+        if closed_buf.len() > MAX_CLOSED_HOLDERS {
+            let skip = closed_buf.len() - MAX_CLOSED_HOLDERS;
+            merged.extend(closed_buf.into_iter().skip(skip));
+            state.closed_overflow = true;
+        } else {
+            merged.extend(closed_buf);
+        }
+        state.list = merged;
     }
 
     /// Those open still, in the order they asked, with their object storage.
@@ -507,6 +670,11 @@ impl Holders {
         let mut forgot = false;
         let mut state = self.0.with(Mutex::lock);
         state.list.retain(|holder| {
+            // Drop dead swap holds before matching `scope` so an expired adopted swap hold never
+            // acts as a closed holder (hotbed review 408 #2497).
+            if holder.swap_hold.is_some() && !holder.is_open() {
+                return false;
+            }
             if scope(holder.cell) {
                 forgot = true;
                 return false;
@@ -577,16 +745,12 @@ pub fn pager_threads_for(cpus: usize, env_override: Option<&str>) -> usize {
     (cpus / 2).clamp(PAGER_THREADS, PAGER_THREADS_MAX)
 }
 
-/// Worker thread count chosen for the `cladefs pager` Tokio runtime on this host, cached once for
-/// fast lookup in `buffers::Buffer::drop` and `cladefsd::process::page_ins_budget` (board 15560).
+/// Default worker thread count chosen for the `cladefs pager` Tokio runtime on this host
+/// (board 15560, board 15645). Override via TOML `[daemon].pager_threads` (`ExtentCache::set_pager_threads`).
 pub fn pager_threads() -> usize {
-    static THREADS: OnceLock<usize> = OnceLock::new();
-    *THREADS.get_or_init(|| {
-        let cpus =
-            std::thread::available_parallelism().map_or(PAGER_THREADS, std::num::NonZeroUsize::get);
-        let override_val = node_local::env::var("CLADEFSD_PAGER_THREADS").ok();
-        pager_threads_for(cpus, override_val.as_deref())
-    })
+    let cpus =
+        std::thread::available_parallelism().map_or(PAGER_THREADS, std::num::NonZeroUsize::get);
+    pager_threads_for(cpus, None)
 }
 
 /// cladefs: how long a page-in that found no page, the host's memory full, waits before it tries
@@ -792,8 +956,7 @@ impl ExtentCache {
     pub fn evict_arena(&self, arena: ArenaId) {
         let evicted: Vec<Cached> = {
             let mut extents = self.extents.with(Mutex::lock);
-            self.arenas.with(Mutex::lock).remove(&arena);
-            extents.extract_if(|(of, _), _| *of == arena).map(|(_, cached)| cached).collect()
+            extents.remove_arena(arena)
         };
         drop(evicted);
         for window in self.live_windows() {
@@ -850,8 +1013,12 @@ impl ExtentCache {
             placed.iter().filter(|cached| !cached.is_revoked()).collect();
         let extents = self.extents.with(Mutex::lock);
         for cached in candidates {
-            if let Some(entry) = extents.get(&(cached.arena, cached.extent))
-                && Arc::ptr_eq(&entry.extent, cached)
+            // Follow `promoted_to` if `cached` was promoted from a tenant arena to the default
+            // arena so swap holds still attach to the live indexed entry (hotbed review 408
+            // #2497).
+            let current = cached.current();
+            if let Some(entry) = extents.get(&(current.arena, current.extent))
+                && Arc::ptr_eq(&entry.extent, &current)
             {
                 entry.holders.add_swap_hold(cell, &token);
                 held.push(Arc::downgrade(&entry.holders));
@@ -871,14 +1038,38 @@ impl ExtentCache {
         len: u64,
     ) -> Result<Arc<CachedExtent>> {
         let (found, moved) = self.cache_now(local, cached_in, fetcher, extent, len);
-        if let Some(from) = moved {
-            // What of it the tenant's arena holds, moved before the caller maps it, so that its MAP
-            // maps those pages: moved as asked for, each was a fault of the guest's, and the first
-            // sandbox's cold read of the Linux tree took 13.7 s, paging nothing in, 4,422 faults,
-            // against the next sandbox's 5.7 s and none (GCE r991).
-            for page in from.present_parts() {
-                if let Err(errno) = found.clone().bring_in(page).await {
+        if !moved.is_empty() {
+            // What of it any promoted tenant arena holds, moved before the caller maps it, so that
+            // its MAP maps those pages: moved as asked for, each was a fault of the guest's, and
+            // the first sandbox's cold read of the Linux tree took 13.7 s, paging nothing in,
+            // 4,422 faults, against the next sandbox's 5.7 s and none (GCE r991). Collect EVERY
+            // destination part overlapping any resident source part so differing part phases
+            // between tenant and default copies migrate the full range before eviction (board
+            // 14750, hotbed review 414 #2556).
+            let mut dst_pages: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+            for from in &moved {
+                for src_range in from.present_page_ranges() {
+                    for dst_part in found.parts_of(src_range) {
+                        dst_pages.insert(found.part_pages(dst_part).start);
+                    }
+                }
+            }
+            for page in &dst_pages {
+                if let Err(errno) = found.clone().bring_in(*page).await {
                     log::warn!("cladefs: moving {:?}'s page {page}: {errno:?}", found.extent);
+                }
+            }
+            // Evict each resident source part from `moved` once every overlapping destination part
+            // in `found` is `Present` (covers both pre-existing `found` parts and straddling part
+            // phases; hotbed review 408 #2495/#2498, review 410 #2519/#2520, review 414 #2556).
+            for from in &moved {
+                for src_range in from.present_page_ranges() {
+                    if found.all_parts_present(src_range.clone()) {
+                        from.evict_pages(src_range);
+                    }
+                }
+                if from.present.load(Ordering::SeqCst) == 0 {
+                    found.release_promoted_resident(from.eviction_id);
                 }
             }
         }
@@ -893,33 +1084,57 @@ impl ExtentCache {
         fetcher: Option<Arc<crate::bucket::HostFetcher>>,
         extent: ExtentId,
         len: u64,
-    ) -> (Arc<CachedExtent>, Option<Arc<CachedExtent>>) {
+    ) -> (Arc<CachedExtent>, Vec<Arc<CachedExtent>>) {
+        self.cache_now_inner(local, cached_in, fetcher, extent, len, true)
+            .expect("cache_now_inner with allow_promote=true never returns None")
+    }
+
+    /// Atomic single-lock implementation of [`Self::cache_now`] and [`Self::cached_for_lookahead`]:
+    /// when `allow_promote` is `false`, returns `None` under the `self.extents` lock if inserting
+    /// `CachedIn::Public` would need to promote an existing tenant copy (review 389 finding 2358).
+    fn cache_now_inner(
+        self: &Arc<Self>,
+        local: &Arc<LocalCell<HostDir>>,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+        len: u64,
+        allow_promote: bool,
+    ) -> Option<(Arc<CachedExtent>, Vec<Arc<CachedExtent>>)> {
         let mut extents = self.extents.with(Mutex::lock);
         let key = held_key(&extents, cached_in.arena(), extent);
-        let mut moved = None;
+        let mut moved = Vec::new();
+        let mut promoted_others = Vec::new();
+        if let CachedIn::Public(reach) = &cached_in {
+            // Every tenant arena's copy of this extent moves to the default arena even when a
+            // default-arena entry already existed from an arena-less private fork (TASK-234,
+            // board 14750, hotbed review 408 #2495, review 409 #2505 — O(1) hit check).
+            assert_eq!(reach.extent(), extent, "a tenant's copy moved for another extent");
+            if !allow_promote {
+                if extents.has_tenant_copies(extent) {
+                    return None;
+                }
+            } else {
+                promoted_others = extents.take_tenant_copies(extent);
+            }
+        }
         if !extents.contains_key(&key) {
             let holders = Arc::new(Holders::default());
             let stored = StoredExtent::new(holders.clone(), local, extent);
-            let mut contents: Box<dyn Contents> = Box::new(stored);
-            if let CachedIn::Public(reach) = &cached_in {
-                // A tenant's copy, which moves here (TASK-234): of this extent alone.
-                assert_eq!(reach.extent(), extent, "a tenant's copy moved for another extent");
-                let arenas = self.arenas.with(Mutex::lock);
-                let other = arenas.iter().find_map(|of| extents.remove(&(*of, extent)));
-                if let Some(other) = other {
-                    holders.adopt(&other.holders);
-                    moved = Some(other.extent.clone());
-                    let revoke_from = Arc::downgrade(&other.extent);
-                    let from = SharedLock::new("promoted extent", Mutex::new(Some(other.extent)));
-                    contents = Box::new(Promoted { from, revoke_from, stored: contents });
-                }
-            } else if key.0 != ArenaId::DEFAULT {
-                self.arenas.with(Mutex::lock).insert(key.0);
-            }
-            let new = Arc::new(CachedExtent::new_on(self, key.0, extent, contents, len));
+            let new = Arc::new(CachedExtent::new_on(self, key.0, extent, Box::new(stored), len));
             extents.insert(key, Cached { extent: new, holders });
         }
         let cached = extents.get_mut(&key).expect("cached");
+        if !promoted_others.is_empty() {
+            let other_holders: Vec<&Holders> =
+                promoted_others.iter().map(|other| other.holders.as_ref()).collect();
+            cached.holders.adopt_all(&other_holders);
+            for other in promoted_others {
+                let _ = other.extent.promoted_to.set(Arc::downgrade(&cached.extent));
+                moved.push(other.extent);
+            }
+            cached.extent.attach_promoted(&moved);
+        }
         cached.extent.used();
         cached.holders.add(local, fetcher.as_ref());
         let found = cached.extent.clone();
@@ -934,7 +1149,7 @@ impl ExtentCache {
         drop(extents);
         // Freed past the cache's lock. Mark trimmed idle extents' slabs as `listed` before
         // dropping so a concurrent trim racing with an events-gap spare sweep cannot park
-        // unpunched slabs in arena spares, without revoking or evicting any live `Promoted::from`
+        // unpunched slabs in arena spares, without revoking or evicting any live promoted
         // tenant source still pinned by a VM (review 293 #1704, review 294 #1713).
         if let Some(gone) = gone {
             for cached in &gone {
@@ -942,16 +1157,17 @@ impl ExtentCache {
             }
             drop(gone);
         }
-        if let Some(from) = &moved {
-            // The tenant's windows map it from here from now on, and nothing of the copy: a fault on
-            // it would read it in again. Past the cache's lock, which no window's is taken under.
+        for from in &moved {
+            // Every promoted tenant's windows map it from here from now on, and nothing of the
+            // old copy: a fault on it would read it in again. Past the cache's lock, which no
+            // window's is taken under (board 14750).
             let (from_source, to_source): (Arc<dyn Source>, Arc<dyn Source>) =
                 (from.clone(), found.clone());
             for window in from.windows() {
                 window.rebind(&from_source, to_source.clone());
             }
         }
-        (found, moved)
+        Some((found, moved))
     }
 
     #[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
@@ -965,6 +1181,46 @@ impl ExtentCache {
     pub fn find(&self, arena: ArenaId, extent: ExtentId) -> Option<Arc<CachedExtent>> {
         let extents = self.extents.with(Mutex::lock);
         extents.get(&(arena, extent)).map(|cached| cached.extent.clone())
+    }
+
+    /// Non-blocking fast path of [`ExtentCache::cached`]: returns `Some(extent)` when `extent` is
+    /// already cached at its target key (registering `local` and `fetcher` as holders and marking
+    /// it used), or `None` when it is absent (so creating or promoting it can run asynchronously;
+    /// board 15558, review 380 finding 2297).
+    pub fn try_cached_sync(
+        self: &Arc<Self>,
+        local: &Arc<LocalCell<HostDir>>,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+    ) -> Option<Arc<CachedExtent>> {
+        let mut extents = self.extents.with(Mutex::lock);
+        if matches!(cached_in, CachedIn::Public(_)) && extents.has_tenant_copies(extent) {
+            // Even if a default-arena entry already exists from an arena-less private fork,
+            // force the async promotion path whenever any tenant arena still holds `extent`
+            // (hotbed review 408 #2495, review 409 #2505 — O(1) lookup).
+            return None;
+        }
+        let key = held_key(&extents, cached_in.arena(), extent);
+        let cached = extents.get_mut(&key)?;
+        cached.extent.used();
+        cached.holders.add(local, fetcher.as_ref());
+        Some(cached.extent.clone())
+    }
+
+    /// Speculative lookahead lookup/insert: atomically returns `Some(extent)` without ever
+    /// triggering an unbudgeted tenant-to-public promotion copy (`from.present_parts()` bring-ins;
+    /// review 387 #2335, review 389 #2358). Returns `None` if inserting `CachedIn::Public` would
+    /// require promoting an existing tenant copy.
+    pub fn cached_for_lookahead(
+        self: &Arc<Self>,
+        local: &Arc<LocalCell<HostDir>>,
+        cached_in: CachedIn,
+        fetcher: Option<Arc<crate::bucket::HostFetcher>>,
+        extent: ExtentId,
+        len: u64,
+    ) -> Option<Arc<CachedExtent>> {
+        self.cache_now_inner(local, cached_in, fetcher, extent, len, false).map(|(found, _)| found)
     }
 
     /// Lets go of the cached `extent` of `arena`, which `local` frees, unless another cell that
@@ -1080,11 +1336,7 @@ pub async fn cached(
 
 /// The key `extent` of `arena` is cached by: the default arena's, if it holds it, as every VM
 /// process may read it, a tenant's too: one copy (TASK-234).
-fn held_key(
-    extents: &HashMap<(ArenaId, ExtentId), Cached>,
-    arena: ArenaId,
-    extent: ExtentId,
-) -> (ArenaId, ExtentId) {
+fn held_key(extents: &ExtentsIndex, arena: ArenaId, extent: ExtentId) -> (ArenaId, ExtentId) {
     let public = (ArenaId::DEFAULT, extent);
     if arena != ArenaId::DEFAULT && extents.contains_key(&public) {
         public
@@ -1119,10 +1371,7 @@ pub fn keys() -> Vec<(ArenaId, ExtentId)> {
 /// Takes out of the cache `extents` those asked for longest ago that nothing else holds, down to
 /// seven eighths of `most`, and returns them, for the caller to let go of past the cache's lock
 /// (TASK-104).
-fn let_go_least_used(
-    extents: &mut HashMap<(ArenaId, ExtentId), Cached>,
-    most: usize,
-) -> Vec<Cached> {
+fn let_go_least_used(extents: &mut ExtentsIndex, most: usize) -> Vec<Cached> {
     // Those no cell open reads first, which none asks for but to cache them anew. Keep a public
     // wrapper indexed while its `Promoted::from` tenant source still has external owners so later
     // `forget()` calls can still reach and revoke it (review 295 finding 1720).
@@ -1323,23 +1572,6 @@ pub trait Contents: Send + Sync {
     fn phase(&self) -> u64 {
         0
     }
-
-    /// cladefs: revokes any auxiliary cached source extent held by these contents (e.g.
-    /// [`Promoted::from`], board 15177), returning bytes evicted from it.
-    fn revoke(&self) -> u64 {
-        0
-    }
-
-    /// cladefs: marks any auxiliary cached source extent's slabs to punch on eventual release
-    /// without revoking or evicting live mappings (review 294 finding 1713).
-    fn mark_slabs_for_punch(&self) {}
-
-    /// cladefs: whether any auxiliary cached source extent held by these contents is idle enough
-    /// for cache trimming (`false` while an external placement still holds `Promoted::from`, so
-    /// `forget()` can still reach and revoke it; review 295 finding 1720).
-    fn is_trim_idle(&self) -> bool {
-        true
-    }
 }
 
 /// The buffers page-ins read parts into before writing them into their slabs: a few kept, the
@@ -1349,9 +1581,24 @@ pub trait Contents: Send + Sync {
 /// one in memory (`cladefsd::process::PAGE_INS`).
 mod buffers {
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     // The process's pool of spare buffers: what it holds is no host's.
     static KEPT_BUFFERS: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+    // High-water cap for spare buffers across hosts initialized in this process (review 372
+    // finding 2231): updated on `ExtentCache::new` so `Buffer::drop` stays lock-free on env vars.
+    static MAX_KEPT: AtomicUsize = AtomicUsize::new(0);
+
+    pub(super) fn note_pager_threads(threads: usize) {
+        MAX_KEPT.fetch_max(threads, Ordering::Relaxed);
+    }
+
+    fn kept_cap() -> usize {
+        match MAX_KEPT.load(Ordering::Relaxed) {
+            0 => super::PAGER_THREADS,
+            n => n,
+        }
+    }
 
     /// A buffer of a part at most, given back as it is dropped.
     pub(super) struct Buffer {
@@ -1386,7 +1633,7 @@ mod buffers {
     impl Drop for Buffer {
         fn drop(&mut self) {
             let mut kept = KEPT_BUFFERS.lock().unwrap();
-            if kept.len() < super::pager_threads() {
+            if kept.len() < kept_cap() {
                 kept.extend(self.bytes.take());
             }
         }
@@ -1487,7 +1734,9 @@ impl Contents for StoredExtent {
             let (data, past) = buffer.split_at_mut(len as usize);
             past.fill(0);
             match self.look(offset, data)? {
-                Found::Read => slab.write(0, &buffer)?,
+                Found::Read => {
+                    slab.write(0, &buffer)?;
+                }
                 Found::Fetch(fetched) => {
                     drop(buffer);
                     let data = fetched.await?;
@@ -1553,77 +1802,19 @@ pub async fn fetched(
     }
 }
 
-/// An extent's contents read into the default arena from a tenant's copy of it (TASK-234): its
-/// parts in memory copied, slab to slab, and the rest read from the cells; either way, the copy's
-/// parts go, and the copy once none is left.
-struct Promoted {
-    from: SharedLock<Mutex<Option<Arc<CachedExtent>>>>,
-    /// Weak revocation link retained even after `Promoted::fill` clears `from` once its resident
-    /// parts migrate, so any external placement still holding `from` remains revocable and
-    /// prevents trimming (review 296 finding 1726).
-    revoke_from: Weak<CachedExtent>,
-    stored: Box<dyn Contents>,
-}
-
-impl Contents for Promoted {
-    fn read<'a>(
-        &'a self,
-        offset: u64,
-        buf: &'a mut [u8],
-    ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
-        self.stored.read(offset, buf)
-    }
-
-    /// The copy's part, if it holds it: copied from its slab, in the kernel, no bounce through the
-    /// daemon's memory where the copy's parts are laid out as these are (doc-26); else read in.
-    fn fill<'a>(
-        &'a self,
-        offset: u64,
-        len: u64,
-        slab: &'a PartSlab,
-    ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
-        let ps = page_size();
-        let pages = offset / ps..(offset + slab.len()).div_ceil(ps);
-        let from = self.from.with(Mutex::lock).clone();
-        Box::pin(async move {
-            let copied = match &from {
-                Some(from) => from.copy_into(offset, len, slab)?,
-                None => false,
-            };
-            if !copied {
-                self.stored.fill(offset, len, slab).await?;
-            }
-            if let Some(from) = from {
-                from.evict_pages(pages);
-                if from.present.load(Ordering::Relaxed) == 0 {
-                    self.from.with(Mutex::lock).take();
-                }
-            }
-            Ok(())
-        })
-    }
-
-    fn phase(&self) -> u64 {
-        self.stored.phase()
-    }
-
-    fn revoke(&self) -> u64 {
-        let from = self.from.with(Mutex::lock).take().or_else(|| self.revoke_from.upgrade());
-        from.map_or(0, |from| from.revoke())
-    }
-
-    fn mark_slabs_for_punch(&self) {
-        let from = self.from.with(Mutex::lock).clone().or_else(|| self.revoke_from.upgrade());
-        if let Some(from) = from {
-            from.mark_slabs_for_punch();
-        }
-    }
-
-    fn is_trim_idle(&self) -> bool {
-        let from = self.from.with(Mutex::lock);
-        let expected = usize::from(from.is_some());
-        self.revoke_from.strong_count() <= expected
-    }
+/// Promoted tenant copies attached to a default-arena [`CachedExtent`], indexed by each tenant
+/// copy's unique `eviction_id` (TASK-234, board 14750, hotbed review 408 #2495/#2498/#2499,
+/// review 410 #2519/#2520):
+/// - `resident`: strong refs ONLY for tenant copies that currently hold at least one resident part
+///   (`present > 0`), so `fill()` skips empty copies in O(1) and `evict_pages_with_cause()`
+///   releases each emptied source by `eviction_id` in O(1).
+/// - `tracked`: weak links to every still-live promoted tenant copy for trim-idle, punch-marking,
+///   and revocation; `CachedExtent::drop` removes its own entry in O(1) so dead `Weak` allocations
+///   never accumulate on long-lived public extents.
+#[derive(Default)]
+struct PromotedSources {
+    resident: HashMap<u64, Arc<CachedExtent>>,
+    tracked: HashMap<u64, Weak<CachedExtent>>,
 }
 
 /// cladefs: where a page-in read its part from, which it says once it has, before its pages are
@@ -1704,8 +1895,10 @@ struct Parts {
     cold_strikes: Vec<u8>,
     /// The windows that map it, each once, by its identity ([`window_identity`]).
     windows: HashMap<usize, Weak<Window>>,
-    /// The part after the last a page-in asked for: where a reader reading on asks next.
-    next: usize,
+    /// The part after the last a page-in asked for: where a reader reading on asks next. Starts
+    /// `None` so a first scattered touch on part 0 does not unconditionally trigger `PARTS_AHEAD`
+    /// before sequential continuation is observed (board 15703).
+    next: Option<usize>,
     /// cladefs: set by [`CachedExtent::revoke`] when `cache::forget` drops this extent: any
     /// in-flight `Filling` page-in discards its slab instead of publishing it, and every waiter
     /// fails with `EACCES` (TASK-630, board 2658, board 5544, board 2704).
@@ -1769,12 +1962,25 @@ pub struct CachedExtent {
     /// cladefs: freed, and let go of by the cache for good ([`ExtentCache::freed`]): no window maps
     /// it any more ([`Source::is_retired`], board 14723).
     retired: AtomicBool,
+    /// Tenant-arena copies promoted into this default-arena extent (board 14750, hotbed review
+    /// 408 #2495, #2498, #2499; review 410 #2519, #2520).
+    promoted_from: SharedLock<Mutex<PromotedSources>>,
+    /// If this tenant-arena extent was promoted into the default arena, points weakly to the live
+    /// default-arena [`CachedExtent`] so pending `MAP`s, `hold_for_swap`, and live-swap resume
+    /// resolve the current source atomically without forming an `Arc` cycle with
+    /// [`Self::promoted_from`] (hotbed review 408 #2496, #2497; review 409 #2503).
+    promoted_to: OnceLock<Weak<CachedExtent>>,
 }
 
 impl Drop for CachedExtent {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.upgrade() {
             cache.eviction_remove(self.eviction_id);
+        }
+        // Unregister our weak link from the promoted default-arena extent in O(1) so dead `Weak`
+        // allocations never linger on a long-lived public extent (hotbed review 410 #2520).
+        if let Some(promoted) = self.promoted_to() {
+            promoted.untrack_promoted(self.eviction_id);
         }
     }
 }
@@ -1792,12 +1998,12 @@ impl CachedExtent {
         let pages = len.div_ceil(page_size());
         let count = pages.checked_sub(1).map_or(0, |last| part_index(last, phase) + 1);
         let slots = std::iter::repeat_with(|| PartSlot::Absent).take(count).collect();
-        // A reader from its start reads on.
+        // Require sequential continuation before intra-extent `PARTS_AHEAD` fires (board 15703).
         let parts = Parts {
             slots,
             cold_strikes: vec![0u8; count],
             windows: HashMap::new(),
-            next: 0,
+            next: None,
             revoked: false,
             placements: vec![0; count],
             pins: vec![0; count],
@@ -1819,6 +2025,11 @@ impl CachedExtent {
             used: AtomicU64::new(0),
             changed: event_listener::Event::new(),
             retired: AtomicBool::new(false),
+            promoted_from: SharedLock::new(
+                "promoted extent sources",
+                Mutex::new(PromotedSources::default()),
+            ),
+            promoted_to: OnceLock::new(),
         }
     }
 
@@ -1827,9 +2038,90 @@ impl CachedExtent {
         Self::new_on(crate::Host::process().cache(), arena, extent, contents, len)
     }
 
+    /// Returns the default-arena [`CachedExtent`] this tenant copy was promoted to, if it is still
+    /// live (hotbed review 408 #2496, #2497; review 409 #2503).
+    pub fn promoted_to(&self) -> Option<Arc<Self>> {
+        self.promoted_to.get().and_then(Weak::upgrade)
+    }
+
+    /// Returns the current [`CachedExtent`]: the promoted default-arena copy if this tenant copy
+    /// was promoted and the target is still live, otherwise `self` (hotbed review 408 #2496,
+    /// #2497; review 409 #2503).
+    pub fn current(self: &Arc<Self>) -> Arc<Self> {
+        self.promoted_to().unwrap_or_else(|| Arc::clone(self))
+    }
+
+    /// Attaches promoted tenant copies to this default-arena extent in O(k), holding strong
+    /// references ONLY for copies that currently have resident parts (`present > 0`) while keeping
+    /// weak links indexed by `eviction_id` (hotbed review 408 #2495, #2498, #2499; review 409
+    /// #2503; review 410 #2519, #2520).
+    fn attach_promoted(&self, sources: &[Arc<Self>]) {
+        let mut promoted = self.promoted_from.with(Mutex::lock);
+        for other in sources {
+            promoted.tracked.insert(other.eviction_id, Arc::downgrade(other));
+            if other.present.load(Ordering::SeqCst) > 0 {
+                promoted.resident.insert(other.eviction_id, Arc::clone(other));
+            }
+        }
+    }
+
+    /// Registers a promoted tenant source whose `present` count just transitioned `0 -> 1` (e.g.
+    /// from an in-flight `read_part` finishing after promotion) into `promoted_from.resident` so
+    /// subsequent public fills can copy from it and evict it (hotbed review 414 #2555).
+    fn register_promoted_resident(&self, source: &Arc<Self>) {
+        let mut promoted = self.promoted_from.with(Mutex::lock);
+        if source.present.load(Ordering::SeqCst) > 0 {
+            promoted.tracked.entry(source.eviction_id).or_insert_with(|| Arc::downgrade(source));
+            promoted.resident.insert(source.eviction_id, Arc::clone(source));
+        }
+    }
+
+    /// Releases the strong reference for promoted tenant source `eviction_id` in O(1) once it no
+    /// longer holds any resident parts, dropping the `Arc` outside `self.promoted_from` (hotbed
+    /// review 410 #2519).
+    fn release_promoted_resident(&self, eviction_id: u64) {
+        let dropped = {
+            let mut promoted = self.promoted_from.with(Mutex::lock);
+            match promoted.resident.get(&eviction_id) {
+                Some(arc) if arc.present.load(Ordering::SeqCst) == 0 => {
+                    promoted.resident.remove(&eviction_id)
+                }
+                _ => None,
+            }
+        };
+        drop(dropped);
+    }
+
+    /// Removes the weak tracking entry for promoted tenant source `eviction_id` in O(1) when that
+    /// tenant source is dropped (hotbed review 410 #2520).
+    fn untrack_promoted(&self, eviction_id: u64) {
+        self.promoted_from.with(Mutex::lock).tracked.remove(&eviction_id);
+    }
+
+    /// `(resident_count, tracked_count)` of promoted tenant sources currently attached to this
+    /// extent (for tests verifying O(1) release and zero leaked weak entries).
+    #[cfg(test)]
+    pub fn promoted_counts(&self) -> (usize, usize) {
+        let promoted = self.promoted_from.with(Mutex::lock);
+        (promoted.resident.len(), promoted.tracked.len())
+    }
+
+    /// Whether every part of `self` overlapping `pages` is currently `PartSlot::Present` (used to
+    /// ensure straddling tenant parts are only evicted once every overlapping default part has
+    /// been migrated; hotbed review 414 #2556).
+    fn all_parts_present(&self, pages: Range<u64>) -> bool {
+        let parts = self.parts.with(Mutex::lock);
+        self.parts_of(pages).all(|part| matches!(parts.slots.get(part), Some(PartSlot::Present(_))))
+    }
+
     /// The extent this cached entry holds.
     pub fn extent(&self) -> ExtentId {
         self.extent
+    }
+
+    /// The arena holding this cached entry's slabs.
+    pub fn arena(&self) -> ArenaId {
+        self.arena
     }
 
     /// Whether this cached entry has been revoked by [`ExtentCache::forget`].
@@ -2051,14 +2343,167 @@ impl CachedExtent {
                 let table = self.parts.with(Mutex::lock);
                 let filling = |part: &usize| matches!(table.slots[*part], PartSlot::Filling);
                 if !parts.iter().any(filling) {
-                    break;
+                    return parts
+                        .iter()
+                        .filter(|&&part| matches!(table.slots[part], PartSlot::Present(_)))
+                        .count() as u64;
                 }
                 // Listened for under the lock, which what changes a part takes.
                 self.changed.listen()
             };
             listener.await;
         }
-        parts.len() as u64
+    }
+
+    /// Non-filling read from already-resident slabs: copies `offset..offset + data.len()` (filling
+    /// past-EOF with zeros) and returns `Ok(true)` if every covering part is currently
+    /// `PartSlot::Present`, or `Ok(false)` if any part is not resident without initiating any
+    /// storage I/O or read-ahead (review 389 finding 2357).
+    pub fn try_read_present(&self, offset: u64, data: &mut [u8]) -> Result<bool> {
+        let ps = page_size();
+        let held = self.len.saturating_sub(offset).min(data.len() as u64) as usize;
+        let (bytes, zeros) = data.split_at_mut(held);
+        let parts = self.parts.with(Mutex::lock);
+        if parts.revoked {
+            return Err(Errno::EACCES);
+        }
+        let mut done = 0;
+        while done < bytes.len() {
+            let at = offset + done as u64;
+            let page = at / ps;
+            let part = self.part_of(page);
+            let Some(PartSlot::Present(slab)) = parts.slots.get(part) else {
+                return Ok(false);
+            };
+            let within = at - self.part_pages(part).start * ps;
+            let len = ((slab.len() - within) as usize).min(bytes.len() - done);
+            if let Err(err) = slab.read(within, &mut bytes[done..done + len]) {
+                log::error!("cladefs: reading {:?} from its slab: {err}", self.extent);
+                return Err(Errno::EIO);
+            }
+            done += len;
+        }
+        zeros.fill(0);
+        Ok(true)
+    }
+
+    /// Phase-aware, budget-capped variant of [`CachedExtent::read_ahead`] (board 15559, review 387
+    /// #2334/#2336, review 389 #2359/#2361, review 393 #2375): atomically deducts each unpopulated
+    /// part's slot from `budget_parts` and actual slab size from `budget_bytes` under `self.parts`
+    /// lock as it transitions the slot to `PartSlot::Filling`, holds `credit` inside each
+    /// dispatched pager task until `read_part` completes, and awaits BOTH newly admitted AND
+    /// already-`Filling` slots in the range. Returns `(newly_filled_parts, fully_warmed)` where
+    /// `fully_warmed` is `true` only if every part covering `offset..offset + len` was admitted
+    /// within budget and is `PartSlot::Present` at completion (never `true` if an already-filling
+    /// part failed or a previously present part was evicted while awaiting).
+    pub async fn read_ahead_budgeted(
+        self: &Arc<Self>,
+        offset: u64,
+        len: u64,
+        budget_bytes: &mut u64,
+        budget_parts: &mut usize,
+        credit: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    ) -> (u64, bool) {
+        let clamped = self.len.saturating_sub(offset).min(len);
+        if clamped == 0 {
+            return (0, true);
+        }
+        self.used();
+        let ps = page_size();
+        let pages = offset / ps..offset.saturating_add(clamped).div_ceil(ps);
+        let range_parts: Vec<usize> = self.parts_of(pages).collect();
+        let (admitted, wait_parts, fully_admitted) = {
+            let mut table = self.parts.with(Mutex::lock);
+            if table.revoked {
+                return (0, false);
+            }
+            let mut admitted = Vec::new();
+            let mut wait_parts = Vec::new();
+            let mut full = true;
+            for &part in &range_parts {
+                let slot = &mut table.slots[part];
+                match slot {
+                    PartSlot::Present(_) => continue,
+                    PartSlot::Filling => {
+                        wait_parts.push(part);
+                        continue;
+                    }
+                    PartSlot::Evicting(_) => {
+                        full = false;
+                        break;
+                    }
+                    PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_) => {}
+                }
+                let p = self.part_pages(part);
+                let part_bytes = (p.end - p.start) * ps;
+                if *budget_parts == 0 || part_bytes > *budget_bytes {
+                    full = false;
+                    break;
+                }
+                *budget_parts -= 1;
+                *budget_bytes -= part_bytes;
+                *slot = PartSlot::Filling;
+                admitted.push(part);
+                wait_parts.push(part);
+            }
+            (admitted, wait_parts, full)
+        };
+        for &part in &admitted {
+            let span = self.page_in_span(part);
+            let hold = credit.clone();
+            let this = self.clone();
+            spawn_page_in(&self.cache, async move {
+                let _hold = hold;
+                this.read_part(part, span, None).await;
+            });
+        }
+        if wait_parts.is_empty() {
+            return (0, fully_admitted);
+        }
+        loop {
+            let listener = {
+                let table = self.parts.with(Mutex::lock);
+                let filling = |part: &usize| matches!(table.slots[*part], PartSlot::Filling);
+                if !wait_parts.iter().any(filling) {
+                    let newly_filled = admitted
+                        .iter()
+                        .filter(|&&part| matches!(table.slots[part], PartSlot::Present(_)))
+                        .count() as u64;
+                    let all_present = !table.revoked
+                        && range_parts
+                            .iter()
+                            .all(|&part| matches!(table.slots[part], PartSlot::Present(_)));
+                    return (newly_filled, fully_admitted && all_present);
+                }
+                self.changed.listen()
+            };
+            listener.await;
+        }
+    }
+
+    /// Exact bytes that [`CachedExtent::read_ahead`] would fill across currently unpopulated parts
+    /// spanning `offset..offset + len` (0 for parts already `Present` or `Filling`), using each
+    /// part's actual slab size (board 15559, review 380 finding 2301).
+    pub fn pending_part_bytes(&self, offset: u64, len: u64) -> u64 {
+        let clamped = self.len.saturating_sub(offset).min(len);
+        if clamped == 0 {
+            return 0;
+        }
+        let ps = page_size();
+        let pages = offset / ps..offset.saturating_add(clamped).div_ceil(ps);
+        let table = self.parts.with(Mutex::lock);
+        self.parts_of(pages)
+            .filter(|&part| {
+                matches!(
+                    table.slots[part],
+                    PartSlot::Absent | PartSlot::Evicted { .. } | PartSlot::Failed(_)
+                )
+            })
+            .map(|part| {
+                let p = self.part_pages(part);
+                (p.end - p.start) * ps
+            })
+            .sum()
     }
 
     /// cladefs: brings the parts holding `len` bytes at `offset` into memory in parallel through
@@ -2150,13 +2595,27 @@ impl CachedExtent {
         parts.windows.values().filter_map(Weak::upgrade).collect()
     }
 
-    /// The first pages of its parts in memory (TASK-234).
-    fn present_parts(&self) -> Vec<u64> {
+    /// The page ranges of its parts currently in memory (TASK-234, hotbed review 414 #2556).
+    fn present_page_ranges(&self) -> Vec<Range<u64>> {
         let parts = self.parts.with(Mutex::lock);
         (parts.slots.iter().enumerate())
             .filter(|(_, slot)| matches!(slot, PartSlot::Present(_)))
-            .map(|(part, _)| self.part_pages(part).start)
+            .map(|(part, _)| self.part_pages(part))
             .collect()
+    }
+
+    /// Evicts only those parts of `self` whose entire page range is contained within `pages`,
+    /// avoiding premature eviction of a straddling source part when tenant and default part phases
+    /// differ (hotbed review 414 #2556).
+    fn evict_parts_within(&self, pages: Range<u64>) -> u64 {
+        let mut evicted = 0;
+        for part in self.parts_of(pages.clone()) {
+            let part_range = self.part_pages(part);
+            if part_range.start >= pages.start && part_range.end <= pages.end {
+                evicted += self.evict_pages(part_range);
+            }
+        }
+        evicted
     }
 
     /// Evicts its parts in memory: unmaps them from the windows that map them, then frees their
@@ -2170,15 +2629,23 @@ impl CachedExtent {
         self.evict_pages_with_cause(0..u64::MAX, by_governor)
     }
 
-    /// Whether this cached extent (and any auxiliary `Promoted::from` tenant source) has no
-    /// external owners and may be removed by cache trimming (review 295 finding 1720).
+    /// Whether this cached extent (and any promoted tenant sources) has no external owners and may
+    /// be removed by cache trimming (review 295 finding 1720, review 408 #2499 — O(N)).
     fn is_trim_idle(self: &Arc<Self>) -> bool {
-        Arc::strong_count(self) == 1 && self.contents.is_trim_idle()
+        if Arc::strong_count(self) != 1 {
+            return false;
+        }
+        let promoted = self.promoted_from.with(Mutex::lock);
+        promoted.tracked.iter().all(|(id, weak)| {
+            let expected = usize::from(promoted.resident.contains_key(id));
+            weak.strong_count() <= expected
+        })
     }
 
-    /// cladefs: marks every slab currently held by this extent (and any auxiliary promoted source)
+    /// cladefs: marks every slab currently held by this extent (and any promoted tenant source)
     /// as `listed` so it is punched on eventual release rather than parked in arena spares,
-    /// without revoking the extent or disrupting live pinned VM mappings (review 294 finding 1713).
+    /// without revoking the extent or disrupting live pinned VM mappings (review 294 finding 1713,
+    /// review 408 #2499 — O(N)).
     fn mark_slabs_for_punch(&self) {
         {
             let parts = self.parts.with(Mutex::lock);
@@ -2191,7 +2658,19 @@ impl CachedExtent {
                 slab.list();
             }
         }
-        self.contents.mark_slabs_for_punch();
+        let targets: Vec<Arc<Self>> = {
+            let promoted = self.promoted_from.with(Mutex::lock);
+            promoted
+                .tracked
+                .iter()
+                .filter_map(|(id, weak)| {
+                    promoted.resident.get(id).cloned().or_else(|| weak.upgrade())
+                })
+                .collect()
+        };
+        for from in targets {
+            from.mark_slabs_for_punch();
+        }
     }
 
     /// cladefs: permanently revokes this cached extent on `cache::forget`, evicting all present
@@ -2238,9 +2717,22 @@ impl CachedExtent {
             scrub.run();
         }
         self.changed.notify(usize::MAX);
-        // Revoke any auxiliary source extent (e.g. `Promoted::from`, board 15177) outside the
-        // `parts` lock so unmigrated plaintext in a tenant arena is evicted and punched too.
-        let evicted = self.evict() + self.contents.revoke();
+        // Revoke any promoted tenant sources (board 15177, board 14750, review 408 #2499 — O(N))
+        // outside the `parts` and `promoted_from` locks so unmigrated plaintext in tenant arenas
+        // is evicted and punched.
+        let taken = {
+            let mut promoted = self.promoted_from.with(Mutex::lock);
+            std::mem::take(&mut *promoted)
+        };
+        let mut resident = taken.resident;
+        let mut promoted_targets: Vec<Arc<Self>> = taken
+            .tracked
+            .into_iter()
+            .filter_map(|(id, weak)| resident.remove(&id).or_else(|| weak.upgrade()))
+            .collect();
+        promoted_targets.extend(resident.into_values());
+        let promoted_evicted: u64 = promoted_targets.into_iter().map(|from| from.revoke()).sum();
+        let evicted = self.evict() + promoted_evicted;
         let identity = self as *const Self as *const () as usize;
         for window in windows {
             window.unmap_pages_of(identity, &|_| true);
@@ -2277,7 +2769,7 @@ impl CachedExtent {
                     unreachable!("a part present")
                 };
                 parts.cold_strikes[part] = 0;
-                self.present.fetch_sub(1, Ordering::Relaxed);
+                self.present.fetch_sub(1, Ordering::SeqCst);
                 if parts.pins[part] == 0 {
                     parts.evictable -= 1;
                 }
@@ -2401,6 +2893,15 @@ impl CachedExtent {
         self.changed.notify(usize::MAX);
         // Freed past the extent's lock, each into quarantine if it was staged.
         drop(evictions);
+        // Once a promoted tenant copy's last resident part (e.g. a previously pinned page) is
+        // evicted, immediately release its own `resident` slot on the default entry in O(1) so the
+        // tenant copy is reclaimed without waiting for cache trimming or scanning sibling sources
+        // (hotbed review 409 #2503, review 410 #2519).
+        if self.present.load(Ordering::SeqCst) == 0
+            && let Some(promoted) = self.promoted_to()
+        {
+            promoted.release_promoted_resident(self.eviction_id);
+        }
         bytes
     }
 
@@ -2435,6 +2936,7 @@ impl CachedExtent {
         let entered = span.enter();
         let mut revoked_pinned_slab: Option<PartSlab> = None;
         let mut revoked_drop_slab: Option<PartSlab> = None;
+        let mut became_resident = false;
         let mut table = self.parts.with(Mutex::lock);
         let revoked = table.revoked;
         let pinned = table.pins[part] > 0;
@@ -2470,7 +2972,7 @@ impl CachedExtent {
                     if let Some(cache) = &upgraded {
                         cache.idle_change_seq.fetch_add(1, Ordering::Relaxed);
                     }
-                    self.present.fetch_add(1, Ordering::Relaxed);
+                    became_resident = self.present.fetch_add(1, Ordering::SeqCst) == 0;
                     if table.pins[part] == 0 {
                         table.evictable += 1;
                         if table.evictable == 1 {
@@ -2503,6 +3005,9 @@ impl CachedExtent {
             }
         }
         drop(table);
+        if became_resident && let Some(promoted) = self.promoted_to() {
+            promoted.register_promoted_resident(&self);
+        }
         drop(revoked_drop_slab);
         if let Some(slab) = revoked_pinned_slab {
             self.home_again(part, slab, true);
@@ -2558,9 +3063,36 @@ impl CachedExtent {
         let offset = pages.start * page_size();
         // What of it the extent holds; past it, zeros.
         let len = self.len.saturating_sub(offset).min(slab.len());
-        if let Err(err) = self.contents.fill(offset, len, &slab).await {
+        let froms: Vec<Arc<Self>> = {
+            let promoted = self.promoted_from.with(Mutex::lock);
+            if promoted.resident.is_empty() {
+                Vec::new()
+            } else {
+                promoted.resident.values().cloned().collect()
+            }
+        };
+        let mut copied = false;
+        for from in &froms {
+            match from.copy_into(offset, len, &slab) {
+                Ok(true) => {
+                    copied = true;
+                    break;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    self.home_again(part, slab, false);
+                    return Err(err);
+                }
+            }
+        }
+        if !copied && let Err(err) = self.contents.fill(offset, len, &slab).await {
             self.home_again(part, slab, false);
             return Err(err);
+        }
+        if !froms.is_empty() {
+            for from in &froms {
+                from.evict_parts_within(pages.clone());
+            }
         }
         Ok(slab)
     }
@@ -2723,6 +3255,33 @@ impl CachedExtent {
         self.place_parts(pages, true).await
     }
 
+    /// cladefs: non-blocking fast path of [`CachedExtent::place`]: places `pages` only when every
+    /// part covering `pages` is already `PartSlot::Present(_)`, returning `Ok(None)` without
+    /// waiting on `Filling`/`Evicting` or allocating homes otherwise (board 15558, review 380
+    /// finding 2297). Each `Ok(Some(_))` must be matched by [`CachedExtent::unplace`].
+    pub fn try_place_if_present(
+        self: &Arc<Self>,
+        pages: Range<u64>,
+    ) -> Result<Option<Vec<Placement>>> {
+        let parts = self.parts_of(pages);
+        let mut table = self.parts.with(Mutex::lock);
+        if table.revoked {
+            return Err(Errno::EACCES);
+        }
+        if !parts.clone().all(|part| matches!(table.slots[part], PartSlot::Present(_))) {
+            return Ok(None);
+        }
+        let mut placed = Vec::with_capacity(parts.len());
+        for part in parts {
+            table.placements[part] += 1;
+            let PartSlot::Present(slab) = &table.slots[part] else {
+                unreachable!("verified present under parts lock");
+            };
+            placed.push(Placement { pages: self.part_pages(part), at: slab.location() });
+        }
+        Ok(Some(placed))
+    }
+
     /// cladefs: ends a [`CachedExtent::place_pinned`] of its pages `pages`: unpinned, then
     /// unplaced ([`CachedExtent::unplace`]). Restores the extent in the eviction index whenever
     /// its evictable part count rises from zero.
@@ -2800,49 +3359,33 @@ impl CachedExtent {
         drop(freed);
     }
 
-    /// Marks the part of `page`, and those after it a reader reading on asks for next, filling,
-    /// as far as they aren't in memory or being read in, and returns them, to read in; under its
-    /// lock.
-    fn parts_to_read(&self, table: &mut Parts, page: u64) -> Vec<usize> {
+    /// Marks the part of `page`, and those after it a reader reading on asks for next (when
+    /// `allow_ahead` is true and sequential continuation is observed), filling, as far as they
+    /// aren't in memory or being read in, and returns them, to read in; under its lock.
+    fn parts_to_read(&self, table: &mut Parts, page: u64, allow_ahead: bool) -> Vec<usize> {
         let count = table.slots.len();
         let part = self.part_of(page);
-        let ahead = match part == table.next {
+        let ahead = match allow_ahead && table.next == Some(part) {
             true => PARTS_AHEAD as usize,
             false => 0,
         };
         let parts = part..(part + 1 + ahead).min(count);
-        table.next = parts.end;
+        table.next = Some(parts.end);
         Self::mark_filling(table, parts)
     }
-}
 
-impl Source for CachedExtent {
-    fn is_revoked(&self) -> bool {
-        self.parts.with(Mutex::lock).revoked
+    /// Pages in only the part containing `page` without triggering intra-extent `PARTS_AHEAD`,
+    /// used by non-sequential (scattered) disk faults so multi-part nodes do not amplify reads
+    /// into untouched parts of a 2 MiB extent (board 15703).
+    pub fn bring_in_exact(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+        self.bring_in_inner(page, false)
     }
 
-    fn is_retired(&self) -> bool {
-        self.retired.load(Ordering::Acquire)
-    }
-
-    fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
-        let (ps, table) = (page_size(), self.parts.with(Mutex::lock));
-        if table.revoked {
-            return;
-        }
-        for part in self.parts_of(pages.clone()) {
-            let PartSlot::Present(slab) = &table.slots[part] else { continue };
-            let part_pages = self.part_pages(part);
-            let (start, end) = (part_pages.start.max(pages.start), part_pages.end.min(pages.end));
-            let at = PhysLocation {
-                arena: slab.arena(),
-                offset: slab.location().offset + (start - part_pages.start) * ps,
-            };
-            found(Present { page: start, count: end - start, at, slab: Some(slab) });
-        }
-    }
-
-    fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+    fn bring_in_inner(
+        self: Arc<Self>,
+        page: u64,
+        allow_ahead: bool,
+    ) -> BoxFuture<'static, Result<bool>> {
         Box::pin(async move {
             self.used();
             let mut waited = false;
@@ -2870,11 +3413,11 @@ impl Source for CachedExtent {
                                     cache.refaults.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            reading = self.parts_to_read(&mut table, page);
+                            reading = self.parts_to_read(&mut table, page, allow_ahead);
                             None
                         }
                         Some(PartSlot::Absent | PartSlot::Failed(_)) => {
-                            reading = self.parts_to_read(&mut table, page);
+                            reading = self.parts_to_read(&mut table, page, allow_ahead);
                             None
                         }
                     };
@@ -2910,6 +3453,37 @@ impl Source for CachedExtent {
                 waited = true;
             }
         })
+    }
+}
+
+impl Source for CachedExtent {
+    fn is_revoked(&self) -> bool {
+        self.parts.with(Mutex::lock).revoked
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
+        let (ps, table) = (page_size(), self.parts.with(Mutex::lock));
+        if table.revoked {
+            return;
+        }
+        for part in self.parts_of(pages.clone()) {
+            let PartSlot::Present(slab) = &table.slots[part] else { continue };
+            let part_pages = self.part_pages(part);
+            let (start, end) = (part_pages.start.max(pages.start), part_pages.end.min(pages.end));
+            let at = PhysLocation {
+                arena: slab.arena(),
+                offset: slab.location().offset + (start - part_pages.start) * ps,
+            };
+            found(Present { page: start, count: end - start, at, slab: Some(slab) });
+        }
+    }
+
+    fn bring_in(self: Arc<Self>, page: u64) -> BoxFuture<'static, Result<bool>> {
+        self.bring_in_inner(page, true)
     }
 
     /// The rest of its part, which a page-in reads whole.
@@ -3239,7 +3813,6 @@ mod placement {
     /// so nothing stands in the way of punching it there. Given up, the part is paged in elsewhere
     /// while the list places it, and the list's VM copies its pages from then on rather than share.
     #[test]
-    #[ignore = "board 14819: a placed part's slab once staged to a VM process gone never keeps its home"]
     fn placed_parts_staged_to_vm_processes_gone_keep_their_homes() {
         let (_, cached) = two_parts();
         let part_pages = extent_frame::PART / page_size();
@@ -3259,6 +3832,22 @@ mod placement {
             assert_eq!(cached.evict_pages(0..part_pages), extent_frame::PART);
             let home = cached.parts.with(Mutex::lock).homes[0].as_ref().map(PartSlab::location);
             assert_eq!(home, Some(placed[0].at), "its home given up");
+
+            // While a connected VM process still holds a staged slab, eviction must still give up
+            // the home so the slab waits in quarantine rather than being punched under the live VM
+            // (board 14819 AC #1).
+            assert_eq!(cached.clone().bring_in(0).await, Ok(true));
+            let live_vm = slabs::VmProcessId::connected();
+            {
+                let parts = cached.parts.with(Mutex::lock);
+                let PartSlot::Present(slab) = &parts.slots[0] else { panic!("part 0 present") };
+                slab.stage_to(live_vm);
+            }
+            assert_eq!(cached.evict_pages(0..part_pages), extent_frame::PART);
+            let home_while_live =
+                cached.parts.with(Mutex::lock).homes[0].as_ref().map(PartSlab::location);
+            assert_eq!(home_while_live, None, "live staged slab must go to quarantine");
+            live_vm.gone();
             cached.unplace(0..part_pages);
         });
     }
@@ -3379,6 +3968,125 @@ mod placement {
                 "prior spare slab plaintext (first byte {:#04x}) survived after forget",
                 page[0]
             );
+        });
+    }
+
+    /// Review 380 finding 2305: `read_ahead` returns the count of newly-initiated parts that
+    /// actually reached `PartSlot::Present` (0 when already present, and 0 when storage fails).
+    #[test]
+    fn read_ahead_counts_only_newly_present_parts() {
+        struct OkFill(u8);
+        impl Contents for OkFill {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async move {
+                    buf.fill(self.0);
+                    Ok(())
+                })
+            }
+        }
+        struct Failing;
+        impl Contents for Failing {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                _buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async { Err(anyhow::anyhow!("injected read_ahead failure")) })
+            }
+        }
+
+        let ps = page_size();
+        let arena = slabs::create_arena().unwrap();
+        let ok_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9001, sequence: 1 },
+            Box::new(OkFill(0x5Au8)),
+            extent_frame::PART,
+        ));
+        let fail_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9001, sequence: 2 },
+            Box::new(Failing),
+            extent_frame::PART,
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            assert_eq!(ok_ext.pending_part_bytes(0, ps), extent_frame::PART);
+            assert_eq!(ok_ext.read_ahead(0, ps).await, 1);
+            // Already resident: second read_ahead must return 0 and pending_part_bytes must be 0.
+            assert_eq!(ok_ext.pending_part_bytes(0, ps), 0);
+            assert_eq!(ok_ext.read_ahead(0, ps).await, 0);
+            // Storage failure: read_ahead must return 0 (never count Failed parts as warmed).
+            assert_eq!(fail_ext.read_ahead(0, ps).await, 0);
+        });
+    }
+
+    /// Board 15703: first touch of part 0 on a fresh multi-part extent reads only part 0 instead
+    /// of unconditionally firing `PARTS_AHEAD`; sequential continuation into part 1 ramps to
+    /// `PARTS_AHEAD`, whereas `bring_in_exact` never triggers intra-extent `PARTS_AHEAD`.
+    #[test]
+    fn parts_ahead_waits_for_sequential_and_bring_in_exact_suppresses_it() {
+        struct Counting(Arc<AtomicUsize>);
+        impl Contents for Counting {
+            fn read<'a>(
+                &'a self,
+                _offset: u64,
+                buf: &'a mut [u8],
+            ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
+                Box::pin(async move {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                    buf.fill(0x33);
+                    Ok(())
+                })
+            }
+        }
+
+        let ps = page_size();
+        let part_pages = extent_frame::PART / ps;
+        let len = 4 * extent_frame::PART;
+        let arena = slabs::create_arena().unwrap();
+        let reads_seq = Arc::new(AtomicUsize::new(0));
+        let seq_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9002, sequence: 1 },
+            Box::new(Counting(Arc::clone(&reads_seq))),
+            len,
+        ));
+        let reads_exact = Arc::new(AtomicUsize::new(0));
+        let exact_ext = Arc::new(CachedExtent::new(
+            arena,
+            ExtentId { cell: 9002, sequence: 2 },
+            Box::new(Counting(Arc::clone(&reads_exact))),
+            len,
+        ));
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            // First touch of part 0: only part 0 is read (no premature PARTS_AHEAD).
+            assert_eq!(seq_ext.clone().bring_in(0).await, Ok(true));
+            tokio::task::yield_now().await;
+            assert_eq!(reads_seq.load(Ordering::Relaxed), 1);
+            assert!(present_at(&seq_ext, part_pages).is_none());
+
+            // Sequential continuation into part 1: reads part 1 + PARTS_AHEAD (parts 2 and 3).
+            assert_eq!(seq_ext.clone().bring_in(part_pages).await, Ok(true));
+            for _ in 0..50 {
+                if reads_seq.load(Ordering::Relaxed) >= 4 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+            assert_eq!(reads_seq.load(Ordering::Relaxed), 4);
+
+            // `bring_in_exact` on parts 0 and 1 never triggers PARTS_AHEAD into parts 2 or 3.
+            assert_eq!(exact_ext.clone().bring_in_exact(0).await, Ok(true));
+            assert_eq!(exact_ext.clone().bring_in_exact(part_pages).await, Ok(true));
+            tokio::task::yield_now().await;
+            assert_eq!(reads_exact.load(Ordering::Relaxed), 2);
+            assert!(present_at(&exact_ext, 2 * part_pages).is_none());
         });
     }
 }

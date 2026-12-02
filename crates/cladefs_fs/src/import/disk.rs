@@ -58,8 +58,6 @@ use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 #[cfg(not(madsim))]
 use std::os::unix::fs::FileExt as _;
 use std::os::unix::fs::MetadataExt as _;
-#[cfg(all(target_os = "linux", not(madsim)))]
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -523,10 +521,7 @@ impl DiskImporter {
                     "a tar layer holds one image, which no reference names",
                 )));
             }
-            let file = File::open(source)
-                .with_context(|| format!("opening layer {}", source.display()))
-                .map_err(Error::new)?;
-            return self.apply_layer(file);
+            return self.apply_layer_file(source);
         }
         if meta.is_dir() {
             let index_path = source.join("index.json");
@@ -552,6 +547,15 @@ impl DiskImporter {
             "{} is neither a regular file nor a directory",
             source.display()
         ))))
+    }
+
+    /// Opens a single-layer tar archive file with `O_NONBLOCK` and `fstat` regular-file
+    /// verification (board 15614) and applies it.
+    fn apply_layer_file(&mut self, source: &Path) -> Result<(), Error> {
+        let (file, _) = super::open_regular_file(source, false)
+            .with_context(|| format!("opening layer {}", source.display()))
+            .map_err(Error::new)?;
+        self.apply_layer(file)
     }
 
     /// Applies every layer of `image` in order, verifying each layer's SHA-256 digest before and
@@ -1159,6 +1163,7 @@ impl DiskImporter {
         use std::process::{Command, Stdio};
 
         let mke2fs = find_tool("mke2fs")?;
+        bucket_cell::buggify::probe("import_ext4_start");
         let entries = self.walk_preorder();
         // Pre-validate xattr names and debugfs paths before spawning subprocesses.
         let mut debugfs_cmds: Vec<String> = Vec::new();
@@ -1296,6 +1301,7 @@ impl DiskImporter {
         stream_res.context("streaming tar to mke2fs")?;
 
         if !debugfs_cmds.is_empty() {
+            bucket_cell::buggify::probe("import_ext4_debugfs");
             let debugfs = find_tool("debugfs")?;
             let cmd_path = self.scratch.path().join("debugfs.cmd");
             let mut cmd_file = File::options()
@@ -1529,10 +1535,7 @@ impl DiskImporter {
                 Ok(())
             }
             FileData::HostFile { path, size } => {
-                let mut f = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
+                let (mut f, _) = super::open_regular_file(path, true)
                     .with_context(|| format!("opening {}", path.display()))?;
                 let mut remaining = *size;
                 while remaining > 0 {
@@ -1929,9 +1932,10 @@ impl DiskImporter {
 
     #[cfg(all(target_os = "linux", not(madsim)))]
     fn materialize_xfs_proto(&mut self, image_path: &Path) -> anyhow::Result<()> {
-        use std::process::{Command, Stdio};
+        use std::process::Command;
 
         let mkfs_xfs = find_tool("mkfs.xfs")?;
+        bucket_cell::buggify::probe("import_xfs_proto");
         let xfs_db = find_tool("xfs_db")?;
         let entries = self.walk_preorder();
 
@@ -1961,6 +1965,23 @@ impl DiskImporter {
                          use --fs ext4"
                     )));
                 }
+                if path_str
+                    .split('/')
+                    .any(|component| component == "$" || component.starts_with(':'))
+                {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "unprivileged XFS protofile import does not support path component '$' \
+                         (directory terminator) or leading ':' (comment introducer) in \
+                         {path_str:?}; run as root, use --fs raw, or use --fs ext4"
+                    )));
+                }
+                if path_str.bytes().any(|b| matches!(b, b'"' | b'\'' | b'\\' | b'#')) {
+                    return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
+                        "unprivileged XFS protofile/xfs_db import does not support quotes, \
+                         backslashes, or '#' in path {path_str:?}; run as root, use --fs raw, or \
+                         use --fs ext4"
+                    )));
+                }
             }
             if let InodeKind::Symlink(target) = &inode.kind {
                 let target_str = std::str::from_utf8(target).map_err(|_| {
@@ -1969,11 +1990,13 @@ impl DiskImporter {
                          root, use --fs raw, or use --fs ext4",
                     )
                 })?;
-                if target_str.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+                if target_str.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    || target_str.starts_with(':')
+                {
                     return Err(anyhow::Error::new(Errno::ENOTSUP).context(format!(
-                        "unprivileged XFS protofile import does not support whitespace or control \
-                         characters in symlink target {target_str:?}; run as root, use --fs raw, \
-                         or use --fs ext4"
+                        "unprivileged XFS protofile import does not support whitespace, control \
+                         characters, or leading ':' in symlink target {target_str:?}; run as \
+                         root, use --fs raw, or use --fs ext4"
                     )));
                 }
             }
@@ -2090,18 +2113,7 @@ impl DiskImporter {
                 .with_context(|| format!("writing {}", cmds_path.display()))?;
             let cmds_file = File::open(&cmds_path)
                 .with_context(|| format!("opening {}", cmds_path.display()))?;
-            let output = Command::new(&xfs_db)
-                .arg("-x")
-                .arg(image_path)
-                .stdin(Stdio::from(cmds_file))
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .output()
-                .with_context(|| format!("running {}", xfs_db.display()))?;
-            let err_text = String::from_utf8_lossy(&output.stderr);
-            if !output.status.success() || !err_text.trim().is_empty() {
-                bail!("xfs_db failed ({}): {}", output.status, err_text.trim());
-            }
+            run_xfs_db_script(&xfs_db, image_path, cmds_file, &[])?;
         }
         Ok(())
     }
@@ -2235,10 +2247,7 @@ impl DiskImporter {
             FileData::HostFile { path, size } => {
                 out.set_len(*size)
                     .map_err(|err| map_xfs_io_err(err, format!("sizing {label:?}")))?;
-                let mut src = File::options()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW)
-                    .open(path)
+                let (mut src, _) = super::open_regular_file(path, true)
                     .with_context(|| format!("opening {}", path.display()))?;
                 let mut offset = 0u64;
                 while offset < *size {
@@ -2618,13 +2627,8 @@ fn stream_sparse_image_to_block_device(
 ) -> anyhow::Result<()> {
     use std::os::fd::AsRawFd as _;
 
-    let file = File::open(image_path)
+    let (file, md) = super::open_regular_file(image_path, false)
         .with_context(|| format!("opening disk image {}", image_path.display()))?;
-    let md =
-        file.metadata().with_context(|| format!("stat disk image {}", image_path.display()))?;
-    if !md.is_file() {
-        return Err(refused(format!("disk image {} is not a regular file", image_path.display())));
-    }
     let blocks = block_device::BlockDevice::open(
         device,
         block_device::Options { max_extent_blocks: DISK_MAX_EXTENT_BLOCKS },
@@ -2965,6 +2969,52 @@ fn find_tool(name: &str) -> anyhow::Result<PathBuf> {
 /// Returns the `-m` option argument for `mkfs.xfs`: `"reflink=0,metadir=0"` when `mkfs.xfs`
 /// supports `metadir=0` (preventing newer xfsprogs from enabling the experimental metadata
 /// directory tree feature), otherwise `"reflink=0"`.
+/// Filters non-fatal `libedit`/`libtinfo` termcap fallback notices from `xfs_db` stderr while
+/// preserving every genuine `xfs_db` error line (board 15658).
+#[cfg(any(all(target_os = "linux", not(madsim)), test))]
+fn unexpected_xfs_db_stderr(err_text: &str) -> Vec<&str> {
+    err_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && *line != "Cannot read termcap database;"
+                && *line != "using dumb terminal settings."
+        })
+        .collect()
+}
+
+/// Runs `xfs_db -x <image_path>` reading batched commands from `cmds_file`, using `TERM=dumb` and
+/// ignoring only `libedit`'s benign missing-termcap notice on exit 0 (board 15658).
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn run_xfs_db_script(
+    xfs_db: &Path,
+    image_path: &Path,
+    cmds_file: File,
+    extra_env: &[(&str, &str)],
+) -> anyhow::Result<()> {
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(xfs_db);
+    cmd.arg("-x")
+        .arg(image_path)
+        .env("TERM", "dumb")
+        .stdin(Stdio::from(cmds_file))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().with_context(|| format!("running {}", xfs_db.display()))?;
+    let err_text = String::from_utf8_lossy(&output.stderr);
+    let unexpected = unexpected_xfs_db_stderr(&err_text);
+    if !output.status.success() || !unexpected.is_empty() {
+        let detail =
+            if unexpected.is_empty() { err_text.trim().to_owned() } else { unexpected.join("; ") };
+        bail!("xfs_db failed ({}): {}", output.status, detail);
+    }
+    Ok(())
+}
+
 #[cfg(all(target_os = "linux", not(madsim)))]
 fn xfs_mkfs_m_flag(mkfs_xfs: &Path) -> &'static str {
     use std::sync::{Mutex, OnceLock};
@@ -3281,6 +3331,188 @@ mod tests {
         imp.apply_layer(cap.as_slice()).unwrap();
         let err = Error::new(imp.materialize_xfs_proto(&dir.path().join("cap.img")).unwrap_err());
         assert_eq!(err.errno(), Some(Errno::ENOTSUP), "{err:#}");
+
+        // Board 15621 / hotbed review 404 #2464: unprivileged protofile fallback refuses '$'
+        // (mkfs.xfs EOD sentinel), leading ':' (protofile comment introducer), and characters
+        // ambiguous to `xfs_db path` (`"`, `'`, `\`, `#`) upfront with ENOTSUP.
+        for bad_path in ["$", "sub/$", ":comment", "sub/:comment", "a\"b", "a'b", "a\\b", "a#b"] {
+            let tar = layer(&[Entry::new(bad_path, Kind::File(b"x"))]).unwrap();
+            let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+            imp.apply_layer(tar.as_slice()).unwrap();
+            let err =
+                Error::new(imp.materialize_xfs_proto(&dir.path().join("bad.img")).unwrap_err());
+            assert_eq!(err.errno(), Some(Errno::ENOTSUP), "path {bad_path:?}: {err:#}");
+        }
+        // Symlink target starting with ':' (protofile comment introducer) is also refused.
+        let sym_tar = layer(&[Entry::new("link", Kind::Symlink(":target"))]).unwrap();
+        let mut imp = DiskImporter::new(MIN_XFS_BYTES, DiskFs::Xfs).unwrap();
+        imp.apply_layer(sym_tar.as_slice()).unwrap();
+        let sym_err =
+            Error::new(imp.materialize_xfs_proto(&dir.path().join("sym.img")).unwrap_err());
+        assert_eq!(sym_err.errno(), Some(Errno::ENOTSUP), "colon symlink: {sym_err:#}");
+    }
+
+    /// Boards 15614 & 15621 (hotbed review 404 #2461, #2469): importing from a FIFO (or a HostFile
+    /// swapped to a FIFO between walk and materialization) must fail immediately with `EINVAL`
+    /// without blocking on `open(2)`. Runs under a 5-second watchdog so any regression fails fast.
+    #[cfg(all(unix, not(madsim)))]
+    #[test]
+    fn import_paths_reject_fifo_immediately_without_blocking() {
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("evil.fifo");
+            let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
+
+            // 1. Direct `open_regular_file` rejects FIFO immediately.
+            for nofollow in [false, true] {
+                let err =
+                    Error::new(crate::import::open_regular_file(&fifo, nofollow).unwrap_err());
+                assert_eq!(err.errno(), Some(Errno::EINVAL), "nofollow={nofollow}: {err:#}");
+            }
+
+            // 2. `import_memory_keeping_on` rejects a FIFO immediately with `EINVAL`.
+            let host = cladefs_core::Host::new();
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let mem_err = rt
+                .block_on(crate::import::import_memory_keeping_on(
+                    &host,
+                    &dir.path().join("mem-cell"),
+                    &fifo,
+                    1,
+                    false,
+                    true,
+                    local_cell::upload::Options::default(),
+                ))
+                .unwrap_err();
+            assert_eq!(mem_err.errno(), Some(Errno::EINVAL), "import_memory on FIFO: {mem_err:#}");
+
+            // 3. `DiskImporter::apply_path` and its TOCTOU-protected `apply_layer_file` path both
+            //    reject a FIFO immediately with `EINVAL`.
+            let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+            let src_err = imp.apply_path(&fifo, None).unwrap_err();
+            assert_eq!(src_err.errno(), Some(Errno::EINVAL), "apply_path on FIFO: {src_err:#}");
+            let layer_err = imp.apply_layer_file(&fifo).unwrap_err();
+            assert_eq!(
+                layer_err.errno(),
+                Some(Errno::EINVAL),
+                "apply_layer_file on FIFO: {layer_err:#}"
+            );
+
+            // 4. Raw disk import (`import_disk_keeping_on` with `DiskFs::Raw`) and direct
+            //    `stream_sparse_image_to_block_device` reject a FIFO immediately with `EINVAL`.
+            let raw_err = rt
+                .block_on(import_disk_keeping_on(
+                    &host,
+                    &dir.path().join("raw-cell"),
+                    (MIN_EXT4_BYTES, 1),
+                    (&fifo, None),
+                    DiskImportOptions { fs: DiskFs::Raw, make_version: false, ephemeral: true },
+                    local_cell::upload::Options::default(),
+                ))
+                .unwrap_err();
+            assert_eq!(
+                raw_err.errno(),
+                Some(Errno::EINVAL),
+                "import_raw_disk on FIFO: {raw_err:#}"
+            );
+
+            let raw_cell_dir = dir.path().join("raw-stream-cell");
+            let keeping = local_cell::upload::Options::default();
+            rt.block_on(cladefs_core::OpenCell::create_ephemeral_closed_on(
+                &host,
+                &raw_cell_dir,
+                MIN_EXT4_BYTES,
+                1,
+                bucket_cell::cell::Kind::Disk,
+                &keeping,
+            ))
+            .unwrap();
+            let raw_cell = std::sync::Arc::new(
+                rt.block_on(cladefs_core::OpenCell::open_with(
+                    &raw_cell_dir,
+                    cladefs_core::Opening::here_on(host.clone()).unwrap(),
+                ))
+                .unwrap(),
+            );
+            let dev = crate::storage::OpenCellDevice::new(std::sync::Arc::clone(&raw_cell), None)
+                .unwrap();
+            let stream_err = Error::new(
+                stream_sparse_image_to_block_device(
+                    &fifo,
+                    MIN_EXT4_BYTES,
+                    storage_device::DeviceHolder::new(dev),
+                )
+                .unwrap_err(),
+            );
+            assert_eq!(
+                stream_err.errno(),
+                Some(Errno::EINVAL),
+                "stream_sparse_image_to_block_device on FIFO: {stream_err:#}"
+            );
+            rt.block_on(cladefs_core::open_cell::release(raw_cell));
+
+            // 5. TOCTOU `FileData::HostFile` swapped to a FIFO after directory walk fails
+            //    immediately with `EINVAL` in both Linux tar and sparse materializers (board
+            //    15621, hotbed review 404 #2461).
+            #[cfg(target_os = "linux")]
+            {
+                let host_dir = dir.path().join("host-dir");
+                std::fs::create_dir(&host_dir).unwrap();
+                let swapped = host_dir.join("swapped");
+                std::fs::write(&swapped, b"hello").unwrap();
+                let mut imp = DiskImporter::new(MIN_EXT4_BYTES, DiskFs::Ext4).unwrap();
+                imp.apply_host_dir(&host_dir).unwrap();
+                std::fs::remove_file(&swapped).unwrap();
+                let c_swapped =
+                    std::ffi::CString::new(swapped.as_os_str().as_encoded_bytes()).unwrap();
+                // SAFETY: `c_swapped` is a valid NUL-terminated path string.
+                assert_eq!(
+                    unsafe { libc::mkfifo(c_swapped.as_ptr(), 0o600) },
+                    0,
+                    "mkfifo swapped failed"
+                );
+
+                let mut tar_out = Vec::new();
+                let mut io_buf = vec![0u8; 4096];
+                let tar_err = Error::new(
+                    imp.write_file_data_to_tar(
+                        &FileData::HostFile { path: swapped.clone(), size: 5 },
+                        &mut tar_out,
+                        &mut io_buf,
+                    )
+                    .unwrap_err(),
+                );
+                assert_eq!(
+                    tar_err.errno(),
+                    Some(Errno::EINVAL),
+                    "HostFile tar on FIFO: {tar_err:#}"
+                );
+
+                let mut dst = File::create(dir.path().join("sparse.out")).unwrap();
+                let sparse_err = Error::new(
+                    imp.write_sparse_file_data(
+                        &FileData::HostFile { path: swapped, size: 5 },
+                        &mut dst,
+                        &mut io_buf,
+                        "swapped",
+                    )
+                    .unwrap_err(),
+                );
+                assert_eq!(
+                    sparse_err.errno(),
+                    Some(Errno::EINVAL),
+                    "HostFile sparse on FIFO: {sparse_err:#}"
+                );
+            }
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("FIFO import check blocked past 5s deadline");
+        worker.join().unwrap();
     }
 
     /// Extracts a `BlockDevice` cell's contents into a sparse file so `e2fsck`/`xfs_repair`/
@@ -4091,6 +4323,63 @@ mod tests {
             incompat & XFS_SB_FEAT_INCOMPAT_METADIR,
             0,
             "XFS image enabled experimental metadir feature (features_incompat = 0x{incompat:x})"
+        );
+    }
+
+    #[test]
+    fn xfs_db_stderr_filter_tolerates_missing_termcap_and_rejects_errors() {
+        assert!(
+            unexpected_xfs_db_stderr(
+                "Cannot read termcap database;\nusing dumb terminal settings.\n"
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            unexpected_xfs_db_stderr(
+                "Cannot read termcap database;\nusing dumb terminal settings.\n\
+                 entry not found\n"
+            ),
+            vec!["entry not found"]
+        );
+        assert_eq!(
+            unexpected_xfs_db_stderr("command foo not found\n"),
+            vec!["command foo not found"]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(madsim)))]
+    #[test]
+    fn xfs_proto_import_tolerates_missing_termcap_and_rejects_real_errors() {
+        let xfs_db = find_tool("xfs_db").expect("xfs_db must be installed on Linux");
+        let dir = tempfile::tempdir().unwrap();
+        let host_root = dir.path().join("root");
+        std::fs::create_dir_all(&host_root).unwrap();
+        std::fs::write(host_root.join("hello"), b"world\n").unwrap();
+        let mut imp = DiskImporter::new(300 << 20, DiskFs::Xfs).unwrap();
+        imp.apply_host_dir(&host_root).unwrap();
+        let img_path = dir.path().join("out.xfs");
+        imp.materialize_xfs_proto(&img_path).unwrap();
+
+        let no_termcap = [
+            ("TERMINFO", "/nonexistent-terminfo-15658"),
+            ("TERMINFO_DIRS", "/nonexistent-terminfo-15658"),
+            ("TERMCAP", "/nonexistent-termcap-15658"),
+        ];
+        // Valid `xfs_db` command script succeeds even when termcap/terminfo is absent.
+        let ok_cmds = dir.path().join("ok.cmds");
+        std::fs::write(&ok_cmds, b"path /hello\nwrite core.mtime.sec 0\n").unwrap();
+        run_xfs_db_script(&xfs_db, &img_path, File::open(&ok_cmds).unwrap(), &no_termcap)
+            .expect("valid xfs_db script must succeed without termcap/terminfo");
+
+        // Genuine `xfs_db` command error still fails hard even without termcap/terminfo.
+        let bad_cmds = dir.path().join("bad.cmds");
+        std::fs::write(&bad_cmds, b"path /definitely-does-not-exist-15658\n").unwrap();
+        let err =
+            run_xfs_db_script(&xfs_db, &img_path, File::open(&bad_cmds).unwrap(), &no_termcap)
+                .expect_err("genuine xfs_db command error must fail hard");
+        assert!(
+            err.to_string().contains("xfs_db failed"),
+            "unexpected error for bad xfs_db command: {err:#}"
         );
     }
 }

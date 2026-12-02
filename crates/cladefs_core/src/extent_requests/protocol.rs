@@ -28,8 +28,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 /// [`VIRTIO_EXTENT_F_DISK`] (board 14870); version 8 dropped the request queues altogether (every
 /// request travels over the vsock stream), retiring `F_STREAM` (12), `F_STREAM_WINDOW` (14),
 /// `num_request_queues` and `max_segments` (board 15014); version 9 added
-/// [`VIRTIO_EXTENT_COMMIT_DIRTY`] for `F_DISK` guest-tracked dirty byte runs.
-pub const VIRTIO_EXTENT_VERSION: u32 = 9;
+/// [`VIRTIO_EXTENT_COMMIT_DIRTY`] for `F_DISK` guest-tracked dirty byte runs; version 10 added
+/// [`VIRTIO_EXTENT_F_COMMIT_VQ`] for direct `ioeventfd`/`irqfd` `F_DISK` `COMMIT_DIRTY` delivery.
+pub const VIRTIO_EXTENT_VERSION: u32 = 10;
 
 /// cladefs: the bytes of a stream's token ([`ConfigSpace::stream_token`]).
 pub const STREAM_TOKEN_LEN: usize = 16;
@@ -94,6 +95,14 @@ pub const VIRTIO_EXTENT_F_GRANT: u32 = 15;
 /// cell. `READ`, `WRITE`, `FREE`, `ROOT`, `MAP` and `PRIVATE` are refused. Offered with
 /// [`VIRTIO_EXTENT_F_PMEM_WINDOW`].
 pub const VIRTIO_EXTENT_F_DISK: u32 = 16;
+/// cladefs: queue 0 is a direct `F_DISK` `COMMIT_DIRTY` split virtqueue served directly by the
+/// extent daemon over KVM `ioeventfd` + `irqfd` (bypassing `vsock` and the VMM on the hot path).
+/// Offered only with [`VIRTIO_EXTENT_F_DISK`].
+pub const VIRTIO_EXTENT_F_COMMIT_VQ: u32 = 17;
+
+/// Size (number of descriptors) of the direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`).
+/// Fits 1 header + up to 16 4 KiB pages of `DirtyRun`s (64 KiB max) + 1 response = 18 descriptors.
+pub const VIRTIO_EXTENT_COMMIT_VQ_SIZE: u16 = 64;
 
 pub const VIRTIO_EXTENT_T_READ: u32 = 1;
 pub const VIRTIO_EXTENT_T_WRITE: u32 = 2;
@@ -467,6 +476,26 @@ pub struct CommitArgs {
 pub struct DirtyRun {
     pub offset: u64,
     pub len: u64,
+}
+
+/// Request header of a direct `F_COMMIT_VQ` (queue 0) `COMMIT_DIRTY` descriptor chain (OUT),
+/// followed immediately by `nr_runs` [`DirtyRun`] entries.
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct VqCommitReq {
+    pub flags: u32,
+    pub nr_runs: u32,
+}
+
+/// Response of a direct `F_COMMIT_VQ` (queue 0) `COMMIT_DIRTY` descriptor chain (IN).
+#[derive(
+    Copy, Clone, Debug, Default, PartialEq, Eq, FromBytes, IntoBytes, Immutable, KnownLayout,
+)]
+#[repr(C)]
+pub struct VqCommitResp {
+    pub status: u32,
 }
 
 /// What follows the root `ROOT` writes.

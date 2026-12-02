@@ -23,9 +23,7 @@ use std::collections::HashMap;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
-#[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
-use std::sync::atomic::AtomicU64;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 
 /// How many of a connection's requests the daemon serves at once: a VM's device queues', and
@@ -193,6 +191,9 @@ fn serve_as_guarded(
                 return;
             }
         }
+        if stop.is_stopped() {
+            return;
+        }
         match listener.accept() {
             Ok((stream, _)) => {
                 failing = false;
@@ -201,11 +202,19 @@ fn serve_as_guarded(
                 }
             }
             Err(err) if err.raw_os_error() == Some(libc::EINVAL) => return,
-            // Another descriptor's accept took it, or none was there: waited for again.
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+            // Another descriptor's accept took it, or none was there: waited for again unless
+            // stopped (board 15746).
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                if stop.is_stopped() {
+                    return;
+                }
+            }
             // That connection's, gone before it was accepted.
             Err(err) if err.kind() == std::io::ErrorKind::ConnectionAborted => {}
             Err(err) => {
+                if stop.is_stopped() {
+                    return;
+                }
                 if !failing {
                     log::error!(
                         "cladefsd: accepting a VM process's connection: {err}: trying again"
@@ -214,6 +223,9 @@ fn serve_as_guarded(
                 }
                 std::thread::sleep(ACCEPT_AGAIN);
             }
+        }
+        if stop.is_stopped() {
+            return;
         }
     }
 }
@@ -277,6 +289,10 @@ pub(super) fn stop_listener(daemon: &Daemon, stop: &Arc<StopAccepting>) {
 /// does nothing (`ENOTCONN`): the thread returns, its listener closed, and a connection refused
 /// then (board 13065).
 pub(crate) struct StopAccepting {
+    /// Set before the stop pipe is written or the listener is shut down so the accepting thread
+    /// exits immediately rather than racing `shutdown(2)`'s `POLLHUP` against `accept(2)`
+    /// (board 15746).
+    stopping: AtomicBool,
     /// The pipe's ends: readable once stopped.
     stopped: std::os::fd::OwnedFd,
     stop: std::os::fd::OwnedFd,
@@ -331,12 +347,18 @@ impl StopAccepting {
                 return Err(std::io::Error::last_os_error());
             }
         }
-        Ok(Arc::new(Self { stopped, stop }))
+        Ok(Arc::new(Self { stopping: AtomicBool::new(false), stopped, stop }))
+    }
+
+    /// Whether this listener has been asked to stop accepting connections.
+    fn is_stopped(&self) -> bool {
+        self.stopping.load(Ordering::Acquire)
     }
 
     /// Wakes the accepting thread's stop pipe without shutting down a descriptor directly.
     fn wake(&self) {
         use std::os::fd::AsRawFd;
+        self.stopping.store(true, Ordering::Release);
         // SAFETY: Writes a byte to the pipe's end this owns. Full, it was written before: stopped.
         if unsafe { libc::write(self.stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) } < 0 {
             let err = std::io::Error::last_os_error();
@@ -346,14 +368,20 @@ impl StopAccepting {
 
     /// Stops the accepts of `listener`, a descriptor of the socket they accept on.
     pub(crate) fn stop(&self, listener: std::os::fd::BorrowedFd<'_>) {
-        crate::shut_down(listener);
+        // Wake first (setting `stopping` and writing the stop pipe) before `shutdown(2)` so Linux
+        // `af_unix` `POLLHUP` cannot wake `poll(2)` while the stop signal is still unseen
+        // (board 15746).
         self.wake();
+        crate::shut_down(listener);
     }
 
-    /// Waits until `listener` has a connection to accept, or is shut down: `true`; or until
-    /// stopped: `false`.
+    /// Waits until `listener` has a connection to accept: `true`; or until stopped or shut down:
+    /// `false`.
     fn accepting(&self, listener: &UnixListener) -> std::io::Result<bool> {
         use std::os::fd::AsRawFd;
+        if self.is_stopped() {
+            return Ok(false);
+        }
         let mut polled = [
             libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: self.stopped.as_raw_fd(), events: libc::POLLIN, revents: 0 },
@@ -361,11 +389,16 @@ impl StopAccepting {
         loop {
             // SAFETY: Polls descriptors the caller and this keep open, until one is ready.
             if unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) } >= 0 {
-                return Ok(polled[1].revents == 0);
+                let listener_closed =
+                    (polled[0].revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0;
+                return Ok(!self.is_stopped() && polled[1].revents == 0 && !listener_closed);
             }
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
                 return Err(err);
+            }
+            if self.is_stopped() {
+                return Ok(false);
             }
         }
     }
@@ -445,17 +478,12 @@ struct Memory {
 }
 
 impl Memory {
-    /// An arena of its own, and the default one, each read-only.
+    /// An arena of its own, and the default one, each read-only (board 13541).
     fn new(daemon: &Daemon) -> std::io::Result<Self> {
-        use std::os::fd::AsFd;
-        let public =
-            reopen_read_only(cladefs_core::pages::physical_memory_on(&daemon.host)?.as_fd())?;
+        let public = cladefs_core::pages::physical_memory_read_only_on(&daemon.host)?;
         let arena = cladefs_core::pages::Arena::new_on(&daemon.host)?;
-        let memory = reopen_read_only(
-            cladefs_core::pages::arena_memory_on(&daemon.host, arena.id())
-                .expect("a new arena")
-                .as_fd(),
-        )?;
+        let memory = cladefs_core::pages::arena_memory_read_only_on(&daemon.host, arena.id())
+            .expect("a new arena")?;
         let connections = Default::default();
         // cladefs: within every tenant's together (board 8465).
         let in_flight = Arc::new(crate::memory::in_flight_of_a_tenant(daemon));
@@ -805,30 +833,6 @@ impl Tenant {
     }
 }
 
-/// `fd`, reopened read-only: a shared memory object no mapping of which can write it.
-#[cfg(target_os = "linux")]
-fn reopen_read_only(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::os::fd::OwnedFd> {
-    use std::os::fd::AsRawFd;
-    let path = std::ffi::CString::new(format!("/proc/self/fd/{}", fd.as_raw_fd())).unwrap();
-    // SAFETY: Opens a path, taking the new descriptor.
-    let raw = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-    if raw < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: Just opened, and owned here.
-    Ok(unsafe { <std::os::fd::OwnedFd as std::os::fd::FromRawFd>::from_raw_fd(raw) })
-}
-
-/// cladefs: `fd` again, on macOS: an arena's object there is a file unlinked as it is made
-/// (`slabs`), and so can't be opened anew, read-only or not. Writable, then: a simulated guest is
-/// in the simulation's process, and maps nothing it is handed; but a VM process connecting on
-/// macOS could write the pages it is handed (board 13541), which none maps until its window does
-/// (board 13069).
-#[cfg(not(target_os = "linux"))]
-fn reopen_read_only(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<std::os::fd::OwnedFd> {
-    fd.try_clone_to_owned()
-}
-
 /// Serves the VM process at the other end of `stream`, of `tenant`, until it closes the
 /// connection, or exits: then its cell and window go. Returns then: for tests, which serve
 /// connections one by one.
@@ -993,6 +997,8 @@ async fn run_connection(stream: crate::wire::Stream, tenant: Arc<Tenant>, connec
         stream_disk: AtomicBool::new(false),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         stream_disk_size: AtomicU64::new(0),
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        notified_disk_size: AtomicU64::new(0),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         disk_resizing: tokio::sync::Mutex::new(()),
         #[cfg(all(target_os = "macos", not(madsim)))]
@@ -1186,17 +1192,22 @@ fn receive(
                                 let _ = reply.send(status.map(|units| (units, file)));
                             }
                         }
-                        Err(errno) => log::warn!(
-                            "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
-                            match message.header.kind {
-                                ACK => "ACK",
-                                STAGE_COUNTS => "STAGE_COUNTS",
-                                PRIVATE_ACK => "PRIVATE_ACK",
-                                RESIZED_ACK => "RESIZED_ACK",
-                                _ => "DISK_DIRTY_ACK",
-                            },
-                            message.header,
-                        ),
+                        Err(errno)
+                            if should_log_refusal(&connection.tenant.daemon.malformed_messages) =>
+                        {
+                            log::warn!(
+                                "cladefsd: a VM process's malformed {}, dropped ({errno:?}): {:?}",
+                                match message.header.kind {
+                                    ACK => "ACK",
+                                    STAGE_COUNTS => "STAGE_COUNTS",
+                                    PRIVATE_ACK => "PRIVATE_ACK",
+                                    RESIZED_ACK => "RESIZED_ACK",
+                                    _ => "DISK_DIRTY_ACK",
+                                },
+                                message.header,
+                            );
+                        }
+                        Err(_) => {}
                     }
                 }
                 Ok(Some((message, charge))) => {
@@ -1405,6 +1416,22 @@ struct Answer {
     charge: Option<Charge>,
 }
 
+/// Returns whether the next refusal warning should be logged: the first 1,000 events and every
+/// power of two thereafter, matching DAX fault refusal rate limiting (board 14754). Uses a
+/// saturating atomic update so the stored counter pins at `u64::MAX` instead of wrapping back to 0
+/// (review 388 #2349).
+pub(super) fn should_log_refusal(counter: &AtomicU64) -> bool {
+    let prev = counter
+        .try_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |v| Some(v.saturating_add(1)),
+        )
+        .expect("update closure always returns Some");
+    let count = prev.saturating_add(1);
+    count <= 1000 || count.is_power_of_two()
+}
+
 impl Answer {
     /// The answer owed to `request`, which `connection` received, a call for the guest request
     /// `guest`, if any.
@@ -1454,6 +1481,7 @@ impl Answer {
             if errno == Errno::ENOSPC
                 && !tenant_full
                 && let Some(open_cell) = self.connection.cell()
+                && should_log_refusal(&self.connection.tenant.daemon.enospc_refusals)
             {
                 let used = open_cell.info().map(|info| (info.used, info.capacity));
                 let disk = open_cell.disk_bytes();
@@ -1466,7 +1494,9 @@ impl Answer {
                 );
             }
             // A request the cell refuses as malformed is the guest's mistake: which it was.
-            if errno == Errno::EINVAL {
+            if errno == Errno::EINVAL
+                && should_log_refusal(&self.connection.tenant.daemon.einval_refusals)
+            {
                 log::warn!(
                     "cladefsd: request {} refused with EINVAL: flags {:#x}, body {:#x?}",
                     header.kind,
@@ -1641,32 +1671,10 @@ fn roots(daemon: &Daemon) -> Option<Arc<[PathBuf]>> {
     resolve_roots_on(daemon).unwrap_or_else(|_| Some(Arc::from([])))
 }
 
-/// cladefs: the directories `CLADEFSD_ROOTS` names, each without symbolic links, if it names any;
-/// or why one is no directory, `daemon`'s boot's refusal to start, as a root mistyped, dropped,
-/// refused every VM's path while the daemon served (board 8595). Resolved once, the first time it
-/// is asked: at the boot, before the daemon serves.
+/// cladefs: returns the daemon's configured cell roots (populated from `[[disks]]` via
+/// `DiskPool` at boot, or `Daemon::configure_disks` in tests).
 pub(super) fn resolve_roots_on(daemon: &Daemon) -> Result<Option<Arc<[PathBuf]>>, String> {
-    let resolved = daemon.roots.get_or_init(|| {
-        let Some(roots) =
-            node_local::env::var_os("CLADEFSD_ROOTS").filter(|roots| !roots.is_empty())
-        else {
-            return Ok(None);
-        };
-        let root = |root: PathBuf| {
-            let resolved = host_fs::canonicalize(&root)
-                .and_then(|resolved| Ok((host_fs::metadata(&resolved)?.is_dir(), resolved)));
-            match resolved {
-                Ok((true, resolved)) => Ok(resolved),
-                Ok((false, _)) => {
-                    Err(format!("CLADEFSD_ROOTS: {} is no directory", root.display()))
-                }
-                Err(err) => Err(format!("CLADEFSD_ROOTS: {}: {err}", root.display())),
-            }
-        };
-        let roots: Result<Vec<PathBuf>, String> = std::env::split_paths(&roots).map(root).collect();
-        roots.map(|roots| Some(Arc::from(roots))).inspect_err(|err| log::error!("cladefsd: {err}"))
-    });
-    resolved.clone()
+    daemon.roots.get().cloned().unwrap_or(Ok(None))
 }
 
 /// Whether `path` names a cell in `dir`, a canonical directory, whichever way it names it:
@@ -1769,6 +1777,12 @@ pub(super) struct Connection {
     /// grow before telling the guest.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     stream_disk_size: AtomicU64,
+    /// Last logical disk byte size queued to the guest via `tell_capacity` (or at attach; grow
+    /// notices are unacknowledged one-way notifications on the wire), tracked separately from
+    /// `stream_disk_size` so retries after a transient commit/flush/send error never skip queuing
+    /// the guest notification (hotbed review 428 #2674, review 429 #2697).
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    notified_disk_size: AtomicU64,
     /// Serializes online DAX disk resizes on this connection.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     disk_resizing: tokio::sync::Mutex<()>,
@@ -2058,8 +2072,6 @@ impl Connection {
         Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, what))
     }
 
-    /// cladefs: ends its receiving: one waiting for room in its tenant's bytes in flight fails
-    /// ([`Connection::take_in_flight`]), as its VM process went or the daemon drains.
     /// cladefs: its guest's streams' requests in flight, which its VM process's own bound leaves
     /// out (board 14663): none where it has no streams.
     fn stream_requests(&self) -> usize {
@@ -2069,6 +2081,8 @@ impl Connection {
         0
     }
 
+    /// cladefs: ends its receiving: one waiting for room in its tenant's bytes in flight fails
+    /// ([`Connection::take_in_flight`]), as its VM process went or the daemon drains.
     fn end_receiving(&self) {
         self.ended.store(true, Ordering::Release);
         self.ending.notify(usize::MAX);
@@ -2407,7 +2421,7 @@ impl Connection {
         }
         match request {
             Request::Transfer { len, area } => {
-                let area = TransferArea::map(area.0, *len)?;
+                let area = TransferArea::map(area.0, *len, &self.tenant.daemon.transfer_refusals)?;
                 self.transfer.set(area).map_err(|_| Errno::EEXIST)
             }
             Request::Read { extent, offset, len, into: ReadInto::Transfer { at } } => {
@@ -2812,6 +2826,26 @@ impl Connection {
         let opening = self.opening()?;
         let (resolved, effective_how, named_cell) = if let Some(pool) = self.daemon().disk_pool() {
             let req_cell = self.named(path)?;
+            if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
+                let caller_tenant = if req_cell.id != 0 {
+                    Some(req_cell.tenant)
+                } else {
+                    Some(match req_cell.tenant {
+                        0 => tenant,
+                        named => named,
+                    })
+                };
+                // Authorize cross-tenant restores BEFORE allocating a child ID, creating tenant
+                // directories, or touching any destination path (TASK-664, board 2770, review 417
+                // #2594).
+                cells::authorize_cross_tenant_version(
+                    self.daemon(),
+                    cladefs_core::CellId { tenant, id: cell },
+                    version,
+                    caller_tenant,
+                )
+                .await?;
+            }
             if req_cell.id != 0 {
                 (cells::managed_cell_dir(pool, req_cell).await?, how, None)
             } else {
@@ -2905,6 +2939,18 @@ impl Connection {
                 }
             }
         } else {
+            self.tenant.reaches(path)?;
+            if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
+                // Authorize cross-tenant restores BEFORE removing any unfinished destination or
+                // taking holds (TASK-664, board 2770, review 417 #2594).
+                cells::authorize_cross_tenant_version(
+                    self.daemon(),
+                    cladefs_core::CellId { tenant, id: cell },
+                    version,
+                    self.tenant.granted(),
+                )
+                .await?;
+            }
             (path.to_owned(), how, None)
         };
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
@@ -2962,11 +3008,13 @@ impl Connection {
                 Ok::<_, Errno>(cells::exists(path)? && !cells::unmade_on(&daemon.host, path)?)
             })?
         {
+            let caller_tenant = named_cell.map(|c| c.tenant).or_else(|| self.tenant.granted());
             let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
             if let Err(err) = cells::at_version(
                 daemon,
                 (cladefs_core::CellId { tenant, id: cell }, version),
                 capacity,
+                caller_tenant,
                 path,
                 &open_cell,
             )
@@ -2980,9 +3028,10 @@ impl Connection {
         let open_cell = match (there, how) {
             (Some(open_cell), _) => open_cell,
             // cladefs: or where a cell's making was left unmade, its host crashing, which is no
-            // cell: removed first, as deleting it would (TASK-79.84).
+            // cell: retire any published bucket child and remove it first (TASK-79.84, review 425
+            // #2631).
             (None, &codec::Opening::ForkOf { tenant, cell, version, capacity }) => {
-                local_cell::upload::blocking(|| cells::removed_if_unmade_on(&daemon.host, path))?;
+                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let forked = (cladefs_core::CellId { tenant, id: cell }, version);
                 // cladefs: a restore's fork, made and opened syncing nothing: durable by its first
                 // flush or its close, before any commit of its VM is (board 7420, the user's
@@ -2996,9 +3045,36 @@ impl Connection {
                     (path, self.tenant.granted(), named_cell),
                 )
                 .await?;
-                let open_cell = open_cell_at(daemon, path, None, Some(arena)).await?;
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
+                // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
+                // question 631), including initialized `Kind::Disk` `BlockDevice` resize when
+                // explicitly growing past the source cell's capacity (review 417 #2589, review 421
+                // #2618). If resizing fails, release the cell and perform ownership-aware bucket +
+                // local deletion (review 417 #2590, review 421 #2620).
+                if capacity > 0 {
+                    let source_capacity = match open_cell.info() {
+                        Ok(info) => info.capacity,
+                        Err(err) => {
+                            cladefs_core::open_cell::release(open_cell).await;
+                            // Clear `unmade` before bucket+local deletion so a failed bucket
+                            // retirement is never blindly wiped by `removed_if_unmade_on`
+                            // (review 421 #2620).
+                            deferring.opened();
+                            cells::delete_held_bucket_cell(daemon, path).await;
+                            return Err(err);
+                        }
+                    };
+                    if let Err(err) =
+                        cells::ensure_capacity(&open_cell, capacity, source_capacity).await
+                    {
+                        cladefs_core::open_cell::release(open_cell).await;
+                        deferring.opened();
+                        cells::delete_held_bucket_cell(daemon, path).await;
+                        return Err(err);
+                    }
+                }
                 deferring.opened();
-                Arc::new(open_cell)
+                open_cell
             }
             (None, codec::Opening::Create(capacity, kind)) => {
                 let new = cells::New {
@@ -3019,7 +3095,7 @@ impl Connection {
                 open_cell
             }
             (None, codec::Opening::CreateEphemeral(capacity, kind)) => {
-                local_cell::upload::blocking(|| cells::removed_if_unmade_on(&daemon.host, path))?;
+                cells::remove_unmade_bucket_cell(daemon, path).await?;
                 let new = cells::New {
                     capacity: *capacity,
                     kind: *kind,
@@ -3194,13 +3270,13 @@ impl TransferArea {
     /// (`mm/shmem.c`) and retains swap entries as non-holes in shmem's xarray, a single post-seal
     /// `SEEK_HOLE >= len` guarantees every page in `0..len` is already charged to the VM process
     /// (whether resident or swapped out) and can never become a hole again.
-    fn map(fd: std::os::fd::BorrowedFd<'_>, len: u64) -> Result<Self, Errno> {
+    fn map(fd: std::os::fd::BorrowedFd<'_>, len: u64, refusals: &AtomicU64) -> Result<Self, Errno> {
         use std::os::fd::AsRawFd;
         let page = cladefs_core::pages::page_size();
         if len == 0 || len > MAX_TRANSFER_AREA || !len.is_multiple_of(page) {
             return Err(Errno::EINVAL);
         }
-        if !seals::against_shrinking(fd) {
+        if !seals::is_shmem(fd) || !seals::against_shrinking(fd) {
             return Err(Errno::EINVAL);
         }
         // SAFETY: A stat buffer the call fills.
@@ -3225,20 +3301,31 @@ impl TransferArea {
             )
         };
         if addr == libc::MAP_FAILED {
-            log::warn!("cladefsd: mapping a transfer area: {}", std::io::Error::last_os_error());
+            if should_log_refusal(refusals) {
+                log::warn!(
+                    "cladefsd: mapping a transfer area: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
             return Err(Errno::ENOMEM);
         }
         let area = Self { addr: std::ptr::NonNull::new(addr.cast()).unwrap(), len };
         if let Err(err) = seals::against_writes(fd) {
-            log::warn!("cladefsd: a transfer area not to be sealed against writes: {err}");
+            if should_log_refusal(refusals) {
+                log::warn!("cladefsd: a transfer area not to be sealed against writes: {err}");
+            }
             return Err(Errno::EINVAL);
         }
         let hole = seals::first_hole(fd, 0).map_err(|err| {
-            log::warn!("cladefsd: a transfer area's holes: {err}");
+            if should_log_refusal(refusals) {
+                log::warn!("cladefsd: a transfer area's holes: {err}");
+            }
             Errno::EINVAL
         })?;
         if hole < 0 || (hole as u64) < (len as u64) {
-            log::warn!("cladefsd: a transfer area's bytes its VM process never wrote");
+            if should_log_refusal(refusals) {
+                log::warn!("cladefsd: a transfer area's bytes its VM process never wrote");
+            }
             return Err(Errno::EINVAL);
         }
         Ok(area)
@@ -3275,6 +3362,27 @@ impl TransferArea {
 /// there, nor does [`TransferArea::map`] ask after holes (board 13065, hotbed question 566).
 mod seals {
     use std::os::fd::BorrowedFd;
+
+    /// Whether `fd` is backed by tmpfs/shmem (`TMPFS_MAGIC`), rejecting hugetlbfs (whose
+    /// `default_llseek` reports no holes even on untouched huge pages, allowing a VM process to
+    /// force the daemon to fault huge pages charged to itself; board 14711).
+    #[cfg(target_os = "linux")]
+    pub(super) fn is_shmem(fd: BorrowedFd<'_>) -> bool {
+        use std::os::fd::AsRawFd;
+        // SAFETY: A statfs buffer filled by `fstatfs` on a descriptor the caller keeps open.
+        let mut fs: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: Reads the filesystem type of a descriptor the caller keeps open.
+        if unsafe { libc::fstatfs(fd.as_raw_fd(), &mut fs) } != 0 {
+            return false;
+        }
+        fs.f_type as u64 == libc::TMPFS_MAGIC as u64
+    }
+
+    /// On macOS, `against_shrinking` already verifies a POSIX shared memory object (`S_IFMT == 0`).
+    #[cfg(not(target_os = "linux"))]
+    pub(super) fn is_shmem(_: BorrowedFd<'_>) -> bool {
+        true
+    }
 
     /// Whether the memory `fd` is sealed against shrinking.
     #[cfg(target_os = "linux")]
@@ -4939,5 +5047,93 @@ mod in_dir_tests {
         ] {
             assert!(!in_dir(&path, &ours), "{}", path.display());
         }
+    }
+}
+
+/// board 15746: stopping or shutting down a VM socket's listener must exit `accepting` /
+/// `serve_as_guarded` immediately rather than spinning `poll -> accept4 -> WouldBlock`.
+#[cfg(all(test, not(madsim)))]
+mod stop_accepting_tests {
+    use super::{Daemon, StopAccepting, serve_default_guarded, stop_accepting};
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{Arc, mpsc};
+
+    fn wait_for_accepting(daemon: &Daemon) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while daemon.accepting.lock().unwrap().is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "listener was not registered in daemon.accepting"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn stop_ends_accepting_and_serve_without_spinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("direct.sock")).unwrap();
+        let stop = StopAccepting::new().unwrap();
+        assert!(!stop.is_stopped());
+
+        stop.stop(listener.as_fd());
+        assert!(stop.is_stopped());
+        assert!(!stop.accepting(&listener).unwrap());
+
+        let daemon = Daemon::new();
+        let accepting = daemon.accepting_work.begin(&daemon).unwrap();
+        let listener = UnixListener::bind(dir.path().join("serve.sock")).unwrap();
+        let stop = StopAccepting::new().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let serving = Arc::clone(&daemon);
+        let serving_stop = Arc::clone(&stop);
+        let handle = std::thread::spawn(move || {
+            serve_default_guarded(&serving, listener, serving_stop, accepting);
+            let _ = done_tx.send(());
+        });
+        wait_for_accepting(&daemon);
+        stop_accepting(&daemon);
+        assert!(stop.is_stopped());
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "serve_default_guarded did not exit after stop_accepting"
+        );
+        handle.join().unwrap();
+        assert!(daemon.accepting.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn shutdown_before_wake_stops_accepting_instead_of_spinning() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(dir.path().join("direct.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = StopAccepting::new().unwrap();
+
+        // Even if `shutdown(2)` races ahead of `wake()`, Linux `af_unix` `POLLHUP` on the
+        // listening socket must make `accepting()` return `Ok(false)` rather than `Ok(true)`.
+        crate::shut_down(listener.as_fd());
+        assert!(!stop.is_stopped());
+        assert!(!stop.accepting(&listener).unwrap());
+
+        let daemon = Daemon::new();
+        let accepting = daemon.accepting_work.begin(&daemon).unwrap();
+        let listener = UnixListener::bind(dir.path().join("serve.sock")).unwrap();
+        let dup = listener.try_clone().unwrap();
+        let stop = StopAccepting::new().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let serving = Arc::clone(&daemon);
+        let handle = std::thread::spawn(move || {
+            serve_default_guarded(&serving, listener, stop, accepting);
+            let _ = done_tx.send(());
+        });
+        wait_for_accepting(&daemon);
+        crate::shut_down(dup.as_fd());
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "serve_default_guarded spun instead of exiting after shutdown(2)"
+        );
+        handle.join().unwrap();
     }
 }

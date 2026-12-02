@@ -566,7 +566,7 @@ fn take_snapshot(
     };
     let options = SnapshotOptions { ram, for_migration: cmd.for_migration, caller_data: &[] };
     let persisted = machine
-        .snapshot_with_ram(&snapshot_path, &options, |_, _| match backend.as_mut() {
+        .snapshot_quiesced(&snapshot_path, &options, || match backend.as_mut() {
             Some(b) => b.persist().map(Some),
             None => Ok(None),
         })

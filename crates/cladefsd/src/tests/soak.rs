@@ -240,8 +240,8 @@ fn a_degraded_bucket_costs_the_daemon_nothing_it_does_not_bound() {
         std::env::set_var("CLADEFSD_BUCKET", format!("file://{}/", bucket.display()));
         std::env::set_var("CLADEFSD_TOKEN", "1");
         std::env::set_var("CLADEFS_BUCKET_FAULTS", &faults);
-        std::env::set_var("CLADEFSD_STATS", &stats);
     }
+    crate::Daemon::process().set_stats_file(stats.clone());
     cladefs_core::bucket::set_upload_memory(UPLOAD_MEMORY).unwrap();
 
     // Each VM process at the rate that writes WRITTEN_WHILE_FAILING while the bucket fails.

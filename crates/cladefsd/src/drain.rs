@@ -49,20 +49,13 @@ pub(super) async fn started(daemon: &Daemon) {
     let _ = draining.wait_for(|draining| *draining).await;
 }
 
-/// How long a drain takes at most when `CLADEFSD_DRAIN` names none: long enough for a few
+/// How long a drain takes at most when `[daemon].drain_secs` is unset: long enough for a few
 /// cells' last uploads, short of an orchestrator's patience before it kills.
 pub const DEFAULT_BOUND: Duration = Duration::from_secs(60);
 
-/// How long a drain takes at most: `CLADEFSD_DRAIN` seconds, or [`DEFAULT_BOUND`].
-pub fn bound() -> Result<Duration, String> {
-    match node_local::env::var("CLADEFSD_DRAIN") {
-        Err(std::env::VarError::NotPresent) => Ok(DEFAULT_BOUND),
-        Ok(secs) => secs
-            .parse()
-            .map(Duration::from_secs)
-            .map_err(|_| format!("CLADEFSD_DRAIN {secs:?} is no number of seconds")),
-        Err(err) => Err(format!("CLADEFSD_DRAIN: {err}")),
-    }
+/// How long a drain takes at most from TOML `[daemon].drain_secs`, or [`DEFAULT_BOUND`].
+pub fn bound_from(drain_secs: Option<u64>) -> Duration {
+    drain_secs.map_or(DEFAULT_BOUND, Duration::from_secs)
 }
 
 /// cladefs: how long a drain waits at most, of its bound, for the health service to report
@@ -128,6 +121,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         );
     }
     daemon.draining.send_replace(true);
+    daemon.host.hydrator().forget(|_| true);
     crate::server::stop_accepting(daemon);
     let drained = async {
         tokio::time::timeout(within.saturating_sub(began.elapsed()), async {

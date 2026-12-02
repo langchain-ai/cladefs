@@ -1751,8 +1751,9 @@ async fn reads_of_sealed_extents_come_from_the_cache() {
     assert_eq!((again.read_stored_bytes, again.page_ins, again.page_in_bytes), (0, 0, 0));
 }
 
-/// cladefs: a reader reading an extent from its start has the parts after the one it reads read
-/// ahead of it, before it faults on them.
+/// cladefs: a reader reading sequentially across an extent has the parts after the one it reads
+/// read ahead of it, before it faults on them, without amplifying a single first-touch part-0 read
+/// (board 15703).
 #[tokio::test(flavor = "multi_thread")]
 async fn page_ins_read_ahead_of_a_reader_reading_on() {
     let (cell, _dir) = held(64 << 20).await;
@@ -1764,14 +1765,21 @@ async fn page_ins_read_ahead_of_a_reader_reading_on() {
     cell.map(extent, 0, len as u64, 0).await.unwrap();
     let before = stats::stats();
     block_on(window.fault(0, Access::Read)).unwrap();
-    // The first part, and the two after it, read ahead, in time.
+    let after_first = stats::stats().since(&before);
+    assert_eq!(
+        (after_first.page_ins, after_first.page_in_bytes),
+        (1, extent_frame::PART),
+        "first touch on part 0 must not prematurely trigger PARTS_AHEAD"
+    );
+    // Continuing sequentially into part 1 triggers `PARTS_AHEAD = 2` (parts 2 and 3 read ahead).
+    block_on(window.fault(extent_frame::PART, Access::Read)).unwrap();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let read = || stats::stats().since(&before).page_in_bytes;
-    while read() < 3 * extent_frame::PART && std::time::Instant::now() < deadline {
+    while read() < 4 * extent_frame::PART && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     let counted = stats::stats().since(&before);
-    assert_eq!((counted.page_ins, counted.page_in_bytes), (3, 3 * extent_frame::PART));
+    assert_eq!((counted.page_ins, counted.page_in_bytes), (4, 4 * extent_frame::PART));
 }
 
 /// TASK-702.3: a fork of a version opened for a guest fetches what its tenant's evidence of the
@@ -1875,7 +1883,6 @@ async fn freeing_an_extent_maps_zeros_in_its_place() {
 /// its pages held twice, its windows mapping it, and its cell's FREE, which `held_key` points at the
 /// default arena's copy, maps zeros over nothing of the window that maps the orphan.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "board 14750: public promotion moves one tenant arena's copy of an extent alone"]
 async fn public_bases_extents_move_every_tenants_copy() {
     let dir = tempfile::tempdir().unwrap();
     let ps = page_size();
@@ -1910,6 +1917,312 @@ async fn public_bases_extents_move_every_tenants_copy() {
         (true, false, false),
         "a tenant's copy left beside the default arena's"
     );
+    // Board 14750 AC #2: both promoted tenants' windows were rebound to the default arena's copy,
+    // so freeing the extent in either tenant maps zeros in its window.
+    c1.free(extent).unwrap();
+    c2.free(extent).unwrap();
+    let zeros = [WindowMapping { window_offset: 0, len: ps, contents: MappingContents::Zeros }];
+    assert_eq!(c1.window_mappings().unwrap(), zeros, "tenant 1 FREE must map zeros in window");
+    assert_eq!(c2.window_mappings().unwrap(), zeros, "tenant 2 FREE must map zeros in window");
+}
+
+/// Hotbed review 408 #2495, #2497, #2498:
+/// - Public promotion still promotes and rebinds tenant copies when an arena-less private fork
+///   already populated `(ArenaId::DEFAULT, extent)` beforehand (#2495).
+/// - Promotion preserves closed-holder history and resolves `hold_for_swap` on pre-promotion
+///   handles (#2497).
+/// - Unfaulted tenant copies are not retained strongly by the promoted default entry (#2498).
+#[tokio::test(flavor = "multi_thread")]
+async fn public_promotion_handles_preexisting_default_closed_holders_swap_holds_and_unfaulted() {
+    let dir = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let len = ps as usize;
+    let data = pattern(9, len);
+    let (p1, p_default, p_unfaulted, base) = (
+        dir.path().join("p1"),
+        dir.path().join("p_default"),
+        dir.path().join("p_unfaulted"),
+        dir.path().join("base"),
+    );
+    let source = made(&p1, 1 << 24).await;
+    let extent = id(&source, 1);
+    write(&source, extent, 0, &data).await.unwrap();
+    source.commit(None).await.unwrap();
+    source.fork_to(&p_default, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    source.fork_to(&p_unfaulted, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    source.fork_to(&base, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    let c1_id = source.cell();
+    drop(source);
+
+    let opened = OpenCell::open(&base).await.unwrap();
+    host_fs::may_block(|| opened.make_public().unwrap());
+    let base_id = opened.cell();
+    drop(opened);
+
+    // 1. Tenant `a1` maps & faults `extent`; unfaulted tenant `a_empty` maps without faulting;
+    //    arena-less private fork `c_default` maps & faults into `ArenaId::DEFAULT` beforehand.
+    let (a1, a_empty) = (Arena::new().unwrap(), Arena::new().unwrap());
+    let c1 = Opening::here().unwrap().arena(Some(a1.clone())).open(&p1).await.unwrap();
+    let w1 = c1.create_dax_window(ps, None).unwrap();
+    c1.map(extent, 0, ps, 0).await.unwrap();
+    block_on(w1.fault(0, Access::Read)).unwrap();
+    let pre_promo_a1 = cache::find(a1.id(), extent).expect("a1 copy cached");
+
+    let c_empty =
+        Opening::here().unwrap().arena(Some(a_empty.clone())).open(&p_unfaulted).await.unwrap();
+    let _w_empty = c_empty.create_dax_window(ps, None).unwrap();
+    c_empty.map(extent, 0, ps, 0).await.unwrap();
+    let empty_weak =
+        Arc::downgrade(&cache::find(a_empty.id(), extent).expect("unfaulted copy cached"));
+
+    let c_default = OpenCell::open(&p_default).await.unwrap();
+    let w_default = c_default.create_dax_window(ps, None).unwrap();
+    c_default.map(extent, 0, ps, 0).await.unwrap();
+    block_on(w_default.fault(0, Access::Read)).unwrap();
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_some());
+    assert!(cache::find(a1.id(), extent).is_some());
+
+    // 2. Public base maps `extent`: MUST still promote both `a1` and `a_empty` even though
+    //    `(ArenaId::DEFAULT, extent)` already existed (#2495).
+    let public = OpenCell::open(&base).await.unwrap();
+    let _w_pub = public.create_dax_window(ps, None).unwrap();
+    public.map(extent, 0, ps, 0).await.unwrap();
+    assert!(cache::find(a1.id(), extent).is_none(), "a1 copy must be promoted");
+    assert!(cache::find(a_empty.id(), extent).is_none(), "unfaulted copy must be promoted");
+
+    // Unfaulted tenant copy must be released as soon as its own window closes (#2498).
+    drop(_w_empty);
+    drop(c_empty);
+    assert_eq!(
+        empty_weak.strong_count(),
+        0,
+        "unfaulted tenant copy must not stay strongly held by promoted default entry"
+    );
+
+    // Tenant 1 FREE must map zeros in `w1` (#2495/#2496).
+    c1.free(extent).unwrap();
+    assert_eq!(
+        c1.window_mappings().unwrap(),
+        [WindowMapping { window_offset: 0, len: ps, contents: MappingContents::Zeros }]
+    );
+
+    // 3. `hold_for_swap` with a pre-promotion `Arc` resolves to the live default entry, so
+    //    forgetting the public cell does NOT revoke it while the swap hold is active (#2497).
+    drop(w1);
+    drop(c1);
+    drop(w_default);
+    drop(c_default);
+    let swap_cell = crate::CellId { tenant: 99, id: 777 };
+    let swap_hold = crate::Host::process().cache().hold_for_swap(swap_cell, &[pre_promo_a1]);
+    drop(_w_pub);
+    drop(public);
+    let (_, forgot_while_held) = crate::Host::process().cache().forget(|id| id == base_id);
+    assert_eq!(forgot_while_held, 0, "active swap hold must prevent premature revocation");
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_some());
+    drop(swap_hold);
+
+    // 4. Closed holder `c1_id` adopted across promotion still triggers revocation on `forget`
+    //    once no open holder or swap hold remains (#2497).
+    let (_, forgot_closed) = crate::Host::process().cache().forget(|id| id == c1_id);
+    assert_eq!(forgot_closed, 1, "adopted closed holder must still revoke promoted extent");
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_none());
+}
+
+/// Hotbed review 409 #2501, #2502, #2503:
+/// - A `SwapHold` registered BEFORE promotion while the cell's `LocalCell` is still open (the
+///   exact `handle_swap` sequence) survives `Holders::adopt` across promotion and still blocks
+///   unrelated `forget()` after `LocalCell` drops (#2502).
+/// - A pinned tenant page surviving promotion forms NO `Arc` cycle (`promoted_to` is `Weak`),
+///   reclaims the tenant copy immediately once unpinned and evicted, and leaves the default entry
+///   trim-idle (#2503).
+/// - `map_many`, `map_many_warm`, and `map_many_keeping_private` resolve promotions cleanly (#2501).
+#[tokio::test(flavor = "multi_thread")]
+async fn public_promotion_pre_promotion_swap_hold_pinned_acyclic_and_map_many() {
+    let dir = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let len = ps as usize;
+    let data = pattern(11, len);
+    let (p1, p2, base) = (dir.path().join("p1"), dir.path().join("p2"), dir.path().join("base"));
+    let source = made(&p1, 1 << 24).await;
+    let extent = id(&source, 1);
+    write(&source, extent, 0, &data).await.unwrap();
+    source.commit(None).await.unwrap();
+    source.fork_to(&p2, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    source.fork_to(&base, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    let c1_id = source.cell();
+    drop(source);
+
+    let opened = OpenCell::open(&base).await.unwrap();
+    host_fs::may_block(|| opened.make_public().unwrap());
+    let base_id = opened.cell();
+    drop(opened);
+
+    // 1. Tenant `a1` (`c1`) maps, pins page 0 (`place_pinned`), and registers a `SwapHold` for
+    //    `c1_id` BEFORE promotion while `c1`'s `LocalCell` is still open (#2502, #2503).
+    let (a1, a2) = (Arena::new().unwrap(), Arena::new().unwrap());
+    let c1 = Opening::here().unwrap().arena(Some(a1.clone())).open(&p1).await.unwrap();
+    let w1 = c1.create_dax_window(ps, None).unwrap();
+    c1.map(extent, 0, ps, 0).await.unwrap();
+    block_on(w1.fault(0, Access::Read)).unwrap();
+    let pre_promo_a1 = cache::find(a1.id(), extent).expect("a1 copy cached");
+    let _placements = pre_promo_a1.place_pinned(0..1).await.unwrap();
+    let swap_hold = c1.hold_for_swap(std::slice::from_ref(&pre_promo_a1));
+
+    // Tenant `a2` (`c2`) will exercise batched `map_many*` after promotion (#2501).
+    let c2 = Opening::here().unwrap().arena(Some(a2.clone())).open(&p2).await.unwrap();
+    let _w2 = c2.create_dax_window(ps, None).unwrap();
+
+    // 2. Public base maps `extent`, promoting `a1` into `ArenaId::DEFAULT`. Because `pre_promo_a1`
+    //    has a pinned page, migration cannot evict it, so `default` keeps a strong ref in
+    //    `promoted_from`.
+    let public = OpenCell::open(&base).await.unwrap();
+    let w_pub = public.create_dax_window(ps, None).unwrap();
+    public.map(extent, 0, ps, 0).await.unwrap();
+    assert!(cache::find(a1.id(), extent).is_none());
+    let default = cache::find(ArenaId::DEFAULT, extent).expect("default copy cached");
+    assert!(
+        pre_promo_a1.promoted_to().is_some_and(|p| Arc::ptr_eq(&p, &default)),
+        "promoted_to must resolve to default entry"
+    );
+
+    // 3. `map_many`, `map_many_warm`, and `map_many_keeping_private` on `c2` all install the
+    //    promoted default copy (never re-creating a tenant copy) and `FREE` maps zeros (#2501).
+    let mapping = [WindowMapping {
+        window_offset: 0,
+        len: ps,
+        contents: MappingContents::Extent { extent, offset: 0 },
+    }];
+    c2.map_many(&mapping).await.unwrap();
+    c2.map_many_warm(&mapping).await.unwrap();
+    c2.map_many_keeping_private(&mapping).await.unwrap();
+    assert!(cache::find(a2.id(), extent).is_none(), "map_many* must use promoted default copy");
+    c2.free(extent).unwrap();
+    assert_eq!(
+        c2.window_mappings().unwrap(),
+        [WindowMapping { window_offset: 0, len: ps, contents: MappingContents::Zeros }]
+    );
+    drop(_w2);
+    drop(c2);
+
+    // 4. Close `c1` and `public` while `swap_hold` is STILL active (matching `handle_swap`
+    //    dropping `self.memory` after taking `SwapHold`): forgetting `base_id` MUST NOT revoke
+    //    `default` (#2502).
+    drop(w1);
+    drop(c1);
+    drop(w_pub);
+    drop(public);
+    let (_, forgot_while_held) = crate::Host::process().cache().forget(|id| id == base_id);
+    assert_eq!(
+        forgot_while_held, 0,
+        "pre-promotion swap hold registered while LocalCell was open must survive adoption"
+    );
+    assert!(cache::find(ArenaId::DEFAULT, extent).is_some());
+
+    // 5. Verify `promoted_to` is acyclic (`Weak`): dropping our local `default` handle leaves only
+    //    the cache's own entry holding `default` (`strong_count == 1`), even while `default` holds
+    //    `pre_promo_a1` strongly for its pinned page (#2503).
+    let default_weak = Arc::downgrade(&default);
+    let tenant_weak = Arc::downgrade(&pre_promo_a1);
+    drop(default);
+    assert_eq!(
+        default_weak.strong_count(),
+        1,
+        "promoted_to must not keep an extra strong ref on default (Arc cycle)"
+    );
+
+    // Unpin `pre_promo_a1`, drop our handle, and evict `a1`: `evict_pages_with_cause` must
+    // release `resident` in O(1) and `CachedExtent::drop` must remove `tracked` in O(1), leaving
+    // zero resident or dead weak records on `default` (#2503, #2519, #2520).
+    pre_promo_a1.unplace_pinned(0..1);
+    drop(pre_promo_a1);
+    let evicted = crate::Host::process().cache().evict_least_used(Some(a1.id()), |_| false);
+    assert_eq!(evicted, ps, "unpinned promoted tenant page must be evictable");
+    assert_eq!(
+        tenant_weak.strong_count(),
+        0,
+        "evicting the last page of a promoted tenant copy must release its strong ref immediately"
+    );
+    assert_eq!(
+        default_weak.upgrade().unwrap().promoted_counts(),
+        (0, 0),
+        "default entry must retain zero resident or dead weak promotion records (#2520)"
+    );
+
+    // Drop `swap_hold` and forget `c1_id` -> default is revoked and dropped completely.
+    drop(swap_hold);
+    let (_, forgot_closed) = crate::Host::process().cache().forget(|id| id == c1_id);
+    assert_eq!(forgot_closed, 1);
+    assert_eq!(default_weak.strong_count(), 0, "default entry must be fully dropped with no cycle");
+}
+
+/// Hotbed review 410 #2517: `map_many_warm` racing with a tenant-to-public promotion must still
+/// leave the installed public extent warmed (resident) before returning, never installing a cold
+/// default-arena source after warming only the superseded tenant copy.
+#[tokio::test(flavor = "multi_thread")]
+async fn map_many_warm_warms_promoted_default_source_on_concurrent_promotion() {
+    let dir = tempfile::tempdir().unwrap();
+    let ps = page_size();
+    let len = ps as usize;
+    let (p_tenant, p_base) = (dir.path().join("tenant"), dir.path().join("base"));
+    let source = made(&p_tenant, 1 << 24).await;
+    let mut extents = Vec::new();
+    for seq in 1..=8u64 {
+        let ext = id(&source, seq);
+        write(&source, ext, 0, &pattern(seq as u8, len)).await.unwrap();
+        extents.push(ext);
+    }
+    source.commit(None).await.unwrap();
+    source.fork_to(&p_base, crate::host_cell::fork_child(source.cell())).await.unwrap();
+    drop(source);
+
+    let opened = OpenCell::open(&p_base).await.unwrap();
+    host_fs::may_block(|| opened.make_public().unwrap());
+    drop(opened);
+
+    let arena = Arena::new().unwrap();
+    let tenant = Arc::new(
+        Opening::here().unwrap().arena(Some(arena.clone())).open(&p_tenant).await.unwrap(),
+    );
+    let _w_tenant = tenant.create_dax_window(extents.len() as u64 * ps, None).unwrap();
+    let public = Arc::new(OpenCell::open(&p_base).await.unwrap());
+    let _w_pub = public.create_dax_window(extents.len() as u64 * ps, None).unwrap();
+
+    // Seed all extents in the tenant arena cold (unfaulted), then race `map_many_warm` on the
+    // tenant against public promotion of every extent.
+    let mappings: Vec<WindowMapping> = extents
+        .iter()
+        .enumerate()
+        .map(|(i, &extent)| WindowMapping {
+            window_offset: i as u64 * ps,
+            len: ps,
+            contents: MappingContents::Extent { extent, offset: 0 },
+        })
+        .collect();
+    tenant.map_many(&mappings).await.unwrap();
+    for &ext in &extents {
+        let cached = cache::find(arena.id(), ext).expect("cold tenant copy cached");
+        assert_eq!(cached.held(), 0);
+    }
+
+    let public_task = {
+        let public = Arc::clone(&public);
+        let extents = extents.clone();
+        tokio::spawn(async move {
+            for (i, &ext) in extents.iter().enumerate() {
+                public.map(ext, 0, ps, i as u64 * ps).await.unwrap();
+            }
+        })
+    };
+    tenant.map_many_warm(&mappings).await.unwrap();
+    public_task.await.unwrap();
+
+    // Every extent must now live in `ArenaId::DEFAULT` with its page warmed (resident), and the
+    // tenant arena must hold none.
+    for &ext in &extents {
+        assert!(cache::find(arena.id(), ext).is_none());
+        let default = cache::find(ArenaId::DEFAULT, ext).expect("promoted default copy");
+        assert!(default.held() >= 1, "MAP_MANY_WARM must warm promoted default source for {ext:?}");
+    }
 }
 
 /// A version is made of a cell at rest (`make_version`, `at_rest`'s `is_quiescent`), as of its last
