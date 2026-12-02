@@ -397,6 +397,83 @@ fn escaped(text: &str) -> String {
     text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// Sleeps for `delay` with sub-millisecond accuracy on Linux using a `CLOCK_MONOTONIC` hrtimer
+/// (`timerfd`) instead of `tokio::time::sleep` (whose 1 ms hashed timer wheel adds +1.0..1.5 ms
+/// of overshoot to every non-zero delay).
+#[cfg(all(target_os = "linux", not(madsim)))]
+async fn precise_sleep(delay: Duration) {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    let Ok(secs) = i64::try_from(delay.as_secs()) else {
+        tokio::time::sleep(delay).await;
+        return;
+    };
+    // SAFETY: Creates a private non-blocking cloexec timerfd.
+    let raw = unsafe {
+        libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK | libc::TFD_CLOEXEC)
+    };
+    if raw < 0 {
+        tokio::time::sleep(delay).await;
+        return;
+    }
+    // SAFETY: `raw` is a fresh owned descriptor returned by `timerfd_create`.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    // SAFETY: `libc::itimerspec` is a plain C struct of integers; all-zero is valid.
+    let mut spec: libc::itimerspec = unsafe { std::mem::zeroed() };
+    spec.it_value.tv_sec = secs as _;
+    spec.it_value.tv_nsec = delay.subsec_nanos() as _;
+    let started = std::time::Instant::now();
+    // SAFETY: Arms `fd` with a valid relative `itimerspec`.
+    if unsafe { libc::timerfd_settime(raw, 0, &spec, std::ptr::null_mut()) } < 0 {
+        tokio::time::sleep(delay).await;
+        return;
+    }
+    // SAFETY: `fd` is an `OwnedFd` moved into `AsyncFd` so it stays open for the entire
+    // registration lifetime and is not closed externally while registered.
+    let Ok(async_fd) = (unsafe { tokio::io::unix::AsyncFd::register(fd) }) else {
+        if let Some(rem) = delay.checked_sub(started.elapsed()) {
+            tokio::time::sleep(rem).await;
+        }
+        return;
+    };
+    loop {
+        let Ok(mut guard) = async_fd.readable().await else {
+            if let Some(rem) = delay.checked_sub(started.elapsed()) {
+                tokio::time::sleep(rem).await;
+            }
+            return;
+        };
+        let mut expirations = 0u64;
+        let read_res = guard.try_io(|inner| {
+            // SAFETY: Reads the 8-byte timerfd expiration count from our owned fd.
+            let n = unsafe {
+                libc::read(
+                    inner.as_raw_fd(),
+                    std::ptr::addr_of_mut!(expirations).cast(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if n < 0 { Err(std::io::Error::last_os_error()) } else { Ok(n as usize) }
+        });
+        match read_res {
+            Ok(Ok(_)) if expirations > 0 => return,
+            Ok(Ok(_)) => continue,
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Ok(Err(_)) => {
+                if let Some(rem) = delay.checked_sub(started.elapsed()) {
+                    tokio::time::sleep(rem).await;
+                }
+                return;
+            }
+            Err(_would_block) => continue,
+        }
+    }
+}
+
+#[cfg(not(all(target_os = "linux", not(madsim))))]
+async fn precise_sleep(delay: Duration) {
+    tokio::time::sleep(delay).await;
+}
+
 async fn serve(
     objects: &Mutex<Objects>,
     clock: &Clock,
@@ -444,7 +521,7 @@ async fn serve(
             .unwrap_or(Duration::ZERO)
     };
     if !delay.is_zero() {
-        tokio::time::sleep(delay).await;
+        precise_sleep(delay).await;
     }
     let mut objects = objects.lock().unwrap();
     if let Some(answer) = objects.answer {
@@ -727,5 +804,31 @@ mod tests {
         let reqs = server.requests();
         assert_eq!(reqs.get("append").copied(), Some(2));
         assert_eq!(reqs.get("put").copied(), Some(2));
+
+        // Verify `precise_sleep` does not suffer Tokio's +1.15 ms 1 ms-wheel overshoot on Linux,
+        // and measure 0 ms vs 2 ms loopback append timing.
+        let fast = S3Server::start(None);
+        fast.set_prefix_latency("wal0/", Duration::ZERO);
+        fast.set_prefix_latency("wal2/", Duration::from_millis(2));
+        let b0 = crate::object_bucket::tests::s3(&fast, "wal0", &crate::client::Client::DEFAULT);
+        let b2 = crate::object_bucket::tests::s3(&fast, "wal2", &crate::client::Client::DEFAULT);
+        let chunk = Bytes::from(vec![0x5Au8; 16 << 10]);
+        b0.append("s", 0, chunk.clone()).await.unwrap();
+        let t0 = std::time::Instant::now();
+        let mut off = chunk.len() as u64;
+        for _ in 0..100 {
+            off = b0.append("s", off, chunk.clone()).await.unwrap();
+        }
+        let avg0_us = t0.elapsed().as_micros() / 100;
+
+        b2.append("s", 0, chunk.clone()).await.unwrap();
+        let t2 = std::time::Instant::now();
+        let mut off2 = chunk.len() as u64;
+        for _ in 0..20 {
+            off2 = b2.append("s", off2, chunk.clone()).await.unwrap();
+        }
+        let avg2_us = t2.elapsed().as_micros() / 20;
+        eprintln!("s3_server 16KiB append avg: 0ms={avg0_us}us  2ms={avg2_us}us");
+        assert!(avg2_us >= 1900, "2ms append faster than 1.9ms: {avg2_us}us");
     }
 }

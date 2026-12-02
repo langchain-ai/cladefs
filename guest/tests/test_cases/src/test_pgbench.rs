@@ -434,7 +434,13 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
             vm.env(c"CLADEFS_PGBENCH_ASYNC=1");
         }
         // cladefs: the runs, as the host has them (TASK-164.5).
-        for var in ["CLADEFS_PGBENCH_RUNS", "CLADEFS_PGBENCH_RUN_SECS", "CLADEFS_PGBENCH_SCALE"] {
+        for var in [
+            "CLADEFS_PGBENCH_RUNS",
+            "CLADEFS_PGBENCH_RUN_SECS",
+            "CLADEFS_PGBENCH_SCALE",
+            "CLADEFS_PGBENCH_CLIENTS",
+            "CLADEFS_PGBENCH_JOBS",
+        ] {
             if let Ok(value) = std::env::var(var) {
                 vm.env(&CString::new(format!("{var}={value}"))?);
             }
@@ -1566,8 +1572,11 @@ mod guest {
                     ""
                 };
                 let secs = run_secs();
-                let run =
-                    as_postgres(&format!("{options}pgbench -h {SOCKET} -c 4 -j 2 -T {secs} bench"));
+                let clients = count("CLADEFS_PGBENCH_CLIENTS", 4).max(1);
+                let jobs = count("CLADEFS_PGBENCH_JOBS", 2).max(1).min(clients);
+                let run = as_postgres(&format!(
+                    "{options}pgbench -h {SOCKET} -c {clients} -j {jobs} -T {secs} bench"
+                ));
                 if let Some(profiler) = profiler {
                     report(profiler);
                 }
