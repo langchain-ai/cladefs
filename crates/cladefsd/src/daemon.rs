@@ -407,14 +407,15 @@ impl Daemon {
     pub fn serve_vm_socket(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
         use anyhow::Context;
         let Some(accepting) = self.accepting_work.begin(self) else {
-            return Ok(());
+            anyhow::bail!("daemon is draining");
         };
+        let stop =
+            server::StopAccepting::new().context("making stop pipe for VM socket listener")?;
         let listener = crate::bind_owner_only(socket)
             .with_context(|| format!("listening at {}", socket.display()))?;
         let serving = Arc::clone(self);
         crate::run::thread("cladefsd vms", move || {
-            server::serve_on(&serving, listener);
-            drop(accepting);
+            server::serve_default_guarded(&serving, listener, stop, accepting);
         })?;
         Ok(())
     }
@@ -450,8 +451,12 @@ impl Daemon {
         listener: std::os::unix::net::UnixListener,
         tenant: Arc<server::Tenant>,
     ) {
-        match server::StopAccepting::once_made() {
-            Ok(stop) => server::serve_tenant_on(self, listener, tenant, stop),
+        let Some(accepting) = self.accepting_work.begin(self) else {
+            return;
+        };
+        match server::StopAccepting::once_made_on(self) {
+            Ok(Some(stop)) => server::serve_tenant_guarded(self, listener, tenant, stop, accepting),
+            Ok(None) => {}
             Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),
         }
     }

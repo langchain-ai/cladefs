@@ -621,12 +621,20 @@ mod tests {
         assert!(full(dir.create_dir("e")));
         file.write_at(&[4; 100], 0).unwrap();
         // Punching a hole frees a granule; consuming it via another file makes refilling the hole
-        // return ENOSPC, and removing that file lets the hole refill cleanly.
+        // return ENOSPC, while an empty write inside the hole leaves allocation unchanged
+        // (review 362 #2133), and removing that file lets the hole refill cleanly.
         file.punch(G, G).unwrap();
         assert_eq!(sample().free, G);
         dir.replace("d/h", &[9; 1]).unwrap();
         assert_eq!(sample().free, 0);
+        file.write_at(&[], G + 1).unwrap();
+        assert_eq!(sample().free, 0);
+        assert_eq!(file.allocated().unwrap(), 2 * G);
         assert!(full(file.write_at(&[5; 1], G)));
+        // Sparse writes beyond MAX_FILE_LEN fail with EFBIG before extending host RAM
+        // (review 362 #2134).
+        let too_big = file.write_at(&[1], host_fs::mem::MAX_FILE_LEN);
+        assert_eq!(too_big.unwrap_err().raw_os_error(), Some(libc::EFBIG));
         dir.remove("d/h").unwrap();
         file.write_at(&[5; 1], G).unwrap();
         assert_eq!(sample().free, 0);

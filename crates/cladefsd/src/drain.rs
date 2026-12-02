@@ -78,6 +78,8 @@ pub struct Left {
     /// cladefs: whether the health service was left saying SERVING, not having reported
     /// NOT_SERVING within [`REPORTING`] (board 8503).
     pub health: bool,
+    /// VM socket accept loops still shutting down.
+    pub accepting: usize,
     /// VM processes' connections not yet gone, their cells open.
     pub connections: usize,
     /// cladefs: cells open in the daemon's process not yet let go of by their holders (board 13909).
@@ -92,12 +94,15 @@ pub struct Left {
 
 impl std::fmt::Display for Left {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { health, connections, embedded, calls, cleanup, uploaders } = self;
+        let Self { health, accepting, connections, embedded, calls, cleanup, uploaders } = self;
         write!(
             f,
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
              calls and {uploaders} cells' uploaders left"
         )?;
+        if *accepting > 0 {
+            write!(f, ", and {accepting} VM socket listeners")?;
+        }
         if *cleanup > 0 {
             write!(f, ", and {cleanup} detached cell cleanups")?;
         }
@@ -142,6 +147,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
         Ok(true) if !health => Ok(()),
         _ => Err(Left {
             health,
+            accepting: daemon.accepting_work.count(),
             connections: daemon.connections_work.count(),
             embedded: daemon.embedded_work.count(),
             calls: daemon.calls_work.count(),

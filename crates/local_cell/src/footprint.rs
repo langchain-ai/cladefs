@@ -1354,12 +1354,18 @@ mod tests {
         }
     }
 
+    /// Whether `path` lives under `open-segments/`, whose files are written contiguously and may
+    /// be hard-linked into `segments/` by in-place framing (`link_fresh_framing`; review 362 #2136).
+    fn open_segment_path(path: &str) -> bool {
+        path.split('/').next() == Some(OPEN_SEGMENTS)
+    }
+
     /// Changes `dir` at random, a step of `seed`'s, as a cell would: files made, written past
     /// their ends and within them, linked, renamed over others and not, removed, replaced, given;
     /// written again after their last name went; its file system failing what it changes, some
     /// steps. Each step's own errors are a file system's, which the footprint counts after as
     /// before. Returns what it did, and keeps the files opened, which outlive their names.
-    fn step<D: Dir>(dir: &D, rng: &mut StdRng, open: &mut Vec<D::File>) -> String {
+    fn step<D: Dir>(dir: &D, rng: &mut StdRng, open: &mut Vec<(D::File, bool)>) -> String {
         let (from, to) = (name(rng), name(rng));
         let (what, done) = match rng.random_range(0..9) {
             0 => {
@@ -1371,17 +1377,44 @@ mod tests {
                         dir.replace(&from, &vec![1; rng.random_range(0..2 * GRANULE as usize)]),
                     )
                 } else {
-                    ("create", dir.create(&from, data(&from)).map(|file| open.push(file)))
+                    let contiguous = open_segment_path(&from);
+                    (
+                        if contiguous { "create open-segment" } else { "create" },
+                        dir.create(&from, data(&from)).map(|file| open.push((file, contiguous))),
+                    )
                 }
             }
             1 | 2 => {
                 if segment_dir_path(&from) {
-                    // Ephemeral segments under `segments/` are mutated only by punching holes
-                    // (settled via `MeteredFile::punch`), never sparse `write_at`.
-                    let (len, at) =
-                        (rng.random_range(1..=2) * GRANULE, rng.random_range(0..2) * GRANULE);
-                    let punched = dir.open(&from, data(&from)).and_then(|file| file.punch(at, len));
-                    ("punch", punched)
+                    // Ephemeral segments under `segments/` are punched only after their raw
+                    // `open-segments/` name is gone (board 15484, review 362 #2136).
+                    let shared_with_open = dir.entries().is_ok_and(|entries| {
+                        let target = entries.iter().find(|e| e.path == from).map(|e| e.inode);
+                        target.is_some_and(|ino| {
+                            entries.iter().any(|e| e.inode == ino && open_segment_path(&e.path))
+                        })
+                    });
+                    if shared_with_open {
+                        ("skip punch while open-segment linked", Ok(()))
+                    } else {
+                        let (len, at) =
+                            (rng.random_range(1..=2) * GRANULE, rng.random_range(0..2) * GRANULE);
+                        let punched =
+                            dir.open(&from, data(&from)).and_then(|file| file.punch(at, len));
+                        ("punch", punched)
+                    }
+                } else if open_segment_path(&from) {
+                    // Open segments append contiguously so linking them into `segments/` mirrors
+                    // production `frame_in_place` / `link_fresh_framing`; keep the handle open so
+                    // dirty cached pages aren't dropped while `fail_after` is active.
+                    let len = rng.random_range(1..3 * GRANULE as usize);
+                    let written = dir.open(&from, data(&from)).and_then(|file| {
+                        let at = file.size()?;
+                        file.write_at(&vec![7; len], at)?;
+                        open.push((file, true));
+                        Ok(())
+                    });
+                    ("append open-segment", written)
                 } else {
                     let (len, at) = (
                         rng.random_range(1..3 * GRANULE as usize),
@@ -1389,21 +1422,30 @@ mod tests {
                     );
                     let written = dir.open(&from, data(&from)).and_then(|file| {
                         file.write_at(&vec![7; len], at)?;
-                        open.push(file);
+                        open.push((file, false));
                         Ok(())
                     });
                     ("write", written)
                 }
             }
             3 => {
-                if segment_dir_path(&from) != segment_dir_path(&to) {
+                // Allow linking `open-segments/*` into `segments/*` (in-place framing's
+                // `link_fresh_framing`; review 362 #2136), plus same-category links; keep
+                // arbitrary sparse files out of `open-segments/` and `segments/`.
+                let allowed = (segment_dir_path(&from) == segment_dir_path(&to)
+                    || (open_segment_path(&from) && segment_dir_path(&to)))
+                    && (!open_segment_path(&to) || open_segment_path(&from));
+                if !allowed {
                     ("skip cross-segment link", Ok(()))
                 } else {
                     ("link", dir.link(&from, &to))
                 }
             }
             4 => {
-                if segment_dir_path(&from) != segment_dir_path(&to) {
+                let allowed = (segment_dir_path(&from) == segment_dir_path(&to)
+                    || (open_segment_path(&from) && segment_dir_path(&to)))
+                    && (!open_segment_path(&to) || open_segment_path(&from));
+                if !allowed {
                     ("skip cross-segment rename", Ok(()))
                 } else {
                     ("rename", dir.rename(&from, &to))
@@ -1425,7 +1467,11 @@ mod tests {
             }
             // A file whose last name went, written still: counted no more.
             _ => match open.get(rng.random_range(0..open.len().max(1))) {
-                Some(file) => {
+                Some((file, true)) => {
+                    let written = file.size().and_then(|at| file.write_at(&[9; 100], at));
+                    ("append open", written)
+                }
+                Some((file, false)) => {
                     ("write open", file.write_at(&[9; 100], rng.random_range(0..8 * GRANULE)))
                 }
                 None => ("nothing", Ok(())),
@@ -1507,6 +1553,39 @@ mod tests {
         dir.remove("g").unwrap();
         file.write_at(&[1; 100], GRANULE).unwrap();
         assert_eq!(footprint.bytes(), 0);
+    }
+
+    /// Review 362 #2136: production `frame_in_place` hard-links a contiguous `open-segments/`
+    /// file into `segments/` via `link_fresh_framing`, leaving both names on the shared inode
+    /// until a later flush removes the raw name. Verify total bytes and `unframed` before and
+    /// after removing the raw name, and after punching the framed segment.
+    #[test]
+    fn in_place_framed_hard_link_charges_shared_inode_before_and_after_raw_name_removed() {
+        let dir = MemDir::new();
+        dir.create_dir(OPEN_SEGMENTS).unwrap();
+        dir.create_dir(SEGMENTS).unwrap();
+        let raw = format!("{OPEN_SEGMENTS}/seg0");
+        let framed = format!("{SEGMENTS}/seg0");
+
+        let file = dir.create(&raw, true).unwrap();
+        file.write_at(&vec![0x5a; (2 * GRANULE) as usize], 0).unwrap();
+        drop(file);
+        agrees(&dir, dir.footprint(), (0, 0), "after writing contiguous open-segment");
+        assert_eq!(dir.footprint().unframed(), 2 * GRANULE);
+
+        dir.link(&raw, &framed).unwrap();
+        agrees(&dir, dir.footprint(), (0, 0), "after linking open-segment into segments");
+        assert_eq!(dir.footprint().bytes(), 4 * GRANULE, "2 dirs + 1 shared 2-granule inode");
+        assert_eq!(dir.footprint().unframed(), 2 * GRANULE, "raw name still keeps inode unframed");
+
+        dir.remove(&raw).unwrap();
+        agrees(&dir, dir.footprint(), (0, 0), "after removing raw open-segment name");
+        assert_eq!(dir.footprint().bytes(), 4 * GRANULE, "framed name still holds inode");
+        assert_eq!(dir.footprint().unframed(), 0, "only framed name remains");
+
+        dir.open(&framed, true).unwrap().punch(0, GRANULE).unwrap();
+        agrees(&dir, dir.footprint(), (0, 0), "after punching framed segment");
+        assert_eq!(dir.footprint().bytes(), 3 * GRANULE);
     }
 
     /// TASK-539.4: a cell of the host's has one footprint however many times it is opened at

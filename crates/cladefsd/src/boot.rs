@@ -175,22 +175,16 @@ pub(super) async fn boot_daemon(
     #[cfg(not(madsim))]
     crate::http::start_on(daemon)?;
     // cladefs: its VM socket bound last, once all else serves: that a VM process, or what waits
-    // for the daemon, connects to it says the control API answers too.
+    // for the daemon, connects to it says the control API answers too. Routed through
+    // `serve_vm_socket` so `accepting_work` and `StopAccepting` are established before `bind`
+    // (board 15191, review 362 #2130-#2131).
     #[cfg(not(madsim))]
-    let listener = crate::bind_owner_only(socket)
-        .with_context(|| format!("listening at {}", socket.display()))?;
+    daemon.serve_vm_socket(socket)?;
     #[cfg(madsim)]
-    let _ = socket;
-    // Its VM processes, on a thread of their own, until it drains.
-    // cladefs: outside the simulation: the VM socket, the simulation's guests calling the
-    // requests' handling in the process (doc-24).
-    #[cfg(not(madsim))]
     {
-        let serving = Arc::clone(daemon);
-        crate::run::thread("cladefsd vms", move || crate::server::serve_on(&serving, listener))?;
+        let _ = socket;
+        daemon.serving.send_replace(true);
     }
-    #[cfg(madsim)]
-    daemon.serving.send_replace(true);
     Ok(())
 }
 

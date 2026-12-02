@@ -58,16 +58,32 @@ pub(super) const PAGE_INS: usize = 64;
 const FLUSH_EVERY: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Serves the VM processes that connect to `listener` on `daemon`, for as long as it listens
-/// ([`serve_as`]): the default tenant's ([`default_tenant_on`]). Their requests run on threads
-/// every connection shares (`Daemon::pool`, TASK-34).
+/// ([`serve_as_guarded`]): the default tenant's ([`default_tenant_on`]). Their requests run on
+/// threads every connection shares (`Daemon::pool`, TASK-34).
 pub(super) fn serve_on(daemon: &Arc<Daemon>, listener: UnixListener) {
-    let _serving = crate::Serving::begin(daemon);
-    let serving = Arc::clone(daemon);
-    let stop = match StopAccepting::once_made() {
-        Ok(stop) => stop,
+    let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+        return;
+    };
+    let stop = match StopAccepting::once_made_on(daemon) {
+        Ok(Some(stop)) => stop,
+        Ok(None) => return,
         Err(err) => return log::error!("cladefsd: serving a VM socket: {err}: serving none"),
     };
-    serve_as(daemon, listener, stop, move || default_tenant_on(&serving));
+    serve_default_guarded(daemon, listener, stop, accepting);
+}
+
+/// Serves the default tenant's VM socket on `daemon` with a pre-created `stop` pipe and
+/// pre-acquired `accepting` drain guard (so `drain_daemon` tracks the listener from before
+/// `bind`; board 15191, review 362 #2130-#2131).
+pub(super) fn serve_default_guarded(
+    daemon: &Arc<Daemon>,
+    listener: UnixListener,
+    stop: Arc<StopAccepting>,
+    accepting: crate::drain::Doing,
+) {
+    let _serving = crate::Serving::begin(daemon);
+    let serving = Arc::clone(daemon);
+    serve_as_guarded(daemon, listener, stop, accepting, move || default_tenant_on(&serving));
 }
 
 /// Serves the VM processes that connect to `listener` on the process's default daemon
@@ -82,28 +98,35 @@ pub fn serve(listener: UnixListener) {
 #[cfg(all(test, not(madsim), target_os = "linux"))]
 pub(super) fn serve_with_stop(listener: UnixListener, stop: Arc<StopAccepting>) {
     let daemon = Daemon::process();
-    let _serving = crate::Serving::begin(daemon);
-    let serving = Arc::clone(daemon);
-    serve_as(daemon, listener, stop, move || default_tenant_on(&serving));
+    let Some(accepting) = daemon.accepting_work.begin(daemon) else {
+        return;
+    };
+    serve_default_guarded(daemon, listener, stop, accepting);
 }
 
-/// Serves the VM processes of `tenant` that connect to `listener` on `daemon`, as [`serve_on`]
-/// does (TASK-43): until its grant is revoked, which shuts the listener down.
-pub(super) fn serve_tenant_on(
+/// Serves `tenant`'s VM socket on `daemon` with a pre-acquired `accepting` drain guard
+/// (board 15191, review 362 #2129).
+pub(super) fn serve_tenant_guarded(
     daemon: &Arc<Daemon>,
     listener: UnixListener,
     tenant: Arc<Tenant>,
     stop: Arc<StopAccepting>,
+    accepting: crate::drain::Doing,
 ) {
-    serve_as(daemon, listener, stop, move || Ok(tenant.clone()));
+    serve_as_guarded(daemon, listener, stop, accepting, move || Ok(tenant.clone()));
 }
 
 /// Serves the VM processes of `tenant` that connect to `listener` on the process's default daemon
-/// ([`serve_tenant_on`]).
+/// ([`serve_tenant_guarded`]).
 #[cfg(not(madsim))]
 pub fn serve_tenant(listener: UnixListener, tenant: Arc<Tenant>) {
-    match StopAccepting::once_made() {
-        Ok(stop) => serve_tenant_on(&tenant.daemon.clone(), listener, tenant, stop),
+    let daemon = Arc::clone(&tenant.daemon);
+    let Some(accepting) = daemon.accepting_work.begin(&daemon) else {
+        return;
+    };
+    match StopAccepting::once_made_on(&daemon) {
+        Ok(Some(stop)) => serve_tenant_guarded(&daemon, listener, tenant, stop, accepting),
+        Ok(None) => {}
         Err(err) => log::error!("cladefsd: serving a tenant's VM socket: {err}: serving none"),
     }
 }
@@ -137,18 +160,17 @@ pub(super) const ACCEPT_AGAIN: std::time::Duration = std::time::Duration::from_m
 /// files open as the daemon may, is tried again after [`ACCEPT_AGAIN`], and its connection served
 /// then: given up on, it would leave every VM process that connects to it unserved, a tenant's
 /// socket bound still (TASK-79.35).
-fn serve_as(
+fn serve_as_guarded(
     daemon: &Arc<Daemon>,
     listener: UnixListener,
     stop: Arc<StopAccepting>,
+    accepting_work: crate::drain::Doing,
     tenant: impl Fn() -> Result<Arc<Tenant>, Errno>,
 ) {
-    let Some(_accepting_work) = daemon.accepting_work.begin(daemon) else {
-        return;
-    };
     // Keep drop order `_accepting` -> `listener` -> `_accepting_work`: `_accepting` removes the
     // raw fd from `daemon.accepting` while `listener` is still open, `listener` then closes the
     // listening socket, and `_accepting_work` finally wakes `drain_daemon` (board 15191).
+    let _accepting_work = accepting_work;
     let listener = listener;
     // cladefs: until the daemon drains, which stops it (TASK-141.4); dropped before it.
     let _accepting = Accepting::new(daemon, &listener, &stop);
@@ -225,12 +247,29 @@ pub(super) fn stop_accepting(daemon: &Daemon) {
     }
 }
 
-/// cladefs: what stops a VM socket's accepts ([`serve_as`]), as a tenant's grant is revoked and
-/// the daemon drains: its listener shut down, which on Linux fails every accept of it (`EINVAL`)
-/// and refuses a connection at once; and a pipe written, which the accepting thread waits on
-/// beside the listener, which wakes it on macOS too, whose `shutdown(2)` of a listener does
-/// nothing (`ENOTCONN`): the thread returns, its listener closed, and a connection refused then
-/// (board 13065).
+/// Stops the single VM socket listener associated with `stop` on `daemon`, shutting down its
+/// registered descriptor if already accepting and always waking its stop pipe (review 362 #2129).
+pub(super) fn stop_listener(daemon: &Daemon, stop: &Arc<StopAccepting>) {
+    let accepting = daemon.accepting.lock().unwrap();
+    let mut stopped = false;
+    for (fd, entry_stop) in accepting.iter() {
+        if Arc::ptr_eq(entry_stop, stop) {
+            // SAFETY: Its listener lives while it is in `daemon.accepting` under the lock.
+            stop.stop(unsafe { std::os::fd::BorrowedFd::borrow_raw(*fd) });
+            stopped = true;
+        }
+    }
+    if !stopped {
+        stop.wake();
+    }
+}
+
+/// cladefs: what stops a VM socket's accepts ([`serve_as_guarded`]), as a tenant's grant is revoked
+/// and the daemon drains: its listener shut down, which on Linux fails every accept of it
+/// (`EINVAL`) and refuses a connection at once; and a pipe written, which the accepting thread
+/// waits on beside the listener, which wakes it on macOS too, whose `shutdown(2)` of a listener
+/// does nothing (`ENOTCONN`): the thread returns, its listener closed, and a connection refused
+/// then (board 13065).
 pub(crate) struct StopAccepting {
     /// The pipe's ends: readable once stopped.
     stopped: std::os::fd::OwnedFd,
@@ -238,12 +277,15 @@ pub(crate) struct StopAccepting {
 }
 
 impl StopAccepting {
-    /// A stop, not said yet, for a listener about to be served: made once descriptors are to be
-    /// had, as its accepts are tried again until they are (TASK-79.35), the process having as many
-    /// open as it may; an error of another kind returned.
-    pub(crate) fn once_made() -> std::io::Result<Arc<Self>> {
+    /// A stop, not said yet, for a listener about to be served on `daemon`: made once descriptors
+    /// are to be had, as its accepts are tried again until they are (TASK-79.35), returning
+    /// `Ok(None)` if `daemon` begins draining while waiting (review 362 #2131).
+    pub(crate) fn once_made_on(daemon: &Daemon) -> std::io::Result<Option<Arc<Self>>> {
         let mut failing = false;
         loop {
+            if crate::drain::draining(daemon) {
+                return Ok(None);
+            }
             match Self::new() {
                 Err(err) if matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) => {
                     if !failing {
@@ -252,7 +294,8 @@ impl StopAccepting {
                     }
                     std::thread::sleep(ACCEPT_AGAIN);
                 }
-                made => return made,
+                Ok(stop) => return Ok(Some(stop)),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -285,15 +328,20 @@ impl StopAccepting {
         Ok(Arc::new(Self { stopped, stop }))
     }
 
-    /// Stops the accepts of `listener`, a descriptor of the socket they accept on.
-    pub(crate) fn stop(&self, listener: std::os::fd::BorrowedFd<'_>) {
+    /// Wakes the accepting thread's stop pipe without shutting down a descriptor directly.
+    fn wake(&self) {
         use std::os::fd::AsRawFd;
-        crate::shut_down(listener);
         // SAFETY: Writes a byte to the pipe's end this owns. Full, it was written before: stopped.
         if unsafe { libc::write(self.stop.as_raw_fd(), [1u8].as_ptr().cast(), 1) } < 0 {
             let err = std::io::Error::last_os_error();
             log::warn!("cladefsd: stopping a VM socket's accepts: {err}");
         }
+    }
+
+    /// Stops the accepts of `listener`, a descriptor of the socket they accept on.
+    pub(crate) fn stop(&self, listener: std::os::fd::BorrowedFd<'_>) {
+        crate::shut_down(listener);
+        self.wake();
     }
 
     /// Waits until `listener` has a connection to accept, or is shut down: `true`; or until

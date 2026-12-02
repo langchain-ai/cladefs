@@ -33,6 +33,10 @@ use std::time::SystemTime;
 /// The blocks a file gives back ([`Fs::punch`]), and counts allocated.
 const HOLE: u64 = 4096;
 
+/// Upper bound on an in-memory file's logical length so sparse extensions cannot exhaust host RAM
+/// while materializing zero-filled gaps in [`FileData::data`] (review 362 #2134).
+pub const MAX_FILE_LEN: u64 = 64 << 20;
+
 /// The inode of the root.
 const ROOT: u64 = 1;
 
@@ -135,6 +139,9 @@ impl FileData {
     }
 
     fn write(&mut self, at: usize, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
         if self.data.len() < at + bytes.len() {
             self.extend(at + bytes.len());
         }
@@ -329,8 +336,10 @@ impl Fs {
         if len == 0 {
             return Ok(file.allocated());
         }
-        let end =
-            offset.checked_add(len).ok_or_else(|| io::Error::from_raw_os_error(libc::EFBIG))?;
+        let end = offset
+            .checked_add(len)
+            .filter(|&end| end <= MAX_FILE_LEN)
+            .ok_or_else(|| errno(libc::EFBIG))?;
         let old_blocks = (file.data.len() as u64).div_ceil(HOLE);
         let new_blocks = old_blocks.max(end.div_ceil(HOLE));
         let w_start = offset / HOLE;
@@ -492,12 +501,24 @@ impl Fs {
 
     /// Writes `bytes` at `offset` of the file `inode`, past its end if they go there.
     pub fn write(&mut self, inode: u64, offset: u64, bytes: &[u8]) -> io::Result<()> {
-        self.file(inode)?.write(offset as usize, bytes);
+        let file = self.file(inode)?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let end = offset
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= MAX_FILE_LEN)
+            .ok_or_else(|| errno(libc::EFBIG))?;
+        let _ = end;
+        file.write(offset as usize, bytes);
         Ok(())
     }
 
     /// Cuts or extends the file `inode` to `len` bytes, extended with zeros.
     pub fn set_len(&mut self, inode: u64, len: u64) -> io::Result<()> {
+        if len > MAX_FILE_LEN {
+            return Err(errno(libc::EFBIG));
+        }
         let file = self.file(inode)?;
         match file.data.len() < len as usize {
             true => file.extend(len as usize),

@@ -10,11 +10,10 @@
 use crate::Daemon;
 #[cfg(test)]
 use crate::server::key_in_dir;
-use crate::server::{StopAccepting, Tenant, serve_tenant_on};
+use crate::server::{StopAccepting, Tenant, serve_tenant_guarded, stop_listener};
 use cladefs_core::Errno;
 use std::collections::HashMap;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -29,8 +28,8 @@ pub(super) struct Grants {
 struct Granted {
     tenant: Arc<Tenant>,
     socket: PathBuf,
-    /// The socket's listener, which a revoke stops accepting on ([`StopAccepting`]).
-    listener: UnixListener,
+    /// Stops the accept thread on revoke without retaining a duplicate `UnixListener` descriptor
+    /// that would keep the socket connectable after `drain_daemon` on macOS (review 362 #2129).
     stop: Arc<StopAccepting>,
 }
 
@@ -88,27 +87,28 @@ impl Grants {
             Some(tenant) => tenant,
             None => Tenant::new_many_on(&self.daemon, id, &canon).map_err(errno)?,
         };
+        let Some(accepting_work) = self.daemon.accepting_work.begin(&self.daemon) else {
+            return Err(Errno::ECONNABORTED);
+        };
+        let stop = StopAccepting::new().map_err(errno)?;
         let socket = self.sockets.join(socket_name(id));
         remove_stale(&socket)?;
         // Its mode and owner from the moment it is there, not the umask's until given (TASK-159).
         let listener = crate::bind_given(&socket, MODE, Some(uid), Some(gid)).map_err(errno)?;
-        let stop = StopAccepting::new().map_err(errno)?;
-        let served = listener.try_clone().map_err(errno).and_then(|accepting| {
-            let daemon = Arc::clone(&self.daemon);
-            let (serving, stopping) = (tenant.clone(), Arc::clone(&stop));
-            // cladefs: outside the simulation: a tenant's VM socket (doc-24).
-            crate::run::thread("cladefsd tenant", move || {
-                serve_tenant_on(&daemon, accepting, serving, stopping)
-            })
-            .map_err(errno)
-        });
+        let daemon = Arc::clone(&self.daemon);
+        let (serving, stopping) = (tenant.clone(), Arc::clone(&stop));
+        // cladefs: outside the simulation: a tenant's VM socket (doc-24).
+        let served = crate::run::thread("cladefsd tenant", move || {
+            serve_tenant_guarded(&daemon, listener, serving, stopping, accepting_work)
+        })
+        .map_err(errno);
         if let Err(errno) = served {
             // Failing already: what is left of the socket, gone if it can go; the error is the
             // caller's.
             let _ = std::fs::remove_file(&socket);
             return Err(errno);
         }
-        let grant = Granted { tenant, socket: socket.clone(), listener, stop };
+        let grant = Granted { tenant, socket: socket.clone(), stop };
         granted.insert(id, grant);
         Ok(socket)
     }
@@ -157,8 +157,8 @@ impl Grants {
             log::warn!("cladefsd: removing {}: {err}", grant.socket.display());
         }
         drop(granted);
-        // Its thread stops accepting, and returns.
-        grant.stop.stop(std::os::fd::AsFd::as_fd(&grant.listener));
+        // Its thread stops accepting, closes the sole listener descriptor, and returns.
+        stop_listener(&self.daemon, &grant.stop);
         Ok(())
     }
 }
@@ -250,5 +250,38 @@ mod tests {
         assert!(grants.same_tenant(&c0, &c1), "cells on two JBOD dirs of same tenant must match");
         assert!(!grants.same_tenant(&c0, &c_other));
         grants.revoke(7).unwrap();
+    }
+
+    /// Review 362 #2129 & #2132: draining a daemon while `Grants` is still alive closes every
+    /// granted tenant socket (no duplicate listener descriptor kept in `Granted`), and starting a
+    /// new VM socket or grant on a drained daemon fails instead of returning `Ok`.
+    #[cfg(not(madsim))]
+    #[tokio::test]
+    async fn drain_closes_granted_socket_and_rejects_new_sockets() {
+        let dir = tempfile::tempdir().unwrap();
+        let socks = dir.path().join("socks");
+        let tenant_dir = dir.path().join("t9");
+        std::fs::create_dir_all(&socks).unwrap();
+        std::fs::create_dir_all(&tenant_dir).unwrap();
+
+        let daemon = Daemon::new();
+        let grants = Grants::new(Arc::clone(&daemon), socks);
+        let sock = grants.grant_many(9, std::slice::from_ref(&tenant_dir), (None, None)).unwrap();
+
+        // Drain while `grants` stays alive (as held by control routes).
+        daemon.drain(std::time::Duration::from_secs(5)).await.unwrap();
+
+        // The granted socket must reject new connections once `drain` returns.
+        assert!(
+            std::os::unix::net::UnixStream::connect(&sock).is_err(),
+            "granted socket remained connectable after drain"
+        );
+        // Requesting a new VM socket or new tenant grant on a drained daemon must return Err.
+        assert!(
+            daemon.serve_vm_socket(&dir.path().join("late.sock")).is_err(),
+            "serve_vm_socket on a drained daemon must return Err"
+        );
+        assert_eq!(grants.grant_many(10, &[tenant_dir], (None, None)), Err(Errno::ECONNABORTED));
+        drop(grants);
     }
 }

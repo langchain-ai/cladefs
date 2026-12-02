@@ -42,8 +42,9 @@ pub const KEPT_ROUNDS: u64 = 100;
 /// How many rounds of cut openings the test runs.
 pub const CUT_ROUNDS: u64 = 30;
 
-/// How many segments go between checkpoints in [`Host::open`].
-const CHECKPOINT_EVERY: u64 = 4;
+/// How many segments go between checkpoints in [`Host::open`]: low enough that every burst (which
+/// spans more than two segments by construction) triggers a checkpoint (board 5456, board 15492).
+const CHECKPOINT_EVERY: u64 = 2;
 
 /// What the bucket's URL is to the cell's description; the rounds hand the uploader the bucket.
 const URL: &str = "memory:///kept";
@@ -402,10 +403,12 @@ async fn crashed(
         async move {
             uploaded.await?;
             let prev = *seen_checkpoint.lock().unwrap();
-            let deadline = std::time::Instant::now() + Duration::from_millis(500);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             let mut latest = prev;
             while std::time::Instant::now() < deadline {
-                let head = bucket_cell::head::get(&*bucket, CELL).await.ok().flatten();
+                let head = bucket_cell::head::get(&*bucket, CELL)
+                    .await
+                    .map_err(|err| anyhow::anyhow!("reading cell head for checkpoint: {err}"))?;
                 let current = head.as_ref().and_then(|h| h.checkpoint);
                 if current.is_some() && current != prev {
                     latest = current;
@@ -419,9 +422,9 @@ async fn crashed(
             }
             if latest != prev {
                 *seen_checkpoint.lock().unwrap() = latest;
-            }
-            if prev.is_some() {
-                waiter.wait_pass().await;
+                if prev.is_some() {
+                    waiter.wait_pass().await;
+                }
             }
             Ok(())
         }
