@@ -232,15 +232,32 @@ impl AheadLimits {
 }
 
 /// Summary of parts and bytes hydrated into [`Cache`] by [`Fetcher::hydrate_object`] or
-/// [`Fetcher::fetch_ahead_range`] (board 15561).
+/// [`Fetcher::fetch_ahead_range`] (board 15561, board 15562).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Hydrated {
-    /// Parts newly written into the part cache.
+    /// Parts newly written into the part cache (bucket + peer combined).
     pub parts: u64,
-    /// Stored bytes of those newly cached parts.
+    /// Stored bytes of those newly cached parts (bucket + peer combined).
     pub bytes: u64,
     /// Bucket GETs issued by this call (excluding coalesced waiters).
     pub gets: u64,
+    /// Subset of `parts` fetched from warm/remote peers (`Source::Peer`) rather than local bucket GETs.
+    pub peer_parts: u64,
+    /// Stored bytes of `peer_parts`.
+    pub peer_bytes: u64,
+}
+
+/// Result of [`Fetcher::read_sourced`]: unpacked bytes together with how many uncompressed bytes
+/// missed all local/peer caches and were fetched from `Source::Bucket` (board 15562).
+#[derive(Clone, Debug)]
+pub struct ReadBytes {
+    pub bytes: Vec<u8>,
+    /// Uncompressed bytes of constituent parts whose backing source was `Source::Bucket` (never
+    /// `Source::Peer`, `Source::PartCache`, or `Source::Memory`), computed unconditionally
+    /// regardless of whether OTel tracing is enabled.
+    pub bucket_bytes: u64,
+    /// Farthest [`Source`] consulted across the parts of this read.
+    pub source: Option<Source>,
 }
 
 /// The bytes of `extent`, at `location` in `bucket`, read once, by a fetcher of its own that keeps
@@ -1425,6 +1442,11 @@ enum Found {
     Gone,
 }
 
+enum FoundSourced {
+    Bytes(ReadBytes),
+    Gone,
+}
+
 /// The GETs of parts that reads wait for, the reads of a host's fetchers, each until its last
 /// reader leaves it.
 #[derive(Default)]
@@ -1576,14 +1598,28 @@ impl<B: Bucket> Fetcher<B> {
         len: u64,
         priority: Priority,
     ) -> Result<Vec<u8>, Error> {
+        Ok(self.read_sourced(extent, location, offset, len, priority).await?.bytes)
+    }
+
+    /// Like [`Fetcher::read`], also returning how many uncompressed bytes of constituent parts
+    /// missed all local/peer caches and were fetched from `Source::Bucket`, unconditionally
+    /// regardless of whether OTel tracing is enabled (board 15562).
+    pub async fn read_sourced(
+        &self,
+        extent: ExtentId,
+        location: &Location,
+        offset: u64,
+        len: u64,
+        priority: Priority,
+    ) -> Result<ReadBytes, Error> {
         let range = offset..offset.saturating_add(len);
         self.located(extent, location, range, priority, |key, tail, range| async move {
             if priority == Priority::Demand && !range.is_empty() {
                 self.read_ahead(&key, range.start / PART, (range.end - 1) / PART);
             }
-            Ok(match self.data(&key, &tail, range, priority).await? {
-                Found::Bytes(bytes) => Some(bytes),
-                Found::Gone => None,
+            Ok(match self.data_sourced(&key, &tail, range, priority).await? {
+                FoundSourced::Bytes(read) => Some(read),
+                FoundSourced::Gone => None,
             })
         })
         .await
@@ -1593,6 +1629,17 @@ impl<B: Bucket> Fetcher<B> {
     /// fetches into: what a read of them after it then reads, with no request (board 6225).
     pub fn keeps_parts(&self) -> bool {
         self.shared.cache.is_some()
+    }
+
+    /// The disk [`Cache`] this fetcher writes parts into, if configured (board 15562).
+    pub fn cache(&self) -> Option<&Arc<Cache>> {
+        self.shared.cache.as_ref()
+    }
+
+    /// Whether this fetcher is configured to query cooperative cluster peers (`CLADEFSD_PEERS`,
+    /// board 15562).
+    pub fn has_peers(&self) -> bool {
+        self.shared.peers.is_some()
     }
 
     /// cladefs: fetches the parts that hold the `len` bytes at `offset` in `extent`, at `location`,
@@ -1691,10 +1738,16 @@ impl<B: Bucket> Fetcher<B> {
             let (flight, new, _reading) =
                 self.join_kind(key, part, &tail, Priority::Ahead, Some(owner), false, false)?;
             match land(flight).await? {
-                FetchedPart::Data(_, _) => {
+                FetchedPart::Data(_, source) => {
                     if new {
                         total.parts += 1;
                         total.bytes += stored_len;
+                        if source == Source::Peer {
+                            total.peer_parts += 1;
+                            total.peer_bytes += stored_len;
+                        } else if source == Source::Bucket {
+                            total.gets += 1;
+                        }
                     }
                 }
                 FetchedPart::Gone => return Ok(total),
@@ -1832,6 +1885,19 @@ impl<B: Bucket> Fetcher<B> {
         range: Range<u64>,
         priority: Priority,
     ) -> Result<Found, Error> {
+        Ok(match self.data_sourced(key, tail, range, priority).await? {
+            FoundSourced::Bytes(read) => Found::Bytes(read.bytes),
+            FoundSourced::Gone => Found::Gone,
+        })
+    }
+
+    async fn data_sourced(
+        &self,
+        key: &str,
+        tail: &Arc<Tail>,
+        range: Range<u64>,
+        priority: Priority,
+    ) -> Result<FoundSourced, Error> {
         if range.start > range.end || range.end > tail.parts().frame.data_len {
             return Err(Error::Corrupt(format!("{range:?} past the end of {key}")));
         }
@@ -1843,14 +1909,16 @@ impl<B: Bucket> Fetcher<B> {
         let parts = futures::future::try_join_all(parts).await?;
         let Range { start, end } = range;
         let mut bytes = Vec::with_capacity((end - start) as usize);
+        let mut bucket_bytes = 0u64;
+        let mut farthest: Option<Source> = None;
         for (number, part) in numbers.zip(parts) {
             let opened_part = part_of(&opened, key, number)?;
-            let part = match part {
-                FetchedPart::Data(Fetched::Unpacked(plain), _) => {
+            let (part, source) = match part {
+                FetchedPart::Data(Fetched::Unpacked(plain), source) => {
                     opened_part.check_open()?;
-                    plain
+                    (plain, source)
                 }
-                FetchedPart::Data(Fetched::Stored { bytes }, _) => {
+                FetchedPart::Data(Fetched::Stored { bytes }, source) => {
                     let plain = if opened_part.as_is() {
                         PartBytes::from_arc(bytes)
                     } else {
@@ -1884,16 +1952,20 @@ impl<B: Bucket> Fetcher<B> {
                             forget_gen,
                         );
                     }
-                    plain
+                    (plain, source)
                 }
-                FetchedPart::Gone => return Ok(Found::Gone),
+                FetchedPart::Gone => return Ok(FoundSourced::Gone),
             };
+            farthest = Some(farthest.map_or(source, |prev| prev.max(source)));
+            if source == Source::Bucket {
+                bucket_bytes = bucket_bytes.saturating_add(opened_part.len());
+            }
             let at = start + bytes.len() as u64;
             let from = ((at % PART) as usize).min(part.len());
             let to = (from + (end - at) as usize).min(part.len());
             bytes.extend_from_slice(&part[from..to]);
         }
-        Ok(Found::Bytes(bytes))
+        Ok(FoundSourced::Bytes(ReadBytes { bytes, bucket_bytes, source: farthest }))
     }
 
     /// Reads ahead of a read of parts `first..=last` of the object at `key`: the part after them,
@@ -2546,7 +2618,7 @@ impl<B: Bucket> Fetching<B> {
             }
             let _ = part;
         }
-        Ok(Hydrated { parts: parts_kept, bytes: bytes_kept, gets: 1 })
+        Ok(Hydrated { parts: parts_kept, bytes: bytes_kept, gets: 1, ..Hydrated::default() })
     }
 
     /// Fetches a contiguous run of >= 2 missing parts in one bounded range GET under
@@ -2610,7 +2682,7 @@ impl<B: Bucket> Fetching<B> {
         for &(_, stored) in run {
             self.memory.found_part(Source::Bucket, stored.len, Priority::Ahead);
         }
-        Ok(Hydrated { parts: parts_kept, bytes: bytes_kept, gets: 1 })
+        Ok(Hydrated { parts: parts_kept, bytes: bytes_kept, gets: 1, ..Hydrated::default() })
     }
 
     /// The stored bytes of part `part` of the object at `key`, stored as `stored` says, fetched by

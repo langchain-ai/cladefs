@@ -26,6 +26,7 @@ pub struct Host {
     host_cells: Arc<crate::host_cell::State>,
     pub halts: crate::halt::Registry,
     pub evidence: crate::evidence::HostEvidence,
+    hydrator: Arc<crate::hydrate::HostHydrator>,
     slabs: Arc<crate::slabs::HostSlabs>,
     cache: Arc<crate::cache::ExtentCache>,
     pub collectors: crate::collect::Registry,
@@ -51,6 +52,7 @@ impl Host {
             host_cells: Arc::new(crate::host_cell::State::new(ratchet)),
             halts: crate::halt::Registry::new(),
             evidence: crate::evidence::HostEvidence::new(),
+            hydrator: crate::hydrate::HostHydrator::new(),
             slabs,
             cache,
             collectors: crate::collect::Registry::new(),
@@ -94,5 +96,9 @@ impl Host {
 
     pub fn cache(&self) -> &Arc<crate::cache::ExtentCache> {
         &self.cache
+    }
+
+    pub fn hydrator(&self) -> &Arc<crate::hydrate::HostHydrator> {
+        &self.hydrator
     }
 }

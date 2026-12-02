@@ -951,6 +951,70 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         );
     }
 
+    // board 15562: host-wide adaptive BaseHydrator stage, promotion, stop-reason, and transport
+    // volume metrics.
+    {
+        use cladefs_core::hydrate::{HydrationMode, StopReason};
+        let hydrator = daemon.host.hydrator().stats();
+        let name = "cladefsd_base_hydrations_active";
+        family(
+            &mut out,
+            name,
+            "gauge",
+            "Active parent-base hydrations currently running on this host, by stage.",
+        );
+        let _ = writeln!(out, "{name}{{stage=\"1\"}} {}", hydrator.active_stage1);
+        let _ = writeln!(out, "{name}{{stage=\"2\"}} {}", hydrator.active_stage2);
+
+        let name = "cladefsd_base_hydration_promotions_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Parent-base origins promoted into adaptive hydration, by stage.",
+        );
+        let _ = writeln!(out, "{name}{{stage=\"1\"}} {}", hydrator.promotions_stage1);
+        let _ = writeln!(out, "{name}{{stage=\"2\"}} {}", hydrator.promotions_stage2);
+
+        let name = "cladefsd_base_hydration_stopped_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Adaptive base hydrations stopped or declined promotion, by reason.",
+        );
+        for reason in StopReason::ALL {
+            let _ = writeln!(
+                out,
+                "{name}{{reason=\"{}\"}} {}",
+                reason.name(),
+                hydrator.stopped(reason)
+            );
+        }
+
+        let name = "cladefsd_base_hydration_parts_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Parts written to PartCache by the adaptive base hydrator, by transport mode.",
+        );
+        for mode in HydrationMode::ALL {
+            let _ = writeln!(out, "{name}{{mode=\"{}\"}} {}", mode.name(), hydrator.parts(mode));
+        }
+
+        let name = "cladefsd_base_hydration_bytes_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Stored bytes written to PartCache by the adaptive base hydrator, by transport mode.",
+        );
+        for mode in HydrationMode::ALL {
+            let _ = writeln!(out, "{name}{{mode=\"{}\"}} {}", mode.name(), hydrator.bytes(mode));
+        }
+    }
+
     // cladefs: what the process holds and spent, against its budget (TASK-330.2), sampled now: the
     // stats' thread samples it only once a cell opened the bucket, and until then it would read 0,
     // an idle daemon's, to whoever alerts on it (board 8561, hotbed question 504).

@@ -662,6 +662,7 @@ pub fn forget_on(host: &crate::Host, scope: keys::Scope, why: &str) -> Forgotten
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 
     let halted = format!("as {scope}'s keys are forgotten: {why}");
+    host.hydrator().forget(|cell| scope.covers(cell));
     let stores =
         crate::halt::halt_cells_on(host, |cell| scope.covers(cell), Errno::EACCES, &halted);
     let (bytes, extents) = host.cache().forget(|cell| scope.covers(cell));
@@ -1103,6 +1104,9 @@ const RELOCATED_MOST: usize = 8;
 pub struct HostFetcher {
     runtime: tokio::runtime::Handle,
     parts: Arc<fetch::Fetcher<RoutedBucket>>,
+    /// Optional parent-base hydrator observer notified on `Priority::Demand` `Source::Bucket`
+    /// misses (board 15562).
+    hydrator: Option<(Arc<crate::hydrate::HostHydrator>, bucket_cell::layout::Origin)>,
 }
 
 /// cladefs: polls `future` outside tokio's cooperative budget so awaiting a `bucket_runtime`
@@ -1127,6 +1131,17 @@ impl HostFetcher {
         bucket: Arc<RoutedBucket>,
         cache: Option<Arc<Cache>>,
     ) -> Result<Arc<Self>, Failure> {
+        Self::new_for_origin_on(host, bucket, cache, None)
+    }
+
+    /// Like [`HostFetcher::new_on`], also wiring foreground `Priority::Demand` `Source::Bucket`
+    /// misses into `host.hydrator()` for `origin` (board 15562).
+    pub fn new_for_origin_on(
+        host: &crate::Host,
+        bucket: Arc<RoutedBucket>,
+        cache: Option<Arc<Cache>>,
+        origin: Option<bucket_cell::layout::Origin>,
+    ) -> Result<Arc<Self>, Failure> {
         let runtime = bucket_runtime_on(host)?;
         let runs = runtime.clone();
         // A read ahead is for the guest request whose read started it, if any (TASK-260).
@@ -1140,7 +1155,8 @@ impl HostFetcher {
             Some((_, peers)) => parts.asking(peers.clone()),
             None => parts,
         };
-        Ok(Arc::new(Self { runtime, parts: Arc::new(parts.reading_ahead(spawn)) }))
+        let hydrator = origin.map(|origin| (host.hydrator().clone(), origin));
+        Ok(Arc::new(Self { runtime, parts: Arc::new(parts.reading_ahead(spawn)), hydrator }))
     }
 
     /// cladefs: the runtime its reads run on, which what fetches ahead for an open cell, and writes
@@ -1159,12 +1175,19 @@ impl HostFetcher {
         len: u64,
     ) -> impl std::future::Future<Output = Result<Vec<u8>, Failure>> + Send + use<> {
         let parts = self.parts.clone();
+        let hydrator = self.hydrator.clone();
         // cladefs: for the guest request current, if any, there too: what the object store's
         // requests for it log (TASK-260); and in the trace context current, the parent of its
         // bucket requests' spans, gathering where it went (TASK-672.2).
         let parent = bucket_cell::trace::Parent::current();
         let reading = parent.around(async move {
-            Ok(parts.read(extent, &location, offset, len, Priority::Demand).await?)
+            let read = parts.read_sourced(extent, &location, offset, len, Priority::Demand).await?;
+            if read.bucket_bytes > 0
+                && let Some((hydrator, origin)) = hydrator
+            {
+                hydrator.record_bucket_miss(origin, &location.key, read.bucket_bytes);
+            }
+            Ok(read.bytes)
         });
         let read = self.runtime.spawn(crate::request::within(crate::request::current(), reading));
         // cladefs: `unconstrained` prevents tokio's thread-local coop budget from livelocking
@@ -1214,6 +1237,17 @@ impl HostFetcher {
     /// [`HostFetcher::fetch_ahead`] fetches into (`Fetcher::keeps_parts`, board 6225).
     pub fn keeps_parts(&self) -> bool {
         self.parts.keeps_parts()
+    }
+
+    /// The disk [`Cache`] this fetcher writes parts into, if configured (board 15562).
+    pub fn cache(&self) -> Option<&Arc<Cache>> {
+        self.parts.cache()
+    }
+
+    /// Whether this fetcher is configured to query cooperative cluster peers (`CLADEFSD_PEERS`,
+    /// board 15562).
+    pub fn has_peers(&self) -> bool {
+        self.parts.has_peers()
     }
 
     /// cladefs: fetches the parts holding the `len` bytes at `offset` in `extent`, whose data is

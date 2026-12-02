@@ -1937,6 +1937,32 @@ impl<D: Dir> LocalCell<D> {
         Ok(extents)
     }
 
+    /// Returns the unique bucket segment object keys referenced by this cell's in-memory extents,
+    /// paired with the sum of uncompressed extent bytes each key holds, ordered by each key's
+    /// earliest [`ExtentId`] (board 15562). Performs zero disk I/O and zero bucket `LIST`s.
+    pub fn bucket_segments(&self) -> Result<Vec<(String, u64)>, Error> {
+        let state = self.state()?;
+        let mut by_key: HashMap<String, (ExtentId, u64)> = HashMap::new();
+        for (extent, entry) in state.extents.iter() {
+            if let Place::Bucket(location) = place_of(entry) {
+                let len = entry.len();
+                by_key
+                    .entry(location.key)
+                    .and_modify(|(first, bytes)| {
+                        if extent < *first {
+                            *first = extent;
+                        }
+                        *bytes = bytes.saturating_add(len);
+                    })
+                    .or_insert((extent, len));
+            }
+        }
+        let mut ordered: Vec<(ExtentId, String, u64)> =
+            by_key.into_iter().map(|(key, (first, bytes))| (first, key, bytes)).collect();
+        ordered.sort_by_key(|(first, _, _)| *first);
+        Ok(ordered.into_iter().map(|(_, key, bytes)| (key, bytes)).collect())
+    }
+
     /// cladefs: the URL of the bucket its cell is kept in, as its description names it: every
     /// cell in a host's directory names one ([`crate::create_host`]); none, one of memory's
     /// (TASK-165.6).

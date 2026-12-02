@@ -235,6 +235,9 @@ pub struct OpenCell {
     /// measured against it, and recorded, if it records (`crate::evidence`, TASK-702.2,
     /// TASK-702.3).
     evidence: Option<crate::evidence::Evidence>,
+    /// cladefs: RAII membership guard for the host-wide adaptive [`crate::hydrate::HostHydrator`]
+    /// keyed by parent version [`bucket_cell::layout::Origin`] (board 15562).
+    hydration: Option<crate::hydrate::ForkGuard>,
     /// cladefs: held, shared, by writes, which open extents, and alone by a fork only once nothing
     /// is open, which none comes between ([`OpenCell::fork_quiescent`]).
     opening: CellRwLock<()>,
@@ -508,7 +511,9 @@ impl Drop for OpenCell {
                 self.path.display()
             );
         }
-        // cladefs: its guest's boot, measured and written behind it as its evidence goes.
+        // cladefs: its guest's boot, measured and written behind it as its evidence goes; release
+        // its adaptive base-hydration fork membership immediately so background GETs pause.
+        drop(self.hydration.take());
         drop(self.evidence.take());
         // cladefs: its uploader first, which closes its open segment, uploads what it made local
         // and stops (TASK-192); then the open cell. Closing from the first: what waits for the
@@ -541,6 +546,8 @@ impl OpenCell {
     pub async fn close(mut self) {
         // Mark closing synchronously before any `.await` so concurrent openers wait (board 11340).
         self.local.closing();
+        // Release adaptive base-hydration fork membership immediately so background GETs pause.
+        drop(self.hydration.take());
         // cladefs: its guest's boot, measured and written first.
         if let Some(evidence) = self.evidence.take() {
             evidence.close().await;
@@ -553,6 +560,15 @@ impl OpenCell {
             log::error!("cladefs: closing an extent store: {err:#}");
         }
         self.closed = true;
+    }
+
+    /// Best-effort control hook: pushes this forked cell's parent version `Origin` straight to
+    /// Stage 2 full `PartCache` hydration (subject to disk-pressure and capacity guardrails,
+    /// board 15562). Returns `false` if this cell is not a guest fork or has no `PartCache`.
+    pub fn warm_base(&self) -> bool {
+        self.hydration
+            .as_ref()
+            .is_some_and(|guard| self.host.hydrator().warm_origin(guard.origin()))
     }
 
     /// The size of the blocks extents are read and written in.

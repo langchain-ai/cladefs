@@ -378,13 +378,19 @@ impl OpenCell {
         forked: Option<local_cell::upload::Forked>,
         opening: Opening,
     ) -> Result<Self, Error> {
+        let origin = forked.as_ref().filter(|_| opening.guest).map(|f| f.origin);
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
         let made = local_cell::upload::blocking(|| -> Result<_, Error> {
             opening.host.cache().relieve_pressure();
             let public = cell_dir::public_cells(path)?;
             let forked_from = Arc::new(cell_dir::ancestry(path)?);
             let cache = opening.keeping.cache.clone();
-            let fetcher = crate::bucket::HostFetcher::new_on(&opening.host, bucket.clone(), cache)?;
+            let fetcher = crate::bucket::HostFetcher::new_for_origin_on(
+                &opening.host,
+                bucket.clone(),
+                cache,
+                origin,
+            )?;
             Ok((public, forked_from, fetcher))
         });
         let (public, forked_from, fetcher) = match made {
@@ -400,6 +406,10 @@ impl OpenCell {
         let Opening { host, arena, guest, keeping: _ } = opening;
         let arenas = Arenas { host: host.clone(), own: arena, public: Arc::new(public) };
         let cell = local.description().cell;
+        // cladefs: host-wide adaptive base hydrator membership for guest forks (board 15562).
+        let hydration = origin
+            .filter(|_| fetcher.keeps_parts())
+            .map(|origin| host.hydrator().open_fork(origin, &local, &fetcher));
         // cladefs: a guest's boot of a fork of a version, whose reads its version's evidence
         // predicts, fetched ahead, and records (TASK-702.2, TASK-702.3).
         let evidence = (forked.filter(|_| guest)).map(|forked| {
@@ -418,7 +428,7 @@ impl OpenCell {
         // a `SeqCst` fence BEFORE scanning `host.halts`.
         std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
         if local.keys().is_revoked() || crate::bucket::is_forgotten_on(&host, cell) {
-            drop((evidence, local, bucket));
+            drop((hydration, evidence, local, bucket));
             if let Some(uploader) = uploader {
                 uploader.close().await;
             }
@@ -427,6 +437,7 @@ impl OpenCell {
         Ok(Self {
             host,
             evidence,
+            hydration,
             arenas,
             forked_from,
             local,

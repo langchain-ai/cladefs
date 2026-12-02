@@ -99,6 +99,7 @@ struct WanSnapshot {
     range_gets: u64,
     tail_gets: u64,
     full_gets: u64,
+    lists: u64,
     get_bytes: u64,
     peak_in_flight_gets: u64,
 }
@@ -154,6 +155,7 @@ impl WanBucket {
             range_gets: self.range_gets.load(Ordering::Relaxed),
             tail_gets: self.tail_gets.load(Ordering::Relaxed),
             full_gets: self.full_gets.load(Ordering::Relaxed),
+            lists: self.lists.load(Ordering::Relaxed),
             get_bytes: self.get_bytes.load(Ordering::Relaxed),
             peak_in_flight_gets: self.peak_in_flight_gets.load(Ordering::Relaxed),
         }
@@ -489,19 +491,23 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
     wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
 
     // --- Phase A: Sequential cross-segment scan on cold host2 ---
-    wan.reset_metrics();
     let h2_before = snapshot_node(&nodes[1]);
-    let seq_start = madsim::time::Instant::now();
     let parent = base.parent;
     let version = base.version;
     let total_extents = base.extents;
-    nodes[1]
+    let wan_for_h2 = wan.clone();
+    let seq_elapsed = nodes[1]
         .spawn(async move {
             let g = guest().await;
             let _child = g
                 .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
                 .await
                 .unwrap();
+            // Let one-time fork-open metadata / evidence::predict finish so WAN metrics reflect
+            // strictly the read scan + BaseHydrator traffic.
+            madsim::time::sleep(Duration::from_millis(120)).await;
+            wan_for_h2.reset_metrics();
+            let start = madsim::time::Instant::now();
             for seq in 1..=total_extents {
                 let extent = ExtentId { cell: parent, sequence: seq };
                 for part in 0..2u64 {
@@ -509,50 +515,68 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
                     verify_part_header(seq, part, &bytes);
                 }
             }
+            let elapsed = start.elapsed();
             g.close();
+            elapsed
         })
         .await
         .unwrap();
-    let seq_elapsed = seq_start.elapsed();
     madsim::time::sleep(Duration::from_millis(200)).await;
     let seq_wan = wan.snapshot();
     let h2_delta = delta_node(h2_before, snapshot_node(&nodes[1]));
+    let h2_p1 = scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"1\"}");
+    let h2_p2 = scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"2\"}");
+    let h2_whole_parts =
+        scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_parts_total{mode=\"whole\"}");
+    let h2_coalesced_parts =
+        scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_parts_total{mode=\"coalesced\"}");
+    let h2_demand_bucket = scrape_prom_u64(
+        &nodes[1],
+        "cladefsd_part_fetches_by_priority_total{source=\"bucket\",priority=\"demand\"}",
+    );
     eprintln!(
         "[cold_base/peerless_seq] 12 segs / 96 MiB: virtual={seq_elapsed:?}, \
-         wan_gets={} (range={}, tails={}, full={}, bytes={} MiB, peak_inflight={}), \
-         host2(bucket_parts={}, cache_parts={}, mem_parts={}, bucket_tails={})",
+         wan_gets={} (range={}, tails={}, full={}, lists={}, bytes={} MiB, peak_inflight={}), \
+         host2(bucket_parts={}, cache_parts={}, mem_parts={}, bucket_tails={}, demand_bucket={}), \
+         hydrator(p1={h2_p1}, p2={h2_p2}, whole_parts={h2_whole_parts}, coalesced_parts={h2_coalesced_parts})",
         seq_wan.gets,
         seq_wan.range_gets,
         seq_wan.tail_gets,
         seq_wan.full_gets,
+        seq_wan.lists,
         seq_wan.get_bytes >> 20,
         seq_wan.peak_in_flight_gets,
         h2_delta.bucket_parts,
         h2_delta.part_cache_parts,
         h2_delta.mem_parts,
         h2_delta.bucket_tails,
+        h2_demand_bucket,
+    );
+    // Board 15562: BaseHydrator automatically escalates Stage 0 -> Stage 1 -> Stage 2 on the
+    // cold 12-segment scan with zero bucket LISTs, cutting WAN range GETs and demand stalls
+    // dramatically vs the pre-fix 108+ range GETs / 1.07 s baseline.
+    assert_eq!(seq_wan.lists, 0, "BaseHydrator must never issue bucket LISTs");
+    assert!(
+        h2_p1 >= 1,
+        "expected BaseHydrator to promote to Stage 1 during 12-segment cold scan (got p1={h2_p1})"
     );
     assert!(
-        h2_delta.bucket_tails >= segments,
-        "expected >= {segments} tail GETs across {segments} cold segments, got {}",
-        h2_delta.bucket_tails
+        h2_p2 >= 1 || h2_coalesced_parts > 0,
+        "expected BaseHydrator to hydrate segments during 12-segment scan \
+         (p2={h2_p2}, whole={h2_whole_parts}, coalesced={h2_coalesced_parts})"
     );
     assert!(
-        h2_delta.bucket_parts >= total_extents * 2,
-        "expected all {} cold parts fetched from bucket, got {}",
-        total_extents * 2,
-        h2_delta.bucket_parts
+        h2_delta.part_cache_parts > 0,
+        "expected sequential scan to hit hydrated segments in local PartCache \
+         (got part_cache_parts={})",
+        h2_delta.part_cache_parts
     );
     assert!(
-        seq_wan.range_gets >= segments + total_extents * 2,
-        "expected part-by-part range GET amplification (>= {}), got {}",
+        seq_wan.range_gets < segments + total_extents * 2,
+        "expected BaseHydrator coalescing/whole-segment hydration to cut range GETs below \
+         unhydrated part-by-part baseline ({}), got {}",
         segments + total_extents * 2,
         seq_wan.range_gets
-    );
-    assert!(
-        seq_elapsed >= WAN_RTT * (segments as u32),
-        "expected sequential scan to pay >= {segments} segment-boundary RTTs ({:?}), got {seq_elapsed:?}",
-        WAN_RTT * (segments as u32)
     );
 
     // --- Phase B: Scattered random reads across all 12 segments on cold host3 ---
@@ -592,10 +616,14 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
     madsim::time::sleep(Duration::from_millis(200)).await;
     let scat_wan = wan.snapshot();
     let h3_delta = delta_node(h3_before, snapshot_node(&nodes[2]));
+    let h3_p1 = scrape_prom_u64(&nodes[2], "cladefsd_base_hydration_promotions_total{stage=\"1\"}");
+    let h3_coalesced =
+        scrape_prom_u64(&nodes[2], "cladefsd_base_hydration_parts_total{mode=\"coalesced\"}");
     eprintln!(
         "[cold_base/peerless_scattered] 24 scattered reads across 12 segs: virtual={scat_elapsed:?}, \
          wan_gets={} (range={}, tails={}, full={}, bytes={} MiB, peak_inflight={}), \
-         host3(bucket_parts={}, cache_parts={}, mem_parts={}, bucket_tails={})",
+         host3(bucket_parts={}, cache_parts={}, mem_parts={}, bucket_tails={}), \
+         hydrator(p1={h3_p1}, coalesced_parts={h3_coalesced})",
         scat_wan.gets,
         scat_wan.range_gets,
         scat_wan.tail_gets,
@@ -608,19 +636,15 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
         h3_delta.bucket_tails,
     );
     assert!(
-        h3_delta.bucket_tails >= segments,
-        "expected >= {segments} cold tail GETs on scattered reads, got {}",
-        h3_delta.bucket_tails
+        h3_p1 >= 1,
+        "expected BaseHydrator Stage 1 to trigger on 24 MiB scattered scan across 12 segments \
+         (got p1={h3_p1})"
     );
     assert!(
-        h3_delta.bucket_parts >= scattered_count,
-        "expected >= {scattered_count} cold part GETs on scattered reads, got {}",
-        h3_delta.bucket_parts
-    );
-    assert!(
-        scat_elapsed >= WAN_RTT * ((segments + scattered_count) as u32),
-        "expected serial tail+part WAN stalls (>= {:?}), got {scat_elapsed:?}",
-        WAN_RTT * ((segments + scattered_count) as u32)
+        h3_delta.part_cache_parts > 0 || h3_coalesced > 0,
+        "expected Stage 1 segment completion to populate PartCache for scattered reads \
+         (cache_parts={}, coalesced={h3_coalesced}, scattered={scattered_count})",
+        h3_delta.part_cache_parts
     );
 }
 
@@ -856,6 +880,11 @@ async fn cold_cluster_4_nodes_newly_captured_base_distributed_peer_cache() {
         "warm Step 2 peers must serve >= 30 parts from memory/part_cache (got {})",
         peer_warm_after_s2 - peer_warm_before_s2
     );
+    assert_eq!(
+        scrape_prom_u64(&nodes[2], "cladefsd_base_hydration_promotions_total{stage=\"1\"}"),
+        0,
+        "warm peer cluster hits must not trigger redundant R2 base hydration on host3"
+    );
 
     // --- Step 3: host4 forks same base and reads untouched half B (still cold in cluster!) ---
     wan.reset_metrics();
@@ -1042,6 +1071,10 @@ async fn cold_fork_foreground_demand_latency_under_ahead_saturation() {
         snap.peak_in_flight_gets
     );
     assert!(
+        contended_max >= Duration::from_millis(35),
+        "expected contended Demand probes to genuinely hit WAN (not pre-cached), got {contended_max:?}"
+    );
+    assert!(
         contended_max <= uncontended_max + Duration::from_millis(10),
         "expected contended Demand max ({contended_max:?}) to incur negligible queueing delay \
          under 128 Ahead fetches vs uncontended ({uncontended_max:?})"
@@ -1157,6 +1190,16 @@ async fn cold_fork_short_lived_ephemeral_stays_bounded() {
         snap.get_bytes <= 20 << 20,
         "short-lived ephemeral fork must stay <= 20 MiB of R2 GET bytes (got {} MiB)",
         snap.get_bytes >> 20
+    );
+    assert_eq!(
+        scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"1\"}"),
+        0,
+        "short-lived ephemeral fork must stay strictly in Stage 0 (0 Stage 1 promotions)"
+    );
+    assert_eq!(
+        scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"2\"}"),
+        0,
+        "short-lived ephemeral fork must stay strictly in Stage 0 (0 Stage 2 promotions)"
     );
 }
 
@@ -1489,5 +1532,218 @@ async fn cold_base_whole_segment_hydration_cuts_wan_gets_and_stalls() {
             "cladefsd_part_fetches_by_priority_total{source=\"part_cache\",priority=\"demand\"}"
         ) >= total_extents * 2,
         "post-hydration scan must record all demand parts served from part_cache in Prometheus"
+    );
+}
+
+/// Scenario 7 (board 15562): End-to-end adaptive `BaseHydrator` verification:
+/// - **Part A (automatic Stage 0 -> Stage 1 -> Stage 2 escalation):** A cold peerless node opens a
+///   fork of a 12-segment (96 MiB) base, performs sustained cross-segment reads, and lets Stage 2
+///   stream the remaining parent segments into disk `PartCache` via whole-object GETs (zero bucket
+///   `LIST`s, zero `PartMemory` eviction). A second fork of the same base then scans all 96 parts
+///   100% from local `PartCache` with 0 demand R2 misses in sub-50 ms virtual time.
+/// - **Part B (`PartCache` capacity guardrail):** A cold node whose `PartCache` is capped at 32 MiB
+///   (< remaining base size) refuses Stage 2 (`reason="capacity"`) and never enters an LRU
+///   self-eviction thrash loop.
+#[madsim::test]
+async fn cold_base_adaptive_hydrator_escalates_and_respects_guardrails() {
+    let (bucket, wan) = wan_world();
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::part_cache(), None);
+    let mgr = manager();
+    wait_cluster_ready(&nodes).await;
+
+    let segments = 12u64;
+    let extents_per_seg = 4u64;
+    let base = create_multi_segment_base(&nodes[0], &mgr, segments, extents_per_seg).await;
+    let total_extents = base.extents;
+    let parent = base.parent;
+    let version = base.version;
+
+    wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+    wan.reset_metrics();
+
+    // --- Part A: Cold fork drives sustained cross-segment reads -> Stage 1 -> Stage 2 ---
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0xB45E_A7D0);
+    let mut scattered_8segs: Vec<u64> = (1..=(8 * extents_per_seg)).collect();
+    scattered_8segs.shuffle(&mut rng);
+    let wan_for_part_a = wan.clone();
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            // Let one-time fork-open metadata / evidence::predict finish before measuring
+            // BaseHydrator WAN requests (verifying 0 bucket LISTs).
+            madsim::time::sleep(Duration::from_millis(120)).await;
+            wan_for_part_a.reset_metrics();
+            // Shuffled reads of 1 part across 32 extents in the first 8 segments (= 32 MiB of
+            // pure demand reads across 8 segments, crossing Stage 1 at 14 MiB / 4 segs and
+            // Stage 2 at 28 MiB / 7 segs while staying well below the 64 MiB PartMemory LRU).
+            for seq in scattered_8segs {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                let bytes = g.read(extent, 0, 4096).await.unwrap();
+                verify_part_header(seq, 0, &bytes);
+            }
+            // Keep the fork alive briefly while Stage 2 finishes hydrating remaining segments
+            // (including untouched segments 9..12) into disk PartCache via whole-object GETs.
+            madsim::time::sleep(Duration::from_millis(800)).await;
+            g.close();
+        })
+        .await
+        .unwrap();
+
+    let part_a_wan = wan.snapshot();
+    let p1 = scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"1\"}");
+    let p2 = scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"2\"}");
+    let whole_parts =
+        scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_parts_total{mode=\"whole\"}");
+    let stopped_complete =
+        scrape_prom_u64(&nodes[1], "cladefsd_base_hydration_stopped_total{reason=\"complete\"}");
+    let unpacked_evictions =
+        scrape_prom_u64(&nodes[1], "cladefsd_part_memory_evictions_total{kind=\"unpacked\"}");
+    eprintln!(
+        "[cold_base/adaptive_hydrator_partA] p1={p1}, p2={p2}, whole_parts={whole_parts}, \
+         stopped_complete={stopped_complete}, wan_gets={} (full={}, lists={}), \
+         part_memory_unpacked_evictions={unpacked_evictions}",
+        part_a_wan.gets, part_a_wan.full_gets, part_a_wan.lists,
+    );
+    assert_eq!(part_a_wan.lists, 0, "BaseHydrator must never issue bucket LISTs");
+    assert_eq!(
+        p1, 1,
+        "expected exactly 1 Stage 1 promotion without re-promotion thrash (got {p1})"
+    );
+    assert_eq!(
+        p2, 1,
+        "expected exactly 1 Stage 2 promotion without re-promotion thrash (got {p2})"
+    );
+    assert!(
+        whole_parts >= 32,
+        "expected Stage 2 to hydrate untouched segments 9..12 (>= 32 parts) via whole-object GETs, \
+         got {whole_parts}"
+    );
+    assert_eq!(
+        stopped_complete, 1,
+        "expected Stage 2 to finish cleanly once with reason=complete (got {stopped_complete})"
+    );
+    assert_eq!(
+        unpacked_evictions, 0,
+        "BaseHydrator must hydrate PartCacheOnly without evicting foreground PartMemory entries"
+    );
+
+    // Second fork of the same base on host2 now reads ALL 96 parts (including segments 9..12 that
+    // the first fork never touched!) -> 100% local PartCache, 0 R2 GETs!
+    let before_second = snapshot_node(&nodes[1]);
+    let second_elapsed = nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: parent }, version, 256 << 20)
+                .await
+                .unwrap();
+            let start = madsim::time::Instant::now();
+            for seq in 1..=total_extents {
+                let extent = ExtentId { cell: parent, sequence: seq };
+                for part in 0..2u64 {
+                    let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                    verify_part_header(seq, part, &bytes);
+                }
+            }
+            let elapsed = start.elapsed();
+            g.close();
+            elapsed
+        })
+        .await
+        .unwrap();
+    let second_delta = delta_node(before_second, snapshot_node(&nodes[1]));
+    eprintln!(
+        "[cold_base/adaptive_hydrator_second_fork] all 96 parts: virtual={second_elapsed:?}, \
+         bucket_parts={}, bucket_tails={}, part_cache_parts={}, mem_parts={}",
+        second_delta.bucket_parts,
+        second_delta.bucket_tails,
+        second_delta.part_cache_parts,
+        second_delta.mem_parts,
+    );
+    assert_eq!(second_delta.bucket_parts, 0, "hydrated base must serve 0 parts from R2");
+    assert_eq!(second_delta.bucket_tails, 0, "hydrated base must serve 0 tails from R2");
+    // Segments 1..8 (64 parts) are already warm in `ExtentCache` RAM from the first fork, while
+    // all 32 previously untouched parts of segments 9..12 must be served from `PartCache` hydrated
+    // by Stage 2 with zero R2 GETs.
+    assert!(
+        second_delta.part_cache_parts >= 32,
+        "expected >= 32 previously untouched parts (segments 9..12) served from hydrated PartCache, \
+         got {}",
+        second_delta.part_cache_parts
+    );
+    assert!(
+        second_elapsed < Duration::from_millis(50),
+        "second fork reading all 96 parts from hydrated ExtentCache+PartCache should complete in \
+         <50 ms, got {second_elapsed:?}"
+    );
+}
+
+/// Scenario 8 (board 15562): `PartCache` capacity guardrail — a cold node whose `PartCache` is
+/// capped at 32 MiB (< 75% of the remaining 96 MiB base) refuses Stage 2 (`reason="capacity"`)
+/// and never enters an LRU self-eviction thrash loop.
+#[madsim::test]
+async fn cold_base_adaptive_hydrator_respects_part_cache_capacity_guardrail() {
+    let segments = 12u64;
+    let extents_per_seg = 4u64;
+    let (tight_bucket, tight_wan) = wan_world();
+    let tight_kept = Kept { part_cache: true, cache_bytes: Some(32 << 20), ..Kept::NONE };
+    let (tight_nodes, _tight_roots) = hosts_keeping(2, &tight_bucket, tight_kept, None);
+    let tight_mgr = manager();
+    wait_cluster_ready(&tight_nodes).await;
+    let tight_base =
+        create_multi_segment_base(&tight_nodes[0], &tight_mgr, segments, extents_per_seg).await;
+    tight_wan.set_wan(WAN_RTT, WAN_BYTES_PER_SEC);
+    tight_wan.reset_metrics();
+
+    let tight_parent = tight_base.parent;
+    let tight_ver = tight_base.version2;
+    tight_nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            let _child = g
+                .open_forked(0, CellId { tenant: 0, id: tight_parent }, tight_ver, 256 << 20)
+                .await
+                .unwrap();
+            for seq in 1..=(8 * extents_per_seg) {
+                let extent = ExtentId { cell: tight_parent, sequence: seq };
+                for part in 0..2u64 {
+                    let bytes = g.read(extent, part * PART, 4096).await.unwrap();
+                    verify_part_header(seq, part, &bytes);
+                }
+            }
+            madsim::time::sleep(Duration::from_millis(300)).await;
+            g.close();
+        })
+        .await
+        .unwrap();
+
+    let tight_p2 =
+        scrape_prom_u64(&tight_nodes[1], "cladefsd_base_hydration_promotions_total{stage=\"2\"}");
+    let tight_cap = scrape_prom_u64(
+        &tight_nodes[1],
+        "cladefsd_base_hydration_stopped_total{reason=\"capacity\"}",
+    );
+    let tight_cache = daemon_on(tight_nodes[1].id()).unwrap().part_cache().unwrap();
+    eprintln!(
+        "[cold_base/adaptive_hydrator_capacity_guardrail] p2={tight_p2}, stopped_capacity={tight_cap}, \
+         cache_bytes={} MiB / capacity={} MiB",
+        tight_cache.bytes() >> 20,
+        tight_cache.capacity() >> 20,
+    );
+    assert_eq!(
+        tight_p2, 0,
+        "32 MiB PartCache must refuse Stage 2 hydration of 96 MiB base (got p2={tight_p2})"
+    );
+    assert!(
+        tight_cap >= 1,
+        "expected capacity guardrail stop counter >= 1 on 32 MiB PartCache (got {tight_cap})"
+    );
+    assert!(
+        tight_cache.bytes() <= tight_cache.capacity(),
+        "PartCache must never exceed its configured capacity"
     );
 }

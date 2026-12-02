@@ -41,6 +41,7 @@ pub mod heap;
 pub mod hearing;
 pub mod host;
 pub mod host_cell;
+pub mod hydrate;
 pub mod memory;
 pub mod open_cell;
 pub mod pages;
