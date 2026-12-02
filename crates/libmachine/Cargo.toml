@@ -9,6 +9,7 @@ publish = false
 # Cross-platform unkernel Wasm/Linux sandbox backend (shares host page cache with HVF or KVM VMs
 # through a single `cladefsd` Unix socket).
 [dependencies]
+libc.workspace = true
 serde.workspace = true
 serde_json = "1.0.154"
 thiserror.workspace = true
@@ -20,7 +21,6 @@ thiserror.workspace = true
 # with, and the daemon itself, embedded in this process (libcladefs, board 13553).
 cladefs = { path = "../cladefs" }
 futures.workspace = true
-libc.workspace = true
 libcladefs = { path = "../libcladefs" }
 libmachine-agent.workspace = true
 sha2.workspace = true

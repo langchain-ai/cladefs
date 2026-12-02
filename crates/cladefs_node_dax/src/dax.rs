@@ -168,11 +168,47 @@ struct V8StageState {
     /// Host pages currently backed by `cladefsd`'s shared arena FD, keyed by
     /// `hp_idx = window_offset / host_ps`.
     mapped_hps: HashMap<u64, PhysLocation>,
-    /// Host pages holding private anonymous/COW bytes (detached from `arena_fd`), keyed by
-    /// `hp_idx`. Never overwritten by `STAGE_MAP` / `STAGE_REMAP(Private::Keep)` or `PROT_NONE`d
-    /// by `STAGE_UNMAP(Private::Keep)` until explicitly ended (`Private::End`, reclaim, or unmap).
+    /// Host pages holding private anonymous/COW bytes (or pending write COW), keyed by
+    /// `hp_idx`. Never overwritten by `STAGE_MAP` / `STAGE_REMAP(Private::Keep)` until explicitly
+    /// ended (`Private::End`, reclaim, or unmap).
     private_hps: HashSet<u64>,
+    /// Host pages whose clean arena mappings were COW-broken onto private anonymous memory by
+    /// `STAGE_UNMAP(Private::Keep)` with all sub-page states set to `0`, queued for `PROT_NONE`
+    /// reclamation once readers have drained.
+    evicted_private_hps: HashSet<u64>,
     released: bool,
+}
+
+/// Forces a physical OS copy-on-write break away from `arena_fd` on a host-page-aligned window
+/// page without ever unmapping it underneath an in-flight Wasm load or clobbering concurrent
+/// writes. Propagates any `mprotect` failure so `cladefsd` never receives `Made::Ack` for an
+/// unrevoked arena mapping.
+fn force_cow_break(dest: *mut u8, host_ps: u64, read_only: bool) -> std::io::Result<()> {
+    if read_only {
+        // SAFETY: Temporarily enable write to trigger OS COW break, then immediately restore
+        // `PROT_READ` while keeping readability intact.
+        unsafe {
+            if libc::mprotect(
+                dest.cast::<c_void>(),
+                host_ps as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+            ) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            (*dest.cast::<AtomicU64>()).fetch_or(0, Ordering::SeqCst);
+            if libc::mprotect(dest.cast::<c_void>(), host_ps as usize, libc::PROT_READ) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    } else {
+        // SAFETY: `dest` is host-page-aligned (8-byte aligned) and mapped
+        // `PROT_READ | PROT_WRITE | MAP_PRIVATE` inside our window.
+        unsafe {
+            (*dest.cast::<AtomicU64>()).fetch_or(0, Ordering::SeqCst);
+        }
+    }
+    Ok(())
 }
 
 /// Cross-platform [`CustomStage`] bridging `cladefsd`'s `STAGE_MAP` / `STAGE_REMAP` /
@@ -231,6 +267,7 @@ impl V8CustomStage {
         let hp_count = len.div_ceil(self.host_ps);
         for hp_idx in first_hp..first_hp + hp_count {
             state.mapped_hps.remove(&hp_idx);
+            state.evicted_private_hps.remove(&hp_idx);
             state.private_hps.insert(hp_idx);
         }
     }
@@ -242,6 +279,7 @@ impl V8CustomStage {
         for hp_idx in first_hp..first_hp + hp_count {
             state.mapped_hps.remove(&hp_idx);
             state.private_hps.remove(&hp_idx);
+            state.evicted_private_hps.remove(&hp_idx);
         }
     }
 
@@ -250,8 +288,18 @@ impl V8CustomStage {
         state.private_hps.insert(hp_idx);
     }
 
-    fn private_hps_snapshot(&self) -> Vec<u64> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).private_hps.iter().copied().collect()
+    fn evicted_private_hps_snapshot(&self) -> Vec<u64> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evicted_private_hps
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    fn evicted_private_hps_len(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).evicted_private_hps.len() as u64
     }
 
     fn host_page_has_dirty_subpage(&self, att: &DaxAttachment, hp: u64) -> bool {
@@ -272,9 +320,9 @@ impl V8CustomStage {
         offset: u64,
         phys: PhysLocation,
         len: u64,
-    ) {
+    ) -> std::io::Result<()> {
         if state.released || len == 0 {
-            return;
+            return Ok(());
         }
         let host_ps = self.host_ps;
         if !att.window_aligned_to_host_page()
@@ -282,17 +330,17 @@ impl V8CustomStage {
             || !phys.offset.is_multiple_of(host_ps)
             || !len.is_multiple_of(host_ps)
         {
-            return;
+            return Ok(());
         }
         let Some(end) = offset.checked_add(len) else {
-            return;
+            return Ok(());
         };
         if end > self.window_len {
-            return;
+            return Ok(());
         }
         let Some(arena_fd) = self.arenas.get(&phys.arena) else {
             log::warn!("cladefs_node_dax: STAGE_MAP for unknown arena {:?}", phys.arena);
-            return;
+            return Ok(());
         };
         let prot =
             if self.read_only { libc::PROT_READ } else { libc::PROT_READ | libc::PROT_WRITE };
@@ -315,45 +363,46 @@ impl V8CustomStage {
                     let run_off = offset + start_i * host_ps;
                     let run_phys = phys.offset + start_i * host_ps;
                     let run_len = (i - start_i) * host_ps;
-                    if let Ok(dest) = att.window_ptr(run_off) {
-                        // SAFETY: `dest` is host-page-aligned inside our reserved external
-                        // `memory64` window, `run_len` lies within `[phys_base, phys_base +
-                        // window_len)`, `arena_fd` is open in `self.arenas`, and `run_phys` is
-                        // host-page-aligned.
-                        let mapped = unsafe {
-                            libc::mmap(
-                                dest.cast::<c_void>(),
-                                run_len as usize,
-                                prot,
-                                libc::MAP_PRIVATE | libc::MAP_FIXED,
-                                arena_fd.as_raw_fd(),
-                                run_phys as libc::off_t,
-                            )
-                        };
-                        if mapped == libc::MAP_FAILED {
-                            let err = std::io::Error::last_os_error();
-                            log::error!(
-                                "cladefs_node_dax: STAGE_MAP mmap(off={run_off:#x}, phys={:?}, len={run_len:#x}) failed: {err}",
-                                phys
-                            );
-                        } else {
-                            let first_hp = run_off / host_ps;
-                            for j in 0..(i - start_i) {
-                                state.mapped_hps.insert(
-                                    first_hp + j,
-                                    PhysLocation {
-                                        arena: phys.arena,
-                                        offset: run_phys + j * host_ps,
-                                    },
-                                );
-                            }
-                        }
+                    let dest = att
+                        .window_ptr(run_off)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    // SAFETY: `dest` is host-page-aligned inside our reserved external
+                    // `memory64` window, `run_len` lies within `[phys_base, phys_base +
+                    // window_len)`, `arena_fd` is open in `self.arenas`, and `run_phys` is
+                    // host-page-aligned.
+                    let mapped = unsafe {
+                        libc::mmap(
+                            dest.cast::<c_void>(),
+                            run_len as usize,
+                            prot,
+                            libc::MAP_PRIVATE | libc::MAP_FIXED,
+                            arena_fd.as_raw_fd(),
+                            run_phys as libc::off_t,
+                        )
+                    };
+                    if mapped == libc::MAP_FAILED {
+                        let err = std::io::Error::last_os_error();
+                        log::error!(
+                            "cladefs_node_dax: STAGE_MAP mmap(off={run_off:#x}, phys={:?}, len={run_len:#x}) failed: {err}",
+                            phys
+                        );
+                        return Err(err);
+                    }
+                    let first_hp = run_off / host_ps;
+                    for j in 0..(i - start_i) {
+                        let hp_idx = first_hp + j;
+                        state.evicted_private_hps.remove(&hp_idx);
+                        state.mapped_hps.insert(
+                            hp_idx,
+                            PhysLocation { arena: phys.arena, offset: run_phys + j * host_ps },
+                        );
                     }
                     run_start_i = None;
                 }
                 _ => {}
             }
         }
+        Ok(())
     }
 
     fn unmap_locked(
@@ -363,9 +412,9 @@ impl V8CustomStage {
         offset: u64,
         len: u64,
         private: Private,
-    ) {
+    ) -> std::io::Result<()> {
         if state.released || len == 0 || !att.window_aligned_to_host_page() {
-            return;
+            return Ok(());
         }
         let host_ps = self.host_ps;
         let sub_pages = (host_ps / DAX_PAGE_SIZE) as usize;
@@ -380,8 +429,17 @@ impl V8CustomStage {
             match private {
                 Private::Keep => {
                     if state.private_hps.contains(&hp_idx) {
-                        // Already detached from `arena_fd` onto private anonymous memory.
-                        state.mapped_hps.remove(&hp_idx);
+                        // A host page marked private on write-fault or pre-commit may still be
+                        // physically backed by `arena_fd` until the first OS store breaks COW:
+                        // always force physical COW detachment before clearing `mapped_hps` and
+                        // sending `Made::Ack`.
+                        if state.mapped_hps.contains_key(&hp_idx) {
+                            let dest = att
+                                .window_ptr(hp)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            force_cow_break(dest, host_ps, self.read_only)?;
+                            state.mapped_hps.remove(&hp_idx);
+                        }
                         hp += host_ps;
                         continue;
                     }
@@ -419,54 +477,37 @@ impl V8CustomStage {
                                 att.state_table[pfn].store(1, Ordering::Release);
                             }
                         }
-                        // Dirty COW page already broke away from arena_fd onto private anon RAM.
-                        state.mapped_hps.remove(&hp_idx);
+                        // Dirty state may be published before the Wasm store executes; force
+                        // physical COW detachment away from `arena_fd` before removing accounting.
+                        if state.mapped_hps.contains_key(&hp_idx) {
+                            let dest = att
+                                .window_ptr(hp)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            force_cow_break(dest, host_ps, self.read_only)?;
+                            state.mapped_hps.remove(&hp_idx);
+                        }
                         state.private_hps.insert(hp_idx);
                     } else if any_flipped {
                         // Clean page may still have an in-flight Wasm load that passed the
                         // `state_table == 1` check just before our `1 -> 0` CAS. Trigger a
                         // hardware COW break via atomic `fetch_or(0)` so the OS immediately
                         // detaches the PTE from `arena_fd` BEFORE `Made::Ack` without ever
-                        // installing `PROT_NONE` underneath an in-flight load or clobbering
-                        // concurrent writes.
-                        let was_mapped = state.mapped_hps.remove(&hp_idx).is_some();
-                        if was_mapped && let Ok(dest) = att.window_ptr(hp) {
-                            if self.read_only {
-                                // SAFETY: Temporarily enable write to trigger OS COW break, then
-                                // immediately restore `PROT_READ` while keeping readability intact.
-                                unsafe {
-                                    if libc::mprotect(
-                                        dest.cast::<c_void>(),
-                                        host_ps as usize,
-                                        libc::PROT_READ | libc::PROT_WRITE,
-                                    ) == 0
-                                    {
-                                        (*dest.cast::<AtomicU64>()).fetch_or(0, Ordering::SeqCst);
-                                        let _ = libc::mprotect(
-                                            dest.cast::<c_void>(),
-                                            host_ps as usize,
-                                            libc::PROT_READ,
-                                        );
-                                    }
-                                }
-                            } else {
-                                // SAFETY: `dest` is host-page-aligned (8-byte aligned) and mapped
-                                // `PROT_READ | PROT_WRITE | MAP_PRIVATE` inside our window.
-                                unsafe {
-                                    (*dest.cast::<AtomicU64>()).fetch_or(0, Ordering::SeqCst);
-                                }
-                            }
-                            state.private_hps.insert(hp_idx);
+                        // installing `PROT_NONE` underneath an in-flight load.
+                        if state.mapped_hps.contains_key(&hp_idx) {
+                            let dest = att
+                                .window_ptr(hp)
+                                .map_err(|e| std::io::Error::other(e.to_string()))?;
+                            force_cow_break(dest, host_ps, self.read_only)?;
+                            state.mapped_hps.remove(&hp_idx);
+                            state.evicted_private_hps.insert(hp_idx);
                         }
                         self.evicted_pages.fetch_add(sub_pages as u64, Ordering::Relaxed);
-                    } else if state.mapped_hps.remove(&hp_idx).is_some() {
+                    } else if state.mapped_hps.contains_key(&hp_idx) {
                         // All sub-pages were already `state == 0` (never published or already
                         // reclaimed), so no Wasm access can be in flight: drop to `PROT_NONE`.
-                        if let Err(err) = att.map_prot_none(hp, host_ps) {
-                            log::error!(
-                                "cladefs_node_dax: STAGE_UNMAP(Keep) PROT_NONE at {hp:#x}: {err:#}"
-                            );
-                        }
+                        att.map_prot_none(hp, host_ps)
+                            .map_err(|e| std::io::Error::other(e.to_string()))?;
+                        state.mapped_hps.remove(&hp_idx);
                     }
                 }
                 Private::End => {
@@ -476,20 +517,20 @@ impl V8CustomStage {
                             att.state_table[pfn].store(0, Ordering::Release);
                         }
                     }
-                    state.mapped_hps.remove(&hp_idx);
-                    state.private_hps.remove(&hp_idx);
                     // Detach from `arena_fd` onto an anonymous zero page rather than `PROT_NONE`
                     // while the window is live so a racing Wasm access that passed `state >= 1`
-                    // before our store cannot SIGSEGV the host process.
-                    if let Err(err) = att.map_anon_zero(hp, host_ps) {
-                        log::error!(
-                            "cladefs_node_dax: STAGE_UNMAP(End) anon zero at {hp:#x}: {err:#}"
-                        );
-                    }
+                    // before our store cannot SIGSEGV the host process. Only clear accounting once
+                    // replacement succeeds so `cladefsd` never receives `Made::Ack` on failure.
+                    att.map_anon_zero(hp, host_ps)
+                        .map_err(|e| std::io::Error::other(e.to_string()))?;
+                    state.mapped_hps.remove(&hp_idx);
+                    state.private_hps.remove(&hp_idx);
+                    state.evicted_private_hps.remove(&hp_idx);
                 }
             }
             hp += host_ps;
         }
+        Ok(())
     }
 }
 
@@ -498,42 +539,44 @@ impl CustomStage for V8CustomStage {
         self.window_len
     }
 
-    fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
         let Some(att) = self.att.upgrade() else {
-            return;
+            return Ok(());
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.map_locked(&att, &mut state, offset, phys, len);
+        self.map_locked(&att, &mut state, offset, phys, len)
     }
 
-    fn unmap(&self, offset: u64, len: u64, private: Private) {
+    fn unmap(&self, offset: u64, len: u64, private: Private) -> std::io::Result<()> {
         let Some(att) = self.att.upgrade() else {
-            return;
+            return Ok(());
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        self.unmap_locked(&att, &mut state, offset, len, private);
+        self.unmap_locked(&att, &mut state, offset, len, private)
     }
 
-    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
+    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) -> std::io::Result<()> {
         let Some(att) = self.att.upgrade() else {
-            return;
+            return Ok(());
         };
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.released {
-            return;
+            return Ok(());
         }
-        self.unmap_locked(&att, &mut state, offset, len, private);
+        self.unmap_locked(&att, &mut state, offset, len, private)?;
         for entry in anew {
             if let Anew::Map { offset, phys, len } = *entry {
-                self.map_locked(&att, &mut state, offset, phys, len);
+                self.map_locked(&att, &mut state, offset, phys, len)?;
             }
         }
+        Ok(())
     }
 
     fn release(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.released = true;
         state.mapped_hps.clear();
+        state.evicted_private_hps.clear();
     }
 
     fn installed(&self) -> u64 {
@@ -555,9 +598,8 @@ struct DaxCounters {
 struct AttachmentInner {
     disk_size: u64,
     pending_discards: Vec<Range<u64>>,
-    unmapped_since_commit: BTreeSet<u32>,
-    /// Owned writeback batch snapshotted during `commit_with_rearm` and retained across failed
-    /// writes/flushes so a retry never loses already-rearmed dirty bytes.
+    /// Owned writeback batch snapshotted during `commit_with_snapshot_and_quiesce` and retained
+    /// across failed writes/flushes so a retry never loses already-rearmed dirty bytes.
     pending_commit_runs: Vec<(Range<u64>, Vec<u8>)>,
     /// Keyed by host-page index (`disk_off / host_ps`).
     pins: HashMap<u64, Vec<Arc<PlacedGuard>>>,
@@ -743,7 +785,6 @@ impl DaxAttachment {
             inner: Mutex::new(AttachmentInner {
                 disk_size: cfg.disk_size,
                 pending_discards: Vec::new(),
-                unmapped_since_commit: BTreeSet::new(),
                 pending_commit_runs: Vec::new(),
                 pins: HashMap::new(),
                 private_pages_est: 0,
@@ -865,11 +906,10 @@ impl DaxAttachment {
         }
 
         // Fast check if another thread or earlier sibling fault already populated this 4 KiB page.
+        // V8 centralizes `1 -> 2` promotion and `dirty_list` recording under its `dirty_mutex`
+        // right after `fault_cb` returns, so Rust never mutates `dirty_list`/`dirty_count` here.
         let cur = self.state_table[fault_pfn].load(Ordering::Acquire);
         if cur >= 1 {
-            if is_write && cur == 1 {
-                self.mark_dirty_pfn(fault_pfn);
-            }
             return;
         }
 
@@ -897,24 +937,15 @@ impl DaxAttachment {
                 log::error!("cladefs_node_dax: in-place subpage fault at {sub_off:#x}: {err:#}");
                 return;
             }
-            if is_write {
-                if let Some(stage) = self.custom_stage.get() {
-                    stage.mark_private_hp(hp_start / host_ps);
-                }
-                if self.state_table[fault_pfn]
-                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    self.record_dirty_list(fault_pfn as u32);
-                }
-            } else {
-                let _ = self.state_table[fault_pfn].compare_exchange(
-                    0,
-                    1,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+            if is_write && let Some(stage) = self.custom_stage.get() {
+                stage.mark_private_hp(hp_start / host_ps);
             }
+            let _ = self.state_table[fault_pfn].compare_exchange(
+                0,
+                1,
+                Ordering::Release,
+                Ordering::Relaxed,
+            );
             return;
         }
 
@@ -938,8 +969,9 @@ impl DaxAttachment {
                 }
             };
 
-            // Publish state_table entries AFTER the mappings are installed so other threads never
-            // observe state >= 1 before the underlying pages are readable/writable.
+            // Publish state_table entries as clean (`1`) AFTER the mappings are installed so other
+            // threads never observe state >= 1 before the underlying pages are readable/writable,
+            // and V8 performs `1 -> 2` write promotion + `dirty_list` recording under `dirty_mutex`.
             let valid_end = chunk_end.min(inner.disk_size);
             if let Some(stage) = self.custom_stage.get() {
                 let mut state = stage.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -950,29 +982,22 @@ impl DaxAttachment {
                     let rel_hp = ((hp - chunk_start) / host_ps) as usize;
                     let is_arena = arena_hps.get(rel_hp).copied().unwrap_or(false);
                     if !is_arena || state.mapped_hps.contains_key(&hp_idx) {
+                        state.evicted_private_hps.remove(&hp_idx);
                         let hp_valid_end = (hp + host_ps).min(valid_end);
                         let mut off = hp;
                         while off < hp_valid_end {
                             let pfn = self.disk_to_pfn(off);
                             if is_write && pfn == fault_pfn {
                                 state.private_hps.insert(hp_idx);
-                                if self.state_table[pfn]
-                                    .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                                    .is_ok()
-                                {
-                                    self.record_dirty_list(pfn as u32);
-                                }
+                            }
+                            let _ = self.state_table[pfn].compare_exchange(
+                                0,
+                                1,
+                                Ordering::Release,
+                                Ordering::Relaxed,
+                            );
+                            if pfn == fault_pfn {
                                 fault_published = true;
-                            } else {
-                                let _ = self.state_table[pfn].compare_exchange(
-                                    0,
-                                    1,
-                                    Ordering::Release,
-                                    Ordering::Relaxed,
-                                );
-                                if pfn == fault_pfn {
-                                    fault_published = true;
-                                }
                             }
                             off += DAX_PAGE_SIZE;
                         }
@@ -986,21 +1011,12 @@ impl DaxAttachment {
                 let mut off = chunk_start;
                 while off < valid_end {
                     let pfn = self.disk_to_pfn(off);
-                    if is_write && pfn == fault_pfn {
-                        if self.state_table[pfn]
-                            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
-                            .is_ok()
-                        {
-                            self.record_dirty_list(pfn as u32);
-                        }
-                    } else {
-                        let _ = self.state_table[pfn].compare_exchange(
-                            0,
-                            1,
-                            Ordering::Release,
-                            Ordering::Relaxed,
-                        );
-                    }
+                    let _ = self.state_table[pfn].compare_exchange(
+                        0,
+                        1,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
                     off += DAX_PAGE_SIZE;
                 }
                 return;
@@ -1067,18 +1083,22 @@ impl DaxAttachment {
         Ok(())
     }
 
-    fn mark_dirty_pfn(&self, pfn: usize) {
+    #[cfg(test)]
+    fn mark_dirty_pfn_for_test(&self, pfn: usize) {
         if self.state_table[pfn].compare_exchange(1, 2, Ordering::AcqRel, Ordering::Acquire).is_ok()
         {
-            self.record_dirty_list(pfn as u32);
+            let idx = self.dirty_count.fetch_add(1, Ordering::AcqRel);
+            if idx < self.dirty_cap {
+                self.dirty_list[idx as usize].store(pfn as u32, Ordering::Release);
+            }
         }
     }
 
-    fn record_dirty_list(&self, pfn: u32) {
-        let idx = self.dirty_count.fetch_add(1, Ordering::AcqRel);
-        if idx < self.dirty_cap {
-            self.dirty_list[idx as usize].store(pfn, Ordering::Release);
-        }
+    #[cfg(test)]
+    fn fault_write_for_test(&self, dax_offset: u64) {
+        self.handle_fault(dax_offset, 8, true);
+        let pfn = (dax_offset / DAX_PAGE_SIZE) as usize;
+        self.mark_dirty_pfn_for_test(pfn);
     }
 
     /// Expands `[hp_start, hp_end)` to a 64 KiB aligned chunk when all 4 KiB pages in that chunk
@@ -1472,30 +1492,50 @@ impl DaxAttachment {
     }
 
     /// Re-arms dirty pages via `rearm_fn`, snapshots them into owned buffers, writes them to
-    /// `BlockDevice`, and flushes the cell. Delegates to [`Self::commit_with_snapshot`].
+    /// `BlockDevice`, and flushes the cell. Delegates to
+    /// [`Self::commit_with_snapshot_and_quiesce`].
     pub fn commit_with_rearm<F>(&self, rearm_fn: F) -> Result<u64>
     where
         F: FnOnce(&mut [u32]) -> usize,
     {
-        self.commit_with_snapshot(rearm_fn, || ())
+        self.commit_with_snapshot_and_quiesce(rearm_fn, || (), || ())
+    }
+
+    /// Re-arms dirty pages with write-freeze callbacks, delegating to
+    /// [`Self::commit_with_snapshot_and_quiesce`] with a no-op quiesce hook (suitable for
+    /// single-threaded tests).
+    pub fn commit_with_snapshot<B, E>(&self, begin_commit_fn: B, end_commit_fn: E) -> Result<u64>
+    where
+        B: FnOnce(&mut [u32]) -> usize,
+        E: FnOnce(),
+    {
+        self.commit_with_snapshot_and_quiesce(begin_commit_fn, end_commit_fn, || ())
     }
 
     /// Re-arms dirty pages via `begin_commit_fn` (wrapping `node_wasm_dax_begin_commit`, which
     /// also pauses shared-memory clean->dirty promotions until `end_commit_fn` runs), coalesces
     /// contiguous dirty 4 KiB PFNs into runs, snapshots those dirty runs into owned buffers,
     /// invokes `end_commit_fn` via an RAII guard before any block IO, writes them to `BlockDevice`,
-    /// flushes the cell, and optionally reclaims clean private pages if over budget.
+    /// flushes the cell, and optionally reclaims clean/evicted private pages if over budget (using
+    /// `quiesce_fn` to drain shared-memory Wasm readers before installing `PROT_NONE`).
     ///
     /// Lock ordering: acquires `commit_lock` (never acquired by `handle_fault`) while running
-    /// `begin_commit_fn` so V8's cross-isolate quiesce barrier cannot deadlock with a peer isolate
-    /// currently blocked inside `handle_fault`. Failed writes/flushes retain the snapshotted batch
-    /// in `pending_commit_runs` so retrying `commit` never loses already-rearmed dirty pages.
+    /// `begin_commit_fn` and `quiesce_fn` so V8's cross-isolate quiesce barrier cannot deadlock
+    /// with a peer isolate currently blocked inside `handle_fault`. Failed writes/flushes retain
+    /// the snapshotted batch in `pending_commit_runs` so retrying `commit` never loses
+    /// already-rearmed dirty pages.
     ///
     /// Returns the number of 4 KiB dirty pages committed.
-    pub fn commit_with_snapshot<B, E>(&self, begin_commit_fn: B, end_commit_fn: E) -> Result<u64>
+    pub fn commit_with_snapshot_and_quiesce<B, E, Q>(
+        &self,
+        begin_commit_fn: B,
+        end_commit_fn: E,
+        quiesce_fn: Q,
+    ) -> Result<u64>
     where
         B: FnOnce(&mut [u32]) -> usize,
         E: FnOnce(),
+        Q: FnOnce(),
     {
         struct EndCommitGuard<E: FnOnce()>(Option<E>);
         impl<E: FnOnce()> Drop for EndCommitGuard<E> {
@@ -1508,83 +1548,62 @@ impl DaxAttachment {
 
         ensure!(!self.read_only, "cannot commit a read-only DAX disk");
 
-        // Serialize concurrent commits without holding `self.inner` across `begin_commit_fn`.
+        // Serialize concurrent commits/resizes/unmaps without holding `self.inner` across
+        // `begin_commit_fn` or `quiesce_fn`.
         let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let pfn_base = self.pfn_base();
         let host_ps = self.host_ps;
 
-        // Snapshot current disk_size and mark already-dirty host pages as private BEFORE rearming
-        // so an external `STAGE_UNMAP(Private::Keep)` cannot evict a page between
-        // `begin_commit_fn` (state 2 -> 1) and copying its bytes.
-        let (pre_pfn_end, pre_approx, pre_overflow_pfns) = {
+        // Snapshot current `disk_size` (fixed while `_commit_guard` is held) and mark
+        // already-dirty host pages as private BEFORE rearming so an external
+        // `STAGE_UNMAP(Private::Keep)` cannot evict a page between `begin_commit_fn` (2 -> 1) and
+        // copying its bytes.
+        let disk_pages = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let disk_pages = (inner.disk_size / DAX_PAGE_SIZE) as u32;
             let pfn_end = pfn_base + disk_pages;
-            let approx = self.dirty_count.load(Ordering::Acquire);
-            let mut pre_overflow = Vec::new();
-            if approx >= self.dirty_cap {
-                for pfn in pfn_base..pfn_end {
-                    if self.state_table[pfn as usize].load(Ordering::Acquire) == 2 {
-                        pre_overflow.push(pfn);
-                        if let Some(stage) = self.custom_stage.get() {
+            if let Some(stage) = self.custom_stage.get() {
+                let approx = self.dirty_count.load(Ordering::Acquire);
+                if approx >= self.dirty_cap {
+                    for pfn in pfn_base..pfn_end {
+                        if self.state_table[pfn as usize].load(Ordering::Acquire) == 2 {
+                            let disk_off = u64::from(pfn - pfn_base) * DAX_PAGE_SIZE;
+                            stage.mark_private_hp(disk_off / host_ps);
+                        }
+                    }
+                } else {
+                    for i in 0..approx as usize {
+                        let pfn = self.dirty_list[i].load(Ordering::Acquire);
+                        if pfn >= pfn_base && pfn < pfn_end {
                             let disk_off = u64::from(pfn - pfn_base) * DAX_PAGE_SIZE;
                             stage.mark_private_hp(disk_off / host_ps);
                         }
                     }
                 }
-            } else if let Some(stage) = self.custom_stage.get() {
-                for i in 0..approx as usize {
-                    let pfn = self.dirty_list[i].load(Ordering::Acquire);
-                    if pfn >= pfn_base && pfn < pfn_end {
-                        let disk_off = u64::from(pfn - pfn_base) * DAX_PAGE_SIZE;
-                        stage.mark_private_hp(disk_off / host_ps);
-                    }
-                }
             }
-            (pfn_end, approx, pre_overflow)
+            disk_pages
         };
 
-        // Always allocate the guaranteed worst-case output capacity (`dirty_cap`) so
-        // `begin_commit_fn` can never drop dirty PFNs due to a racy pre-lock count.
-        let mut buf = vec![0u32; self.dirty_cap as usize];
+        // Size the output buffer to hold every possible distinct disk PFN (`disk_pages`) so
+        // `begin_commit_fn` (which emits only distinct PFNs whose CAS `2 -> 1` succeeded) never
+        // truncates even on dirty-list overflow or concurrent discard-and-rewrite churn.
+        let mut buf = vec![0u32; (disk_pages as usize).max(1)];
         let observed = begin_commit_fn(&mut buf);
         let end_guard = EndCommitGuard(Some(end_commit_fn));
-        let copied = observed.min(buf.len());
-        buf.truncate(copied);
+        let truncated = observed > buf.len();
+        buf.truncate(observed.min(buf.len()));
 
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let disk_pages = (inner.disk_size / DAX_PAGE_SIZE) as u32;
-        let pfn_end = (pfn_base + disk_pages).max(pre_pfn_end);
+        let pfn_end = pfn_base + (inner.disk_size / DAX_PAGE_SIZE) as u32;
 
-        // Identify any PFNs that were unmapped since the last commit and NOT dirtied again since,
-        // so stale entries still sitting in `dirty_list` are skipped instead of overwriting
-        // sparse discards with zeros.
-        let mut skip_stale = BTreeSet::new();
-        for &pfn in &inner.unmapped_since_commit {
-            if (pfn as usize) < self.state_table.len()
-                && self.state_table[pfn as usize].load(Ordering::Acquire) != 2
-            {
-                skip_stale.insert(pfn);
-            }
-        }
-
+        // `begin_commit_fn` returns the authoritative batch of PFNs whose `state_table` actually
+        // transitioned `2 -> 1` during this commit, so stale entries from earlier discards (already
+        // at state 0 or 1) are excluded automatically while pages rewritten after discard (state 2)
+        // are included faithfully.
         let mut dirty_pfns = buf;
-        dirty_pfns.extend(pre_overflow_pfns);
-        if observed > self.dirty_cap as usize && observed > pre_approx as usize {
-            // Dirty list overflowed AND new writes raced after our pre-scan: conservatively union
-            // every resident page so no racing dirty page can be missed.
-            if let Some(stage) = self.custom_stage.get() {
-                let sub_pages = host_ps / DAX_PAGE_SIZE;
-                for hp_idx in stage.private_hps_snapshot() {
-                    let hp_off = hp_idx * host_ps;
-                    for sub in 0..sub_pages {
-                        let off = hp_off + sub * DAX_PAGE_SIZE;
-                        if off < inner.disk_size {
-                            dirty_pfns.push(self.disk_to_pfn(off) as u32);
-                        }
-                    }
-                }
-            }
+        if truncated {
+            // Defensive fallback if an external caller reported more PFNs than `disk_pages`:
+            // conservatively union every resident page so no dirty page can be missed.
             for pfn in pfn_base..pfn_end {
                 if self.state_table[pfn as usize].load(Ordering::Acquire) != 0 {
                     dirty_pfns.push(pfn);
@@ -1603,11 +1622,10 @@ impl DaxAttachment {
             }
         }
 
-        // Filter to live mapped pages within this disk window, excluding stale unmapped PFNs.
+        // Filter to live mapped pages within this disk window.
         dirty_pfns.retain(|&pfn| {
             pfn >= pfn_base
                 && pfn < pfn_end
-                && !skip_stale.contains(&pfn)
                 && self.state_table[pfn as usize].load(Ordering::Acquire) != 0
         });
 
@@ -1646,97 +1664,174 @@ impl DaxAttachment {
         self.backend.blocks().flush().context("flushing BlockDevice on DAX commit")?;
         inner.pending_commit_runs.clear();
         inner.pending_discards.clear();
-        inner.unmapped_since_commit.clear();
         inner.private_pages_est = inner.private_pages_est.saturating_add(unique_pages);
 
         self.counters.dirty_pages_committed.fetch_add(unique_pages, Ordering::Relaxed);
         self.counters.commits.fetch_add(1, Ordering::Relaxed);
 
-        if self.private_budget_pages > 0 && inner.private_pages_est > self.private_budget_pages {
-            let _ = self.reclaim_locked(&mut inner, None)?;
+        let sub_pages = host_ps / DAX_PAGE_SIZE;
+        let evicted_private_4k = self
+            .custom_stage
+            .get()
+            .map_or(0, |s| s.evicted_private_hps_len().saturating_mul(sub_pages));
+        let over_budget = self.private_budget_pages > 0
+            && inner.private_pages_est.saturating_add(evicted_private_4k)
+                > self.private_budget_pages;
+        // Release `self.inner` BEFORE calling `reclaim_with_quiesce` so `quiesce_fn` can never
+        // deadlock with a peer isolate blocked inside `handle_fault`.
+        drop(inner);
+
+        if over_budget {
+            let _ = self.reclaim_with_quiesce(None, quiesce_fn)?;
         }
 
         Ok(unique_pages)
     }
 
-    /// Re-maps cold clean committed host pages back to `PROT_NONE` + `state_table = 0` and drops
-    /// their arena pins, releasing private COW RSS back to the OS so subsequent reads re-fault
-    /// directly as shared zero-copy arena pages.
+    /// Re-maps cold clean committed (and previously evicted clean private) host pages back to
+    /// `PROT_NONE` + `state_table = 0` and drops their arena pins, delegating to
+    /// [`Self::reclaim_with_quiesce`] with a no-op quiesce hook (for single-threaded tests).
+    pub fn reclaim(&self, max_pages: Option<u64>) -> Result<u64> {
+        self.reclaim_with_quiesce(max_pages, || ())
+    }
+
+    /// Two-phase reader-quiesced reclaim of cold clean committed host pages and clean private
+    /// copies left behind by `STAGE_UNMAP(Private::Keep)`:
+    ///
+    /// 1. Under `inner`, atomically transitions all-clean host pages `state 1 -> 0` and collects
+    ///    any `evicted_private_hps` whose PFNs are already `0`.
+    /// 2. Drops `inner` and invokes `quiesce_fn()` so every peer V8 isolate drains any in-flight
+    ///    Wasm load that passed `state >= 1` before step 1.
+    /// 3. Re-acquires `inner`, verifies each candidate host page still has all PFNs `== 0` (not
+    ///    concurrently re-faulted), and installs `PROT_NONE` + drops pins + notifies `cladefsd`.
     ///
     /// Dirty uncommitted pages (`state == 2`) are NEVER touched.
     /// Returns the number of 4 KiB pages reclaimed.
-    pub fn reclaim(&self, max_pages: Option<u64>) -> Result<u64> {
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        self.reclaim_locked(&mut inner, max_pages)
-    }
-
-    fn reclaim_locked(&self, inner: &mut AttachmentInner, max_pages: Option<u64>) -> Result<u64> {
+    pub fn reclaim_with_quiesce<Q>(&self, max_pages: Option<u64>, quiesce_fn: Q) -> Result<u64>
+    where
+        Q: FnOnce(),
+    {
         if !self.window_aligned_to_host_page() {
             return Ok(0);
         }
         let host_ps = self.host_ps;
         let sub_pages = host_ps / DAX_PAGE_SIZE;
-        let aligned_end = (inner.disk_size / host_ps) * host_ps;
         let limit = max_pages.unwrap_or(u64::MAX);
 
+        // Phase 1: flip clean host pages `1 -> 0` and collect evicted clean private copies.
+        let candidates: BTreeSet<u64> = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let aligned_end = (inner.disk_size / host_ps) * host_ps;
+            let mut chosen = BTreeSet::new();
+            let mut planned_4k = 0u64;
+
+            if let Some(stage) = self.custom_stage.get() {
+                let mut evicted = stage.evicted_private_hps_snapshot();
+                evicted.sort_unstable();
+                for hp_idx in evicted {
+                    if planned_4k >= limit {
+                        break;
+                    }
+                    let hp = hp_idx.saturating_mul(host_ps);
+                    if hp.checked_add(host_ps).is_none_or(|e| e > self.window_len) {
+                        continue;
+                    }
+                    let all_zero = (0..sub_pages).all(|sub| {
+                        let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
+                        pfn < self.state_table.len()
+                            && self.state_table[pfn].load(Ordering::Acquire) == 0
+                    });
+                    if all_zero && chosen.insert(hp_idx) {
+                        planned_4k += sub_pages;
+                    }
+                }
+            }
+
+            let mut hp = 0u64;
+            while hp < aligned_end && planned_4k < limit {
+                let hp_idx = hp / host_ps;
+                if !chosen.contains(&hp_idx) {
+                    let mut all_clean = true;
+                    for sub in 0..sub_pages {
+                        let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
+                        if self.state_table[pfn].load(Ordering::Acquire) != 1 {
+                            all_clean = false;
+                            break;
+                        }
+                    }
+                    if all_clean {
+                        // Transition state_table 1 -> 0 BEFORE quiescing/unmapping so no new
+                        // reader can enter while in-flight readers drain.
+                        let mut reverted_all = true;
+                        for sub in 0..sub_pages {
+                            let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
+                            if self.state_table[pfn]
+                                .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+                                .is_err()
+                            {
+                                for undo in 0..sub {
+                                    let undo_pfn = self.disk_to_pfn(hp + undo * DAX_PAGE_SIZE);
+                                    self.state_table[undo_pfn].store(1, Ordering::Release);
+                                }
+                                reverted_all = false;
+                                break;
+                            }
+                        }
+                        if reverted_all && chosen.insert(hp_idx) {
+                            planned_4k += sub_pages;
+                        }
+                    }
+                }
+                hp += host_ps;
+            }
+            chosen
+        };
+
+        if candidates.is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 2: drain in-flight shared-memory Wasm readers WITHOUT holding `self.inner`.
+        quiesce_fn();
+
+        // Phase 3: re-acquire `self.inner` and install `PROT_NONE` only on host pages that are
+        // still all-`0` (not concurrently re-faulted during quiesce).
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let mut reclaimed_4k = 0u64;
         let mut reclaimed_runs: Vec<(u64, u64)> = Vec::new();
         let mut run_start: Option<u64> = None;
         let mut run_len = 0u64;
 
-        let mut hp = 0u64;
-        while hp < aligned_end && reclaimed_4k < limit {
-            let mut all_clean = true;
-            for sub in 0..sub_pages {
+        for hp_idx in candidates {
+            let hp = hp_idx * host_ps;
+            if hp + host_ps > self.window_len {
+                continue;
+            }
+            let still_all_zero = (0..sub_pages).all(|sub| {
                 let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
-                if self.state_table[pfn].load(Ordering::Acquire) != 1 {
-                    all_clean = false;
-                    break;
+                pfn < self.state_table.len() && self.state_table[pfn].load(Ordering::Acquire) == 0
+            });
+            if !still_all_zero {
+                continue;
+            }
+            inner.pins.remove(&hp_idx);
+            if let Some(stage) = self.custom_stage.get() {
+                stage.clear_private_range(hp, host_ps);
+            }
+            reclaimed_4k += sub_pages;
+            match run_start {
+                Some(start) if start + run_len == hp => run_len += host_ps,
+                Some(start) => {
+                    self.map_prot_none(start, run_len)?;
+                    reclaimed_runs.push((start, run_len));
+                    run_start = Some(hp);
+                    run_len = host_ps;
+                }
+                None => {
+                    run_start = Some(hp);
+                    run_len = host_ps;
                 }
             }
-
-            if all_clean {
-                // Transition state_table 1 -> 0 BEFORE unmapping so no reader observes state 1
-                // on a PROT_NONE mapping.
-                let mut reverted_all = true;
-                for sub in 0..sub_pages {
-                    let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
-                    if self.state_table[pfn]
-                        .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        // A concurrent writer raced and turned a sub-page dirty; restore earlier
-                        // sub-pages in this host page back to 1 and skip this host page.
-                        for undo in 0..sub {
-                            let undo_pfn = self.disk_to_pfn(hp + undo * DAX_PAGE_SIZE);
-                            self.state_table[undo_pfn].store(1, Ordering::Release);
-                        }
-                        reverted_all = false;
-                        break;
-                    }
-                }
-                if reverted_all {
-                    inner.pins.remove(&(hp / host_ps));
-                    if let Some(stage) = self.custom_stage.get() {
-                        stage.clear_private_range(hp, host_ps);
-                    }
-                    reclaimed_4k += sub_pages;
-                    match run_start {
-                        Some(start) if start + run_len == hp => run_len += host_ps,
-                        Some(start) => {
-                            self.map_prot_none(start, run_len)?;
-                            reclaimed_runs.push((start, run_len));
-                            run_start = Some(hp);
-                            run_len = host_ps;
-                        }
-                        None => {
-                            run_start = Some(hp);
-                            run_len = host_ps;
-                        }
-                    }
-                }
-            }
-            hp += host_ps;
         }
 
         if let Some(start) = run_start {
@@ -1760,9 +1855,19 @@ impl DaxAttachment {
     }
 
     /// Discards `[off, off + len)` in `BlockDevice`, zeroes/unmaps the window range, and resets
-    /// `state_table` cleanly (preserving any live sibling 4 KiB pages inside partially-unmapped
-    /// 16 KiB host pages on Apple Silicon).
+    /// `state_table` cleanly, delegating to [`Self::unmap_with_quiesce`] with a no-op quiesce hook.
     pub fn unmap(&self, off: u64, len: u64) -> Result<()> {
+        self.unmap_with_quiesce(off, len, || ())
+    }
+
+    /// Discards `[off, off + len)` in `BlockDevice`, trims overlapping queued retry snapshots,
+    /// zeroes partially-unmapped host pages in place (preserving live sibling 4 KiB pages on
+    /// 16 KiB arm64 hosts), and quiesces peer V8 isolates via `quiesce_fn` BEFORE replacing full
+    /// discarded host pages with `PROT_NONE` and dropping arena pins.
+    pub fn unmap_with_quiesce<Q>(&self, off: u64, len: u64, quiesce_fn: Q) -> Result<()>
+    where
+        Q: FnOnce(),
+    {
         ensure!(!self.read_only, "cannot unmap on a read-only DAX disk");
         if len == 0 {
             return Ok(());
@@ -1773,81 +1878,138 @@ impl DaxAttachment {
         );
         let end = off.checked_add(len).context("unmap off + len overflow")?;
 
-        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        ensure!(
-            end <= inner.disk_size,
-            "unmap range {off:#x}..{end:#x} exceeds diskSize ({:#x})",
-            inner.disk_size
-        );
-
-        self.backend
-            .blocks()
-            .discard(off, len)
-            .with_context(|| format!("BlockDevice::discard({off:#x}, {len:#x})"))?;
-        insert_coalesced_range(&mut inner.pending_discards, off..end);
-
-        // Track every discarded 4 KiB PFN so stale dirty_list entries are skipped on commit.
-        let mut p = off;
-        while p < end {
-            inner.unmapped_since_commit.insert(self.disk_to_pfn(p) as u32);
-            p += DAX_PAGE_SIZE;
-        }
-
+        // Serialize against `commit_with_snapshot_and_quiesce` and `resize` without holding
+        // `self.inner` across `quiesce_fn`.
+        let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let host_ps = self.host_ps;
-        let aligned_start = off.next_multiple_of(host_ps);
-        let aligned_end = (end / host_ps) * host_ps;
+        let sub_pages = host_ps / DAX_PAGE_SIZE;
 
-        // 1. Handle partial leading host page (if `off` is not host-page-aligned, e.g. 4 KiB on
-        //    16 KiB arm64).
-        let head_end = aligned_start.min(end);
-        if off < head_end {
-            self.zero_partial_4k_range(&mut inner, off, head_end)?;
+        let full_hps: BTreeSet<u64> = {
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            ensure!(
+                end <= inner.disk_size,
+                "unmap range {off:#x}..{end:#x} exceeds diskSize ({:#x})",
+                inner.disk_size
+            );
+
+            self.backend
+                .blocks()
+                .discard(off, len)
+                .with_context(|| format!("BlockDevice::discard({off:#x}, {len:#x})"))?;
+            insert_coalesced_range(&mut inner.pending_discards, off..end);
+            // Apply discard ordering to any queued retry writeback batch so a subsequent commit
+            // retry cannot restore bytes discarded after an earlier failed commit.
+            trim_pending_runs(&mut inner.pending_commit_runs, off, end);
+
+            let aligned_start = off.next_multiple_of(host_ps);
+            let aligned_end = (end / host_ps) * host_ps;
+            let mut full_hps = BTreeSet::new();
+
+            // 1. Handle partial leading host page (if `off` is not host-page-aligned).
+            let head_end = aligned_start.min(end);
+            if off < head_end
+                && let Some(hp_idx) = self.zero_or_prepare_partial_4k_range(off, head_end)?
+            {
+                full_hps.insert(hp_idx);
+            }
+
+            // 2. Handle full host pages strictly inside `[aligned_start, aligned_end)`: clear
+            //    `state_table` to 0 first and defer `PROT_NONE` + pin release until after
+            //    `quiesce_fn()` drains in-flight readers.
+            if aligned_start < aligned_end && self.window_aligned_to_host_page() {
+                let mut cur = aligned_start;
+                while cur < aligned_end {
+                    let pfn = self.disk_to_pfn(cur);
+                    self.state_table[pfn].store(0, Ordering::Release);
+                    cur += DAX_PAGE_SIZE;
+                }
+                for hp_idx in aligned_start / host_ps..aligned_end / host_ps {
+                    full_hps.insert(hp_idx);
+                }
+            } else if aligned_start < aligned_end {
+                let mut cur = aligned_start;
+                while cur < aligned_end {
+                    let next = (cur + host_ps).min(aligned_end);
+                    let _ = self.zero_or_prepare_partial_4k_range(cur, next)?;
+                    cur = next;
+                }
+            }
+
+            // 3. Handle partial trailing host page (if `end` is not host-page-aligned).
+            if aligned_end < end
+                && aligned_end >= head_end
+                && let Some(hp_idx) = self.zero_or_prepare_partial_4k_range(aligned_end, end)?
+            {
+                full_hps.insert(hp_idx);
+            }
+
+            full_hps
+        };
+
+        if full_hps.is_empty() {
+            return Ok(());
         }
 
-        // 2. Handle full host pages strictly inside `[aligned_start, aligned_end)`: reset
-        //    state_table to 0, drop arena pins, and replace with PROT_NONE in one syscall.
-        if aligned_start < aligned_end && self.window_aligned_to_host_page() {
-            let mut cur = aligned_start;
-            while cur < aligned_end {
-                let pfn = self.disk_to_pfn(cur);
-                self.state_table[pfn].store(0, Ordering::Release);
-                cur += DAX_PAGE_SIZE;
+        // Drain any in-flight shared-memory Wasm readers WITHOUT holding `self.inner`.
+        quiesce_fn();
+
+        // Re-acquire `self.inner` and replace still-all-zero discarded host pages with `PROT_NONE`.
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut unmapped_runs: Vec<(u64, u64)> = Vec::new();
+        let mut run_start: Option<u64> = None;
+        let mut run_len = 0u64;
+
+        for hp_idx in full_hps {
+            let hp = hp_idx * host_ps;
+            if hp + host_ps > self.window_len {
+                continue;
             }
-            for hp_idx in aligned_start / host_ps..aligned_end / host_ps {
-                inner.pins.remove(&hp_idx);
+            let still_all_zero = (0..sub_pages).all(|sub| {
+                let pfn = self.disk_to_pfn(hp + sub * DAX_PAGE_SIZE);
+                pfn < self.state_table.len() && self.state_table[pfn].load(Ordering::Acquire) == 0
+            });
+            if !still_all_zero {
+                continue;
             }
-            let unmap_len = aligned_end - aligned_start;
+            inner.pins.remove(&hp_idx);
             if let Some(stage) = self.custom_stage.get() {
-                stage.clear_private_range(aligned_start, unmap_len);
+                stage.clear_private_range(hp, host_ps);
             }
-            self.map_prot_none(aligned_start, unmap_len)?;
-            if let Some(client) = self.backend.client() {
-                client.unmap(aligned_start, unmap_len).map_err(|errno| {
-                    anyhow::anyhow!(
-                        "external discard unmap({aligned_start:#x}, {unmap_len:#x}): {errno}"
-                    )
+            match run_start {
+                Some(start) if start + run_len == hp => run_len += host_ps,
+                Some(start) => {
+                    self.map_prot_none(start, run_len)?;
+                    unmapped_runs.push((start, run_len));
+                    run_start = Some(hp);
+                    run_len = host_ps;
+                }
+                None => {
+                    run_start = Some(hp);
+                    run_len = host_ps;
+                }
+            }
+        }
+
+        if let Some(start) = run_start {
+            self.map_prot_none(start, run_len)?;
+            unmapped_runs.push((start, run_len));
+        }
+
+        if let Some(client) = self.backend.client() {
+            for (start, len) in unmapped_runs {
+                client.unmap(start, len).map_err(|errno| {
+                    anyhow::anyhow!("external discard unmap({start:#x}, {len:#x}): {errno}")
                 })?;
             }
-        } else if aligned_start < aligned_end {
-            self.zero_partial_4k_range(&mut inner, aligned_start, aligned_end)?;
-        }
-
-        // 3. Handle partial trailing host page (if `end` is not host-page-aligned).
-        if aligned_end < end && aligned_end >= head_end {
-            self.zero_partial_4k_range(&mut inner, aligned_end, end)?;
         }
 
         Ok(())
     }
 
-    /// Zeroes a sub-host-page 4 KiB range `[start, end)` without disturbing mapped sibling 4 KiB
-    /// pages in the same host page.
-    fn zero_partial_4k_range(
-        &self,
-        inner: &mut AttachmentInner,
-        start: u64,
-        end: u64,
-    ) -> Result<()> {
+    /// Zeroes a sub-host-page 4 KiB range `[start, end)` in-place when sibling 4 KiB pages in the
+    /// same host page are mapped, or clears `state_table` to 0 and returns `Some(hp_idx)` when the
+    /// entire host page can be quiesced and dropped to `PROT_NONE`.
+    fn zero_or_prepare_partial_4k_range(&self, start: u64, end: u64) -> Result<Option<u64>> {
         let host_ps = self.host_ps;
         let hp_start = (start / host_ps) * host_ps;
         let hp_end = hp_start + host_ps;
@@ -1870,27 +2032,17 @@ impl DaxAttachment {
 
         if !any_mapped {
             // Host page is already PROT_NONE / state 0; nothing to unmap or zero.
-            return Ok(());
+            return Ok(None);
         }
 
         if !sibling_mapped && self.window_aligned_to_host_page() && hp_end <= self.window_len {
-            // Every mapped sub-page in this host page is inside the discarded range: safely drop
-            // the entire host page back to PROT_NONE + state 0.
+            // Every mapped sub-page in this host page is inside the discarded range: clear
+            // `state_table` to 0 now and let the caller quiesce before `PROT_NONE`.
             for sub in 0..sub_pages {
                 let pfn = self.disk_to_pfn(hp_start + sub * DAX_PAGE_SIZE);
                 self.state_table[pfn].store(0, Ordering::Release);
             }
-            inner.pins.remove(&(hp_start / host_ps));
-            if let Some(stage) = self.custom_stage.get() {
-                stage.clear_private_range(hp_start, host_ps);
-            }
-            self.map_prot_none(hp_start, host_ps)?;
-            if let Some(client) = self.backend.client() {
-                client.unmap(hp_start, host_ps).map_err(|errno| {
-                    anyhow::anyhow!("external partial-unmap({hp_start:#x}, {host_ps:#x}): {errno}")
-                })?;
-            }
-            return Ok(());
+            return Ok(Some(hp_start / host_ps));
         }
 
         // Live siblings exist in this host page: zero the discarded 4 KiB slice in-place and
@@ -1908,7 +2060,7 @@ impl DaxAttachment {
             }
             cur += DAX_PAGE_SIZE;
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Grows `BlockDevice` capacity online up to `window_len` and updates `disk_size`.
@@ -1924,6 +2076,7 @@ impl DaxAttachment {
             self.window_len
         );
 
+        let _commit_guard = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
             new_size >= inner.disk_size,
@@ -2033,12 +2186,16 @@ impl DaxAttachment {
         if let Err(err) = self.map_prot_none(0, self.window_len) {
             log::error!("cladefs_node_dax: revoke_window PROT_NONE failed: {err:#}");
         }
-        // 3. Synchronously unmap on external `cladefsd` and drain receiver-thread callbacks via
-        //    `detach_custom_window` (`unmap_window_for_release`) BEFORE releasing pins/FDs.
-        if let Some(client) = self.backend.client()
-            && let Err(err) = client.detach_custom_window()
+        // 3. Synchronously unmap on external `cladefsd` and drain receiver-thread callbacks ONLY
+        //    if THIS attachment actually registered its `V8CustomStage` (identity-checked so a
+        //    failed second attachment can never detach an already-active stage on the same client).
+        if let Some(stage) = self.custom_stage.get()
+            && let Some(client) = self.backend.client()
         {
-            log::warn!("cladefs_node_dax: detach_custom_window during revoke: {err:#}");
+            let expected: Arc<dyn CustomStage> = stage.clone();
+            if let Err(err) = client.detach_custom_window_if(&expected) {
+                log::warn!("cladefs_node_dax: detach_custom_window_if during revoke: {err:#}");
+            }
         }
         // 4. Release all embedded arena slab pins and unregister exclusive backing ownership.
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).pins.clear();
@@ -2140,6 +2297,30 @@ fn insert_coalesced_range(ranges: &mut Vec<Range<u64>>, mut range: Range<u64>) {
     *ranges = out;
 }
 
+fn trim_pending_runs(pending: &mut Vec<(Range<u64>, Vec<u8>)>, disc_start: u64, disc_end: u64) {
+    if disc_start >= disc_end || pending.is_empty() {
+        return;
+    }
+    let mut kept = Vec::with_capacity(pending.len());
+    for (run, bytes) in pending.drain(..) {
+        if run.end <= disc_start || run.start >= disc_end {
+            kept.push((run, bytes));
+        } else if disc_start <= run.start && disc_end >= run.end {
+            // Fully discarded: drop queued writeback bytes.
+        } else {
+            if run.start < disc_start {
+                let prefix_len = (disc_start - run.start) as usize;
+                kept.push((run.start..disc_start, bytes[..prefix_len].to_vec()));
+            }
+            if disc_end < run.end {
+                let suffix_off = (disc_end - run.start) as usize;
+                kept.push((disc_end..run.end, bytes[suffix_off..].to_vec()));
+            }
+        }
+    }
+    *pending = kept;
+}
+
 fn range_overlaps_any(ranges: &[Range<u64>], query: Range<u64>) -> bool {
     let idx = ranges.partition_point(|r| r.end <= query.start);
     ranges.get(idx).is_some_and(|r| r.start < query.end)
@@ -2158,36 +2339,40 @@ mod tests {
     };
     use cladefs_core::host_cell::DEFAULT_TENANT;
 
-    /// Emulates V8's `RearmDirty` over a `DaxAttachment` for pure-Rust unit tests.
+    /// Emulates V8's `RearmDaxDirty` over a `DaxAttachment` for pure-Rust unit tests:
+    /// emits ONLY distinct PFNs whose `state_table` CAS `2 -> 1` actually succeeded.
     fn emulate_rearm_dirty(att: &DaxAttachment, out: &mut [u32]) -> usize {
         let count = att.dirty_count.swap(0, Ordering::AcqRel);
-        let recorded = (count as usize).min(att.dirty_cap as usize);
-        for i in 0..recorded {
-            let pfn = att.dirty_list[i].load(Ordering::Acquire);
-            if i < out.len() {
-                out[i] = pfn;
-            }
-            if (pfn as usize) < att.state_table.len() {
-                let _ = att.state_table[pfn as usize].compare_exchange(
-                    2,
-                    1,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
-            }
-        }
+        let mut rearmed = 0usize;
         if count > att.dirty_cap {
             for pfn in 0..att.state_table.len() {
-                let _ = att.state_table[pfn].compare_exchange(
-                    2,
-                    1,
-                    Ordering::Release,
-                    Ordering::Relaxed,
-                );
+                if att.state_table[pfn]
+                    .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    if rearmed < out.len() {
+                        out[rearmed] = pfn as u32;
+                    }
+                    rearmed += 1;
+                }
             }
-            return count as usize;
+            return rearmed;
         }
-        recorded
+        let recorded = count as usize;
+        for i in 0..recorded {
+            let pfn = att.dirty_list[i].load(Ordering::Acquire);
+            if (pfn as usize) < att.state_table.len()
+                && att.state_table[pfn as usize]
+                    .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                if rearmed < out.len() {
+                    out[rearmed] = pfn;
+                }
+                rearmed += 1;
+            }
+        }
+        rearmed
     }
 
     #[test]
@@ -2196,6 +2381,38 @@ mod tests {
         let (runs, unique) = coalesce_dirty_runs(&mut pfns, 10, 16 * DAX_PAGE_SIZE);
         assert_eq!(unique, 6);
         assert_eq!(runs, vec![0..4 * DAX_PAGE_SIZE, 10 * DAX_PAGE_SIZE..12 * DAX_PAGE_SIZE]);
+    }
+
+    #[test]
+    fn trim_pending_runs_handles_full_partial_and_interior_discards() {
+        let mut pending = vec![
+            (0..4 * DAX_PAGE_SIZE, vec![0xAAu8; (4 * DAX_PAGE_SIZE) as usize]),
+            (8 * DAX_PAGE_SIZE..10 * DAX_PAGE_SIZE, vec![0xBBu8; (2 * DAX_PAGE_SIZE) as usize]),
+            (12 * DAX_PAGE_SIZE..14 * DAX_PAGE_SIZE, vec![0xCCu8; (2 * DAX_PAGE_SIZE) as usize]),
+        ];
+        // Interior split on run 0: discard [4 KiB, 12 KiB).
+        trim_pending_runs(&mut pending, DAX_PAGE_SIZE, 3 * DAX_PAGE_SIZE);
+        // Prefix trim on run 1 + full drop on run 2: discard [8 KiB*4=32 KiB, 14*4 KiB) wait:
+        // Discard [8*4K, 9*4K) trims prefix of run 1.
+        trim_pending_runs(&mut pending, 8 * DAX_PAGE_SIZE, 9 * DAX_PAGE_SIZE);
+        // Full discard of run 2.
+        trim_pending_runs(&mut pending, 12 * DAX_PAGE_SIZE, 14 * DAX_PAGE_SIZE);
+
+        let ranges: Vec<Range<u64>> = pending.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(
+            ranges,
+            vec![
+                0..DAX_PAGE_SIZE,
+                3 * DAX_PAGE_SIZE..4 * DAX_PAGE_SIZE,
+                9 * DAX_PAGE_SIZE..10 * DAX_PAGE_SIZE,
+            ]
+        );
+        assert_eq!(pending[0].1.len(), DAX_PAGE_SIZE as usize);
+        assert!(pending[0].1.iter().all(|&b| b == 0xAA));
+        assert_eq!(pending[1].1.len(), DAX_PAGE_SIZE as usize);
+        assert!(pending[1].1.iter().all(|&b| b == 0xAA));
+        assert_eq!(pending[2].1.len(), DAX_PAGE_SIZE as usize);
+        assert!(pending[2].1.iter().all(|&b| b == 0xBB));
     }
 
     /// Shared process-global test daemon whose backing `TempDir` stays alive for the entire test
@@ -2313,7 +2530,7 @@ mod tests {
 
         // 4. Isolated COW writes: VM A writes 8 pages (overflowing dirty_cap=4!), VM B writes page 1.
         for p in 0u64..8 {
-            att_a.handle_fault(dax_off_0 + p * DAX_PAGE_SIZE, 8, true);
+            att_a.fault_write_for_test(dax_off_0 + p * DAX_PAGE_SIZE);
             // SAFETY: Offset p*4096 is mapped RW and marked dirty.
             unsafe {
                 *mem_a.add(phys_base as usize + (p * DAX_PAGE_SIZE) as usize) = 0x10 + p as u8;
@@ -2327,7 +2544,7 @@ mod tests {
         // SAFETY: Offset 0 is mapped in VM B.
         assert_eq!(unsafe { *mem_b.add(phys_base as usize) }, 0xA5);
 
-        att_b.handle_fault(dax_off_0 + 4096, 8, true);
+        att_b.fault_write_for_test(dax_off_0 + 4096);
         // SAFETY: Offset 4096 is mapped RW and marked dirty in VM B.
         unsafe {
             *mem_b.add(phys_base as usize + 4096) = 0x99;
@@ -2348,17 +2565,24 @@ mod tests {
         // SAFETY: Re-faulted offset 1 after reclaim.
         assert_eq!(unsafe { *mem_a.add(phys_base as usize + 1) }, 0x22);
 
-        // 6. Unmap (discard) offset 0..4096, resize online to 1 MiB, write into grown tail, commit.
+        // 6. Unmap (discard) offset 0..4096, resize online to 1 MiB, write into grown tail,
+        //    also verify discard -> rewrite -> commit persists rewritten bytes on page 1!
         att_a.unmap(0, 4096).unwrap();
+        att_a.unmap(4096, 4096).unwrap();
+        att_a.fault_write_for_test(dax_off_0 + 4096);
+        // SAFETY: Rewritten page 1 after discard.
+        unsafe {
+            *mem_a.add(phys_base as usize + 4096) = 0x6B;
+        }
         att_a.resize(1024 * 1024).unwrap();
         assert_eq!(att_a.disk_size(), 1024 * 1024);
-        att_a.handle_fault(dax_off_0 + 512 * 1024, 8, true);
+        att_a.fault_write_for_test(dax_off_0 + 512 * 1024);
         // SAFETY: Grown tail page at 512 KiB is mapped RW.
         unsafe {
             *mem_a.add(phys_base as usize + 512 * 1024) = 0x77;
         }
         let committed2 = att_a.commit_with_rearm(|buf| emulate_rearm_dirty(&att_a, buf)).unwrap();
-        assert_eq!(committed2, 1);
+        assert_eq!(committed2, 2);
 
         // 7. Close VM A and VM B, unmap memory reservations, reopen VM A and verify persistence!
         drop(att_a);
@@ -2378,6 +2602,9 @@ mod tests {
         let mut check = vec![0u8; 4096];
         reopened.blocks().read(0, &mut check).unwrap();
         assert!(check.iter().all(|&b| b == 0), "discarded page 0 must read back zeros");
+        let mut check_p1 = [0u8; 16];
+        reopened.blocks().read(4096, &mut check_p1).unwrap();
+        assert_eq!(check_p1[0], 0x6B, "page 1 rewritten after discard must persist");
         let mut check_tail = [0u8; 16];
         reopened.blocks().read(512 * 1024, &mut check_tail).unwrap();
         assert_eq!(check_tail[0], 0x77);
@@ -2397,7 +2624,7 @@ mod tests {
             self.window_len
         }
 
-        fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+        fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
             let mut m = self.mapped.lock().unwrap();
             let first = offset / self.host_ps;
             let count = len / self.host_ps;
@@ -2407,24 +2634,33 @@ mod tests {
                     PhysLocation { arena: phys.arena, offset: phys.offset + i * self.host_ps },
                 );
             }
+            Ok(())
         }
 
-        fn unmap(&self, offset: u64, len: u64, _private: Private) {
+        fn unmap(&self, offset: u64, len: u64, _private: Private) -> std::io::Result<()> {
             let mut m = self.mapped.lock().unwrap();
             let first = offset / self.host_ps;
             let count = len / self.host_ps;
             for i in 0..count {
                 m.remove(&(first + i));
             }
+            Ok(())
         }
 
-        fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
-            self.unmap(offset, len, private);
+        fn remap(
+            &self,
+            offset: u64,
+            len: u64,
+            private: Private,
+            anew: &[Anew],
+        ) -> std::io::Result<()> {
+            self.unmap(offset, len, private)?;
             for entry in anew {
                 if let Anew::Map { offset, phys, len } = *entry {
-                    self.map(offset, phys, len);
+                    self.map(offset, phys, len)?;
                 }
             }
+            Ok(())
         }
     }
 
@@ -2552,7 +2788,7 @@ mod tests {
         assert_eq!(slice_a, pattern.as_slice());
 
         // 6. COW write in VM A at offset 0 -> verify arena bytes in peer VM B stay untouched!
-        att_a.handle_fault(dax_off_0, 8, true);
+        att_a.fault_write_for_test(dax_off_0);
         // SAFETY: Offset 0 is mapped RW and marked dirty.
         unsafe {
             *mem_a.add(phys_base as usize) = 0x7E;
@@ -2573,11 +2809,37 @@ mod tests {
             "COW write in unkernel VM A must NOT mutate shared arena page seen by peer VM B"
         );
 
+        // 6b. Attempting a second attachment on the SAME external CellClient (different backing
+        //     pointer) must fail with EEXIST without detaching `att_a`'s active custom stage!
+        let mem_dup = reserve_external_memory64(ram_bytes, total_bytes).unwrap();
+        // SAFETY: `mem_dup` is a freshly reserved exclusive `total_bytes` allocation.
+        let dup_res = unsafe {
+            DaxAttachment::new(
+                Arc::clone(&fork_a),
+                mem_dup,
+                AttachConfig {
+                    ram_limit: ram_bytes as u64,
+                    phys_base,
+                    window_len,
+                    total_bytes: total_bytes as u64,
+                    disk_size,
+                    read_only: false,
+                    private_budget_bytes: 0,
+                    dirty_cap: None,
+                },
+            )
+        };
+        assert!(dup_res.is_err(), "second attachment on same CellClient must fail");
+        // SAFETY: Release unused `mem_dup` reservation.
+        unsafe {
+            external_memory_deleter(mem_dup.cast(), total_bytes, total_bytes as *mut c_void);
+        }
+
         // 7. Simulate `cladefsd` memory-governor eviction (`STAGE_UNMAP` with `Private::Keep`):
         //    - Host page 0 has dirty 4 KiB page 0 -> MUST be preserved!
         //    - Host page 1 (at `host_ps`) is clean -> MUST be evicted (`state == 0`, `evicted_pages > 0`)!
         let stage_a = att_a.custom_stage.get().unwrap();
-        stage_a.unmap(0, 64 * 1024, Private::Keep);
+        stage_a.unmap(0, 64 * 1024, Private::Keep).unwrap();
         assert_eq!(
             att_a.state_table[att_a.disk_to_pfn(0)].load(Ordering::Acquire),
             2,
@@ -2591,14 +2853,24 @@ mod tests {
             "clean host page 1 must be evicted to state 0 on STAGE_UNMAP(Private::Keep)"
         );
         assert!(att_a.stats().evicted_pages > 0, "evicted_pages counter must increment");
+        assert!(
+            stage_a.evicted_private_hps_len() > 0,
+            "evicted clean pages must be tracked for quiesced reclaim"
+        );
+        // Reclaim must release evicted clean private copies even while their PFNs are 0!
+        let reclaimed_evicted = att_a.reclaim(None).unwrap();
+        assert!(reclaimed_evicted > 0, "reclaim must release evicted_private_hps");
+        assert_eq!(stage_a.evicted_private_hps_len(), 0);
 
         // 7b. Verify `STAGE_REMAP(Private::Keep, Anew::Map)` does NOT overwrite dirty COW page 0!
-        stage_a.remap(
-            0,
-            64 * 1024,
-            Private::Keep,
-            &[Anew::Map { offset: 0, phys: phys_a, len: host_ps }],
-        );
+        stage_a
+            .remap(
+                0,
+                64 * 1024,
+                Private::Keep,
+                &[Anew::Map { offset: 0, phys: phys_a, len: host_ps }],
+            )
+            .unwrap();
         // SAFETY: Dirty COW page 0 must still hold `0x7E`, NOT reverted to `0xC3`!
         let byte0 = unsafe { *mem_a.add(phys_base as usize) };
         assert_eq!(

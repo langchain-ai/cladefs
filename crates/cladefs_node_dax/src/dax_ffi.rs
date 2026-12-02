@@ -123,6 +123,10 @@ unsafe extern "C" {
 
     /// Resumes clean->dirty promotions paused by `node_wasm_dax_begin_commit`.
     pub fn node_wasm_dax_end_commit(env: NapiEnv, memory: NapiValue);
+
+    /// Waits until every isolate sharing `memory` has completed any in-flight Wasm memory access
+    /// that checked `state_table` before this call.
+    pub fn node_wasm_dax_quiesce(env: NapiEnv, memory: NapiValue);
 }
 
 #[cfg(test)]

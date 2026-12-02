@@ -16,7 +16,8 @@
 //! - KVM / Firecracker VMs on Linux (via `cladefsd.sock`).
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::io::{Read as _, Write as _};
+use std::os::fd::AsRawFd as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -239,8 +240,9 @@ pub struct UnkernelDiskInfo {
 pub struct UnkernelExecOutput {
     /// Guest exit code (`-1` if terminated by a signal with no numeric exit code).
     pub exit_code: i32,
-    /// Termination signal reported by `unkernel`, if the guest command was killed by a signal.
-    pub signal: Option<String>,
+    /// Termination signal number reported by `unkernel`, if the guest command was killed by a
+    /// signal.
+    pub signal: Option<i32>,
     pub stdout: String,
     pub stderr: String,
 }
@@ -367,7 +369,7 @@ struct BootResult {
 struct WireExecResult {
     exit_code: Option<i32>,
     #[serde(default)]
-    signal: Option<String>,
+    signal: Option<i32>,
     stdout: String,
     stderr: String,
 }
@@ -399,10 +401,12 @@ fn parse_u64_str(s: &str, label: &str) -> Result<u64, UnkernelError> {
 pub struct UnkernelMachine {
     child: Child,
     stdin: Option<ChildStdin>,
-    stdout: BufReader<ChildStdout>,
+    stdout: ChildStdout,
+    stdout_buf: Vec<u8>,
     next_id: u64,
     disks: Vec<UnkernelDiskInfo>,
     stopped: bool,
+    poisoned: bool,
 }
 
 impl UnkernelMachine {
@@ -453,10 +457,12 @@ impl UnkernelMachine {
         let mut machine = Self {
             child,
             stdin: Some(stdin),
-            stdout: BufReader::new(stdout),
+            stdout,
+            stdout_buf: Vec::new(),
             next_id: 1,
             disks: Vec::new(),
             stopped: false,
+            poisoned: false,
         };
 
         let wire_dax = config
@@ -695,16 +701,23 @@ impl UnkernelMachine {
             return Ok(());
         }
         self.stopped = true;
-        let rpc_res: Result<serde_json::Value, UnkernelError> =
-            self.rpc("stop", serde_json::json!({}));
-        // Close stdin so the worker's `rl.on('close')` exits even if the stop RPC was rejected.
+        let deadline = Instant::now() + STOP_GRACE_PERIOD;
+        let rpc_res: Result<serde_json::Value, UnkernelError> = if self.poisoned {
+            Ok(serde_json::Value::Null)
+        } else {
+            self.rpc_with_deadline("stop", serde_json::json!({}), Some(deadline))
+        };
+        // Close stdin so the worker's `rl.on('close')` exits even if the stop RPC failed or timed out.
         self.stdin.take();
-        self.reap_with_deadline(STOP_GRACE_PERIOD);
+        self.reap_until(deadline);
         rpc_res.map(|_| ())
     }
 
     fn reap_with_deadline(&mut self, grace: Duration) {
-        let deadline = Instant::now() + grace;
+        self.reap_until(Instant::now() + grace);
+    }
+
+    fn reap_until(&mut self, deadline: Instant) {
         loop {
             match self.child.try_wait() {
                 Ok(Some(_)) => return,
@@ -725,11 +738,111 @@ impl UnkernelMachine {
         }
     }
 
+    fn poison_and_reap(&mut self) {
+        self.poisoned = true;
+        self.stopped = true;
+        self.stdin.take();
+        self.reap_with_deadline(DROP_GRACE_PERIOD);
+    }
+
+    fn poll_fd(
+        fd: std::os::fd::RawFd,
+        events: libc::c_short,
+        deadline: Option<Instant>,
+    ) -> std::io::Result<bool> {
+        loop {
+            let timeout_ms: libc::c_int = match deadline {
+                Some(dl) => {
+                    let now = Instant::now();
+                    if now >= dl {
+                        return Ok(false);
+                    }
+                    let rem = dl.saturating_duration_since(now).as_millis();
+                    rem.clamp(1, i32::MAX as u128) as libc::c_int
+                }
+                None => -1,
+            };
+            let mut pfd = libc::pollfd { fd, events, revents: 0 };
+            // SAFETY: Valid single-element `pollfd` on an open pipe descriptor.
+            let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if rc > 0 {
+                return Ok(true);
+            }
+            if rc == 0 {
+                return Ok(false);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn read_bounded_line(
+        &mut self,
+        op: &str,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Vec<u8>>, UnkernelError> {
+        let mut chunk = [0u8; 8192];
+        loop {
+            if let Some(pos) = self.stdout_buf.iter().position(|&b| b == b'\n') {
+                if pos + 1 > MAX_RPC_LINE_BYTES {
+                    self.poison_and_reap();
+                    return Err(UnkernelError::Protocol(format!(
+                        "reply to '{op}' exceeded maximum frame size ({MAX_RPC_LINE_BYTES} bytes)"
+                    )));
+                }
+                let rest = self.stdout_buf.split_off(pos + 1);
+                let line = std::mem::replace(&mut self.stdout_buf, rest);
+                return Ok(Some(line));
+            }
+            if self.stdout_buf.len() > MAX_RPC_LINE_BYTES {
+                self.poison_and_reap();
+                return Err(UnkernelError::Protocol(format!(
+                    "reply to '{op}' exceeded maximum frame size ({MAX_RPC_LINE_BYTES} bytes)"
+                )));
+            }
+            if deadline.is_some()
+                && !Self::poll_fd(self.stdout.as_raw_fd(), libc::POLLIN, deadline)?
+            {
+                self.poisoned = true;
+                return Err(UnkernelError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("timed out waiting for '{op}' reply from unkernel worker"),
+                )));
+            }
+            match self.stdout.read(&mut chunk) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.stdout_buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    self.poisoned = true;
+                    return Err(UnkernelError::Io(err));
+                }
+            }
+        }
+    }
+
     fn rpc<P: Serialize, R: for<'de> Deserialize<'de>>(
         &mut self,
         op: &str,
         params: P,
     ) -> Result<R, UnkernelError> {
+        self.rpc_with_deadline(op, params, None)
+    }
+
+    fn rpc_with_deadline<P: Serialize, R: for<'de> Deserialize<'de>>(
+        &mut self,
+        op: &str,
+        params: P,
+        deadline: Option<Instant>,
+    ) -> Result<R, UnkernelError> {
+        if self.poisoned {
+            return Err(UnkernelError::Protocol(format!(
+                "cannot send '{op}': unkernel worker stream is poisoned after an earlier framing or timeout error"
+            )));
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -739,24 +852,22 @@ impl UnkernelMachine {
             .stdin
             .as_mut()
             .ok_or_else(|| UnkernelError::Exited(format!("worker stdin closed before '{op}'")))?;
+        if deadline.is_some() && !Self::poll_fd(stdin.as_raw_fd(), libc::POLLOUT, deadline)? {
+            self.poisoned = true;
+            return Err(UnkernelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("timed out writing '{op}' request to unkernel worker"),
+            )));
+        }
         writeln!(stdin, "{line}")?;
         stdin.flush()?;
 
-        let mut resp_bytes = Vec::new();
-        let n = (&mut self.stdout)
-            .take((MAX_RPC_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut resp_bytes)?;
-        if n == 0 {
+        let Some(resp_bytes) = self.read_bounded_line(op, deadline)? else {
             let status = self.child.try_wait().ok().flatten();
             return Err(UnkernelError::Exited(format!(
                 "EOF waiting for '{op}' reply (exit status: {status:?})"
             )));
-        }
-        if resp_bytes.len() > MAX_RPC_LINE_BYTES {
-            return Err(UnkernelError::Protocol(format!(
-                "reply to '{op}' exceeded maximum frame size ({MAX_RPC_LINE_BYTES} bytes)"
-            )));
-        }
+        };
         let resp_line = String::from_utf8(resp_bytes)
             .map_err(|err| UnkernelError::Protocol(format!("non-UTF-8 reply to '{op}': {err}")))?;
 

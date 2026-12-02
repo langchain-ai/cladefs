@@ -135,6 +135,7 @@ out_dir="$work/out"
 out_bin="$out_dir/node"
 key_file="$out_dir/.key"
 tree_file="$out_dir/.tree"
+configure_file="$out_dir/.configure"
 
 # Fast path: already built for this exact BASE + patch series + host OS/arch.
 if [[ $dirty_mode -eq 0 && $patch_only -eq 0 && $force -eq 0 && $reconfigure -eq 0 && -x $out_bin && -f $key_file ]]; then
@@ -331,9 +332,11 @@ if [[ $dirty_mode -eq 1 ]]; then
     else
         rm -f "$tree_file"
     fi
+    printf '%s\n' "$configure_sig" > "$configure_file"
     printf 'dirty\n' > "$key_file"
 else
     printf '%s\n' "$(ngit rev-parse "HEAD^{tree}")" > "$tree_file"
+    printf '%s\n' "$configure_sig" > "$configure_file"
     printf '%s\n' "$key" > "$key_file"
 fi
 

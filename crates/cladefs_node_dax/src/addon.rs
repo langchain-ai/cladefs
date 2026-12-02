@@ -15,7 +15,7 @@ use crate::dax::{
 use crate::dax_ffi::{
     NapiEnv, NapiValue, NodeWasmMemorySpan, node_wasm_dax_attach, node_wasm_dax_begin_commit,
     node_wasm_dax_create_external_memory64, node_wasm_dax_detach, node_wasm_dax_end_commit,
-    node_wasm_dax_get_span,
+    node_wasm_dax_get_span, node_wasm_dax_quiesce,
 };
 use crate::napi::{
     Env, NAPI_VERSION, NapiCallbackInfo, NapiRef, NapiStatus, NapiTypeTag, napi_create_reference,
@@ -47,6 +47,17 @@ struct AttachedMemory {
     dax: Arc<DaxAttachment>,
 }
 
+impl AttachedMemory {
+    fn get_memory_value(&self, env: Env) -> Result<NapiValue> {
+        let mut mem = ptr::null_mut();
+        // SAFETY: `memory_ref` is a valid strong reference while attached.
+        let status = unsafe { napi_get_reference_value(env.0, self.memory_ref, &mut mem) };
+        Env::check(status, "napi_get_reference_value(memory)")?;
+        ensure!(!mem.is_null(), "attached WebAssembly.Memory reference is empty");
+        Ok(mem)
+    }
+}
+
 impl DiskHandle {
     fn detach_in_env(&mut self, env: Env) {
         if let Some(attached) = self.attachment.take() {
@@ -75,12 +86,8 @@ impl DiskHandle {
     fn commit_in_env(&mut self, env: Env) -> Result<u64> {
         ensure!(!self.closed, "disk handle is closed");
         if let Some(attached) = self.attachment.as_ref() {
-            let mut mem = ptr::null_mut();
-            // SAFETY: `memory_ref` is a valid strong reference while attached.
-            let status = unsafe { napi_get_reference_value(env.0, attached.memory_ref, &mut mem) };
-            Env::check(status, "napi_get_reference_value(memory)")?;
-            ensure!(!mem.is_null(), "attached WebAssembly.Memory reference is empty");
-            attached.dax.commit_with_snapshot(
+            let mem = attached.get_memory_value(env)?;
+            attached.dax.commit_with_snapshot_and_quiesce(
                 |out_pfns| {
                     // SAFETY: `env.0` and `mem` are valid; `out_pfns` has capacity `out_pfns.len()`.
                     unsafe {
@@ -100,6 +107,13 @@ impl DiskHandle {
                     // SAFETY: Resumes clean->dirty promotions paused by `node_wasm_dax_begin_commit`.
                     unsafe {
                         node_wasm_dax_end_commit(env.0, mem);
+                    }
+                },
+                || {
+                    // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                    // `PROT_NONE` during budget-driven reclaim.
+                    unsafe {
+                        node_wasm_dax_quiesce(env.0, mem);
                     }
                 },
             )
@@ -617,29 +631,33 @@ unsafe extern "C" fn js_disk_attach_memory(env: NapiEnv, info: NapiCallbackInfo)
         ensure!(span.is_memory64, "memory must be a memory64 WebAssembly.Memory");
         ensure!(!span.data.is_null(), "WebAssembly.Memory has null backing pointer");
 
-        // Bind `ramLimit` to the backing store's actual RW prefix recorded at allocation time so
-        // callers can never accidentally expose the `[ramBytes, physBase)` `PROT_NONE` guard hole
-        // as unchecked RAM.
+        // Require an exclusive non-growable external backing store created by
+        // `createExternalMemory64` and ensure the DAX window `[physBase, physBase + windowLen)`
+        // lies strictly beyond the JS-visible `memory.buffer.byteLength` so JavaScript ArrayBuffer
+        // views can never alias or bypass DAX dirty tracking or cover revoked pages.
         let base_ptr = span.data.cast::<u8>();
-        let registered_ram = registered_external_memory_ram_limit(base_ptr);
-        let ram_limit = match (requested_ram_limit, registered_ram) {
-            (Some(req), Some(actual)) => {
+        let actual_ram = registered_external_memory_ram_limit(base_ptr).ok_or_else(|| {
+            anyhow::anyhow!(
+                "memory must be created via createExternalMemory64 (exclusive non-growable backing store)"
+            )
+        })?;
+        let js_visible_len = span.byte_length as u64;
+        ensure!(
+            phys_base >= js_visible_len && phys_base >= actual_ram,
+            "physBase ({phys_base:#x}) must be >= WebAssembly.Memory JS-visible byteLength ({js_visible_len:#x}) and RW prefix ({actual_ram:#x})"
+        );
+        let max_ram = actual_ram.min(js_visible_len);
+        let ram_limit = match requested_ram_limit {
+            Some(req) => {
                 ensure!(
-                    req <= actual,
-                    "ramLimit ({req:#x}) exceeds WebAssembly.Memory RW prefix ({actual:#x})"
+                    req <= max_ram,
+                    "ramLimit ({req:#x}) exceeds WebAssembly.Memory RW prefix ({max_ram:#x})"
                 );
                 req
             }
-            (None, Some(actual)) => actual,
-            (Some(req), None) => req,
-            (None, None) => phys_base,
+            None => max_ram,
         };
-        let default_total = if registered_ram.is_some() {
-            span.byte_capacity as u64
-        } else {
-            span.byte_length as u64
-        };
-        let total_bytes = requested_total_bytes.unwrap_or(default_total);
+        let total_bytes = requested_total_bytes.unwrap_or(span.byte_capacity as u64);
         ensure!(
             total_bytes <= span.byte_capacity as u64,
             "totalBytes ({total_bytes}) exceeds WebAssembly.Memory capacity ({})",
@@ -720,7 +738,14 @@ unsafe extern "C" fn js_disk_unmap(env: NapiEnv, info: NapiCallbackInfo) -> Napi
         let off = env.get_u64(argv[1], "off")?;
         let len = env.get_u64(argv[2], "len")?;
         if let Some(attached) = handle.attachment.as_ref() {
-            attached.dax.unmap(off, len)?;
+            let mem = attached.get_memory_value(env)?;
+            attached.dax.unmap_with_quiesce(off, len, || {
+                // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                // `PROT_NONE` on discarded full host pages.
+                unsafe {
+                    node_wasm_dax_quiesce(env.0, mem);
+                }
+            })?;
         } else {
             ensure!(!handle.read_only, "cannot unmap on a read-only DAX disk");
             let backend = handle.backend.as_ref().context("disk handle is closed")?;
@@ -767,7 +792,16 @@ unsafe extern "C" fn js_disk_reclaim(env: NapiEnv, info: NapiCallbackInfo) -> Na
             None
         };
         let reclaimed = match handle.attachment.as_ref() {
-            Some(attached) => attached.dax.reclaim(max_pages)?,
+            Some(attached) => {
+                let mem = attached.get_memory_value(env)?;
+                attached.dax.reclaim_with_quiesce(max_pages, || {
+                    // SAFETY: Drains in-flight shared-memory Wasm readers before installing
+                    // `PROT_NONE` on reclaimed host pages.
+                    unsafe {
+                        node_wasm_dax_quiesce(env.0, mem);
+                    }
+                })?
+            }
             None => 0,
         };
         env.f64(reclaimed as f64)

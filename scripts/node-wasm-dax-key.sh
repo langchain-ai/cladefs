@@ -21,8 +21,20 @@ hash_cmd() {
     fi
 }
 
+configure_args=()
+if command -v ninja >/dev/null 2>&1; then
+    configure_args+=(--ninja)
+fi
+if [[ -n ${CLADEFS_NODE_CONFIGURE:-} ]]; then
+    # shellcheck disable=SC2206
+    extra_args=($CLADEFS_NODE_CONFIGURE)
+    configure_args+=("${extra_args[@]}")
+fi
+configure_sig="${configure_args[*]:-default}"
+
 {
     printf '%s %s\n' "$(uname -s)" "$(uname -m)"
+    printf 'configure=%s\n' "$configure_sig"
     find crates/cladefs_node_dax/patches/node scripts/build-node-wasm-dax.sh \
         -type f \( -name 'BASE' -o -name '*.patch' -o -name 'build-node-wasm-dax.sh' \) \
         | LC_ALL=C sort \

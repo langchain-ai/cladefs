@@ -47,11 +47,13 @@ pub trait CustomStage: Send + Sync {
     /// Total DAX window size in bytes.
     fn size(&self) -> u64;
     /// Maps `len` bytes of arena physical memory at `phys` into `offset` in the window.
-    fn map(&self, offset: u64, phys: PhysLocation, len: u64);
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()>;
     /// Unmaps `len` bytes at `offset` (`Private::Keep` preserves dirty/private COW pages).
-    fn unmap(&self, offset: u64, len: u64, private: Private);
+    /// Returning `Err` aborts the `STAGE_UNMAP` without sending `Made::Ack` so `cladefsd`
+    /// never recycles an arena page still mapped by the client.
+    fn unmap(&self, offset: u64, len: u64, private: Private) -> std::io::Result<()>;
     /// Atomically unmaps `offset..offset + len` and applies `anew`.
-    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]);
+    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) -> std::io::Result<()>;
     /// Records that `offset..offset + len` is logically mapped in the window.
     fn window_mapped(&self, _offset: u64, _len: u64) {}
     /// Releases all arena mappings when the [`CellClient`] disconnects or drops.
@@ -76,6 +78,7 @@ pub trait CustomStage: Send + Sync {
 struct CustomStageSlot {
     size: u64,
     budget: usize,
+    window_registered: std::sync::atomic::AtomicBool,
     active: Mutex<Option<Arc<dyn CustomStage>>>,
 }
 
@@ -83,7 +86,12 @@ impl CustomStageSlot {
     fn new(stage: Arc<dyn CustomStage>) -> Self {
         let size = stage.size();
         let budget = stage.budget();
-        Self { size, budget, active: Mutex::new(Some(stage)) }
+        Self {
+            size,
+            budget,
+            window_registered: std::sync::atomic::AtomicBool::new(false),
+            active: Mutex::new(Some(stage)),
+        }
     }
 
     fn current(&self) -> Option<Arc<dyn CustomStage>> {
@@ -92,6 +100,15 @@ impl CustomStageSlot {
 
     fn take(&self) -> Option<Arc<dyn CustomStage>> {
         self.active.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+
+    fn take_if(&self, expected: &Arc<dyn CustomStage>) -> Option<Arc<dyn CustomStage>> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if active.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, expected)) {
+            active.take()
+        } else {
+            None
+        }
     }
 
     fn set_if_empty(&self, stage: Arc<dyn CustomStage>) -> Result<(), Errno> {
@@ -199,34 +216,49 @@ impl WindowStage {
         }
     }
 
-    fn map(&self, offset: u64, phys: PhysLocation, len: u64) {
+    fn map(&self, offset: u64, phys: PhysLocation, len: u64) -> std::io::Result<()> {
         match self {
-            Self::Platform(s) => s.map(offset, phys, len),
+            Self::Platform(s) => {
+                s.map(offset, phys, len);
+                Ok(())
+            }
             Self::Custom(s) => {
                 if let Some(c) = s.current() {
-                    c.map(offset, phys, len);
+                    c.map(offset, phys, len)
+                } else {
+                    Ok(())
                 }
             }
         }
     }
 
-    fn unmap(&self, offset: u64, len: u64, private: Private) {
+    fn unmap(&self, offset: u64, len: u64, private: Private) -> std::io::Result<()> {
         match self {
-            Self::Platform(s) => s.unmap(offset, len, private),
+            Self::Platform(s) => {
+                s.unmap(offset, len, private);
+                Ok(())
+            }
             Self::Custom(s) => {
                 if let Some(c) = s.current() {
-                    c.unmap(offset, len, private);
+                    c.unmap(offset, len, private)
+                } else {
+                    Ok(())
                 }
             }
         }
     }
 
-    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) {
+    fn remap(&self, offset: u64, len: u64, private: Private, anew: &[Anew]) -> std::io::Result<()> {
         match self {
-            Self::Platform(s) => s.remap(offset, len, private, anew),
+            Self::Platform(s) => {
+                s.remap(offset, len, private, anew);
+                Ok(())
+            }
             Self::Custom(s) => {
                 if let Some(c) = s.current() {
-                    c.remap(offset, len, private, anew);
+                    c.remap(offset, len, private, anew)
+                } else {
+                    Ok(())
                 }
             }
         }
@@ -1210,14 +1242,18 @@ impl CellClient {
             (wrapped, slot)
         };
 
-        if self.window_faults.get().is_none() {
+        if !slot.window_registered.load(Ordering::Acquire) {
             if let Err(err) =
                 self.client.request_blocking(&Request::Window { size, copying: true, budget })
             {
                 slot.take();
                 return Err(Error::from(err));
             }
+            slot.window_registered.store(true, Ordering::Release);
             self.copying.store(true, Ordering::Release);
+        }
+
+        if self.window_faults.get().is_none() {
             let faults_of =
                 Arc::new(DaemonFaults { client: self.client.clone(), size, unmapped: None });
             if let Err(err) = self.start_window_worker(wrapped, faults_of.clone()) {
@@ -1236,16 +1272,38 @@ impl CellClient {
     /// synchronous round-trip so every receiver-thread callback has finished and been ACKed before
     /// returning. Allows a subsequent same-sized [`Self::attach_custom_window`].
     pub fn detach_custom_window(&self) -> Result<(), Error> {
+        self.detach_custom_window_inner(None)
+    }
+
+    /// Detaches the active [`CustomStage`] only if it matches `expected` by `Arc::ptr_eq`, so a
+    /// failed secondary attachment's cleanup can never disturb an already-registered stage.
+    pub fn detach_custom_window_if(&self, expected: &Arc<dyn CustomStage>) -> Result<(), Error> {
+        self.detach_custom_window_inner(Some(expected))
+    }
+
+    fn detach_custom_window_inner(
+        &self,
+        expected: Option<&Arc<dyn CustomStage>>,
+    ) -> Result<(), Error> {
         let mut faults = self.faults.lock().unwrap();
         if !matches!(*faults, Some(FaultHandle::External)) {
             return Ok(());
         }
         let size = if let Some(existing) = self.client.stage.get() {
             if let WindowStage::Custom(slot) = &**existing {
-                if let Some(old) = slot.take() {
+                let taken = match expected {
+                    Some(exp) => slot.take_if(exp),
+                    None => slot.take(),
+                };
+                if let Some(old) = taken {
                     old.release();
+                    Some(slot.size)
+                } else {
+                    if expected.is_some() {
+                        return Ok(());
+                    }
+                    Some(slot.size)
                 }
-                Some(slot.size)
             } else {
                 None
             }
@@ -2126,11 +2184,11 @@ impl Client {
         let private = |keep| if keep { Private::Keep } else { Private::End };
         match op {
             StageOp::Remap { offset, len, keep_private, anew } => {
-                stage.remap(offset, len, private(keep_private), &anew)
+                stage.remap(offset, len, private(keep_private), &anew)?;
             }
-            StageOp::Map { offset, phys, len } => stage.map(offset, phys, len),
+            StageOp::Map { offset, phys, len } => stage.map(offset, phys, len)?,
             StageOp::Unmap { offset, len, keep_private } => {
-                stage.unmap(offset, len, private(keep_private))
+                stage.unmap(offset, len, private(keep_private))?;
             }
             StageOp::Mapped { offset, len } => stage.window_mapped(offset, len),
         }

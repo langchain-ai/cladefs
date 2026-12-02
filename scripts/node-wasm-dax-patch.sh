@@ -171,10 +171,21 @@ EOF
 
         ngit update-ref refs/cladefs/applied-series HEAD
 
-        # If target/node-wasm-dax/out/node was already built from this exact tree, stamp .key so
-        # subsequent `build-node-wasm-dax.sh` calls hit the fast path immediately.
+        # If target/node-wasm-dax/out/node was already built from this exact tree AND effective
+        # configure signature, stamp .key so subsequent `build-node-wasm-dax.sh` calls hit the fast
+        # path immediately.
+        configure_args=()
+        if command -v ninja >/dev/null 2>&1; then
+            configure_args+=(--ninja)
+        fi
+        if [[ -n ${CLADEFS_NODE_CONFIGURE:-} ]]; then
+            # shellcheck disable=SC2206
+            extra_args=($CLADEFS_NODE_CONFIGURE)
+            configure_args+=("${extra_args[@]}")
+        fi
+        configure_sig="${configure_args[*]:-default}"
         head_tree=$(ngit rev-parse "HEAD^{tree}")
-        if [[ -x $out_dir/node && -f $out_dir/.tree && $(cat "$out_dir/.tree") == "$head_tree" ]]; then
+        if [[ -x $out_dir/node && -f $out_dir/.tree && $(cat "$out_dir/.tree") == "$head_tree" && -f $out_dir/.configure && $(cat "$out_dir/.configure") == "$configure_sig" ]]; then
             "$repo/scripts/node-wasm-dax-key.sh" "$repo" > "$out_dir/.key"
         fi
 

@@ -116,8 +116,10 @@ impl ExtentDaemon {
                 } else {
                     std::env::temp_dir()
                 };
+                use std::os::unix::fs::PermissionsExt as _;
                 let dir = tempfile::Builder::new()
                     .prefix("cladefs-lm-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
                     .tempdir_in(&base_dir)
                     .map_err(|err| {
                         crate::Error::ExtentStore(format!(

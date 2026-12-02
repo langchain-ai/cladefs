@@ -726,8 +726,14 @@ async function main() {
       assert.equal(checkUnatt.read(0, readBack), 4096);
       assert.equal(readBack[0], 0x5c);
 
-      // 5b. ramLimit exceeding actual allocated ramBytes must be rejected (#2543)
+      // 5b. ramLimit exceeding actual allocated ramBytes must be rejected (#2543),
+      //     unregistered growable WebAssembly.Memory & physBase < byteLength must be rejected (#2713),
       //     and ordinary ArrayBuffer views must be bounded to RAM_BYTES (#2531).
+      const unregisteredMem = new WebAssembly.Memory({ initial: 4n, maximum: 64n, address: 'i64' });
+      assert.throws(
+        () => checkUnatt.attachMemory(unregisteredMem, { physBase: PHYS_BASE, windowLen: WINDOW_LEN }),
+        /createExternalMemory64/i
+      );
       const guardMem = CladefsDaxDisk.createMemory(RAM_BYTES, PHYS_BASE + WINDOW_LEN);
       assert.equal(guardMem.buffer.byteLength, RAM_BYTES);
       assert.throws(() => new Uint8Array(guardMem.buffer, RAM_BYTES, 4096), RangeError);
@@ -735,6 +741,14 @@ async function main() {
         () => checkUnatt.attachMemory(guardMem, { ramLimit: PHYS_BASE, physBase: PHYS_BASE, windowLen: WINDOW_LEN }),
         /exceeds WebAssembly\.Memory RW prefix/i
       );
+      assert.throws(
+        () => checkUnatt.attachMemory(guardMem, { ramLimit: 0, physBase: RAM_BYTES - 65536, windowLen: WINDOW_LEN }),
+        /JS-visible byteLength/i
+      );
+
+      // 5b2. makeVersion() on a read-only opened disk must succeed without writer-only flush (#2728).
+      const roVer = checkUnatt.makeVersion();
+      assert.ok(roVer.version >= 1n, 'readOnly makeVersion must return a valid version');
 
       // Attach cleanly (ramLimit auto-derived from backing store's actual RAM_BYTES!)
       checkUnatt.attachMemory(guardMem, { physBase: PHYS_BASE, windowLen: WINDOW_LEN });
@@ -765,7 +779,40 @@ async function main() {
 
       // 5f. After detach/close, accessing the detached DAX window traps cleanly as OOB (#2521)
       assert.throws(() => roInst.exports.load32(baseAddr), WebAssembly.RuntimeError);
-      console.log('[test] 5 PASS: review-412 safety/boundary checks (unattached flush, SAB, ramLimit, buffer limit, RO trap, attached I/O, dup attach, post-detach OOB)');
+
+      // 5g. Discard -> rewrite -> commit must persist the rewritten bytes (#2707), and a
+      //     rejected resize must preserve `diskSize` (#2727).
+      const rwDisk = CladefsDaxDisk.fork({
+        from: v1,
+        capacity: CELL_CAPACITY,
+        windowLen: WINDOW_LEN,
+        physBase: PHYS_BASE,
+      });
+      const rwCellId = rwDisk.cellId;
+      const rwVm = instantiateVm(wasmModule, rwDisk, RAM_BYTES, PHYS_BASE, WINDOW_LEN);
+      rwVm.ex.store64(baseAddr, 0x1111_2222_3333_4444n);
+      rwDisk.unmap(0, DAX_PAGE_SIZE);
+      rwVm.ex.store64(baseAddr, 0x5555_6666_7777_8888n);
+      const rwCommitted = rwDisk.commit();
+      assert.equal(rwCommitted, 1, 'rewritten page after discard must be committed');
+      const prevDiskSize = rwDisk.diskSize;
+      assert.throws(() => rwDisk.resize(WINDOW_LEN + DAX_PAGE_SIZE));
+      assert.equal(rwDisk.diskSize, prevDiskSize, 'failed resize must preserve diskSize');
+      rwDisk.close();
+
+      const rwCheck = CladefsDaxDisk.open({
+        tenant: rwCellId.tenant,
+        cell: rwCellId.cell,
+        readOnly: true,
+        windowLen: WINDOW_LEN,
+        physBase: PHYS_BASE,
+      });
+      const rwCheckBuf = Buffer.alloc(8);
+      assert.equal(rwCheck.read(0, rwCheckBuf), 8);
+      assert.equal(rwCheckBuf.readBigUInt64LE(0), 0x5555_6666_7777_8888n);
+      rwCheck.close();
+
+      console.log('[test] 5 PASS: review-412 & review-434 safety/boundary checks passed');
     }
 
     // Trigger GC if exposed, then drain & stop daemon cleanly.

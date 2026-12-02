@@ -166,7 +166,7 @@ async function handleRequest(req) {
     const res = await vm.exec(params.program, params.args ?? []);
     return {
       exitCode: res.exitCode ?? null,
-      signal: res.signal ?? null,
+      signal: typeof res.signal === 'number' ? res.signal : null,
       stdout: res.stdout ?? '',
       stderr: res.stderr ?? '',
     };
@@ -196,7 +196,13 @@ async function handleRequest(req) {
     const idx = params.index ?? 0;
     const disk = disks[idx];
     if (!disk) throw new Error(`no DAX disk at index ${idx}`);
-    vm.dax.resize(idx, params.newSize);
+    const prevSize = disk.diskSize;
+    try {
+      vm.dax.resize(idx, params.newSize);
+    } catch (err) {
+      disk.diskSize = prevSize;
+      throw err;
+    }
     return { diskSize: disk.diskSize };
   }
 
@@ -213,11 +219,45 @@ async function handleRequest(req) {
 
   if (op === 'stop') {
     const active = vm;
+    const activeDisks = disks;
     vm = null;
     disks = [];
-    if (active) {
-      await active.stop();
+    // `unkernel`'s `DaxHost.close()` wraps `device.close()` in a swallowing `try/catch`.
+    // Intercept each disk's `close()` so any final writeback or close failure is captured and
+    // surfaced to `UnkernelMachine::stop()` before acknowledging shutdown.
+    const closeAttempted = new Set();
+    let closeErr = null;
+    for (const d of activeDisks) {
+      const origClose = d.close.bind(d);
+      d.close = (opts) => {
+        closeAttempted.add(d);
+        try {
+          return origClose(opts);
+        } catch (err) {
+          if (!closeErr) closeErr = err;
+          throw err;
+        }
+      };
     }
+    let stopErr = null;
+    if (active) {
+      try {
+        await active.stop();
+      } catch (err) {
+        stopErr = err;
+      }
+    }
+    for (const d of activeDisks) {
+      if (!closeAttempted.has(d)) {
+        try {
+          d.close();
+        } catch {
+          // Recorded in `closeErr`.
+        }
+      }
+    }
+    if (stopErr) throw stopErr;
+    if (closeErr) throw closeErr;
     return { stopped: true };
   }
 

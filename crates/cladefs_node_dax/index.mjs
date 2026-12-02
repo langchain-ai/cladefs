@@ -129,11 +129,13 @@ export class CladefsDaxDisk {
   #attached = false;
   #closed = false;
   #privateBudgetBytes = 0;
+  #committedDiskSize = 0;
 
   constructor(internal) {
     this.#handle = internal.handle;
     this.cellId = internal.cellId;
     this.diskSize = internal.diskSize;
+    this.#committedDiskSize = internal.diskSize;
     this.pageSize = internal.pageSize ?? DAX_PAGE_SIZE;
     this.windowLen =
       internal.windowLen ?? Math.max(alignUp(this.diskSize, DAX_SECTION_SIZE), DAX_SECTION_SIZE);
@@ -266,7 +268,13 @@ export class CladefsDaxDisk {
 
   /** Grow `BlockDevice` online up to `windowLen` and update `this.diskSize`. */
   resize(newSize, _window) {
-    native.diskResize(this.#handle, newSize);
+    try {
+      native.diskResize(this.#handle, newSize);
+    } catch (err) {
+      this.diskSize = this.#committedDiskSize;
+      throw err;
+    }
+    this.#committedDiskSize = newSize;
     this.diskSize = newSize;
   }
 

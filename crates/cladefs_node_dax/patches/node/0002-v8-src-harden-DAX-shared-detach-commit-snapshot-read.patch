@@ -29,21 +29,26 @@ Address V8/Node C++ review findings from Hotbed review 412:
 - Add V8 DAX tests 10-12 covering readOnly traps, multi-memory rejection and
   clamping, and 40-cycle shared-memory detach/reattach worker stress.
 ---
- deps/v8/include/v8-wasm.h              |  15 ++
- deps/v8/src/api/api.cc                 |  63 ++++++-
- deps/v8/src/objects/backing-store.cc   | 205 ++++++++++++++++++----
- deps/v8/src/objects/backing-store.h    | 104 +++++------
- deps/v8/src/runtime/runtime-wasm.cc    |   1 +
- deps/v8/src/wasm/module-instantiate.cc |  10 ++
- deps/v8/src/wasm/wasm-external-refs.cc |   1 +
- deps/v8/src/wasm/wasm-objects.cc       |   6 +-
- src/node_v8.cc                         |  24 +++
- src/node_wasm_dax.h                    |  12 ++
- test/wasm-dax/test-wasm-dax.mjs        | 234 +++++++++++++++++++++++++
- 11 files changed, 567 insertions(+), 108 deletions(-)
+ deps/v8/include/v8-wasm.h                     |  21 ++
+ deps/v8/src/api/api.cc                        |  80 ++++-
+ .../backend/arm64/code-generator-arm64.cc     |   8 +-
+ .../backend/x64/code-generator-x64.cc         |   9 +-
+ deps/v8/src/execution/stack-guard.cc          |  18 +-
+ deps/v8/src/objects/backing-store.cc          | 300 ++++++++++++++----
+ deps/v8/src/objects/backing-store.h           | 116 +++----
+ deps/v8/src/runtime/runtime-wasm.cc           |  25 +-
+ deps/v8/src/wasm/module-instantiate.cc        |  10 +
+ deps/v8/src/wasm/wasm-external-refs.cc        |  27 +-
+ deps/v8/src/wasm/wasm-objects-inl.h           |   2 +
+ deps/v8/src/wasm/wasm-objects.cc              |  12 +-
+ deps/v8/src/wasm/wasm-objects.h               |   2 +
+ src/node_v8.cc                                |  43 +++
+ src/node_wasm_dax.h                           |  16 +
+ test/wasm-dax/test-wasm-dax.mjs               | 262 +++++++++++++++
+ 16 files changed, 803 insertions(+), 148 deletions(-)
 
 diff --git a/deps/v8/include/v8-wasm.h b/deps/v8/include/v8-wasm.h
-index fbc72af0..e0f8cefa 100644
+index fbc72af0..615bf3ba 100644
 --- a/deps/v8/include/v8-wasm.h
 +++ b/deps/v8/include/v8-wasm.h
 @@ -89,6 +89,9 @@ struct WasmDaxOptions {
@@ -56,7 +61,7 @@ index fbc72af0..e0f8cefa 100644
  };
  
  // Raw backing store span for native addons (e.g. cladefs/fxdax).
-@@ -160,6 +163,18 @@ class V8_EXPORT WasmMemoryObject : public Object {
+@@ -160,6 +163,24 @@ class V8_EXPORT WasmMemoryObject : public Object {
     */
    size_t RearmDaxDirty(uint32_t* out_pfns, size_t out_cap);
  
@@ -72,11 +77,17 @@ index fbc72af0..e0f8cefa 100644
 +   */
 +  void EndDaxCommit();
 +
++  /**
++   * Waits until all isolates sharing this memory have completed any in-flight
++   * Wasm memory access that checked state_table prior to this call.
++   */
++  void QuiesceDax(Isolate* isolate);
++
    /**
     * Like RearmDaxDirty, returning an exact-sized Uint32Array of all rearmed
     * dirty PFNs without truncation.
 diff --git a/deps/v8/src/api/api.cc b/deps/v8/src/api/api.cc
-index 4039dd19..08f4969d 100644
+index 4039dd19..c9a2f6b0 100644
 --- a/deps/v8/src/api/api.cc
 +++ b/deps/v8/src/api/api.cc
 @@ -8765,6 +8765,7 @@ bool v8::WasmMemoryObject::AttachDaxJS(
@@ -87,7 +98,18 @@ index 4039dd19..08f4969d 100644
    if (total_size > bs->byte_capacity()) return false;
  
    uint64_t dax_len = total_size - options.ram_limit;
-@@ -8788,6 +8789,7 @@ bool v8::WasmMemoryObject::AttachDaxJS(
+@@ -8774,6 +8775,10 @@ bool v8::WasmMemoryObject::AttachDaxJS(
+        options.state_table_len < needed_pages)) {
+     return false;
+   }
++  if ((state_table_bs && state_table_bs->IsResizableByUserJavaScript()) ||
++      (dirty_list_bs && dirty_list_bs->IsResizableByUserJavaScript())) {
++    return false;
++  }
+ 
+   auto state = std::make_shared<i::WasmDaxState>();
+   state->ram_limit = options.ram_limit;
+@@ -8788,6 +8793,7 @@ bool v8::WasmMemoryObject::AttachDaxJS(
    state->fault_cb = options.fault_cb;
    state->fault_ctx = options.fault_ctx;
    state->fast_wp_dirty_list = options.fast_wp_dirty_list;
@@ -95,7 +117,7 @@ index 4039dd19..08f4969d 100644
    state->state_table_bs = std::move(state_table_bs);
    state->dirty_list_bs = std::move(dirty_list_bs);
  
-@@ -8803,10 +8805,15 @@ bool v8::WasmMemoryObject::AttachDaxJS(
+@@ -8803,10 +8809,15 @@ bool v8::WasmMemoryObject::AttachDaxJS(
      }
    }
  
@@ -113,7 +135,7 @@ index 4039dd19..08f4969d 100644
    }
    return true;
  #else
-@@ -8820,13 +8827,19 @@ void v8::WasmMemoryObject::DetachDax(Isolate* v8_isolate) {
+@@ -8820,13 +8831,19 @@ void v8::WasmMemoryObject::DetachDax(Isolate* v8_isolate) {
    auto obj = Utils::OpenDirectHandle(this);
    std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
    if (!bs) return;
@@ -136,7 +158,7 @@ index 4039dd19..08f4969d 100644
    }
  #else
    UNREACHABLE();
-@@ -8853,9 +8866,11 @@ size_t v8::WasmMemoryObject::RearmDaxDirty(uint32_t* out_pfns, size_t out_cap) {
+@@ -8853,9 +8870,32 @@ size_t v8::WasmMemoryObject::RearmDaxDirty(uint32_t* out_pfns, size_t out_cap) {
    if (!bs) return 0;
    auto dax = bs->dax_state();
    if (!dax) return 0;
@@ -147,13 +169,13 @@ index 4039dd19..08f4969d 100644
 +    bs->QuiesceSharedWasmMemory(i::Isolate::TryGetCurrent(),
 +                                /*update_shared_memory=*/false,
 +                                /*for_commit=*/true);
-   }
-   return total;
- #else
-@@ -8863,6 +8878,40 @@ size_t v8::WasmMemoryObject::RearmDaxDirty(uint32_t* out_pfns, size_t out_cap) {
- #endif  // V8_ENABLE_WEBASSEMBLY
- }
- 
++  }
++  return total;
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
 +size_t v8::WasmMemoryObject::BeginDaxCommit(uint32_t* out_pfns,
 +                                            size_t out_cap) {
 +#if V8_ENABLE_WEBASSEMBLY
@@ -168,13 +190,13 @@ index 4039dd19..08f4969d 100644
 +    bs->QuiesceSharedWasmMemory(i::Isolate::TryGetCurrent(),
 +                                /*update_shared_memory=*/false,
 +                                /*for_commit=*/true);
-+  }
-+  return total;
-+#else
-+  UNREACHABLE();
-+#endif  // V8_ENABLE_WEBASSEMBLY
-+}
-+
+   }
+   return total;
+ #else
+@@ -8863,6 +8903,32 @@ size_t v8::WasmMemoryObject::RearmDaxDirty(uint32_t* out_pfns, size_t out_cap) {
+ #endif  // V8_ENABLE_WEBASSEMBLY
+ }
+ 
 +void v8::WasmMemoryObject::EndDaxCommit() {
 +#if V8_ENABLE_WEBASSEMBLY
 +  auto obj = Utils::OpenDirectHandle(this);
@@ -188,23 +210,115 @@ index 4039dd19..08f4969d 100644
 +#endif  // V8_ENABLE_WEBASSEMBLY
 +}
 +
++void v8::WasmMemoryObject::QuiesceDax(Isolate* v8_isolate) {
++#if V8_ENABLE_WEBASSEMBLY
++  i::Isolate* i_isolate = reinterpret_cast<i::Isolate*>(v8_isolate);
++  auto obj = Utils::OpenDirectHandle(this);
++  std::shared_ptr<i::BackingStore> bs = obj->array_buffer()->GetBackingStore();
++  if (!bs || !bs->is_shared()) return;
++  bs->QuiesceSharedWasmMemory(i_isolate, /*update_shared_memory=*/false,
++                              /*for_commit=*/false);
++#else
++  UNREACHABLE();
++#endif  // V8_ENABLE_WEBASSEMBLY
++}
++
  Local<v8::Uint32Array> v8::WasmMemoryObject::RearmDaxDirtyToTypedArray(
      Isolate* v8_isolate) {
  #if V8_ENABLE_WEBASSEMBLY
+diff --git a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
+index 00aa06ff..0c6518f2 100644
+--- a/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
++++ b/deps/v8/src/compiler/backend/arm64/code-generator-arm64.cc
+@@ -611,7 +611,13 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+           x2,
+           FieldMemOperand(x0, WasmTrustedInstanceData::kDaxStateTableOffset));
+       __ Ldrb(w3, MemOperand(x2, x1));
+-      __ Cmp(w3, is_write ? 2 : 1);
++      if (is_write) {
++        __ Ldr(w2, FieldMemOperand(
++                       x0, WasmTrustedInstanceData::kDaxWriteMinStateOffset));
++        __ Cmp(w3, w2);
++      } else {
++        __ Cmp(w3, 1);
++      }
+       __ B(lo, &slow_call);
+       // Fast inline DAX hot hit!
+       __ Pop(x3, x2, x1, x0);
+diff --git a/deps/v8/src/compiler/backend/x64/code-generator-x64.cc b/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
+index 59d3c120..dbb5aba4 100644
+--- a/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
++++ b/deps/v8/src/compiler/backend/x64/code-generator-x64.cc
+@@ -720,7 +720,14 @@ class WasmOutOfLineDaxCheck final : public OutOfLineCode {
+       __ movq(rdx,
+               FieldOperand(rax, WasmTrustedInstanceData::kDaxStateTableOffset));
+       __ movzxbl(rdi, Operand(rdx, rcx, times_1, 0));
+-      __ cmpl(rdi, Immediate(is_write ? 2 : 1));
++      if (is_write) {
++        __ cmpl(
++            rdi,
++            FieldOperand(rax,
++                         WasmTrustedInstanceData::kDaxWriteMinStateOffset));
++      } else {
++        __ cmpl(rdi, Immediate(1));
++      }
+       __ j(below, &slow_call);
+       // Fast inline DAX hot hit!
+       __ popq(rdi);
+diff --git a/deps/v8/src/execution/stack-guard.cc b/deps/v8/src/execution/stack-guard.cc
+index 5c3e7654..4315a41a 100644
+--- a/deps/v8/src/execution/stack-guard.cc
++++ b/deps/v8/src/execution/stack-guard.cc
+@@ -334,13 +334,21 @@ Tagged<Object> StackGuard::HandleInterrupts(InterruptLevel level) {
+   }
+ 
+ #if V8_ENABLE_WEBASSEMBLY
+-  if (TestAndClear(&interrupt_flags, GROW_SHARED_MEMORY)) {
++  bool has_grow = TestAndClear(&interrupt_flags, GROW_SHARED_MEMORY);
++  bool has_dax_quiesce = TestAndClear(&interrupt_flags, WASM_DAX_QUIESCE);
++  if (has_grow || has_dax_quiesce) {
++    // Read the quiesce generation BEFORE refreshing shared memory instances so
++    // we only acknowledge generations whose DAX state updates were already
++    // published prior to UpdateSharedWasmMemoryObjects(). Running the refresh
++    // unconditionally on WASM_DAX_QUIESCE also prevents a split-interrupt race
++    // where GROW_SHARED_MEMORY was consumed in an earlier HandleInterrupts call.
++    uint64_t dax_obs_gen = BackingStore::CurrentDaxQuiesceGen();
+     TRACE_EVENT0("v8.wasm", "V8.WasmGrowSharedMemory");
+     BackingStore::UpdateSharedWasmMemoryObjects(isolate_);
+-  }
+-
+-  if (TestAndClear(&interrupt_flags, WASM_DAX_QUIESCE)) {
+-    BackingStore::AcknowledgeDaxQuiesce(isolate_);
++    if (has_dax_quiesce) {
++      BackingStore::AcknowledgeDaxQuiesce(isolate_, dax_obs_gen,
++                                          /*ran_update=*/true);
++    }
+   }
+ 
+   if (TestAndClear(&interrupt_flags, LOG_WASM_CODE)) {
 diff --git a/deps/v8/src/objects/backing-store.cc b/deps/v8/src/objects/backing-store.cc
-index 95d696be..3cfe1f19 100644
+index 95d696be..3ec657ee 100644
 --- a/deps/v8/src/objects/backing-store.cc
 +++ b/deps/v8/src/objects/backing-store.cc
-@@ -671,14 +671,103 @@ void BackingStore::UpdateSharedWasmMemoryObjects(Isolate* isolate) {
+@@ -5,6 +5,7 @@
+ #include "src/objects/backing-store.h"
+ 
+ #include <cstring>
++#include <limits>
+ #include <optional>
+ #include <unordered_set>
+ 
+@@ -671,12 +672,108 @@ void BackingStore::UpdateSharedWasmMemoryObjects(Isolate* isolate) {
    GlobalBackingStoreRegistry::UpdateSharedWasmMemoryObjects(isolate);
  }
  
 -void BackingStore::QuiesceSharedWasmMemory(Isolate* isolate) const {
 -  GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(isolate, this);
-+bool WasmDaxState::PromoteCleanToDirty(uint64_t pfn) {
++bool WasmDaxState::PromoteCleanToDirty(uint64_t pfn, bool* waited) {
 +  if (read_only) return false;
 +  base::MutexGuard lock(&dirty_mutex);
 +  if (freeze_clean_writes) {
++    if (waited) *waited = true;
 +    Isolate* current = Isolate::TryGetCurrent();
 +    BackingStore::EnterDaxCommitQuiesced(current);
 +    while (freeze_clean_writes) {
@@ -269,8 +383,10 @@ index 95d696be..3cfe1f19 100644
 +    freeze_clean_writes = true;
 +  }
 +  return total;
-+}
-+
+ }
+ 
+-void BackingStore::AcknowledgeDaxQuiesce(Isolate* isolate) {
+-  GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(isolate);
 +void WasmDaxState::UnfreezeCleanWrites() {
 +  base::MutexGuard lock(&dirty_mutex);
 +  if (freeze_clean_writes) {
@@ -284,73 +400,113 @@ index 95d696be..3cfe1f19 100644
 +                                           bool for_commit) const {
 +  GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
 +      isolate, this, update_shared_memory, for_commit);
- }
- 
- void BackingStore::AcknowledgeDaxQuiesce(Isolate* isolate) {
-   GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(isolate);
- }
- 
++}
++
++uint64_t BackingStore::CurrentDaxQuiesceGen() {
++  return GlobalBackingStoreRegistry::CurrentDaxQuiesceGen();
++}
++
++void BackingStore::AcknowledgeDaxQuiesce(Isolate* isolate, uint64_t max_gen,
++                                         bool ran_update) {
++  GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(isolate, max_gen,
++                                                    ran_update);
++}
++
 +void BackingStore::EnterDaxCommitQuiesced(Isolate* isolate) {
 +  GlobalBackingStoreRegistry::EnterDaxCommitQuiesced(isolate);
 +}
 +
 +void BackingStore::ExitDaxCommitQuiesced(Isolate* isolate) {
 +  GlobalBackingStoreRegistry::ExitDaxCommitQuiesced(isolate);
-+}
-+
+ }
+ 
  void BackingStore::MakeWasmMemoryResizableByJS(bool resizable) {
-   DCHECK(is_wasm_memory());
-   DCHECK(!is_shared());
-@@ -889,9 +978,10 @@ struct DaxQuiesceWaiter {
+@@ -885,13 +982,22 @@ void IssueDaxOsMembarrier() {
+ }
+ 
+ #if V8_ENABLE_WEBASSEMBLY
++std::atomic<uint64_t> g_dax_quiesce_gen{0};
++
+ struct DaxQuiesceWaiter {
    base::Mutex mutex;
    base::ConditionVariable cv;
    std::unordered_set<Isolate*> remaining;
 +  const bool for_commit;
++  const bool needs_update;
++  const uint64_t gen;
  
 -  explicit DaxQuiesceWaiter(const std::vector<Isolate*>& targets)
 -      : remaining(targets.begin(), targets.end()) {}
-+  DaxQuiesceWaiter(const std::vector<Isolate*>& targets, bool for_commit)
-+      : remaining(targets.begin(), targets.end()), for_commit(for_commit) {}
++  DaxQuiesceWaiter(const std::vector<Isolate*>& targets, bool for_commit,
++                   bool needs_update, uint64_t gen)
++      : remaining(targets.begin(), targets.end()),
++        for_commit(for_commit),
++        needs_update(needs_update),
++        gen(gen) {}
  
    void Acknowledge(Isolate* isolate) {
      base::MutexGuard lock(&mutex);
-@@ -910,15 +1000,24 @@ struct DaxQuiesceWaiter {
+@@ -910,28 +1016,47 @@ struct DaxQuiesceWaiter {
  
  // Plain v8::Task posted to an idle worker isolate's foreground TaskRunner so
  // that isolates parked in an embedder event loop (e.g. Node's libuv) wake up
 -// and acknowledge the quiesce barrier promptly. Never dereferences `target_`.
 +// and acknowledge the quiesce barrier promptly. When `update_shared_memory_`
-+// is true, also applies pending shared-memory instance updates on `target_`'s
-+// thread before acknowledging. Never dereferences `target_` in the destructor.
++// is true, applies pending shared-memory instance updates on `target_`'s
++// thread before acknowledging only generations observed prior to the update.
++// Never dereferences `target_` in the destructor.
  class DaxQuiesceTask final : public v8::Task {
   public:
 -  DaxQuiesceTask(Isolate* target, std::shared_ptr<DaxQuiesceWaiter> waiter)
 -      : target_(target), waiter_(std::move(waiter)) {}
+-
+-  ~DaxQuiesceTask() override { Ack(); }
 +  DaxQuiesceTask(Isolate* target, std::shared_ptr<DaxQuiesceWaiter> waiter,
 +                 bool update_shared_memory)
 +      : target_(target),
 +        waiter_(std::move(waiter)),
 +        update_shared_memory_(update_shared_memory) {}
- 
-   ~DaxQuiesceTask() override { Ack(); }
++
++  ~DaxQuiesceTask() override {
++    // Only reached without Run() when the isolate's TaskRunner tears down.
++    if (auto w = std::move(waiter_)) {
++      w->Acknowledge(target_);
++    }
++  }
  
    void Run() override {
++    uint64_t obs_gen = BackingStore::CurrentDaxQuiesceGen();
++    bool ran_update = false;
 +    if (update_shared_memory_ && Isolate::TryGetCurrent() == target_) {
 +      target_->stack_guard()->ClearGrowSharedMemory();
 +      BackingStore::UpdateSharedWasmMemoryObjects(target_);
++      ran_update = true;
 +    }
      std::atomic_thread_fence(std::memory_order_seq_cst);
-     Ack();
+-    Ack();
+-  }
+-
+- private:
+-  void Ack() {
+-    if (auto w = std::move(waiter_)) {
+-      w->Acknowledge(target_);
++    auto w = std::move(waiter_);
++    if (!update_shared_memory_ || ran_update) {
++      BackingStore::AcknowledgeDaxQuiesce(target_, obs_gen, ran_update);
++      if (w && w->gen <= obs_gen) {
++        w->Acknowledge(target_);
++      }
+     }
    }
-@@ -932,6 +1031,7 @@ class DaxQuiesceTask final : public v8::Task {
  
++ private:
    Isolate* target_;
    std::shared_ptr<DaxQuiesceWaiter> waiter_;
 +  bool update_shared_memory_;
  };
  #endif  // V8_ENABLE_WEBASSEMBLY
  
-@@ -943,14 +1043,16 @@ struct GlobalBackingStoreRegistryImpl {
+@@ -943,14 +1068,19 @@ struct GlobalBackingStoreRegistryImpl {
  #if V8_ENABLE_WEBASSEMBLY
    std::vector<std::shared_ptr<DaxQuiesceWaiter>> quiesce_waiters_;
    std::unordered_map<Isolate*, int> quiescing_isolates_;
@@ -361,16 +517,40 @@ index 95d696be..3cfe1f19 100644
  #if V8_ENABLE_WEBASSEMBLY
  void AcknowledgeDaxQuiesceLocked(GlobalBackingStoreRegistryImpl* impl,
 -                                 Isolate* isolate) {
-+                                 Isolate* isolate, bool commit_only = false) {
++                                 Isolate* isolate, uint64_t max_gen,
++                                 bool ran_update, bool commit_only = false) {
    impl->mutex_.AssertHeld();
    for (const auto& waiter : impl->quiesce_waiters_) {
++    if (waiter->gen > max_gen) continue;
++    if (waiter->needs_update && !ran_update) continue;
 +    if (commit_only && !waiter->for_commit) continue;
      waiter->Acknowledge(isolate);
    }
  }
-@@ -1103,9 +1205,10 @@ void GlobalBackingStoreRegistry::UpdateSharedWasmMemoryObjects(
+@@ -1005,9 +1135,12 @@ void GlobalBackingStoreRegistry::Purge(Isolate* isolate) {
+   GlobalBackingStoreRegistryImpl* impl = GetGlobalBackingStoreRegistryImpl();
+   base::MutexGuard scope_lock(&impl->mutex_);
+ #if V8_ENABLE_WEBASSEMBLY
+-  // If any isolate is waiting for this tearing-down isolate in a DAX COMMIT
+-  // quiesce barrier, acknowledge it now that this isolate is leaving Wasm/JS.
+-  AcknowledgeDaxQuiesceLocked(impl, isolate);
++  // If any isolate is waiting for this tearing-down isolate in a DAX COMMIT or
++  // detach quiesce barrier, acknowledge all generations now that this isolate
++  // is leaving Wasm/JS permanently.
++  AcknowledgeDaxQuiesceLocked(impl, isolate,
++                              std::numeric_limits<uint64_t>::max(),
++                              /*ran_update=*/true, /*commit_only=*/false);
+ #endif
+   // Purge all entries in the map that refer to the given isolate.
+   for (auto& entry : impl->map_) {
+@@ -1102,10 +1235,15 @@ void GlobalBackingStoreRegistry::UpdateSharedWasmMemoryObjects(
+   }
  }
  
++uint64_t GlobalBackingStoreRegistry::CurrentDaxQuiesceGen() {
++  return g_dax_quiesce_gen.load(std::memory_order_acquire);
++}
++
  void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
 -    Isolate* initiator, const BackingStore* backing_store) {
 +    Isolate* initiator, const BackingStore* backing_store,
@@ -381,16 +561,42 @@ index 95d696be..3cfe1f19 100644
    IssueDaxOsMembarrier();
    if (!backing_store || !backing_store->is_shared()) return;
  
-@@ -1119,7 +1222,7 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
+@@ -1115,47 +1253,67 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
+                         std::unique_ptr<v8::Task>>>
+       tasks_to_post;
+ 
++  // Register `initiator` as quiescing and snapshot the highest generation that
++  // may already be waiting on `initiator`, then refresh `initiator`'s shared
++  // memory instances outside `impl->mutex_` before acknowledging those waiters.
++  uint64_t initiator_pre_gen = 0;
++  if (initiator != nullptr) {
++    {
++      base::MutexGuard scope_lock(&impl->mutex_);
++      ++impl->quiescing_isolates_[initiator];
++      initiator_pre_gen = g_dax_quiesce_gen.load(std::memory_order_acquire);
++    }
++    initiator->stack_guard()->ClearGrowSharedMemory();
++    UpdateSharedWasmMemoryObjects(initiator);
++  }
++
+   {
      base::MutexGuard scope_lock(&impl->mutex_);
      if (initiator != nullptr) {
-       ++impl->quiescing_isolates_[initiator];
+-      ++impl->quiescing_isolates_[initiator];
 -      // Prevent mutual deadlock if two isolates call RearmDaxDirty at once.
-+      // Prevent mutual deadlock if two isolates quiesce simultaneously.
-       AcknowledgeDaxQuiesceLocked(impl, initiator);
+-      AcknowledgeDaxQuiesceLocked(impl, initiator);
++      // Prevent mutual deadlock if two isolates quiesce simultaneously,
++      // acknowledging only generations whose state updates were already
++      // published before `UpdateSharedWasmMemoryObjects(initiator)` ran.
++      AcknowledgeDaxQuiesceLocked(impl, initiator, initiator_pre_gen,
++                                  /*ran_update=*/true, /*commit_only=*/false);
      }
  
-@@ -1129,33 +1232,34 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
++    uint64_t my_gen = g_dax_quiesce_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
++
+     SharedWasmMemoryData* shared_data =
+         backing_store->get_shared_wasm_memory_data();
+     std::vector<Isolate*> targets;
      targets.reserve(shared_data->isolates_.size());
      for (Isolate* other : shared_data->isolates_) {
        if (other == nullptr || other == initiator) continue;
@@ -413,7 +619,8 @@ index 95d696be..3cfe1f19 100644
 -        if (it != impl->quiescing_isolates_.end() && --it->second == 0) {
 -          impl->quiescing_isolates_.erase(it);
 +    if (!targets.empty()) {
-+      waiter = std::make_shared<DaxQuiesceWaiter>(targets, for_commit);
++      waiter = std::make_shared<DaxQuiesceWaiter>(targets, for_commit,
++                                                  update_shared_memory, my_gen);
 +      impl->quiesce_waiters_.push_back(waiter);
 +      tasks_to_post.reserve(targets.size());
 +      for (Isolate* other : targets) {
@@ -446,7 +653,7 @@ index 95d696be..3cfe1f19 100644
      }
    }
  
-@@ -1163,13 +1267,17 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
+@@ -1163,13 +1321,17 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
      entry.first->PostTask(std::move(entry.second));
    }
  
@@ -468,7 +675,7 @@ index 95d696be..3cfe1f19 100644
      if (initiator != nullptr) {
        auto it = impl->quiescing_isolates_.find(initiator);
        if (it != impl->quiescing_isolates_.end() && --it->second == 0) {
-@@ -1178,6 +1286,12 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
+@@ -1178,14 +1340,44 @@ void GlobalBackingStoreRegistry::QuiesceSharedWasmMemory(
      }
    }
  
@@ -481,18 +688,27 @@ index 95d696be..3cfe1f19 100644
    std::atomic_thread_fence(std::memory_order_seq_cst);
  }
  
-@@ -1187,6 +1301,25 @@ void GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(Isolate* isolate) {
+-void GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(Isolate* isolate) {
++void GlobalBackingStoreRegistry::AcknowledgeDaxQuiesce(Isolate* isolate,
++                                                       uint64_t max_gen,
++                                                       bool ran_update) {
+   std::atomic_thread_fence(std::memory_order_seq_cst);
+   GlobalBackingStoreRegistryImpl* impl = GetGlobalBackingStoreRegistryImpl();
    base::MutexGuard scope_lock(&impl->mutex_);
-   AcknowledgeDaxQuiesceLocked(impl, isolate);
- }
+-  AcknowledgeDaxQuiesceLocked(impl, isolate);
++  AcknowledgeDaxQuiesceLocked(impl, isolate, max_gen, ran_update,
++                              /*commit_only=*/false);
++}
 +
 +void GlobalBackingStoreRegistry::EnterDaxCommitQuiesced(Isolate* isolate) {
 +  if (isolate == nullptr) return;
 +  std::atomic_thread_fence(std::memory_order_seq_cst);
 +  GlobalBackingStoreRegistryImpl* impl = GetGlobalBackingStoreRegistryImpl();
 +  base::MutexGuard scope_lock(&impl->mutex_);
++  uint64_t obs_gen = g_dax_quiesce_gen.load(std::memory_order_acquire);
 +  ++impl->commit_quiesced_isolates_[isolate];
-+  AcknowledgeDaxQuiesceLocked(impl, isolate, /*commit_only=*/true);
++  AcknowledgeDaxQuiesceLocked(impl, isolate, obs_gen, /*ran_update=*/false,
++                              /*commit_only=*/true);
 +}
 +
 +void GlobalBackingStoreRegistry::ExitDaxCommitQuiesced(Isolate* isolate) {
@@ -503,12 +719,11 @@ index 95d696be..3cfe1f19 100644
 +  if (it != impl->commit_quiesced_isolates_.end() && --it->second == 0) {
 +    impl->commit_quiesced_isolates_.erase(it);
 +  }
-+}
+ }
  #endif  // V8_ENABLE_WEBASSEMBLY
  
- }  // namespace v8::internal
 diff --git a/deps/v8/src/objects/backing-store.h b/deps/v8/src/objects/backing-store.h
-index a40ea6fc..ae11eb6f 100644
+index a40ea6fc..a252eef7 100644
 --- a/deps/v8/src/objects/backing-store.h
 +++ b/deps/v8/src/objects/backing-store.h
 @@ -16,6 +16,7 @@
@@ -546,10 +761,11 @@ index a40ea6fc..ae11eb6f 100644
  
    void ClearJSCallbacks(v8::Isolate* isolate) {
      base::MutexGuard lock(&js_cb_mutex);
-@@ -84,70 +91,22 @@ struct WasmDaxState {
+@@ -83,71 +90,25 @@ struct WasmDaxState {
+ 
    // Atomically promotes state_table[pfn] from 1 -> 2 and records pfn in
    // dirty_list under dirty_mutex so RearmDirtyLocked can never race with
-   // dirty_count / dirty_list updates. Returns true if state is now >= 2,
+-  // dirty_count / dirty_list updates. Returns true if state is now >= 2,
 -  // false if state dropped to 0 concurrently.
 -  bool PromoteCleanToDirty(uint64_t pfn) {
 -    base::MutexGuard lock(&dirty_mutex);
@@ -566,8 +782,11 @@ index a40ea6fc..ae11eb6f 100644
 -    }
 -    return expected >= 2;
 -  }
-+  // false if read_only or if state dropped to 0 concurrently.
-+  bool PromoteCleanToDirty(uint64_t pfn);
++  // dirty_count / dirty_list updates. If `waited` is non-null, sets `*waited`
++  // to true when this call blocked across a commit-snapshot write freeze.
++  // Returns true if state is now >= 2, false if read_only or if state dropped
++  // to 0 concurrently.
++  bool PromoteCleanToDirty(uint64_t pfn, bool* waited = nullptr);
  
    // Resets dirty pages (2 -> 1) with seq_cst ordering and populates either
    // `out_vec` (if non-null) or `out_pfns[0..out_cap)`. On dirty_list overflow
@@ -626,7 +845,7 @@ index a40ea6fc..ae11eb6f 100644
  
    uint32_t GetDirtyCount() const {
      return dirty_count ? dirty_count->load(std::memory_order_acquire) : 0;
-@@ -286,20 +245,33 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
+@@ -286,20 +247,35 @@ class V8_EXPORT_PRIVATE BackingStore : public BackingStoreBase {
    // Update all shared memory objects in this isolate (after a grow operation).
    static void UpdateSharedWasmMemoryObjects(Isolate* isolate);
  
@@ -634,6 +853,7 @@ index a40ea6fc..ae11eb6f 100644
 -  // have observed prior state_table 2 -> 1 transitions and completed any
 -  // in-flight Wasm store that passed an earlier inline state == 2 check.
 -  void QuiesceSharedWasmMemory(Isolate* isolate) const;
+-  static void AcknowledgeDaxQuiesce(Isolate* isolate);
 +  // SMP COMMIT / detach quiesce barrier: ensures all isolates sharing this Wasm
 +  // memory have observed prior state_table / dax_state transitions and
 +  // completed any in-flight Wasm memory access. When `update_shared_memory` is
@@ -643,7 +863,9 @@ index a40ea6fc..ae11eb6f 100644
 +  void QuiesceSharedWasmMemory(Isolate* isolate,
 +                               bool update_shared_memory = false,
 +                               bool for_commit = true) const;
-   static void AcknowledgeDaxQuiesce(Isolate* isolate);
++  static uint64_t CurrentDaxQuiesceGen();
++  static void AcknowledgeDaxQuiesce(Isolate* isolate, uint64_t max_gen,
++                                    bool ran_update);
 +  static void EnterDaxCommitQuiesced(Isolate* isolate);
 +  static void ExitDaxCommitQuiesced(Isolate* isolate);
  
@@ -665,22 +887,25 @@ index a40ea6fc..ae11eb6f 100644
    }
    bool has_dax() const {
      base::MutexGuard lock(&dax_mutex_);
-@@ -477,8 +449,12 @@ class GlobalBackingStoreRegistry {
+@@ -477,8 +453,14 @@ class GlobalBackingStoreRegistry {
  
    // Quiesce all isolates sharing the given Wasm backing store.
    static void QuiesceSharedWasmMemory(Isolate* isolate,
 -                                      const BackingStore* backing_store);
+-  static void AcknowledgeDaxQuiesce(Isolate* isolate);
 +                                      const BackingStore* backing_store,
 +                                      bool update_shared_memory = false,
 +                                      bool for_commit = true);
-   static void AcknowledgeDaxQuiesce(Isolate* isolate);
++  static uint64_t CurrentDaxQuiesceGen();
++  static void AcknowledgeDaxQuiesce(Isolate* isolate, uint64_t max_gen,
++                                    bool ran_update);
 +  static void EnterDaxCommitQuiesced(Isolate* isolate);
 +  static void ExitDaxCommitQuiesced(Isolate* isolate);
  };
  
  }  // namespace v8::internal
 diff --git a/deps/v8/src/runtime/runtime-wasm.cc b/deps/v8/src/runtime/runtime-wasm.cc
-index 93d98581..ce2eabee 100644
+index 93d98581..1c97b442 100644
 --- a/deps/v8/src/runtime/runtime-wasm.cc
 +++ b/deps/v8/src/runtime/runtime-wasm.cc
 @@ -225,6 +225,7 @@ DaxJsResolveResult ResolveDaxRangeJS(Isolate* isolate,
@@ -691,6 +916,65 @@ index 93d98581..ce2eabee 100644
    if (end > dax->dax_total_size || !dax->state_table) {
      return DaxJsResolveResult::kOob;
    }
+@@ -237,9 +238,13 @@ DaxJsResolveResult ResolveDaxRangeJS(Isolate* isolate,
+   v8::Isolate* v8_isolate = reinterpret_cast<v8::Isolate*>(isolate);
+   const uint8_t min_needed = is_write ? 2 : 1;
+ 
+-  for (uint64_t pfn = first_pfn; pfn <= last_pfn; ++pfn) {
++  uint64_t pfn = first_pfn;
++  while (pfn <= last_pfn) {
+     uint8_t state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
+-    if (state >= min_needed) continue;
++    if (state >= min_needed) {
++      ++pfn;
++      continue;
++    }
+ 
+     if (state == 0) {
+       if (dax->fault_cb != nullptr) {
+@@ -267,10 +272,14 @@ DaxJsResolveResult ResolveDaxRangeJS(Isolate* isolate,
+       }
+       state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
+       if (state == 0) return DaxJsResolveResult::kOob;
+-      if (state >= min_needed) continue;
++      if (state >= min_needed) {
++        ++pfn;
++        continue;
++      }
+     }
+ 
+     if (is_write && state == 1) {
++      bool waited = false;
+       DirectHandle<JSReceiver> wp_fn;
+       {
+         base::MutexGuard lock(&dax->js_cb_mutex);
+@@ -294,19 +303,23 @@ DaxJsResolveResult ResolveDaxRangeJS(Isolate* isolate,
+         }
+         state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
+         if (state == 1) {
+-          if (!dax->PromoteCleanToDirty(pfn)) {
++          if (!dax->PromoteCleanToDirty(pfn, &waited)) {
+             return DaxJsResolveResult::kOob;
+           }
+         } else if (state < 2) {
+           return DaxJsResolveResult::kOob;
+         }
+       } else {
+-        if (!dax->PromoteCleanToDirty(pfn)) {
+-          --pfn;
++        if (!dax->PromoteCleanToDirty(pfn, &waited)) {
+           continue;
+         }
+       }
++      if (waited && pfn > first_pfn) {
++        pfn = first_pfn;
++        continue;
++      }
+     }
++    ++pfn;
+   }
+   return DaxJsResolveResult::kOk;
+ }
 diff --git a/deps/v8/src/wasm/module-instantiate.cc b/deps/v8/src/wasm/module-instantiate.cc
 index dabc54a8..4f982fac 100644
 --- a/deps/v8/src/wasm/module-instantiate.cc
@@ -713,7 +997,7 @@ index dabc54a8..4f982fac 100644
      DCHECK_EQ(ReadOnlyRoots{isolate_}.undefined_value(),
                imported_memory_objects->get(memory_index));
 diff --git a/deps/v8/src/wasm/wasm-external-refs.cc b/deps/v8/src/wasm/wasm-external-refs.cc
-index 0195e921..ba5d549f 100644
+index 0195e921..6036493d 100644
 --- a/deps/v8/src/wasm/wasm-external-refs.cc
 +++ b/deps/v8/src/wasm/wasm-external-refs.cc
 @@ -740,6 +740,7 @@ int32_t CheckDaxRangeFast(WasmDaxState* dax, uint64_t addr, uint64_t size,
@@ -724,29 +1008,169 @@ index 0195e921..ba5d549f 100644
    if (end > dax->dax_total_size) return kDaxFastOob;
    if (!dax->state_table) return kDaxFastOob;
  
+@@ -749,16 +750,23 @@ int32_t CheckDaxRangeFast(WasmDaxState* dax, uint64_t addr, uint64_t size,
+   if (last_pfn >= dax->state_table_len) return kDaxFastOob;
+ 
+   const uint8_t min_needed = is_write ? 2 : 1;
+-  for (uint64_t pfn = first_pfn; pfn <= last_pfn; ++pfn) {
++  uint64_t pfn = first_pfn;
++  while (pfn <= last_pfn) {
+     uint8_t state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
+-    if (state >= min_needed) continue;
++    if (state >= min_needed) {
++      ++pfn;
++      continue;
++    }
+ 
+     if (state == 0) {
+       if (dax->fault_cb != nullptr) {
+         dax->fault_cb(dax->fault_ctx, pfn << 12, 4096, is_write);
+         state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
+         if (state == 0) return kDaxFastOob;
+-        if (state >= min_needed) continue;
++        if (state >= min_needed) {
++          ++pfn;
++          continue;
++        }
+       } else if (dax->has_js_on_missing.load(std::memory_order_acquire)) {
+         return kDaxFastNeedJs;
+       } else {
+@@ -770,23 +778,30 @@ int32_t CheckDaxRangeFast(WasmDaxState* dax, uint64_t addr, uint64_t size,
+       if (dax->has_js_on_write_protect.load(std::memory_order_acquire)) {
+         return kDaxFastNeedJs;
+       }
++      bool waited = false;
+       if (dax->fault_cb != nullptr && !dax->fast_wp_dirty_list) {
+         dax->fault_cb(dax->fault_ctx, pfn << 12, 4096, true);
+         state = __atomic_load_n(&dax->state_table[pfn], __ATOMIC_ACQUIRE);
+         if (state == 1) {
+-          if (!dax->PromoteCleanToDirty(pfn)) {
++          if (!dax->PromoteCleanToDirty(pfn, &waited)) {
+             return kDaxFastOob;
+           }
+         } else if (state < 2) {
+           return kDaxFastOob;
+         }
+       } else {
+-        if (!dax->PromoteCleanToDirty(pfn)) {
+-          --pfn;
++        if (!dax->PromoteCleanToDirty(pfn, &waited)) {
+           continue;
+         }
+       }
++      if (waited && pfn > first_pfn) {
++        // A commit snapshot freeze occurred mid-range: re-validate all earlier
++        // PFNs in this multi-page write so none were rearmed back to clean.
++        pfn = first_pfn;
++        continue;
++      }
+     }
++    ++pfn;
+   }
+   return kDaxFastOk;
+ }
+diff --git a/deps/v8/src/wasm/wasm-objects-inl.h b/deps/v8/src/wasm/wasm-objects-inl.h
+index b5eb8a57..cdf89eaa 100644
+--- a/deps/v8/src/wasm/wasm-objects-inl.h
++++ b/deps/v8/src/wasm/wasm-objects-inl.h
+@@ -207,6 +207,8 @@ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, dax_state_table, uint8_t*,
+                     kDaxStateTableOffset)
+ PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, dax_config, WasmDaxState*,
+                     kDaxConfigOffset)
++PRIMITIVE_ACCESSORS(WasmTrustedInstanceData, dax_write_min_state, size_t,
++                    kDaxWriteMinStateOffset)
+ PROTECTED_POINTER_ACCESSORS(WasmTrustedInstanceData, memory_bases_and_sizes,
+                             TrustedFixedAddressArray,
+                             kProtectedMemoryBasesAndSizesOffset)
 diff --git a/deps/v8/src/wasm/wasm-objects.cc b/deps/v8/src/wasm/wasm-objects.cc
-index 8e90a424..6f35d0e3 100644
+index 8e90a424..16a1267d 100644
 --- a/deps/v8/src/wasm/wasm-objects.cc
 +++ b/deps/v8/src/wasm/wasm-objects.cc
-@@ -869,8 +869,12 @@ void SetInstanceMemory(Tagged<WasmTrustedInstanceData> trusted_instance_data,
+@@ -862,15 +862,24 @@ void SetInstanceMemory(Tagged<WasmTrustedInstanceData> trusted_instance_data,
+       trusted_instance_data->set_dax_total_size(dax->dax_total_size);
+       trusted_instance_data->set_dax_state_table(dax->state_table);
+       trusted_instance_data->set_dax_config(dax.get());
++      trusted_instance_data->set_dax_write_min_state(dax->read_only ? 256 : 2);
+     } else {
+       trusted_instance_data->SetRawMemory(0, base_address, byte_length);
+       trusted_instance_data->set_dax_total_size(0);
+       trusted_instance_data->set_dax_state_table(nullptr);
        trusted_instance_data->set_dax_config(nullptr);
++      trusted_instance_data->set_dax_write_min_state(2);
      }
    } else {
-+    std::shared_ptr<WasmDaxState> dax = backing_store->dax_state();
-+    size_t effective_len = (dax && dax->dax_total_size > 0)
-+                               ? std::min<size_t>(byte_length, dax->ram_limit)
-+                               : byte_length;
++    size_t effective_len = byte_length;
++    if (is_wasm_module && backing_store) {
++      std::shared_ptr<WasmDaxState> dax = backing_store->dax_state();
++      if (dax && dax->dax_total_size > 0) {
++        effective_len = std::min<size_t>(byte_length, dax->ram_limit);
++      }
++    }
      trusted_instance_data->SetRawMemory(memory_index, base_address,
 -                                        byte_length);
 +                                        effective_len);
    }
  
  #if V8_ENABLE_DRUMBRAKE
+@@ -1853,6 +1862,7 @@ DirectHandle<WasmTrustedInstanceData> WasmTrustedInstanceData::New(
+     trusted_data->set_dax_total_size(0);
+     trusted_data->set_dax_state_table(nullptr);
+     trusted_data->set_dax_config(nullptr);
++    trusted_data->set_dax_write_min_state(2);
+     trusted_data->set_memory_objects(*memory_objects);
+     trusted_data->set_memory_bases_and_sizes(*memory_bases_and_sizes);
+ 
+diff --git a/deps/v8/src/wasm/wasm-objects.h b/deps/v8/src/wasm/wasm-objects.h
+index 608513ef..df0e88d9 100644
+--- a/deps/v8/src/wasm/wasm-objects.h
++++ b/deps/v8/src/wasm/wasm-objects.h
+@@ -529,6 +529,7 @@ class V8_EXPORT_PRIVATE WasmTrustedInstanceData : public ExposedTrustedObject {
+   DECL_PRIMITIVE_ACCESSORS(dax_total_size, size_t)
+   DECL_PRIMITIVE_ACCESSORS(dax_state_table, uint8_t*)
+   DECL_PRIMITIVE_ACCESSORS(dax_config, WasmDaxState*)
++  DECL_PRIMITIVE_ACCESSORS(dax_write_min_state, size_t)
+   DECL_PROTECTED_POINTER_ACCESSORS(memory_bases_and_sizes,
+                                    TrustedFixedAddressArray)
+   DECL_ACCESSORS(data_segment_starts, Tagged<FixedAddressArray>)
+@@ -574,6 +575,7 @@ class V8_EXPORT_PRIVATE WasmTrustedInstanceData : public ExposedTrustedObject {
+   V(kDaxTotalSizeOffset, kSizetSize)                                      \
+   V(kDaxStateTableOffset, kSystemPointerSize)                             \
+   V(kDaxConfigOffset, kSystemPointerSize)                                 \
++  V(kDaxWriteMinStateOffset, kSizetSize)                                  \
+   /* Less than system pointer size aligned fields are below. */           \
+   V(kProtectedMemoryBasesAndSizesOffset, kTaggedSize)                     \
+   V(kDataSegmentStartsOffset, kTaggedSize)                                \
 diff --git a/src/node_v8.cc b/src/node_v8.cc
-index 8e044828..d575e6ce 100644
+index 8e044828..31f52a2f 100644
 --- a/src/node_v8.cc
 +++ b/src/node_v8.cc
-@@ -834,6 +834,12 @@ void AttachWasmDax(const FunctionCallbackInfo<Value>& args) {
+@@ -792,6 +792,12 @@ void AttachWasmDax(const FunctionCallbackInfo<Value>& args) {
+     }
+     Local<v8::Uint8Array> ta = v.As<v8::Uint8Array>();
+     state_table_bs = ta->Buffer()->GetBackingStore();
++    if (state_table_bs->IsResizableByUserJavaScript()) {
++      THROW_ERR_INVALID_ARG_VALUE(
++          isolate,
++          "options.stateTable must not be backed by a resizable ArrayBuffer");
++      return;
++    }
+     dax_opts.state_table =
+         static_cast<uint8_t*>(state_table_bs->Data()) + ta->ByteOffset();
+     dax_opts.state_table_len = ta->Length();
+@@ -807,6 +813,12 @@ void AttachWasmDax(const FunctionCallbackInfo<Value>& args) {
+     }
+     Local<v8::Uint32Array> ta = v.As<v8::Uint32Array>();
+     dirty_list_bs = ta->Buffer()->GetBackingStore();
++    if (dirty_list_bs->IsResizableByUserJavaScript()) {
++      THROW_ERR_INVALID_ARG_VALUE(
++          isolate,
++          "options.dirtyList must not be backed by a resizable ArrayBuffer");
++      return;
++    }
+     dax_opts.dirty_list = reinterpret_cast<uint32_t*>(
+         static_cast<uint8_t*>(dirty_list_bs->Data()) + ta->ByteOffset());
+     dax_opts.dirty_cap = static_cast<uint32_t>(ta->Length());
+@@ -834,6 +846,12 @@ void AttachWasmDax(const FunctionCallbackInfo<Value>& args) {
      on_wp = v.As<v8::Function>();
    }
  
@@ -759,7 +1183,7 @@ index 8e044828..d575e6ce 100644
    if (!mem->AttachDaxJS(isolate, dax_opts, std::move(state_table_bs),
                          std::move(dirty_list_bs), on_missing, on_wp)) {
      THROW_ERR_INVALID_ARG_VALUE(
-@@ -1137,6 +1143,7 @@ bool node_wasm_dax_attach(napi_env env,
+@@ -1137,6 +1155,7 @@ bool node_wasm_dax_attach(napi_env env,
    v8_opts.fault_cb = options->fault_cb;
    v8_opts.fault_ctx = options->fault_ctx;
    v8_opts.fast_wp_dirty_list = options->fast_wp_dirty_list;
@@ -767,7 +1191,7 @@ index 8e044828..d575e6ce 100644
    return val.As<v8::WasmMemoryObject>()->AttachDax(env->isolate, v8_opts);
  }
  
-@@ -1157,4 +1164,21 @@ size_t node_wasm_dax_rearm_dirty(napi_env env,
+@@ -1157,4 +1176,28 @@ size_t node_wasm_dax_rearm_dirty(napi_env env,
    return val.As<v8::WasmMemoryObject>()->RearmDaxDirty(out_pfns, out_cap);
  }
  
@@ -788,9 +1212,16 @@ index 8e044828..d575e6ce 100644
 +  val.As<v8::WasmMemoryObject>()->EndDaxCommit();
 +}
 +
++void node_wasm_dax_quiesce(napi_env env, napi_value memory) {
++  if (!env || !memory) return;
++  v8::Local<v8::Value> val = v8impl::V8LocalValueFromJsValue(memory);
++  if (!val->IsWasmMemoryObject()) return;
++  val.As<v8::WasmMemoryObject>()->QuiesceDax(env->isolate);
++}
++
  }  // extern "C"
 diff --git a/src/node_wasm_dax.h b/src/node_wasm_dax.h
-index ffced824..adf75f34 100644
+index ffced824..46007927 100644
 --- a/src/node_wasm_dax.h
 +++ b/src/node_wasm_dax.h
 @@ -39,6 +39,7 @@ typedef struct node_wasm_dax_options {
@@ -801,7 +1232,7 @@ index ffced824..adf75f34 100644
  } node_wasm_dax_options;
  
  typedef struct node_wasm_memory_span {
-@@ -83,6 +84,17 @@ NODE_EXTERN size_t node_wasm_dax_rearm_dirty(napi_env env,
+@@ -83,6 +84,21 @@ NODE_EXTERN size_t node_wasm_dax_rearm_dirty(napi_env env,
                                               uint32_t* out_pfns,
                                               size_t out_cap);
  
@@ -816,11 +1247,15 @@ index ffced824..adf75f34 100644
 +// Resumes clean->dirty promotions paused by node_wasm_dax_begin_commit().
 +NODE_EXTERN void node_wasm_dax_end_commit(napi_env env, napi_value memory);
 +
++// Waits until every isolate sharing this memory has completed any in-flight
++// Wasm memory access that checked state_table prior to this call.
++NODE_EXTERN void node_wasm_dax_quiesce(napi_env env, napi_value memory);
++
  #ifdef __cplusplus
  }  // extern "C"
  #endif
 diff --git a/test/wasm-dax/test-wasm-dax.mjs b/test/wasm-dax/test-wasm-dax.mjs
-index 4d79d79d..3c54eb12 100644
+index 4d79d79d..4f5e3acc 100644
 --- a/test/wasm-dax/test-wasm-dax.mjs
 +++ b/test/wasm-dax/test-wasm-dax.mjs
 @@ -390,7 +390,73 @@ function buildSmpHammerModule({ minPages = 6, maxPages = 16 } = {}) {
@@ -897,7 +1332,7 @@ index 4d79d79d..3c54eb12 100644
    if (workerData.mode === 'smp-stress') {
      const { memory, ramLimit, workerId, numPages, totalBatches, roundsPerBatch, ctrlSab } = workerData;
      const ctrl = new Int32Array(ctrlSab);
-@@ -1128,6 +1194,174 @@ async function runTests() {
+@@ -1128,6 +1194,202 @@ async function runTests() {
      console.log(`  [PASS] 9. SMP high-contention race stress (normal: ${r1.rearmCount} rearms/${r1.totalSnapshotted} pages; overflow cap=8: ${r2.rearmCount} rearms/${r2.totalSnapshotted} pages; 0 lost updates)`);
    }
  
@@ -965,8 +1400,36 @@ index 4d79d79d..3c54eb12 100644
 +    assert.equal(stateTable[3], 0);
 +    assert.equal(dax.dirtyCount, 0);
 +    assert.equal(dax.rearmDirty().length, 0);
++
++    // Even if JS mutates stateTable[0] = 2 on a readOnly attachment, compiled
++    // Turboshaft scalar/SIMD stores MUST still trap OOB (#2714).
++    stateTable[0] = 2;
++    assert.throws(() => ex.store32(BigInt(ramLimit), 0x77777777), WebAssembly.RuntimeError);
++    assert.throws(() => ex.store64(BigInt(ramLimit), 0x7777n), WebAssembly.RuntimeError);
++    assert.throws(() => ex.v128_store_splat64(BigInt(ramLimit), 0x7777n), WebAssembly.RuntimeError);
++    assert.equal(ex.load32(BigInt(ramLimit)), 0x12345678);
 +    dax.detach();
-+    console.log('  [PASS] 10. readOnly DAX write trapping (scalar/SIMD/atomic/bulk/straddle)');
++
++    // Resizable ArrayBuffer / growable SharedArrayBuffer metadata must be rejected (#2716).
++    const rab = new ArrayBuffer(numDaxPages, { maxByteLength: numDaxPages * 2 });
++    assert.throws(() => v8.attachWasmDax(mem, { ramLimit, stateTable: new Uint8Array(rab) }));
++    const rabDirty = new ArrayBuffer(numDaxPages * 4, { maxByteLength: numDaxPages * 8 });
++    assert.throws(() => v8.attachWasmDax(mem, { ramLimit, stateTable, dirtyList: new Uint32Array(rabDirty) }));
++    const gsab = new SharedArrayBuffer(numDaxPages, { maxByteLength: numDaxPages * 2 });
++    assert.throws(() => v8.attachWasmDax(mem, { ramLimit, stateTable: new Uint8Array(gsab) }));
++
++    // Heapless asm.js module must instantiate without crashing (#2715).
++    function AsmNoHeap(stdlib) {
++      'use asm';
++      function add(x, y) {
++        x = x | 0;
++        y = y | 0;
++        return (x + y) | 0;
++      }
++      return { add: add };
++    }
++    assert.equal(AsmNoHeap(globalThis).add(20, 22), 42);
++    console.log('  [PASS] 10. readOnly DAX write trapping (incl. state=2 fast-path), resizable metadata rejection & heapless asm.js');
 +  }
 +
 +  // 11. Multi-memory nonzero index rejection & clamping + ramLimit <= byte_length check

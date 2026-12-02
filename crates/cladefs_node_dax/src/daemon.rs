@@ -41,6 +41,7 @@ static EXTERNAL_SOCKET: Mutex<Option<PathBuf>> = Mutex::new(None);
 enum DaemonSlot {
     Unstarted,
     Running(Daemon),
+    BootFailed(String),
     Stopped,
 }
 
@@ -87,10 +88,17 @@ pub fn start_local(opts: LocalDaemonOptions) -> Result<Daemon> {
     let mut slot = DAEMON_STATE.lock().unwrap_or_else(|e| e.into_inner());
     match &*slot {
         DaemonSlot::Running(daemon) => return Ok(daemon.clone()),
+        DaemonSlot::BootFailed(reason) => {
+            bail!("cladefs daemon failed to boot earlier in this process: {reason}")
+        }
         DaemonSlot::Stopped => bail!("cladefs daemon in this process was already stopped"),
         DaemonSlot::Unstarted => {}
     }
     if let Some(existing) = Daemon::current() {
+        ensure!(
+            existing.is_booted(),
+            "cladefs daemon exists in this process but has not finished booting"
+        );
         *slot = DaemonSlot::Running(existing.clone());
         return Ok(existing);
     }
@@ -121,8 +129,14 @@ pub fn start_local(opts: LocalDaemonOptions) -> Result<Daemon> {
         config = config.cache_cap(cache_cap);
     }
 
-    let daemon = futures::executor::block_on(Daemon::start(config))
-        .map_err(|err| anyhow::anyhow!("starting local cladefs daemon: {err:#}"))?;
+    let daemon = match futures::executor::block_on(Daemon::start(config)) {
+        Ok(daemon) => daemon,
+        Err(err) => {
+            let msg = format!("starting local cladefs daemon: {err:#}");
+            *slot = DaemonSlot::BootFailed(msg.clone());
+            bail!("{msg}");
+        }
+    };
     *slot = DaemonSlot::Running(daemon.clone());
     Ok(daemon)
 }
@@ -132,18 +146,30 @@ pub fn start_from_file(path: &Path) -> Result<Daemon> {
     let mut slot = DAEMON_STATE.lock().unwrap_or_else(|e| e.into_inner());
     match &*slot {
         DaemonSlot::Running(daemon) => return Ok(daemon.clone()),
+        DaemonSlot::BootFailed(reason) => {
+            bail!("cladefs daemon failed to boot earlier in this process: {reason}")
+        }
         DaemonSlot::Stopped => bail!("cladefs daemon in this process was already stopped"),
         DaemonSlot::Unstarted => {}
     }
     if let Some(existing) = Daemon::current() {
+        ensure!(
+            existing.is_booted(),
+            "cladefs daemon exists in this process but has not finished booting"
+        );
         *slot = DaemonSlot::Running(existing.clone());
         return Ok(existing);
     }
     let config = Config::from_file(path)
         .map_err(|err| anyhow::anyhow!("loading cladefs config {}: {err:#}", path.display()))?;
-    let daemon = futures::executor::block_on(Daemon::start(config)).map_err(|err| {
-        anyhow::anyhow!("starting cladefs daemon from {}: {err:#}", path.display())
-    })?;
+    let daemon = match futures::executor::block_on(Daemon::start(config)) {
+        Ok(daemon) => daemon,
+        Err(err) => {
+            let msg = format!("starting cladefs daemon from {}: {err:#}", path.display());
+            *slot = DaemonSlot::BootFailed(msg.clone());
+            bail!("{msg}");
+        }
+    };
     *slot = DaemonSlot::Running(daemon.clone());
     Ok(daemon)
 }
@@ -179,9 +205,14 @@ pub fn running() -> Result<Daemon> {
     let mut slot = DAEMON_STATE.lock().unwrap_or_else(|e| e.into_inner());
     match &*slot {
         DaemonSlot::Running(daemon) => Ok(daemon.clone()),
+        DaemonSlot::BootFailed(reason) => {
+            bail!("cladefs daemon failed to boot in this process: {reason}")
+        }
         DaemonSlot::Stopped => bail!("cladefs daemon in this process has been stopped"),
         DaemonSlot::Unstarted => {
-            if let Some(existing) = Daemon::current() {
+            if let Some(existing) = Daemon::current()
+                && existing.is_booted()
+            {
                 *slot = DaemonSlot::Running(existing.clone());
                 Ok(existing)
             } else {
@@ -209,6 +240,10 @@ pub fn stop(within: Duration) -> Result<()> {
                 *slot = DaemonSlot::Unstarted;
                 return Ok(());
             }
+            DaemonSlot::BootFailed(reason) => {
+                *slot = DaemonSlot::BootFailed(reason);
+                return Ok(());
+            }
             DaemonSlot::Stopped => return Ok(()),
         }
     };
@@ -232,8 +267,8 @@ fn fd_ino(fd: std::os::fd::RawFd) -> Option<u64> {
 /// external `cladefsd` [`CellClient`] over a shared Unix socket (sharing the host arena page cache
 /// with HVF / KVM / other `unkernel` VMs).
 pub enum DiskBackend {
-    Embedded { daemon: Daemon, cell: Arc<EmbeddedCell>, blocks: Arc<BlockDevice> },
-    External { client: Arc<CellClient>, blocks: Arc<BlockDevice>, socket: PathBuf },
+    Embedded { daemon: Daemon, cell: Arc<EmbeddedCell>, blocks: Arc<BlockDevice>, read_only: bool },
+    External { client: Arc<CellClient>, blocks: Arc<BlockDevice>, socket: PathBuf, read_only: bool },
 }
 
 impl DiskBackend {
@@ -249,7 +284,8 @@ impl DiskBackend {
     ) -> Result<Self> {
         let device = cell.cached_device().context("creating cached OpenCellDevice")?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
-        let blocks = if read_only && initial_size.is_none() {
+        let opened_read_only = read_only && initial_size.is_none();
+        let blocks = if opened_read_only {
             BlockDevice::open_read_only(DeviceHolder::new(device), opts)
                 .context("opening read-only BlockDevice over embedded cell")?
         } else {
@@ -271,7 +307,7 @@ impl DiskBackend {
                 blocks.flush()?;
             }
         }
-        Ok(Self::Embedded { daemon, cell, blocks })
+        Ok(Self::Embedded { daemon, cell, blocks, read_only: opened_read_only })
     }
 
     /// Opens a [`BlockDevice`] over an external `cladefsd` [`CellClient`] (`DaemonDevice`),
@@ -285,7 +321,8 @@ impl DiskBackend {
         let device =
             DaemonDevice::new(Arc::clone(&client)).context("creating DaemonDevice over client")?;
         let opts = block_device::Options { max_extent_blocks: MAX_EXTENT_BLOCKS };
-        let blocks = if read_only && initial_size.is_none() {
+        let opened_read_only = read_only && initial_size.is_none();
+        let blocks = if opened_read_only {
             BlockDevice::open_read_only(DeviceHolder::new(device), opts)
                 .context("opening read-only BlockDevice over external cladefsd cell")?
         } else {
@@ -306,7 +343,7 @@ impl DiskBackend {
                 blocks.flush()?;
             }
         }
-        Ok(Self::External { client, blocks, socket })
+        Ok(Self::External { client, blocks, socket, read_only: opened_read_only })
     }
 
     pub fn cell_id(&self) -> CellId {
@@ -383,23 +420,27 @@ impl DiskBackend {
 
     pub fn make_version(&self, keep_last: Option<u32>) -> Result<CellVersion> {
         match self {
-            Self::Embedded { cell, blocks, .. } => {
-                // Ensure all buffered BlockDevice mutations are flushed before snapshotting.
-                blocks.flush().context("flushing BlockDevice before make_version")?;
+            Self::Embedded { cell, blocks, read_only, .. } => {
+                if !*read_only {
+                    // Ensure all buffered BlockDevice mutations are flushed before snapshotting.
+                    blocks.flush().context("flushing BlockDevice before make_version")?;
+                }
                 futures::executor::block_on(cell.make_version(keep_last))
                     .map_err(|errno| anyhow::anyhow!("making cell version: {errno}"))
             }
-            Self::External { client, blocks, .. } => {
+            Self::External { client, blocks, read_only, .. } => {
                 ensure!(
                     keep_last.is_none(),
                     "keepLast retention is not supported over external cladefsd connections"
                 );
-                blocks.flush().context("flushing BlockDevice before external make_version")?;
-                // Seal any uncommitted dying frees left by BlockDevice::flush so `cladefsd` sees
-                // `open_cell.is_quiescent() == true` before minting the immutable version.
-                client
-                    .commit(None)
-                    .map_err(|errno| anyhow::anyhow!("committing external cell: {errno}"))?;
+                if !*read_only {
+                    blocks.flush().context("flushing BlockDevice before external make_version")?;
+                    // Seal any uncommitted dying frees left by BlockDevice::flush so `cladefsd`
+                    // sees `open_cell.is_quiescent() == true` before minting the immutable version.
+                    client
+                        .commit(None)
+                        .map_err(|errno| anyhow::anyhow!("committing external cell: {errno}"))?;
+                }
                 client
                     .make_version()
                     .map_err(|errno| anyhow::anyhow!("making external cell version: {errno}"))

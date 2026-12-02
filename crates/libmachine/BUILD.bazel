@@ -22,6 +22,7 @@ _COMPAT = select({
 })
 
 _DEPS = [
+    "@crates//:libc",
     "@crates//:serde",
     "@crates//:serde_json",
     "@crates//:thiserror",
