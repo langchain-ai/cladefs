@@ -230,13 +230,42 @@ impl BucketRuntime {
     }
 }
 
-/// cladefs: `host`'s bucket runtime (TASK-34, TASK-449's review): every cell's uploader and
-/// fetches on `host`, so that one runtime serves every connection to `host`'s buckets. Made at
-/// its first need; a making that fails, a thread not spawned, is made anew at the next.
+/// Computes the worker thread count for the `cladefs bucket` Tokio runtime from host CPU count and
+/// an optional `CLADEFSD_BUCKET_THREADS` override (board 15560).
+///
+/// Preserves the legacy `cpus.clamp(2, 8)` sizing on small hosts (<= 8 cores) so idle RSS and
+/// thread budgets stay unchanged, and scales sublinearly (`8 + (cpus - 8) / 2`, capped at 32) on
+/// larger multi-core hosts so parallel AEAD decryption, zstd decompression, and `block_in_place`
+/// `PartCache` I/O do not starve async bucket/peer networking.
+pub fn bucket_runtime_threads_for(cpus: usize, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override {
+        match raw.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => return n.clamp(1, 64),
+            _ => {
+                log::warn!(
+                    "cladefs: ignoring invalid CLADEFSD_BUCKET_THREADS={raw:?} (expected integer 1..=64)"
+                );
+            }
+        }
+    }
+    if cpus <= 8 { cpus.clamp(2, 8) } else { (8 + (cpus - 8) / 2).clamp(2, 32) }
+}
+
+/// Worker thread count chosen for the `cladefs bucket` Tokio runtime on this host (board 15560).
+pub fn bucket_runtime_threads() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
+    let override_val = node_local::env::var("CLADEFSD_BUCKET_THREADS").ok();
+    bucket_runtime_threads_for(cpus, override_val.as_deref())
+}
+
+/// cladefs: `host`'s bucket runtime (TASK-34, TASK-449's review, board 15560): every cell's
+/// uploader and fetches on `host`, so that one runtime serves every connection to `host`'s
+/// buckets. Made at its first need; a making that fails, a thread not spawned, is made anew at the
+/// next.
 pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
     host.bucket_runtime.0.get_or_make(|| {
         failing!("upload::bucket_runtime");
-        let threads = std::thread::available_parallelism().map_or(2, |cpus| cpus.get().clamp(2, 8));
+        let threads = bucket_runtime_threads();
         let mut building = tokio::runtime::Builder::new_multi_thread();
         building.worker_threads(threads).thread_name("cladefs bucket");
         // TASK-685.1: madsim's runtime starts no threads of its own.

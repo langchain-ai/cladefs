@@ -2347,3 +2347,23 @@ async fn open_with_head_cancellable_runtime_shutdown_waits_for_real_relocation_w
     cell.close().await.unwrap();
     assert_eq!(*local_host.uploaders().borrow(), 0);
 }
+
+#[test]
+fn bucket_runtime_threads_scale_with_cpus_and_override() {
+    // Small hosts preserve legacy clamp(2, 8).
+    assert_eq!(super::bucket_runtime_threads_for(1, None), 2);
+    assert_eq!(super::bucket_runtime_threads_for(2, None), 2);
+    assert_eq!(super::bucket_runtime_threads_for(4, None), 4);
+    assert_eq!(super::bucket_runtime_threads_for(8, None), 8);
+    // Larger hosts scale sublinearly up to 32 workers (board 15560).
+    assert_eq!(super::bucket_runtime_threads_for(16, None), 12);
+    assert_eq!(super::bucket_runtime_threads_for(32, None), 20);
+    assert_eq!(super::bucket_runtime_threads_for(48, None), 28);
+    assert_eq!(super::bucket_runtime_threads_for(64, None), 32);
+    assert_eq!(super::bucket_runtime_threads_for(128, None), 32);
+    // Env override respected and clamped to 1..=64; invalid values fall back.
+    assert_eq!(super::bucket_runtime_threads_for(64, Some("10")), 10);
+    assert_eq!(super::bucket_runtime_threads_for(4, Some("999")), 64);
+    assert_eq!(super::bucket_runtime_threads_for(32, Some("0")), 20);
+    assert_eq!(super::bucket_runtime_threads_for(32, Some("not-a-number")), 20);
+}

@@ -332,7 +332,7 @@ impl ExtentCache {
     fn pager(&self) -> &tokio::runtime::Runtime {
         self.pager.get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(PAGER_THREADS)
+                .worker_threads(pager_threads())
                 .thread_name("cladefs pager")
                 // cladefs: for page-ins waiting for memory (`CachedExtent::read_pages`, board 5662).
                 .enable_all()
@@ -551,9 +551,43 @@ impl Holders {
     }
 }
 
-/// How many threads the cache's pager reads extents' pages on: a read of the cell, and the
-/// decompression of a part, keep one busy, while page-ins of other extents wait for theirs.
+/// Minimum / small-host thread count for the extent cache's pager runtime (<= 12 cores).
+/// Larger hosts scale up to 24 workers via [`pager_threads`] (board 15560).
 pub const PAGER_THREADS: usize = 6;
+
+/// Maximum automatic worker thread count for [`pager_threads`] (board 15560).
+const PAGER_THREADS_MAX: usize = 24;
+
+/// Computes the pager runtime worker count from host CPU count and an optional
+/// `CLADEFSD_PAGER_THREADS` override (board 15560).
+///
+/// Preserves [`PAGER_THREADS`] (`6`) on small hosts (<= 12 cores) so small-host RSS and buffer
+/// budgets stay unchanged, and scales as `cpus / 2` up to 24 workers on larger multi-core hosts.
+pub fn pager_threads_for(cpus: usize, env_override: Option<&str>) -> usize {
+    if let Some(raw) = env_override {
+        match raw.trim().parse::<usize>() {
+            Ok(n) if n >= 1 => return n.clamp(1, 32),
+            _ => {
+                log::warn!(
+                    "cladefs: ignoring invalid CLADEFSD_PAGER_THREADS={raw:?} (expected integer 1..=32)"
+                );
+            }
+        }
+    }
+    (cpus / 2).clamp(PAGER_THREADS, PAGER_THREADS_MAX)
+}
+
+/// Worker thread count chosen for the `cladefs pager` Tokio runtime on this host, cached once for
+/// fast lookup in `buffers::Buffer::drop` and `cladefsd::process::page_ins_budget` (board 15560).
+pub fn pager_threads() -> usize {
+    static THREADS: OnceLock<usize> = OnceLock::new();
+    *THREADS.get_or_init(|| {
+        let cpus =
+            std::thread::available_parallelism().map_or(PAGER_THREADS, std::num::NonZeroUsize::get);
+        let override_val = node_local::env::var("CLADEFSD_PAGER_THREADS").ok();
+        pager_threads_for(cpus, override_val.as_deref())
+    })
+}
 
 /// cladefs: how long a page-in that found no page, the host's memory full, waits before it tries
 /// again, at first, then twice as long each time, [`RETRY_MOST`] at most: the memory governor's
@@ -1316,9 +1350,6 @@ pub trait Contents: Send + Sync {
 mod buffers {
     use std::sync::Mutex;
 
-    /// How many it keeps.
-    const KEPT: usize = super::PAGER_THREADS;
-
     // The process's pool of spare buffers: what it holds is no host's.
     static KEPT_BUFFERS: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
 
@@ -1355,7 +1386,7 @@ mod buffers {
     impl Drop for Buffer {
         fn drop(&mut self) {
             let mut kept = KEPT_BUFFERS.lock().unwrap();
-            if kept.len() < KEPT {
+            if kept.len() < super::pager_threads() {
                 kept.extend(self.bytes.take());
             }
         }
@@ -3411,14 +3442,15 @@ mod full_host {
         let held = capped(2);
         set_total_is_the_hosts(true);
         let (open, gate) = tokio::sync::watch::channel(false);
-        let extents = gated(held + PAGER_THREADS as u64 + 2, &gate);
+        let pager_n = pager_threads() as u64;
+        let extents = gated(held + pager_n + 2, &gate);
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         runtime.block_on(async {
             let waits = WAITS_FOR_MEMORY.load(Ordering::Relaxed);
             let page_ins: Vec<_> =
                 extents.iter().map(|extent| tokio::spawn(extent.clone().bring_in(0))).collect();
             // Once more page-ins wait for memory than the pager has threads.
-            while WAITS_FOR_MEMORY.load(Ordering::Relaxed) < waits + PAGER_THREADS as u64 {
+            while WAITS_FOR_MEMORY.load(Ordering::Relaxed) < waits + pager_n {
                 tokio::time::sleep(std::time::Duration::from_millis(1)).await;
             }
             open.send(true).unwrap();
@@ -3466,6 +3498,26 @@ mod full_host {
 
     /// TASK-630 (board 2658) & board 5544: `cache::forget` while a part page-in is in `Filling`
     /// revokes the extent so the in-flight page-in fails with `EACCES`, drops its slab, and leaves
+    #[test]
+    fn pager_threads_scale_with_cpus_and_override() {
+        // Small hosts (<= 12 cores) keep PAGER_THREADS = 6 so idle RSS and buffer budgets stay
+        // unchanged; larger hosts scale as cpus/2 up to 24 (board 15560).
+        assert_eq!(pager_threads_for(1, None), 6);
+        assert_eq!(pager_threads_for(4, None), 6);
+        assert_eq!(pager_threads_for(8, None), 6);
+        assert_eq!(pager_threads_for(12, None), 6);
+        assert_eq!(pager_threads_for(16, None), 8);
+        assert_eq!(pager_threads_for(32, None), 16);
+        assert_eq!(pager_threads_for(48, None), 24);
+        assert_eq!(pager_threads_for(64, None), 24);
+        assert_eq!(pager_threads_for(128, None), 24);
+        // Env override respected and clamped to 1..=32; invalid values fall back.
+        assert_eq!(pager_threads_for(64, Some("12")), 12);
+        assert_eq!(pager_threads_for(4, Some("100")), 32);
+        assert_eq!(pager_threads_for(32, Some("0")), 16);
+        assert_eq!(pager_threads_for(32, Some("bogus")), 16);
+    }
+
     /// zero bytes held in the extent cache.
     #[test]
     fn forget_revokes_in_flight_page_in_and_releases_slab() {

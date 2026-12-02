@@ -125,6 +125,11 @@ const FETCHES_FIXED: u64 = 2 * (64 << 20);
 /// a page-in fetching from object storage holds none while it waits.
 pub const PAGE_INS: u64 = 2 * cladefs_core::cache::PAGER_THREADS as u64 * cladefs_core::slabs::SLAB;
 
+/// Runtime-scaled page-in buffer budget for this host's CPU-scaled pager thread pool (board 15560).
+pub fn page_ins_budget() -> u64 {
+    2 * cladefs_core::cache::pager_threads() as u64 * cladefs_core::slabs::SLAB
+}
+
 /// What the daemon holds of its own, whatever it serves, at most: its threads' stacks, as deep as
 /// they reached, its runtimes', its allocator's arenas' small allocations, its tables of cells,
 /// connections and cached extents. TASK-317's heap profile of a daemon under an upload backlog
@@ -178,7 +183,7 @@ fn budget(daemon: &Daemon, state: &mut State) -> AnonBudget {
         held: crate::memory::held_parts_on(daemon).counts().peak,
         pages: daemon.host.local().pages().usage().peak,
         extents: state.extents,
-        page_ins: PAGE_INS,
+        page_ins: page_ins_budget(),
         own: OWN,
     }
 }

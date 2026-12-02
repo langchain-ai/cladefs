@@ -1477,7 +1477,7 @@ impl cache::Contents for HeldSource {
 /// wait at once than the pager has threads, and all go on.
 #[tokio::test(flavor = "multi_thread")]
 async fn page_ins_wait_holding_no_thread() {
-    let readers = 4 * cache::PAGER_THREADS;
+    let readers = 4 * cache::pager_threads();
     let held = Arc::new(Held {
         readers,
         waiting: Mutex::new((0, Vec::new())),
