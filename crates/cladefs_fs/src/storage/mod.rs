@@ -326,8 +326,19 @@ impl Storage {
         let task_host = host.clone();
         on_bucket_runtime_on(host, async move {
             // As a copy never placed deletes its cell where this process is no host's daemon.
-            let bucket =
+            // Also check `store.deleted` if `store` was already tombstoned by an interrupted drop
+            // so a bucket-backed image still resolves its recorded bucket URL (hotbed review 404
+            // #2471).
+            let mut bucket =
                 host_cell::bucket_at_loaded_on(&task_host, &path).await.map_err(Error::new)?;
+            if bucket.is_none()
+                && let Some((_, _, _, Some(url))) =
+                    local_cell::upload::blocking(|| local_cell::host_deleted_bucket_cell(&path))
+                        .map_err(Error::new)?
+            {
+                bucket =
+                    Some(host_cell::bucket_loaded_on(&task_host, &url).await.map_err(Error::new)?);
+            }
             host_cell::delete_on(&task_host, &path, bucket.as_deref(), host_cell::token).await
         })
         .await

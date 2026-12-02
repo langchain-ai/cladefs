@@ -205,16 +205,20 @@ struct Here {
 impl Here {
     /// The cell at `path`, opened on a blocking thread ([`open_here`]), which `hold` holds.
     ///
-    /// Runs `open_here` in a daemon-owned task holding `hold` (while inheriting the caller's
-    /// cancellation scope via [`cladefs_core::caller::inherit`]) so dropping this future mid-open
-    /// never releases `hold` while `open_here` still claims the directory on a blocking thread,
-    /// and closes any `OpenCell` asynchronously if the open completes after drop (board 15620).
+    /// Runs `open_here` in a daemon-owned task holding `hold` (while preserving the caller's
+    /// cancellation scope via [`cladefs_core::caller::inherit`] and parent trace via
+    /// [`bucket_cell::trace::Parent`]) so dropping this future mid-open never releases `hold`
+    /// while `open_here` still claims the directory on a blocking thread, and closes any
+    /// `OpenCell` asynchronously if the open completes after drop (board 15620, review 404 #2470).
     async fn open(daemon: &Arc<Daemon>, path: &Path, hold: Hold) -> Result<Self, Errno> {
         let daemon_bg = Arc::clone(daemon);
         let path_bg = path.to_owned();
         let cleanup = daemon.cleanup_work.track();
-        let opened = daemon.spawn(cladefs_core::caller::inherit(async move {
+        let parent = bucket_cell::trace::Parent::current();
+        let opened = daemon.spawn(parent.around(cladefs_core::caller::inherit(async move {
             let _cleanup = cleanup;
+            #[cfg(all(test, not(madsim)))]
+            maybe_pause_open(&path_bg).await;
             match open_here(&daemon_bg, &path_bg).await {
                 Ok(open_cell) => Ok(Arc::new(HeldCell::new(Arc::new(open_cell), Some(hold)))),
                 Err(err) => {
@@ -222,7 +226,7 @@ impl Here {
                     Err(err)
                 }
             }
-        }));
+        })));
         struct CloseIfDropped {
             daemon: Arc<Daemon>,
             task: Option<tokio::task::JoinHandle<Result<Arc<HeldCell>, Errno>>>,
@@ -689,10 +693,12 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
         if open_cell.is_public() && current > 0 && current < capacity {
             return Err(Errno::EPERM);
         }
-        open_cell.set_capacity(capacity).await?;
         if current > 0 && current < capacity {
+            // Open the writable `BlockDevice` (running any pending recovery) BEFORE committing
+            // `OpenCell`'s new capacity, so a recovery failure never leaves `OpenCell` capacity
+            // ahead of the `BlockDevice` image size (hotbed review 404 #2463).
             let cell = Arc::clone(open_cell);
-            blocking(move || {
+            let blocks = blocking(move || {
                 let device =
                     cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
                         log::error!(
@@ -701,7 +707,7 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
                         );
                         Errno::EIO
                     })?;
-                let blocks = block_device::BlockDevice::open(
+                block_device::BlockDevice::open(
                     storage_device::DeviceHolder::new(device),
                     block_device::Options { max_extent_blocks: 512 },
                 )
@@ -711,7 +717,12 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
                         cell.cell()
                     );
                     Errno::EIO
-                })?;
+                })
+            })
+            .await?;
+            open_cell.set_capacity(capacity).await?;
+            let cell = Arc::clone(open_cell);
+            blocking(move || {
                 blocks.resize(capacity).and_then(|()| blocks.flush()).map_err(|err| {
                     log::error!(
                         "cladefsd: resizing closed disk cell {} from {current} to {capacity}: \
@@ -722,6 +733,8 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
                 })
             })
             .await?;
+        } else {
+            open_cell.set_capacity(capacity).await?;
         }
         return Ok(());
     }
@@ -1957,7 +1970,10 @@ async fn delete_alone(
         return Err(Errno::EBUSY);
     }
     let deleted = OpenCell::delete_on(&daemon.host, &path, bucket.as_deref()).await;
-    if deleted.is_ok() {
+    // Clear path-local upload interval both on `Ok(())` and on `ENOENT` (when a leftover empty
+    // directory from an interrupted `DropCell` was removed locally while returning `ENOENT` for
+    // the missing cell metadata; hotbed review 404 #2466).
+    if deleted.is_ok() || deleted.as_ref().is_err_and(|err| err.errno() == Some(Errno::ENOENT)) {
         daemon
             .upload_intervals
             .lock()
@@ -2174,6 +2190,13 @@ pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(
     let here = Here::open(daemon, &path, held).await?;
     let making = Arc::clone(here.held());
     let daemon_bg = Arc::clone(daemon);
+    // Track the blocking worker in `cleanup_work` BEFORE handing off to the blocking pool so
+    // direct future cancellation cannot observe `cleanup_work.done()` while `make_public` still
+    // holds the path and mutates the cell, and hand off seamlessly to `release_held_behind`'s
+    // close-task token before dropping this one (board 15620, hotbed review 404 #2465).
+    let cleanup = daemon.cleanup_work.track();
+    #[cfg(all(test, not(madsim)))]
+    let pause_path = path.clone();
     let made = blocking(move || {
         // Keep `Hold` alive across both `make_public` and asynchronous `OpenCell::close` even if
         // the caller cancels mid-blocking call, and never drop the last `Arc<OpenCell>`
@@ -2181,15 +2204,20 @@ pub(super) async fn make_public(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(
         struct ReleaseOnDrop {
             daemon: Arc<Daemon>,
             held: Option<Arc<HeldCell>>,
+            _cleanup: crate::drain::Doing,
         }
         impl Drop for ReleaseOnDrop {
             fn drop(&mut self) {
+                // Hand `held` to `release_held_behind` (which acquires its own `cleanup_work`
+                // token when unwrapping the last reference) BEFORE `_cleanup` drops.
                 if let Some(held) = self.held.take() {
                     drop(release_held_behind(&self.daemon, held));
                 }
             }
         }
-        let guard = ReleaseOnDrop { daemon: daemon_bg, held: Some(making) };
+        let guard = ReleaseOnDrop { daemon: daemon_bg, held: Some(making), _cleanup: cleanup };
+        #[cfg(all(test, not(madsim)))]
+        maybe_pause_make_public(&pause_path);
         guard.held.as_ref().expect("held until drop").open_cell.make_public()
     })
     .await;
@@ -2381,3 +2409,57 @@ pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::Route
 
 #[cfg(all(test, not(madsim)))]
 pub(super) use crate::storage::uploads_when_asked;
+
+#[cfg(all(test, not(madsim)))]
+type AsyncPauseHook = (tokio::sync::oneshot::Sender<()>, tokio::sync::oneshot::Receiver<()>);
+
+#[cfg(all(test, not(madsim)))]
+type SyncPauseHook = (std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>);
+
+#[cfg(all(test, not(madsim)))]
+static OPEN_PAUSE_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, AsyncPauseHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(all(test, not(madsim)))]
+static MAKE_PUBLIC_PAUSE_HOOKS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, SyncPauseHook>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(all(test, not(madsim)))]
+pub(super) fn arm_open_pause(
+    path: &Path,
+) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    OPEN_PAUSE_HOOKS.lock().unwrap().insert(cell_dir_key(path), (entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
+#[cfg(all(test, not(madsim)))]
+async fn maybe_pause_open(path: &Path) {
+    let hook = OPEN_PAUSE_HOOKS.lock().unwrap().remove(&cell_dir_key(path));
+    if let Some((entered_tx, release_rx)) = hook {
+        let _ = entered_tx.send(());
+        let _ = release_rx.await;
+    }
+}
+
+#[cfg(all(test, not(madsim)))]
+pub(super) fn arm_make_public_pause(
+    path: &Path,
+) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::SyncSender<()>) {
+    let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    MAKE_PUBLIC_PAUSE_HOOKS.lock().unwrap().insert(cell_dir_key(path), (entered_tx, release_rx));
+    (entered_rx, release_tx)
+}
+
+#[cfg(all(test, not(madsim)))]
+fn maybe_pause_make_public(path: &Path) {
+    let hook = MAKE_PUBLIC_PAUSE_HOOKS.lock().unwrap().remove(&cell_dir_key(path));
+    if let Some((entered_tx, release_rx)) = hook {
+        let _ = entered_tx.send(());
+        let _ = release_rx.recv();
+    }
+}

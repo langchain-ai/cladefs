@@ -1620,6 +1620,50 @@ fn same_dir(a: &Path, b: &Path) -> std::io::Result<bool> {
     Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
 }
 
+/// Captures `(dev, ino)` for `path` without following a final symlink, returning `Ok(None)` if
+/// `path` does not exist.
+fn dir_identity(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    use host_fs::MetadataExt as _;
+    match host_fs::symlink_metadata(path) {
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Removes `path` only if it still refers to the same `(dev, ino)` directory with no live `store`
+/// and no conflicting tombstone. Refuses with `EBUSY` if another process replaced `path` with a
+/// new directory or live cell while bucket I/O ran (hotbed review 404 #2462).
+fn remove_tombstoned_dir_if_same(
+    host: &local_cell::Host,
+    path: &Path,
+    expected_id: (u64, u64),
+    expected_cell: Option<CellId>,
+) -> Result<(), Error> {
+    match dir_identity(path).map_err(Error::new)? {
+        None => return Ok(()),
+        Some(id) if id != expected_id => return Err(Errno::EBUSY.into()),
+        Some(_) => {}
+    }
+    if host_fs::exists(path.join(local_cell::DESCRIPTION)).map_err(Error::new)? {
+        return Err(Errno::EBUSY.into());
+    }
+    if let Some(cell) = expected_cell {
+        if local_cell::host_deleted_ephemeral_cell(path).map_err(Error::new)?.is_some() {
+            return Err(Errno::EBUSY.into());
+        }
+        if let Some((other, _, _, _)) =
+            local_cell::host_deleted_bucket_cell(path).map_err(Error::new)?
+            && other != cell
+        {
+            return Err(Errno::EBUSY.into());
+        }
+    } else if local_cell::deleting_host(path).map_err(Error::new)? {
+        return Err(Errno::EBUSY.into());
+    }
+    local_cell::remove_cell_dir_on(host, path).map_err(Error::new)
+}
+
 /// Finishes retiring an ephemeral fork whose `store` has been renamed to `store.deleted`:
 /// 1. Syncs `dir` so the `store -> store.deleted` rename is durable before the bucket reference
 ///    can disappear (review 339 #2020).
@@ -1927,13 +1971,28 @@ pub async fn delete_on(
     // returning `ESTALE` if fenced by a later placement); if `store.deleted` is also gone on a
     // non-unmade directory, clean up the leftover directory and return `ENOENT` rather than
     // falsely returning `Ok(())` while leaving a bucket branch live.
+    //
+    // Bind local directory cleanup to the inspected `(dev, ino)` and tombstone identity so a
+    // concurrent process replacing `path` with a new cell during bucket I/O is refused (`EBUSY`)
+    // rather than removed (hotbed review 404 #2462).
     if !described && let Some(bucket) = bucket {
-        if !upload::blocking(|| host_fs::exists(path)).map_err(Error::new)? {
+        let Some((dir_id, deleted_cell)) = upload::blocking(|| -> Result<_, Error> {
+            let Some(id_before) = dir_identity(path).map_err(Error::new)? else {
+                return Ok(None);
+            };
+            let deleted = local_cell::host_deleted_bucket_cell(path).map_err(Error::new)?;
+            let Some(id_after) = dir_identity(path).map_err(Error::new)? else {
+                return Ok(None);
+            };
+            if id_before != id_after {
+                return Err(Errno::EBUSY.into());
+            }
+            Ok(Some((id_before, deleted)))
+        })?
+        else {
             return Err(Errno::ENOENT.into());
-        }
-        if let Some((cell, placed, version, bucket_url)) =
-            upload::blocking(|| local_cell::host_deleted_bucket_cell(path)).map_err(Error::new)?
-        {
+        };
+        if let Some((cell, placed, version, bucket_url)) = deleted_cell {
             if version.is_none() {
                 let opened_bucket = match bucket_url {
                     Some(url) => Some(
@@ -1955,11 +2014,16 @@ pub async fn delete_on(
                     },
                 )?;
             }
-            return delete_with_on(host_ctx, path, async |_, _| Ok(())).await;
+            return upload::blocking(|| {
+                remove_tombstoned_dir_if_same(host_ctx.local(), path, dir_id, Some(cell))
+            });
         }
-        let unmade = upload::blocking(|| local_cell::unmade_marked_host_on(host_ctx.local(), path))
-            .map_err(Error::new)?;
-        delete_with_on(host_ctx, path, async |_, _| Ok(())).await?;
+        let unmade = upload::blocking(|| -> Result<bool, Error> {
+            let unmade =
+                local_cell::unmade_marked_host_on(host_ctx.local(), path).map_err(Error::new)?;
+            remove_tombstoned_dir_if_same(host_ctx.local(), path, dir_id, None)?;
+            Ok(unmade)
+        })?;
         return if unmade { Ok(()) } else { Err(Errno::ENOENT.into()) };
     }
     // As this copy's placement, or this host's, deletes it: not from under a later one (`ESTALE`).
@@ -2588,5 +2652,70 @@ mod tests {
         assert_eq!(reopened_disk.local.kind(), Some(cell::Kind::Disk));
         reopened_disk.close().await;
         tokio::task::spawn_blocking(move || drop(host)).await.unwrap();
+    }
+
+    /// Hotbed review 404 #2462: `remove_tombstoned_dir_if_same` must refuse with `EBUSY` (leaving
+    /// the replacement untouched) if `path` was replaced by a new directory inode, gained a live
+    /// `store`, or holds a different cell's `store.deleted`.
+    #[test]
+    fn resumed_tombstone_cleanup_refuses_replacement_cell_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let host = Arc::new(local_cell::Host::new());
+        let cell_a = CellId { tenant: 1, id: 100 };
+        let cell_b = CellId { tenant: 1, id: 200 };
+
+        // 1. Directory unlinked and replaced by a new directory inode at the same path.
+        let p1 = dir.path().join("replaced-dir");
+        std::fs::create_dir(&p1).unwrap();
+        let old_id = dir_identity(&p1).unwrap().unwrap();
+        std::fs::remove_dir(&p1).unwrap();
+        // Create an unrelated file first so a reused inode is unlikely, then recreate `p1`.
+        let _holder = std::fs::File::create(dir.path().join("inode-holder")).unwrap();
+        std::fs::create_dir(&p1).unwrap();
+        let new_id = dir_identity(&p1).unwrap().unwrap();
+        if new_id != old_id {
+            let err = remove_tombstoned_dir_if_same(&host, &p1, old_id, Some(cell_a)).unwrap_err();
+            assert_eq!(err.errno(), Some(Errno::EBUSY), "replaced dir inode: {err:#}");
+            assert!(p1.exists(), "replacement directory must not be removed");
+        }
+
+        // 2. Same directory inode, but a live `store` description appeared at `path`.
+        let p2 = dir.path().join("live-store-appeared");
+        std::fs::create_dir(&p2).unwrap();
+        let p2_id = dir_identity(&p2).unwrap().unwrap();
+        std::fs::write(p2.join(local_cell::DESCRIPTION), b"live").unwrap();
+        let err = remove_tombstoned_dir_if_same(&host, &p2, p2_id, Some(cell_a)).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EBUSY), "live store in dir: {err:#}");
+        assert!(p2.join(local_cell::DESCRIPTION).exists(), "live store must not be removed");
+
+        // 3. Same directory inode, empty-unmarked path sees a tombstone (`store.deleted`).
+        let p3 = dir.path().join("tombstone-appeared");
+        std::fs::create_dir(&p3).unwrap();
+        let p3_id = dir_identity(&p3).unwrap().unwrap();
+        std::fs::write(p3.join("store.deleted"), b"tombstone").unwrap();
+        let err = remove_tombstoned_dir_if_same(&host, &p3, p3_id, None).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EBUSY), "tombstone in empty path: {err:#}");
+        assert!(p3.exists(), "tombstoned directory must not be removed by empty-dir cleanup");
+
+        // 4. Matching `(dev, ino)` with `store.deleted` belonging to `cell_b` refused for `cell_a`.
+        let p4 = dir.path().join("other-cell-tombstone");
+        std::fs::create_dir(&p4).unwrap();
+        local_cell::create_host_on(
+            &host,
+            &p4,
+            Description { block_size: BLOCK_SIZE, capacity: 4 << 20, cell: cell_b },
+            "file:///tmp/b",
+            cell::Kind::Disk,
+        )
+        .unwrap();
+        std::fs::rename(p4.join(local_cell::DESCRIPTION), p4.join("store.deleted")).unwrap();
+        let p4_id = dir_identity(&p4).unwrap().unwrap();
+        let err = remove_tombstoned_dir_if_same(&host, &p4, p4_id, Some(cell_a)).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EBUSY), "different cell tombstone: {err:#}");
+        assert!(p4.exists(), "other cell's tombstone must not be removed");
+
+        // 5. Matching `(dev, ino)` and matching `cell_b` tombstone succeeds cleanly.
+        remove_tombstoned_dir_if_same(&host, &p4, p4_id, Some(cell_b)).unwrap();
+        assert!(!p4.exists(), "matching tombstoned directory must be removed");
     }
 }

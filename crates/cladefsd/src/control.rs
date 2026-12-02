@@ -757,7 +757,7 @@ impl Control {
         } else {
             cells::delete(&self.daemon, cell_dir).await
         };
-        if done.is_ok()
+        if (done.is_ok() || done == Err(Errno::ENOENT))
             && let Some(pool) = self.daemon.disk_pool()
         {
             pool.forget_cell(id);

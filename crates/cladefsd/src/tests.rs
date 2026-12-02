@@ -10217,15 +10217,23 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         })
         .await
         .unwrap();
+        // Seed a real orphan extent past `BlockDevice`'s committed root so a regressed writable
+        // `BlockDevice::open` WOULD recover, free it, and advance `committed` (hotbed review 404
+        // #2468).
+        let orphan_seq = cell.info().unwrap().next_sequence;
+        let orphan = ExtentId::new(cell.cell().id, orphan_seq);
+        cell.write(orphan, 0, &[VolatileSlice::from(&[0x77u8; 4096][..])]).await.unwrap();
+        cell.commit(None).await.unwrap();
         cladefs_core::open_cell::release(cell).await;
 
         crate::cells::make_public(daemon, disk_path.clone()).await.unwrap();
-        let before_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap().committed;
+        let before_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap();
         assert_eq!(crate::cells::resize(daemon, disk_path.clone(), grown).await, Err(Errno::EPERM));
-        let after_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap().committed;
+        let after_public = crate::cells::stat(daemon, disk_path.clone()).await.unwrap();
         assert_eq!(
-            after_public, before_public,
-            "board 15626: EPERM resize rejection must not mutate or flush public disk cell"
+            (after_public.committed, after_public.holding.extents),
+            (before_public.committed, before_public.holding.extents),
+            "board 15626: EPERM resize rejection must not run recovery or mutate public disk cell"
         );
 
         // Cell whose OpenCell capacity is 4 MiB while its populated BlockDevice size is 16 MiB:
@@ -10263,18 +10271,55 @@ fn board_15626_resize_and_diff_files_do_not_mutate_on_rejection() {
         })
         .await
         .unwrap();
+        let shrink_orphan_seq = shrink_cell.info().unwrap().next_sequence;
+        let shrink_orphan = ExtentId::new(shrink_cell.cell().id, shrink_orphan_seq);
+        shrink_cell
+            .write(shrink_orphan, 0, &[VolatileSlice::from(&[0x77u8; 4096][..])])
+            .await
+            .unwrap();
+        shrink_cell.commit(None).await.unwrap();
         cladefs_core::open_cell::release(shrink_cell).await;
 
-        let before_shrink =
-            crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap().committed;
+        let before_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
         assert_eq!(
             crate::cells::resize(daemon, shrink_disk.clone(), 8 << 20).await,
             Err(Errno::ENOTSUP)
         );
-        let after_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap().committed;
+        let after_shrink = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
         assert_eq!(
-            after_shrink, before_shrink,
-            "board 15626: ENOTSUP shrink rejection must not mutate or flush disk cell"
+            (after_shrink.committed, after_shrink.holding.extents),
+            (before_shrink.committed, before_shrink.holding.extents),
+            "board 15626: ENOTSUP shrink rejection must not run recovery or mutate disk cell"
+        );
+        // Prove the seeded orphan truly triggers writable recovery when `BlockDevice::open` runs.
+        let verify_cell = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &shrink_disk,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let verify_open = Arc::clone(&verify_cell);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(verify_open, None).unwrap();
+            let _blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(verify_cell).await;
+        let after_recovery = crate::cells::stat(daemon, shrink_disk.clone()).await.unwrap();
+        assert!(
+            after_recovery.committed > before_shrink.committed
+                && after_recovery.holding.extents.own < before_shrink.holding.extents.own,
+            "seeded orphan must trigger writable BlockDevice::open recovery (before={:?}, \
+             after={:?})",
+            (before_shrink.committed, before_shrink.holding.extents),
+            (after_recovery.committed, after_recovery.holding.extents),
         );
 
         // 2. Comment #15627: `open_diff_files` on an uninitialized (`root.is_empty()`) `Kind::Memory`
@@ -10402,56 +10447,62 @@ fn board_15620_make_public_and_stat_cancellation_and_held_instance() {
         assert!(!st.open);
         cladefs_core::open_cell::release(live).await;
 
-        // 2. Mid-flight future cancellation (mirroring a Tonic handler dropped on disconnect)
-        //    during `stat` and `make_public` must leave no leaked holds or unclosed cells once
-        //    background cleanup completes.
-        for _ in 0..8 {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_micros(50),
-                crate::cells::stat(daemon, cell_path.clone()),
-            )
-            .await;
-            daemon.cleanup_work.done().await;
+        // 2a. Deterministic mid-`Here::open` cancellation of `stat`: dropping the future while
+        //     paused inside `Here::open` must keep the path `Hold` held and `cleanup_work > 0`
+        //     until `open_here` + asynchronous `OpenCell::close` finish (hotbed review 404 #2467).
+        let (open_entered, open_release) = crate::cells::arm_open_pause(&cell_path);
+        let mut paused_stat = Box::pin(crate::cells::stat(daemon, cell_path.clone()));
+        tokio::select! {
+            biased;
+            res = &mut paused_stat => panic!("stat should pause inside Here::open: {res:?}"),
+            entered = open_entered => entered.unwrap(),
         }
-        let (stat_done_tx, stat_done_rx) = tokio::sync::oneshot::channel();
-        let path_for_detached = cell_path.clone();
-        let detached_stat = cladefs_core::caller::detached(async move {
-            let res = crate::cells::stat(crate::Daemon::process(), path_for_detached).await;
-            let _ = stat_done_tx.send(res);
-        });
-        drop(detached_stat);
-        let stat_res = stat_done_rx.await.unwrap();
+        drop(paused_stat);
         assert!(
-            matches!(stat_res, Ok(_) | Err(Errno::ECONNABORTED)),
-            "unexpected detached stat result: {stat_res:?}"
+            daemon.table.try_hold(&key).is_none(),
+            "board 15620: cancelling stat mid-Here::open must not release Hold early"
         );
+        assert!(
+            daemon.cleanup_work.count() > 0,
+            "board 15620: cancelling stat mid-Here::open must keep cleanup_work > 0"
+        );
+        open_release.send(()).unwrap();
         daemon.cleanup_work.done().await;
+        assert!(
+            daemon.table.try_hold(&key).is_some(),
+            "board 15620: Hold must be released once cancelled Here::open cleanup completes"
+        );
 
-        for _ in 0..8 {
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_micros(50),
-                crate::cells::make_public(daemon, cell_path.clone()),
-            )
-            .await;
-            daemon.cleanup_work.done().await;
+        // 2b. Deterministic mid-blocking-worker cancellation of `make_public`: dropping the future
+        //     while paused inside `blocking(...)` must keep both the path `Hold` held and
+        //     `cleanup_work > 0` across the worker and its handoff to `release_held_behind`
+        //     (hotbed review 404 #2465, #2467).
+        let (pub_entered, pub_release) = crate::cells::arm_make_public_pause(&cell_path);
+        let mut paused_pub = Box::pin(crate::cells::make_public(daemon, cell_path.clone()));
+        let pub_entered_fut = tokio::task::spawn_blocking(move || pub_entered.recv().unwrap());
+        tokio::select! {
+            biased;
+            res = &mut paused_pub => panic!("make_public should pause inside blocking: {res:?}"),
+            entered = pub_entered_fut => entered.unwrap(),
         }
-        let (pub_done_tx, pub_done_rx) = tokio::sync::oneshot::channel();
-        let path_for_detached_pub = cell_path.clone();
-        let detached_pub = cladefs_core::caller::detached(async move {
-            let res =
-                crate::cells::make_public(crate::Daemon::process(), path_for_detached_pub).await;
-            let _ = pub_done_tx.send(res);
-        });
-        drop(detached_pub);
-        let pub_res = pub_done_rx.await.unwrap();
+        drop(paused_pub);
         assert!(
-            matches!(pub_res, Ok(()) | Err(Errno::ECONNABORTED)),
-            "unexpected detached make_public result: {pub_res:?}"
+            daemon.table.try_hold(&key).is_none(),
+            "board 15620: cancelling make_public mid-blocking must not release Hold early"
         );
+        assert!(
+            daemon.cleanup_work.count() > 0,
+            "board 15620 / #2465: cancelled make_public blocking worker must stay tracked in \
+             cleanup_work"
+        );
+        pub_release.send(()).unwrap();
         daemon.cleanup_work.done().await;
-        // Cell remains cleanly accessible (no leaked hold or unclosed claim).
-        let final_state = crate::cells::stat(daemon, cell_path.clone()).await.unwrap();
-        assert!(final_state.public || crate::cells::make_public(daemon, cell_path).await.is_ok());
+        assert!(
+            daemon.table.try_hold(&key).is_some(),
+            "board 15620: Hold must be released once cancelled make_public cleanup completes"
+        );
+        let final_state = crate::cells::stat(daemon, cell_path).await.unwrap();
+        assert!(final_state.public, "completed blocking make_public must have persisted public");
     });
 }
 
@@ -10509,6 +10560,12 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
             "cell 2 must have a live bucket head before interrupted drop"
         );
         std::fs::remove_file(path2.join(local_cell::DESCRIPTION)).unwrap();
+        let key2 = crate::cells::cell_dir_key(&path2);
+        daemon
+            .upload_intervals
+            .lock()
+            .unwrap()
+            .insert(key2.clone(), std::time::Duration::from_secs(42));
         let err = crate::cells::delete(daemon, path2.clone()).await.unwrap_err();
         assert_eq!(
             err,
@@ -10518,9 +10575,78 @@ fn board_15630_delete_cell_resuming_interrupted_drop_cell_deletes_bucket_branch(
         );
         assert!(!path2.exists(), "leftover directory must be cleaned up");
         assert!(
+            !daemon.upload_intervals.lock().unwrap().contains_key(&key2),
+            "hotbed review 404 #2466: local removal returning ENOENT must clear upload_intervals"
+        );
+        assert!(
             bucket_cell::head::live(&*bucket, id2).await.unwrap().is_some(),
             "bucket branch stays untouched when no description remained on disk"
         );
+    });
+}
+
+/// Board 15614 (hotbed review 404 #2469): daemon-level `import_memory` and `import_disk`
+/// (`DiskFs::Raw` and `DiskFs::Ext4`) reject a FIFO immediately with `EINVAL` within a short
+/// deadline and leave zero in-flight calls/cleanup work so graceful drain is never stalled.
+#[cfg(all(unix, not(madsim)))]
+#[test]
+fn board_15614_daemon_fifo_import_rejects_without_stalling_drain() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("daemon-evil.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `c_fifo` is a valid NUL-terminated path string.
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0, "mkfifo failed");
+    let daemon = crate::Daemon::process();
+
+    control(async {
+        let deadline = std::time::Duration::from_secs(5);
+        let mem_err = tokio::time::timeout(
+            deadline,
+            crate::cells::import_memory(
+                daemon,
+                dir.path().join("fifo-mem"),
+                fifo.clone(),
+                0,
+                false,
+                true,
+            ),
+        )
+        .await
+        .expect("import_memory on FIFO must not block past 5s deadline")
+        .unwrap_err();
+        assert_eq!(mem_err, Errno::EINVAL);
+
+        for fs in [cladefs_fs::import::DiskFs::Raw, cladefs_fs::import::DiskFs::Ext4] {
+            let disk_err = tokio::time::timeout(
+                deadline,
+                crate::cells::import_disk(
+                    daemon,
+                    dir.path().join(format!("fifo-disk-{fs:?}")),
+                    4 << 20,
+                    fifo.clone(),
+                    None,
+                    0,
+                    cladefs_fs::import::DiskImportOptions {
+                        fs,
+                        make_version: false,
+                        ephemeral: true,
+                    },
+                ),
+            )
+            .await
+            .expect("import_disk on FIFO must not block past 5s deadline")
+            .unwrap_err();
+            assert_eq!(disk_err, Errno::EINVAL, "import_disk({fs:?}) on FIFO");
+        }
+
+        // Graceful drain's work counters must settle immediately without hanging.
+        tokio::time::timeout(deadline, daemon.calls_work.done())
+            .await
+            .expect("calls_work drain must not stall after FIFO import refusal");
+        tokio::time::timeout(deadline, daemon.cleanup_work.done())
+            .await
+            .expect("cleanup_work drain must not stall after FIFO import refusal");
     });
 }
 
