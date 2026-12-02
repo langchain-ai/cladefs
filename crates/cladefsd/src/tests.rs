@@ -2314,6 +2314,107 @@ fn restores_are_of_the_capacity_they_ask_for() {
         CellClient::connect_forked(&socket, dir.path().join("inherited"), version, 0).unwrap();
     assert_eq!((inherited.capacity(), inherited.info().unwrap().capacity), (1 << 24, 1 << 24));
     drop((inherited, restored, client));
+
+    // Review 417 #2589/#2590: restoring an initialized `Kind::Disk` snapshot with a larger
+    // capacity must grow both `OpenCell` capacity and the persisted `BlockDevice` image size.
+    let disk_src = dir.path().join("disk-src");
+    let disk_dst = dir.path().join("disk-restored");
+    let daemon = crate::Daemon::process();
+    let keeping = cladefs_core::host_cell::keeping_on(&daemon.host).unwrap();
+    let disk_version = control(async {
+        use std::sync::Arc;
+        let cell_id = cladefs_core::OpenCell::create_placed_on(
+            &daemon.host,
+            &disk_src,
+            (1 << 24, cladefs_core::CellOf::New(0), None),
+            bucket_cell::cell::Kind::Disk,
+            keeping.clone(),
+        )
+        .await
+        .unwrap();
+        let src = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_src,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping.clone()),
+            )
+            .await
+            .unwrap(),
+        );
+        let init_src = Arc::clone(&src);
+        tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(init_src, None).unwrap();
+            let blocks = block_device::BlockDevice::open(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            blocks.resize(1 << 24).unwrap();
+            blocks.write(0, &vec![0x5au8; 4096]).unwrap();
+            blocks.flush().unwrap();
+        })
+        .await
+        .unwrap();
+        let ver = src.make_version(None).await.unwrap();
+        src.wait_uploaded().await.unwrap();
+        cladefs_core::open_cell::release(src).await;
+        Ok::<_, Errno>(cladefs_core::CellVersion {
+            tenant: cell_id.tenant,
+            cell: cell_id.id,
+            version: ver,
+        })
+    })
+    .unwrap();
+    let restored_disk =
+        CellClient::connect_forked(&socket, &disk_dst, disk_version, 1 << 25).unwrap();
+    assert_eq!(
+        (restored_disk.capacity(), restored_disk.info().unwrap().capacity),
+        (1 << 25, 1 << 25),
+        "disk restore must report grown capacity"
+    );
+    drop(restored_disk);
+    let (disk_size, first_block) = control(async {
+        use std::sync::Arc;
+        // Wait for the daemon's connection teardown to finish releasing `disk_dst`.
+        let _hold = crate::cells::hold_to_write(
+            daemon,
+            &crate::cells::cell_dir_key(&disk_dst),
+            std::sync::Weak::<crate::server::Connection>::new(),
+        )
+        .await
+        .unwrap();
+        let opened = Arc::new(
+            cladefs_core::OpenCell::open_with(
+                &disk_dst,
+                cladefs_core::Opening::keeping_on(daemon.host.clone(), keeping),
+            )
+            .await
+            .unwrap(),
+        );
+        let check = Arc::clone(&opened);
+        let res = tokio::task::spawn_blocking(move || {
+            let dev = cladefs_fs::OpenCellDevice::new(check, None).unwrap();
+            let blocks = block_device::BlockDevice::open_read_only(
+                storage_device::DeviceHolder::new(dev),
+                block_device::Options { max_extent_blocks: 512 },
+            )
+            .unwrap();
+            let size = blocks.size().unwrap();
+            let mut buf = vec![0u8; 4096];
+            blocks.read(0, &mut buf).unwrap();
+            (size, buf)
+        })
+        .await
+        .unwrap();
+        cladefs_core::open_cell::release(opened).await;
+        Ok::<_, Errno>(res)
+    })
+    .unwrap();
+    assert_eq!(
+        disk_size,
+        1 << 25,
+        "persisted BlockDevice size must match grown OPEN_FORK capacity"
+    );
+    assert_eq!(first_block, vec![0x5au8; 4096]);
 }
 
 /// TASK-39.1: a cell whose VM process just went opens at once for another, as a VM restored from
@@ -4731,6 +4832,25 @@ fn restores_into_existing_cells_open_no_unshared_version_of_another_tenant() {
         (Err(Some(Errno::EACCES)), Err(Some(Errno::EACCES))),
         "kept unshared version must still be refused cross-tenant"
     );
+
+    // Review 417 #2594: a denied cross-tenant restore must authorize BEFORE removing any
+    // unfinished destination directory or allocating a new managed cell ID.
+    let unmade_cell = cladefs_core::CellId { tenant: 2, id: 0xfeed };
+    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
+    let unmade_dir = crate::disks::DiskPool::cell_path(&disk, unmade_cell);
+    std::fs::create_dir_all(&unmade_dir).unwrap();
+    let marker = unmade_dir.join("incomplete");
+    std::fs::write(&marker, b"partial").unwrap();
+    assert_eq!(
+        restored(&unmade_cell.to_string()),
+        Err(Some(Errno::EACCES)),
+        "denied cross-tenant restore into unfinished destination must fail EACCES"
+    );
+    assert!(
+        marker.exists(),
+        "denied cross-tenant restore must not remove an unfinished destination directory"
+    );
+    std::fs::remove_dir_all(&unmade_dir).unwrap();
 
     // Positive control: once tenant 1 shares the version, tenant 2's restore into the matching
     // cell succeeds and into the diverging cell returns EEXIST.

@@ -2812,6 +2812,26 @@ impl Connection {
         let opening = self.opening()?;
         let (resolved, effective_how, named_cell) = if let Some(pool) = self.daemon().disk_pool() {
             let req_cell = self.named(path)?;
+            if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
+                let caller_tenant = if req_cell.id != 0 {
+                    Some(req_cell.tenant)
+                } else {
+                    Some(match req_cell.tenant {
+                        0 => tenant,
+                        named => named,
+                    })
+                };
+                // Authorize cross-tenant restores BEFORE allocating a child ID, creating tenant
+                // directories, or touching any destination path (TASK-664, board 2770, review 417
+                // #2594).
+                cells::authorize_cross_tenant_version(
+                    self.daemon(),
+                    cladefs_core::CellId { tenant, id: cell },
+                    version,
+                    caller_tenant,
+                )
+                .await?;
+            }
             if req_cell.id != 0 {
                 (cells::managed_cell_dir(pool, req_cell).await?, how, None)
             } else {
@@ -2905,6 +2925,18 @@ impl Connection {
                 }
             }
         } else {
+            self.tenant.reaches(path)?;
+            if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
+                // Authorize cross-tenant restores BEFORE removing any unfinished destination or
+                // taking holds (TASK-664, board 2770, review 417 #2594).
+                cells::authorize_cross_tenant_version(
+                    self.daemon(),
+                    cladefs_core::CellId { tenant, id: cell },
+                    version,
+                    self.tenant.granted(),
+                )
+                .await?;
+            }
             (path.to_owned(), how, None)
         };
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
@@ -2998,26 +3030,39 @@ impl Connection {
                     (path, self.tenant.granted(), named_cell),
                 )
                 .await?;
-                let open_cell = open_cell_at(daemon, path, None, Some(arena)).await?;
-                deferring.opened();
+                let open_cell = Arc::new(open_cell_at(daemon, path, None, Some(arena)).await?);
                 // Honor a larger requested capacity on the newly forked cell (board 14805, hotbed
-                // question 631); smaller nonzero capacities were already refused before forking.
-                if capacity > 0 {
-                    let current = match open_cell.info() {
-                        Ok(info) => info.capacity,
-                        Err(err) => {
-                            cladefs_core::open_cell::release(Arc::new(open_cell)).await;
-                            return Err(err);
-                        }
-                    };
-                    if capacity > current
-                        && let Err(err) = open_cell.set_capacity(capacity).await
+                // question 631), including initialized `Kind::Disk` `BlockDevice` resize (review
+                // 417 #2589). If resizing fails, release and remove the freshly forked directory
+                // before marking it opened so retries cannot accept an undersized child (review
+                // 417 #2590).
+                if capacity > 0
+                    && let Err(err) = cells::ensure_capacity(&open_cell, capacity).await
+                {
+                    cladefs_core::open_cell::release(open_cell).await;
+                    drop(deferring);
+                    let local = Arc::clone(daemon.host.local());
+                    let cleanup = path.to_owned();
+                    if let Err(cleanup_err) = cells::blocking(move || {
+                        local_cell::remove_cell_dir_on(&local, &cleanup).map_err(|err| {
+                            log::warn!(
+                                "cladefsd: cleaning up failed resized fork at {}: {err:#}",
+                                cleanup.display()
+                            );
+                            Errno::EIO
+                        })
+                    })
+                    .await
                     {
-                        cladefs_core::open_cell::release(Arc::new(open_cell)).await;
-                        return Err(err);
+                        log::warn!(
+                            "cladefsd: failed fork cleanup at {}: {cleanup_err}",
+                            path.display()
+                        );
                     }
+                    return Err(err);
                 }
-                Arc::new(open_cell)
+                deferring.opened();
+                open_cell
             }
             (None, codec::Opening::Create(capacity, kind)) => {
                 let new = cells::New {

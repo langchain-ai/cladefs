@@ -542,7 +542,7 @@ fn shrink_weighted_sync(
     wait: &mut SyncWait<'_>,
 ) {
     for (id, share) in weighted_over_share(daemon, weighted, target) {
-        if daemon.host.slabs().arenas_bytes() <= target {
+        if budget.is_exhausted() || daemon.host.slabs().arenas_bytes() <= target {
             break;
         }
         if let Some(tenant_target) = tenant_shrink_target(daemon, id, share, target)
@@ -554,7 +554,8 @@ fn shrink_weighted_sync(
         }
         wait.service_relief();
     }
-    if daemon.host.slabs().arenas_bytes() > target
+    if !budget.is_exhausted()
+        && daemon.host.slabs().arenas_bytes() > target
         && let Err(err) = shrink_scoped_by_sync(daemon, None, target, scope, budget, wait)
     {
         log::error!("cladefsd: shrinking the daemon's memory to the host's: {err}");
@@ -593,6 +594,9 @@ fn shrink_scoped_by_sync(
     let held = || arenas.iter().map(|arena| slabs.arena_bytes(*arena)).sum::<u64>();
     let in_use = || arenas.iter().map(|arena| slabs.arena_bytes_in_use(*arena)).sum::<u64>();
     for arena in &arenas {
+        if budget.is_exhausted() {
+            break;
+        }
         evict_until_sync(
             daemon,
             Some(*arena),
@@ -617,6 +621,9 @@ fn evict_until_sync(
 ) {
     let slabs = daemon.host.slabs();
     loop {
+        if budget.is_exhausted() {
+            return;
+        }
         let want = deficit().min(MAX_SHRINK_BATCH);
         if want == 0 {
             return;
@@ -693,7 +700,7 @@ async fn shrink_weighted(
     budget: &mut WaitBudget,
 ) {
     for (id, share) in weighted_over_share(daemon, weighted, target) {
-        if daemon.host.slabs().arenas_bytes() <= target {
+        if budget.is_exhausted() || daemon.host.slabs().arenas_bytes() <= target {
             break;
         }
         if let Some(tenant_target) = tenant_shrink_target(daemon, id, share, target)
@@ -703,7 +710,8 @@ async fn shrink_weighted(
             log::error!("cladefsd: shrinking a tenant's memory to its share: {err}");
         }
     }
-    if daemon.host.slabs().arenas_bytes() > target
+    if !budget.is_exhausted()
+        && daemon.host.slabs().arenas_bytes() > target
         && let Err(err) = shrink_scoped_by(daemon, None, target, scope, budget).await
     {
         log::error!("cladefsd: shrinking the daemon's memory to the host's: {err}");
@@ -746,6 +754,7 @@ const POST_DEADLINE_BUDGET: std::time::Duration = std::time::Duration::from_secs
 struct WaitBudget {
     deadline: std::time::Instant,
     post_deadline_left: std::time::Duration,
+    exhausted: bool,
 }
 
 impl WaitBudget {
@@ -753,12 +762,19 @@ impl WaitBudget {
         Self {
             deadline: std::time::Instant::now() + PARKED_WAIT,
             post_deadline_left: POST_DEADLINE_BUDGET,
+            exhausted: false,
         }
+    }
+
+    /// Whether the shared wait budget has already been exhausted (review 417 #2593): once true,
+    /// no further eviction batches may be dispatched in any arena or tenant for this pass.
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Returns `(batch_deadline, is_post_deadline, started)` for the current batch, or `None` if
     /// both `PARKED_WAIT` and `POST_DEADLINE_BUDGET` are exhausted.
-    fn next_batch_deadline(&self) -> Option<(std::time::Instant, bool, std::time::Instant)> {
+    fn next_batch_deadline(&mut self) -> Option<(std::time::Instant, bool, std::time::Instant)> {
         let now = std::time::Instant::now();
         if let Some(left) = self.deadline.checked_duration_since(now)
             && !left.is_zero()
@@ -766,6 +782,7 @@ impl WaitBudget {
             return Some((self.deadline, false, now));
         }
         if self.post_deadline_left.is_zero() {
+            self.exhausted = true;
             return None;
         }
         let grant = self.post_deadline_left.min(POST_DEADLINE_BATCH_WAIT);
@@ -773,7 +790,7 @@ impl WaitBudget {
     }
 
     /// Deducts elapsed post-deadline wait time and returns `true` if the pass should stop because
-    /// the post-deadline budget was exhausted while this batch remained parked.
+    /// the post-deadline budget is now exhausted (review 417 #2593).
     fn account_wait(
         &mut self,
         post_deadline: bool,
@@ -784,7 +801,12 @@ impl WaitBudget {
             return false;
         }
         self.post_deadline_left = self.post_deadline_left.saturating_sub(started.elapsed());
-        still_parked && self.post_deadline_left.is_zero()
+        if self.post_deadline_left.is_zero() {
+            self.exhausted = true;
+            return true;
+        }
+        let _ = still_parked;
+        false
     }
 }
 
@@ -857,6 +879,9 @@ async fn shrink_scoped_by(
     let held = || arenas.iter().map(|arena| slabs.arena_bytes(*arena)).sum::<u64>();
     let in_use = || arenas.iter().map(|arena| slabs.arena_bytes_in_use(*arena)).sum::<u64>();
     for arena in &arenas {
+        if budget.is_exhausted() {
+            break;
+        }
         evict_until(daemon, Some(*arena), scope, || in_use().saturating_sub(target), budget).await;
         slabs.release_spares(Some(*arena));
     }
@@ -878,6 +903,9 @@ async fn evict_until(
     budget: &mut WaitBudget,
 ) {
     loop {
+        if budget.is_exhausted() {
+            return;
+        }
         let want = deficit().min(MAX_SHRINK_BATCH);
         if want == 0 {
             return;

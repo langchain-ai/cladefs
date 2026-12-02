@@ -219,13 +219,8 @@ impl std::fmt::Debug for WindowMemory {
 }
 
 impl WindowMemory {
-    /// A window of `len` bytes, a multiple of [`DAX_WINDOW_ALIGNMENT`], mapped into `vm`'s guest:
-    /// at `at`, where a snapshot the VM is restored from had it, if given.
-    pub(crate) fn new(
-        vm: Arc<dyn WindowVm>,
-        len: u64,
-        at: Option<u64>,
-    ) -> Result<Self, DaxWindowError> {
+    /// Validates `len` and optional guest placement `at` before any side effects (board 14716).
+    pub(crate) fn validate_placement(len: u64, at: Option<u64>) -> Result<(), DaxWindowError> {
         let Ok(len_usize) = usize::try_from(len) else {
             return Err(DaxWindowError::Size(len));
         };
@@ -243,6 +238,17 @@ impl WindowMemory {
                 format!("DAX window [{start:#x}, +{len:#x}) is unaligned or overflows u64").into(),
             ));
         }
+        Ok(())
+    }
+
+    /// A window of `len` bytes, a multiple of [`DAX_WINDOW_ALIGNMENT`], mapped into `vm`'s guest:
+    /// at `at`, where a snapshot the VM is restored from had it, if given.
+    pub(crate) fn new(
+        vm: Arc<dyn WindowVm>,
+        len: u64,
+        at: Option<u64>,
+    ) -> Result<Self, DaxWindowError> {
+        Self::validate_placement(len, at)?;
         let start = vm.reserve(len, at).map_err(DaxWindowError::GuestAddresses)?;
         let guest = Reservation { vm: vm.clone(), start, len };
         if start.checked_add(len).is_none() {

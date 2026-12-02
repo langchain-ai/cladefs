@@ -635,11 +635,81 @@ pub(super) fn capacity(open_cell: &OpenCell) -> Result<(u64, u64), Errno> {
     Ok((info.capacity, info.capacity - info.available))
 }
 
-/// Sets `open_cell`'s capacity to `capacity` bytes. For a closed `Kind::Disk` cell whose
-/// `BlockDevice` image is already initialized (`size > 0`), also grows and flushes the
-/// `BlockDevice` root so the next VM (or fork/version) sees the grown disk size.
+/// Sets `held`'s capacity to `capacity` bytes (disk-aware via [`set_open_capacity`]).
 async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> {
-    let open_cell = &held.open_cell;
+    set_open_capacity(&held.open_cell, capacity).await
+}
+
+/// Reads the persisted `BlockDevice` size of an open `Kind::Disk` cell read-only, returning `0`
+/// if its root is empty (uninitialized image) or holds a non-`CLADEBLK` raw extent-store root.
+async fn read_disk_image_size(open_cell: &Arc<OpenCell>) -> Result<u64, Errno> {
+    let root = open_cell.root().map_err(|err| {
+        log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
+        err
+    })?;
+    if !root.starts_with(b"CLADEBLK") {
+        return Ok(0);
+    }
+    let cell = Arc::clone(open_cell);
+    blocking(move || {
+        let device = cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
+            log::error!("cladefsd: opening disk cell {} for resize: {err:#}", cell.cell());
+            Errno::EIO
+        })?;
+        let blocks = block_device::BlockDevice::open_read_only(
+            storage_device::DeviceHolder::new(device),
+            block_device::Options { max_extent_blocks: 512 },
+        )
+        .map_err(|err| {
+            log::error!(
+                "cladefsd: opening disk cell {}'s image read-only for resize: {err:#}",
+                cell.cell()
+            );
+            Errno::EIO
+        })?;
+        blocks.size().map_err(|err| {
+            log::error!("cladefsd: reading disk cell {}'s size: {err:#}", cell.cell());
+            Errno::EIO
+        })
+    })
+    .await
+}
+
+/// Ensures an opened/restored cell honors a nonzero requested `capacity` (board 14805, review 417
+/// #2589/#2590): refuses shrinks (`EINVAL`), grows both cell capacity and any initialized
+/// `Kind::Disk` `BlockDevice` image when `capacity` is larger, and is a no-op when already exact.
+pub(super) async fn ensure_capacity(open_cell: &Arc<OpenCell>, capacity: u64) -> Result<(), Errno> {
+    let cell_cap = open_cell.info()?.capacity;
+    if capacity < cell_cap {
+        return Err(Errno::EINVAL);
+    }
+    if open_cell.kind() == Some(Kind::Disk) {
+        let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
+        if !capacity.is_multiple_of(align) {
+            return Err(Errno::EINVAL);
+        }
+        let disk_size = read_disk_image_size(open_cell).await?;
+        if disk_size > capacity {
+            return Err(Errno::EINVAL);
+        }
+        if cell_cap == capacity && (disk_size == 0 || disk_size == capacity) {
+            return Ok(());
+        }
+        return set_open_capacity(open_cell, capacity).await;
+    }
+    if capacity > cell_cap {
+        open_cell.set_capacity(capacity).await?;
+    }
+    Ok(())
+}
+
+/// Sets `open_cell`'s capacity to `capacity` bytes. For a `Kind::Disk` cell whose `BlockDevice`
+/// image is already initialized (`size > 0`), also grows and flushes the `BlockDevice` root so the
+/// next VM (or fork/version) sees the grown disk size.
+pub(super) async fn set_open_capacity(
+    open_cell: &Arc<OpenCell>,
+    capacity: u64,
+) -> Result<(), Errno> {
     if open_cell.kind() == Some(Kind::Disk) {
         let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
         if capacity == 0 || !capacity.is_multiple_of(align) {
@@ -649,44 +719,7 @@ async fn set_capacity(held: &Arc<HeldCell>, capacity: u64) -> Result<(), Errno> 
         // (`root.is_empty()`) `Kind::Disk` cell never commits a `CLADEBLK` root and rejected
         // shrinks (`ENOTSUP`) / public-cell grows (`EPERM`) never trigger recovery, orphan frees,
         // or flushes (board 15626).
-        let root_empty = open_cell
-            .root()
-            .map_err(|err| {
-                log::error!("cladefsd: reading disk cell {}'s root: {err}", open_cell.cell());
-                err
-            })?
-            .is_empty();
-        let current = if root_empty {
-            0
-        } else {
-            let cell = Arc::clone(open_cell);
-            blocking(move || {
-                let device =
-                    cladefs_fs::OpenCellDevice::new(cell.clone(), None).map_err(|err| {
-                        log::error!(
-                            "cladefsd: opening disk cell {} for resize: {err:#}",
-                            cell.cell()
-                        );
-                        Errno::EIO
-                    })?;
-                let blocks = block_device::BlockDevice::open_read_only(
-                    storage_device::DeviceHolder::new(device),
-                    block_device::Options { max_extent_blocks: 512 },
-                )
-                .map_err(|err| {
-                    log::error!(
-                        "cladefsd: opening disk cell {}'s image read-only for resize: {err:#}",
-                        cell.cell()
-                    );
-                    Errno::EIO
-                })?;
-                blocks.size().map_err(|err| {
-                    log::error!("cladefsd: reading disk cell {}'s size: {err:#}", cell.cell());
-                    Errno::EIO
-                })
-            })
-            .await?
-        };
+        let current = read_disk_image_size(open_cell).await?;
         if current > capacity {
             return Err(Errno::ENOTSUP);
         }
@@ -1210,6 +1243,36 @@ fn version_dir(daemon: &Daemon, cell: CellId, version: u64) -> Result<PathBuf, E
     Ok(cladefs_core::host_cell::version_dir(cell, version, None))
 }
 
+/// Authorizes a cross-tenant restore/fork against the immutable bucket head BEFORE touching any
+/// kept cache entry, syncing victim writers, waiting for victim closes, allocating a child ID, or
+/// mutating host directories (TASK-664, board 2770, review 417 #2594). Returns `Ok(None)` for
+/// same-tenant requests, `Ok(Some(head))` for an authorized shared cross-tenant version, and
+/// `Err(Errno::EACCES)` for any missing cell, un-uploaded local version, or unshared version.
+pub(super) async fn authorize_cross_tenant_version(
+    daemon: &Arc<Daemon>,
+    cell: CellId,
+    version: u64,
+    tenant: Option<u64>,
+) -> Result<Option<bucket_cell::layout::Head>, Errno> {
+    if !tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant)) {
+        return Ok(None);
+    }
+    let bucket = daemon_bucket_on(daemon)?;
+    let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
+        .await
+        .ok_or(Errno::ECONNABORTED)?;
+    let Some(object) = found.map_err(|_| Errno::EIO)? else {
+        return Err(Errno::EACCES);
+    };
+    let Some(named) = object.version(version) else {
+        return Err(Errno::EACCES);
+    };
+    if !named.shared {
+        return Err(Errno::EACCES);
+    }
+    Ok(Some(object))
+}
+
 /// cladefs: the directory the version `version` of `cell` is kept open in for forks here, for a fork
 /// into a cell of `tenant`'s (`None`: of `cell`'s tenant). A version its cell's head doesn't name
 /// (`ENOENT`), or another tenant's not shared with `tenant` (`EACCES`), is refused before anything
@@ -1222,30 +1285,7 @@ async fn opened_version(
     tenant: Option<u64>,
 ) -> Result<PathBuf, Errno> {
     let capacity = capacity.max(OpenCell::BLOCK_SIZE as u64);
-    let crossing = tenant.is_some_and(|tenant| bucket_cell::layout::crosses(cell, tenant));
-    let mut preloaded_head = None;
-    if crossing {
-        // Cross-tenant restore/fork: authorize against the immutable bucket head BEFORE touching
-        // any kept cache entry, syncing the victim's live writers, waiting for victim closes, or
-        // mutating host directories (TASK-664, board 2770). A version can only become shared via
-        // `share_version`, which writes `named.shared = true` directly to the bucket head; any
-        // missing cell, un-uploaded local version, or unshared version returns `EACCES` without
-        // leaking existence or triggering victim I/O.
-        let bucket = daemon_bucket_on(daemon)?;
-        let found = cladefs_core::caller::until_gone(bucket_cell::head::get(&*bucket, cell))
-            .await
-            .ok_or(Errno::ECONNABORTED)?;
-        let Some(object) = found.map_err(|_| Errno::EIO)? else {
-            return Err(Errno::EACCES);
-        };
-        let Some(named) = object.version(version) else {
-            return Err(Errno::EACCES);
-        };
-        if !named.shared {
-            return Err(Errno::EACCES);
-        }
-        preloaded_head = Some(object);
-    }
+    let preloaded_head = authorize_cross_tenant_version(daemon, cell, version, tenant).await?;
     let dir = version_dir(daemon, cell, version)?;
     let key = cell_dir_key(&dir);
     // Fast path: if the version store is already kept open, its directory exists and is made
@@ -1544,72 +1584,78 @@ pub(super) async fn fork_ephemeral_of_version(
 }
 
 /// cladefs: `Ok` if `open_cell`, at a restore's `path` already on `daemon`, holds what the version
-/// `version` of `cell` does ([`OpenCell::holds_what`]). Authorizes cross-tenant restores via
-/// `tenant` before opening or recovering the version (TASK-664, board 2770).
-pub(super) async fn at_version<S>(
+/// `version` of `cell` does ([`OpenCell::holds_what`]) and satisfies any nonzero requested
+/// `capacity`. Authorizes cross-tenant restores via `tenant` before opening or recovering the
+/// version (TASK-664, board 2770, review 417 #2590).
+pub(super) async fn at_version(
     daemon: &Arc<Daemon>,
     (cell, version): (CellId, u64),
     capacity: u64,
     tenant: Option<u64>,
     path: &Path,
-    open_cell: &Arc<S>,
-) -> Result<(), Errno>
-where
-    S: Borrow<OpenCell> + Send + Sync + 'static,
-{
+    open_cell: &Arc<OpenCell>,
+) -> Result<(), Errno> {
     // The snapshotted cell itself: its commits uploaded first, the version's among them, as a
     // version is local as it is made and uploaded behind.
-    if (**open_cell).borrow().cell() == cell {
+    if open_cell.cell() == cell {
         cladefs_core::caller::until_gone(uploaded(open_cell))
             .await
             .ok_or(Errno::ECONNABORTED)??;
     }
     let (_, kept, _) = kept_version(daemon, (cell, version), capacity, tenant).await?;
-    let holds = (**open_cell).borrow().holds_what(&kept.open_cell);
+    let holds = open_cell.holds_what(&kept.open_cell);
     release_held(kept).await;
-    if holds? {
-        return Ok(());
+    if !holds? {
+        log::warn!(
+            "cladefsd: refusing a restore of version {version} of {cell} into {}: written since, \
+             it holds another state than the snapshot's",
+            path.display()
+        );
+        return Err(Errno::EEXIST);
     }
-    log::warn!(
-        "cladefsd: refusing a restore of version {version} of {cell} into {}: written since, it \
-         holds another state than the snapshot's",
-        path.display()
-    );
-    Err(Errno::EEXIST)
+    if capacity > 0 {
+        ensure_capacity(open_cell, capacity).await?;
+    }
+    Ok(())
 }
 
 /// cladefs: forks the kept cell at `from` to `path` on `daemon`, once. Refuses a nonzero
-/// `capacity` smaller than the version's own capacity before creating anything on disk (board
-/// 14805, hotbed question 631).
+/// `capacity` smaller than the version's own capacity (or misaligned for `Kind::Disk`) before
+/// creating anything on disk (board 14805, hotbed question 631), and routes source read failures
+/// through `let_go_failed` so retries reopen a clean kept cell (review 417 #2591).
 async fn fork_kept(
     daemon: &Arc<Daemon>,
     (from, kept, opened): (PathBuf, Arc<HeldCell>, Opened),
     capacity: u64,
     (path, tenant, named): (&Path, Option<u64>, Option<CellId>),
 ) -> (Result<(), Errno>, Opened) {
-    if capacity > 0 {
-        let source_capacity = match kept.open_cell.info() {
-            Ok(info) => info.capacity,
-            Err(errno) => {
-                release_held(kept).await;
-                return (Err(errno), opened);
-            }
-        };
-        if capacity < source_capacity {
-            release_held(kept).await;
-            return (Err(Errno::EINVAL), opened);
-        }
-    }
     let from = from.as_path();
-    // A new cell of `tenant`'s, or of the kept cell's tenant's (TASK-364).
-    let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
     let failed = Arc::downgrade(&kept);
-    // cladefs: awaited, its disk work off the runtime's threads (TASK-685.3).
-    let forked = match named {
-        Some(cell) => kept.open_cell.fork_into(path, cell).await,
-        None => kept.open_cell.fork(path, tenant).await.map(drop),
+    let forked = async {
+        if capacity > 0 {
+            let source_capacity = kept.open_cell.info()?.capacity;
+            if capacity < source_capacity {
+                return Err(Errno::EINVAL);
+            }
+            if kept.open_cell.kind() == Some(Kind::Disk) {
+                let align = cladefs_core::pages::page_size().max(u64::from(OpenCell::BLOCK_SIZE));
+                if !capacity.is_multiple_of(align) {
+                    return Err(Errno::EINVAL);
+                }
+            }
+        }
+        // A new cell of `tenant`'s, or of the kept cell's tenant's (TASK-364).
+        let tenant = tenant.unwrap_or(kept.open_cell.cell().tenant);
+        // cladefs: awaited, its disk work off the runtime's threads (TASK-685.3).
+        match named {
+            Some(cell) => kept.open_cell.fork_into(path, cell).await,
+            None => kept.open_cell.fork(path, tenant).await.map(drop),
+        }
+        .map_err(|err| {
+            errno_of(format_args!("forking {} to {}", from.display(), path.display()), err)
+        })
     }
-    .map_err(|err| errno_of(format_args!("forking {} to {}", from.display(), path.display()), err));
+    .await;
     release_held(kept).await;
     if forked.is_err_and(cell_at_fault) {
         let_go_failed(daemon, &cell_dir_key(from), failed).await;
