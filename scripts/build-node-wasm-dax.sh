@@ -10,7 +10,8 @@
 # Upstream base commit and patch series live in `crates/cladefs_node_dax/patches/node/`.
 # Applying patches via an in-index git tree keeps unchanged source timestamps intact so re-running
 # after editing a patch performs an incremental Ninja rebuild rather than recompiling V8 from
-# scratch.
+# scratch. To edit the patch series in place (instead of editing `.patch` files by hand), use
+# `scripts/node-wasm-dax-patch.sh`.
 #
 # Usage:
 #   scripts/build-node-wasm-dax.sh [options]
@@ -19,8 +20,9 @@
 #   --jobs N        Parallel compile jobs (or set CLADEFS_NODE_JOBS)
 #   --test          Run Node's `test/wasm-dax/test-wasm-dax.mjs` (default + stress flags) after build
 #   --patch-only    Clone/fetch BASE and apply patches into target/node-wasm-dax/src without building
+#   --dirty         Build the current checkout in target/node-wasm-dax/src as-is (for patch editing)
 #   --reconfigure   Re-run `./configure` even if `out/Release` already exists
-#   --force         Rebuild even if `target/node-wasm-dax/out/node` matches the current patch key
+#   --force         Rebuild even if cached, and discard unexported edits in target/node-wasm-dax/src
 #   --clean         Remove `target/node-wasm-dax` and exit
 #   -h, --help      Show this help
 #
@@ -39,6 +41,7 @@ upstream_repo=${CLADEFS_NODE_REPO:-https://github.com/nodejs/node.git}
 jobs=${CLADEFS_NODE_JOBS:-}
 run_tests=0
 patch_only=0
+dirty_mode=0
 reconfigure=0
 force=0
 clean=0
@@ -64,6 +67,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --patch-only)
             patch_only=1
+            shift
+            ;;
+        --dirty)
+            dirty_mode=1
             shift
             ;;
         --reconfigure)
@@ -96,6 +103,11 @@ if [[ $clean -eq 1 ]]; then
     exit 0
 fi
 
+if [[ $dirty_mode -eq 1 && $patch_only -eq 1 ]]; then
+    echo "error: --dirty and --patch-only cannot be combined" >&2
+    exit 2
+fi
+
 if [[ -z $jobs ]]; then
     if command -v nproc >/dev/null 2>&1; then
         jobs=$(nproc)
@@ -122,9 +134,10 @@ src="$work/src"
 out_dir="$work/out"
 out_bin="$out_dir/node"
 key_file="$out_dir/.key"
+tree_file="$out_dir/.tree"
 
 # Fast path: already built for this exact BASE + patch series + host OS/arch.
-if [[ $patch_only -eq 0 && $force -eq 0 && $reconfigure -eq 0 && -x $out_bin && -f $key_file ]]; then
+if [[ $dirty_mode -eq 0 && $patch_only -eq 0 && $force -eq 0 && $reconfigure -eq 0 && -x $out_bin && -f $key_file ]]; then
     if [[ $(cat "$key_file") == "$key" ]]; then
         if [[ $run_tests -eq 1 ]]; then
             echo "[node-wasm-dax] Using cached build ($key); running V8 DAX tests..." >&2
@@ -141,55 +154,121 @@ mkdir -p "$work"
 
 ngit() { git -C "$src" "$@"; }
 
-# 1. Clone/fetch exact upstream BASE commit into target/node-wasm-dax/src.
-if [[ ! -d $src/.git ]]; then
-    echo "[node-wasm-dax] Initializing $src and fetching upstream $base_sha from $upstream_repo..." >&2
-    mkdir -p "$src"
-    ngit init -q
-    ngit remote add origin "$upstream_repo"
-fi
+if [[ $dirty_mode -eq 1 ]]; then
+    if [[ ! -d $src/.git ]]; then
+        echo "error: $src does not exist yet; run 'scripts/node-wasm-dax-patch.sh init' first" >&2
+        exit 1
+    fi
+    echo "[node-wasm-dax] Building current checkout in $src (--dirty, HEAD=$(ngit rev-parse --short HEAD))..." >&2
+else
+    # 1. Clone/fetch exact upstream BASE commit into target/node-wasm-dax/src.
+    if [[ ! -d $src/.git ]]; then
+        echo "[node-wasm-dax] Initializing $src and fetching upstream $base_sha from $upstream_repo..." >&2
+        mkdir -p "$src"
+        ngit init -q
+        ngit remote add origin "$upstream_repo"
+    fi
 
-if ! ngit cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
-    ngit remote set-url origin "$upstream_repo"
-    echo "[node-wasm-dax] Fetching shallow commit $base_sha from $upstream_repo..." >&2
-    ngit fetch --depth 1 origin "$base_sha" >&2
-fi
+    if ! ngit cat-file -e "${base_sha}^{commit}" 2>/dev/null; then
+        ngit remote set-url origin "$upstream_repo"
+        echo "[node-wasm-dax] Fetching shallow commit $base_sha from $upstream_repo..." >&2
+        ngit fetch --depth 1 origin "$base_sha" >&2
+    fi
 
-# 2. Deterministically build the patched series commit in a temporary git index, then check it out
-#    so unchanged files keep their mtime and Ninja builds incrementally.
-echo "[node-wasm-dax] Applying ${#patches[@]} patch(es) onto $base_sha..." >&2
-export GIT_AUTHOR_NAME="The cladefs Authors"
-export GIT_AUTHOR_EMAIL="cladefs@echophase.com"
-export GIT_COMMITTER_NAME=$GIT_AUTHOR_NAME
-export GIT_COMMITTER_EMAIL=$GIT_AUTHOR_EMAIL
-export GIT_AUTHOR_DATE="2026-01-01T00:00:00Z"
-export GIT_COMMITTER_DATE="2026-01-01T00:00:00Z"
+    # Record a stable ref for upstream BASE so `git diff cladefs-base` / `git rebase -i cladefs-base` work.
+    ngit update-ref refs/cladefs/base "$base_sha"
+    ngit tag -f cladefs-base "$base_sha" >/dev/null
 
-index="$work/series-index.$$"
-trap 'rm -f "$index"' EXIT
-series=$base_sha
-GIT_INDEX_FILE=$index ngit read-tree "$series"
+    # Refuse to silently clobber uncommitted changes or unexported local commits unless --force.
+    if [[ $force -eq 0 ]] && ngit rev-parse -q --verify HEAD >/dev/null 2>&1; then
+        dirty_status=$(ngit status --porcelain --untracked-files=no)
+        if [[ -n $dirty_status ]]; then
+            echo "error: $src has uncommitted changes:" >&2
+            printf '%s\n' "$dirty_status" >&2
+            echo "hint: use 'scripts/node-wasm-dax-patch.sh build' to build as-is, commit + 'scripts/node-wasm-dax-patch.sh export', or pass --force to discard." >&2
+            exit 1
+        fi
+        prev_applied=$(ngit rev-parse -q --verify refs/cladefs/applied-series 2>/dev/null || true)
+        cur_head=$(ngit rev-parse HEAD)
+        if [[ -n $prev_applied && $cur_head != "$prev_applied" ]]; then
+            cur_tree=$(ngit rev-parse "HEAD^{tree}")
+            prev_tree=$(ngit rev-parse "${prev_applied}^{tree}")
+            if [[ $cur_tree != "$prev_tree" ]]; then
+                echo "error: $src has local commits not exported to $patch_dir (HEAD=$(ngit rev-parse --short HEAD))" >&2
+                echo "hint: run 'scripts/node-wasm-dax-patch.sh export', 'scripts/node-wasm-dax-patch.sh build', or pass --force to discard." >&2
+                exit 1
+            fi
+        fi
+    fi
 
-for patch in "${patches[@]}"; do
-    echo "  + $(basename "$patch")" >&2
-    GIT_INDEX_FILE=$index ngit apply --cached "$patch"
-    tree=$(GIT_INDEX_FILE=$index ngit write-tree)
-    subject=$(sed -n 's/^Subject: \(\[PATCH[^]]*\] \)\{0,1\}//p' "$patch" | head -n 1)
-    [[ -n $subject ]] || subject="Apply $(basename "$patch")"
-    series=$(printf '%s\n' "$subject" | ngit commit-tree "$tree" -p "$series")
-done
-rm -f "$index"
+    # 2. Deterministically build the patched series commit in a temporary git index, preserving
+    #    full commit messages and authorship, then check it out so unchanged files keep their
+    #    mtime and Ninja builds incrementally.
+    echo "[node-wasm-dax] Applying ${#patches[@]} patch(es) onto $base_sha..." >&2
+    tmp_dir="$work/series-tmp.$$"
+    mkdir -p "$tmp_dir"
+    trap 'rm -rf "$tmp_dir"' EXIT
+    index="$tmp_dir/index"
+    series=$base_sha
+    GIT_INDEX_FILE=$index ngit read-tree "$series"
 
-# Switch HEAD to the deterministic patched tree without clobbering `out/` build artifacts.
-current_head=$(ngit rev-parse HEAD 2>/dev/null || true)
-if [[ $current_head != "$series" ]]; then
-    ngit checkout -q -f -B feat/v8-wasm-dax-bounds-check "$series"
-fi
-echo "[node-wasm-dax] Patched tree ready at $src (HEAD=$(ngit rev-parse --short HEAD))" >&2
+    for patch in "${patches[@]}"; do
+        echo "  + $(basename "$patch")" >&2
+        stripped="$tmp_dir/stripped.patch"
+        msg_file="$tmp_dir/msg"
+        diff_file="$tmp_dir/diff"
+        info_file="$tmp_dir/info"
 
-if [[ $patch_only -eq 1 ]]; then
-    echo "$src"
-    exit 0
+        # Strip leading BSD license comment lines before handing to git mailinfo / git apply.
+        awk 'BEGIN{lead=1} lead && /^#/ {next} {lead=0; print}' "$patch" > "$stripped"
+        git mailinfo "$msg_file" "$diff_file" < "$stripped" > "$info_file"
+
+        author_name=$(sed -n 's/^Author: //p' "$info_file" | head -n 1)
+        author_email=$(sed -n 's/^Email: //p' "$info_file" | head -n 1)
+        author_date=$(sed -n 's/^Date: //p' "$info_file" | head -n 1)
+        subject=$(sed -n 's/^Subject: //p' "$info_file" | head -n 1)
+
+        [[ -n $author_name ]] || author_name="The cladefs Authors"
+        [[ -n $author_email ]] || author_email="cladefs@echophase.com"
+        [[ -n $author_date ]] || author_date="2026-01-01T00:00:00Z"
+        [[ -n $subject ]] || subject="Apply $(basename "$patch")"
+
+        GIT_INDEX_FILE=$index ngit apply --cached "$patch"
+        tree=$(GIT_INDEX_FILE=$index ngit write-tree)
+
+        full_msg="$tmp_dir/full_msg"
+        if [[ -s $msg_file ]]; then
+            printf '%s\n\n' "$subject" > "$full_msg"
+            cat "$msg_file" >> "$full_msg"
+        else
+            printf '%s\n' "$subject" > "$full_msg"
+        fi
+
+        series=$(
+            GIT_AUTHOR_NAME="$author_name" \
+            GIT_AUTHOR_EMAIL="$author_email" \
+            GIT_AUTHOR_DATE="$author_date" \
+            GIT_COMMITTER_NAME="The cladefs Authors" \
+            GIT_COMMITTER_EMAIL="cladefs@echophase.com" \
+            GIT_COMMITTER_DATE="2026-01-01T00:00:00Z" \
+            ngit commit-tree "$tree" -p "$series" < "$full_msg"
+        )
+    done
+    rm -rf "$tmp_dir"
+    trap - EXIT
+
+    # Switch HEAD to the deterministic patched tree without clobbering `out/` build artifacts.
+    current_head=$(ngit rev-parse HEAD 2>/dev/null || true)
+    if [[ $current_head != "$series" || $force -eq 1 ]]; then
+        ngit checkout -q -f -B feat/v8-wasm-dax-bounds-check "$series"
+    fi
+    ngit update-ref refs/cladefs/applied-series "$series"
+    echo "[node-wasm-dax] Patched tree ready at $src (HEAD=$(ngit rev-parse --short HEAD))" >&2
+
+    if [[ $patch_only -eq 1 ]]; then
+        echo "$src"
+        exit 0
+    fi
 fi
 
 # 3. Configure and build Node.js (preferring Ninja for fast incremental rebuilds).
@@ -245,7 +324,18 @@ tmp_out="$out_bin.tmp.$$"
 rm -f "$tmp_out"
 ln "$built_bin" "$tmp_out" 2>/dev/null || cp "$built_bin" "$tmp_out"
 mv -f "$tmp_out" "$out_bin"
-printf '%s\n' "$key" > "$key_file"
+
+if [[ $dirty_mode -eq 1 ]]; then
+    if [[ -z $(ngit status --porcelain --untracked-files=no) ]]; then
+        printf '%s\n' "$(ngit rev-parse "HEAD^{tree}")" > "$tree_file"
+    else
+        rm -f "$tree_file"
+    fi
+    printf 'dirty\n' > "$key_file"
+else
+    printf '%s\n' "$(ngit rev-parse "HEAD^{tree}")" > "$tree_file"
+    printf '%s\n' "$key" > "$key_file"
+fi
 
 if [[ $run_tests -eq 1 ]]; then
     echo "[node-wasm-dax] Running V8 memory64 DAX test suite..." >&2
