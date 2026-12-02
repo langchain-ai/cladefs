@@ -73,7 +73,9 @@ connected VMs' anonymous RAM under one MGLRU + swap aging clock:
   (or `[memory].vm_cgroup_delegated = true` when VM cgroups
   are delegated to `cladefsd`'s user). Run `cladefsd --config /etc/cladefs/cladefs.toml --setup-host`
   as root (`ExecStartPre=+`) to enable MGLRU, set `lru_gen/min_ttl_ms=1000`, and provision zstd
-  zram swap sized to `[memory].floor` automatically.
+  zram swap sized to `MemTotal` (at least `[memory].floor`) automatically. Run
+  `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` to verify a live VM's cgroup v2 isolation,
+  PSI, `memory.swap.max` headroom, and `memory.reclaim` permissions.
 - **Cold-slab harvesting:** a budgeted background worker polls `cachestat(2)` outside extent
   locks and harvests individual parts MGLRU has completely paged out to swap on two consecutive
   scans (never during thrashing).

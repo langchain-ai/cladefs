@@ -182,7 +182,7 @@ fn main() -> anyhow::Result<()> {
     }
     let config_path = config_path.context(
         "usage: cladefsd --config PATH [--token N] | cladefsd --setup-host [--config PATH] | \
-         cladefsd --doctor [--config PATH | MEMORY_BYTES] (or set CLADEFS_CONFIG=PATH)",
+         cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>] (or set CLADEFS_CONFIG=PATH)",
     )?;
     let mut cfg =
         cladefs_config::Config::from_toml_file(&config_path).map_err(anyhow::Error::msg)?;
@@ -298,13 +298,34 @@ fn setup_host(floor: Option<u64>) -> anyhow::Result<()> {
 }
 
 #[cfg(not(madsim))]
-/// `cladefsd --doctor [--config PATH | MEMORY_BYTES]`: the host's limits and kernel features, as
-/// the daemon checks them as it starts (`cladefsd::doctor`, board 14217), printed, the daemon
-/// started not: a memory size given, or a config fixing `[memory].bytes`, skips the memory
-/// governor's prerequisites. Fails if the daemon would refuse to start.
+/// `cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]`: the host's limits
+/// and kernel features, as the daemon checks them as it starts (`cladefsd::doctor`, board 14217),
+/// printed, the daemon started not: a memory size given, or a config fixing `[memory].bytes`,
+/// skips the memory governor's prerequisites. When `--vm` is given, also verifies that a live VM
+/// process or cgroup v2 leaf is isolated, has swap headroom and observable PSI, and is writable by
+/// `cladefsd` for proactive TMO `memory.reclaim`. Fails if the daemon would refuse to start or any
+/// required VM TMO check fails.
 fn doctor(args: &[String]) -> anyhow::Result<()> {
     use anyhow::Context as _;
-    let needs = match args {
+    let mut vm_target: Option<&str> = None;
+    let mut rest: Vec<&str> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--vm" {
+            let target = args.get(i + 1).context(
+                "usage: cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]",
+            )?;
+            vm_target = Some(target.as_str());
+            i += 2;
+        } else if let Some(target) = args[i].strip_prefix("--vm=") {
+            vm_target = Some(target);
+            i += 1;
+        } else {
+            rest.push(args[i].as_str());
+            i += 1;
+        }
+    }
+    let needs = match rest.as_slice() {
         [] => match std::env::var_os(cladefs_config::CONFIG_ENV).filter(|v| !v.is_empty()) {
             Some(path) => {
                 let cfg = cladefs_config::Config::from_toml_file(std::path::Path::new(&path))
@@ -321,7 +342,7 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
                 vm_cgroup_delegated: false,
             },
         },
-        [flag, path] if flag == "--config" || flag == "-c" => {
+        [flag, path] if *flag == "--config" || *flag == "-c" => {
             let cfg = cladefs_config::Config::from_toml_file(std::path::Path::new(path))
                 .map_err(anyhow::Error::msg)?;
             cladefs::cladefsd::doctor::Needs {
@@ -348,15 +369,26 @@ fn doctor(args: &[String]) -> anyhow::Result<()> {
                 vm_cgroup_delegated: false,
             }
         }
-        _ => anyhow::bail!("usage: cladefsd --doctor [--config PATH | MEMORY_BYTES]"),
+        _ => anyhow::bail!(
+            "usage: cladefsd --doctor [--config PATH | MEMORY_BYTES] [--vm <PID|CGROUP_PATH>]"
+        ),
     };
     // As a boot raises it first (libcladefs).
     cladefs::cladefsd::raise_open_files_limit().context("raising the limit of open files")?;
-    let report = cladefs::cladefsd::doctor::examine(needs);
-    print!("{report}");
-    match report.refusal() {
-        Some(refused) => anyhow::bail!("the extent daemon would refuse to start: {refused}"),
-        None => Ok(()),
+    let host_report = cladefs::cladefsd::doctor::examine(needs);
+    print!("{host_report}");
+    let vm_refusal = if let Some(target) = vm_target {
+        let vm_report = cladefs::cladefsd::doctor::examine_vm(target);
+        print!("{vm_report}");
+        vm_report.refusal()
+    } else {
+        None
+    };
+    match (host_report.refusal(), vm_refusal) {
+        (Some(h), Some(v)) => anyhow::bail!("host and VM checks failed: {h}; {v}"),
+        (Some(h), None) => anyhow::bail!("the extent daemon would refuse to start: {h}"),
+        (None, Some(v)) => anyhow::bail!("VM TMO cgroup check failed: {v}"),
+        (None, None) => Ok(()),
     }
 }
 

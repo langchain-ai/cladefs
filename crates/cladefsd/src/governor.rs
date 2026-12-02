@@ -384,7 +384,7 @@ pub fn memory_sample() -> std::io::Result<MemorySample> {
 /// Reads and parses a Linux PSI file (`/proc/pressure/memory` or `<cgroup>/memory.pressure`).
 /// Missing or unsupported PSI (kernels without `CONFIG_PSI`) returns `None`.
 #[cfg(target_os = "linux")]
-fn read_psi(path: &std::path::Path) -> Option<MemoryPressure> {
+pub(crate) fn read_psi(path: &std::path::Path) -> Option<MemoryPressure> {
     // Missing or unsupported PSI on kernels without CONFIG_PSI (or restricted cgroups): fall back
     // to watermark-based governance rather than failing the governor tick.
     let text = std::fs::read_to_string(path).ok()?;
@@ -584,14 +584,21 @@ pub const VM_RECLAIM_PSI_LIMIT_BPS: u32 = 100;
 pub const VM_RECLAIM_MIN_SWAP_FREE: u64 = 256 << 20;
 
 /// Maximum total bytes requested across all VM cgroups in one 1-second proactive reclaim pass
-/// (128 MiB/s), further bounded by the current host headroom deficit (`headroom - available`).
-pub const VM_RECLAIM_PASS_MAX: u64 = 128 << 20;
+/// (512 MiB/s), further bounded by the current host watermark deficit (`watermark - available`).
+/// Sized so rapid multi-VM spawn bursts compress cold guest pages into zram before `allowance()`
+/// trips `host full`.
+pub const VM_RECLAIM_PASS_MAX: u64 = 512 << 20;
 
 /// Maximum bytes requested per VM cgroup per proactive reclaim pass (64 MiB/s).
 pub const VM_RECLAIM_STEP_MAX: u64 = 64 << 20;
 
 /// Minimum non-zero reclaim step worth writing to `memory.reclaim` (4 MiB).
 pub const VM_RECLAIM_STEP_MIN: u64 = 4 << 20;
+
+/// Resident memory floor per VM cgroup below which proactive TMO reclaim stops (32 MiB): leaves
+/// the active guest kernel + agent hot working set uncompressed in RAM and avoids continuous
+/// re-reclaim CPU churn once cold pages have already moved to zram.
+pub const VM_RECLAIM_MIN_RESIDENT: u64 = 32 << 20;
 
 /// Minimum interval between budgeted background `cachestat(2)` cold-part harvesting scans.
 #[cfg(all(target_os = "linux", not(madsim)))]
@@ -628,8 +635,19 @@ pub fn vm_reclaim_swap_reserve(host_swap_total: u64) -> u64 {
     (host_swap_total / 8).max(VM_RECLAIM_MIN_SWAP_FREE)
 }
 
+/// Host `MemAvailable` watermark below which proactive TMO VM `memory.reclaim` nudges cold guest
+/// pages into swap/zram: equals `headroom` when `cladefsd` already holds at least
+/// `floor + floor / 4`, and rises by the remaining `floor` exit-band deficit when `held` is
+/// smaller (such as high-density shared-DAX hosts where many VMs share one rootfs) so cold VM
+/// pages are compressed into zram before `allowance()` trips `host full`.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn vm_reclaim_watermark(headroom: u64, floor: u64, held: u64) -> u64 {
+    let floor_exit_band = floor.saturating_add(floor / 4);
+    headroom.saturating_add(floor_exit_band.saturating_sub(held))
+}
+
 /// Total bytes proactive VM reclaim may request in one 1-second pass: bounded by the current
-/// headroom deficit (`headroom - host_available`) and [`VM_RECLAIM_PASS_MAX`].
+/// watermark deficit (`watermark - host_available`) and [`VM_RECLAIM_PASS_MAX`].
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub fn vm_reclaim_pass_budget(headroom: u64, host_available: u64) -> u64 {
     let deficit = headroom.saturating_sub(host_available).min(VM_RECLAIM_PASS_MAX);
@@ -664,7 +682,8 @@ pub fn vm_reclaim_target(
         Some(max) => max.saturating_sub(vm.swap_current_bytes),
         None => u64::MAX,
     };
-    let vm_share = vm.current_bytes / 8;
+    let above_floor = vm.current_bytes.saturating_sub(VM_RECLAIM_MIN_RESIDENT);
+    let vm_share = (vm.current_bytes / 8).min(above_floor);
     let raw = max_step.min(host_room).min(cgroup_swap_room).min(vm_share);
     let aligned = (raw / SLAB).saturating_mul(SLAB);
     if aligned < VM_RECLAIM_STEP_MIN { 0 } else { aligned }
@@ -880,8 +899,9 @@ pub fn require_host_support(floor: u64, vm_cgroup_delegated: bool) -> Result<(),
 
 /// Idempotent root pre-start host setup (`cladefsd --setup-host`, e.g. systemd
 /// `ExecStartPre=+/usr/local/bin/cladefsd --setup-host`): verifies `cachestat(2)`, enables MGLRU
-/// and sets `min_ttl_ms` if zero, and provisions a zstd zram swap device (`MemTotal / 2`) if host
-/// swap is below the governed floor.
+/// and sets `min_ttl_ms` if zero, and provisions a zstd zram swap device sized to `MemTotal`
+/// (zero physical RAM used until pages compress into it at ~4–5×) if host swap is below the
+/// governed floor.
 #[cfg(all(target_os = "linux", not(madsim)))]
 pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
     use std::process::Command;
@@ -962,9 +982,11 @@ pub fn setup_host(floor: Option<u64>) -> Result<(), String> {
         }
     }
 
-    // Reserve one extra slab above `required` so `mkswap`'s swap header page never leaves
+    // Size logical zstd zram to `MemTotal` (zero physical RAM until swapped into; at ~4.5x
+    // compression this holds hundreds to 1,000+ cold VM working sets in ~20% physical RAM),
+    // reserving at least one extra slab above `required` so `mkswap`'s header never leaves
     // `SwapTotal` one page short of `floor`.
-    let disksize = ((total / 2) / SLAB * SLAB).max(required.saturating_add(SLAB));
+    let disksize = (total / SLAB * SLAB).max(required.saturating_add(SLAB));
     let size_path = sys_dev.join("disksize");
     std::fs::write(&size_path, format!("{disksize}\n")).map_err(|err| {
         format!("setup-host: setting {} to {disksize}: {err}", size_path.display())
@@ -1333,8 +1355,10 @@ impl GovernorLoop {
                 self.last_vm_reclaim = now;
                 // Budget proactive VM reclaim strictly from raw host `MemAvailable`,
                 // never `cladefsd`'s own cgroup limit (swapping sibling VMs cannot free
-                // room inside `cladefsd`'s cgroup).
-                let pass_budget = vm_reclaim_pass_budget(self.headroom, sample.host_available);
+                // room inside `cladefsd`'s cgroup). Raise the watermark when `held < floor`
+                // so cold VM pages compress into zram before `allowance()` trips `host full`.
+                let watermark = vm_reclaim_watermark(self.headroom, self.floor, held);
+                let pass_budget = vm_reclaim_pass_budget(watermark, sample.host_available);
                 if pass_budget > 0
                     && sample.host_swap_free > vm_reclaim_swap_reserve(sample.host_swap_total)
                 {
@@ -1452,7 +1476,7 @@ fn spawn_vm_reclaim(
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
+pub(crate) fn read_cgroup_u64(path: &std::path::Path) -> Option<u64> {
     // Missing cgroup file (process exited or memory controller absent): skip this cgroup.
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
@@ -1470,7 +1494,7 @@ fn read_cgroup_limit(path: &std::path::Path) -> Option<Option<u64>> {
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]
-fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> {
+pub(crate) fn effective_cgroup_swap_room(leaf: &std::path::Path) -> Option<u64> {
     let mut dir = leaf.to_path_buf();
     let mut tightest: Option<u64> = None;
     loop {
@@ -1570,6 +1594,11 @@ fn reclaim_connected_vms(
     if eligible.is_empty() {
         return;
     }
+    // Reclaim the largest resident cold VMs first so every pass trims the biggest
+    // un-reclaimed working sets rather than repeatedly hitting only the first few peers.
+    eligible.sort_unstable_by(|a, b| {
+        b.2.current_bytes.cmp(&a.2.current_bytes).then_with(|| a.0.cmp(b.0))
+    });
 
     let per_vm_cap =
         (pass_budget / eligible.len() as u64).clamp(VM_RECLAIM_STEP_MIN, VM_RECLAIM_STEP_MAX);
@@ -1625,20 +1654,29 @@ fn reclaim_connected_vms(
                 remaining_budget = remaining_budget.saturating_sub(reclaimed);
                 host_swap_free = host_swap_free.saturating_sub(reclaimed);
                 any_progress = true;
-                daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
+                if actual_reclaimed >= target / 2 {
+                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
+                } else {
+                    // Low net resident/swap delta (VM actively allocating/refaulting): apply a
+                    // brief cooldown so we don't churn zram every second on an active VM.
+                    record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
+                }
             }
             // Linux memory.reclaim returns EAGAIN when reclaim stopped short of the full target
             // (including 0 bytes reclaimed) and EINTR if interrupted by a signal. Count only
-            // measured progress and back off exponentially on 0-byte passes so we never spin.
+            // measured progress and back off exponentially on 0-byte or low-yield passes so we
+            // never spin.
             Err(err) if matches!(err.raw_os_error(), Some(libc::EAGAIN | libc::EINTR)) => {
                 if actual_reclaimed > 0 {
                     daemon.governor.vm_reclaim_bytes.fetch_add(actual_reclaimed, Ordering::Relaxed);
                     remaining_budget = remaining_budget.saturating_sub(actual_reclaimed);
                     host_swap_free = host_swap_free.saturating_sub(actual_reclaimed);
                     any_progress = true;
-                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
-                } else {
+                }
+                if actual_reclaimed < target / 2 {
                     record_vm_reclaim_backoff(daemon, rel, std::time::Instant::now());
+                } else {
+                    daemon.governor.vm_reclaim_backoff.lock().unwrap().remove(rel);
                 }
             }
             Err(err) => {

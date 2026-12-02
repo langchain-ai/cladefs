@@ -411,6 +411,9 @@ memory sizes its cache alone (TASK-501). Bound the VM process's memory, its cgro
 and private pages together; leave `memory.swap.max` non-zero (e.g. `max`) so `cladefsd`'s unified
 memory governor can proactively swap cold anonymous guest RAM under host pressure, and enable
 Firecracker's virtio-balloon `free_page_reporting` so guests return freed pages to the host.
+Run `cladefsd --doctor --vm <firecracker-pid|cgroup-path>` as `cladefsd`'s service user (or root)
+to verify end-to-end that a live VM's cgroup v2 leaf has `+memory`, observable PSI, non-zero
+`memory.swap.max` across all ancestors, and writable `memory.reclaim`.
 Everything else the window maps is sealed extents' pages, shared and evictable.
 
 **Sizing a VM's private pages.** The extent device's `dax_private_max_bytes` caps how many bytes of

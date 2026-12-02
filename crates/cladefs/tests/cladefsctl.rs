@@ -1618,4 +1618,16 @@ fn the_doctor_says_what_it_finds_of_the_host() {
     assert_eq!(checks, ["page size", "open files", "SO_PEERPIDFD", "vm.max_map_count"], "{said}");
     assert!(said.starts_with("ok       page size: "), "{said}");
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+
+    // `--doctor --vm /` rejects root cgroup placement with a non-zero exit code.
+    let bad_vm = Command::new(env!("CARGO_BIN_EXE_cladefsd"))
+        .args(["--doctor", "1073741824", "--vm", "/"])
+        .output()
+        .unwrap();
+    let bad_out = String::from_utf8(bad_vm.stdout).unwrap();
+    assert!(!bad_vm.status.success(), "expected root cgroup to fail doctor --vm: {bad_out}");
+    assert!(
+        bad_out.contains("refused  VM cgroup v2"),
+        "expected VM cgroup v2 refusal line, got: {bad_out}"
+    );
 }
