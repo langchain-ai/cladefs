@@ -4192,8 +4192,9 @@ impl Vm {
     }
 
     /// Acquires `handle.publish_gate` and marks it stopped while continuing to serve UFFD faults
-    /// if an in-progress `write_vq_completion` faulted on a lazy guest page, guaranteeing that no
-    /// old worker can write response/used bytes into guest memory after queue retirement.
+    /// (including ready/deferred cold faults and buffered `pending_faults`) if an in-progress
+    /// `write_vq_completion` faulted on a lazy guest page, guaranteeing that no old worker can
+    /// write response/used bytes into guest memory after queue retirement (board 15725).
     #[cfg(target_os = "linux")]
     fn quiesce_commit_queue_publish(&mut self, handle: &CommitQueueHandle) {
         bucket_cell::buggify::maybe_yield_sync("mem::quiesce_commit_queue_publish");
@@ -4217,13 +4218,68 @@ impl Vm {
                         );
                         return;
                     }
-                    // Serve any pending UFFD fault in case `write_mem` faulted on a lazy RAM page.
+                    // Pump already-completed cold faults, deferred cold faults, and buffered
+                    // `pending_faults` before polling `uffd` so a `write_mem` parked on a fault
+                    // already drained from `uffd` wakes immediately instead of stalling until the
+                    // deadline (board 15725).
+                    let mut made_progress = false;
+                    match self.drain_ready_cold_faults() {
+                        Ok(drained) => made_progress |= drained,
+                        Err(err) => {
+                            log::error!(
+                                "cladefsd: cold fault failed while quiescing commit queue for \
+                                 {:?}: {err}",
+                                handle.device
+                            );
+                        }
+                    }
+                    if let Some(deferred) = self.deferred_cold_faults.pop_front() {
+                        made_progress = true;
+                        if let Err(err) = self.resolve_deferred_cold_fault_sync(deferred) {
+                            log::error!(
+                                "cladefsd: deferred cold fault failed while quiescing commit \
+                                 queue for {:?}: {err}",
+                                handle.device
+                            );
+                        }
+                    }
+                    if let Some(fault) = self.pending_faults.pop_front() {
+                        made_progress = true;
+                        if let Err(err) = self.fault_sync(fault) {
+                            log::error!(
+                                "cladefsd: fault failed while quiescing commit queue for {:?}: \
+                                 {err}",
+                                handle.device
+                            );
+                        }
+                    }
+                    if made_progress {
+                        continue;
+                    }
+                    // Serve any newly arriving UFFD fault in case `write_mem` faulted on a lazy
+                    // RAM page, and wake immediately on `self.bell` when an in-flight cold fault
+                    // finishes.
                     match &self.filling {
-                        Filling::Faults(uffd) => match uffd.next(1, None) {
+                        Filling::Faults(uffd) => match uffd.next(1, Some(self.bell.fd())) {
                             Ok(Next::Fault(fault)) => {
-                                let _ = self.fault_sync(fault);
+                                if let Err(err) = self.fault_sync(fault) {
+                                    log::error!(
+                                        "cladefsd: fault failed while quiescing commit queue for \
+                                         {:?}: {err}",
+                                        handle.device
+                                    );
+                                }
                             }
-                            _ => {}
+                            Ok(Next::Also) => self.bell.answer(),
+                            Ok(Next::Nothing) => {}
+                            Err(err) => {
+                                log::error!(
+                                    "cladefsd: polling faults while quiescing commit queue for \
+                                     {:?}: {err}",
+                                    handle.device
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
                         },
                         Filling::Eager => std::thread::sleep(Duration::from_millis(1)),
                     }
@@ -7677,6 +7733,39 @@ impl Vm {
         }
     }
 
+    /// Synchronously resolves one [`DeferredColdFault`], preserving multi-page `BringIn`
+    /// continuations, whole-node wake ranges, and end-to-end queue latency metrics.
+    #[cfg(target_os = "linux")]
+    fn resolve_deferred_cold_fault_sync(
+        &mut self,
+        deferred: DeferredColdFault,
+    ) -> Result<(), String> {
+        let DeferredColdFault { wake, admitted_at, work } = deferred;
+        let res: Result<(), String> = match work {
+            DeferredWork::Fault { fault, .. } => {
+                match self.fault_inner(fault, false, admitted_at, true) {
+                    Ok(FaultOutcome::Resolved(woken)) => self.wake_uncovered(&wake, woken.as_ref()),
+                    Ok(_) => Ok(()),
+                    Err(err) => Err(err),
+                }
+            }
+            DeferredWork::BringIn { index, installs, leases } => (|| {
+                self.check_image_healthy(index, "installing deferred pages")?;
+                for (offset, len) in installs {
+                    self.install_dontwake(index, offset, len)?;
+                }
+                self.check_image_healthy(index, "installing deferred pages")?;
+                drop(leases);
+                self.maybe_spawn_deferred_reclaim(index);
+                self.uffd()
+                    .wake(wake.start, wake.end - wake.start)
+                    .map_err(|err| format!("waking deferred faults: {err}"))
+            })(),
+        };
+        crate::metrics::record_uffd_fault_queue(admitted_at.elapsed(), res.is_err());
+        res
+    }
+
     /// Barrier fence: waits for all in-flight asynchronous cold UFFD page-ins to install and wake,
     /// and synchronously resolves any deferred cold faults (preserving multi-page `BringIn`
     /// continuations and whole-node wake ranges, and recording their end-to-end queue latency;
@@ -7701,32 +7790,7 @@ impl Vm {
                 self.abort_remaining_cold_faults();
                 return Ok(false);
             }
-            let DeferredColdFault { wake, admitted_at, work } = deferred;
-            let res: Result<(), String> = match work {
-                DeferredWork::Fault { fault, .. } => {
-                    match self.fault_inner(fault, false, admitted_at, true) {
-                        Ok(FaultOutcome::Resolved(woken)) => {
-                            self.wake_uncovered(&wake, woken.as_ref())
-                        }
-                        Ok(_) => Ok(()),
-                        Err(err) => Err(err),
-                    }
-                }
-                DeferredWork::BringIn { index, installs, leases } => (|| {
-                    self.check_image_healthy(index, "installing deferred pages")?;
-                    for (offset, len) in installs {
-                        self.install_dontwake(index, offset, len)?;
-                    }
-                    self.check_image_healthy(index, "installing deferred pages")?;
-                    drop(leases);
-                    self.maybe_spawn_deferred_reclaim(index);
-                    self.uffd()
-                        .wake(wake.start, wake.end - wake.start)
-                        .map_err(|err| format!("waking deferred faults: {err}"))
-                })(),
-            };
-            crate::metrics::record_uffd_fault_queue(admitted_at.elapsed(), res.is_err());
-            res?;
+            self.resolve_deferred_cold_fault_sync(deferred)?;
         }
         if self.gone.load(Ordering::Acquire) || self.cold_cancelled.load(Ordering::Acquire) {
             self.abort_remaining_cold_faults();
@@ -12668,6 +12732,115 @@ pub(super) mod test_hooks {
         if let Some(hook) = hook {
             hook();
         }
+    }
+}
+
+/// Focused test harness exposing [`Vm::quiesce_commit_queue_publish`] alongside real kernel
+/// `userfaultfd` faults queued into `pending_faults`, `inflight_faults`, or
+/// `deferred_cold_faults` (board 15725).
+#[cfg(all(test, target_os = "linux"))]
+pub(super) struct TestVm(Vm);
+
+#[cfg(all(test, target_os = "linux"))]
+impl TestVm {
+    pub(super) fn connect(
+        listening: Listening,
+        tenant: Arc<Tenant>,
+        embedded: Arc<EmbeddedCell>,
+        limits: Limits,
+    ) -> Result<Self, String> {
+        Vm::connect(listening, tenant, embedded, limits, None).map(Self)
+    }
+
+    pub(super) fn ram_node_bytes(&self) -> u64 {
+        node_bytes(self.0.blocks())
+    }
+
+    pub(super) fn clone_peer(&self) -> Result<Peer, String> {
+        self.0.peer.try_clone().map_err(|err| err.to_string())
+    }
+
+    fn read_next_fault(&self, timeout: Duration) -> Result<Fault, String> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("timed out waiting for uffd fault".into());
+            };
+            let wait_ms = (left.as_millis().min(50) as i32).max(1);
+            match self.0.uffd().next(wait_ms, None) {
+                Ok(Next::Fault(fault)) => return Ok(fault),
+                Ok(Next::Nothing | Next::Also) => continue,
+                Err(err) => return Err(format!("reading uffd fault: {err}")),
+            }
+        }
+    }
+
+    pub(super) fn queue_next_fault_into_pending(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let fault = self.read_next_fault(timeout)?;
+        let addr = fault.address;
+        self.0.pending_faults.push_back(fault);
+        Ok(addr)
+    }
+
+    pub(super) fn admit_next_fault_async(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<(u64, bool), String> {
+        let fault = self.read_next_fault(timeout)?;
+        let addr = fault.address;
+        self.0.fault(fault)?;
+        Ok((addr, !self.0.inflight_faults.is_empty()))
+    }
+
+    pub(super) fn queue_next_fault_into_deferred(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<u64, String> {
+        let fault = self.read_next_fault(timeout)?;
+        let ps = page_size();
+        let page = fault.address & !(ps - 1);
+        self.0.deferred_cold_faults.push_back(DeferredColdFault {
+            wake: page..page + ps,
+            admitted_at: Instant::now(),
+            work: DeferredWork::Fault { fault, lookahead_observed: false },
+        });
+        Ok(fault.address)
+    }
+
+    pub(super) fn quiesce_publish_gate(
+        &mut self,
+        publish_gate: Arc<Mutex<bool>>,
+    ) -> Result<(Duration, bool), String> {
+        let (ctrl_tx, _ctrl_rx) = mpsc::channel();
+        let ctrl_bell = Arc::new(Bell::new().map_err(|err| err.to_string())?);
+        let reply_bell = Arc::new(Bell::new().map_err(|err| err.to_string())?);
+        let fast_path = Arc::new(Mutex::new(VqDiskFastPath {
+            epoch: 0,
+            paused: false,
+            revoked: true,
+            bound_disk_id: None,
+            active: None,
+        }));
+        let handle = CommitQueueHandle {
+            region_index: 0,
+            device: "test-vq".into(),
+            ctrl_tx,
+            ctrl_bell,
+            reply_bell,
+            fast_path,
+            stop_flag: Arc::new(AtomicBool::new(true)),
+            publish_gate: publish_gate.clone(),
+            stopped: true,
+            thread: None,
+        };
+        let started = Instant::now();
+        self.0.quiesce_commit_queue_publish(&handle);
+        let elapsed = started.elapsed();
+        let stopped = publish_gate.try_lock().is_ok_and(|g| *g);
+        Ok((elapsed, stopped))
     }
 }
 
