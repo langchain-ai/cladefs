@@ -61,3 +61,31 @@ fn held_buffer_restore_enforces_u32_segment_and_total_bounds() {
     let ok = WritableBuffer::restore(&mut Decoder::new(&exact)).unwrap();
     assert_eq!(ok.room, u32::MAX as usize);
 }
+
+/// Live descriptor chains with an overflowing segment end (`addr + len > u64::MAX`) or total room
+/// past `u32::MAX` are rejected by `WritableBuffer::from_chain` so devices never hold a buffer
+/// their own snapshot restore would reject (review 381 #2289).
+#[test]
+fn live_chain_with_overflowing_segment_end_is_rejected_at_construction() {
+    use vm_memory::Bytes as _;
+
+    use crate::devices::virtio::test_driver::Driver;
+
+    const DESC_F_WRITE: u16 = 2;
+    let mut d = Driver::new(1, false);
+    let table = Driver::ring_base(0);
+    let mut desc = Vec::with_capacity(16);
+    desc.extend_from_slice(&u64::MAX.to_le_bytes());
+    desc.extend_from_slice(&64u32.to_le_bytes());
+    desc.extend_from_slice(&DESC_F_WRITE.to_le_bytes());
+    desc.extend_from_slice(&0u16.to_le_bytes());
+    d.mem.write_slice(&desc, GuestAddress(table)).unwrap();
+    d.mem.write_obj(0u16, GuestAddress(table + 0x1000 + 4)).unwrap();
+    d.mem.write_obj(1u16, GuestAddress(table + 0x1000 + 2)).unwrap();
+
+    let chain = d.queues[0].pop(&d.mem).unwrap();
+    assert!(
+        WritableBuffer::from_chain(chain).is_none(),
+        "overflowing live segment must be refused before holding"
+    );
+}

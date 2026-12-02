@@ -967,10 +967,11 @@ impl VirtioPci {
                 )));
             }
         }
-        // Validate and restore device-specific state BEFORE resuming workers (board 15101), then
-        // resume active devices without clearing restored held RX buffers or losing vsock
-        // transport reset (review 366 #2147, #2148).
-        self.device.restore(&state)?;
+        // Validate and restore device-specific state BEFORE resuming workers (board 15101),
+        // passing the restored queues so held RX buffers are validated against the negotiated
+        // ring size (review 381 #2286), then resume active devices without clearing restored held
+        // RX buffers or losing vsock transport reset (review 366 #2147, #2148).
+        self.device.restore_with_queues(&state, &self.queues)?;
         if activated {
             if !self.resume_device() {
                 return Err(Error::Snapshot(format!(

@@ -212,4 +212,15 @@ pub(crate) trait VirtioDevice: Send {
     fn restore(&mut self, _state: &DeviceState) -> crate::error::Result<()> {
         Err(not_snapshottable(self.device_type(), "it does not restore its state"))
     }
+
+    /// Like [`restore`](Self::restore), also given the transport's already-restored queues so
+    /// devices that hold RX descriptor chains can validate held buffer counts and head indices
+    /// against the negotiated ring size rather than only the device maximum (review 381 #2286).
+    fn restore_with_queues(
+        &mut self,
+        state: &DeviceState,
+        _queues: &[DeviceQueue],
+    ) -> crate::error::Result<()> {
+        self.restore(state)
+    }
 }

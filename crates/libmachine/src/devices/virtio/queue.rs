@@ -233,11 +233,53 @@ pub(crate) struct WritableBuffer {
 }
 
 impl WritableBuffer {
-    pub(crate) fn new(chain: DescriptorChain<&GuestMemoryMmap>) -> Self {
+    /// Validates and sums writable segments, shared between live chain construction and snapshot
+    /// restore so devices never hold a buffer their own decoder would refuse (board 14780, review
+    /// 381 #2289).
+    fn validate_segments(
+        raw: impl IntoIterator<Item = Result<(u64, u64)>>,
+        capacity_hint: usize,
+    ) -> Result<(Vec<(GuestAddress, usize)>, usize)> {
+        let mut segments = Vec::with_capacity(capacity_hint.min(usize::from(u16::MAX)));
+        let mut room = 0u32;
+        for item in raw {
+            let (addr, len_u64) = item?;
+            if segments.len() >= usize::from(u16::MAX) {
+                return Err(Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer has more than {} segments",
+                    u16::MAX
+                )));
+            }
+            let len = u32::try_from(len_u64).map_err(|_| {
+                Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer segment length {len_u64} exceeds u32::MAX"
+                ))
+            })?;
+            addr.checked_add(u64::from(len)).ok_or_else(|| {
+                Error::Snapshot(format!(
+                    "the snapshot's held virtqueue buffer segment {addr:#x}+{len:#x} overflows u64"
+                ))
+            })?;
+            room = room.checked_add(len).ok_or_else(|| {
+                Error::Snapshot(
+                    "the snapshot's held virtqueue buffer total length exceeds u32::MAX".into(),
+                )
+            })?;
+            segments.push((GuestAddress(addr), len as usize));
+        }
+        Ok((segments, room as usize))
+    }
+
+    /// Builds a `WritableBuffer` from a live descriptor chain, returning `None` if the chain fails
+    /// the structural bounds enforced by [`restore`](Self::restore) (review 381 #2289).
+    pub(crate) fn from_chain(chain: DescriptorChain<&GuestMemoryMmap>) -> Option<Self> {
         let head = chain.head_index();
-        let segments: Vec<_> = chain.writable().map(|d| (d.addr(), d.len() as usize)).collect();
-        let room = segments.iter().fold(0usize, |acc, &(_, len)| acc.saturating_add(len));
-        Self { head, segments, room }
+        let (segments, room) = Self::validate_segments(
+            chain.writable().map(|d| Ok((d.addr().0, u64::from(d.len())))),
+            0,
+        )
+        .ok()?;
+        Some(Self { head, segments, room })
     }
 
     /// The buffer, for a snapshot of a device that holds it.
@@ -259,29 +301,9 @@ impl WritableBuffer {
                 u16::MAX
             )));
         }
-        let mut segments = Vec::with_capacity(n);
-        let mut room = 0u32;
-        for _ in 0..n {
-            let addr = d.u64()?;
-            let len_u64 = d.u64()?;
-            let len = u32::try_from(len_u64).map_err(|_| {
-                Error::Snapshot(format!(
-                    "the snapshot's held virtqueue buffer segment length {len_u64} exceeds u32::MAX"
-                ))
-            })?;
-            addr.checked_add(u64::from(len)).ok_or_else(|| {
-                Error::Snapshot(format!(
-                    "the snapshot's held virtqueue buffer segment {addr:#x}+{len:#x} overflows u64"
-                ))
-            })?;
-            room = room.checked_add(len).ok_or_else(|| {
-                Error::Snapshot(
-                    "the snapshot's held virtqueue buffer total length exceeds u32::MAX".into(),
-                )
-            })?;
-            segments.push((GuestAddress(addr), len as usize));
-        }
-        Ok(Self { head, segments, room: room as usize })
+        let (segments, room) =
+            Self::validate_segments((0..n).map(|_| Ok((d.u64()?, d.u64()?))), n)?;
+        Ok(Self { head, segments, room })
     }
 
     /// Restores a device's held RX buffers, bounding their count, descriptor head indices, and
@@ -408,7 +430,7 @@ mod tests {
         d.post(0, &[(vec![0; 16], true), (vec![0; 32], true)]);
         d.post(0, &[(vec![0; 16], true)]);
         let chain = d.queues[0].pop(&mem).unwrap();
-        let held = WritableBuffer::new(chain);
+        let held = WritableBuffer::from_chain(chain).unwrap();
         let mut e = Encoder::default();
         d.queues[0].save(&mut e);
         held.save(&mut e);

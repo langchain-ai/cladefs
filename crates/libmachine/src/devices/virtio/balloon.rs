@@ -315,6 +315,7 @@ impl VirtioDevice for Device {
         let mut discards: Vec<(u64, std::ptr::NonNull<u8>, u64)> =
             Vec::with_capacity(DISCARD_BATCH);
         let mut pfn_buf = [0u8; PFN_CHUNK_BYTES];
+        let mut valid_pfns = [false; PFN_CHUNK_BYTES / 4];
         loop {
             // Pop the chain and record only its descriptor addresses/lengths (at most
             // `queue_size` entries: <= 256 for inflate/deflate, <= 32 for reporting), then
@@ -341,20 +342,38 @@ impl VirtioDevice for Device {
                         while off < total {
                             let take = ((total - off) as usize).min(pfn_buf.len()) & !3;
                             let Some(at) = desc_addr.checked_add(off) else { break };
+                            // Read this PFN chunk AND validate each inflated PFN against the live
+                            // mapped memory view (which excludes `Backing::None` revoked holes on
+                            // dynamic `GuestRam`), then release the RAM lock before discarding
+                            // (board 14777, review 381 #2290).
                             let read_ok = mem
                                 .with_mapped(|m| {
-                                    m.read_slice(&mut pfn_buf[..take], GuestAddress(at)).is_ok()
+                                    if m.read_slice(&mut pfn_buf[..take], GuestAddress(at)).is_err()
+                                    {
+                                        return false;
+                                    }
+                                    if index == INFLATE {
+                                        for (slot, word) in valid_pfns
+                                            .iter_mut()
+                                            .zip(pfn_buf[..take].as_chunks::<4>().0)
+                                        {
+                                            let guest_page =
+                                                u64::from(u32::from_le_bytes(*word)) << PFN_SHIFT;
+                                            *slot = is_guest_balloon_page(m, guest_page);
+                                        }
+                                    }
+                                    true
                                 })
                                 .unwrap_or(false);
                             if !read_ok {
                                 break;
                             }
-                            for word in pfn_buf[..take].as_chunks::<4>().0 {
+                            for (i, word) in pfn_buf[..take].as_chunks::<4>().0.iter().enumerate() {
                                 let pfn = u32::from_le_bytes(*word);
                                 let guest_page = u64::from(pfn) << PFN_SHIFT;
                                 if index == DEFLATE {
                                     self.held.release(guest_page);
-                                } else if mem.contains_guest_range(guest_page, BALLOON_PAGE)
+                                } else if valid_pfns[i]
                                     && let Some(hp) = self.held.hold(guest_page)
                                     && let Some(hp_end) = hp.checked_add(self.held.host_page)
                                 {

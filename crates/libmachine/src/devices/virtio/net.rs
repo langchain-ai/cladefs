@@ -175,7 +175,21 @@ impl NetDevice {
             let Some(chain) = queue.pop(mem) else {
                 return Placed::NoRoom;
             };
-            self.held.push_back(WritableBuffer::new(chain));
+            let head = chain.head_index();
+            // Refuse a duplicate descriptor head we already hold so save/restore never sees
+            // duplicates and a head is never completed twice (review 381 #2288).
+            if self.held.iter().any(|b| b.head == head) {
+                return Placed::Dropped;
+            }
+            let Some(buffer) = WritableBuffer::from_chain(chain) else {
+                // Structurally invalid chain: return empty without holding what restore would
+                // reject (review 381 #2289).
+                if !queue.add_used(mem, head, 0) {
+                    return Placed::Dropped;
+                }
+                continue;
+            };
+            self.held.push_back(buffer);
         }
         if !self.mrg_rxbuf && self.held[0].room < need {
             // One buffer, too small: the driver posts buffers for its MTU,
@@ -307,11 +321,22 @@ impl VirtioDevice for NetDevice {
     }
 
     fn restore(&mut self, state: &DeviceState) -> Result<()> {
+        self.restore_inner(state, QUEUE_SIZES[RX])
+    }
+
+    fn restore_with_queues(&mut self, state: &DeviceState, queues: &[DeviceQueue]) -> Result<()> {
+        let rx_limit = queues.get(RX).filter(|q| q.ready()).map_or(0, DeviceQueue::size);
+        self.restore_inner(state, rx_limit)
+    }
+}
+
+impl NetDevice {
+    fn restore_inner(&mut self, state: &DeviceState, max_rx_size: u16) -> Result<()> {
         if state.version != STATE_VERSION {
             return Err(other_version(VIRTIO_ID_NET, state.version, STATE_VERSION));
         }
         let mut d = Decoder::new(&state.data);
-        let held = WritableBuffer::restore_held(&mut d, QUEUE_SIZES[RX])?;
+        let held = WritableBuffer::restore_held(&mut d, max_rx_size)?;
         d.end()?;
         self.held = held;
         Ok(())
@@ -477,5 +502,49 @@ mod tests {
         dev.reset();
         assert!(link.lock().to_guest.is_empty());
         assert!(link.lock().to_stack.is_empty());
+    }
+
+    /// `NetDevice::place` rejects duplicate descriptor heads so saved state always restores cleanly,
+    /// and `restore_with_queues` enforces the negotiated RX ring size (review 381 #2286, #2288).
+    #[test]
+    fn place_refuses_duplicate_heads_and_restore_checks_negotiated_ring_size() {
+        use vm_memory::Bytes as _;
+
+        let (mut dev, link) = NetDevice::detached();
+        dev.activate(1 << VIRTIO_NET_F_MRG_RXBUF);
+        let mut d = Driver::new(2, false);
+        // Queue a mergeable frame larger than one 1000-byte RX buffer so head 0 stays held.
+        link.lock().to_guest.push_back(frame(2000, 7));
+        d.post(RX, &[(vec![0; 1000], true)]);
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+        assert_eq!(dev.held.len(), 1);
+        assert_eq!(dev.held[0].head, 0);
+
+        // Manually post duplicate head 0 in the avail ring while head 0 is still held.
+        let avail = Driver::ring_base(RX) + 0x1000;
+        d.mem.write_obj(0u16, vm_memory::GuestAddress(avail + 4 + 2)).unwrap();
+        d.mem.write_obj(2u16, vm_memory::GuestAddress(avail + 2)).unwrap();
+        dev.process_queue(RX, &mut d.queues, &d.mem);
+        assert_eq!(dev.held.len(), 1, "duplicate head must not be appended to held");
+
+        // Saving and restoring against the negotiated 16-entry ring succeeds.
+        let saved = dev.save().unwrap();
+        let (mut restored, _) = NetDevice::detached();
+        restored.restore_with_queues(&saved, &d.queues).unwrap();
+        assert_eq!(restored.held.len(), 1);
+
+        // Restoring a held buffer whose head >= negotiated ring size (16 < 256) is refused.
+        let mut e = Encoder::default();
+        e.count(1);
+        e.u16(Driver::SIZE); // head 16 is valid for max 256, invalid for negotiated 16
+        e.count(1);
+        e.u64(0x1000);
+        e.u64(1000);
+        let bad_head = DeviceState { version: STATE_VERSION, data: e.finish() };
+        let err = restored.restore_with_queues(&bad_head, &d.queues).unwrap_err();
+        assert!(
+            matches!(&err, crate::error::Error::Snapshot(m) if m.contains("out of range")),
+            "got {err:?}"
+        );
     }
 }

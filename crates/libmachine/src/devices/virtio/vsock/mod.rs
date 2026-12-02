@@ -197,7 +197,20 @@ fn fill_rx(
         let Some(chain) = queue.pop(mem) else {
             return;
         };
-        let buffer = WritableBuffer::new(chain);
+        let head = chain.head_index();
+        // A broken/hostile driver reusing a descriptor head we still hold must not complete it
+        // (undersized or packet-filled) or retain a duplicate head (review 381 #2287).
+        if held.iter().any(|b| b.head == head) {
+            return;
+        }
+        let Some(buffer) = WritableBuffer::from_chain(chain) else {
+            // Structurally invalid chain (e.g. addr+len overflow or total > u32::MAX): give it
+            // back empty without retaining a buffer that restore would reject (review 381 #2289).
+            if !queue.add_used(mem, head, 0) {
+                return;
+            }
+            continue;
+        };
         let Some(room) = payload_room(buffer.room) else {
             // A buffer too small for a header: give it back empty.
             if !queue.add_used(mem, buffer.head, 0) {
@@ -211,12 +224,7 @@ fn fill_rx(
                     return;
                 }
             }
-            None => {
-                if held.iter().any(|b| b.head == buffer.head) {
-                    return;
-                }
-                held.push_back(buffer);
-            }
+            None => held.push_back(buffer),
         }
     }
 }
@@ -354,11 +362,44 @@ impl VirtioDevice for VsockDevice {
     /// random generation, so that the agent client has the guest's agent
     /// reseed its RNG before anything else.
     fn restore(&mut self, state: &DeviceState) -> Result<()> {
+        self.restore_inner(state, QUEUE_SIZES[RX])
+    }
+
+    fn restore_with_queues(&mut self, state: &DeviceState, queues: &[DeviceQueue]) -> Result<()> {
+        let rx_limit = queues.get(RX).filter(|q| q.ready()).map_or(0, DeviceQueue::size);
+        self.restore_inner(state, rx_limit)
+    }
+
+    fn process_queue(&mut self, index: usize, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
+        self.serve(queues, mem, index == TX);
+    }
+
+    fn wake_fd(&self) -> Option<&EventFd> {
+        Some(&self.wake)
+    }
+
+    fn woken(&mut self, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
+        self.serve(queues, mem, false);
+    }
+}
+
+impl VsockDevice {
+    fn restore_inner(&mut self, state: &DeviceState, max_rx_size: u16) -> Result<()> {
         if state.version != STATE_VERSION {
             return Err(other_version(VIRTIO_ID_VSOCK, state.version, STATE_VERSION));
         }
         let mut d = Decoder::new(&state.data);
-        let held = WritableBuffer::restore_held(&mut d, QUEUE_SIZES[RX])?;
+        let held = WritableBuffer::restore_held(&mut d, max_rx_size)?;
+        // Live `fill_rx` completes undersized buffers immediately and never holds them; uphold the
+        // same invariant on restore so a held buffer never drops/truncates a control packet
+        // (review 381 #2291).
+        if let Some(bad) = held.iter().find(|b| payload_room(b.room).is_none()) {
+            return Err(Error::Snapshot(format!(
+                "the vsock snapshot holds an rx buffer of {} bytes, smaller than the \
+                 {HEADER_LEN}-byte header",
+                bad.room
+            )));
+        }
         let next_port = d.u32()?;
         d.end()?;
         let mut s = self.shared.lock();
@@ -378,18 +419,6 @@ impl VirtioDevice for VsockDevice {
             let _ = self.wake.write(1);
         }
         Ok(())
-    }
-
-    fn process_queue(&mut self, index: usize, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
-        self.serve(queues, mem, index == TX);
-    }
-
-    fn wake_fd(&self) -> Option<&EventFd> {
-        Some(&self.wake)
-    }
-
-    fn woken(&mut self, queues: &mut [DeviceQueue], mem: &GuestMemoryMmap) {
-        self.serve(queues, mem, false);
     }
 }
 
