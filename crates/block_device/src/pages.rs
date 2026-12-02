@@ -272,7 +272,7 @@ struct Tree {
 
 impl Tree {
     fn recycle(&mut self, node: Node) {
-        if self.node_pool.len() < MAX_NODE_POOL {
+        if self.node_pool.len() < self.max_nodes.min(MAX_NODE_POOL) {
             self.node_pool.push(node.block);
         }
     }
@@ -295,8 +295,9 @@ impl Tree {
         self.tick
     }
 
-    /// Evicts least-recently-used cached nodes past `self.max_nodes` (preferring leaf levels on
-    /// ties), keeping the top node (when `max_nodes > 0`) and any node in `keep` (board 11677).
+    /// Evicts least-recently-used cached nodes past `self.max_nodes` (evicting lower levels before
+    /// upper internal levels so upper radix-tree paths stay hot), keeping the top node (when
+    /// `max_nodes > 0`) and any node in `keep` (board 11677).
     fn trim_keeping(&mut self, keep: &BTreeSet<Place>) {
         if self.nodes.len() <= self.max_nodes {
             return;
@@ -307,14 +308,14 @@ impl Tree {
         let target =
             if self.max_nodes >= 16 { self.max_nodes - self.max_nodes / 4 } else { self.max_nodes };
         let excess = self.nodes.len() - target;
-        let mut evictable: Vec<(u64, u32, Place)> = self
+        let mut evictable: Vec<(u32, u64, Place)> = self
             .nodes
             .iter()
             .filter_map(|(&place, &(used, _))| {
                 if Some(place) == top || keep.contains(&place) {
                     None
                 } else {
-                    Some((used, place.0, place))
+                    Some((place.0, used, place))
                 }
             })
             .collect();
@@ -1049,11 +1050,21 @@ impl Pages {
         self.tree.nodes.len()
     }
 
-    /// Sets the cached radix-tree node cap for tests (board 11677).
+    /// How many recycled empty node buffers the tree currently retains.
     #[cfg(test)]
+    pub fn node_pool_len(&self) -> usize {
+        self.tree.node_pool.len()
+    }
+
+    /// Sets the cached radix-tree node cap and immediately evicts excess nodes and pooled buffers
+    /// (board 11677).
     pub fn set_max_nodes(&mut self, max_nodes: usize) {
         self.tree.max_nodes = max_nodes;
+        let pool_cap = max_nodes.min(MAX_NODE_POOL);
+        self.tree.node_pool.truncate(pool_cap);
+        self.tree.node_pool.shrink_to(pool_cap);
         self.tree.trim();
+        self.tree.nodes.shrink_to(max_nodes);
     }
 
     /// The extents the contents hold as of the last commit: every one its tree names, read whole,
@@ -2006,6 +2017,7 @@ impl Pages {
         let cut = self.cut;
         let old_top = self.tree.top;
         let tree_nodes = &self.tree.nodes;
+        let pool_cap = self.tree.max_nodes.min(MAX_NODE_POOL);
         let node_pool = &mut self.tree.node_pool;
         let old_has =
             |(level, index): Place| level <= old_height && index < old_counts[level as usize];
@@ -2088,7 +2100,7 @@ impl Pages {
                 scratch.rebuilt_nodes.push(((level, index), Some(pos)));
                 held_nodes.push(((level, index), node, patch_start..patch_end));
             } else {
-                if node_pool.len() < MAX_NODE_POOL {
+                if node_pool.len() < pool_cap {
                     node_pool.push(node.block);
                 }
                 scratch.rebuilt_nodes.push(((level, index), None));

@@ -39,7 +39,7 @@
 //! device needs.
 
 use crate::format::{self, DYING_KEPT, MAX_LISTED, MAX_ROOT_BYTES, Root, TreeRoot};
-use crate::pages::{Failure, Pages, Plan, REMAP_BATCH};
+use crate::pages::{Failure, MAX_CACHED_NODES, Pages, Plan, REMAP_BATCH};
 use crate::window::{Extents, Run, Window};
 use anyhow::{Context as _, Error, bail, ensure};
 use futures::executor::block_on;
@@ -157,6 +157,8 @@ struct Inner {
     /// Configured sparse-extent compaction denominator, restored across `abort_staged` rollbacks
     /// (review 299).
     sparse_denom: u64,
+    /// Maximum cached radix-tree nodes retained in `pages`, restored across `abort_staged`.
+    max_cached_nodes: usize,
 }
 
 /// Fast-only bookkeeping for unlocked `runs_async*` snapshots and deferred dying-extent reclamation
@@ -522,6 +524,7 @@ impl BlockDevice {
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
+            max_cached_nodes: MAX_CACHED_NODES,
         })
     }
 
@@ -544,6 +547,7 @@ impl BlockDevice {
             stale_phys: Vec::new(),
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
+            max_cached_nodes: MAX_CACHED_NODES,
         };
         let mut reclaim = ReclaimState::default();
         let Some(root) = root else {
@@ -1404,6 +1408,16 @@ impl BlockDevice {
         inner.pages.set_sparse_denom(denom);
     }
 
+    /// Bounds the number of committed radix-tree nodes cached in memory for this device.
+    /// Useful for read-mostly/forked VM memory cells that fault each leaf node once into a
+    /// Firecracker VMA and would otherwise duplicate megabytes of immutable base snapshot tree
+    /// nodes across hundreds of sibling VMs.
+    pub fn set_max_cached_nodes(&self, max_nodes: usize) {
+        let mut inner = self.inner.lock_sync();
+        inner.max_cached_nodes = max_nodes;
+        inner.pages.set_max_nodes(max_nodes);
+    }
+
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
     /// bounding dirty in-memory state across multi-chunk operations while keeping a single atomic
     /// commit boundary at the next [`BlockDevice::flush`] (board 15220).
@@ -1509,12 +1523,14 @@ impl BlockDevice {
             inner.pages = Pages::open(block_size, &staged.base_root)
                 .context("restoring the committed tree after aborting staged changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
+            inner.pages.set_max_nodes(inner.max_cached_nodes);
             self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
             inner.pages = Pages::open(block_size, &base_root)
                 .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
+            inner.pages.set_max_nodes(inner.max_cached_nodes);
             self.tree_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -2533,5 +2549,57 @@ mod tests {
             );
         }
         assert_eq!(warm.reclaim.lock().unwrap().active_runs, 0);
+    }
+
+    #[test]
+    fn max_cached_nodes_bounds_cache_and_persists_across_abort_staged() {
+        let device = FakeDevice::new(1 << 20, BLOCK as u32).calm();
+        let blocks = BlockDevice::open(DeviceHolder::new(device), Options::default()).unwrap();
+        // Write sparse chunks across 24 distinct leaf nodes (fanout at 4 KiB blocks is 170).
+        let fanout = format::fanout(BLOCK) as u64;
+        for leaf in 0..24u64 {
+            let off = leaf * fanout * BLOCK as u64;
+            blocks.write(off, &vec![(leaf as u8).wrapping_add(1); BLOCK]).unwrap();
+        }
+        blocks.flush().unwrap();
+
+        blocks.set_max_cached_nodes(8);
+        assert!(blocks.inner.lock_sync().pages.nodes_held() <= 8);
+
+        // Reading across all 24 leaves stays within the configured node cap.
+        let mut buf = vec![0u8; BLOCK];
+        for leaf in 0..24u64 {
+            let off = leaf * fanout * BLOCK as u64;
+            blocks.read(off, &mut buf).unwrap();
+            assert_eq!(buf[0], (leaf as u8).wrapping_add(1));
+        }
+        assert!(blocks.inner.lock_sync().pages.nodes_held() <= 8);
+
+        // Preserved across abort_staged rollback.
+        blocks.write(0, &vec![99u8; BLOCK]).unwrap();
+        blocks.stage().unwrap();
+        blocks.abort_staged().unwrap();
+        assert_eq!(blocks.inner.lock_sync().max_cached_nodes, 8);
+        for leaf in 0..24u64 {
+            let off = leaf * fanout * BLOCK as u64;
+            blocks.read(off, &mut buf).unwrap();
+            assert_eq!(buf[0], (leaf as u8).wrapping_add(1));
+        }
+        assert!(blocks.inner.lock_sync().pages.nodes_held() <= 8);
+
+        // Emptying all 24 leaf nodes in a single flush must also respect `max_nodes` when
+        // recycling freed node buffers into `node_pool`.
+        for leaf in 0..24u64 {
+            let off = leaf * fanout * BLOCK as u64;
+            blocks.discard(off, BLOCK as u64).unwrap();
+        }
+        blocks.flush().unwrap();
+        let inner = blocks.inner.lock_sync();
+        assert!(inner.pages.nodes_held() <= 8);
+        assert!(
+            inner.pages.node_pool_len() <= 8,
+            "node_pool_len {} exceeded cap 8 after emptying 24 leaves",
+            inner.pages.node_pool_len()
+        );
     }
 }
