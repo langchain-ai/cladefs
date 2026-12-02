@@ -413,12 +413,36 @@ fn serve(link: &Link, mut stack: Stack<RealStreams>, start: std::time::Instant, 
             }
         }
 
-        let (frames, wake_device) = {
+        // Drain queued egress frames before accepting more guest ingress so
+        // backpressure clears as soon as the guest reads RX.
+        let mut wake_device = false;
+        let frames = {
             let mut f = link.lock();
-            (std::mem::take(&mut f.to_stack), std::mem::take(&mut f.device_waiting))
+            if stack.has_frames() {
+                while f.to_guest.len() < LINK_FRAMES {
+                    let Some(frame) = stack.take_frame() else {
+                        break;
+                    };
+                    f.to_guest.push_back(frame);
+                    wake_device = true;
+                }
+                f.stack_waiting = stack.has_frames();
+            }
+            let room = stack.rx_room();
+            let mut taken = Vec::with_capacity(room.min(f.to_stack.len()));
+            for _ in 0..room {
+                let Some(frame) = f.to_stack.pop_front() else {
+                    break;
+                };
+                taken.push(frame);
+            }
+            if f.to_stack.len() < LINK_FRAMES && std::mem::take(&mut f.device_waiting) {
+                // The device left guest frames on its queue; there is room now.
+                wake_device = true;
+            }
+            taken
         };
         if wake_device {
-            // The device left guest frames on its queue; there is room now.
             link.wake_device();
         }
         for frame in frames {
@@ -426,7 +450,7 @@ fn serve(link: &Link, mut stack: Stack<RealStreams>, start: std::time::Instant, 
         }
         stack.poll(now());
 
-        if stack.has_frames() {
+        let (moved, more_from_guest) = {
             let mut f = link.lock();
             let mut moved = false;
             while f.to_guest.len() < LINK_FRAMES {
@@ -437,17 +461,23 @@ fn serve(link: &Link, mut stack: Stack<RealStreams>, start: std::time::Instant, 
                 moved = true;
             }
             f.stack_waiting = stack.has_frames();
-            drop(f);
-            if moved {
-                link.wake_device();
+            (moved, !f.to_stack.is_empty())
+        };
+        if moved {
+            link.wake_device();
+        }
+        // Room the move made lets smoltcp send more or accept queued guest
+        // frames now.
+        if !stack.has_frames() && moved {
+            stack.poll(now());
+            if stack.has_frames() {
+                link.wake_stack();
             }
-            // Room the move made lets smoltcp send more now.
-            if !stack.has_frames() {
-                stack.poll(now());
-                if stack.has_frames() {
-                    link.wake_stack();
-                }
-            }
+        }
+        if (more_from_guest && stack.rx_room() > 0)
+            || (stack.has_tx_room() && stack.has_pending_rx())
+        {
+            link.wake_stack();
         }
     }
 }

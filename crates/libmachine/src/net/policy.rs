@@ -450,9 +450,18 @@ fn mask(addr: IpAddr, prefix: u8) -> IpAddr {
 
 fn in_network(addr: IpAddr, net: IpAddr, prefix: u8) -> bool {
     let addr = canonical(addr);
+    // Canonicalize IPv4-mapped IPv6 CIDR rules (`::ffff:0:0/96` with `prefix >= 96`) so they
+    // match both `::ffff:a.b.c.d` and `a.b.c.d` (board 15118).
+    let (net, prefix) = match net {
+        IpAddr::V6(v6) if prefix >= 96 => match v6.to_ipv4_mapped() {
+            Some(v4) => (IpAddr::V4(v4), prefix - 96),
+            None => (IpAddr::V6(v6), prefix),
+        },
+        other => (other, prefix),
+    };
     match (addr, net) {
         (IpAddr::V4(_), IpAddr::V4(_)) | (IpAddr::V6(_), IpAddr::V6(_)) => {
-            mask(addr, prefix) == net
+            mask(addr, prefix) == mask(net, prefix)
         }
         _ => false,
     }
@@ -487,9 +496,12 @@ pub fn is_global(addr: IpAddr) -> bool {
             })
         }
         IpAddr::V6(a) => {
+            use std::net::Ipv6Addr;
             let bits = u128::from(a);
-            let special: [(u128, u8); 9] = [
-                (0, 127),                     // unspecified, loopback
+            let special: [(u128, u8); 12] = [
+                (0, 96), // unspecified, loopback, deprecated IPv4-compatible (::/96)
+                (u128::from(Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 0)), 96), // IPv4-translated (::ffff:0:0:0/96)
+                (u128::from(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0, 0)), 96), // Well-Known NAT64 (64:ff9b::/96)
                 (0x0064_ff9b_0001 << 80, 48), // local-use NAT64
                 (0x0100 << 112, 64),          // discard-only
                 (0x2001_0000 << 96, 23),      // IETF protocol assignments
@@ -497,6 +509,7 @@ pub fn is_global(addr: IpAddr) -> bool {
                 (0x2002 << 112, 16),          // 6to4 (deprecated)
                 (0xfc00 << 112, 7),           // unique local
                 (0xfe80 << 112, 10),          // link-local
+                (0xfec0 << 112, 10),          // deprecated site-local (fec0::/10)
                 (0xff00 << 112, 8),           // multicast
             ];
             !special.iter().any(|&(net, prefix)| {
@@ -711,7 +724,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15118: IPv4-mapped IPv6 CIDR rules never match and is_global allows non-global IPv6 prefixes"]
     fn ipv4_mapped_cidr_and_non_global_ipv6_are_enforced() {
         // An explicit deny rule on an IPv4-mapped IPv6 CIDR must match both the mapped address
         // and its canonical IPv4 form (just as HostPattern::Ip does).

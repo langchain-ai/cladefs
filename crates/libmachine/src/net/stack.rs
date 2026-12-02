@@ -134,6 +134,9 @@ enum Disposition {
 enum Phase {
     /// The host connection is being made; the guest's SYN waits.
     Connecting { syn: Vec<u8> },
+    /// The host connection succeeded; its SYN waits to be replayed into its
+    /// own smoltcp listening socket in isolation on the next poll.
+    Ready { syn: Vec<u8> },
     /// Relaying through this smoltcp socket.
     Open(SocketHandle),
 }
@@ -270,6 +273,9 @@ impl phy::Device for Phy {
     type TxToken<'a> = TxToken<'a>;
 
     fn receive(&mut self, _: Instant) -> Option<(RxToken, TxToken<'_>)> {
+        if self.tx.len() >= OUT_FRAMES {
+            return None;
+        }
         let frame = self.rx.pop_front()?;
         Some((RxToken(frame), TxToken(&mut self.tx)))
     }
@@ -310,6 +316,8 @@ pub(crate) struct Stack<H: HostNet> {
     sockets: SocketSet<'static>,
     dns: SocketHandle,
     conns: HashMap<u64, Conn<H::Stream>>,
+    /// Succeeded host connections waiting for isolated SYN replay, in FIFO order.
+    ready_conns: VecDeque<u64>,
     /// Connections waiting for the decider.
     deciding: HashMap<u64, Pending>,
     /// Each connection, connecting or waiting for the decider, by (guest
@@ -383,6 +391,7 @@ impl<H: HostNet> Stack<H> {
             sockets,
             dns,
             conns: HashMap::new(),
+            ready_conns: VecDeque::new(),
             deciding: HashMap::new(),
             tuples: HashMap::new(),
             lookups: HashMap::new(),
@@ -451,10 +460,17 @@ impl<H: HostNet> Stack<H> {
         self.tuples.get(&(guest, dst)).copied()
     }
 
+    /// Queues a frame for smoltcp while its ingress queue stays bounded.
+    fn push_rx(&mut self, frame: Vec<u8>) {
+        if self.phy.rx.len() < OUT_FRAMES {
+            self.phy.rx.push_back(frame);
+        }
+    }
+
     /// A frame from the guest.
     pub(crate) fn guest_frame(&mut self, frame: Vec<u8>) {
         match self.inspect(&frame) {
-            Disposition::Pass => self.phy.rx.push_back(frame),
+            Disposition::Pass => self.push_rx(frame),
             Disposition::Drop => {}
             Disposition::Syn { guest, dst } => self.syn(guest, dst, frame),
         }
@@ -470,6 +486,26 @@ impl<H: HostNet> Stack<H> {
         !self.phy.tx.is_empty()
     }
 
+    /// How many guest frames the stack can accept without exceeding its queue
+    /// bounds or piling up ingress while its egress queue is full.
+    pub(crate) fn rx_room(&self) -> usize {
+        if self.phy.tx.len() >= OUT_FRAMES {
+            0
+        } else {
+            OUT_FRAMES.saturating_sub(self.phy.rx.len())
+        }
+    }
+
+    /// Whether smoltcp has output queue room for more frames.
+    pub(crate) fn has_tx_room(&self) -> bool {
+        self.phy.tx.len() < OUT_FRAMES
+    }
+
+    /// Whether queued ingress frames or settled SYNs are waiting to be polled.
+    pub(crate) fn has_pending_rx(&self) -> bool {
+        !self.phy.rx.is_empty() || !self.ready_conns.is_empty()
+    }
+
     /// Looks at a guest frame before smoltcp does: what only the VMM
     /// decides (connections, spoofing, pings to elsewhere) is taken out.
     fn inspect(&self, frame: &[u8]) -> Disposition {
@@ -482,9 +518,15 @@ impl<H: HostNet> Stack<H> {
             // IPv6 and anything else: the guest's link is IPv4 only.
             _ => return Disposition::Drop,
         }
+        if eth.dst_addr() != EthernetAddress(GATEWAY_MAC) {
+            return Disposition::Drop;
+        }
         let Ok(ip) = Ipv4Packet::new_checked(eth.payload()) else {
             return Disposition::Drop;
         };
+        if self.options.verify_checksums && !ip.verify_checksum() {
+            return Disposition::Drop;
+        }
         // Only the guest's address, unfragmented (smoltcp is built
         // without reassembly; the guest's MTU fits any packet anyway).
         if ip.src_addr() != GUEST_ADDR || ip.more_frags() || ip.frag_offset() != 0 {
@@ -500,6 +542,9 @@ impl<H: HostNet> Stack<H> {
                 };
                 if !tcp.syn() || tcp.ack() {
                     return Disposition::Pass;
+                }
+                if tcp.rst() || tcp.src_port() == 0 {
+                    return Disposition::Drop;
                 }
                 if self.options.verify_checksums
                     && !tcp.verify_checksum(&ip.src_addr().into(), &dst.into())
@@ -530,10 +575,10 @@ impl<H: HostNet> Stack<H> {
     /// waits for the decider first.
     fn syn(&mut self, guest: SocketAddrV4, dst: SocketAddrV4, frame: Vec<u8>) {
         if let Some(id) = self.tuples.get(&(guest, dst)) {
-            // A retransmission: dropped while deciding or connecting (the
-            // replay will come), else smoltcp's to answer.
+            // A retransmission: dropped while deciding, connecting, or awaiting
+            // replay (the replay will come), else smoltcp's to answer.
             if let Some(Phase::Open(_)) = self.conns.get(id).map(|c| &c.phase) {
-                self.phy.rx.push_back(frame);
+                self.push_rx(frame);
             }
             return;
         }
@@ -603,7 +648,7 @@ impl<H: HostNet> Stack<H> {
     /// Refuses a connection: its SYN goes to smoltcp, which no socket
     /// listens for, so it answers RST.
     fn refuse(&mut self, syn: Vec<u8>, mut meta: Meta, by: DecidedBy) {
-        self.phy.rx.push_back(syn);
+        self.push_rx(syn);
         meta.verdict = Verdict::Deny;
         meta.decided_by = by;
         bump(&self.shared.counters.connections_denied);
@@ -644,7 +689,7 @@ impl<H: HostNet> Stack<H> {
                 self.count_open();
             }
             Err(_) => {
-                self.phy.rx.push_back(syn);
+                self.push_rx(syn);
                 bump(&self.shared.counters.connections_failed);
                 self.log(meta);
             }
@@ -746,24 +791,63 @@ impl<H: HostNet> Stack<H> {
         let syn = std::mem::take(syn);
         let connected = conn.stream.connect_result().is_ok();
         conn.meta.connected = connected;
-        let dst = conn.dst;
-        // The replayed SYN goes first, before any frame that came after.
-        self.phy.rx.push_front(syn);
         if !connected {
             // With no socket listening, smoltcp refuses the replayed SYN.
             bump(&self.shared.counters.connections_failed);
             self.forget(id);
+            self.push_rx(syn);
             return;
         }
-        let mut socket = self.new_socket();
-        let listen = IpListenEndpoint { addr: Some(IpAddress::Ipv4(*dst.ip())), port: dst.port() };
-        if socket.listen(listen).is_err() {
-            self.forget(id);
-            return;
-        }
-        let handle = self.sockets.add(socket);
-        if let Some(conn) = self.conns.get_mut(&id) {
-            conn.phase = Phase::Open(handle);
+        conn.phase = Phase::Ready { syn };
+        self.ready_conns.push_back(id);
+    }
+
+    /// Replays each succeeded connection's SYN into its own smoltcp listening
+    /// socket in isolation, so neither a denied/failed SYN nor another
+    /// concurrent connection to the same destination can claim or swap it.
+    fn settle_ready(&mut self, now: Instant) {
+        while self.phy.tx.len() < OUT_FRAMES {
+            let Some(id) = self.ready_conns.pop_front() else {
+                break;
+            };
+            let Some(conn) = self.conns.get_mut(&id) else {
+                continue;
+            };
+            let Phase::Ready { syn } = &mut conn.phase else {
+                continue;
+            };
+            let syn = std::mem::take(syn);
+            let dst = conn.dst;
+            let mut socket = self.new_socket();
+            let listen =
+                IpListenEndpoint { addr: Some(IpAddress::Ipv4(*dst.ip())), port: dst.port() };
+            if socket.listen(listen).is_err() {
+                self.forget(id);
+                continue;
+            }
+            let handle = self.sockets.add(socket);
+            let saved_rx = std::mem::replace(&mut self.phy.rx, VecDeque::from([syn]));
+            self.iface.poll(now, &mut self.phy, &mut self.sockets);
+            let unconsumed = self.phy.rx.pop_front();
+            self.phy.rx = saved_rx;
+            if let Some(syn) = unconsumed {
+                // `phy.tx` filled before smoltcp took the SYN; retry once it drains.
+                self.sockets.remove(handle);
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.phase = Phase::Ready { syn };
+                }
+                self.ready_conns.push_front(id);
+                break;
+            }
+            let accepted = self.sockets.get::<tcp::Socket>(handle).state() != tcp::State::Listen;
+            if accepted {
+                if let Some(conn) = self.conns.get_mut(&id) {
+                    conn.phase = Phase::Open(handle);
+                }
+            } else {
+                self.sockets.remove(handle);
+                self.forget(id);
+            }
         }
     }
 
@@ -807,6 +891,9 @@ impl<H: HostNet> Stack<H> {
     /// When the stack next needs [`poll`](Self::poll), if nothing else
     /// happens first: smoltcp's timers, and the decider's deadlines.
     pub(crate) fn poll_delay(&mut self, now: Instant) -> Option<Duration> {
+        if !self.ready_conns.is_empty() && self.phy.tx.len() < OUT_FRAMES {
+            return Some(Duration::ZERO);
+        }
         let smoltcp = self.iface.poll_delay(now, &self.sockets);
         match (smoltcp, self.decision_delay(now)) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -821,6 +908,7 @@ impl<H: HostNet> Stack<H> {
         self.set_now(now);
         let now = self.now;
         self.expire_decisions();
+        self.settle_ready(now);
         for _ in 0..POLL_ROUNDS {
             self.iface.poll(now, &mut self.phy, &mut self.sockets);
             self.flow_dns();
@@ -1020,6 +1108,13 @@ impl<H: HostNet> Stack<H> {
         let open = self.conns.values().filter(|c| matches!(c.phase, Phase::Open(_))).count();
         // The DNS socket, and one per open connection.
         assert_eq!(self.sockets.iter().count(), open + 1);
+        let ready = self.conns.values().filter(|c| matches!(c.phase, Phase::Ready { .. })).count();
+        assert_eq!(self.ready_conns.len(), ready);
+        for id in &self.ready_conns {
+            assert!(matches!(self.conns.get(id).map(|c| &c.phase), Some(Phase::Ready { .. })));
+        }
+        assert!(self.phy.tx.len() <= OUT_FRAMES);
+        assert!(self.phy.rx.len() <= OUT_FRAMES);
         for frame in &self.phy.tx {
             assert!(frame.len() <= MAX_FRAME, "{} byte frame", frame.len());
         }
@@ -1953,7 +2048,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "board 15116: Phy::receive hands out unchecked TxToken, allowing unbounded phy.tx growth to OOM"]
     fn phy_tx_stays_bounded_when_guest_stops_draining_rx() {
         let mut g = Guest::new();
         let mut s = Stack::new(
@@ -1983,12 +2077,18 @@ mod tests {
             "phy.tx grew to {} frames (limit OUT_FRAMES={OUT_FRAMES}) while guest stopped draining",
             s.phy.tx.len()
         );
+        assert!(
+            s.phy.rx.len() <= OUT_FRAMES,
+            "phy.rx grew to {} frames (limit OUT_FRAMES={OUT_FRAMES}) while guest stopped draining",
+            s.phy.rx.len()
+        );
+        s.check_invariants();
     }
 
     #[test]
-    #[ignore = "board 15117: denied SYN hijacks listening socket when allowed SYN is dropped by smoltcp"]
     fn denied_syn_cannot_hijack_listening_socket_of_malformed_allowed_syn() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let shared = policy(EgressPolicy::deny_all().allow(Ipv4Addr::LOCALHOST, port));
         let mut g = Guest::new();
@@ -1998,25 +2098,51 @@ mod tests {
         s.poll(g.tick());
         s.take_frame();
 
-        // SYN 1 (guest port 40001) has a bad IPv4 header checksum: inspect() only verifies the
-        // TCP checksum, so it starts a real host connection while smoltcp will drop the replayed
-        // SYN, leaving the newly created listening socket in State::Listen.
+        // Part 1: inspect() rejects SYNs that smoltcp would drop (bad IPv4 header checksum,
+        // wrong Ethernet destination MAC, SYN|RST, and src_port == 0) before opening a host
+        // connection.
         let mut bad_ip_syn = syn(40001, GATEWAY_ADDR, port);
         bad_ip_syn[14 + 10] ^= 0xff;
         s.guest_frame(bad_ip_syn);
+
+        let mut bad_mac_syn = syn(40001, GATEWAY_ADDR, port);
+        bad_mac_syn[0] ^= 0xff;
+        s.guest_frame(bad_mac_syn);
+
+        let mut syn_rst = syn(40001, GATEWAY_ADDR, port);
+        syn_rst[14 + 20 + 13] |= 0x04; // RST flag
+        // Recompute TCP checksum so only SYN|RST is invalid.
+        {
+            let mut eth = EthernetFrame::new_checked(&mut syn_rst).unwrap();
+            let mut ip = Ipv4Packet::new_checked(eth.payload_mut()).unwrap();
+            let src = ip.src_addr().into();
+            let dst = ip.dst_addr().into();
+            let mut tcp = TcpPacket::new_checked(ip.payload_mut()).unwrap();
+            tcp.fill_checksum(&src, &dst);
+        }
+        s.guest_frame(syn_rst);
+
+        s.guest_frame(syn(0, GATEWAY_ADDR, port));
+        s.poll(g.tick());
+        assert!(s.connection_ids().is_empty(), "malformed SYNs must not open host connections");
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+
+        // Part 2: even if an allowed connection's replayed SYN is dropped by smoltcp during
+        // settlement, isolated replay tears down its listener before phy.rx is processed so a
+        // denied SYN queued in the same poll receives RST rather than hijacking the listener.
+        listener.set_nonblocking(false).unwrap();
+        s.guest_frame(syn(40001, GATEWAY_ADDR, port));
         s.poll(g.tick());
         let (_peer, _) = listener.accept().unwrap();
 
-        // Tighten policy to deny everything before the denied SYN arrives.
         *shared.policy.write().unwrap() = EgressPolicy::deny_all();
 
-        // Host connection completes -> listening socket added for GATEWAY_ADDR:port and SYN 1
-        // pushed to phy.rx.front.
         let id = s.connection_ids()[0];
         s.host_event(id, Ready { readable: true, writable: true, closed: false });
+        if let Some(Phase::Ready { syn: held }) = s.conns.get_mut(&id).map(|c| &mut c.phase) {
+            held[14 + 10] ^= 0xff;
+        }
 
-        // SYN 2 (guest port 40002) is denied by the updated policy; refuse() logs Verdict::Deny
-        // and pushes SYN 2 to phy.rx.back expecting no socket to listen for it.
         s.guest_frame(syn(40002, GATEWAY_ADDR, port));
         assert_eq!(shared.counters.snapshot().connections_denied, 1);
 
@@ -2029,6 +2155,8 @@ mod tests {
             vec![TcpControl::Rst],
             "denied connection on guest port 40002 must get RST, not SYN-ACK: {out:?}"
         );
+        assert!(s.connection_ids().is_empty(), "unaccepted listener must be removed immediately");
+        s.check_invariants();
     }
 
     /// Reproducer (board 15263): `Stack::host_event` pushes replayed SYNs to `phy.rx` via
@@ -2043,7 +2171,6 @@ mod tests {
     ///    `id2`'s host stream, silently cross-wiring guest traffic between the two TCP connections
     ///    and corrupting `tuples` / connection-log attribution.
     #[test]
-    #[ignore = "board 15263: Stack::host_event LIFO replay swaps host streams and lets failed connects hijack succeeded sockets"]
     fn concurrent_host_events_do_not_swap_or_hijack_tcp_streams() {
         let one = Ipv4Addr::new(1, 1, 1, 1);
         let dst = SocketAddrV4::new(one, 443);
