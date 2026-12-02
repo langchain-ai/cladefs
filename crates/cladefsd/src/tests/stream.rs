@@ -494,50 +494,6 @@ fn listeners_are_checked_and_stop_with_their_connection() {
     assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused, "{refused}");
 }
 
-/// The thread accepting a guest's streams, waiting for one (`accept_streams`'s poll): its ID, once
-/// it sleeps there. Its name, truncated, is its streams' threads' too, which wait elsewhere. Asleep,
-/// not only in the poll: a thread entering the poll sleeps after, a voluntary switch that would read
-/// as its having woken and tried to accept.
-fn accept_thread() -> libc::pid_t {
-    let polls = |syscall: i64| {
-        #[cfg(target_arch = "x86_64")]
-        if syscall == libc::SYS_poll {
-            return true;
-        }
-        syscall == libc::SYS_ppoll
-    };
-    loop {
-        for task in std::fs::read_dir("/proc/self/task").unwrap() {
-            let task = task.unwrap().path();
-            let comm = std::fs::read_to_string(task.join("comm")).unwrap_or_default();
-            let syscall = std::fs::read_to_string(task.join("syscall")).unwrap_or_default();
-            let number = syscall.split_whitespace().next().and_then(|n| n.parse().ok());
-            let status = std::fs::read_to_string(task.join("status")).unwrap_or_default();
-            let asleep = status.lines().any(|line| line.starts_with("State:\tS"));
-            if comm.starts_with("cladefsd stream") && number.is_some_and(polls) && asleep {
-                return task.file_name().unwrap().to_str().unwrap().parse().unwrap();
-            }
-        }
-        std::thread::yield_now();
-    }
-}
-
-/// A thread's status (`/proc/self/task/<tid>/status`), opened while descriptors are left, read
-/// again from its start each time: reading needs no descriptor of its own.
-fn task_status(tid: libc::pid_t) -> std::fs::File {
-    std::fs::File::open(format!("/proc/self/task/{tid}/status")).unwrap()
-}
-
-/// How many times the thread whose `status` this is slept of its own accord, or none once it ended.
-fn voluntary_switches(status: &std::fs::File) -> Option<u64> {
-    use std::os::unix::fs::FileExt;
-    let mut buf = vec![0; 4096];
-    let len = status.read_at(&mut buf, 0).ok()?;
-    let text = std::str::from_utf8(&buf[..len]).ok()?;
-    let line = text.lines().find(|line| line.starts_with("voluntary_ctxt_switches:"))?;
-    line.split_whitespace().nth(1)?.parse().ok()
-}
-
 /// An unconnected Unix stream socket, made while descriptors are left.
 fn unconnected() -> std::os::fd::OwnedFd {
     use std::os::fd::FromRawFd;
@@ -578,8 +534,8 @@ fn streams_are_accepted_again_once_descriptors_free() {
     let mut first = rig.stream();
     assert_eq!(request(&mut first, &info, size_of::<Info>() + RESPONSE).1, 0);
     let (pending, again) = (unconnected(), unconnected());
-    let accepting = task_status(accept_thread());
-    let slept = voluntary_switches(&accepting).unwrap();
+    let retries_before =
+        crate::Daemon::process().stream_accept_retries.load(std::sync::atomic::Ordering::Relaxed);
     // Descriptors run out: the limit is the lowest free one, so that the next accept fails.
     let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
     // SAFETY: Reads this process's limit into `limit`.
@@ -593,8 +549,15 @@ fn streams_are_accepted_again_once_descriptors_free() {
     // SAFETY: Lowers this process's limit.
     assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &out) }, 0);
     connect_at(&pending, &rig.listener).unwrap();
-    // The accepting thread woke, hit EMFILE, and backed off.
-    while voluntary_switches(&accepting).is_some_and(|now| now == slept) {
+    // The accept task woke, hit EMFILE, recorded the retry, and backed off.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while crate::Daemon::process().stream_accept_retries.load(std::sync::atomic::Ordering::Relaxed)
+        == retries_before
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "stream accept task did not hit EMFILE within 5s"
+        );
         std::thread::yield_now();
     }
     // SAFETY: Gives this process its limit back.
@@ -1172,8 +1135,8 @@ fn delayed_older_socket_cannot_supersede_replacement_stream() {
     let mut newer = rig.stream_with_token(&token);
     assert_eq!(request(&mut newer, &info, size_of::<Info>() + RESPONSE).1, 0);
 
-    // Now the delayed older socket sends the valid token and a stale COMMIT.
-    older.write_all(&token).unwrap();
+    // Now the delayed older socket sends the valid token and a stale COMMIT in a single write
+    // so the COMMIT is already in `sk_receive_queue` when the server checks `accept_seq`.
     let stale_root = b"delayed-older-root";
     let commit_args = CommitArgs { root_len: (stale_root.len() as u32).to_le(), reserved: 0 };
     let stale_commit = bytes(
@@ -1182,7 +1145,17 @@ fn delayed_older_socket_cannot_supersede_replacement_stream() {
         Some(commit_args),
         stale_root,
     );
-    send(&mut older, 1, &stale_commit, RESPONSE);
+    let head = StreamRequest {
+        tag: 1u64.to_le(),
+        readable: (stale_commit.len() as u32).to_le(),
+        writable: (RESPONSE as u32).to_le(),
+    };
+    let mut payload =
+        Vec::with_capacity(token.len() + size_of::<StreamRequest>() + stale_commit.len());
+    payload.extend_from_slice(&token);
+    payload.extend_from_slice(head.as_bytes());
+    payload.extend_from_slice(&stale_commit);
+    older.write_all(&payload).unwrap();
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while probe.readers_exited.load(Ordering::Acquire) == 0 {

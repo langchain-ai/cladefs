@@ -520,7 +520,7 @@ fn vm_processes_are_told_enospc_while_the_disk_is_full() {
 #[test]
 fn streams_are_accepted_again_once_accept4_succeeds() {
     let accepts = Rule::descriptors()
-        .threads(Threads::Named(vec!["cladefsd stream".into()]))
+        .threads(the_daemons())
         .only(|(call, _)| [libc::SYS_accept, libc::SYS_accept4].contains(&call.nr));
     let mut rig = Rig::new(&[&accepts], fault_injection::seed());
     let before =

@@ -516,6 +516,15 @@ fn send_with_fds(
     Ok(sent as usize)
 }
 
+/// Non-blocking `recvmsg(..., MSG_DONTWAIT)` into `buf`, returning bytes read and any attached
+/// `SCM_RIGHTS` descriptors for async `AsyncFd` readers.
+pub fn try_recv_with_fds(
+    stream: &UnixStream,
+    buf: &mut [u8],
+) -> std::io::Result<(usize, Vec<File>)> {
+    recv_with_fds(stream, buf, libc::MSG_DONTWAIT)
+}
+
 /// `recvmsg` into `buf`: how many bytes came, and the descriptors attached, each this process's.
 fn recv_with_fds(
     stream: &UnixStream,
